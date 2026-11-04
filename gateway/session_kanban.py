@@ -523,7 +523,13 @@ def _run_task_turns(agent, frame, history, context):
     # submitter must read as final, and repeat spawns only spend the card's failure budget.
     optional = set(context.get('optional_skills') or ())
     if [name for name in missing if name not in optional] and not loaded:
-        raise ValueError('kanban_skills_unavailable')
+        # Name the skill in the failure. A bare 'kanban_skills_unavailable' is a
+        # condition, and every seat that read it read it as a statement about the
+        # bot it was dispatched to: five consecutive spawns of one card failed in
+        # ~2 s each and the only visible symptom was
+        # 'Kanban owner refused: Kanban execution unknown; retained by owner',
+        # while the real cause was one skill absent from that seat's profile.
+        raise ValueError('kanban_skills_unavailable:' + ','.join(sorted(missing)))
     if missing:
         logging.getLogger(__name__).warning('Kanban attempt %s: proceeding without unavailable skill(s): %s',
                                             context.get('task_id'), ', '.join(missing))
