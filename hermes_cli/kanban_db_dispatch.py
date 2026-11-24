@@ -2622,7 +2622,11 @@ def _worker_argv(task: Task, profile_arg: str, hermes_home: Optional[str]) -> li
     # `current` shim that can be redirected when a new release is promoted.
     python = (sys.executable if LOADED_RELEASE_ROOT is None else
               worker_launch_spec(LOADED_RELEASE_ROOT, {})[0])
-    return [python, "-m", "hermes_cli.kanban_worker_client"]
+    # ``-P`` keeps the task workspace (the child's cwd) off ``sys.path``: ``-m`` otherwise puts the
+    # cwd first, so a workspace that is a hermes-agent checkout shadows the release's modules.
+    # Unlike PYTHONSAFEPATH, the flag is not inherited by a gateway the client may start.
+    # Adopted from NousResearch/hermes-agent#159413 (issue #126127).
+    return [python, "-P", "-m", "hermes_cli.kanban_worker_client"]
 
 
 def _open_worker_log(task: Task, board: Optional[str]):
