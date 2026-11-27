@@ -27,15 +27,32 @@ _TRANSIENT_MARKERS = (
     "rate_limited", "flood_wait", '"retryable":true', "timed out", "timeouterror", "emaxconnsession"
 )
 _TRANSIENT_RETRY_LIMIT = 6
+# Telegram can keep answering for a topic it just deleted. Read the exact topic back with backoff
+# before calling a delete unconfirmed (2026-11-26: 375507 and 426261 were deleted, then reported failed).
 _DELETE_VERIFY_DELAYS = (2, 5, 10, 20, 30)
+
+
+class DeleteUnconfirmed(RuntimeError):
+    """The delete was dispatched but the exact-topic readback has not shown it gone yet."""
+
+
+async def _confirm_deleted(bot, source, runner):
+    for delay in (0, *_DELETE_VERIFY_DELAYS):
+        if delay:
+            await asyncio.sleep(delay)
+        try:
+            if await _probe_deleted(bot, source, runner=runner):
+                return True
+        except Exception as exc:
+            if _transient_delay(exc) is None:
+                raise
+    return False
 # A failed retirement is still a standing user request. Housekeeping re-runs it with the saved
 # decisions on a doubling backoff (2026-10-30: 28 topics sat "failed" after faults that had cleared
 # or been fixed, because only a new user request ever retried one). Exhausted retries stay failed.
 _AUTO_RETRY_LIMIT = 5
 _AUTO_RETRY_BASE_SECONDS = 600
 _AUTO_RETRY_MAX_SECONDS = 6 * 3600
-# Four independent readbacks overlap without flooding Telegram or housekeeping.
-_RESUME_CONCURRENCY = 4
 
 
 def _transient_delay(exc) -> float | None:
@@ -262,23 +279,6 @@ async def _probe_deleted(bot, source, *, runner=None, read_only=False):
     return False
 
 
-async def _confirm_deleted(bot, source, runner):
-    if await _probe_deleted(bot, source, runner=runner):
-        return True
-    from hermes_platform.resolver import locate_command
-    if not locate_command("telegram").command:
-        return False
-    for delay in _DELETE_VERIFY_DELAYS:
-        await asyncio.sleep(delay)
-        try:
-            if await _probe_deleted(bot, source, runner=runner, read_only=True):
-                return True
-        except Exception as exc:
-            if _transient_delay(exc) is None:
-                raise
-    return False
-
-
 async def _cli_peer(bot, source):
     if source.chat_type != "dm":
         return str(source.chat_id)
@@ -425,7 +425,10 @@ async def advance(runner, source):
             if not state:
                 return
             if state.get("closing_attempt"):
-                raise RuntimeError("Closing delivery is unresolved. Cancel retirement before retrying.")
+                # An interrupted send (restart, cancellation) leaves no receipt. This lock proves no
+                # send is in flight, and the topic is deleted only after a fresh confirmed note, so
+                # the worst case is one repeated note. Needing a manual cancel stranded 379149.
+                logger.info("Resending the unconfirmed closing note for %s", key)
             state["closing_attempt"] = time.time()
             await save(runner, source, state)
             from gateway.telegram_retire_prepare import closing_note
@@ -457,12 +460,21 @@ async def advance(runner, source):
                     await cli(runner, source, "telegram", "--agent", "--yes", "topic", "delete",
                               str(peer), str(source.thread_id))
             if not await _confirm_deleted(bot, source, runner):
-                raise RuntimeError("Telegram still accepts messages in the topic after deletion")
+                raise DeleteUnconfirmed("Telegram still accepts messages in the topic after deletion")
             await _unbind(runner, source, state)
         except asyncio.CancelledError:
             raise
         except RetirementSuperseded:
             return
+        except DeleteUnconfirmed as exc:
+            # The delete was dispatched and the readback is only lagging. Never post into a topic that
+            # may be gone (it falls back to the chat root) or fail it: housekeeping keeps reading it back.
+            current = await _current(runner, source, generation)
+            if current:
+                current["phase"] = "delete_unresolved"
+                current["error"] = str(exc)
+                await save(runner, source, current)
+            logger.warning("Topic deletion for %s is not yet confirmed; reconciling read-only: %s", key, exc)
         except HandoffPending:
             # The receipt is durable. Housekeeping rechecks it without
             # repeating the handoff or treating a busy destination as failure.
@@ -511,9 +523,9 @@ async def advance(runner, source):
 
 
 def _retryable(state):
-    """Only failures recorded by this executor retry, and never one whose closing note may already
-    be in the topic: that unresolved send is a person's call."""
-    return bool(state.get("failed_at")) and not state.get("closing_attempt") and not state.get("closing_receipt")
+    """Only failures recorded by this executor retry, and never one with a confirmed closing note:
+    that topic may already be deleting. An unconfirmed attempt retries by sending the note again."""
+    return bool(state.get("failed_at")) and not state.get("closing_receipt")
 
 
 async def _auto_retry(runner, source, generation):
@@ -556,19 +568,12 @@ async def _auto_retry(runner, source, generation):
 async def resume_all(runner):
     if getattr(runner, "_session_db", None) is None:
         return
-    # Four independent readbacks overlap without flooding Telegram or housekeeping.
-    semaphore = asyncio.Semaphore(_RESUME_CONCURRENCY)
-
-    async def resume_one(raw):
+    for _, raw in await runner._session_db.list_meta_prefix(PREFIX):
         try:
             state = json.loads(raw)
-            if state["phase"] in {"cancelled", "done"}:
-                return
-            source = SessionSource(**{**state["source"], "platform": Platform.TELEGRAM})
-            async with semaphore:
+            if state["phase"] not in {"cancelled", "done"}:
+                source = SessionSource(**{**state["source"], "platform": Platform.TELEGRAM})
                 async with runner._async_profile_scope_for_source(source):
                     await advance(runner, source)
         except Exception:
             logger.warning("Unable to resume one topic retirement", exc_info=True)
-
-    await asyncio.gather(*(resume_one(raw) for _, raw in await runner._session_db.list_meta_prefix(PREFIX)))

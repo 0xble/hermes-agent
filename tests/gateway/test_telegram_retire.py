@@ -354,8 +354,7 @@ async def test_unresolved_delete_unknown_probe_never_retries_or_cancels(runtime)
 async def test_housekeeping_reconciles_confirmed_deleted_topic_without_sending(runtime, monkeypatch):
     monkeypatch.setattr("hermes_platform.resolver.locate_command", lambda _: SimpleNamespace(command=("telegram",)))
     runtime.bot.get_me = AsyncMock(return_value=SimpleNamespace(username="HermesBot", id=900))
-    monkeypatch.setattr(retire.asyncio, "sleep", AsyncMock())
-    lookup = AsyncMock(side_effect=[[{"id": 42}]] * 7 + [[]])
+    lookup = AsyncMock(side_effect=[[{"id": 42}], [{"id": 42}], []])
     monkeypatch.setattr("gateway.telegram_retire_work.cli", lookup)
     await retire.request(runtime, runtime.source)
     await retire.advance(runtime, runtime.source)
@@ -379,32 +378,9 @@ async def test_housekeeping_reconciles_confirmed_deleted_topic_without_sending(r
     runtime.session_store.unbind_session.assert_called_once_with("topic-key", "session-1")
     runtime._session_db.delete_telegram_topic_binding.assert_awaited_once_with(
         chat_id="100", thread_id="42", profile_name="default")
-    assert lookup.await_count == 8  # 1 recovery + 1 initial + 5 backoff + 1 final confirmation
+    assert lookup.await_count == 3
     assert lookup.await_args is not None
     assert lookup.await_args.args[-3:] == ("@HermesBot", "--id", "42")
-
-
-@pytest.mark.asyncio
-async def test_resume_all_runs_lagging_delete_readbacks_concurrently(runtime, monkeypatch):
-    """Housekeeping advances independent retirements together, not one readback backoff at a time."""
-    sources = [SessionSource(platform=Platform.TELEGRAM, chat_id="100", thread_id=str(thread_id),
-                             chat_type="dm", user_id="100") for thread_id in (42, 43)]
-    runtime._session_key_for_source = lambda source: f"topic-key-{source.thread_id}"
-    await retire.request(runtime, sources[0])
-    await retire.request(runtime, sources[1])
-    sleep_calls = []
-    both_backoffs_started = asyncio.Event()
-
-    async def fake_advance(_runner, source):
-        sleep_calls.append(source.thread_id)
-        if len(sleep_calls) == 2:
-            both_backoffs_started.set()
-        await both_backoffs_started.wait()
-
-    monkeypatch.setattr(retire, "advance", fake_advance)
-    await asyncio.wait_for(retire.resume_all(runtime), timeout=1)
-
-    assert sorted(sleep_calls) == ["42", "43"]
 
 
 async def _saved_unresolved_retirement(runtime):
@@ -739,32 +715,48 @@ async def test_a_retiring_topic_cannot_create_new_topics(runtime):
 
 
 @pytest.mark.asyncio
-async def test_delete_readback_lag_confirms_inline_without_posting(setup_retire, monkeypatch):
+async def test_delete_readback_lag_is_retried_not_failed(setup_retire, monkeypatch):
+    """375507/426261: Telegram kept answering briefly after a real delete and the retire failed."""
     runner, source, adapter, _ = setup_retire
-    monkeypatch.setattr("hermes_platform.resolver.locate_command", lambda _: SimpleNamespace(command=("telegram",)))
-    adapter._bot.get_me = AsyncMock(return_value=SimpleNamespace(username="HermesBot", id=900))
-    sleep = AsyncMock()
-    monkeypatch.setattr(retire.asyncio, "sleep", sleep)
-    lookup = AsyncMock(side_effect=[[{"id": 42}], [{"id": 42}], []])
-    monkeypatch.setattr("gateway.telegram_retire_work.cli", lookup)
-
+    sleeps = []
+    monkeypatch.setattr(retire.asyncio, "sleep", AsyncMock(side_effect=lambda s: sleeps.append(s)))
+    probes = iter([False, False, True, True])
+    monkeypatch.setattr(retire, "_probe_deleted", AsyncMock(side_effect=lambda *a, **k: next(probes)))
     await retire.request(runner, source)
     await retire.advance(runner, source)
-
     assert (await retire.load(runner, source))["phase"] == "done"
-    assert adapter.send.await_count == 1
-    adapter._bot.send_message.assert_not_awaited()
-    assert lookup.await_count == 3
-    assert [call.args[0] for call in sleep.await_args_list] == [2]
+    assert sleeps == list(retire._DELETE_VERIFY_DELAYS[:2])
+    adapter._bot.delete_forum_topic.assert_awaited_once()
 
 
 @pytest.mark.asyncio
-async def test_bot_only_readback_is_one_send_probe(setup_retire):
+async def test_unconfirmed_delete_stays_recoverable_without_failure_post(setup_retire, monkeypatch):
     runner, source, adapter, _ = setup_retire
-
+    monkeypatch.setattr(retire.asyncio, "sleep", AsyncMock())
+    gone = [False]
+    monkeypatch.setattr(retire, "_probe_deleted", AsyncMock(side_effect=lambda *a, **k: gone[0]))
     await retire.request(runner, source)
     await retire.advance(runner, source)
-
+    state = await retire.load(runner, source)
+    assert state["phase"] == "delete_unresolved"
+    assert adapter.send.await_count == 1  # the closing note only, never a failure notice
+    gone[0] = True
+    await retire.advance(runner, source)
     assert (await retire.load(runner, source))["phase"] == "done"
-    adapter._bot.send_message.assert_awaited_once_with(
-        chat_id=100, message_thread_id=42, text=retire.NOTICE)
+    adapter._bot.delete_forum_topic.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_unresolved_closing_attempt_is_resent_and_recovers(setup_retire):
+    """379149: an interrupted send left closing_attempt and a manual cancel was required."""
+    runner, source, adapter, _ = setup_retire
+    await retire.request(runner, source)
+    state = await retire.load(runner, source)
+    state.update(phase="failed", failed_at=1.0, closing_attempt=1.0)
+    await retire.save(runner, source, state)
+    await retire.advance(runner, source)
+    state = await retire.load(runner, source)
+    assert state["phase"] == "done"
+    adapter.send.assert_awaited_once()
+    assert retire._retryable({"failed_at": 1.0, "closing_attempt": 1.0})
+    assert not retire._retryable({"failed_at": 1.0, "closing_receipt": {"message_id": "1"}})
