@@ -66,6 +66,13 @@ class TestLaunchdStopWaitsOutTheDrain:
         assert stop_env["terms"] == [4242]
         assert stop_env["kills"] == []
 
+    def test_gateway_launchd_runs_directly_gets_no_cli_sigterm(self, stop_env):
+        stop_env["supervised"] = 4242  # no wrapper: launchd's own pid is the gateway
+        stop_env["subtree"] = set()
+        gateway_cli.launchd_stop()
+        assert stop_env["terms"] == [] and stop_env["kills"] == []
+        assert stop_env["now"] >= 34.0
+
     def test_a_missed_subtree_costs_one_extra_sigterm_never_an_early_sigkill(self, stop_env):
         # psutil missing or denied: the wrapper's gateway grandchild is not recognised as launchd's.
         # It then gets a second graceful SIGTERM, which joins the stop already running, and keeps

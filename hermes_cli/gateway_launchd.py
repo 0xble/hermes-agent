@@ -1093,14 +1093,15 @@ def _launchd_stop_locked():
         # A SIGTERMed gateway drains (notify, then cron and delegation waits) and launchd SIGKILLs a
         # job it owns at ExitTimeOut anyway. A 5s CLI SIGKILL cut that drain short, so interrupted
         # turns were never marked for resume and the next boot paid unclean recovery.
-        from gateway.status import get_running_pid, terminate_pid
+        from gateway.status import get_process_start_time, get_running_pid, terminate_pid
         pid = get_running_pid()
         if pid is not None and pid not in launchd_owned:
             # bootout signalled nothing this home runs: give the detached owner the same SIGTERM.
             # If psutil missed launchd's subtree this is a second graceful SIGTERM, which joins the
             # stop already running (GatewayRunner.stop awaits its _stop_task).
+            started = get_process_start_time(pid)  # refuses the signal if the PID was recycled
             with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
-                terminate_pid(pid, force=False)
+                terminate_pid(pid, force=False, expected_start_time=started)
         budget = _launchd_old_gateway_exit_budget()
         _gw()._wait_for_gateway_exit(timeout=budget + 5.0, force_after=budget)
     else:
