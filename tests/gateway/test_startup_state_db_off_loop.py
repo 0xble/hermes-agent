@@ -229,21 +229,29 @@ async def _raise_marker_cleanup(marker_path):
     raise OSError("state store unavailable")
 
 
-def test_state_db_maintenance_runs_on_first_and_every_60th_housekeeping_tick(monkeypatch):
+def test_state_db_maintenance_runs_on_first_and_every_5th_housekeeping_tick(monkeypatch):
+    """Checked every 5 ticks so a nightly pass starts as the deletion window opens."""
+    import threading
+
     import gateway.run as gateway_run
+    from tests.waiting import wait_until
+
+    def pass_finished():
+        return not any(t.name == "housekeeping: state.db maintenance tick" for t in threading.enumerate())
 
     calls = []
 
-    class SixtyOneTickStop:
+    class ElevenTickStop:
         def __init__(self):
             self.ticks = 0
 
         def is_set(self):
-            return self.ticks >= 61
+            return self.ticks >= 11
 
         def wait(self, timeout=None):
             del timeout
             self.ticks += 1
+            wait_until(pass_finished, timeout=5)  # the pass runs on its own thread
             return False
 
     monkeypatch.setattr(
@@ -252,9 +260,9 @@ def test_state_db_maintenance_runs_on_first_and_every_60th_housekeeping_tick(mon
         lambda launch=None: calls.append(launch),
     )
     gateway_run._start_gateway_housekeeping(
-        SixtyOneTickStop(), interval=0, runner=SimpleNamespace(config=GatewayConfig(), adapters={}),
+        ElevenTickStop(), interval=0, runner=SimpleNamespace(config=GatewayConfig(), adapters={}),
     )
-    assert len(calls) == 2
+    assert len(calls) == 3  # ticks 1, 6 and 11
 
 
 def test_gateway_constructor_does_not_open_or_maintain_state_db(monkeypatch, tmp_path):
