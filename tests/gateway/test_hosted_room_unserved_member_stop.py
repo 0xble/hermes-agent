@@ -13,6 +13,7 @@ from persistence.gateway.hosted_rooms import HostedTaskIdentity, RoomStopPending
 from persistence_assembly import open_persistence, profile_scope
 
 
+
 @pytest.fixture
 def deferred(tmp_path, monkeypatch):
     """A room on this home whose member 'two' is served by its own daemon at *member_home*, with

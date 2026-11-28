@@ -73,6 +73,7 @@ def test_route_retirement_rolls_back_with_receipt_and_rejects_stale_mirror(tmp_p
             seed_session(db, sid, 'telegram')
         serialized = json.dumps(entry.to_dict())
         epoch = db.runtime.begin_epoch(instance_id='owner')
+
         args = dict(principal_id='human', session_id=sid, request_id='delete',
                     expected_revision=0, expected_generation=0, command=Delete())
         raw_holder(db)._execute_write(lambda conn: conn.execute("CREATE TRIGGER reject_receipt BEFORE INSERT ON state_meta WHEN NEW.key LIKE 'gateway.mutation.v1.%' BEGIN SELECT RAISE(ABORT,'receipt unavailable'); END"))

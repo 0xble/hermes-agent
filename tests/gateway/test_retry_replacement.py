@@ -123,6 +123,7 @@ def test_rewind_session_retry_text_is_the_stored_bytes_for_multipart_carriers(
     parts' concatenation (``"".join``), not the "\\n"-joined display flattening."""
     from session_rules.turns import retryable_user_text
 
+
     store = SessionStore(sessions_dir=tmp_path, config=GatewayConfig())
     session_id = "rewind-composite-multipart"
     seed_session(store.persistence, session_id, "test")

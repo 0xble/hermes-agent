@@ -16,6 +16,7 @@ from persistence_assembly import open_persistence, profile_scope
 from tests.fixtures.storage_seed import seed_session
 
 
+
 @pytest.fixture
 def rpc(tmp_path, monkeypatch):
     project, daemon, home = tmp_path / 'project', tmp_path / 'daemon', tmp_path / 'home'

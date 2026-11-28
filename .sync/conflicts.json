@@ -1136,10 +1136,19 @@
       "ignored_already_applied": 0,
       "kind": "modify",
       "hunks": 2,
-      "failed": 1,
       "fuzzed": 0,
       "bucket": "1-2 failed",
-      "status": "partial-rejects",
+      "status": "resolved",
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+        },
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 2 from origin/main onto the v0.23.5 target."
+        }
+      ],
       "test": false
     },
     {
@@ -1305,10 +1314,15 @@
       "ignored_already_applied": 0,
       "kind": "modify",
       "hunks": 1,
-      "failed": 1,
       "fuzzed": 0,
       "bucket": "1-2 failed",
-      "status": "partial-rejects",
+      "status": "resolved",
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+        }
+      ],
       "test": false
     },
     {
@@ -1400,10 +1414,43 @@
       "ignored_already_applied": 0,
       "kind": "modify",
       "hunks": 8,
-      "failed": 1,
       "fuzzed": 0,
       "bucket": "1-2 failed",
-      "status": "partial-rejects",
+      "status": "resolved",
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+        },
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 2 from origin/main onto the v0.23.5 target."
+        },
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 3 from origin/main onto the v0.23.5 target."
+        },
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 4 from origin/main onto the v0.23.5 target."
+        },
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 5 from origin/main onto the v0.23.5 target."
+        },
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 6 from origin/main onto the v0.23.5 target."
+        },
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 7 from origin/main onto the v0.23.5 target."
+        },
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 8 from origin/main onto the v0.23.5 target."
+        }
+      ],
       "test": false
     },
     {
@@ -1502,7 +1549,33 @@
       "failed": 2,
       "fuzzed": 0,
       "bucket": "1-2 failed",
-      "status": "partial-rejects",
+      "status": "resolved",
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+        },
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 2 from origin/main onto the v0.23.5 target."
+        },
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 3 from origin/main onto the v0.23.5 target."
+        },
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 4 from origin/main onto the v0.23.5 target."
+        },
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 5 from origin/main onto the v0.23.5 target."
+        },
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 6 from origin/main onto the v0.23.5 target."
+        }
+      ],
       "test": false
     },
     {
@@ -2624,7 +2697,17 @@
       "failed": 2,
       "fuzzed": 0,
       "bucket": "1-2 failed",
-      "status": "partial-rejects",
+      "status": "resolved",
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+        },
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 2 from origin/main onto the v0.23.5 target."
+        }
+      ],
       "test": true
     },
     {
@@ -3219,10 +3302,19 @@
       "ignored_already_applied": 0,
       "kind": "modify",
       "hunks": 2,
-      "failed": 1,
       "fuzzed": 0,
       "bucket": "1-2 failed",
-      "status": "partial-rejects",
+      "status": "resolved",
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+        },
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 2 from origin/main onto the v0.23.5 target."
+        }
+      ],
       "test": true
     },
     {
@@ -3273,10 +3365,15 @@
       "ignored_already_applied": 0,
       "kind": "modify",
       "hunks": 1,
-      "failed": 1,
       "fuzzed": 0,
       "bucket": "1-2 failed",
-      "status": "partial-rejects",
+      "status": "resolved",
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+        }
+      ],
       "test": true
     },
     {
@@ -3327,10 +3424,15 @@
       "ignored_already_applied": 0,
       "kind": "modify",
       "hunks": 1,
-      "failed": 1,
       "fuzzed": 0,
       "bucket": "1-2 failed",
-      "status": "partial-rejects",
+      "status": "resolved",
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+        }
+      ],
       "test": true
     },
     {
@@ -3385,10 +3487,15 @@
       "ignored_already_applied": 0,
       "kind": "modify",
       "hunks": 1,
-      "failed": 1,
       "fuzzed": 0,
       "bucket": "1-2 failed",
-      "status": "partial-rejects",
+      "status": "resolved",
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+        }
+      ],
       "test": true
     },
     {
@@ -3439,10 +3546,19 @@
       "ignored_already_applied": 0,
       "kind": "modify",
       "hunks": 2,
-      "failed": 1,
       "fuzzed": 0,
       "bucket": "1-2 failed",
-      "status": "partial-rejects",
+      "status": "resolved",
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+        },
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 2 from origin/main onto the v0.23.5 target."
+        }
+      ],
       "test": true
     },
     {
@@ -3493,10 +3609,15 @@
       "ignored_already_applied": 0,
       "kind": "modify",
       "hunks": 1,
-      "failed": 1,
       "fuzzed": 0,
       "bucket": "1-2 failed",
-      "status": "partial-rejects",
+      "status": "resolved",
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+        }
+      ],
       "test": true
     },
     {
@@ -3547,10 +3668,15 @@
       "ignored_already_applied": 0,
       "kind": "modify",
       "hunks": 1,
-      "failed": 1,
       "fuzzed": 0,
       "bucket": "1-2 failed",
-      "status": "partial-rejects",
+      "status": "resolved",
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+        }
+      ],
       "test": true
     },
     {
@@ -3601,10 +3727,19 @@
       "ignored_already_applied": 0,
       "kind": "modify",
       "hunks": 2,
-      "failed": 1,
       "fuzzed": 0,
       "bucket": "1-2 failed",
-      "status": "partial-rejects",
+      "status": "resolved",
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+        },
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 2 from origin/main onto the v0.23.5 target."
+        }
+      ],
       "test": true
     },
     {
@@ -3659,10 +3794,47 @@
       "ignored_already_applied": 0,
       "kind": "modify",
       "hunks": 9,
-      "failed": 1,
       "fuzzed": 0,
       "bucket": "1-2 failed",
-      "status": "partial-rejects",
+      "status": "resolved",
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+        },
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 2 from origin/main onto the v0.23.5 target."
+        },
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 3 from origin/main onto the v0.23.5 target."
+        },
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 4 from origin/main onto the v0.23.5 target."
+        },
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 5 from origin/main onto the v0.23.5 target."
+        },
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 6 from origin/main onto the v0.23.5 target."
+        },
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 7 from origin/main onto the v0.23.5 target."
+        },
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 8 from origin/main onto the v0.23.5 target."
+        },
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 9 from origin/main onto the v0.23.5 target."
+        }
+      ],
       "test": true
     },
     {
@@ -3717,10 +3889,15 @@
       "ignored_already_applied": 0,
       "kind": "modify",
       "hunks": 1,
-      "failed": 1,
       "fuzzed": 0,
       "bucket": "1-2 failed",
-      "status": "partial-rejects",
+      "status": "resolved",
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+        }
+      ],
       "test": true
     },
     {
@@ -3802,7 +3979,17 @@
       "failed": 2,
       "fuzzed": 0,
       "bucket": "1-2 failed",
-      "status": "partial-rejects",
+      "status": "resolved",
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+        },
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 2 from origin/main onto the v0.23.5 target."
+        }
+      ],
       "test": true
     },
     {
@@ -3856,7 +4043,25 @@
       "failed": 2,
       "fuzzed": 0,
       "bucket": "1-2 failed",
-      "status": "partial-rejects",
+      "status": "resolved",
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+        },
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 2 from origin/main onto the v0.23.5 target."
+        },
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 3 from origin/main onto the v0.23.5 target."
+        },
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 4 from origin/main onto the v0.23.5 target."
+        }
+      ],
       "test": true
     },
     {
@@ -3907,10 +4112,31 @@
       "ignored_already_applied": 0,
       "kind": "modify",
       "hunks": 5,
-      "failed": 1,
       "fuzzed": 0,
       "bucket": "1-2 failed",
-      "status": "partial-rejects",
+      "status": "resolved",
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+        },
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 2 from origin/main onto the v0.23.5 target."
+        },
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 3 from origin/main onto the v0.23.5 target."
+        },
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 4 from origin/main onto the v0.23.5 target."
+        },
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 5 from origin/main onto the v0.23.5 target."
+        }
+      ],
       "test": true
     },
     {
@@ -3964,7 +4190,21 @@
       "failed": 2,
       "fuzzed": 0,
       "bucket": "1-2 failed",
-      "status": "partial-rejects",
+      "status": "resolved",
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+        },
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 2 from origin/main onto the v0.23.5 target."
+        },
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 3 from origin/main onto the v0.23.5 target."
+        }
+      ],
       "test": true
     },
     {
@@ -4015,10 +4255,19 @@
       "ignored_already_applied": 0,
       "kind": "modify",
       "hunks": 2,
-      "failed": 1,
       "fuzzed": 0,
       "bucket": "1-2 failed",
-      "status": "partial-rejects",
+      "status": "resolved",
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+        },
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 2 from origin/main onto the v0.23.5 target."
+        }
+      ],
       "test": true
     },
     {
@@ -4083,10 +4332,19 @@
       "ignored_already_applied": 0,
       "kind": "modify",
       "hunks": 2,
-      "failed": 1,
       "fuzzed": 0,
       "bucket": "1-2 failed",
-      "status": "partial-rejects",
+      "status": "resolved",
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+        },
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 2 from origin/main onto the v0.23.5 target."
+        }
+      ],
       "test": true
     },
     {
@@ -4141,10 +4399,15 @@
       "ignored_already_applied": 0,
       "kind": "modify",
       "hunks": 1,
-      "failed": 1,
       "fuzzed": 0,
       "bucket": "1-2 failed",
-      "status": "partial-rejects",
+      "status": "resolved",
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+        }
+      ],
       "test": true
     },
     {
@@ -4195,10 +4458,19 @@
       "ignored_already_applied": 0,
       "kind": "modify",
       "hunks": 2,
-      "failed": 1,
       "fuzzed": 0,
       "bucket": "1-2 failed",
-      "status": "partial-rejects",
+      "status": "resolved",
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+        },
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 2 from origin/main onto the v0.23.5 target."
+        }
+      ],
       "test": true
     },
     {
@@ -4252,7 +4524,17 @@
       "failed": 2,
       "fuzzed": 0,
       "bucket": "1-2 failed",
-      "status": "partial-rejects",
+      "status": "resolved",
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+        },
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 2 from origin/main onto the v0.23.5 target."
+        }
+      ],
       "test": true
     },
     {
@@ -4317,10 +4599,15 @@
       "ignored_already_applied": 0,
       "kind": "modify",
       "hunks": 1,
-      "failed": 1,
       "fuzzed": 0,
       "bucket": "1-2 failed",
-      "status": "partial-rejects",
+      "status": "resolved",
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+        }
+      ],
       "test": true
     },
     {
@@ -4399,10 +4686,15 @@
       "ignored_already_applied": 0,
       "kind": "modify",
       "hunks": 1,
-      "failed": 1,
       "fuzzed": 0,
       "bucket": "1-2 failed",
-      "status": "partial-rejects",
+      "status": "resolved",
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+        }
+      ],
       "test": true
     },
     {
@@ -4453,10 +4745,15 @@
       "ignored_already_applied": 0,
       "kind": "modify",
       "hunks": 1,
-      "failed": 1,
       "fuzzed": 0,
       "bucket": "1-2 failed",
-      "status": "partial-rejects",
+      "status": "resolved",
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+        }
+      ],
       "test": true
     },
     {
@@ -4525,10 +4822,15 @@
       "ignored_already_applied": 0,
       "kind": "modify",
       "hunks": 1,
-      "failed": 1,
       "fuzzed": 0,
       "bucket": "1-2 failed",
-      "status": "partial-rejects",
+      "status": "resolved",
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+        }
+      ],
       "test": true
     },
     {
@@ -4586,7 +4888,41 @@
       "failed": 2,
       "fuzzed": 0,
       "bucket": "1-2 failed",
-      "status": "partial-rejects",
+      "status": "resolved",
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+        },
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 2 from origin/main onto the v0.23.5 target."
+        },
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 3 from origin/main onto the v0.23.5 target."
+        },
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 4 from origin/main onto the v0.23.5 target."
+        },
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 5 from origin/main onto the v0.23.5 target."
+        },
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 6 from origin/main onto the v0.23.5 target."
+        },
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 7 from origin/main onto the v0.23.5 target."
+        },
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 8 from origin/main onto the v0.23.5 target."
+        }
+      ],
       "test": true
     },
     {
@@ -4637,10 +4973,15 @@
       "ignored_already_applied": 0,
       "kind": "modify",
       "hunks": 1,
-      "failed": 1,
       "fuzzed": 0,
       "bucket": "1-2 failed",
-      "status": "partial-rejects",
+      "status": "resolved",
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+        }
+      ],
       "test": true
     },
     {
@@ -4708,7 +5049,21 @@
       "failed": 2,
       "fuzzed": 0,
       "bucket": "1-2 failed",
-      "status": "partial-rejects",
+      "status": "resolved",
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+        },
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 2 from origin/main onto the v0.23.5 target."
+        },
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 3 from origin/main onto the v0.23.5 target."
+        }
+      ],
       "test": true
     },
     {
@@ -4773,10 +5128,19 @@
       "ignored_already_applied": 0,
       "kind": "modify",
       "hunks": 2,
-      "failed": 1,
       "fuzzed": 0,
       "bucket": "1-2 failed",
-      "status": "partial-rejects",
+      "status": "resolved",
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+        },
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 2 from origin/main onto the v0.23.5 target."
+        }
+      ],
       "test": true
     },
     {
@@ -4834,7 +5198,17 @@
       "failed": 2,
       "fuzzed": 0,
       "bucket": "1-2 failed",
-      "status": "partial-rejects",
+      "status": "resolved",
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+        },
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 2 from origin/main onto the v0.23.5 target."
+        }
+      ],
       "test": true
     },
     {
@@ -4892,7 +5266,17 @@
       "failed": 2,
       "fuzzed": 0,
       "bucket": "1-2 failed",
-      "status": "partial-rejects",
+      "status": "resolved",
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+        },
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 2 from origin/main onto the v0.23.5 target."
+        }
+      ],
       "test": true
     },
     {
@@ -4943,10 +5327,23 @@
       "ignored_already_applied": 0,
       "kind": "modify",
       "hunks": 3,
-      "failed": 1,
       "fuzzed": 0,
       "bucket": "1-2 failed",
-      "status": "partial-rejects",
+      "status": "resolved",
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+        },
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 2 from origin/main onto the v0.23.5 target."
+        },
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 3 from origin/main onto the v0.23.5 target."
+        }
+      ],
       "test": true
     },
     {
@@ -5029,10 +5426,15 @@
       "ignored_already_applied": 0,
       "kind": "modify",
       "hunks": 1,
-      "failed": 1,
       "fuzzed": 0,
       "bucket": "1-2 failed",
-      "status": "partial-rejects",
+      "status": "resolved",
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+        }
+      ],
       "test": true
     },
     {
@@ -5083,10 +5485,15 @@
       "ignored_already_applied": 0,
       "kind": "modify",
       "hunks": 1,
-      "failed": 1,
       "fuzzed": 0,
       "bucket": "1-2 failed",
-      "status": "partial-rejects",
+      "status": "resolved",
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+        }
+      ],
       "test": true
     },
     {
@@ -5196,10 +5603,19 @@
       "ignored_already_applied": 0,
       "kind": "modify",
       "hunks": 2,
-      "failed": 1,
       "fuzzed": 0,
       "bucket": "1-2 failed",
-      "status": "partial-rejects",
+      "status": "resolved",
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+        },
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 2 from origin/main onto the v0.23.5 target."
+        }
+      ],
       "test": true
     },
     {
@@ -5250,10 +5666,15 @@
       "ignored_already_applied": 0,
       "kind": "modify",
       "hunks": 1,
-      "failed": 1,
       "fuzzed": 0,
       "bucket": "1-2 failed",
-      "status": "partial-rejects",
+      "status": "resolved",
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+        }
+      ],
       "test": true
     },
     {
@@ -5311,7 +5732,29 @@
       "failed": 2,
       "fuzzed": 0,
       "bucket": "1-2 failed",
-      "status": "partial-rejects",
+      "status": "resolved",
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+        },
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 2 from origin/main onto the v0.23.5 target."
+        },
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 3 from origin/main onto the v0.23.5 target."
+        },
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 4 from origin/main onto the v0.23.5 target."
+        },
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 5 from origin/main onto the v0.23.5 target."
+        }
+      ],
       "test": true
     },
     {
@@ -5362,10 +5805,23 @@
       "ignored_already_applied": 0,
       "kind": "modify",
       "hunks": 3,
-      "failed": 1,
       "fuzzed": 0,
       "bucket": "1-2 failed",
-      "status": "partial-rejects",
+      "status": "resolved",
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+        },
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 2 from origin/main onto the v0.23.5 target."
+        },
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 3 from origin/main onto the v0.23.5 target."
+        }
+      ],
       "test": true
     },
     {
@@ -5420,10 +5876,15 @@
       "ignored_already_applied": 0,
       "kind": "modify",
       "hunks": 1,
-      "failed": 1,
       "fuzzed": 0,
       "bucket": "1-2 failed",
-      "status": "partial-rejects",
+      "status": "resolved",
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+        }
+      ],
       "test": true
     },
     {
@@ -5474,10 +5935,15 @@
       "ignored_already_applied": 0,
       "kind": "modify",
       "hunks": 1,
-      "failed": 1,
       "fuzzed": 0,
       "bucket": "1-2 failed",
-      "status": "partial-rejects",
+      "status": "resolved",
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+        }
+      ],
       "test": true
     },
     {
@@ -6049,10 +6515,23 @@
       "ignored_already_applied": 0,
       "kind": "modify",
       "hunks": 3,
-      "failed": 1,
       "fuzzed": 0,
       "bucket": "1-2 failed",
-      "status": "partial-rejects",
+      "status": "resolved",
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+        },
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 2 from origin/main onto the v0.23.5 target."
+        },
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 3 from origin/main onto the v0.23.5 target."
+        }
+      ],
       "test": true
     },
     {
@@ -6636,10 +7115,15 @@
       "ignored_already_applied": 0,
       "kind": "modify",
       "hunks": 1,
-      "failed": 1,
       "fuzzed": 0,
       "bucket": "1-2 failed",
-      "status": "partial-rejects",
+      "status": "resolved",
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+        }
+      ],
       "test": true
     },
     {
@@ -6751,10 +7235,23 @@
       "ignored_already_applied": 0,
       "kind": "modify",
       "hunks": 3,
-      "failed": 1,
       "fuzzed": 0,
       "bucket": "1-2 failed",
-      "status": "partial-rejects",
+      "status": "resolved",
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+        },
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 2 from origin/main onto the v0.23.5 target."
+        },
+        {
+          "type": "ported",
+          "note": "Ported fork hunk 3 from origin/main onto the v0.23.5 target."
+        }
+      ],
       "test": true
     },
     {

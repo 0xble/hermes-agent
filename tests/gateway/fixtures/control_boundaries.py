@@ -12,6 +12,8 @@ async def exercise_control_boundaries(tmp_path, monkeypatch):
     from gateway.session_authority import LiveSession, SessionAuthority, admission_row
     from gateway.session_contract import SessionActor, SessionRef
     from persistence.core.errors import AuthorityRefusal
+
+    from tests.fakes.runtime_owner import begin_runtime_epoch
     from tools.approval import list_gateway_approvals, resolve_gateway_approval
     from tools.approval_gateway_wait import _await_gateway_decision
     from tests.fixtures.storage_seed import seed_session

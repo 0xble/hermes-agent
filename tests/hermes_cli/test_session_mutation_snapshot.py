@@ -12,6 +12,7 @@ from tests.fixtures.storage_seed import seed_session
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 
 
+
 @pytest.mark.asyncio
 async def test_snapshot_reports_real_counters_and_absent_import_anchor(tmp_path, monkeypatch):
     from hermes_cli import web_server

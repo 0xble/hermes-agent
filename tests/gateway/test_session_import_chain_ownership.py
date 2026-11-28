@@ -12,6 +12,7 @@ from tests.fixtures.storage_read import session_row
 from tests.fixtures.storage_seed import seed_session
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 
+
 _CAPS = frozenset({'session:read', 'session:control', 'session:create'})
 
 

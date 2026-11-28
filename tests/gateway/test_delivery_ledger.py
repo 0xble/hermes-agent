@@ -46,6 +46,14 @@ def _record(oid="ob-1", session_key="agent:main:slack:channel:C1", **kw):
     )
 
 
+def test_recovery_markers_keep_only_the_duplicate_hint():
+    assert dl.RECOVERED_MARKER == "♻️ Recovered reply — this may be a duplicate:\n\n"
+    assert "restart" not in dl.RECOVERED_MARKER.lower()
+    assert "reconnect" not in dl.RECOVERED_MARKER.lower()
+
+    assert "may already have arrived" in dl.FLOOD_MARKER
+
+
 def _holder():
     """The holder of the ledger's store, for rows the tests read or force by hand."""
     return raw_holder(storage_handle(dl._scope().profile_dir))
@@ -113,6 +121,7 @@ def _orphan(oid):
         "owner_started_at=1 WHERE obligation_id=?",
         (oid,),
     )
+
 
 
 class TestSchemaMigration:
@@ -336,6 +345,48 @@ class TestRuntimeFailedSweep:
 
         assert dl.sweep_failed_for_runtime("telegram") == []
         assert _row("ob-1")["state"] == "failed"
+
+    def test_runtime_sweep_never_claims_past_an_outstanding_earlier_row(self, monkeypatch):
+        monkeypatch.setattr(dl, "_owner_stamp", lambda: (os.getpid(), 202))
+        for oid in ("ob-1", "ob-2", "ob-3"):
+            _record(oid=oid, platform="telegram", content=oid)
+            time.sleep(0.002)
+        for oid in ("ob-1", "ob-2", "ob-3"):
+            dl.mark_failed(oid, "timed out")
+        # ob-1 already spent a retry, so its backoff is longer than ob-2/ob-3's first one.
+        with dl._connect() as conn:
+            conn.execute("UPDATE delivery_obligations SET attempts=1 WHERE obligation_id='ob-1'")
+        now = time.time() + 31  # past the first backoff, inside the second
+        assert dl.sweep_failed_for_runtime("telegram", now=now) == []
+        assert [_row(oid)["state"] for oid in ("ob-1", "ob-2", "ob-3")] == ["failed"] * 3
+        claimed = dl.sweep_failed_for_runtime("telegram", now=time.time() + 10_000)
+        assert [row["obligation_id"] for row in claimed][:1] == ["ob-1"]
+
+    def test_parked_earlier_row_never_holds_a_later_due_row(self, monkeypatch):
+        monkeypatch.setattr(dl, "_owner_stamp", lambda: (os.getpid(), 202))
+        _record(oid="ob-1", platform="telegram", content="old")
+        time.sleep(0.002)
+        _record(oid="ob-2", platform="telegram", content="new")
+        dl.mark_failed("ob-1", "timed out")
+        dl.mark_failed("ob-2", "flood_control:1")
+        with dl._connect() as conn:
+            # ob-1 kept its last attempt for boot recovery: no runtime deadline at all.
+            conn.execute("UPDATE delivery_obligations SET attempts=2 WHERE obligation_id='ob-1'")
+        claimed = dl.sweep_failed_for_runtime("telegram", now=time.time() + 5)
+        assert [row["obligation_id"] for row in claimed] == ["ob-2"]
+        assert _row("ob-1")["state"] == "failed"
+
+    def test_orphaned_in_flight_row_holds_its_chat_only_briefly(self, monkeypatch):
+        monkeypatch.setattr(dl, "_owner_stamp", lambda: (os.getpid(), 202))
+        _record(oid="ob-1", platform="telegram", content="cancelled mid-send")
+        time.sleep(0.002)
+        _record(oid="ob-2", platform="telegram", content="later reply")
+        dl.mark_attempting("ob-1")  # a /stop cancelled this send: it is never finalized
+        dl.mark_failed("ob-2", "timed out")
+        soon = time.time() + 31
+        assert dl.sweep_failed_for_runtime("telegram", now=soon) == []
+        later = time.time() + dl.ATTEMPT_ORDER_HOLD_SECONDS + 31
+        assert [r["obligation_id"] for r in dl.sweep_failed_for_runtime("telegram", now=later)] == ["ob-2"]
 
     def test_runtime_sweep_never_claims_past_an_outstanding_earlier_row(self, monkeypatch):
         monkeypatch.setattr(dl, "_owner_stamp", lambda: (os.getpid(), 202))

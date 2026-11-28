@@ -329,6 +329,7 @@ def test_recovered_db_rows_survive_fallback_structural_save(monkeypatch, tmp_pat
     )
     # The failed open stays in its backoff through the load, however long the load takes.
     store._db_handle_cache._unavailable[db_path.parent].next_retry_at = float("inf")
+
     store._ensure_loaded()
     store._db_handle_cache._unavailable[db_path.parent].next_retry_at = 0
 

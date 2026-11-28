@@ -67,10 +67,29 @@ async def reopen_if_reattached(authority, session_id, ended):
         store = authority_persistence(authority)
         target = store.bindings.receipt(session_id).entry['session_id']
         await asyncio.to_thread(store.sessions.reopen, target)
+
     return ended
 
 
-def end_idle_acp_sessions(authority):
+def _end_idle_acp_sessions(authority, stopped):
     """Gateway shutdown: every ACP session nobody is viewing, attached this run or not."""
     ids = authority_persistence(authority).bindings.local_session_ids()
     return sum(end_idle_acp_session(authority, sid) for sid in ids)
+
+
+
+async def end_idle_acp_sessions(authority, deadline):
+    """Close unviewed ACP sessions within shutdown's remaining settle budget."""
+    from gateway.session_runtime_workers import tracked_write
+
+    remaining = deadline - asyncio.get_running_loop().time()
+    if remaining <= 0:
+        return 0
+    stopped = Event()
+    try:
+        close = partial(_end_idle_acp_sessions, authority, stopped)
+        return await asyncio.wait_for(tracked_write(authority, close), remaining)
+    finally:
+        # A waiting SQLite call may still be running. It retains authority ownership,
+        # but it must not start closing more sessions after the deadline or cancellation.
+        stopped.set()

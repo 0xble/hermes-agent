@@ -124,6 +124,7 @@ def gateway(tmp_path, monkeypatch):
     from gateway.session_contract import SessionActor, SessionRef
     from gateway.session_mutations import mutate_session
     persistence = storage_handle(tmp_path)
+
     authority = SessionAuthority(SimpleNamespace(_draining=False), profile_id="p", instance_id="owner",
                                  epoch=persistence.runtime.begin_epoch(instance_id="owner"), persistence=persistence)
     actor = SessionActor("owner", "p", frozenset({"session:read", "session:control", "session:create"}), "cli")

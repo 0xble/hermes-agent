@@ -9,6 +9,8 @@ import pytest
 
 from gateway.session_authority import LiveSession, SessionAuthority
 from tests.fixtures.storage_holder import raw_holder
+
+from tests.fakes.runtime_owner import begin_runtime_epoch
 from tests.gateway.test_session_authority_cancel_settlement import REF, _authority, _submit
 
 

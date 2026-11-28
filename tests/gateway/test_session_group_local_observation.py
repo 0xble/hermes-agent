@@ -13,6 +13,8 @@ from gateway.session_hosted_transport import HostedRoomOwnerRPC, install_hosted_
 from gateway.session_persistence import authority_persistence
 from persistence.gateway.hosted_rooms import HostedTaskIdentity
 from persistence_assembly import open_persistence, profile_scope
+
+from tests.fakes.runtime_owner import begin_runtime_epoch
 from tests.gateway.test_session_hosted_transport import _server
 from tests.tui_gateway.test_hosted_room_driver_runtime import FakeSessionRPC
 

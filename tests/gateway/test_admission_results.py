@@ -5,6 +5,8 @@ from persistence.core.errors import AuthorityRefusal
 from tests.fixtures.storage_seed import seed_session
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 
+from tests.fakes.runtime_owner import begin_runtime_epoch
+
 
 def test_result_survives_restart_without_reexecuting(tmp_path):
     from gateway.session_authority import admission_row

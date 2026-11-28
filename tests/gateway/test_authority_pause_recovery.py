@@ -12,6 +12,8 @@ from persistence.core.errors import AuthorityRefusal
 from persistence.workers.executions import WorkerKind
 from tests.fixtures.storage_seed import seed_session
 
+from tests.fakes.runtime_owner import begin_runtime_epoch
+
 
 def session(owner):
     seed_session(owner.persistence, 's', 'telegram')

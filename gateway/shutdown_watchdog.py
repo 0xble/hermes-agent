@@ -175,6 +175,7 @@ def start_loop_liveness_watchdog(
                                        probe_interval=probe_interval, probe_timeout=probe_timeout,
                                        loop_thread_id=loop_thread_id):
                 _hard_exit(exit_code)
+
     thread = threading.Thread(target=_watchdog, daemon=True, name="gateway-loop-liveness-watchdog")
     try:
         thread.start()
@@ -475,6 +476,7 @@ def _format_thread_stacks() -> str:
         return "".join(out)
     except Exception as exc:  # health: allow BLE001 -- a hard-exit diagnostic path must never raise
         return f"(thread stacks unavailable: {type(exc).__name__})\n"
+
 
 
 def _format_loop_thread_section(loop_thread_id: int) -> str:
