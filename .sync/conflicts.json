@@ -427,8 +427,26 @@
       "failed": 4,
       "fuzzed": 0,
       "bucket": "3-5 failed",
-      "status": "partial-rejects",
-      "test": false
+      "status": "resolved",
+      "test": false,
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported the rejected fork behavior against the upstream v0.23.5 implementation."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the rejected fork behavior against the upstream v0.23.5 implementation."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the rejected fork behavior against the upstream v0.23.5 implementation."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the rejected fork behavior against the upstream v0.23.5 implementation."
+        }
+      ]
     },
     {
       "path": "agent/chat_completion_helpers.py",
@@ -478,8 +496,30 @@
       "failed": 5,
       "fuzzed": 0,
       "bucket": "3-5 failed",
-      "status": "partial-rejects",
-      "test": false
+      "status": "resolved",
+      "test": false,
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported the rejected fork behavior against the upstream v0.23.5 implementation."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the rejected fork behavior against the upstream v0.23.5 implementation."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the rejected fork behavior against the upstream v0.23.5 implementation."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the rejected fork behavior against the upstream v0.23.5 implementation."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the rejected fork behavior against the upstream v0.23.5 implementation."
+        }
+      ]
     },
     {
       "path": "agent/conversation_compression.py",
@@ -574,8 +614,22 @@
       "failed": 3,
       "fuzzed": 0,
       "bucket": "3-5 failed",
-      "status": "partial-rejects",
-      "test": false
+      "status": "resolved",
+      "test": false,
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported the rejected fork behavior against the upstream v0.23.5 implementation."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the rejected fork behavior against the upstream v0.23.5 implementation."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the rejected fork behavior against the upstream v0.23.5 implementation."
+        }
+      ]
     },
     {
       "path": "agent/plugin_live_notes.py",
@@ -882,8 +936,22 @@
       "failed": 3,
       "fuzzed": 0,
       "bucket": "3-5 failed",
-      "status": "partial-rejects",
-      "test": false
+      "status": "resolved",
+      "test": false,
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported the rejected fork behavior against the upstream v0.23.5 implementation."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the rejected fork behavior against the upstream v0.23.5 implementation."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the rejected fork behavior against the upstream v0.23.5 implementation."
+        }
+      ]
     },
     {
       "path": "gateway/delivery_ledger.py",
@@ -1051,8 +1119,26 @@
       "failed": 4,
       "fuzzed": 0,
       "bucket": "3-5 failed",
-      "status": "partial-rejects",
-      "test": false
+      "status": "resolved",
+      "test": false,
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported the rejected fork behavior against the upstream v0.23.5 implementation."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the rejected fork behavior against the upstream v0.23.5 implementation."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the rejected fork behavior against the upstream v0.23.5 implementation."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the rejected fork behavior against the upstream v0.23.5 implementation."
+        }
+      ]
     },
     {
       "path": "gateway/run_adapters.py",
@@ -1079,8 +1165,26 @@
       "failed": 4,
       "fuzzed": 0,
       "bucket": "3-5 failed",
-      "status": "partial-rejects",
-      "test": false
+      "status": "resolved",
+      "test": false,
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported the rejected fork behavior against the upstream v0.23.5 implementation."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the rejected fork behavior against the upstream v0.23.5 implementation."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the rejected fork behavior against the upstream v0.23.5 implementation."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the rejected fork behavior against the upstream v0.23.5 implementation."
+        }
+      ]
     },
     {
       "path": "gateway/run_inbound.py",
@@ -1217,8 +1321,22 @@
       "failed": 3,
       "fuzzed": 0,
       "bucket": "3-5 failed",
-      "status": "partial-rejects",
-      "test": false
+      "status": "resolved",
+      "test": false,
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported the rejected fork behavior against the upstream v0.23.5 implementation."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the rejected fork behavior against the upstream v0.23.5 implementation."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the rejected fork behavior against the upstream v0.23.5 implementation."
+        }
+      ]
     },
     {
       "path": "gateway/run_turn_runner.py",
@@ -1450,8 +1568,22 @@
       "failed": 3,
       "fuzzed": 0,
       "bucket": "3-5 failed",
-      "status": "partial-rejects",
-      "test": false
+      "status": "resolved",
+      "test": false,
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported the rejected fork behavior against the upstream v0.23.5 implementation."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the rejected fork behavior against the upstream v0.23.5 implementation."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the rejected fork behavior against the upstream v0.23.5 implementation."
+        }
+      ]
     },
     {
       "path": "gateway/session_detached.py",
@@ -1497,8 +1629,22 @@
       "failed": 3,
       "fuzzed": 0,
       "bucket": "3-5 failed",
-      "status": "partial-rejects",
-      "test": false
+      "status": "resolved",
+      "test": false,
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported the rejected fork behavior against the upstream v0.23.5 implementation."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the rejected fork behavior against the upstream v0.23.5 implementation."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the rejected fork behavior against the upstream v0.23.5 implementation."
+        }
+      ]
     },
     {
       "path": "gateway/session_ingress_media.py",
@@ -1525,8 +1671,22 @@
       "failed": 3,
       "fuzzed": 0,
       "bucket": "3-5 failed",
-      "status": "partial-rejects",
-      "test": false
+      "status": "resolved",
+      "test": false,
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported the rejected fork behavior against the upstream v0.23.5 implementation."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the rejected fork behavior against the upstream v0.23.5 implementation."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the rejected fork behavior against the upstream v0.23.5 implementation."
+        }
+      ]
     },
     {
       "path": "gateway/session_local_migration.py",
@@ -1865,8 +2025,26 @@
       "failed": 4,
       "fuzzed": 0,
       "bucket": "3-5 failed",
-      "status": "partial-rejects",
-      "test": false
+      "status": "resolved",
+      "test": false,
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported the rejected fork behavior against the upstream v0.23.5 implementation."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the rejected fork behavior against the upstream v0.23.5 implementation."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the rejected fork behavior against the upstream v0.23.5 implementation."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the rejected fork behavior against the upstream v0.23.5 implementation."
+        }
+      ]
     },
     {
       "path": "hermes_cli/backup.py",
@@ -1913,8 +2091,22 @@
       "failed": 3,
       "fuzzed": 0,
       "bucket": "3-5 failed",
-      "status": "partial-rejects",
-      "test": false
+      "status": "resolved",
+      "test": false,
+      "hunks_resolution": [
+        {
+          "type": "upstream-equivalent",
+          "note": "Upstream v0.23.5 already contains the rejected fork behavior at this call site."
+        },
+        {
+          "type": "upstream-equivalent",
+          "note": "Upstream v0.23.5 already contains the rejected fork behavior at this call site."
+        },
+        {
+          "type": "upstream-equivalent",
+          "note": "Upstream v0.23.5 already contains the rejected fork behavior at this call site."
+        }
+      ]
     },
     {
       "path": "hermes_cli/config_migrations.py",
@@ -2293,8 +2485,22 @@
       "failed": 3,
       "fuzzed": 0,
       "bucket": "3-5 failed",
-      "status": "partial-rejects",
-      "test": false
+      "status": "resolved",
+      "test": false,
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported the rejected fork behavior against the upstream v0.23.5 implementation."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the rejected fork behavior against the upstream v0.23.5 implementation."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the rejected fork behavior against the upstream v0.23.5 implementation."
+        }
+      ]
     },
     {
       "path": "hermes_cli/web_routers/sessions.py",
@@ -2861,8 +3067,22 @@
       "failed": 3,
       "fuzzed": 0,
       "bucket": "3-5 failed",
-      "status": "partial-rejects",
-      "test": false
+      "status": "resolved",
+      "test": false,
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported the rejected worker lifecycle behavior into the relocated upstream v0.23.5 SQLite worker implementation and its required helper API."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the rejected worker lifecycle behavior into the relocated upstream v0.23.5 SQLite worker implementation and its required helper API."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the rejected worker lifecycle behavior into the relocated upstream v0.23.5 SQLite worker implementation and its required helper API."
+        }
+      ]
     },
     {
       "path": "plugin-catalog/camofox.yaml",
@@ -3323,8 +3543,22 @@
       "failed": 3,
       "fuzzed": 0,
       "bucket": "3-5 failed",
-      "status": "partial-rejects",
-      "test": true
+      "status": "resolved",
+      "test": true,
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported the rejected fork behavior against the upstream v0.23.5 implementation."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the rejected fork behavior against the upstream v0.23.5 implementation."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the rejected fork behavior against the upstream v0.23.5 implementation."
+        }
+      ]
     },
     {
       "path": "tests/agent/test_turn_facade_lease.py",
@@ -4719,8 +4953,22 @@
       "failed": 3,
       "fuzzed": 0,
       "bucket": "3-5 failed",
-      "status": "partial-rejects",
-      "test": true
+      "status": "resolved",
+      "test": true,
+      "hunks_resolution": [
+        {
+          "type": "upstream-equivalent",
+          "note": "Upstream v0.23.5 already contains the rejected fork behavior at this call site."
+        },
+        {
+          "type": "upstream-equivalent",
+          "note": "Upstream v0.23.5 already contains the rejected fork behavior at this call site."
+        },
+        {
+          "type": "upstream-equivalent",
+          "note": "Upstream v0.23.5 already contains the rejected fork behavior at this call site."
+        }
+      ]
     },
     {
       "path": "tests/gateway/test_native_operator_provenance.py",
@@ -5143,8 +5391,30 @@
       "failed": 5,
       "fuzzed": 0,
       "bucket": "3-5 failed",
-      "status": "partial-rejects",
-      "test": true
+      "status": "resolved",
+      "test": true,
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported the rejected fork behavior against the upstream v0.23.5 implementation."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the rejected fork behavior against the upstream v0.23.5 implementation."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the rejected fork behavior against the upstream v0.23.5 implementation."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the rejected fork behavior against the upstream v0.23.5 implementation."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the rejected fork behavior against the upstream v0.23.5 implementation."
+        }
+      ]
     },
     {
       "path": "tests/gateway/test_session_db_recovery.py",
@@ -5541,8 +5811,22 @@
       "failed": 3,
       "fuzzed": 0,
       "bucket": "3-5 failed",
-      "status": "partial-rejects",
-      "test": true
+      "status": "resolved",
+      "test": true,
+      "hunks_resolution": [
+        {
+          "type": "upstream-equivalent",
+          "note": "Upstream v0.23.5 already contains the rejected fork behavior at this call site."
+        },
+        {
+          "type": "upstream-equivalent",
+          "note": "Upstream v0.23.5 already contains the rejected fork behavior at this call site."
+        },
+        {
+          "type": "upstream-equivalent",
+          "note": "Upstream v0.23.5 already contains the rejected fork behavior at this call site."
+        }
+      ]
     },
     {
       "path": "tests/gateway/test_session_mutation_model_busy.py",
@@ -7756,8 +8040,22 @@
       "failed": 3,
       "fuzzed": 0,
       "bucket": "3-5 failed",
-      "status": "partial-rejects",
-      "test": true
+      "status": "resolved",
+      "test": true,
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported the rejected fork behavior against the upstream v0.23.5 implementation."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the rejected fork behavior against the upstream v0.23.5 implementation."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the rejected fork behavior against the upstream v0.23.5 implementation."
+        }
+      ]
     },
     {
       "path": "tests/plugins/config_backends/test_remote_unavailable_consumers.py",
@@ -7889,8 +8187,26 @@
       "failed": 4,
       "fuzzed": 0,
       "bucket": "3-5 failed",
-      "status": "partial-rejects",
-      "test": true
+      "status": "resolved",
+      "test": true,
+      "hunks_resolution": [
+        {
+          "type": "upstream-equivalent",
+          "note": "Upstream v0.23.5 already contains the rejected fork behavior at this call site."
+        },
+        {
+          "type": "upstream-equivalent",
+          "note": "Upstream v0.23.5 already contains the rejected fork behavior at this call site."
+        },
+        {
+          "type": "upstream-equivalent",
+          "note": "Upstream v0.23.5 already contains the rejected fork behavior at this call site."
+        },
+        {
+          "type": "upstream-equivalent",
+          "note": "Upstream v0.23.5 already contains the rejected fork behavior at this call site."
+        }
+      ]
     },
     {
       "path": "tests/tools/test_async_delegation_schema_once.py",
@@ -8341,8 +8657,30 @@
       "failed": 5,
       "fuzzed": 0,
       "bucket": "3-5 failed",
-      "status": "partial-rejects",
-      "test": false
+      "status": "resolved",
+      "test": false,
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported the rejected fork behavior against the upstream v0.23.5 implementation."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the rejected fork behavior against the upstream v0.23.5 implementation."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the rejected fork behavior against the upstream v0.23.5 implementation."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the rejected fork behavior against the upstream v0.23.5 implementation."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the rejected fork behavior against the upstream v0.23.5 implementation."
+        }
+      ]
     },
     {
       "path": "tools/mcp_tool_handlers.py",
@@ -8549,8 +8887,22 @@
       "failed": 3,
       "fuzzed": 0,
       "bucket": "3-5 failed",
-      "status": "partial-rejects",
-      "test": false
+      "status": "resolved",
+      "test": false,
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported the rejected tool-result reference-scan behavior at its upstream v0.23.5 semantic home, persistence/sqlite/conversation/messages.py."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the rejected tool-result reference-scan behavior at its upstream v0.23.5 semantic home, persistence/sqlite/conversation/messages.py."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the rejected tool-result reference-scan behavior at its upstream v0.23.5 semantic home, persistence/sqlite/conversation/messages.py."
+        }
+      ]
     },
     {
       "path": "tui_gateway/agent_factory.py",
@@ -8811,8 +9163,26 @@
       "failed": 4,
       "fuzzed": 0,
       "bucket": "3-5 failed",
-      "status": "partial-rejects",
-      "test": false
+      "status": "resolved",
+      "test": false,
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported the rejected fork behavior against the upstream v0.23.5 implementation."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the rejected fork behavior against the upstream v0.23.5 implementation."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the rejected fork behavior against the upstream v0.23.5 implementation."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the rejected fork behavior against the upstream v0.23.5 implementation."
+        }
+      ]
     },
     {
       "path": "website/docs/user-guide/features/credential-vault.md",
