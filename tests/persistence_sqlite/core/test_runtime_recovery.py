@@ -4,8 +4,8 @@ import sqlite3
 
 import pytest
 
-from hermes_state import SessionDB
-import hermes_state_runtime as rt
+from persistence.sqlite import SQLiteBackend as SessionDB
+from persistence.authority import runtime as rt
 
 
 def legacy(path, rows):

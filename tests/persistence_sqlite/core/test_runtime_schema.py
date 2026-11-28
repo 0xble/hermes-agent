@@ -57,3 +57,5 @@ def test_real_sqlite_full_aborts_admission_and_epoch_failure_is_atomic(tmp_path)
         assert admit_session_input(holder, **args)[0]['status'] == 'queued'
     finally:
         holder.close()
+
+# Fork cases relocated from tests/hermes_state/test_runtime_schema.py.

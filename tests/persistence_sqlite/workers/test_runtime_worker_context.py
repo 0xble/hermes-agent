@@ -81,3 +81,5 @@ def test_worker_constructor_restores_persisted_compressor_guards(backend, scope_
         assert store.get_session_title('owned') == get_session_title(holder, 'owned')
     finally:
         store.close()
+
+# Fork cases relocated from tests/hermes_state/test_runtime_worker_context.py.

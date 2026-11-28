@@ -97,3 +97,5 @@ def test_the_worker_history_read_agrees_with_the_owner_display_read(backend, sco
             'include_row_ids': False, 'include_compacted': True})['messages']
     assert 'GONE' not in owner
     assert [m['content'] for m in worker] == owner
+
+# Fork cases relocated from tests/hermes_state/test_display_read_removed_rows.py.

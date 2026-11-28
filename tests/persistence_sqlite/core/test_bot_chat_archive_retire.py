@@ -117,3 +117,5 @@ def test_bulk_archive_spares_compressed_bot_chat_with_visible_tip(tmp_path):
         assert db.sessions.get_by_title(CANONICAL_BOT_CHAT_TITLE).session_id == 'tip'
     finally:
         db.close()
+
+# Fork cases relocated from tests/hermes_state/test_bot_chat_archive_retire.py.

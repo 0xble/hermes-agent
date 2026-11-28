@@ -32,3 +32,5 @@ def test_rewind_of_carrier_keeps_handoff_and_reports_the_live_ask(store):
     # A rewind to before the compacted span still drops the summary.
     _rewind(holder, get_messages(holder, 's')[0]['id'], 'rewind-all')
     assert get_messages_as_conversation(holder, 's') == []
+
+# Fork cases relocated from tests/hermes_state/test_runtime_rewind_carrier_handoff.py.

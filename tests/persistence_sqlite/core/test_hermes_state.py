@@ -16,9 +16,9 @@ import pytest
 import hermes_state
 import hermes_state_wal
 import hermes_state_common
-import hermes_state_schema
+from persistence.sqlite import _schema as hermes_state_schema
 from agent.session_activity import ActivityProvenance, build_activity_snapshot
-from hermes_state import SessionDB
+from persistence.sqlite import SQLiteBackend as SessionDB
 from hermes_state_common import FTS_SQL, FTS_STORAGE_VERSION, SCHEMA_SQL, SCHEMA_VERSION
 
 
@@ -1104,7 +1104,7 @@ class TestFTS5Search:
 
     def test_sanitize_fts5_query_strips_dangerous_chars(self):
         """Unit test for _sanitize_fts5_query static method."""
-        from hermes_state import SessionDB
+        from persistence.sqlite import SQLiteBackend as SessionDB
         s = SessionDB._sanitize_fts5_query
         assert s('hello world') == 'hello world'
         assert '+' not in s('C++')
@@ -1156,7 +1156,7 @@ class TestCJKSearchFallback:
     """
 
     def test_cjk_detection_covers_all_ranges(self):
-        from hermes_state import SessionDB
+        from persistence.sqlite import SQLiteBackend as SessionDB
         f = SessionDB._contains_cjk
         # Chinese (CJK Unified Ideographs)
         assert f("记忆断裂") is True
@@ -4370,7 +4370,7 @@ class TestFTS5ToolCallMigration:
             assert len(session_db.search_messages("LEGACYARG")) == 1, \
                 "v23 optimize must index tool_calls JSON into FTS"
             # schema_version bumped once the FTS layer is v23
-            from hermes_state_common import SCHEMA_VERSION
+            from persistence.sqlite._schema_ddl import SCHEMA_VERSION
             row = session_db._conn.execute(
                 "SELECT version FROM schema_version LIMIT 1"
             ).fetchone()
@@ -6588,7 +6588,7 @@ class TestPerformancePragmasEndToEnd:
     def test_configured_pragmas_reach_all_connection_types(
         self, tmp_path, monkeypatch
     ):
-        from hermes_state import SessionDB
+        from persistence.sqlite import SQLiteBackend as SessionDB
 
         home = self._fresh_home(
             tmp_path,
@@ -6619,7 +6619,7 @@ class TestPerformancePragmasEndToEnd:
 
     def test_defaults_unchanged_without_config(self, tmp_path, monkeypatch):
         """No database: keys in config.yaml → SQLite defaults untouched."""
-        from hermes_state import SessionDB
+        from persistence.sqlite import SQLiteBackend as SessionDB
 
         defaults = self._sqlite_defaults(tmp_path)
         home = self._fresh_home(tmp_path, monkeypatch, config_text=None)

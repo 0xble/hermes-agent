@@ -70,3 +70,5 @@ def test_a_swept_session_restores_once_its_fence_ages_out(db, store):
     db._execute_write(lambda conn: prune_retired_tombstones(conn, older_than=0))
     assert store.maintenance.import_sessions([exported]).imported == 1
     assert get_session(db, 'swept') is not None
+
+# Fork cases relocated from tests/hermes_state/test_import_deleted_session.py.

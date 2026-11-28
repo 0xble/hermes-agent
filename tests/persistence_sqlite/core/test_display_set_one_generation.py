@@ -5,7 +5,7 @@ inside ``transcript_read_snapshot``, so its own race test no longer reaches ``_d
 import pytest
 
 from agent.context_compressor import SUMMARY_PREFIX
-from hermes_state import SessionDB
+from persistence.sqlite import SQLiteBackend as SessionDB
 
 
 @pytest.mark.parametrize("projection", ["resume", "conversation", "lineage_page"])

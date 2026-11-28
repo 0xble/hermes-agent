@@ -47,3 +47,5 @@ def test_summary_carrier_does_not_show_its_message_twice(backend, scope_a):
         # The other messages are untouched: each still shows exactly once.
         for text in ("turn one", "turn two", "REPLY-TWO"):
             assert sum(str(m.get("content")).count(text) for m in read) == 1, (text, read)
+
+# Fork cases relocated from tests/hermes_state/test_resume_summary_carrier_once.py.

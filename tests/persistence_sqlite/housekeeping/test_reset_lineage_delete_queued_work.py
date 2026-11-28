@@ -80,3 +80,5 @@ def test_idle_conversation_deletes_whole_from_its_current_segment(store, tmp_pat
         assert s1 in [r.session_id for r in store.routing.never_active_keyed_sessions(older_than_days=30)]
     OPERATIONS[operation](db, store, s0, s1)
     assert _state(db, s0, s1) == {'s0': False, 's1': False, 'policy': False}, operation
+
+# Fork cases relocated from tests/hermes_state/test_reset_lineage_delete_queued_work.py.

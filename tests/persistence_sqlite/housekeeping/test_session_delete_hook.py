@@ -140,3 +140,24 @@ def test_raising_callback_never_breaks_deletion(store, hook):
     assert _archived(store, "s2", True) is True
     assert get_session(holder, "s1") is None and get_session(holder, "s2")["archived"]
     assert [e["session_id"] for e in events] == ["s1", "s2"]  # later observers still ran
+
+# Fork cases relocated from tests/hermes_state/test_session_delete_hook.py.
+def db(tmp_path):
+    session_db = SessionDB(db_path=tmp_path / "state.db")
+    yield session_db
+    session_db.close()
+def test_prune_hook_sessiondb_write_does_not_inherit_prune_budget(db, hook):
+    manager, _ = hook
+    seen = []
+
+    def _write_from_hook(**_):
+        from hermes_state_prune_budget import current_budget
+        seen.append(current_budget())
+        db.set_meta("hook-write", "ok")
+
+    manager._hooks["on_session_delete"].append(_write_from_hook)
+    db.create_session("old", source="cron")
+    db.end_session("old", "done")
+    assert db.prune_sessions(older_than_days=0, max_seconds=60) == 1
+    assert seen == [None]
+    assert db.get_meta("hook-write") == "ok"

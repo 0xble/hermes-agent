@@ -31,7 +31,7 @@ def home(tmp_path):
 
 @pytest.fixture
 def reconcile_calls(monkeypatch):
-    import hermes_state_schema
+    from persistence.sqlite import _schema as hermes_state_schema
 
     calls = []
     real = hermes_state_schema.reconcile_state_schema
@@ -173,7 +173,7 @@ def test_replacement_between_stat_and_open_reconciles(home, same_version_replace
 @pytest.mark.platforms("posix")
 def test_replacement_during_reconcile_is_not_marked_ready(home, same_version_replacement, monkeypatch):
     """The opened connection still refers to the old inode when its path is replaced."""
-    import hermes_state_schema
+    from persistence.sqlite import _schema as hermes_state_schema
 
     ad._SCHEMA_READY.clear()
     real_reconcile = hermes_state_schema.reconcile_state_schema

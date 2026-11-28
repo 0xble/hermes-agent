@@ -97,3 +97,20 @@ def test_terminal_worker_keeps_no_full_history_receipt(backend, scope_a):
         mutate_worker_execution(holder, **scope, sequence=1, operation='compression.history', payload=read)
     assert mutate_worker_execution(holder, **scope, sequence=2, operation='execution.finish',
                                    payload={}) == {'status': 'terminal'}
+
+# Fork cases relocated from tests/hermes_state/test_runtime_worker_history.py.
+def test_worker_history_keeps_summary_markers_like_direct(worker, repair, row_ids):
+    from agent.context_compressor import COMPRESSED_SUMMARY_METADATA_KEY
+    db, store = worker
+    db.append_messages_batch('owned', [{'role': 'user', 'content': 'before'}])
+    db.archive_and_compact('owned', [{
+        'role': 'assistant', 'content': 'summary',
+        COMPRESSED_SUMMARY_METADATA_KEY: True,
+        '_compressed_summary_has_user_turn': True,
+    }])
+    options = dict(repair_alternation=repair, include_row_ids=row_ids)
+    expected = db.get_messages_as_conversation('owned', **options)
+    actual = store.get_messages_as_conversation('owned', **options)
+    assert actual == expected
+    assert any(message.get(COMPRESSED_SUMMARY_METADATA_KEY) for message in actual) is repair
+    assert store.failure is None and store.journal['pending'] == []

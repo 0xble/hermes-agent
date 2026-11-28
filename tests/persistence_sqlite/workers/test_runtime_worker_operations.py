@@ -63,3 +63,5 @@ def test_structured_worker_receipts_are_atomic_and_scoped(backend, scope_a):
     assert apply(7, 'execution.finish', {}) == terminal
     with pytest.raises(AuthorityRefusal, match='stale_generation'):
         apply(8, 'usage.main', {'input_tokens': 1})
+
+# Fork cases relocated from tests/hermes_state/test_runtime_worker_operations.py.

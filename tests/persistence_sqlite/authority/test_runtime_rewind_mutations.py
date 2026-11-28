@@ -136,3 +136,49 @@ def test_a_turn_a_rotating_compression_left_on_the_parent_carries_the_marker(sto
     epoch = begin_runtime_epoch(holder, instance_id='owner')
     assert _refusal(holder, epoch, old, 'parent').startswith('compacted:')
     assert not _refusal(holder, epoch, foreign, 'foreign').startswith('compacted:')
+
+# Fork cases relocated from tests/hermes_state/test_runtime_rewind_mutations.py.
+def _rewind_state(db):
+    return tuple(tuple(tuple(row) for row in db._read_all(sql)) for sql in (
+        'SELECT * FROM messages ORDER BY id',
+        'SELECT * FROM sessions ORDER BY id',
+        'SELECT * FROM state_meta ORDER BY key',
+    ))
+def test_rewind_refuses_invalid_targets_without_changing_later_work(tmp_path, entrypoint, target_kind):
+    with SessionDB(db_path=tmp_path / 'state.db') as db:
+        db.create_session('s', source='test')
+        db.append_messages_batch('s', [
+            {'role': 'user', 'content': 'first ask'},
+            {'role': 'assistant', 'content': 'first reply'},
+            {'role': 'user', 'content': 'second ask'},
+            {'role': 'assistant', 'content': 'second reply'},
+        ])
+        archived = db.get_messages('s')[-2]['id']
+        epoch = _begin_owned_runtime_epoch(db, instance_id='owner')
+        rt.mutate_runtime_session(db, epoch=epoch, principal_id='human', session_id='s',
+            request_id='first-rewind', expected_revision=0, expected_generation=0,
+            operation='rewind', payload={'target_message_id': archived})
+        db.append_messages_batch('s', [
+            {'role': 'user', 'content': 'later ask'},
+            {'role': 'assistant', 'content': 'later reply'},
+        ])
+        target = archived if target_kind == 'archived_user' else db.get_messages('s')[-1]['id']
+        current = db.get_session('s')
+        assert current is not None
+        before = _rewind_state(db)
+        reason = 'not active' if target_kind == 'archived_user' else "must be a 'user'"
+        if entrypoint == 'storage':
+            with pytest.raises(ValueError, match=reason):
+                db.rewind_to_message('s', target)
+        else:
+            with pytest.raises(rt.RuntimeStoreError, match='invalid_params') as refused:
+                rt.mutate_runtime_session(db, epoch=epoch, principal_id='human', session_id='s',
+                    request_id='fresh-rewind', expected_revision=current['runtime_revision'],
+                    expected_generation=current['runtime_generation'], operation='rewind',
+                    payload={'target_message_id': target})
+            assert refused.value.field == 'target_message_id'
+            assert refused.value.detail == "target user message is no longer in session history"
+        assert _rewind_state(db) == before
+        assert [m['content'] for m in db.get_messages('s')] == [
+            'first ask', 'first reply', 'later ask', 'later reply',
+        ]

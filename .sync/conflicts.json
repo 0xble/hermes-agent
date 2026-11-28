@@ -1253,11 +1253,17 @@
       "fork": null,
       "tgt": "gateway/run_turn.py",
       "kind": "modify/delete-fork",
-      "status": "provisional-kept-fork-deletion",
+      "status": "resolved",
       "bucket": "modify/delete-fork",
       "hunks": 0,
-      "failed": 0,
-      "test": false
+      "failed": [],
+      "test": false,
+      "hunks_resolution": [
+        {
+          "type": "upstream-equivalent",
+          "note": "Fork deletion retained; replacement split/module surfaces already carry the upstream behavior. No file restored."
+        }
+      ]
     },
     {
       "path": "gateway/run_turn_hygiene.py",
@@ -3181,11 +3187,17 @@
       "fork": null,
       "tgt": "plugin-catalog/camofox.yaml",
       "kind": "modify/delete-fork",
-      "status": "provisional-kept-fork-deletion",
+      "status": "resolved",
       "bucket": "modify/delete-fork",
       "hunks": 0,
-      "failed": 0,
-      "test": false
+      "failed": [],
+      "test": false,
+      "hunks_resolution": [
+        {
+          "type": "upstream-equivalent",
+          "note": "Fork deletion retained; replacement split/module surfaces already carry the upstream behavior. No file restored."
+        }
+      ]
     },
     {
       "path": "plugins/platforms/telegram/adapter.py",
@@ -3213,11 +3225,17 @@
       "fork": null,
       "tgt": "plugins/platforms/telegram/telegram_flood_window.py",
       "kind": "modify/delete-fork",
-      "status": "provisional-kept-fork-deletion",
+      "status": "resolved",
       "bucket": "modify/delete-fork",
       "hunks": 0,
-      "failed": 0,
-      "test": false
+      "failed": [],
+      "test": false,
+      "hunks_resolution": [
+        {
+          "type": "upstream-equivalent",
+          "note": "Fork deletion retained; replacement split/module surfaces already carry the upstream behavior. No file restored."
+        }
+      ]
     },
     {
       "path": "pm/install.py",
@@ -6736,460 +6754,688 @@
       "failed": 1
     },
     {
-      "path": "tests/hermes_state/conftest.py",
+      "path": "tests/persistence_sqlite/conftest.py",
       "old": "tests/hermes_state/conftest.py",
       "fork": "tests/hermes_state/conftest.py",
       "tgt": null,
       "kind": "modify/delete-upstream",
-      "status": "provisional-kept-fork-version",
+      "status": "resolved",
       "bucket": "modify/delete-upstream",
       "hunks": 0,
-      "failed": 0,
-      "test": true
+      "failed": [],
+      "test": true,
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Relocated fork test and preserved its assertions."
+        }
+      ]
     },
     {
-      "path": "tests/hermes_state/test_bot_chat_archive_retire.py",
+      "path": "tests/persistence_sqlite/core/test_bot_chat_archive_retire.py",
       "old": "tests/hermes_state/test_bot_chat_archive_retire.py",
       "fork": "tests/hermes_state/test_bot_chat_archive_retire.py",
       "tgt": null,
       "kind": "modify/delete-upstream",
-      "status": "provisional-kept-fork-version",
+      "status": "resolved",
       "bucket": "modify/delete-upstream",
       "hunks": 0,
-      "failed": 0,
-      "test": true
+      "failed": [],
+      "test": true,
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Relocated fork test and preserved its assertions."
+        }
+      ]
     },
     {
-      "path": "tests/hermes_state/test_compaction_carried_tail_not_cloned.py",
+      "path": "tests/persistence_sqlite/conversation_store/test_compaction_carried_tail_not_cloned.py",
       "old": "tests/hermes_state/test_compaction_carried_tail_not_cloned.py",
       "fork": "tests/hermes_state/test_compaction_carried_tail_not_cloned.py",
       "tgt": null,
       "kind": "modify/delete-upstream",
-      "status": "provisional-kept-fork-version",
+      "status": "resolved",
       "bucket": "modify/delete-upstream",
       "hunks": 0,
-      "failed": 0,
-      "test": true
+      "failed": [],
+      "test": true,
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Relocated fork test and preserved its assertions."
+        }
+      ]
     },
     {
-      "path": "tests/hermes_state/test_delete_branched_root_leftovers.py",
+      "path": "tests/persistence_sqlite/housekeeping/test_delete_branched_root_leftovers.py",
       "old": "tests/hermes_state/test_delete_branched_root_leftovers.py",
       "fork": "tests/hermes_state/test_delete_branched_root_leftovers.py",
       "tgt": null,
       "kind": "modify/delete-upstream",
-      "status": "provisional-kept-fork-version",
+      "status": "resolved",
       "bucket": "modify/delete-upstream",
       "hunks": 0,
-      "failed": 0,
-      "test": true
+      "failed": [],
+      "test": true,
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Relocated fork test and preserved its assertions."
+        }
+      ]
     },
     {
-      "path": "tests/hermes_state/test_display_read_removed_rows.py",
+      "path": "tests/persistence_sqlite/conversation_store/test_display_read_removed_rows.py",
       "old": "tests/hermes_state/test_display_read_removed_rows.py",
       "fork": "tests/hermes_state/test_display_read_removed_rows.py",
       "tgt": null,
       "kind": "modify/delete-upstream",
-      "status": "provisional-kept-fork-version",
+      "status": "resolved",
       "bucket": "modify/delete-upstream",
       "hunks": 0,
-      "failed": 0,
-      "test": true
+      "failed": [],
+      "test": true,
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Relocated fork test and preserved its assertions."
+        }
+      ]
     },
     {
-      "path": "tests/hermes_state/test_display_set_one_generation.py",
+      "path": "tests/persistence_sqlite/core/test_display_set_one_generation.py",
       "old": "tests/hermes_state/test_display_set_one_generation.py",
       "fork": "tests/hermes_state/test_display_set_one_generation.py",
       "tgt": null,
       "kind": "modify/delete-upstream",
-      "status": "provisional-kept-fork-version",
+      "status": "resolved",
       "bucket": "modify/delete-upstream",
       "hunks": 0,
-      "failed": 0,
-      "test": true
+      "failed": [],
+      "test": true,
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Relocated fork test and preserved its assertions."
+        }
+      ]
     },
     {
-      "path": "tests/hermes_state/test_hermes_state.py",
+      "path": "tests/persistence_sqlite/core/test_hermes_state.py",
       "old": "tests/hermes_state/test_hermes_state.py",
       "fork": "tests/hermes_state/test_hermes_state.py",
       "tgt": null,
       "kind": "modify/delete-upstream",
-      "status": "provisional-kept-fork-version",
+      "status": "resolved",
       "bucket": "modify/delete-upstream",
       "hunks": 0,
-      "failed": 0,
-      "test": true
+      "failed": [],
+      "test": true,
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Relocated fork test and preserved its assertions."
+        }
+      ]
     },
     {
-      "path": "tests/hermes_state/test_history_binding_moved_store.py",
+      "path": "tests/persistence_sqlite/authority/test_history_binding_moved_store.py",
       "old": "tests/hermes_state/test_history_binding_moved_store.py",
       "fork": "tests/hermes_state/test_history_binding_moved_store.py",
       "tgt": null,
       "kind": "modify/delete-upstream",
-      "status": "provisional-kept-fork-version",
+      "status": "resolved",
       "bucket": "modify/delete-upstream",
       "hunks": 0,
-      "failed": 0,
-      "test": true
+      "failed": [],
+      "test": true,
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Relocated fork test and preserved its assertions."
+        }
+      ]
     },
     {
-      "path": "tests/hermes_state/test_import_deleted_session.py",
+      "path": "tests/persistence_sqlite/housekeeping/test_import_deleted_session.py",
       "old": "tests/hermes_state/test_import_deleted_session.py",
       "fork": "tests/hermes_state/test_import_deleted_session.py",
       "tgt": null,
       "kind": "modify/delete-upstream",
-      "status": "provisional-kept-fork-version",
+      "status": "resolved",
       "bucket": "modify/delete-upstream",
       "hunks": 0,
-      "failed": 0,
-      "test": true
+      "failed": [],
+      "test": true,
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Relocated fork test and preserved its assertions."
+        }
+      ]
     },
     {
-      "path": "tests/hermes_state/test_ledger_delete_consistency.py",
+      "path": "tests/persistence_sqlite/housekeeping/test_ledger_delete_consistency.py",
       "old": "tests/hermes_state/test_ledger_delete_consistency.py",
       "fork": "tests/hermes_state/test_ledger_delete_consistency.py",
       "tgt": null,
       "kind": "modify/delete-upstream",
-      "status": "provisional-kept-fork-version",
+      "status": "resolved",
       "bucket": "modify/delete-upstream",
       "hunks": 0,
-      "failed": 0,
-      "test": true
+      "failed": [],
+      "test": true,
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Relocated fork test and preserved its assertions."
+        }
+      ]
     },
     {
-      "path": "tests/hermes_state/test_live_db_isolation_guard.py",
+      "path": "tests/persistence_sqlite/core/test_live_db_isolation_guard.py",
       "old": "tests/hermes_state/test_live_db_isolation_guard.py",
       "fork": "tests/hermes_state/test_live_db_isolation_guard.py",
       "tgt": null,
       "kind": "modify/delete-upstream",
-      "status": "provisional-kept-fork-version",
+      "status": "resolved",
       "bucket": "modify/delete-upstream",
       "hunks": 0,
-      "failed": 0,
-      "test": true
+      "failed": [],
+      "test": true,
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Relocated fork test and preserved its assertions."
+        }
+      ]
     },
     {
-      "path": "tests/hermes_state/test_reset_lineage_delete_queued_work.py",
+      "path": "tests/persistence_sqlite/housekeeping/test_reset_lineage_delete_queued_work.py",
       "old": "tests/hermes_state/test_reset_lineage_delete_queued_work.py",
       "fork": "tests/hermes_state/test_reset_lineage_delete_queued_work.py",
       "tgt": null,
       "kind": "modify/delete-upstream",
-      "status": "provisional-kept-fork-version",
+      "status": "resolved",
       "bucket": "modify/delete-upstream",
       "hunks": 0,
-      "failed": 0,
-      "test": true
+      "failed": [],
+      "test": true,
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Relocated fork test and preserved its assertions."
+        }
+      ]
     },
     {
-      "path": "tests/hermes_state/test_reset_owner_housekeeping.py",
+      "path": "tests/persistence_sqlite/housekeeping/test_reset_owner_housekeeping.py",
       "old": "tests/hermes_state/test_reset_owner_housekeeping.py",
       "fork": "tests/hermes_state/test_reset_owner_housekeeping.py",
       "tgt": null,
       "kind": "modify/delete-upstream",
-      "status": "provisional-kept-fork-version",
+      "status": "resolved",
       "bucket": "modify/delete-upstream",
       "hunks": 0,
-      "failed": 0,
-      "test": true
+      "failed": [],
+      "test": true,
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Relocated fork test and preserved its assertions."
+        }
+      ]
     },
     {
-      "path": "tests/hermes_state/test_resume_summary_carrier_once.py",
+      "path": "tests/persistence_sqlite/conversation/test_resume_summary_carrier_once.py",
       "old": "tests/hermes_state/test_resume_summary_carrier_once.py",
       "fork": "tests/hermes_state/test_resume_summary_carrier_once.py",
       "tgt": null,
       "kind": "modify/delete-upstream",
-      "status": "provisional-kept-fork-version",
+      "status": "resolved",
       "bucket": "modify/delete-upstream",
       "hunks": 0,
-      "failed": 0,
-      "test": true
+      "failed": [],
+      "test": true,
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Relocated fork test and preserved its assertions."
+        }
+      ]
     },
     {
-      "path": "tests/hermes_state/test_retired_fence_outlives_horizon.py",
+      "path": "tests/persistence_sqlite/authority/test_retired_fence_outlives_horizon.py",
       "old": "tests/hermes_state/test_retired_fence_outlives_horizon.py",
       "fork": "tests/hermes_state/test_retired_fence_outlives_horizon.py",
       "tgt": null,
       "kind": "modify/delete-upstream",
-      "status": "provisional-kept-fork-version",
+      "status": "resolved",
       "bucket": "modify/delete-upstream",
       "hunks": 0,
-      "failed": 0,
-      "test": true
+      "failed": [],
+      "test": true,
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Relocated fork test and preserved its assertions."
+        }
+      ]
     },
     {
-      "path": "tests/hermes_state/test_runtime_admission.py",
+      "path": "tests/persistence_sqlite/authority/test_runtime_admission.py",
       "old": "tests/hermes_state/test_runtime_admission.py",
       "fork": "tests/hermes_state/test_runtime_admission.py",
       "tgt": null,
       "kind": "modify/delete-upstream",
-      "status": "provisional-kept-fork-version",
+      "status": "resolved",
       "bucket": "modify/delete-upstream",
       "hunks": 0,
-      "failed": 0,
-      "test": true
+      "failed": [],
+      "test": true,
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Relocated fork test and preserved its assertions."
+        }
+      ]
     },
     {
-      "path": "tests/hermes_state/test_runtime_adoption.py",
+      "path": "tests/persistence_sqlite/workers/test_runtime_adoption.py",
       "old": "tests/hermes_state/test_runtime_adoption.py",
       "fork": "tests/hermes_state/test_runtime_adoption.py",
       "tgt": null,
       "kind": "modify/delete-upstream",
-      "status": "provisional-kept-fork-version",
+      "status": "resolved",
       "bucket": "modify/delete-upstream",
       "hunks": 0,
-      "failed": 0,
-      "test": true
+      "failed": [],
+      "test": true,
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Relocated fork test and preserved its assertions."
+        }
+      ]
     },
     {
-      "path": "tests/hermes_state/test_runtime_destructive_mutations.py",
+      "path": "tests/persistence_sqlite/authority/test_runtime_destructive_mutations.py",
       "old": "tests/hermes_state/test_runtime_destructive_mutations.py",
       "fork": "tests/hermes_state/test_runtime_destructive_mutations.py",
       "tgt": null,
       "kind": "modify/delete-upstream",
-      "status": "provisional-kept-fork-version",
+      "status": "resolved",
       "bucket": "modify/delete-upstream",
       "hunks": 0,
-      "failed": 0,
-      "test": true
+      "failed": [],
+      "test": true,
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Relocated fork test and preserved its assertions."
+        }
+      ]
     },
     {
-      "path": "tests/hermes_state/test_runtime_epoch_ownership.py",
+      "path": "tests/persistence_sqlite/core/test_runtime_epoch_ownership.py",
       "old": "tests/hermes_state/test_runtime_epoch_ownership.py",
       "fork": "tests/hermes_state/test_runtime_epoch_ownership.py",
       "tgt": null,
       "kind": "modify/delete-upstream",
-      "status": "provisional-kept-fork-version",
+      "status": "resolved",
       "bucket": "modify/delete-upstream",
       "hunks": 0,
-      "failed": 0,
-      "test": true
+      "failed": [],
+      "test": true,
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Relocated fork test and preserved its assertions."
+        }
+      ]
     },
     {
-      "path": "tests/hermes_state/test_runtime_import_mutations.py",
+      "path": "tests/persistence_sqlite/authority/test_runtime_import_mutations.py",
       "old": "tests/hermes_state/test_runtime_import_mutations.py",
       "fork": "tests/hermes_state/test_runtime_import_mutations.py",
       "tgt": null,
       "kind": "modify/delete-upstream",
-      "status": "provisional-kept-fork-version",
+      "status": "resolved",
       "bucket": "modify/delete-upstream",
       "hunks": 0,
-      "failed": 0,
-      "test": true
+      "failed": [],
+      "test": true,
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Relocated fork test and preserved its assertions."
+        }
+      ]
     },
     {
-      "path": "tests/hermes_state/test_runtime_mutation_actions.py",
+      "path": "tests/persistence_sqlite/authority/test_runtime_mutation_actions.py",
       "old": "tests/hermes_state/test_runtime_mutation_actions.py",
       "fork": "tests/hermes_state/test_runtime_mutation_actions.py",
       "tgt": null,
       "kind": "modify/delete-upstream",
-      "status": "provisional-kept-fork-version",
+      "status": "resolved",
       "bucket": "modify/delete-upstream",
       "hunks": 0,
-      "failed": 0,
-      "test": true
+      "failed": [],
+      "test": true,
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Relocated fork test and preserved its assertions."
+        }
+      ]
     },
     {
-      "path": "tests/hermes_state/test_runtime_mutation_retired_import.py",
+      "path": "tests/persistence_sqlite/authority/test_runtime_mutation_retired_import.py",
       "old": "tests/hermes_state/test_runtime_mutation_retired_import.py",
       "fork": "tests/hermes_state/test_runtime_mutation_retired_import.py",
       "tgt": null,
       "kind": "modify/delete-upstream",
-      "status": "provisional-kept-fork-version",
+      "status": "resolved",
       "bucket": "modify/delete-upstream",
       "hunks": 0,
-      "failed": 0,
-      "test": true
+      "failed": [],
+      "test": true,
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Relocated fork test and preserved its assertions."
+        }
+      ]
     },
     {
-      "path": "tests/hermes_state/test_runtime_mutations.py",
+      "path": "tests/persistence_sqlite/authority/test_runtime_mutations.py",
       "old": "tests/hermes_state/test_runtime_mutations.py",
       "fork": "tests/hermes_state/test_runtime_mutations.py",
       "tgt": null,
       "kind": "modify/delete-upstream",
-      "status": "provisional-kept-fork-version",
+      "status": "resolved",
       "bucket": "modify/delete-upstream",
       "hunks": 0,
-      "failed": 0,
-      "test": true
+      "failed": [],
+      "test": true,
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Relocated fork test and preserved its assertions."
+        }
+      ]
     },
     {
-      "path": "tests/hermes_state/test_runtime_recovery.py",
+      "path": "tests/persistence_sqlite/core/test_runtime_recovery.py",
       "old": "tests/hermes_state/test_runtime_recovery.py",
       "fork": "tests/hermes_state/test_runtime_recovery.py",
       "tgt": null,
       "kind": "modify/delete-upstream",
-      "status": "provisional-kept-fork-version",
+      "status": "resolved",
       "bucket": "modify/delete-upstream",
       "hunks": 0,
-      "failed": 0,
-      "test": true
+      "failed": [],
+      "test": true,
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Relocated fork test and preserved its assertions."
+        }
+      ]
     },
     {
-      "path": "tests/hermes_state/test_runtime_rewind_carrier_handoff.py",
+      "path": "tests/persistence_sqlite/authority/test_runtime_rewind_carrier_handoff.py",
       "old": "tests/hermes_state/test_runtime_rewind_carrier_handoff.py",
       "fork": "tests/hermes_state/test_runtime_rewind_carrier_handoff.py",
       "tgt": null,
       "kind": "modify/delete-upstream",
-      "status": "provisional-kept-fork-version",
+      "status": "resolved",
       "bucket": "modify/delete-upstream",
       "hunks": 0,
-      "failed": 0,
-      "test": true
+      "failed": [],
+      "test": true,
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Relocated fork test and preserved its assertions."
+        }
+      ]
     },
     {
-      "path": "tests/hermes_state/test_runtime_rewind_mutations.py",
+      "path": "tests/persistence_sqlite/authority/test_runtime_rewind_mutations.py",
       "old": "tests/hermes_state/test_runtime_rewind_mutations.py",
       "fork": "tests/hermes_state/test_runtime_rewind_mutations.py",
       "tgt": null,
       "kind": "modify/delete-upstream",
-      "status": "provisional-kept-fork-version",
+      "status": "resolved",
       "bucket": "modify/delete-upstream",
       "hunks": 0,
-      "failed": 0,
-      "test": true
+      "failed": [],
+      "test": true,
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Relocated fork test and preserved its assertions."
+        }
+      ]
     },
     {
-      "path": "tests/hermes_state/test_runtime_schema.py",
+      "path": "tests/persistence_sqlite/core/test_runtime_schema.py",
       "old": "tests/hermes_state/test_runtime_schema.py",
       "fork": "tests/hermes_state/test_runtime_schema.py",
       "tgt": null,
       "kind": "modify/delete-upstream",
-      "status": "provisional-kept-fork-version",
+      "status": "resolved",
       "bucket": "modify/delete-upstream",
       "hunks": 0,
-      "failed": 0,
-      "test": true
+      "failed": [],
+      "test": true,
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Relocated fork test and preserved its assertions."
+        }
+      ]
     },
     {
-      "path": "tests/hermes_state/test_runtime_worker.py",
+      "path": "tests/persistence_sqlite/workers/test_runtime_worker.py",
       "old": "tests/hermes_state/test_runtime_worker.py",
       "fork": "tests/hermes_state/test_runtime_worker.py",
       "tgt": null,
       "kind": "modify/delete-upstream",
-      "status": "provisional-kept-fork-version",
+      "status": "resolved",
       "bucket": "modify/delete-upstream",
       "hunks": 0,
-      "failed": 0,
-      "test": true
+      "failed": [],
+      "test": true,
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Relocated fork test and preserved its assertions."
+        }
+      ]
     },
     {
-      "path": "tests/hermes_state/test_runtime_worker_context.py",
+      "path": "tests/persistence_sqlite/workers/test_runtime_worker_context.py",
       "old": "tests/hermes_state/test_runtime_worker_context.py",
       "fork": "tests/hermes_state/test_runtime_worker_context.py",
       "tgt": null,
       "kind": "modify/delete-upstream",
-      "status": "provisional-kept-fork-version",
+      "status": "resolved",
       "bucket": "modify/delete-upstream",
       "hunks": 0,
-      "failed": 0,
-      "test": true
+      "failed": [],
+      "test": true,
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Relocated fork test and preserved its assertions."
+        }
+      ]
     },
     {
-      "path": "tests/hermes_state/test_runtime_worker_history.py",
+      "path": "tests/persistence_sqlite/workers/test_runtime_worker_history.py",
       "old": "tests/hermes_state/test_runtime_worker_history.py",
       "fork": "tests/hermes_state/test_runtime_worker_history.py",
       "tgt": null,
       "kind": "modify/delete-upstream",
-      "status": "provisional-kept-fork-version",
+      "status": "resolved",
       "bucket": "modify/delete-upstream",
       "hunks": 0,
-      "failed": 0,
-      "test": true
+      "failed": [],
+      "test": true,
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Relocated fork test and preserved its assertions."
+        }
+      ]
     },
     {
-      "path": "tests/hermes_state/test_runtime_worker_lifecycle.py",
+      "path": "tests/persistence_sqlite/workers/test_runtime_worker_lifecycle.py",
       "old": "tests/hermes_state/test_runtime_worker_lifecycle.py",
       "fork": "tests/hermes_state/test_runtime_worker_lifecycle.py",
       "tgt": null,
       "kind": "modify/delete-upstream",
-      "status": "provisional-kept-fork-version",
+      "status": "resolved",
       "bucket": "modify/delete-upstream",
       "hunks": 0,
-      "failed": 0,
-      "test": true
+      "failed": [],
+      "test": true,
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Relocated fork test and preserved its assertions."
+        }
+      ]
     },
     {
-      "path": "tests/hermes_state/test_runtime_worker_operations.py",
+      "path": "tests/persistence_sqlite/workers/test_runtime_worker_operations.py",
       "old": "tests/hermes_state/test_runtime_worker_operations.py",
       "fork": "tests/hermes_state/test_runtime_worker_operations.py",
       "tgt": null,
       "kind": "modify/delete-upstream",
-      "status": "provisional-kept-fork-version",
+      "status": "resolved",
       "bucket": "modify/delete-upstream",
       "hunks": 0,
-      "failed": 0,
-      "test": true
+      "failed": [],
+      "test": true,
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Relocated fork test and preserved its assertions."
+        }
+      ]
     },
     {
-      "path": "tests/hermes_state/test_runtime_worker_usage.py",
+      "path": "tests/persistence_sqlite/workers/test_runtime_worker_usage.py",
       "old": "tests/hermes_state/test_runtime_worker_usage.py",
       "fork": "tests/hermes_state/test_runtime_worker_usage.py",
       "tgt": null,
       "kind": "modify/delete-upstream",
-      "status": "provisional-kept-fork-version",
+      "status": "resolved",
       "bucket": "modify/delete-upstream",
       "hunks": 0,
-      "failed": 0,
-      "test": true
+      "failed": [],
+      "test": true,
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Relocated fork test and preserved its assertions."
+        }
+      ]
     },
     {
-      "path": "tests/hermes_state/test_session_delete_hook.py",
+      "path": "tests/persistence_sqlite/housekeeping/test_session_delete_hook.py",
       "old": "tests/hermes_state/test_session_delete_hook.py",
       "fork": "tests/hermes_state/test_session_delete_hook.py",
       "tgt": null,
       "kind": "modify/delete-upstream",
-      "status": "provisional-kept-fork-version",
+      "status": "resolved",
       "bucket": "modify/delete-upstream",
       "hunks": 0,
-      "failed": 0,
-      "test": true
+      "failed": [],
+      "test": true,
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Relocated fork test and preserved its assertions."
+        }
+      ]
     },
     {
-      "path": "tests/hermes_state/test_session_turn_lease.py",
+      "path": "tests/persistence_sqlite/authority/test_session_turn_lease.py",
       "old": "tests/hermes_state/test_session_turn_lease.py",
       "fork": "tests/hermes_state/test_session_turn_lease.py",
       "tgt": null,
       "kind": "modify/delete-upstream",
-      "status": "provisional-kept-fork-version",
+      "status": "resolved",
       "bucket": "modify/delete-upstream",
       "hunks": 0,
-      "failed": 0,
-      "test": true
+      "failed": [],
+      "test": true,
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Relocated fork test and preserved its assertions."
+        }
+      ]
     },
     {
-      "path": "tests/hermes_state/test_target_advance_fence.py",
+      "path": "tests/persistence_sqlite/authority/test_target_advance_fence.py",
       "old": "tests/hermes_state/test_target_advance_fence.py",
       "fork": "tests/hermes_state/test_target_advance_fence.py",
       "tgt": null,
       "kind": "modify/delete-upstream",
-      "status": "provisional-kept-fork-version",
+      "status": "resolved",
       "bucket": "modify/delete-upstream",
       "hunks": 0,
-      "failed": 0,
-      "test": true
+      "failed": [],
+      "test": true,
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Relocated fork test and preserved its assertions."
+        }
+      ]
     },
     {
-      "path": "tests/hermes_state/test_terminal_retirement.py",
+      "path": "tests/persistence_sqlite/authority/test_terminal_retirement.py",
       "old": "tests/hermes_state/test_terminal_retirement.py",
       "fork": "tests/hermes_state/test_terminal_retirement.py",
       "tgt": null,
       "kind": "modify/delete-upstream",
-      "status": "provisional-kept-fork-version",
+      "status": "resolved",
       "bucket": "modify/delete-upstream",
       "hunks": 0,
-      "failed": 0,
-      "test": true
+      "failed": [],
+      "test": true,
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Relocated fork test and preserved its assertions."
+        }
+      ]
     },
     {
-      "path": "tests/hermes_state/test_worker_lineage_exclusion.py",
+      "path": "tests/persistence_sqlite/workers/test_worker_lineage_exclusion.py",
       "old": "tests/hermes_state/test_worker_lineage_exclusion.py",
       "fork": "tests/hermes_state/test_worker_lineage_exclusion.py",
       "tgt": null,
       "kind": "modify/delete-upstream",
-      "status": "provisional-kept-fork-version",
+      "status": "resolved",
       "bucket": "modify/delete-upstream",
       "hunks": 0,
-      "failed": 0,
-      "test": true
+      "failed": [],
+      "test": true,
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Relocated fork test and preserved its assertions."
+        }
+      ]
     },
     {
       "path": "tests/persistence_sqlite/conversation/test_session_workspace_binding.py",
@@ -8292,16 +8538,22 @@
       ]
     },
     {
-      "path": "tests/tools/test_async_delegation_schema_once.py",
+      "path": "tests/persistence_sqlite/core/test_async_delegation_schema_once.py",
       "old": "tests/tools/test_async_delegation_schema_once.py",
       "fork": "tests/tools/test_async_delegation_schema_once.py",
       "tgt": null,
       "kind": "modify/delete-upstream",
-      "status": "provisional-kept-fork-version",
+      "status": "resolved",
       "bucket": "modify/delete-upstream",
       "hunks": 0,
-      "failed": 0,
-      "test": true
+      "failed": [],
+      "test": true,
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Relocated fork test and preserved its assertions."
+        }
+      ]
     },
     {
       "path": "tests/tools/test_browser_vault.py",

@@ -298,3 +298,26 @@ def test_pending_and_idle_probes_do_not_scan_finished_history(db, monkeypatch):
         # A scan of 40k finished rows is hundreds of thousands of VM steps; a bounded probe is a few.
         assert len(ticks) < 20, f'{name} scanned finished history ({len(ticks)}k VM steps)'
     db._conn.set_progress_handler(None, 0)
+
+# Fork cases relocated from tests/hermes_state/test_ledger_delete_consistency.py.
+def test_startup_repair_latches_after_a_refusal_and_warns_once(monkeypatch, caplog, tmp_path):
+    import cli
+    import hermes_cli.config
+    import hermes_constants
+
+    monkeypatch.setattr(hermes_cli.config, 'load_config', lambda: {'sessions': {'auto_prune': False}})
+    monkeypatch.setattr(hermes_constants, 'get_hermes_home', lambda: tmp_path)
+    meta = {}
+    session_db = MagicMock()
+    session_db.get_meta.side_effect = meta.get
+    session_db.set_meta.side_effect = meta.__setitem__
+    session_db.prune_empty_ghost_sessions.side_effect = rt.RuntimeStoreError('session_busy')
+    session_db.finalize_orphaned_compression_sessions.return_value = 0
+
+    with caplog.at_level(logging.DEBUG, logger='cli'):
+        cli._run_state_db_auto_maintenance(session_db)
+        cli._run_state_db_auto_maintenance(session_db)
+    refusals = [r for r in caplog.records if 'Ghost session prune skipped' in r.getMessage()]
+    assert [r.levelno for r in refusals] == [logging.WARNING], 'refusal logged once, at warning'
+    assert session_db.prune_empty_ghost_sessions.call_count == 1, 'latched after the refusal'
+    assert meta.get('ghost_session_prune_v1')

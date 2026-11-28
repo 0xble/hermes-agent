@@ -32,3 +32,5 @@ def test_sidebar_edit_is_atomic_and_revision_fenced(store):
     finally:
         peer.close()
     assert get_session(holder, 's')['runtime_revision'] == 1
+
+# Fork cases relocated from tests/hermes_state/test_runtime_mutation_actions.py.

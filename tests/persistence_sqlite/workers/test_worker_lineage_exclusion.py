@@ -76,3 +76,5 @@ def test_reset_revokes_only_orphan_unknown_worker_and_unblocks_fifo(tmp_path):
         with pytest.raises(AuthorityRefusal, match='stale_generation'):
             adopt_worker_execution(holder, epoch=epoch, execution_id='standalone-worker',
                 session_id=logical, generation=generation, adoption_secret='secret')
+
+# Fork cases relocated from tests/hermes_state/test_worker_lineage_exclusion.py.

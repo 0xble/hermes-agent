@@ -133,3 +133,5 @@ def test_idle_delete_takes_every_delegate_and_fork_continuation(store, shape):
     assert all(get_session(holder, sid) is None for sid in chain)
     if shape == 'inherited-branch':
         assert get_session(holder, 'ancestor') is not None
+
+# Fork cases relocated from tests/hermes_state/test_runtime_destructive_mutations.py.

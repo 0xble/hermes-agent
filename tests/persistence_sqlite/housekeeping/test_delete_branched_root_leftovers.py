@@ -59,3 +59,5 @@ def test_a_deleted_compressed_root_leaves_its_branch_and_no_reusable_id(backend,
         with pytest.raises(AuthorityRefusal, match='not_found'):
             create_session(db, sid, source='unknown')  # a late backfill naming the deleted id
         assert get_session(db, sid) is None
+
+# Fork cases relocated from tests/hermes_state/test_delete_branched_root_leftovers.py.

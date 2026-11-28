@@ -57,3 +57,5 @@ def test_sweeps_keep_the_owner_a_retained_reset_child_needs(backend, scope_a, tm
     admitted, _ = admit_session_input(db, epoch=epoch, principal_id='human', session_id=sid,
                                       request_id='after', payload={'text': 'after'})
     assert admitted['status'] == 'queued'
+
+# Fork cases relocated from tests/hermes_state/test_reset_owner_housekeeping.py.

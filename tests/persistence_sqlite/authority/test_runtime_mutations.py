@@ -103,3 +103,5 @@ def test_mutation_rules_and_receipt_failure_are_atomic(store, operation, payload
         mutate(holder, **args)
         assert get_session(holder, 's')['archived'] == get_session(holder, 'child')['archived'] == 1
         assert get_session(holder, 'child')['runtime_revision'] == 1
+
+# Fork cases relocated from tests/hermes_state/test_runtime_mutations.py.

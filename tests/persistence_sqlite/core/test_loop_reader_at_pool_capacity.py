@@ -137,4 +137,3 @@ def test_failed_loop_reader_open_backs_off(db, monkeypatch, on_loop):
     assert checkout_loop_reader(db) is None
     assert checkout_loop_reader(db) is None
     assert len(opens) == 1
-

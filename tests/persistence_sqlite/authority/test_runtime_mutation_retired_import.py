@@ -19,3 +19,5 @@ def test_import_cannot_reuse_a_deleted_receipt_identity(store):
     assert get_session(holder, 's') is None and get_session(holder, 'new') is None
     assert mutate_runtime_session(holder, epoch=epoch, principal_id='human', session_id='s',
         request_id='delete', expected_revision=0, expected_generation=0, operation='delete', payload={})[0] == deleted
+
+# Fork cases relocated from tests/hermes_state/test_runtime_mutation_retired_import.py.

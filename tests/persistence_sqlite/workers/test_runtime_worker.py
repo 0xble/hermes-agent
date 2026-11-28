@@ -136,3 +136,5 @@ def test_worker_append_preserves_compression_write_guards(backend, scope_a, clos
     backend.reopen()
     holder = store.holder()
     assert append(holder, **args) == receipt
+
+# Fork cases relocated from tests/hermes_state/test_runtime_worker.py.

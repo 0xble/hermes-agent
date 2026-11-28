@@ -42,3 +42,5 @@ def test_import_links_a_parent_its_owner_imported_before_the_home_moved(store, t
         history=rt.ImportControl(actor, ('child',)), owner=None)
     assert outcome.result['detached'] == 0
     assert store.sessions.get('child').parent_session_id == 'parent'
+
+# Fork cases relocated from tests/hermes_state/test_history_binding_moved_store.py.

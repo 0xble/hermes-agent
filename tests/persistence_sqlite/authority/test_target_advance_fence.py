@@ -70,3 +70,5 @@ def test_target_advance_allows_queued_follower_and_refuses_started_head(store, t
     settle_session_input(holder, epoch=epoch, admission_id=head['admission_id'],
                          generation=head['generation'], outcome='completed')
     assert [r['request_id'] for r in list_session_admissions(holder, session_id=sid)] == ['follower']
+
+# Fork cases relocated from tests/hermes_state/test_target_advance_fence.py.

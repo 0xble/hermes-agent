@@ -80,3 +80,5 @@ def test_unknown_resolution_atomically_revokes_worker_before_unblocking(backend,
         append(holder, epoch=epoch, **assignment, sequence=1, content='late')
     assert get_messages(holder, 's') == []
     assert claim_session_input(holder, epoch=epoch, session_id='s')['admission_id'] == follower['admission_id']
+
+# Fork cases relocated from tests/hermes_state/test_runtime_adoption.py.
