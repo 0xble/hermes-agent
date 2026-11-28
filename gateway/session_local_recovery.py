@@ -508,6 +508,8 @@ _BOOT_RECEIPTS_SQL = (
     "OR EXISTS (SELECT 1 FROM session_admissions a WHERE a.target_session_id = substr(m.key, ?) "
     "AND a.status IN ('queued','started','unknown')) "
     "OR EXISTS (SELECT 1 FROM state_meta c WHERE c.key = ? || substr(m.key, ?)))")
+# Keys are only ever written as POLICY_PREFIX + id, so the literal GLOB returns what the old LIKE did.
+_BOOT_RECEIPTS_SQL_UNFORCED = _BOOT_RECEIPTS_SQL.replace(f' INDEXED BY {_BOOT_RECEIPTS_INDEX}', '')
 
 
 async def restore_completion_route(runner, session_key):
@@ -574,10 +576,11 @@ def local_receipt_ids(authority):
         try:
             rows = conn.execute(_BOOT_RECEIPTS_SQL, params).fetchall()
         except sqlite3.OperationalError as exc:
-            # Stores created before the index still answer correctly, only slower.
+            # Stores created before the index still answer correctly, only slower. Same error match
+            # as hermes_state_local's moved-receipt scan: SQLite's 'no such index' / 'no query solution'.
             if _BOOT_RECEIPTS_INDEX not in str(exc) and 'no query solution' not in str(exc):
                 raise
-            rows = conn.execute(_BOOT_RECEIPTS_SQL.replace(f' INDEXED BY {_BOOT_RECEIPTS_INDEX}', ''), params).fetchall()
+            rows = conn.execute(_BOOT_RECEIPTS_SQL_UNFORCED, params).fetchall()
     return [row[0][len(POLICY_PREFIX):] for row in rows]
 
 
