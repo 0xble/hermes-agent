@@ -65,3 +65,38 @@ async def test_db_call_runs_off_event_loop():
     assert sink["thread"] != loop_thread, (
         "DB call still on event loop thread — #5 NOT fixed (to_thread not applied)"
     )
+
+
+@pytest.mark.asyncio
+async def test_persistent_lock_read_error_holds_only_for_the_lease_window(monkeypatch, caplog):
+    """An unreadable lock state is treated as held, but only for the compression lease TTL.
+
+    A real compressor refreshes its lease or loses it within that window. Holding past it turned
+    a persistent state.db read error into a silent stall (the ingress wait polls this at 10 Hz
+    with no bound), with one warning per poll. Past the window the session proceeds, logging once.
+    """
+    import logging
+    import sqlite3
+    from types import SimpleNamespace
+
+    clock = SimpleNamespace(now=1000.0)
+    monkeypatch.setattr("gateway.run_busy.time", SimpleNamespace(monotonic=lambda: clock.now))
+    runner = _make_runner(holder_value=None)
+    runner._session_db._db.get_compression_lock_holder = MagicMock(
+        side_effect=sqlite3.OperationalError("disk I/O error"))
+
+    with caplog.at_level(logging.WARNING, logger="gateway.run"):
+        assert await runner._session_has_compression_in_flight("k") is True
+        clock.now += 60
+        assert await runner._session_has_compression_in_flight("k") is True
+        clock.now += 300
+        assert await runner._session_has_compression_in_flight("k") is False
+        assert await runner._session_has_compression_in_flight("k") is False
+    assert len([r for r in caplog.records if "Compression in-flight check" in r.getMessage()]) == 2
+
+    # A successful read ends the episode, so a later error is fail-closed again.
+    runner._session_db._db.get_compression_lock_holder = MagicMock(return_value=None)
+    assert await runner._session_has_compression_in_flight("k") is False
+    runner._session_db._db.get_compression_lock_holder = MagicMock(
+        side_effect=sqlite3.OperationalError("database is locked"))
+    assert await runner._session_has_compression_in_flight("k") is True
