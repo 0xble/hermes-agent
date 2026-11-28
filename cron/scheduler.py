@@ -2702,7 +2702,7 @@ def run_job(
         if _session_db and not _worker_teardown_deferred:
             if agent is None:
                 from cron.scheduler_unused_session import release_unused_session
-                release_unused_session(_session_db, job_id, owner_execution and _cron_session_id,
+                release_unused_session(_session_db, job_id, _cron_session_id if owner_execution else None,
                                        _run_cron_cleanup_with_timeout)
             else:
                 # Finalization is best-effort bookkeeping: it must never replace the run's
