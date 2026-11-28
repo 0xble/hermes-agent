@@ -1,6 +1,8 @@
 """A chained Responses turn replays the earlier turn's user row as the model saw it, including
 its ``api_content`` (memory prefetch, plugin context), not a synthetic row rebuilt from the raw
 request text."""
+import asyncio
+
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
@@ -25,13 +27,27 @@ async def test_previous_response_chain_keeps_turn_user_api_content(api, owner, s
     owner.runner._handle_message = handle
     app = web.Application()
     app.router.add_post('/v1/responses', api._handle_responses)
-    async with TestClient(TestServer(app)) as client:
-        first = await client.post('/v1/responses', json={'input': 'first'})
-        rid = (await first.json())['id']
-        second = await client.post('/v1/responses', json={
-            'input': 'second', 'previous_response_id': rid, 'stream': stream})
-        assert second.status == 200, await second.text()
-        await second.text()
+    stage = "starting the test client"
+    timeout_guard = None
+    try:
+        async with asyncio.timeout(15) as timeout_guard:
+            async with TestClient(TestServer(app)) as client:
+                stage = "the first Responses POST"
+                first = await client.post('/v1/responses', json={'input': 'first'})
+                stage = "the first Responses body"
+                rid = (await first.json())['id']
+                stage = "the chained Responses POST"
+                second = await client.post('/v1/responses', json={
+                    'input': 'second', 'previous_response_id': rid, 'stream': stream})
+                stage = "the chained Responses body"
+                body = await second.text()
+                assert second.status == 200, body
+    except TimeoutError:
+        if timeout_guard is None or not timeout_guard.expired():
+            raise
+        pytest.fail(
+            f"Responses {'SSE' if stream else 'JSON'} chain timed out after 15 seconds while awaiting {stage}",
+        )
     users = [m for m in seen[1] if m['role'] == 'user']
     assert users[0]['content'] == 'first'
     assert users[0].get('api_content', '').endswith('ALPHA</user_memory>'), seen[1]
