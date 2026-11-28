@@ -1014,30 +1014,6 @@
         {
           "type": "ported",
           "note": "ported all rejected ledger hunks from origin/main; retained the target persistence boundary by using the shared state.db ledger implementation"
-        },
-        {
-          "type": "ported",
-          "note": "ported all rejected ledger hunks from origin/main; retained the target persistence boundary by using the shared state.db ledger implementation"
-        },
-        {
-          "type": "ported",
-          "note": "ported all rejected ledger hunks from origin/main; retained the target persistence boundary by using the shared state.db ledger implementation"
-        },
-        {
-          "type": "ported",
-          "note": "ported all rejected ledger hunks from origin/main; retained the target persistence boundary by using the shared state.db ledger implementation"
-        },
-        {
-          "type": "ported",
-          "note": "ported all rejected ledger hunks from origin/main; retained the target persistence boundary by using the shared state.db ledger implementation"
-        },
-        {
-          "type": "ported",
-          "note": "ported all rejected ledger hunks from origin/main; retained the target persistence boundary by using the shared state.db ledger implementation"
-        },
-        {
-          "type": "ported",
-          "note": "ported all rejected ledger hunks from origin/main; retained the target persistence boundary by using the shared state.db ledger implementation"
         }
       ]
     },
@@ -1757,10 +1733,6 @@
         {
           "type": "ported",
           "note": "ported all rejected local-recovery hunks from origin/main, including async restore, blocking completion-route restore, and reader-side handoff candidate scan"
-        },
-        {
-          "type": "ported",
-          "note": "ported all rejected local-recovery hunks from origin/main, including async restore, blocking completion-route restore, and reader-side handoff candidate scan"
         }
       ]
     },
@@ -1778,34 +1750,6 @@
       "status": "resolved",
       "test": false,
       "hunks_resolution": [
-        {
-          "type": "ported",
-          "note": "ported rejected persistence hunks; retained the target storage-interface refactor and its routing-index reconciliation helper while preserving live-system guard behavior"
-        },
-        {
-          "type": "ported",
-          "note": "ported rejected persistence hunks; retained the target storage-interface refactor and its routing-index reconciliation helper while preserving live-system guard behavior"
-        },
-        {
-          "type": "ported",
-          "note": "ported rejected persistence hunks; retained the target storage-interface refactor and its routing-index reconciliation helper while preserving live-system guard behavior"
-        },
-        {
-          "type": "ported",
-          "note": "ported rejected persistence hunks; retained the target storage-interface refactor and its routing-index reconciliation helper while preserving live-system guard behavior"
-        },
-        {
-          "type": "ported",
-          "note": "ported rejected persistence hunks; retained the target storage-interface refactor and its routing-index reconciliation helper while preserving live-system guard behavior"
-        },
-        {
-          "type": "ported",
-          "note": "ported rejected persistence hunks; retained the target storage-interface refactor and its routing-index reconciliation helper while preserving live-system guard behavior"
-        },
-        {
-          "type": "ported",
-          "note": "ported rejected persistence hunks; retained the target storage-interface refactor and its routing-index reconciliation helper while preserving live-system guard behavior"
-        },
         {
           "type": "ported",
           "note": "ported rejected persistence hunks; retained the target storage-interface refactor and its routing-index reconciliation helper while preserving live-system guard behavior"
@@ -5232,14 +5176,6 @@
       "status": "resolved",
       "test": true,
       "hunks_resolution": [
-        {
-          "resolution": "already-applied",
-          "note": "Fork behavior is already present in the current target's persistence-fixture test migration and interruption assertions."
-        },
-        {
-          "resolution": "already-applied",
-          "note": "Fork behavior is already present in the current target's persistence-fixture test migration and interruption assertions."
-        },
         {
           "resolution": "already-applied",
           "note": "Fork behavior is already present in the current target's persistence-fixture test migration and interruption assertions."
@@ -8779,22 +8715,6 @@
         {
           "resolution": "ported",
           "note": "Added session-link shaping for non-Desktop surfaces."
-        },
-        {
-          "resolution": "already-applied",
-          "note": "Current target already has the persistence reader entrypoint and lifecycle; no stale SessionDB opener was applied."
-        },
-        {
-          "resolution": "already-applied",
-          "note": "Current target already has the persistence reader entrypoint and lifecycle; no stale SessionDB opener was applied."
-        },
-        {
-          "resolution": "already-applied",
-          "note": "Current target already has the persistence reader entrypoint and lifecycle; no stale SessionDB opener was applied."
-        },
-        {
-          "resolution": "already-applied",
-          "note": "Current target already has the persistence reader entrypoint and lifecycle; no stale SessionDB opener was applied."
         },
         {
           "resolution": "already-applied",
