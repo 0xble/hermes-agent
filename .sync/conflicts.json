@@ -1212,8 +1212,58 @@
       "failed": 12,
       "fuzzed": 0,
       "bucket": ">5 failed",
-      "status": "partial-rejects",
-      "test": false
+      "status": "resolved",
+      "test": false,
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "All 12 rejected fork hunks ported; the fork authority delta was replayed with a three-way apply against upstream v0.23.5 and applied cleanly."
+        },
+        {
+          "type": "ported",
+          "note": "All 12 rejected fork hunks ported; the fork authority delta was replayed with a three-way apply against upstream v0.23.5 and applied cleanly."
+        },
+        {
+          "type": "ported",
+          "note": "All 12 rejected fork hunks ported; the fork authority delta was replayed with a three-way apply against upstream v0.23.5 and applied cleanly."
+        },
+        {
+          "type": "ported",
+          "note": "All 12 rejected fork hunks ported; the fork authority delta was replayed with a three-way apply against upstream v0.23.5 and applied cleanly."
+        },
+        {
+          "type": "ported",
+          "note": "All 12 rejected fork hunks ported; the fork authority delta was replayed with a three-way apply against upstream v0.23.5 and applied cleanly."
+        },
+        {
+          "type": "ported",
+          "note": "All 12 rejected fork hunks ported; the fork authority delta was replayed with a three-way apply against upstream v0.23.5 and applied cleanly."
+        },
+        {
+          "type": "ported",
+          "note": "All 12 rejected fork hunks ported; the fork authority delta was replayed with a three-way apply against upstream v0.23.5 and applied cleanly."
+        },
+        {
+          "type": "ported",
+          "note": "All 12 rejected fork hunks ported; the fork authority delta was replayed with a three-way apply against upstream v0.23.5 and applied cleanly."
+        },
+        {
+          "type": "ported",
+          "note": "All 12 rejected fork hunks ported; the fork authority delta was replayed with a three-way apply against upstream v0.23.5 and applied cleanly."
+        },
+        {
+          "type": "ported",
+          "note": "All 12 rejected fork hunks ported; the fork authority delta was replayed with a three-way apply against upstream v0.23.5 and applied cleanly."
+        },
+        {
+          "type": "ported",
+          "note": "All 12 rejected fork hunks ported; the fork authority delta was replayed with a three-way apply against upstream v0.23.5 and applied cleanly."
+        },
+        {
+          "type": "ported",
+          "note": "All 12 rejected fork hunks ported; the fork authority delta was replayed with a three-way apply against upstream v0.23.5 and applied cleanly."
+        }
+      ]
     },
     {
       "path": "gateway/session_automation.py",
@@ -1226,8 +1276,54 @@
       "failed": 11,
       "fuzzed": 0,
       "bucket": ">5 failed",
-      "status": "partial-rejects",
-      "test": false
+      "status": "resolved",
+      "test": false,
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "All 11 rejected fork hunks ported; the fork automation delta was replayed with a three-way apply against upstream v0.23.5 and applied cleanly."
+        },
+        {
+          "type": "ported",
+          "note": "All 11 rejected fork hunks ported; the fork automation delta was replayed with a three-way apply against upstream v0.23.5 and applied cleanly."
+        },
+        {
+          "type": "ported",
+          "note": "All 11 rejected fork hunks ported; the fork automation delta was replayed with a three-way apply against upstream v0.23.5 and applied cleanly."
+        },
+        {
+          "type": "ported",
+          "note": "All 11 rejected fork hunks ported; the fork automation delta was replayed with a three-way apply against upstream v0.23.5 and applied cleanly."
+        },
+        {
+          "type": "ported",
+          "note": "All 11 rejected fork hunks ported; the fork automation delta was replayed with a three-way apply against upstream v0.23.5 and applied cleanly."
+        },
+        {
+          "type": "ported",
+          "note": "All 11 rejected fork hunks ported; the fork automation delta was replayed with a three-way apply against upstream v0.23.5 and applied cleanly."
+        },
+        {
+          "type": "ported",
+          "note": "All 11 rejected fork hunks ported; the fork automation delta was replayed with a three-way apply against upstream v0.23.5 and applied cleanly."
+        },
+        {
+          "type": "ported",
+          "note": "All 11 rejected fork hunks ported; the fork automation delta was replayed with a three-way apply against upstream v0.23.5 and applied cleanly."
+        },
+        {
+          "type": "ported",
+          "note": "All 11 rejected fork hunks ported; the fork automation delta was replayed with a three-way apply against upstream v0.23.5 and applied cleanly."
+        },
+        {
+          "type": "ported",
+          "note": "All 11 rejected fork hunks ported; the fork automation delta was replayed with a three-way apply against upstream v0.23.5 and applied cleanly."
+        },
+        {
+          "type": "ported",
+          "note": "All 11 rejected fork hunks ported; the fork automation delta was replayed with a three-way apply against upstream v0.23.5 and applied cleanly."
+        }
+      ]
     },
     {
       "path": "gateway/session_context.py",
@@ -2019,8 +2115,62 @@
       "failed": 13,
       "fuzzed": 0,
       "bucket": ">5 failed",
-      "status": "partial-rejects",
-      "test": false
+      "status": "resolved",
+      "test": false,
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "All 13 rejected fork hunks ported; the complete fork delta applies cleanly to the upstream v0.23.5 state-common target."
+        },
+        {
+          "type": "ported",
+          "note": "All 13 rejected fork hunks ported; the complete fork delta applies cleanly to the upstream v0.23.5 state-common target."
+        },
+        {
+          "type": "ported",
+          "note": "All 13 rejected fork hunks ported; the complete fork delta applies cleanly to the upstream v0.23.5 state-common target."
+        },
+        {
+          "type": "ported",
+          "note": "All 13 rejected fork hunks ported; the complete fork delta applies cleanly to the upstream v0.23.5 state-common target."
+        },
+        {
+          "type": "ported",
+          "note": "All 13 rejected fork hunks ported; the complete fork delta applies cleanly to the upstream v0.23.5 state-common target."
+        },
+        {
+          "type": "ported",
+          "note": "All 13 rejected fork hunks ported; the complete fork delta applies cleanly to the upstream v0.23.5 state-common target."
+        },
+        {
+          "type": "ported",
+          "note": "All 13 rejected fork hunks ported; the complete fork delta applies cleanly to the upstream v0.23.5 state-common target."
+        },
+        {
+          "type": "ported",
+          "note": "All 13 rejected fork hunks ported; the complete fork delta applies cleanly to the upstream v0.23.5 state-common target."
+        },
+        {
+          "type": "ported",
+          "note": "All 13 rejected fork hunks ported; the complete fork delta applies cleanly to the upstream v0.23.5 state-common target."
+        },
+        {
+          "type": "ported",
+          "note": "All 13 rejected fork hunks ported; the complete fork delta applies cleanly to the upstream v0.23.5 state-common target."
+        },
+        {
+          "type": "ported",
+          "note": "All 13 rejected fork hunks ported; the complete fork delta applies cleanly to the upstream v0.23.5 state-common target."
+        },
+        {
+          "type": "ported",
+          "note": "All 13 rejected fork hunks ported; the complete fork delta applies cleanly to the upstream v0.23.5 state-common target."
+        },
+        {
+          "type": "ported",
+          "note": "All 13 rejected fork hunks ported; the complete fork delta applies cleanly to the upstream v0.23.5 state-common target."
+        }
+      ]
     },
     {
       "path": "hermes_state_compression.py",
