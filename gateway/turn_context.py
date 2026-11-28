@@ -121,6 +121,9 @@ class TurnContext:
     process_baseline: frozenset[str] = field(default_factory=frozenset)
     _interrupt_depth: int = 0
     event_message_id: Optional[str] = None
+    # Turn-start anchor of the typing/status surface. A redirect re-anchors the reply
+    # (event_message_id), but the adapter's refresh loop keeps the surface it started on.
+    status_anchor_id: Optional[str] = None
     # Raw inbound platform id (not the event_message_id reply anchor); stamped on the user turn.
     inbound_message_id: Optional[str] = None
     # Recovery-only dedupe key; never use this as a transport/reply identity.
@@ -182,6 +185,10 @@ class TurnContext:
     native_tool_complete_callback: Optional[Callable] = None
     # Current turn worker, assigned before agent resolution so its completion events can bind the agent.
     _worker: Optional[TurnWorker] = None
+
+    def __post_init__(self) -> None:
+        if self.status_anchor_id is None:
+            self.status_anchor_id = self.event_message_id
 
     def track_cleanup_id(self, message_id: str) -> None:
         """Remember a temporary progress card for end-of-turn deletion, and record it durably."""

@@ -79,11 +79,15 @@ def classify(entry: dict[str, Any], stop_cause: Optional[str]) -> tuple[str, Opt
 _CAS_TRIES = 8
 
 
+
 def _db_path_for(parent_agent: Any = None) -> Any:
     """The profile store the parent's children write their transcripts to (its ``state.db`` path, or the scope of a
-    storage handle), else this scope's profile; None in a managed worker, which owns no ledger."""
+    storage handle), else this scope's profile; None in a managed worker, which owns no ledger, and for a private
+    parent: its helpers leave no durable record."""
     from agent.runtime_session_store import is_worker_process
-    if is_worker_process():
+    from agent.incognito import is_incognito
+    if is_worker_process() or getattr(parent_agent, "incognito", False) is True or is_incognito(
+            getattr(parent_agent, "session_id", None)):
         return None
     from persistence_assembly import Persistence, profile_scope
     db = getattr(parent_agent, "_session_db", None)

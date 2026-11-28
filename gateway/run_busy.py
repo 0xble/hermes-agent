@@ -24,6 +24,7 @@ import time
 from agent.i18n import t
 from gateway.run_busy_approval import approval_input_words
 from agent.session_activity import format_iteration_progress
+from gateway.compression_probe import UnreadableLockEpisodes
 from gateway.config import Platform
 from gateway.platforms.base import EphemeralReply
 from gateway.platforms.event import MessageEvent, MessageType, turn_origin_for_event
@@ -388,13 +389,7 @@ class GatewayBusySessionMixin(GatewayBusyRestartMixin):
         session_store = getattr(self, "session_store", None)
         if not session_key or session_store is None:
             return False
-        def _assume_active(what: str, ident) -> bool:
-            logger.warning(
-                "Compression in-flight check failed while reading %s %s; treating compression as "
-                "active to avoid interrupting a possible parent-session rotation", what, ident, exc_info=True,
-            )
-            return True
-
+        episodes = self.__dict__.setdefault("_compression_probe_episodes", UnreadableLockEpisodes())
         try:
             session_id = await asyncio.to_thread(
                 self._lookup_session_id_under_store_lock, session_store, session_key
@@ -402,12 +397,14 @@ class GatewayBusySessionMixin(GatewayBusyRestartMixin):
         except (AttributeError, TypeError):
             return False
         except Exception:
-            return _assume_active("session", session_key)
+            return episodes.failed(session_key, "session", session_key)
         store = await asyncio.to_thread(lambda: getattr(self, "persistence", None))
         if not session_id or store is None:
+            episodes.read_ok(session_key)
             return False
         try:
             holder = await asyncio.to_thread(store.coordination.get_compression_lock_holder, session_id=str(session_id))
+            episodes.read_ok(session_key)
             # Production returns Optional[str]. Reject non-strings so a MagicMock auto-attr (or any
             # unexpected truthy) cannot look like a held lock and skip hygiene.
             # See #96953.
@@ -415,7 +412,7 @@ class GatewayBusySessionMixin(GatewayBusyRestartMixin):
         except (AttributeError, TypeError):
             return False
         except Exception:
-            return _assume_active("lock holder for session", session_id)
+            return episodes.failed(session_key, "lock holder for session", session_id)
 
     async def _defer_compression_locked_event(
         self, session_key: str, event: MessageEvent, *, prepend: bool = False,

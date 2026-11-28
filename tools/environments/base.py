@@ -598,15 +598,24 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
     def _wrap_command(self, command: str, cwd: str, *, cwd_fallback: bool = False) -> str:
         """Full bash script: source snapshot, cd, run, re-dump env, emit CWD markers.
         ``cwd_fallback`` lets the ``cd`` walk up from a missing *cwd* (see ``execute``)."""
+        from agent.delegation_context import in_process_child_relay_parent_address
+        from agent.incognito import is_incognito
         own, *seed_paths = self._shell_state_paths()
         seeds = [self._quote_shell_path(p) for p in seed_paths]
+        private_scratch = ""
+        if self.uses_host_filesystem:
+            from agent.incognito_private_dir import private_path_for_current_session
+            if (private := private_path_for_current_session()) is not None:
+                private_scratch = self._quote_shell_path(str(private / "cache" / "scratch"))
         return _wrap_command_script(
             command,
             passthrough_names=self._snapshot_excluded_passthrough_names(),
             snapshot_ready=self._snapshot_ready,
-            persist_env=self._persist_env,
+            persist_env=self._persist_env and not is_incognito(),
+            relay_parent_address=in_process_child_relay_parent_address(),
             pipe_marker=self._pipe_marker,
             seed_snaps=seeds,
+            private_scratch=private_scratch,
             cwd_fallback_marker=self._cwd_fallback_marker if cwd_fallback else "",
             **self._secret_dump_args(),
             **self._snapshot_script_kwargs(cwd, own))

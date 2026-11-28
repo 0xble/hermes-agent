@@ -293,9 +293,11 @@ def _passthrough_save_restore(names: Iterable[str]) -> tuple[list[str], list[str
 def _wrap_command_script(
     command: str, *, quoted_cwd: str, quoted_snap: str, snap_tmp_template: str,
     passthrough_names: Iterable[str], snapshot_ready: bool, cwd_marker: str,
+    relay_parent_address: str = "",
     pipe_marker: str = "", persist_env: bool = True, seed_snaps: Iterable[str] = (),
     cwd_fallback_marker: str = "", secret_fd: str = "", secret_names: Iterable[str] = (),
-    secret_gen: str = "", secret_src: str = "", secret_restore: str = "") -> str:
+    secret_gen: str = "", secret_src: str = "", secret_restore: str = "",
+    private_scratch: str = "") -> str:
     """Per-command bash script: source snapshot, cd, run, re-dump env, emit CWD marker.
     ``persist_env=False`` skips the re-dump, so every command starts from the login-time
     snapshot and exports from one command never reach the next (the CWD marker still runs).
@@ -327,6 +329,15 @@ def _wrap_command_script(
     elif snapshot_ready:
         parts.append(f"source {quoted_snap} >/dev/null 2>&1 || true")
     parts += restore
+    if relay_parent_address:
+        parts.append(relay_parent_export_line(relay_parent_address))
+    if private_scratch:
+        # The sourced snapshot carries the public TMPDIR; a private turn re-asserts its own
+        # (*private_scratch* is the shell-quoted interval scratch directory) after it.
+        parts.append(
+            f"mkdir -p -- {private_scratch} || exit 126\n"
+            f"export TMPDIR={private_scratch} TMP={private_scratch} "
+            f"TEMP={private_scratch} HERMES_SCRATCH_DIR={private_scratch}")
     run = _eval_capturing_pipestatus(escaped) if capture else f"eval '{escaped}'"
     parts += [
         'export AI_AGENT="${AI_AGENT:-hermes-agent}" HERMES_AGENT="${HERMES_AGENT:-true}"',
@@ -349,6 +360,11 @@ def _wrap_command_script(
         parts.append(_pipe_marker_printf(pipe_marker))
     parts += [_cwd_marker_printf(cwd_marker), "exit $__hermes_ec"]
     return "\n".join(parts)
+
+
+def relay_parent_export_line(address: str) -> str:
+    """Shell line exporting a delegated child's parent relay address (relay refuses sends to it)."""
+    return f"export RELAY_PARENT_ADDRESS={shlex.quote(address)}"
 
 
 def _split_cwd_marker(output: str, marker: str) -> tuple[str | None, str] | None:
