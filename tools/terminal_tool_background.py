@@ -151,19 +151,26 @@ def _stamp_gateway_routing(proc_session, get_session_env, *, parent_session_id="
         return
     proc_session.watcher_platform = platform
     for attr, var in _ROUTING_FIELDS:
-        setattr(proc_session, attr, get_session_env(var, ""))
+        value = parent_session_id if attr == "parent_session_id" and parent_session_id else get_session_env(var, "")
+        setattr(proc_session, attr, value)
 
 
 def _spawn(process_registry, *, env, env_type, command, cwd, effective_task_id, task_id,
-           session_key, effective_pty, persist_on_release: bool = False, allow_cwd_fallback: bool = False):
+           session_key, effective_pty, persist_on_release: bool = False,
+           survive_restart: bool = False):
     common = dict(command=command, cwd=cwd, task_id=effective_task_id,
                   owner_task_id=task_id or effective_task_id, session_key=session_key,
                   persist_on_release=persist_on_release)
     if env_type == "local":
         return process_registry.spawn_local(
             env_vars=env.env if hasattr(env, 'env') else None, use_pty=effective_pty,
+            survive_restart=survive_restart,
             restore_login_path=True, **common)
-    return process_registry.spawn_via_env(env=env, allow_cwd_fallback=allow_cwd_fallback, **common)
+    from tools.process_registry_ssh import SSHLaunchUncertain
+    try:
+        return process_registry.spawn_via_env(env=env, **common)
+    except SSHLaunchUncertain as exc:
+        return exc.session  # Reconcile this handle, never launch the command again.
 
 
 def _apply_async_support(proc_session, result_data, notify_on_complete, watch_patterns):
@@ -331,31 +338,24 @@ def spawn_background_process(
             process_registry, env=env, env_type=env_type, command=command, cwd=effective_cwd,
             effective_task_id=effective_task_id, task_id=task_id, session_key=session_key,
             effective_pty=effective_pty, persist_on_release=persist_on_release,
-            allow_cwd_fallback=not workdir,  # a named workdir is refused, never swapped for a parent
+            survive_restart=survive_restart,
         )
         result_data = {"output": "Background process started", "session_id": proc_session.id,
                        "pid": proc_session.pid, "exit_code": 0, "error": None}
         if persist_on_release:
             result_data["persist_on_release"] = True
-        if effective_cwd:
-            from tools.environments.local import _msys_to_windows_path
-            from tools.terminal_tool_result import _cwd_fallback_note
-            # spawn_local resolves a dead cwd itself; spawn_via_env records where the sandbox fell back.
-            used = getattr(proc_session, "cwd", None)
-            if used and used not in (effective_cwd, _msys_to_windows_path(effective_cwd)):
-                result_data["cwd_fallback"] = _cwd_fallback_note({"requested": effective_cwd, "used": used})
+        if survive_restart:
+            result_data["survive_restart"] = True
+        if env_type == "local" and effective_cwd:
+            _annotate_local_cwd_fallback(proc_session, result_data, effective_cwd)
         if approval_note:
             result_data["approval"] = approval_note
         if pty_disabled_reason:
             result_data["pty_note"] = pty_disabled_reason
-        if auto_backgrounded:
-            result_data["auto_backgrounded"] = _AUTO_BACKGROUND_NOTE
-        elif not notify_on_complete and not watch_patterns:
-            result_data["hint"] = _SILENT_BACKGROUND_HINT
-        if command and _looks_like_homebrew_ci_poller(command):
-            existing = result_data.get("hint", "")
-            result_data["hint"] = (existing + "\n\n" + _HOMEBREW_CI_POLLER_HINT if existing
-                                   else _HOMEBREW_CI_POLLER_HINT)
+        _annotate_launch_hint(
+            result_data, command, auto_backgrounded=auto_backgrounded,
+            notify_on_complete=notify_on_complete, watch_patterns=watch_patterns,
+        )
 
         notify_on_complete, watch_patterns = _apply_async_support(
             proc_session, result_data, notify_on_complete, watch_patterns)

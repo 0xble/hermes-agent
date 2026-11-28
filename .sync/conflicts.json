@@ -534,8 +534,9 @@
       "failed": 1,
       "fuzzed": 0,
       "bucket": "1-2 failed",
-      "status": "partial-rejects",
-      "test": false
+      "status": "resolved",
+      "test": false,
+      "hunks_resolution": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
     },
     {
       "path": "agent/memory_manager.py",
@@ -601,8 +602,9 @@
       "failed": 1,
       "fuzzed": 0,
       "bucket": "1-2 failed",
-      "status": "partial-rejects",
-      "test": false
+      "status": "resolved",
+      "test": false,
+      "hunks_resolution": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
     },
     {
       "path": "agent/status_output.py",
@@ -668,8 +670,9 @@
       "failed": 1,
       "fuzzed": 0,
       "bucket": "1-2 failed",
-      "status": "partial-rejects",
-      "test": false
+      "status": "resolved",
+      "test": false,
+      "hunks_resolution": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
     },
     {
       "path": "agent/turn_finalizer.py",
@@ -739,8 +742,9 @@
       "failed": 1,
       "fuzzed": 0,
       "bucket": "1-2 failed",
-      "status": "partial-rejects",
-      "test": false
+      "status": "resolved",
+      "test": false,
+      "hunks_resolution": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
     },
     {
       "path": "apps/shared/src/gateway-contract.generated.ts",
@@ -792,8 +796,9 @@
       "failed": 2,
       "fuzzed": 0,
       "bucket": "1-2 failed",
-      "status": "partial-rejects",
-      "test": false
+      "status": "resolved",
+      "test": false,
+      "hunks_resolution": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
     },
     {
       "path": "contributors/emails/ghgoodreau@protonmail.com",
@@ -1594,8 +1599,9 @@
       "failed": 1,
       "fuzzed": 0,
       "bucket": "1-2 failed",
-      "status": "partial-rejects",
-      "test": false
+      "status": "resolved",
+      "test": false,
+      "hunks_resolution": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
     },
     {
       "path": "hermes_cli/gateway.py",
@@ -1764,8 +1770,9 @@
       "failed": 1,
       "fuzzed": 0,
       "bucket": "1-2 failed",
-      "status": "partial-rejects",
-      "test": false
+      "status": "resolved",
+      "test": false,
+      "hunks_resolution": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
     },
     {
       "path": "hermes_cli/runtime_state.py",
@@ -1865,8 +1872,9 @@
       "failed": 1,
       "fuzzed": 0,
       "bucket": "1-2 failed",
-      "status": "partial-rejects",
-      "test": false
+      "status": "resolved",
+      "test": false,
+      "hunks_resolution": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
     },
     {
       "path": "hermes_cli/web_routers/models.py",
@@ -2264,8 +2272,9 @@
       "failed": 2,
       "fuzzed": 0,
       "bucket": "1-2 failed",
-      "status": "partial-rejects",
-      "test": false
+      "status": "resolved",
+      "test": false,
+      "hunks_resolution": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
     },
     {
       "path": "persistence/sqlite/admin/profile_repair.py",
@@ -2673,8 +2682,9 @@
       "failed": 1,
       "fuzzed": 0,
       "bucket": "1-2 failed",
-      "status": "partial-rejects",
-      "test": true
+      "status": "resolved",
+      "test": true,
+      "hunks_resolution": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
     },
     {
       "path": "tests/agent/test_plugin_prompt_sections.py",
@@ -2731,8 +2741,9 @@
       "failed": 1,
       "fuzzed": 0,
       "bucket": "1-2 failed",
-      "status": "partial-rejects",
-      "test": true
+      "status": "resolved",
+      "test": true,
+      "hunks_resolution": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
     },
     {
       "path": "tests/agent/test_runtime_session_store.py",
@@ -2803,8 +2814,9 @@
       "failed": 2,
       "fuzzed": 0,
       "bucket": "1-2 failed",
-      "status": "partial-rejects",
-      "test": true
+      "status": "resolved",
+      "test": true,
+      "hunks_resolution": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
     },
     {
       "path": "tests/agent/test_vault_backends.py",
@@ -2917,8 +2929,9 @@
       "failed": 1,
       "fuzzed": 0,
       "bucket": "1-2 failed",
-      "status": "partial-rejects",
-      "test": true
+      "status": "resolved",
+      "test": true,
+      "hunks_resolution": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
     },
     {
       "path": "tests/ci/test_desktop_store_eligibility.py",
@@ -3071,8 +3084,9 @@
       "failed": 1,
       "fuzzed": 0,
       "bucket": "1-2 failed",
-      "status": "partial-rejects",
-      "test": true
+      "status": "resolved",
+      "test": true,
+      "hunks_resolution": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
     },
     {
       "path": "tests/cron/test_scheduler.py",
@@ -3153,8 +3167,9 @@
       "failed": 1,
       "fuzzed": 0,
       "bucket": "1-2 failed",
-      "status": "partial-rejects",
-      "test": true
+      "status": "resolved",
+      "test": true,
+      "hunks_resolution": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
     },
     {
       "path": "tests/fixtures/prompt_surface/tools/terminal.json",
@@ -5129,8 +5144,9 @@
       "failed": 1,
       "fuzzed": 0,
       "bucket": "1-2 failed",
-      "status": "partial-rejects",
-      "test": true
+      "status": "resolved",
+      "test": true,
+      "hunks_resolution": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
     },
     {
       "path": "tests/hermes_cli/test_backup_stability.py",
@@ -6848,8 +6864,9 @@
       "failed": 1,
       "fuzzed": 0,
       "bucket": "1-2 failed",
-      "status": "partial-rejects",
-      "test": true
+      "status": "resolved",
+      "test": true,
+      "hunks_resolution": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
     },
     {
       "path": "tests/pm/test_lease_reselection.py",
@@ -6917,8 +6934,9 @@
       "failed": 2,
       "fuzzed": 0,
       "bucket": "1-2 failed",
-      "status": "partial-rejects",
-      "test": true
+      "status": "resolved",
+      "test": true,
+      "hunks_resolution": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
     },
     {
       "path": "tests/test_tests_tree_layout.py",
@@ -7012,8 +7030,9 @@
       "failed": 1,
       "fuzzed": 0,
       "bucket": "1-2 failed",
-      "status": "partial-rejects",
-      "test": true
+      "status": "resolved",
+      "test": true,
+      "hunks_resolution": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
     },
     {
       "path": "tests/tools/test_delegate.py",
@@ -7080,8 +7099,9 @@
       "failed": 2,
       "fuzzed": 0,
       "bucket": "1-2 failed",
-      "status": "partial-rejects",
-      "test": true
+      "status": "resolved",
+      "test": true,
+      "hunks_resolution": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
     },
     {
       "path": "tests/tui_gateway/test_hosted_room_prepare_fence.py",
@@ -7134,8 +7154,9 @@
       "failed": 1,
       "fuzzed": 0,
       "bucket": "1-2 failed",
-      "status": "partial-rejects",
-      "test": true
+      "status": "resolved",
+      "test": true,
+      "hunks_resolution": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
     },
     {
       "path": "tests/tui_gateway/test_serve_exit_flush.py",
@@ -7206,8 +7227,9 @@
       "failed": 1,
       "fuzzed": 0,
       "bucket": "1-2 failed",
-      "status": "partial-rejects",
-      "test": true
+      "status": "resolved",
+      "test": true,
+      "hunks_resolution": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
     },
     {
       "path": "tests/tui_gateway/test_vault_preview_fill.py",
@@ -7289,8 +7311,9 @@
       "failed": 1,
       "fuzzed": 0,
       "bucket": "1-2 failed",
-      "status": "partial-rejects",
-      "test": false
+      "status": "resolved",
+      "test": false,
+      "hunks_resolution": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
     },
     {
       "path": "tools/delegate_tool_resumable.py",
@@ -7423,8 +7446,9 @@
       "failed": 2,
       "fuzzed": 0,
       "bucket": "1-2 failed",
-      "status": "partial-rejects",
-      "test": false
+      "status": "resolved",
+      "test": false,
+      "hunks_resolution": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
     },
     {
       "path": "tools/session_search_tool.py",
@@ -7501,8 +7525,9 @@
       "failed": 2,
       "fuzzed": 0,
       "bucket": "1-2 failed",
-      "status": "partial-rejects",
-      "test": false
+      "status": "resolved",
+      "test": false,
+      "hunks_resolution": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
     },
     {
       "path": "tools/tool_result_storage.py",
@@ -7576,8 +7601,9 @@
       "failed": 1,
       "fuzzed": 0,
       "bucket": "1-2 failed",
-      "status": "partial-rejects",
-      "test": false
+      "status": "resolved",
+      "test": false,
+      "hunks_resolution": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
     },
     {
       "path": "tui_gateway/contracts/groups_bot_relay.py",
@@ -7629,8 +7655,9 @@
       "failed": 1,
       "fuzzed": 0,
       "bucket": "1-2 failed",
-      "status": "partial-rejects",
-      "test": false
+      "status": "resolved",
+      "test": false,
+      "hunks_resolution": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
     },
     {
       "path": "tui_gateway/server.py",
@@ -7779,8 +7806,9 @@
       "failed": 1,
       "fuzzed": 0,
       "bucket": "1-2 failed",
-      "status": "partial-rejects",
-      "test": false
+      "status": "resolved",
+      "test": false,
+      "hunks_resolution": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
     },
     {
       "path": "website/docs/user-guide/features/plugins.md",

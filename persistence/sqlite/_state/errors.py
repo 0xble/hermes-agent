@@ -4,8 +4,38 @@ strings as well as live sqlite3 exceptions."""
 
 import sqlite3
 
-from storage_errors import _MALFORMED_SCHEMA_MARKERS, is_sqlite_lock_error
-from storage_errors import classify_persistence_error as _classify_storage_error
+# Malformed schema: ``sqlite_master`` itself is inconsistent (typically a DUPLICATE
+# ``CREATE VIRTUAL TABLE messages_fts`` row). SQLite parses the whole schema while
+# preparing the FIRST statement, so EVERY statement raises (even ``PRAGMA
+# journal_mode`` during __init__); only ``PRAGMA writable_schema=ON`` +
+# sqlite_master surgery still work. Canonical rows are intact; recovery rebuilds
+# only the FTS layer.
+_MALFORMED_SCHEMA_MARKERS = ("malformed database schema",)
+_MALFORMED_DB_MARKERS = (*_MALFORMED_SCHEMA_MARKERS, "database disk image is malformed")
+
+
+def is_fts_query_syntax_error(exc: BaseException) -> bool:
+    """Only FTS5 parser diagnostics, never contention, interruption or broken schema.
+
+    A known non-SQLITE_ERROR code wins over text. SQLITE_ERROR alone is too broad
+    (it also covers missing tables), so require the parser's exact message shape.
+    """
+    if not isinstance(exc, sqlite3.OperationalError):
+        return False
+    code = getattr(exc, "sqlite_errorcode", None)
+    if isinstance(code, int) and code & 0xFF != sqlite3.SQLITE_ERROR:
+        return False
+    text = str(exc).lower()
+    return text == "unterminated string" or text.startswith("fts5: syntax error near ")
+
+
+def is_malformed_db_error(exc: BaseException) -> bool:
+    """Malformed-schema OR generic corrupt-image error. Diagnostics / offline
+    recovery only — runtime repair must use :func:`is_malformed_schema_error`."""
+    return isinstance(exc, sqlite3.DatabaseError) and any(
+        marker in str(exc).lower() for marker in _MALFORMED_DB_MARKERS
+    )
+
 
 # SQLITE_IOERR as a substring (wrapped strings still classify).
 _DISK_IO_ERROR_MARKER = "disk i/o error"
@@ -188,6 +218,19 @@ _PERSISTENCE_CAUSE_BY_TYPE = (
     (DeletedWalGenerationError, "deleted_wal"),
     (StateDbReplacedError, "replaced"),
     (StateDbCorruptError, "corrupt"),
+)
+_PERSISTENCE_CAUSE_BY_PHRASE = (
+    (("owner_restart", "owner_unavailable", "incomplete_control_response"), "owner_restart"),
+    (("turn lease",), "turn_lease"),
+    (("closed by compression",), "compression_closed"),
+    (("being compressed", "compression lease"), "compression"),
+    # RPC-wrapped errors lose their exception type; retain the same sidecar/main-file split.
+    (("deleted state.db-wal", "deleted state.db-shm"), "deleted_wal"),
+    (("was replaced underneath",), "replaced"),
+    (_DB_CORRUPTION_MARKERS, "corrupt"),
+    (("locked", "busy"), "locked"),
+    # A flush rejected by the session-row FK: the row was removed under a live agent (#123583).
+    (("foreign key constraint failed",), "session_row_missing"),
 )
 
 

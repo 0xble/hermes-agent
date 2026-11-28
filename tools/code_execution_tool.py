@@ -86,20 +86,31 @@ def _spill_full_stdout(stdout_text: str, env: Any = None) -> Optional[str]:
     the inline text, and is owner-only (cache/exec is never bind-mounted into a backend):
     files 0600, a new dir 0700; an existing dir loses only its world bits.
     In a hosted scope the file goes into the agent's own sandbox (*env*) or nowhere: the
-    output is the tenant's and this host keeps none of it."""
-    from agent.incognito import is_incognito
-    if is_incognito():
-        return None
+    output is the tenant's and this host keeps none of it.
+    In an incognito turn the spill is disposable: it lands in the turn's private interval
+    (removed with it), or nowhere when no interval is bound."""
     try:
         import hashlib
         from hermes_constants import get_hermes_dir
         from tools.spill_safety import ensure_spill_dir, write_text_exclusive
         from tools.tool_result_storage import _persist_hosted
+        from agent.incognito_private_dir import PrivateIntervalUnavailable, private_temp_parent
+        try:
+            exec_parent = private_temp_parent("exec")
+        except PrivateIntervalUnavailable:
+            return None
+        from pathlib import Path as _Path
+        private_dir = _Path(exec_parent) if exec_parent is not None else None
         if len(stdout_text) > MAX_SPILLED_STDOUT_BYTES:
             stdout_text = (stdout_text[:MAX_SPILLED_STDOUT_BYTES]
                            + f"\n\n[... spill capped at {MAX_SPILLED_STDOUT_BYTES:,} bytes ...]")
         stdout_text = _sanitize_output_text(stdout_text)
         digest = hashlib.sha256(stdout_text.encode("utf-8", errors="replace")).hexdigest()[:12]
+        if private_dir is not None:
+            private_dir.mkdir(parents=True, exist_ok=True)
+            path = private_dir / f"stdout-{digest}.txt"
+            write_text_exclusive(path, stdout_text, private=True, overwrite=True)
+            return str(path)
         if (hosted_path := _persist_hosted(stdout_text, f"exec-stdout-{digest}", env)) is not None:
             return hosted_path or None
         cache_dir = ensure_spill_dir(get_hermes_dir("cache/exec", "exec_spill"), keep_group=True)
@@ -833,6 +844,9 @@ def execute_code(
     from tools.environments.sandbox_scope import hosted_scope
     # A hosted agent's code runs only in its sandbox, never in a kernel on this host.
     if env_type != "local" or hosted_scope() is not None:
+        from agent.incognito import is_incognito
+        if is_incognito():  # a remote or hosted backend writes where the private interval cannot reach
+            return tool_error("Remote code execution is unavailable in incognito mode. Use the local backend.")
         return record_execution_backend("code", "remote", _execute_remote(
             code, task_id, enabled_tools, reset=bool(reset), session_id=session_id, turn_id=turn_id,
             conversation_id=conversation_id))
@@ -890,17 +904,19 @@ def _get_execution_mode() -> str:
 # Per-tool documentation lines for the execute_code description, in canonical display order.
 _TOOL_DOC_LINES = [
     ("web_search", "  web_search(query: str, limit: int = 5)\n"
-     "    Returns {\"data\": {\"web\": [{\"url\", \"title\", \"description\"}, ...]}}"),
+     "    Returns {\"data\": {\"web\": [{\"url\", \"title\", \"description\"}, ...]}}\n"
+     "    Search in rounds of about 5 queries and read results before widening. Do not loop templated searches over a list; for a known URL (or a site: target) use web_extract instead."),
     ("web_extract", "  web_extract(urls: list[str], char_limit: int = None)\n"
      "    Returns {\"results\": [{\"url\", \"title\", \"content\", \"error\"}, ...]} where content is markdown.\n"
      "    No LLM summarization. Pages over char_limit (default 15000) are head+tail truncated; full text stored on disk (path in the content footer)."),
-    ("read_file", "  read_file(path: str, offset: int = 1, limit: int = 2000)\n"
-     "    Lines are 1-indexed. Returns {\"content\", \"text\" (no line numbers), \"total_lines\"}"),
-    ("write_file", "  write_file(path: str, content: str)\n    Always overwrites the entire file; an existing file must be read_file'd first or the write is refused."),
-    ("search_files", "  search_files(pattern: str, target=\"content\", path=\".\", file_glob=None, limit=50, order=\"discovery\")\n"
-     "    target=\"content\" returns {\"matches\": [{\"path\", \"line\", \"content\"}]}; target=\"files\" returns {\"files\": [path]}"),
-    ("patch", "  patch(path: str, old_string: str, new_string: str, replace_all: bool = False)"),
-    ("terminal", "  terminal(command: str, timeout=None, workdir=None)\n"
+    ("read_file", "  read_file(path: str, offset: int = 1, limit: int = 2000, node: str = None) -> dict\n"
+     "    Lines are 1-indexed. Returns {\"content\": \"...\", \"total_lines\": N}; errors raise HermesToolError."),
+    ("write_file", "  write_file(path: str, content: str, node: str = None) -> dict\n    Always overwrites the entire file; an existing file must be read_file'd first or the write is refused. Errors raise HermesToolError."),
+    ("search_files", "  search_files(pattern: str, target=\"content\", path=\".\", file_glob=None, limit=50, order=\"discovery\", node: str = None) -> dict\n"
+     "    target: \"content\" (search inside files) or \"files\" (find files by name). Returns {\"matches\": [...]}; errors raise HermesToolError."),
+    ("patch", "  patch(path: str, old_string: str, new_string: str, replace_all: bool = False, node: str = None) -> dict\n"
+     "    Replaces old_string with new_string in the file; errors raise HermesToolError."),
+    ("terminal", "  terminal(command: str, timeout=None, workdir=None, node: str = None) -> dict\n"
      "    Foreground only (no background/pty). Returns {\"output\": \"...\", \"exit_code\": N}"),
 ]
 
