@@ -1097,6 +1097,8 @@ def _launchd_stop_locked():
         pid = get_running_pid()
         if pid is not None and pid not in launchd_owned:
             # bootout signalled nothing this home runs: give the detached owner the same SIGTERM.
+            # If psutil missed launchd's subtree this is a second graceful SIGTERM, which joins the
+            # stop already running (GatewayRunner.stop awaits its _stop_task).
             with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
                 terminate_pid(pid, force=False)
         budget = _launchd_old_gateway_exit_budget()

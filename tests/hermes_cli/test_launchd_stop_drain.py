@@ -66,6 +66,16 @@ class TestLaunchdStopWaitsOutTheDrain:
         assert stop_env["terms"] == [4242]
         assert stop_env["kills"] == []
 
+    def test_a_missed_subtree_costs_one_extra_sigterm_never_an_early_sigkill(self, stop_env):
+        # psutil missing or denied: the wrapper's gateway grandchild is not recognised as launchd's.
+        # It then gets a second graceful SIGTERM, which joins the stop already running, and keeps
+        # the full drain budget.
+        stop_env["subtree"] = set()
+        gateway_cli.launchd_stop()
+        assert stop_env["terms"] == [4242]
+        assert stop_env["kills"] == []
+        assert stop_env["now"] >= 34.0
+
     @pytest.mark.parametrize("rc", [3, 5])  # already unloaded; domain unsupported (detached fallback)
     def test_failed_bootout_keeps_the_short_pid_fallback(self, stop_env, rc):
         stop_env["bootout_rc"] = rc
