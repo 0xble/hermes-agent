@@ -1,6 +1,7 @@
 """Durable deletion fences outside prunable transcript rows."""
 import json
 import time
+from hermes_state_common import ROUTING_ENTRY_SESSION_SQL
 from hermes_state_runtime import RuntimeStoreError, admission_fingerprint, mutation_receipt_key, _json, _text
 
 # This store's own retired session (its profile is the store's). Written as ``own`` since the
@@ -313,16 +314,17 @@ def _mark_retired(conn, key, *, expires, **fields):
                      "ELSE json_remove(excluded.value, '$.own') END", (key, json.dumps(value)))
 
 
+_RETIRE_ROUTES_SQL = f"DELETE FROM gateway_routing WHERE {ROUTING_ENTRY_SESSION_SQL} IN (SELECT value FROM json_each(?))"
+
+
 def retire_routes(conn, session_ids, *, expiring=()):
     expiring = set(expiring)
     for sid in session_ids:
         _mark_retired(conn, RETIRED_PREFIX + sid, expires=sid in expiring, own=True)
         conn.execute('DELETE FROM state_meta WHERE key=?', ('gateway.api.settings.v1.' + sid,))
         conn.execute('DELETE FROM state_meta WHERE key=?', (VIEWER_CLOSE_PREFIX + sid,))
-    # Filtered in SQL: decoding every routing entry in Python cost ~0.5 s per prune transaction.
-    conn.execute("DELETE FROM gateway_routing WHERE CASE WHEN json_valid(entry_json) "
-                 "THEN json_extract(entry_json, '$.session_id') END IN (SELECT value FROM json_each(?))",
-                 (json.dumps(list(session_ids)),))
+    # Through idx_gateway_routing_entry_session: the expression must stay ROUTING_ENTRY_SESSION_SQL.
+    conn.execute(_RETIRE_ROUTES_SQL, (json.dumps(list(session_ids)),))
 
 
 def route_namespace(session_key):

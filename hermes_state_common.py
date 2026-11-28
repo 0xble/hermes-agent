@@ -23,6 +23,14 @@ from agent.context_compressor import (LEGACY_SUMMARY_PREFIX, SUMMARY_PREFIX, _ME
 # The held-media query and its partial index must share this exact predicate: SQLite's partial-index
 # matcher is textual and a harmless-looking rewrite would make the writer scan all admissions.
 HELD_MEDIA_WHERE = "status!='terminal' OR json_type(payload_json, '$.api_turn_v1.media') IS NOT NULL"
+# The session a routing entry targets. Shared verbatim by idx_gateway_routing_entry_session and
+# retire_routes: deletion fences look routes up by target, and without the index each prune
+# batch parsed every routing entry (144k rows, 205 MB on a cron-heavy store).
+ROUTING_ENTRY_SESSION_SQL = "CASE WHEN json_valid(entry_json) THEN json_extract(entry_json, '$.session_id') END"
+# Built by the first prune pass inside the deletion window, never on the writable-open path: on a
+# cold large store the build reads every routing entry (seconds warm, ~100 s cold under load).
+ROUTING_ENTRY_SESSION_INDEX_DDL = ("CREATE INDEX IF NOT EXISTS idx_gateway_routing_entry_session"
+                                   f" ON gateway_routing(({ROUTING_ENTRY_SESSION_SQL}))")
 
 
 # Persisted title provenance: automatic display labels are not user-selected identities.

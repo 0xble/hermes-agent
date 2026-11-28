@@ -24,6 +24,12 @@ caps, queues, pauses, or chunking:
   existing session hash is never replaced, so the targeted delete is equivalent to
   the previous unbounded cleanup for the hash this call stores. Other orphaned prompts are
   no longer reclaimed here; the maintenance pass and session deletion still sweep them.
+- Route retirement (`retire_routes`, every delete and prune batch) looks routing rows up by
+  target through the expression index `idx_gateway_routing_entry_session`. The expression is
+  `ROUTING_ENTRY_SESSION_SQL`, shared verbatim by the DDL and `_RETIRE_ROUTES_SQL`. Without it
+  each prune batch parsed every routing entry: 144k rows and 205 MB of JSON on the default store
+  in November 2026. On a clone of that store, a cron prune went from 9.7 to 45.1 sessions a
+  minute, and route retirement had been 34% of the pass's non-idle time.
 - Prompt and tool-pin updates, including worker receipts, collect only the previous
   hash when its binding changes. Both reference columns are checked in the same
   transaction, so one binding cannot remove a prompt still shared by another.
@@ -32,7 +38,14 @@ The declarative indexes are created on the first writable open of an existing st
 (`CREATE INDEX IF NOT EXISTS`). The receipt index build parses every
 `gateway.local_policy.v1:*` value with `json_valid`/`json_extract`, which on a cron-heavy
 store means reading every receipt's JSON once (about 2 GB at 40k receipts), comparable to a
-single pre-index boot heal. The held-media index build scans `session_admissions` once. If
+single pre-index boot heal. The held-media index build scans `session_admissions` once. The
+routing index is the exception: it is not in the schema DDL. A window-bound prune pass (automatic, or an operator prune without `--now`) builds it
+(`_ensure_routing_session_index`, inside the deletion window) because the build parses every
+routing entry: 1.2 s on a warm copy of a 205 MB table, about 100 s on a cold store under load,
+which must not land on the boot path. The build goes through the prune write path, so it yields
+to foreground writers and holds the writer at most the 2 s minimum-unit ceiling. A cold attempt
+that hits the ceiling rolls back, warming the cache for the next pass. Until the index exists,
+route retirement scans as before. If
 the receipt index is missing, `moved_receipts` falls back to the unforced query, so a store
 without it is slower but never fails the boot heal or an explicit repoint. No
 schema-version bump is required.
@@ -48,7 +61,7 @@ work removed. Live latency also depends on storage and process scheduling.
 
 ## Source surfaces
 
-`hermes_state_keys.py`, `hermes_state_common.py`, `hermes_state_local.py`,
+`hermes_state_keys.py`, `hermes_state_common.py`, `hermes_state_local.py`, `hermes_state_mutation_retirement.py`,
 `gateway/session_ingress_media.py`, `hermes_state.py`, `hermes_state_sessions.py`,
 `hermes_state_worker_context.py`, `hermes_state_worker_lifecycle.py`, and
 `tests/hermes_state/test_lock_hold_indexes.py`.

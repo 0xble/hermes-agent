@@ -405,10 +405,27 @@ class SessionMaintenanceMixin:
             if deleted_ids is not None:
                 deleted_ids.extend(removed_ids)
 
+    def _ensure_routing_session_index(self) -> None:
+        """Build the route-retirement index from inside a window-bound prune pass, never at open or
+        from a daytime ``--now`` prune. It goes through the prune write path: it yields to a foreground writer like any
+        batch and holds the writer at most the 2 s minimum-unit ceiling. A cold build that hits the
+        ceiling rolls back (its reads warm the cache for the next pass) and retirement scans meanwhile."""
+        from hermes_state_common import ROUTING_ENTRY_SESSION_INDEX_DDL
+        from hermes_state_prune_budget import PruneBudget, run_prune_write
+        if self._read_one("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?",
+                          ("idx_gateway_routing_entry_session",)):
+            return
+        run_prune_write(
+            lambda: self._execute_write(lambda conn: conn.execute(ROUTING_ENTRY_SESSION_INDEX_DDL), skip_result=None),
+            minimum_seconds=lambda: PruneBudget.MIN_UNIT_CEILING_SECONDS, label="routing session index",
+            skip_result=None)
+
     def _prune_sessions_pass(self, older_than_days, source, sessions_dir, exclude_active_write_guards,
                              deleted_ids, within_deletion_window, filters) -> int:
         from hermes_cli.maintenance_window import deletion_window_open
         from hermes_state_prune_budget import run_prune_write
+        if within_deletion_window:  # automatic and windowed operator prunes; never a daytime --now
+            self._ensure_routing_session_index()
         finish_pending_deletes(self)
         where, where_params = self._prune_where(older_than_days, source, filters, whole_lineages=True)
         # Select outside the write transaction.  The old implementation selected and deleted every
