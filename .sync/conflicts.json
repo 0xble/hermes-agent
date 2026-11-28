@@ -6060,12 +6060,12 @@
       "test": true,
       "hunks_resolution": [
         {
-          "resolution": "ported",
-          "note": "Ported fork behavior onto upstream v0.23.5 code at the current path."
+          "resolution": "upstream-equivalent",
+          "note": "Upstream v0.23.5 already contains the fork test intent at the renamed persistence path."
         },
         {
-          "resolution": "ported",
-          "note": "Ported fork behavior onto upstream v0.23.5 code at the current path."
+          "resolution": "upstream-equivalent",
+          "note": "Upstream v0.23.5 already contains the fork test intent at the renamed persistence path."
         }
       ]
     },
@@ -6112,8 +6112,8 @@
       "test": true,
       "hunks_resolution": [
         {
-          "resolution": "ported",
-          "note": "Ported fork behavior onto upstream v0.23.5 code at the current path."
+          "resolution": "upstream-equivalent",
+          "note": "Upstream v0.23.5 already contains the fork test intent at the renamed persistence path."
         }
       ]
     },
