@@ -118,7 +118,7 @@ def _goal_turn(runner, source, turn, agent):
 
 async def _queued_behind(tmp_path, monkeypatch, opener, message_id, *, publish_pending=False, wait_for_busy=True,
                     active_subagents=False, after_admit=None, message_type=MessageType.TEXT, mode='queue',
-                    source_is_bot=False):
+                    source_is_bot=False, source_user_id=None, attachment=None, opener_event=None):
     """Send a typed queue-mode message behind ``opener`` and return its admitted rows, steers and sends."""
     from tests.waiting import async_wait_until
     from gateway.run import _AGENT_PENDING_SENTINEL
@@ -126,6 +126,8 @@ async def _queued_behind(tmp_path, monkeypatch, opener, message_id, *, publish_p
     runner, authority, source, agent, sent, turn = await _setup(tmp_path, monkeypatch, mode)
     if source_is_bot:
         source.is_bot = True
+    if source_user_id is not None:
+        source.user_id = source_user_id
     monkeypatch.setattr(runner, '_effective_busy_text_mode', lambda source: 'queue')
     monkeypatch.setattr(runner, '_handle_message_with_agent', lambda *a, **k: None)
     if active_subagents:
@@ -139,6 +141,7 @@ async def _queued_behind(tmp_path, monkeypatch, opener, message_id, *, publish_p
         event = MessageEvent(
             text='check now', source=source, message_id=message_id, reply_expected=True,
             message_type=message_type,
+            **({'media_urls': [str(attachment)], 'media_types': ['application/octet-stream']} if attachment else {}),
         )
         task = asyncio.ensure_future(runner._hm_admit_to_fifo(
             authority, event, source, runner._session_key_for_source(source), True,
@@ -259,7 +262,8 @@ async def test_pending_machine_turn_never_published_gets_one_queued_ack_and_no_i
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('starting', [False, True], ids=['published', 'pending-then-published'])
-@pytest.mark.parametrize('message_type', [MessageType.VOICE, MessageType.PHOTO], ids=['voice', 'photo'])
+@pytest.mark.parametrize('message_type', [MessageType.VOICE, MessageType.PHOTO, MessageType.DOCUMENT],
+                         ids=['voice', 'photo', 'document'])
 async def test_media_behind_machine_turn_is_soft_preempted_once(tmp_path, monkeypatch, starting, message_type):
     """A voice note or photo cuts a machine turn in queue mode exactly as typed text does."""
     from gateway.run import _AGENT_PENDING_SENTINEL
@@ -290,6 +294,99 @@ async def test_bot_media_behind_machine_turn_never_preempts(tmp_path, monkeypatc
     assert [(row['request_id'], row['status']) for row in rows] == [('h-bot-media', 'queued')]
     assert interrupts == [] and steers == [], (interrupts, steers)
     assert not any('Interrupting' in str(x) for x in sent), sent
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('flavor', ['internal', 'no-gateway-control', 'heartbeat'])
+@pytest.mark.parametrize('message_type', [MessageType.DOCUMENT, MessageType.VOICE, MessageType.PHOTO])
+async def test_machine_origin_attachment_behind_machine_turn_never_preempts(tmp_path, monkeypatch, flavor, message_type):
+    """A cron, relay or heartbeat attachment is not the person speaking: it queues, nothing is cut."""
+    runner, authority, source, agent, sent, turn = await _setup(tmp_path, monkeypatch, 'queue')
+    monkeypatch.setattr(runner, '_effective_busy_text_mode', lambda source: 'queue')
+    attachment = tmp_path / 'report.bin'
+    attachment.write_bytes(b'machine attachment')
+    flags = {'internal': {'internal': True}, 'no-gateway-control': {'allow_gateway_control': False},
+             'heartbeat': {}}[flavor]
+    try:
+        _goal_turn(runner, source, turn, agent)
+        event = MessageEvent(text='', source=source, message_id='h-machine-media', reply_expected=False,
+                             message_type=message_type, media_urls=[str(attachment)],
+                             media_types=['application/octet-stream'], **flags)
+        if flavor == 'heartbeat':
+            event._heartbeat_session_id = 'hb-1'
+        assert not await runner._hm_busy_preempt(event, source, runner._session_key_for_source(source))
+        await asyncio.gather(*getattr(runner, '_background_tasks', ()), return_exceptions=True)
+        assert agent.interrupts == [] and agent.steers == []
+        assert not any('Interrupting' in str(x) for x in sent), sent
+    finally:
+        authority.db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('message_type', [MessageType.VOICE, MessageType.PHOTO, MessageType.DOCUMENT])
+async def test_persons_media_behind_another_users_turn_never_preempts(tmp_path, monkeypatch, message_type):
+    """Another person's own turn is theirs: media from a different user queues behind it silently."""
+    import dataclasses
+
+    def opener(runner, source, turn, agent):
+        other = dataclasses.replace(source, user_id='15559990000@s.whatsapp.net')
+        turn.event = MessageEvent(text='do the thing', source=other, message_id='t-other', reply_expected=True)
+
+    attachment = tmp_path / 'note.bin'
+    attachment.write_bytes(b'person media')
+    rows, steers, interrupts, sent = await _queued_behind(
+        tmp_path, monkeypatch, opener, 'h-other-user', message_type=message_type, wait_for_busy=False,
+        attachment=attachment,
+    )
+    assert [(row['request_id'], row['status']) for row in rows] == [('h-other-user', 'queued')]
+    assert steers == [] and interrupts == [], (steers, interrupts)
+    assert not any('Interrupting' in str(x) for x in sent), sent
+
+
+@pytest.mark.asyncio
+async def test_queued_voice_note_behind_machine_turn_is_transcribed_once_after_delayed_prep(tmp_path, monkeypatch):
+    """The preempting voice note keeps its audio in the durable row. The FIFO turn restores it and
+    transcribes the clip exactly once, however long the media preparation takes."""
+    from gateway.session_envelope import restore_native
+    from gateway.run_inbound_transcription import _HANDED_OFF
+    from tests.waiting import async_wait_until
+
+    import threading
+    calls, release = [], threading.Event()
+
+    def transcribe_audio(path, model=None, source=None):
+        calls.append(path)
+        release.wait(10)  # delayed media preparation
+        return {'success': True, 'transcript': 'queued words', 'provider': 'fake'}
+
+    monkeypatch.setattr('tools.transcription_tools.transcribe_audio', transcribe_audio)
+    _HANDED_OFF.clear()
+    runner, authority, source, agent, sent, turn = await _setup(tmp_path, monkeypatch, 'queue')
+    monkeypatch.setattr(runner, '_effective_busy_text_mode', lambda source: 'queue')
+    monkeypatch.setattr(runner, '_handle_message_with_agent', lambda *a, **k: None)
+    monkeypatch.setattr(runner, '_should_echo_stt_transcripts', lambda: False)
+    _goal_turn(runner, source, turn, agent)
+    clip = tmp_path / 'note.ogg'
+    clip.write_bytes(b'OggS queued behind a machine turn')
+    try:
+        event = MessageEvent(text='', message_type=MessageType.VOICE, source=source, message_id='v-fifo',
+                             reply_expected=True, media_urls=[str(clip)], media_types=['audio/ogg'])
+        task = asyncio.ensure_future(runner._hm_admit_to_fifo(
+            authority, event, source, runner._session_key_for_source(source), True))
+        await async_wait_until(lambda: _admitted(authority), timeout=10, what='the voice note admitted')
+        await async_wait_until(lambda: agent.interrupts, timeout=10, what='the machine turn cut')
+        release.set()
+        await asyncio.wait_for(asyncio.gather(*getattr(runner, '_background_tasks', ()), return_exceptions=True), 10)
+        rows = _admitted(authority)
+        assert [(row['request_id'], row['status']) for row in rows] == [('v-fifo', 'queued')]
+        restored = restore_native(rows[0]['payload'], runner)
+        assert restored.media_urls and restored.media_types == ['audio/ogg'], 'queued row lost its audio'
+        text = await runner._prepare_inbound_message_text(event=restored, source=restored.source, history=[])
+        task.cancel()
+        assert text is not None and text.count('"queued words"') == 1, text
+        assert len(calls) == 1, calls
+    finally:
+        authority.db.close()
 
 
 @pytest.mark.asyncio
