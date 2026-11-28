@@ -29,10 +29,11 @@ class _RunningAgent:
         return {}
 
 
-async def _setup(tmp_path, monkeypatch, mode):
+async def _setup(tmp_path, monkeypatch, mode, *, run_drain=False):
     from plugins.platforms.whatsapp.adapter import WhatsAppAdapter
     monkeypatch.setenv('WHATSAPP_ALLOWED_USERS', '15551234567')
-    monkeypatch.setattr(SessionAuthority, '_schedule', lambda self, ref: None)
+    if not run_drain:
+        monkeypatch.setattr(SessionAuthority, '_schedule', lambda self, ref: None)
     runner = GatewayRunner(GatewayConfig(sessions_dir=tmp_path / 'sessions'))
     adapter = WhatsAppAdapter(PlatformConfig(enabled=True, extra={'session_path': str(tmp_path / 'wa')}))
     adapter.gateway_runner, runner.adapters = runner, {Platform.WHATSAPP: adapter}
@@ -288,11 +289,16 @@ async def test_bot_media_behind_machine_turn_never_preempts(tmp_path, monkeypatc
     def opener(runner, source, turn, agent):
         _goal_turn(runner, source, turn, agent)
 
+    attachment = tmp_path / 'bot-media.bin'
+    attachment.write_bytes(b'bot attachment')
     rows, steers, interrupts, sent = await _queued_behind(
         tmp_path, monkeypatch, opener, 'h-bot-media', message_type=message_type, source_is_bot=True,
-        wait_for_busy=False,
+        wait_for_busy=False, attachment=attachment,
     )
     assert [(row['request_id'], row['status']) for row in rows] == [('h-bot-media', 'queued')]
+    from gateway.session_envelope import restore_native
+    restored = restore_native(rows[0]['payload'])
+    assert restored.media_urls and restored.media_urls[0].endswith(attachment.name)
     assert interrupts == [] and steers == [], (interrupts, steers)
     assert not any('Interrupting' in str(x) for x in sent), sent
 
@@ -315,8 +321,25 @@ async def test_machine_origin_attachment_behind_machine_turn_never_preempts(tmp_
                              media_types=['application/octet-stream'], **flags)
         if flavor == 'heartbeat':
             event._heartbeat_session_id = 'hb-1'
-        assert not await runner._hm_busy_preempt(event, source, runner._session_key_for_source(source))
-        await asyncio.gather(*getattr(runner, '_background_tasks', ()), return_exceptions=True)
+        task = asyncio.create_task(runner._hm_admit_to_fifo(
+            authority, event, source, runner._session_key_for_source(source), True,
+        ))
+        if flavor == 'internal':
+            # Native admission refuses an internal event outright: no row carries it, nothing is cut.
+            assert await asyncio.wait_for(task, 10) == (True, None)
+            assert _admitted(authority) == []
+            assert agent.interrupts == [] and agent.steers == []
+            assert not any('Interrupting' in str(x) for x in sent), sent
+            return
+        from tests.waiting import async_wait_until
+        await async_wait_until(lambda: _admitted(authority), timeout=10, what='the machine media admitted')
+        rows = _admitted(authority)
+        assert [(row['request_id'], row['status']) for row in rows] == [('h-machine-media', 'queued')]
+        from gateway.session_envelope import restore_native
+        restored = restore_native(rows[0]['payload'])
+        assert restored.media_urls and restored.media_urls[0].endswith(attachment.name)
+        if not task.done():
+            task.cancel()
         assert agent.interrupts == [] and agent.steers == []
         assert not any('Interrupting' in str(x) for x in sent), sent
     finally:
@@ -346,29 +369,45 @@ async def test_persons_media_behind_another_users_turn_never_preempts(tmp_path, 
 
 @pytest.mark.asyncio
 async def test_queued_voice_note_behind_machine_turn_is_transcribed_once_after_delayed_prep(tmp_path, monkeypatch):
-    """The preempting voice note keeps its audio in the durable row. The FIFO turn restores it and
-    transcribes the clip exactly once, however long the media preparation takes."""
-    from gateway.session_envelope import restore_native
+    """The real FIFO drain restores and delivers the queued voice note exactly once."""
     from gateway.run_inbound_transcription import _HANDED_OFF
     from tests.waiting import async_wait_until
 
-    import threading
-    calls, release = [], threading.Event()
+    calls, delivered = [], []
+    preparation_started, release_preparation = asyncio.Event(), asyncio.Event()
 
     def transcribe_audio(path, model=None, source=None):
         calls.append(path)
-        release.wait(10)  # delayed media preparation
         return {'success': True, 'transcript': 'queued words', 'provider': 'fake'}
 
     monkeypatch.setattr('tools.transcription_tools.transcribe_audio', transcribe_audio)
     _HANDED_OFF.clear()
-    runner, authority, source, agent, sent, turn = await _setup(tmp_path, monkeypatch, 'queue')
+    runner, authority, source, agent, sent, turn = await _setup(
+        tmp_path, monkeypatch, 'queue', run_drain=True,
+    )
     monkeypatch.setattr(runner, '_effective_busy_text_mode', lambda source: 'queue')
-    monkeypatch.setattr(runner, '_handle_message_with_agent', lambda *a, **k: None)
     monkeypatch.setattr(runner, '_should_echo_stt_transcripts', lambda: False)
+    original_preparer = runner._prepare_profile_scoped_inbound_message_text
+
+    prepared = []
+
+    async def held_preparer(**kwargs):
+        prepared.append(kwargs['event'].message_id)
+        preparation_started.set()
+        await release_preparation.wait()
+        return await original_preparer(**kwargs)
+
+    monkeypatch.setattr(runner, '_prepare_profile_scoped_inbound_message_text', held_preparer)
+
+    async def fake_run_agent(**kwargs):
+        delivered.append(kwargs['inbound_message_id'])
+        return {'final_response': 'queued reply', 'messages': [], 'api_calls': 0}
+
+    monkeypatch.setattr(runner, '_run_agent', fake_run_agent)
     _goal_turn(runner, source, turn, agent)
     clip = tmp_path / 'note.ogg'
     clip.write_bytes(b'OggS queued behind a machine turn')
+    task = None
     try:
         event = MessageEvent(text='', message_type=MessageType.VOICE, source=source, message_id='v-fifo',
                              reply_expected=True, media_urls=[str(clip)], media_types=['audio/ogg'])
@@ -376,17 +415,17 @@ async def test_queued_voice_note_behind_machine_turn_is_transcribed_once_after_d
             authority, event, source, runner._session_key_for_source(source), True))
         await async_wait_until(lambda: _admitted(authority), timeout=10, what='the voice note admitted')
         await async_wait_until(lambda: agent.interrupts, timeout=10, what='the machine turn cut')
-        release.set()
-        await asyncio.wait_for(asyncio.gather(*getattr(runner, '_background_tasks', ()), return_exceptions=True), 10)
-        rows = _admitted(authority)
-        assert [(row['request_id'], row['status']) for row in rows] == [('v-fifo', 'queued')]
-        restored = restore_native(rows[0]['payload'], runner)
-        assert restored.media_urls and restored.media_types == ['audio/ogg'], 'queued row lost its audio'
-        text = await runner._prepare_inbound_message_text(event=restored, source=restored.source, history=[])
-        task.cancel()
-        assert text is not None and text.count('"queued words"') == 1, text
+        runner._release_running_agent_state(runner._session_key_for_source(source))
+        await asyncio.wait_for(preparation_started.wait(), 10)
+        release_preparation.set()
+        await asyncio.wait_for(asyncio.shield(task), 10)
+        assert prepared == ['v-fifo'], prepared
+        assert delivered == ['v-fifo'], delivered
         assert len(calls) == 1, calls
     finally:
+        release_preparation.set()
+        if task is not None and not task.done():
+            task.cancel()
         authority.db.close()
 
 
