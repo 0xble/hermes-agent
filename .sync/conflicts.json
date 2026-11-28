@@ -273,7 +273,13 @@
    "failed": 1,
    "fuzzed": 0,
    "bucket": "1-2 failed",
-   "status": "partial-rejects",
+   "status": "resolved",
+   "hunks_resolution": [
+    {
+     "type": "ported",
+     "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+    }
+   ],
    "test": false
   },
   {
@@ -979,7 +985,13 @@
    "failed": 1,
    "fuzzed": 0,
    "bucket": "1-2 failed",
-   "status": "partial-rejects",
+   "status": "resolved",
+   "hunks_resolution": [
+    {
+     "type": "ported",
+     "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+    }
+   ],
    "test": false
   },
   {
@@ -2363,7 +2375,13 @@
    "failed": 1,
    "fuzzed": 0,
    "bucket": "1-2 failed",
-   "status": "partial-rejects",
+   "status": "resolved",
+   "hunks_resolution": [
+    {
+     "type": "ported",
+     "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+    }
+   ],
    "test": false
   },
   {
@@ -2486,7 +2504,17 @@
    "failed": 2,
    "fuzzed": 0,
    "bucket": "1-2 failed",
-   "status": "partial-rejects",
+   "status": "resolved",
+   "hunks_resolution": [
+    {
+     "type": "ported",
+     "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+    },
+    {
+     "type": "ported",
+     "note": "Ported fork hunk 2 from origin/main onto the v0.23.5 target."
+    }
+   ],
    "test": false
   },
   {
@@ -2583,8 +2611,14 @@
    "failed": 1,
    "fuzzed": 0,
    "bucket": "1-2 failed",
-   "status": "partial-rejects",
-   "test": true
+   "status": "resolved",
+   "test": true,
+   "hunks_resolution": [
+    {
+     "type": "ported",
+     "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+    }
+   ]
   },
   {
    "path": "tests/agent/test_plugin_conversation_id.py",
@@ -2631,8 +2665,18 @@
    "failed": 2,
    "fuzzed": 0,
    "bucket": "1-2 failed",
-   "status": "partial-rejects",
-   "test": true
+   "status": "resolved",
+   "test": true,
+   "hunks_resolution": [
+    {
+     "type": "ported",
+     "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+    },
+    {
+     "type": "ported",
+     "note": "Ported fork hunk 2 from origin/main onto the v0.23.5 target."
+    }
+   ]
   },
   {
    "path": "tests/agent/test_prompt_cache_clock_persistence.py",
@@ -2679,8 +2723,18 @@
    "failed": 2,
    "fuzzed": 0,
    "bucket": "1-2 failed",
-   "status": "partial-rejects",
-   "test": true
+   "status": "resolved",
+   "test": true,
+   "hunks_resolution": [
+    {
+     "type": "ported",
+     "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+    },
+    {
+     "type": "ported",
+     "note": "Ported fork hunk 2 from origin/main onto the v0.23.5 target."
+    }
+   ]
   },
   {
    "path": "tests/agent/test_title_generator.py",
@@ -2741,8 +2795,14 @@
    "failed": 1,
    "fuzzed": 0,
    "bucket": "1-2 failed",
-   "status": "partial-rejects",
-   "test": true
+   "status": "resolved",
+   "test": true,
+   "hunks_resolution": [
+    {
+     "type": "ported",
+     "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+    }
+   ]
   },
   {
    "path": "tests/ci/_gha_expr.py",
@@ -2949,8 +3009,14 @@
    "failed": 1,
    "fuzzed": 0,
    "bucket": "1-2 failed",
-   "status": "partial-rejects",
-   "test": true
+   "status": "resolved",
+   "test": true,
+   "hunks_resolution": [
+    {
+     "type": "ported",
+     "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+    }
+   ]
   },
   {
    "path": "tests/cron/test_quota_hold.py",
@@ -3011,8 +3077,14 @@
    "failed": 1,
    "fuzzed": 0,
    "bucket": "1-2 failed",
-   "status": "partial-rejects",
-   "test": true
+   "status": "resolved",
+   "test": true,
+   "hunks_resolution": [
+    {
+     "type": "ported",
+     "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+    }
+   ]
   },
   {
    "path": "tests/fixtures/prompt_surface/surfaces.json",
@@ -3073,8 +3145,14 @@
    "failed": 1,
    "fuzzed": 0,
    "bucket": "1-2 failed",
-   "status": "partial-rejects",
-   "test": true
+   "status": "resolved",
+   "test": true,
+   "hunks_resolution": [
+    {
+     "type": "ported",
+     "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+    }
+   ]
   },
   {
    "path": "tests/gateway/fixtures/control_boundaries.py",
@@ -3121,8 +3199,14 @@
    "failed": 1,
    "fuzzed": 0,
    "bucket": "1-2 failed",
-   "status": "partial-rejects",
-   "test": true
+   "status": "resolved",
+   "test": true,
+   "hunks_resolution": [
+    {
+     "type": "ported",
+     "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+    }
+   ]
   },
   {
    "path": "tests/gateway/test_admission_results.py",
@@ -3169,8 +3253,14 @@
    "failed": 1,
    "fuzzed": 0,
    "bucket": "1-2 failed",
-   "status": "partial-rejects",
-   "test": true
+   "status": "resolved",
+   "test": true,
+   "hunks_resolution": [
+    {
+     "type": "ported",
+     "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+    }
+   ]
   },
   {
    "path": "tests/gateway/test_api_media_profile_scope.py",
@@ -3217,8 +3307,18 @@
    "failed": 2,
    "fuzzed": 0,
    "bucket": "1-2 failed",
-   "status": "partial-rejects",
-   "test": true
+   "status": "resolved",
+   "test": true,
+   "hunks_resolution": [
+    {
+     "type": "ported",
+     "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+    },
+    {
+     "type": "ported",
+     "note": "Ported fork hunk 2 from origin/main onto the v0.23.5 target."
+    }
+   ]
   },
   {
    "path": "tests/gateway/test_authority_complete_persisted_turn.py",
@@ -3265,8 +3365,14 @@
    "failed": 1,
    "fuzzed": 0,
    "bucket": "1-2 failed",
-   "status": "partial-rejects",
-   "test": true
+   "status": "resolved",
+   "test": true,
+   "hunks_resolution": [
+    {
+     "type": "ported",
+     "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+    }
+   ]
   },
   {
    "path": "tests/gateway/test_authority_pause_recovery.py",
@@ -3313,8 +3419,14 @@
    "failed": 1,
    "fuzzed": 0,
    "bucket": "1-2 failed",
-   "status": "partial-rejects",
-   "test": true
+   "status": "resolved",
+   "test": true,
+   "hunks_resolution": [
+    {
+     "type": "ported",
+     "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+    }
+   ]
   },
   {
    "path": "tests/gateway/test_bot_receipt_corruption.py",
@@ -3361,8 +3473,14 @@
    "failed": 1,
    "fuzzed": 0,
    "bucket": "1-2 failed",
-   "status": "partial-rejects",
-   "test": true
+   "status": "resolved",
+   "test": true,
+   "hunks_resolution": [
+    {
+     "type": "ported",
+     "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+    }
+   ]
   },
   {
    "path": "tests/gateway/test_canonical_complete_path.py",
@@ -3409,8 +3527,14 @@
    "failed": 1,
    "fuzzed": 0,
    "bucket": "1-2 failed",
-   "status": "partial-rejects",
-   "test": true
+   "status": "resolved",
+   "test": true,
+   "hunks_resolution": [
+    {
+     "type": "ported",
+     "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+    }
+   ]
   },
   {
    "path": "tests/gateway/test_claim_reopen_off_loop.py",
@@ -3457,8 +3581,18 @@
    "failed": 2,
    "fuzzed": 0,
    "bucket": "1-2 failed",
-   "status": "partial-rejects",
-   "test": true
+   "status": "resolved",
+   "test": true,
+   "hunks_resolution": [
+    {
+     "type": "ported",
+     "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+    },
+    {
+     "type": "ported",
+     "note": "Ported fork hunk 2 from origin/main onto the v0.23.5 target."
+    }
+   ]
   },
   {
    "path": "tests/gateway/test_delivery_ledger.py",
@@ -3509,8 +3643,14 @@
    "failed": 1,
    "fuzzed": 0,
    "bucket": "1-2 failed",
-   "status": "partial-rejects",
-   "test": true
+   "status": "resolved",
+   "test": true,
+   "hunks_resolution": [
+    {
+     "type": "ported",
+     "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+    }
+   ]
   },
   {
    "path": "tests/gateway/test_hosted_room_unserved_member_stop.py",
@@ -3585,8 +3725,14 @@
    "failed": 1,
    "fuzzed": 0,
    "bucket": "1-2 failed",
-   "status": "partial-rejects",
-   "test": true
+   "status": "resolved",
+   "test": true,
+   "hunks_resolution": [
+    {
+     "type": "ported",
+     "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+    }
+   ]
   },
   {
    "path": "tests/gateway/test_legacy_desktop_source.py",
@@ -3633,8 +3779,14 @@
    "failed": 1,
    "fuzzed": 0,
    "bucket": "1-2 failed",
-   "status": "partial-rejects",
-   "test": true
+   "status": "resolved",
+   "test": true,
+   "hunks_resolution": [
+    {
+     "type": "ported",
+     "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+    }
+   ]
   },
   {
    "path": "tests/gateway/test_local_viewer_events_submit.py",
@@ -3681,8 +3833,14 @@
    "failed": 1,
    "fuzzed": 0,
    "bucket": "1-2 failed",
-   "status": "partial-rejects",
-   "test": true
+   "status": "resolved",
+   "test": true,
+   "hunks_resolution": [
+    {
+     "type": "ported",
+     "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+    }
+   ]
   },
   {
    "path": "tests/gateway/test_managed_worker_hard_stop_frame_fence.py",
@@ -3729,8 +3887,14 @@
    "failed": 1,
    "fuzzed": 0,
    "bucket": "1-2 failed",
-   "status": "partial-rejects",
-   "test": true
+   "status": "resolved",
+   "test": true,
+   "hunks_resolution": [
+    {
+     "type": "ported",
+     "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+    }
+   ]
   },
   {
    "path": "tests/gateway/test_managed_worker_stop_before_hello.py",
@@ -3777,8 +3941,14 @@
    "failed": 1,
    "fuzzed": 0,
    "bucket": "1-2 failed",
-   "status": "partial-rejects",
-   "test": true
+   "status": "resolved",
+   "test": true,
+   "hunks_resolution": [
+    {
+     "type": "ported",
+     "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+    }
+   ]
   },
   {
    "path": "tests/gateway/test_mutation_prepare_off_loop.py",
@@ -3839,8 +4009,14 @@
    "failed": 1,
    "fuzzed": 0,
    "bucket": "1-2 failed",
-   "status": "partial-rejects",
-   "test": true
+   "status": "resolved",
+   "test": true,
+   "hunks_resolution": [
+    {
+     "type": "ported",
+     "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+    }
+   ]
   },
   {
    "path": "tests/gateway/test_offloop_write_retirement_join.py",
@@ -3887,8 +4063,18 @@
    "failed": 2,
    "fuzzed": 0,
    "bucket": "1-2 failed",
-   "status": "partial-rejects",
-   "test": true
+   "status": "resolved",
+   "test": true,
+   "hunks_resolution": [
+    {
+     "type": "ported",
+     "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+    },
+    {
+     "type": "ported",
+     "note": "Ported fork hunk 2 from origin/main onto the v0.23.5 target."
+    }
+   ]
   },
   {
    "path": "tests/gateway/test_owner_loop_writes_cron_create.py",
@@ -3935,8 +4121,14 @@
    "failed": 1,
    "fuzzed": 0,
    "bucket": "1-2 failed",
-   "status": "partial-rejects",
-   "test": true
+   "status": "resolved",
+   "test": true,
+   "hunks_resolution": [
+    {
+     "type": "ported",
+     "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+    }
+   ]
   },
   {
    "path": "tests/gateway/test_prompt_queued_controls.py",
@@ -3983,8 +4175,14 @@
    "failed": 1,
    "fuzzed": 0,
    "bucket": "1-2 failed",
-   "status": "partial-rejects",
-   "test": true
+   "status": "resolved",
+   "test": true,
+   "hunks_resolution": [
+    {
+     "type": "ported",
+     "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+    }
+   ]
   },
   {
    "path": "tests/gateway/test_response_filters.py",
@@ -4045,8 +4243,14 @@
    "failed": 1,
    "fuzzed": 0,
    "bucket": "1-2 failed",
-   "status": "partial-rejects",
-   "test": true
+   "status": "resolved",
+   "test": true,
+   "hunks_resolution": [
+    {
+     "type": "ported",
+     "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+    }
+   ]
   },
   {
    "path": "tests/gateway/test_retry_replacement.py",
@@ -4107,8 +4311,14 @@
    "failed": 1,
    "fuzzed": 0,
    "bucket": "1-2 failed",
-   "status": "partial-rejects",
-   "test": true
+   "status": "resolved",
+   "test": true,
+   "hunks_resolution": [
+    {
+     "type": "ported",
+     "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+    }
+   ]
   },
   {
    "path": "tests/gateway/test_session_cron.py",
@@ -4169,8 +4379,14 @@
    "failed": 1,
    "fuzzed": 0,
    "bucket": "1-2 failed",
-   "status": "partial-rejects",
-   "test": true
+   "status": "resolved",
+   "test": true,
+   "hunks_resolution": [
+    {
+     "type": "ported",
+     "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+    }
+   ]
   },
   {
    "path": "tests/gateway/test_session_group_local_observation.py",
@@ -4217,8 +4433,18 @@
    "failed": 2,
    "fuzzed": 0,
    "bucket": "1-2 failed",
-   "status": "partial-rejects",
-   "test": true
+   "status": "resolved",
+   "test": true,
+   "hunks_resolution": [
+    {
+     "type": "ported",
+     "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+    },
+    {
+     "type": "ported",
+     "note": "Ported fork hunk 2 from origin/main onto the v0.23.5 target."
+    }
+   ]
   },
   {
    "path": "tests/gateway/test_session_hosted_rpc.py",
@@ -4279,8 +4505,18 @@
    "failed": 2,
    "fuzzed": 0,
    "bucket": "1-2 failed",
-   "status": "partial-rejects",
-   "test": true
+   "status": "resolved",
+   "test": true,
+   "hunks_resolution": [
+    {
+     "type": "ported",
+     "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+    },
+    {
+     "type": "ported",
+     "note": "Ported fork hunk 2 from origin/main onto the v0.23.5 target."
+    }
+   ]
   },
   {
    "path": "tests/gateway/test_session_hygiene_turnhold_adoption.py",
@@ -4327,8 +4563,14 @@
    "failed": 1,
    "fuzzed": 0,
    "bucket": "1-2 failed",
-   "status": "partial-rejects",
-   "test": true
+   "status": "resolved",
+   "test": true,
+   "hunks_resolution": [
+    {
+     "type": "ported",
+     "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+    }
+   ]
   },
   {
    "path": "tests/gateway/test_session_import_chain_ownership.py",
@@ -4375,8 +4617,14 @@
    "failed": 1,
    "fuzzed": 0,
    "bucket": "1-2 failed",
-   "status": "partial-rejects",
-   "test": true
+   "status": "resolved",
+   "test": true,
+   "hunks_resolution": [
+    {
+     "type": "ported",
+     "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+    }
+   ]
   },
   {
    "path": "tests/gateway/test_session_mutation_compress_preview.py",
@@ -4451,8 +4699,14 @@
    "failed": 1,
    "fuzzed": 0,
    "bucket": "1-2 failed",
-   "status": "partial-rejects",
-   "test": true
+   "status": "resolved",
+   "test": true,
+   "hunks_resolution": [
+    {
+     "type": "ported",
+     "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+    }
+   ]
   },
   {
    "path": "tests/gateway/test_session_mutation_retirement.py",
@@ -4503,8 +4757,14 @@
    "failed": 1,
    "fuzzed": 0,
    "bucket": "1-2 failed",
-   "status": "partial-rejects",
-   "test": true
+   "status": "resolved",
+   "test": true,
+   "hunks_resolution": [
+    {
+     "type": "ported",
+     "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+    }
+   ]
   },
   {
    "path": "tests/gateway/test_session_policy_refusal_fields.py",
@@ -4555,8 +4815,14 @@
    "failed": 1,
    "fuzzed": 0,
    "bucket": "1-2 failed",
-   "status": "partial-rejects",
-   "test": true
+   "status": "resolved",
+   "test": true,
+   "hunks_resolution": [
+    {
+     "type": "ported",
+     "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+    }
+   ]
   },
   {
    "path": "tests/gateway/test_settlement_lock_liveness.py",
@@ -4603,8 +4869,14 @@
    "failed": 1,
    "fuzzed": 0,
    "bucket": "1-2 failed",
-   "status": "partial-rejects",
-   "test": true
+   "status": "resolved",
+   "test": true,
+   "hunks_resolution": [
+    {
+     "type": "ported",
+     "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+    }
+   ]
   },
   {
    "path": "tests/gateway/test_telegram_send_path_recovery_sweep.py",
@@ -4665,8 +4937,18 @@
    "failed": 2,
    "fuzzed": 0,
    "bucket": "1-2 failed",
-   "status": "partial-rejects",
-   "test": true
+   "status": "resolved",
+   "test": true,
+   "hunks_resolution": [
+    {
+     "type": "ported",
+     "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+    },
+    {
+     "type": "ported",
+     "note": "Ported fork hunk 2 from origin/main onto the v0.23.5 target."
+    }
+   ]
   },
   {
    "path": "tests/gateway/test_unknown_resolution_physical_worker.py",
@@ -4727,8 +5009,14 @@
    "failed": 1,
    "fuzzed": 0,
    "bucket": "1-2 failed",
-   "status": "partial-rejects",
-   "test": true
+   "status": "resolved",
+   "test": true,
+   "hunks_resolution": [
+    {
+     "type": "ported",
+     "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+    }
+   ]
   },
   {
    "path": "tests/gateway/test_webhook_durable_destination.py",
@@ -4779,8 +5067,14 @@
    "failed": 1,
    "fuzzed": 0,
    "bucket": "1-2 failed",
-   "status": "partial-rejects",
-   "test": true
+   "status": "resolved",
+   "test": true,
+   "hunks_resolution": [
+    {
+     "type": "ported",
+     "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+    }
+   ]
   },
   {
    "path": "tests/hermes_cli/serve_handler_ledger.json",
@@ -4827,8 +5121,14 @@
    "failed": 1,
    "fuzzed": 0,
    "bucket": "1-2 failed",
-   "status": "partial-rejects",
-   "test": true
+   "status": "resolved",
+   "test": true,
+   "hunks_resolution": [
+    {
+     "type": "ported",
+     "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+    }
+   ]
   },
   {
    "path": "tests/hermes_cli/test_foreign_sessions.py",
@@ -4875,8 +5175,14 @@
    "failed": 1,
    "fuzzed": 0,
    "bucket": "1-2 failed",
-   "status": "partial-rejects",
-   "test": true
+   "status": "resolved",
+   "test": true,
+   "hunks_resolution": [
+    {
+     "type": "ported",
+     "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+    }
+   ]
   },
   {
    "path": "tests/hermes_cli/test_session_mutation_snapshot.py",
@@ -4927,8 +5233,14 @@
    "failed": 1,
    "fuzzed": 0,
    "bucket": "1-2 failed",
-   "status": "partial-rejects",
-   "test": true
+   "status": "resolved",
+   "test": true,
+   "hunks_resolution": [
+    {
+     "type": "ported",
+     "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+    }
+   ]
   },
   {
    "path": "tests/hermes_cli/test_sessions_prune_via_owner.py",
@@ -4975,8 +5287,14 @@
    "failed": 1,
    "fuzzed": 0,
    "bucket": "1-2 failed",
-   "status": "partial-rejects",
-   "test": true
+   "status": "resolved",
+   "test": true,
+   "hunks_resolution": [
+    {
+     "type": "ported",
+     "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+    }
+   ]
   },
   {
    "path": "tests/hermes_cli/test_update_check_exit_reaps_git.py",
@@ -5023,8 +5341,18 @@
    "failed": 2,
    "fuzzed": 0,
    "bucket": "1-2 failed",
-   "status": "partial-rejects",
-   "test": true
+   "status": "resolved",
+   "test": true,
+   "hunks_resolution": [
+    {
+     "type": "ported",
+     "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+    },
+    {
+     "type": "ported",
+     "note": "Ported fork hunk 2 from origin/main onto the v0.23.5 target."
+    }
+   ]
   },
   {
    "path": "tests/hermes_cli/test_web_server_sessiondb_eventloop.py",
@@ -5071,8 +5399,14 @@
    "failed": 1,
    "fuzzed": 0,
    "bucket": "1-2 failed",
-   "status": "partial-rejects",
-   "test": true
+   "status": "resolved",
+   "test": true,
+   "hunks_resolution": [
+    {
+     "type": "ported",
+     "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+    }
+   ]
   },
   {
    "path": "tests/hermes_cli/test_webapp_ticket_profile.py",
@@ -6684,8 +7018,14 @@
    "failed": 1,
    "fuzzed": 0,
    "bucket": "1-2 failed",
-   "status": "partial-rejects",
-   "test": true
+   "status": "resolved",
+   "test": true,
+   "hunks_resolution": [
+    {
+     "type": "ported",
+     "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+    }
+   ]
   },
   {
    "path": "tests/tui_gateway/test_hosted_room_attachment_routes.py",
@@ -6732,8 +7072,14 @@
    "failed": 1,
    "fuzzed": 0,
    "bucket": "1-2 failed",
-   "status": "partial-rejects",
-   "test": true
+   "status": "resolved",
+   "test": true,
+   "hunks_resolution": [
+    {
+     "type": "ported",
+     "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+    }
+   ]
   },
   {
    "path": "tests/tui_gateway/test_legacy_turn_canonical_barrier.py",
@@ -6798,8 +7144,14 @@
    "failed": 1,
    "fuzzed": 0,
    "bucket": "1-2 failed",
-   "status": "partial-rejects",
-   "test": true
+   "status": "resolved",
+   "test": true,
+   "hunks_resolution": [
+    {
+     "type": "ported",
+     "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
+    }
+   ]
   },
   {
    "path": "tests/tui_gateway/test_tui_gateway_ws.py",
