@@ -1,0 +1,23 @@
+--- fork diff ae2a81ccc00e..origin/main tests/tui_gateway/test_legacy_turn_canonical_barrier.py -> tests/tui_gateway/test_legacy_turn_canonical_barrier.py; target tests/tui_gateway/test_legacy_turn_canonical_barrier.py
+@@ -1,16 +1,17 @@
+ """Standalone ``serve`` (no session authority) must not run a legacy turn past the gateway's
+ durable ledger: an ``unknown`` admission is never replayed, queued input runs in FIFO order."""
+ 
++from tests.tui_gateway._thread_fixtures import patch_server_threads
+ import pytest
+ 
+ from hermes_state import SessionDB
+-from hermes_state_runtime import (
+-    admit_session_input, begin_runtime_epoch, claim_session_input, list_session_admissions,
+-    recover_session_inputs, resolve_unknown_session_input,
+-)
++from hermes_state_runtime import admit_session_input, claim_session_input, list_session_admissions, recover_session_inputs, resolve_unknown_session_input
++from tests.fakes.runtime_owner import begin_runtime_epoch
+ from tui_gateway import server
+ 
++pytestmark = pytest.mark.usefixtures("without_write_stall_sampler")
+ 
++
+ class _InlineThread:
+     def __init__(self, target, **_kwargs):
+         self.target = target

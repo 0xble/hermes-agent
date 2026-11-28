@@ -1,0 +1,88 @@
+--- fork diff ae2a81ccc00e..origin/main uv.lock -> uv.lock; target uv.lock
+@@ -2696,18 +3563,22 @@
+     { name = "numpy", marker = "extra == 'voice'", specifier = "==2.5.4" },
+     { name = "numpy", marker = "extra == 'wake'", specifier = "==2.5.4" },
+     { name = "openai", marker = "python_full_version >= '3.14'", specifier = "==2.54.0" },
+-    { name = "openpyxl", marker = "extra == 'documents'", specifier = "==3.1.5" },
++    { name = "openpyxl", marker = "(platform_machine != 'ARM64' and 'android' not in platform_release and sys_platform == 'win32' and extra == 'documents') or ('android' not in platform_release and sys_platform != 'android' and sys_platform != 'win32' and extra == 'documents')", specifier = "==3.1.5" },
+     { name = "opentelemetry-exporter-otlp-proto-http", marker = "extra == 'otlp'", specifier = "==1.45.1" },
+     { name = "opentelemetry-sdk", marker = "extra == 'otlp'", specifier = "==1.45.1" },
+     { name = "packaging", marker = "python_full_version >= '3.14'", specifier = "==26.3" },
++    { name = "pandas", marker = "(platform_machine != 'ARM64' and 'android' not in platform_release and sys_platform == 'win32' and extra == 'documents') or ('android' not in platform_release and sys_platform != 'android' and sys_platform != 'win32' and extra == 'documents')", specifier = "==3.0.5" },
+     { name = "parallel-web", marker = "extra == 'parallel-web'", specifier = "==0.6.0" },
+     { name = "pathspec", marker = "python_full_version >= '3.14'", specifier = "==1.1.1" },
++    { name = "pdfplumber", marker = "(platform_machine != 'ARM64' and 'android' not in platform_release and sys_platform == 'win32' and extra == 'documents') or ('android' not in platform_release and sys_platform != 'android' and sys_platform != 'win32' and extra == 'documents')", specifier = "==0.11.10" },
+     { name = "pdfplumber", marker = "extra == 'documents-pdf'", specifier = "==0.11.10" },
+     { name = "pilk", marker = "extra == 'silk'", specifier = "==0.2.4" },
+     { name = "pillow", marker = "python_full_version >= '3.14'", specifier = "==13.0.0" },
+     { name = "pillow-heif", marker = "python_full_version >= '3.14'", specifier = ">=1.4.0,<2" },
+     { name = "piper-tts", marker = "(platform_machine != 'x86_64' and sys_platform == 'darwin' and extra == 'piper') or (platform_machine != 'ARM64' and sys_platform == 'win32' and extra == 'piper') or (sys_platform != 'android' and sys_platform != 'darwin' and sys_platform != 'win32' and extra == 'piper')", specifier = "==1.8.0" },
+-    { name = "playwright", marker = "sys_platform != 'android' and extra == 'google-meet'", specifier = "==1.64.0" },
++    { name = "playwright", marker = "(platform_machine != 'ARM64' and 'android' not in platform_release and sys_platform == 'win32' and extra == 'documents') or ('android' not in platform_release and sys_platform != 'android' and sys_platform != 'win32' and extra == 'documents')", specifier = "==1.64.0" },
++    { name = "playwright", marker = "'android' not in platform_release and sys_platform != 'android' and extra == 'google-meet'", specifier = "==1.64.0" },
++    { name = "portalocker", marker = "python_full_version >= '3.14' and sys_platform == 'win32'", specifier = ">=2.10.1,<4" },
+     { name = "prompt-toolkit", marker = "python_full_version >= '3.14'", specifier = "==3.0.53" },
+     { name = "psutil", marker = "python_full_version >= '3.14' and sys_platform == 'android'", git = "https://github.com/giampaolo/psutil.git?rev=380bd2b59c67b0e1b04bbf3a90b11744f4f96644" },
+     { name = "psutil", marker = "python_full_version >= '3.14' and sys_platform != 'android'", specifier = "==7.2.2" },
+@@ -4455,24 +6112,56 @@
+     { name = "wrapt" },
+ ]
+ sdist = { url = "https://files.pythonhosted.org/packages/a5/03/89e47ff8d52a4f83b343e6eb9ef1698ff45357216e5b6b2b21e0da5c5c7d/opentelemetry_instrumentation-0.66b1.tar.gz", hash = "sha256:e79a510f7d87c72d95e964ddb42193a0d9a75668c027d980eab032ea1322a5ce", size = 43308, upload-time = "2026-10-06T17:36:10.703Z" }
++wheels = [
++    { url = "https://files.pythonhosted.org/packages/da/b2/d1413681ff43e13ac9860df27e1226d3199ab0b97b352ceea41abcc660a5/opentelemetry_instrumentation-0.66b1-py3-none-any.whl", hash = "sha256:4c4aa14dc9a24a02325a9d4c42c4d0208dbb1374c2b1b8fe6c9392d59f3e1008", size = 36904, upload-time = "2026-10-06T17:35:11.663Z" },
++]
++
++[[package]]
++name = "opentelemetry-instrumentation-aiohttp-client"
++version = "0.66b1"
++source = { registry = "https://pypi.org/simple" }
++dependencies = [
++    { name = "opentelemetry-api" },
++    { name = "opentelemetry-instrumentation" },
++    { name = "opentelemetry-semantic-conventions" },
++    { name = "opentelemetry-util-http" },
++    { name = "wrapt" },
++]
++sdist = { url = "https://files.pythonhosted.org/packages/85/fe/634d77a0109df609eb290d172ab57e45fe35a1ef2c277f3e1908267acaa1/opentelemetry_instrumentation_aiohttp_client-0.66b1.tar.gz", hash = "sha256:6f853dadc53916fd6af41413bcb627b3e36c4a01b581e03b61b2f8eb6031d69f", size = 18849, upload-time = "2026-10-06T17:36:12.072Z" }
++wheels = [
++    { url = "https://files.pythonhosted.org/packages/7b/30/dd352a722a4b928b22363df249b38b6d173173d36b2eab6d04770fd7d348/opentelemetry_instrumentation_aiohttp_client-0.66b1-py3-none-any.whl", hash = "sha256:bb3d412ae30e83e0692c8e9b600c5990bdab736c7c048847461b4567d504078d", size = 13610, upload-time = "2026-10-06T17:35:13.651Z" },
++]
++
++[[package]]
++name = "opentelemetry-instrumentation-asgi"
++version = "0.66b1"
++source = { registry = "https://pypi.org/simple" }
++dependencies = [
++    { name = "asgiref" },
++    { name = "opentelemetry-api" },
++    { name = "opentelemetry-instrumentation" },
++    { name = "opentelemetry-semantic-conventions" },
++    { name = "opentelemetry-util-http" },
++]
++sdist = { url = "https://files.pythonhosted.org/packages/5a/d9/ff522f5c3e340e9007554923b1a4d2ac451676f8757bafb3d0057f68b5c3/opentelemetry_instrumentation_asgi-0.66b1.tar.gz", hash = "sha256:78cdc5e45e897e16a8dac9d282e8d5bdf9af2d58e1313fa0bdd4a134c6f9dafc", size = 25992, upload-time = "2026-10-06T17:36:14.593Z" }
+ wheels = [
+-    { url = "https://files.pythonhosted.org/packages/da/b2/d1413681ff43e13ac9860df27e1226d3199ab0b97b352ceea41abcc660a5/opentelemetry_instrumentation-0.66b1-py3-none-any.whl", hash = "sha256:4c4aa14dc9a24a02325a9d4c42c4d0208dbb1374c2b1b8fe6c9392d59f3e1008", size = 36904, upload-time = "2026-10-06T17:35:11.663Z" },
++    { url = "https://files.pythonhosted.org/packages/67/ea/10ba99110bf3c9fb736af39c96ca8f3668b988cabb6b59309e058c44461c/opentelemetry_instrumentation_asgi-0.66b1-py3-none-any.whl", hash = "sha256:78b3f9bdf0fa38c65935a2ab46d59e0f9de873a51e0c95b0329f106e2ccb5274", size = 15812, upload-time = "2026-10-06T17:35:17.638Z" },
+ ]
+ 
+ [[package]]
+-name = "opentelemetry-instrumentation-aiohttp-client"
++name = "opentelemetry-instrumentation-fastapi"
+ version = "0.66b1"
+ source = { registry = "https://pypi.org/simple" }
+ dependencies = [
+     { name = "opentelemetry-api" },
+     { name = "opentelemetry-instrumentation" },
++    { name = "opentelemetry-instrumentation-asgi" },
+     { name = "opentelemetry-semantic-conventions" },
+     { name = "opentelemetry-util-http" },
+-    { name = "wrapt" },
+ ]
+-sdist = { url = "https://files.pythonhosted.org/packages/85/fe/634d77a0109df609eb290d172ab57e45fe35a1ef2c277f3e1908267acaa1/opentelemetry_instrumentation_aiohttp_client-0.66b1.tar.gz", hash = "sha256:6f853dadc53916fd6af41413bcb627b3e36c4a01b581e03b61b2f8eb6031d69f", size = 18849, upload-time = "2026-10-06T17:36:12.072Z" }
++sdist = { url = "https://files.pythonhosted.org/packages/5d/2a/cd4125b7acbea2ed17f1d31b58c184cb0a79fcb5541ceb4de90ffc6d8c01/opentelemetry_instrumentation_fastapi-0.66b1.tar.gz", hash = "sha256:584cf9d2c4417ff8b2d6ff2bc606bfe13c8b3456018bf94f50f2cf658492505b", size = 26634, upload-time = "2026-10-06T17:36:25.157Z" }
+ wheels = [
+-    { url = "https://files.pythonhosted.org/packages/7b/30/dd352a722a4b928b22363df249b38b6d173173d36b2eab6d04770fd7d348/opentelemetry_instrumentation_aiohttp_client-0.66b1-py3-none-any.whl", hash = "sha256:bb3d412ae30e83e0692c8e9b600c5990bdab736c7c048847461b4567d504078d", size = 13610, upload-time = "2026-10-06T17:35:13.651Z" },
++    { url = "https://files.pythonhosted.org/packages/75/70/676928d537978acc7bff2ac8657bd0836ba608ffc8f65455238f1fa2bd0f/opentelemetry_instrumentation_fastapi-0.66b1-py3-none-any.whl", hash = "sha256:97f8ac8fd7537517f9e6988bd0aca04bfa5aad564bcd46c245530739e2be72d1", size = 14216, upload-time = "2026-10-06T17:35:32.827Z" },
+ ]
+ 
+ [[package]]

@@ -8,12 +8,11 @@ parents cannot overwrite each other's results in the running-PID checkpoint.
 import json
 import logging
 import re
-import sqlite3
-import threading
 import time
 from hermes_dir_acl import make_user_dir
 
 from hermes_constants import get_hermes_home
+from persistence import STORE_FAILURES
 from utils import atomic_json_write
 
 logger = logging.getLogger("tools.process_registry")
@@ -272,21 +271,12 @@ def _owns_result(owner: str, parent: str | None, *, db_path=None) -> bool:
         return False
     if owner == parent:
         return True
-    from hermes_state import SessionDB
+    from persistence_assembly import open_persistence_reader, profile_scope
 
     # Pure lineage read on the hot path of every retained-result load; a writable open here
     # was one more writer handle per call inside the gateway (#100896).
-    try:
-        db = SessionDB(db_path=db_path, read_only=True) if db_path is not None else SessionDB(read_only=True)
-    except (OSError, sqlite3.Error):
-        # Ownership checks are advisory when the profile store is unavailable. The direct
-        # owner/session-key checks remain authoritative; an unavailable lineage store must
-        # not turn an otherwise valid process action into a database error.
-        return False
-    try:
-        return db.get_compression_tip(parent) == owner
-    finally:
-        db.close()
+    with open_persistence_reader(profile_scope().profile_dir) as persistence:
+        return persistence.lineage.tip(parent) == owner
 
 
 def load_completed_results(prefix: str = "") -> dict:
@@ -326,6 +316,6 @@ def load_completed_results(prefix: str = "") -> dict:
             )
             session._completion_event.set()
             results[session.id] = session
-        except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
+        except (OSError, ValueError, KeyError, TypeError, *STORE_FAILURES):
             logger.debug("Skipping unreadable process result %s", path.name, exc_info=True)
     return results

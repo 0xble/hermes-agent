@@ -1,0 +1,11 @@
+--- fork diff ae2a81ccc00e..origin/main tests/gateway/test_adversarial_responses_pending.py -> tests/gateway/test_adversarial_responses_pending.py; target tests/gateway/test_adversarial_responses_pending.py
+@@ -55,7 +55,8 @@
+ @pytest.mark.asyncio
+ async def test_unknown_retry_recovers_admission_after_pointer_commit_loss(api, owner):
+     from gateway.session_contract import SessionRef
+-    from hermes_state_runtime import begin_runtime_epoch, recover_session_inputs
++    from hermes_state_runtime import recover_session_inputs
++    from tests.fakes.runtime_owner import begin_runtime_epoch
+     from gateway.platforms.api_server_response_store import ResponseStore
+     started, release = asyncio.Event(), asyncio.Event()
+     calls = []

@@ -1,0 +1,24 @@
+--- fork diff ae2a81ccc00e..origin/main tests/gateway/test_managed_worker_stop_before_hello.py -> tests/gateway/test_managed_worker_stop_before_hello.py; target tests/gateway/test_managed_worker_stop_before_hello.py
+@@ -5,11 +5,10 @@
+ import sys
+ from types import SimpleNamespace
+ 
+-import psutil
+ import pytest
+ 
+ from gateway.session_contract import SessionActor, SessionRef
+-from tests.waiting import async_wait_until
++from tests.waiting import async_wait_until, process_alive
+ 
+ 
+ @pytest.mark.platforms("linux")
+@@ -80,7 +79,8 @@
+     from gateway.session_controls import AuthorityConnection
+     from gateway.session_policy import build_policy
+     from hermes_state import SessionDB
+-    from hermes_state_runtime import begin_runtime_epoch, claim_session_input
++    from hermes_state_runtime import claim_session_input
++    from tests.fakes.runtime_owner import begin_runtime_epoch
+ 
+     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+     db = SessionDB(db_path=tmp_path / 'state.db')

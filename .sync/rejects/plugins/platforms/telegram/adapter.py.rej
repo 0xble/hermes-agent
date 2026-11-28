@@ -1,0 +1,95 @@
+--- fork diff ae2a81ccc00e..origin/main plugins/platforms/telegram/adapter.py -> plugins/platforms/telegram/adapter.py; target plugins/platforms/telegram/adapter.py
+@@ -2687,31 +3613,82 @@
+         if claim is not None:
+             claim.failed = True
+ 
+-    async def handle_message(self, event: MessageEvent) -> None:
++    def _on_session_handoff(self, event: MessageEvent) -> None:
+         self._accept_update()
+-        await apply_root_dm_topic_transfer(self, event)  # opt-in dm_topic_auto_transfer (#139136)
+-        await super().handle_message(event)
++
++    async def _handle_dice_message(self, update, context) -> None:
++        from plugins.platforms.telegram.telegram_dice import handle_dice_message
++        await handle_dice_message(self, update, context)
++
++    async def handle_message(self, event: MessageEvent) -> None:
++        try:
++            await apply_root_dm_topic_transfer(self, event)
++            await super().handle_message(event)
++        finally:
++            # The base adapter marks queued/held/duplicate events accepted only after handoff;
++            # a preparation failure before that leaves the update claim retryable.
++            if getattr(event, "_gateway_accepted", False):
++                self._accept_update()
++
++    async def _process_message_background(self, event: MessageEvent, session_key: str) -> None:
++        # Label this turn's Bot API calls for the daily call counter (chat_budget.py). Bound here,
++        # where every turn runs (including busy-session events drained later from another turn's
++        # task), so a queued goal/relay/process turn is never counted under its predecessor.
++        trigger_token = bind_trigger(event)
++        try:
++            await super()._process_message_background(event, session_key)
++        finally:
++            reset_trigger(trigger_token)
++
++    def get_pending_message(self, session_key: str) -> Optional[MessageEvent]:
++        # The runner also drains a parked event in-band as the next turn of the SAME task; relabel
++        # the rest of that task so the follow-up's calls are counted under its own trigger.
++        event = super().get_pending_message(session_key)
++        if event is not None:
++            bind_trigger(event)
++        return event
++
++    def register_post_delivery_callback(
++        self, session_key: str, callback: Callable, *, generation: int | None = None,
++        first: bool = False) -> bool:
++        # Bubble cleanup fires after the in-band drain above has relabelled the task for the
++        # follow-up; keep it under the trigger of the turn that registered it.
++        if callable(callback):
++            callback = keep_trigger(callback)
++        return super().register_post_delivery_callback(
++            session_key, callback, generation=generation, first=first)
+ 
+     def set_topic_transfer_fn(self, fn: Optional[TopicTransferFn]) -> None:
+-        """Install the runner's root-DM topic-transfer hook (``dm_topic_auto_transfer``); None clears."""
+         self._topic_transfer_fn = fn
+ 
+     def _register_handlers(self, app) -> None:
+         """Register every PTB handler on ``app`` (initial connect and the transient-init rebuild)."""
+         table = getattr(app, "handlers", None)
+         core_before = {g: len(hs) for g, hs in table.items()} if isinstance(table, dict) else {}
+-        app.add_handler(TelegramMessageHandler((filters.TEXT | rich_message_filter(filters)) & ~filters.COMMAND, self._handle_text_message))
++        app.add_handler(TelegramMessageHandler(filters.TEXT & ~filters.COMMAND, self._handle_text_message))
+         app.add_handler(TelegramMessageHandler(filters.COMMAND, self._handle_command))
+         app.add_handler(TelegramMessageHandler(filters.LOCATION | getattr(filters, "VENUE", filters.LOCATION), self._handle_location_message))
+-        from plugins.platforms.telegram.telegram_dice import handle_dice_message  # #78719
+-        app.add_handler(TelegramMessageHandler(filters.Dice.ALL, lambda u, c: handle_dice_message(self, u, c)))
++        app.add_handler(TelegramMessageHandler(filters.Dice.ALL, self._handle_dice_message))  # type: ignore[reportCallIssue, reportOptionalMemberAccess]
+         app.add_handler(TelegramMessageHandler(filters.CONTACT, self._handle_contact_message))  # #98598
+         media = filters.PHOTO | filters.VIDEO | filters.VIDEO_NOTE | filters.AUDIO | filters.VOICE | filters.Document.ALL | filters.Sticker.ALL
+         app.add_handler(TelegramMessageHandler(media, self._handle_media_message))
+-        # Topic-creation service messages (no text; a routing signal, never a turn): _handle_forum_topic_created.
+-        created_filter = getattr(getattr(filters, "StatusUpdate", None), "FORUM_TOPIC_CREATED", None)
+-        if created_filter is not None:
+-            app.add_handler(TelegramMessageHandler(created_filter, self._handle_forum_topic_created))
++        # Forum-topic service messages carry no text/media. A creation is a routing signal (never a turn);
++        # created and edited events may also carry a user-chosen icon (preserve_manual_topic_icons).
++        status = getattr(filters, "StatusUpdate", None)
++        topic_filters = [getattr(status, n, None) for n in ("FORUM_TOPIC_CREATED", "FORUM_TOPIC_EDITED")] if status else []
++        topic_filters = [f for f in topic_filters if f is not None]
++        if topic_filters:
++            combined = topic_filters[0]
++            for extra_filter in topic_filters[1:]:
++                combined = combined | extra_filter
++            app.add_handler(TelegramMessageHandler(combined, self._handle_forum_topic_service_message))
++        # PTB 22.8 predates Bot API 10.1 Rich Messages: a formatted paste carries no text and keeps
++        # its body in Message.api_kwargs, so every filter above misses it. After text/media, so a
++        # mixed payload keeps its established handler.
++        app.add_handler(TelegramMessageHandler(self._rich_message_filter(), self._handle_rich_message))
++        # Last in group 0 (PTB runs the first match per group): a message family nothing above
++        # claims is logged instead of vanishing without a trace.
++        app.add_handler(TelegramMessageHandler(filters.ALL, self._handle_unmatched_message))
+         app.add_handler(CallbackQueryHandler(self._handle_callback_query))
+         # Inline command picker; inert until the owner enables inline mode via BotFather /setinline.
+         app.add_handler(InlineQueryHandler(self._handle_inline_query))

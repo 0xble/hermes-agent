@@ -1,0 +1,107 @@
+--- fork diff ae2a81ccc00e..origin/main tests/tools/test_browser_vault.py -> tests/tools/test_browser_vault.py; target tests/tools/test_browser_vault.py
+@@ -222,22 +240,6 @@
+         fills = select_password_fill([pw1, pw2], "p")
+         assert len(fills) == 1 and fills[0]["index"] == 1
+ 
+-
+-    def test_build_fill_js_leaves_no_dom_marker_and_binds_target_to_inspection(self):
+-        # P1-1: no persistent selector for filled controls. The fill targets the input by the
+-        # <nonce>:<index> stamp ITS OWN inspection wrote (a bare index is re-resolved by position,
+-        # and a second inspection in between would re-stamp — either way the password could land in
+-        # another field); stamps carry no secret and the fill script strips every one before returning.
+-        js = build_fill_js(
+-            [{"index": 0, "token": "current-password", "value": "x"}],
+-            expected_origin="https://example.com",
+-        )
+-        assert "vaultSecret" not in js
+-        assert "data-vault-secret" not in js
+-        assert "elements[f.index]" not in js
+-        assert "[data-hermes-vault-slot=" in js and "nonce + ':' + f.index" in js
+-        assert 'f.token === "current-password" && el.type !== "password"' in js  # a password fill never lands in a text box
+-        assert js.index('removeAttribute("data-hermes-vault-slot")') > js.index("setter.set.call")
+ 
+     def test_build_fill_js_asserts_origin_before_any_write(self):
+         # P1-2: the origin assert must run inside the SAME script, before
+@@ -425,6 +525,7 @@
+             "backend": "local",
+             "kind": "login",
+             "origin": "https://example.com",
++            "remembered": False,
+         }
+         assert "s3cret-pw" not in raw
+         # The secret expression only ever goes through the secret eval path,
+@@ -575,7 +677,9 @@
+ 
+         def fake_eval_secret(task_id, expression):
+             secret_exprs.append(expression)
+-            return {"success": True, "result": json.dumps({"filled": 3})}
++            return {"success": True, "result": json.dumps({"filled": 3, "fieldResults": [
++                {"token": token, "status": "missing" if partial and token != "cc-number" else "filled"}
++                for token in ("cc-number", "cc-exp", "cc-csc")]})}
+ 
+         try:
+             with patch("agent.vault_store.get_vault_store", return_value=store), \
+@@ -589,12 +693,15 @@
+             with patch("agent.vault_store.get_vault_store", return_value=store), \
+                  patch.object(browser_vault_tool, "_eval_js", side_effect=fake_eval), \
+                  patch.object(browser_vault_tool, "_eval_js_secret", side_effect=fake_eval_secret), \
++                 patch("tools.approval_context.get_current_session_key", return_value="new-session"), \
+                  patch("tools.approval_prompt.request_elicitation_consent", return_value="accept"):
+                 raw = browser_vault_tool.browser_vault_fill(meta.id)
+             out = json.loads(raw)
+-            assert out["success"] is True and out["fields"] == ["cc-csc", "cc-exp", "cc-number"]
++            assert out["success"] is (not partial) and out["partial"] is partial
++            assert out["fields"] == (["cc-number"] if partial else ["cc-csc", "cc-exp", "cc-number"])
++            assert out["missing_fields"] == (["cc-csc", "cc-exp-month", "cc-exp-year"] if partial else [])
+             assert _CARD["card_number"] not in raw and _CARD["cvc"] not in raw
+-            assert len(secret_exprs) == 1 and _CARD["card_number"] in secret_exprs[0] and "07/29" in secret_exprs[0]
++            assert len(secret_exprs) == 2 and _CARD["card_number"] in secret_exprs[0] and "07/29" in secret_exprs[0]
+             assert '"index": 3' not in secret_exprs[0]  # the email box is never a card target
+             assert _CARD["card_number"] not in redact.redact_sensitive_text(f"dom says {_CARD['card_number']}")
+         finally:
+@@ -782,7 +889,35 @@
+         assert out["success"] and out["source"] == "local" and asked == []
+         code = re.search(r'"value": "(\d{6})"', seen["expr"]).group(1)
+         assert code not in raw  # the code went to the page, not to the model
++
++    def test_saved_authenticator_key_allows_https_upgrade_for_login(self, store):
++        from tools import browser_vault_tool
++
++        meta = store.add_item(
++            "login", "gh", {"identifier_type": "username", "identifier": "tek", "password": "pw",
++                         "otp_secret": "JBSWY3DPEHPK3PXP"}, origin="http://github.com",
++        )
++        controls = [{"index": 0, "type": "text", "name": "otp", "label": "Authentication code",
++                     "autocomplete": "one-time-code"}]
++        seen = {}
+ 
++        def fake_eval(task_id, expr):
++            return {"success": True, "result": json.dumps(controls) if "querySelectorAll" in expr else "https://github.com/sessions/two-factor"}
++
++        def fake_secret(task_id, expr):
++            seen["expr"] = expr
++            return {"success": True, "result": json.dumps({"filled": 1})}
++
++        with patch("agent.vault_store.get_vault_store", return_value=store), \
++             patch.object(browser_vault_tool, "_focus_bound_origin", lambda *a, **k: None), \
++             patch.object(browser_vault_tool, "_eval_js", side_effect=fake_eval), \
++             patch.object(browser_vault_tool, "_eval_js_secret", side_effect=fake_secret):
++            out = json.loads(browser_vault_tool.browser_vault_enter_code(meta.id, task_id="otp-upgrade"))
++
++        assert out["success"] is True
++        assert out["source"] == "local"
++        assert re.search(r'"value": "\d{6}"', seen["expr"])
++
+     def test_without_a_key_the_user_is_asked_and_split_boxes_get_one_digit_each(self, store):
+         from agent.vault_backends import unlock as unlock_mod
+         from tools import browser_vault_tool
+@@ -1974,3 +2109,9 @@
+              patch.object(browser_vault_tool, "_eval_js", side_effect=fake_eval):
+             out = json.loads(browser_vault_tool.browser_vault_enter_code(task_id="t"))
+         assert out["error_type"] == "no_code_field"
++        assert "1Password passkey" in out["error"]
++        assert "issuer's web or desktop path" in out["error"]
++        assert "phone-only approval" in out["error"]
++        assert "Never use iPhone Mirroring" in out["error"]
++        assert "passkey not in 1Password" in out["error"]
++        assert "intended identity" in out["error"]

@@ -137,19 +137,33 @@ def _bundled_rg() -> Optional[str]:
 # ("rg: ...", indented carets) never match.
 _SEARCH_OUTPUT_RE = re.compile(r'^([A-Za-z]:)?[^\s:][^\n]*?[:\-]\d|^[^\s:][^\s]*$')
 
+# Prefixed to every STDOUT line of a files_only search (before stderr joins it), so a
+# file name of any shape is told apart from a diagnostic or banner without guessing.
+_FILE_ROW_MARK = "@hermes-file@ "
 
-def _split_tool_diagnostics(output: str) -> tuple[str, str]:
+
+def _mark_rows(row_mark: str) -> str:
+    """Shell pipe stage that prefixes ``row_mark`` to every stdout line (stderr bypasses it).
+    Shell builtins only, so no backend needs sed; the rows are already bounded by ``head``."""
+    return (f" | while IFS= read -r row || [ -n \"$row\" ]; do printf '%s%s\\n' '{row_mark}' \"$row\"; done"
+            if row_mark else "")
+
+
+def _split_tool_diagnostics(output: str, *, row_mark: str = "") -> tuple[str, str]:
     """Separate rg/grep diagnostic lines from real match output → ``(diagnostics, payload)``.
     ``_exec`` merges stderr into stdout; classifying by SHAPE lets the exit-2 guard
     tell a pure failure (no payload) from a partial one (one unreadable file, others
-    matched) and guarantees error text is never parsed as a match."""
+    matched) and guarantees error text is never parsed as a match. With ``row_mark``
+    only marked lines are payload (mark removed): file names may hold spaces."""
     diagnostics: list[str] = []
     payload: list[str] = []
     for line in output.split('\n'):
         if not line.strip():
             continue
+        if row_mark:
+            (payload.append(line[len(row_mark):]) if line.startswith(row_mark) else diagnostics.append(line))
         # Prefix check first: a match path can contain "-<digit>" (".../pytest-686/...").
-        if line.lstrip().startswith(("rg: ", "grep: ", "find: ")):
+        elif line.lstrip().startswith(("rg: ", "grep: ", "find: ")):
             diagnostics.append(line)
         elif line == "--" or _SEARCH_OUTPUT_RE.match(line):
             payload.append(line)
@@ -425,24 +439,29 @@ _OUTPUT_MODE_FLAGS = {"files_only": "-l", "count": "-c"}
 def _parse_search_output(result, output_mode: str, limit: int, offset: int,
                          context: int, warning: Optional[str] = None) -> SearchResult:
     """Parse rg/grep ``| head`` output into a SearchResult (shared by both engines).
-    Exit codes: 0=matches, 1=none, 2=error — but both tools can report PARTIAL
-    errors (one unreadable file). A find-wrapped grep hard error can also exit 1;
-    surface diagnostic-only failures without discarding usable match payload.
-    ``warning`` is attached to files_only/content results."""
+    Exit codes: 0=matches, 1=none, 2=error — but both tools return 2 on PARTIAL
+    errors (one unreadable file), so an error is surfaced only when exit==2 AND no
+    usable payload remains. ``warning`` is attached to files_only/content results."""
     stdout, limit_reason = _search_stdout_and_limit(result)
-    diagnostics, payload = _split_tool_diagnostics(stdout)
+    diagnostics, payload = _split_tool_diagnostics(
+        stdout, row_mark=_FILE_ROW_MARK if output_mode == "files_only" else "")
     if result.exit_code in _SHELL_EXEC_FAILURE_CODES:
         # The shell could not run the engine at all (126 not executable, 127 not found).
         return SearchResult(error=f"Search failed: {result.stdout.strip() or 'Search error'}",
                             total_count=0)
-    # BSD find -exec ... + reports a grep hard error as exit 1, not 2.
-    # A normal grep no-match is also 1, but has no diagnostics.
-    hard_error = result.exit_code == 2 or (result.exit_code == 1 and bool(diagnostics.strip()))
-    # A failed find traversal with no readable payload cannot establish an empty
-    # search. Direct rg/grep permission skips retain their actionable empty result.
-    traversal_failed = any(line.lstrip().startswith("find: ") for line in diagnostics.splitlines())
-    if hard_error and not payload.strip() and (traversal_failed or not _is_permission_only_error(diagnostics)):
+    if result.exit_code == 2 and not payload.strip():
         error_msg = diagnostics.strip() or result.stdout.strip() or "Search error"
+        if _is_permission_only_error(error_msg):
+            # Pure unreadable-path failure: rg read nothing but the invocation was
+            # sound. Degrade to an explicit empty result instead of failing — the
+            # model can still act on the named paths.
+            skip = _skipped_fields(error_msg)
+            warning = _prepend_skipped_paths_warning(skip, warning)
+            if not warning:
+                warning = _PERMISSION_SEARCH_HINT
+            elif _PERMISSION_SEARCH_HINT not in warning:
+                warning = f"{warning} {_PERMISSION_SEARCH_HINT}"
+            return SearchResult(total_count=0, warning=warning, **skip)
         return SearchResult(error=f"Search failed: {error_msg}", total_count=0)
     skip = _skipped_fields(diagnostics)
     skipped_warning = _prepend_skipped_paths_warning(skip, None)
@@ -457,14 +476,18 @@ def _parse_search_output(result, output_mode: str, limit: int, offset: int,
         skipped_warning = f"{error_warning} {skipped_warning}" if skipped_warning else error_warning
     if skipped_warning:
         warning = skipped_warning if not warning else f"{skipped_warning} {warning}"
-    lines = [ln for ln in payload.strip().split('\n') if ln]
+    # A files_only row is a whole file name ("report.txt " is not "report.txt"): never trim it.
+    rows = payload if output_mode == "files_only" else payload.strip()
+    lines = [ln for ln in rows.split('\n') if ln]
+    # The pipeline fetches one row past the page, so a longer list means more exist.
     if output_mode == "files_only":
         return SearchResult(
             files=lines[offset:offset + limit], total_count=len(lines),
-            truncated=bool(limit_reason), limit_reason=limit_reason, warning=warning, **skip)
+            truncated=len(lines) > offset + limit or bool(limit_reason), limit_reason=limit_reason,
+            warning=warning, **skip)
     if output_mode == "count":
         counts = {}
-        for line in lines:
+        for line in lines[:offset + limit]:
             if ':' in line:
                 path, n = line.rsplit(':', 1)
                 try:
@@ -472,8 +495,9 @@ def _parse_search_output(result, output_mode: str, limit: int, offset: int,
                 except ValueError:
                     pass
         return SearchResult(
-            counts=counts, total_count=sum(counts.values()),
-            truncated=bool(limit_reason), limit_reason=limit_reason, warning=warning, **skip)
+            counts=dict(list(counts.items())[offset:]), total_count=sum(counts.values()),
+            truncated=len(lines) > offset + limit or bool(limit_reason), limit_reason=limit_reason,
+            warning=warning, **skip)
     matches = []
     for line in lines:
         if line == "--":
@@ -646,8 +670,7 @@ class SearchMixin:
     # --- native rg transport (local POSIX) --------------------------------------
 
     def _run_rg_native(self, argv: list[str], fetch_limit: int, timeout: int,
-                       merge_stderr: bool = False, capture_stderr: bool = False,
-                       cwd: Optional[str] = None) -> ExecuteResult:
+                       merge_stderr: bool = False, row_mark: str = "") -> ExecuteResult:
         """Run ``argv`` (shell-quoted rg words) natively and stop reading after
         ``fetch_limit`` lines — the ``| head -n`` of the shell pipeline without the
         two bash spawns. ``shlex.split`` undoes the escaping the builders apply for
@@ -655,26 +678,26 @@ class SearchMixin:
         stdout follow the shell contract (rg 0/1/2; 124 on timeout with partial
         output; 130 on interrupt), so ``_parse_search_output`` is shared. Once the
         bound is reached rg is killed like ``head`` closing the pipe would.
-        ``merge_stderr`` keeps diagnostics on a separately drained pipe and
-        prepends them to stdout for content search, so diagnostics never consume
-        the result-line budget. ``capture_stderr`` instead returns a bounded
-        separate stream for filename searches. Probes discard stderr."""
+        ``merge_stderr`` mirrors the shell path's stderr handling: kept for real
+        searches (diagnostics name unreadable paths or the error), discarded
+        (``2>/dev/null``) for probes. Like the shell's ``2>&1``-free ``| head``, kept
+        stderr is drained on its own pipe so diagnostics never use up the
+        ``fetch_limit`` lines meant for results; it is prepended to stdout. ``row_mark``
+        prefixes each stdout line, like the shell path's ``| sed``."""
         from tools.environments.local import _kill_process_group_posix, _make_run_env
-        cwd = cwd or getattr(self.env, "cwd", None) or self.cwd
+        cwd = getattr(self.env, "cwd", None) or self.cwd
         args = shlex.split(" ".join(argv))
         try:
             proc = subprocess.Popen(
                 args, cwd=cwd, env=_make_run_env(self.env.env), stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE if merge_stderr or capture_stderr else subprocess.DEVNULL,
-                # detached-spawn: ok — awaited rg under a deadline; group killed on timeout or interrupt
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE if merge_stderr else subprocess.DEVNULL,
+                # detached-spawn: ok — awaited rg under a deadline; the group is killed on timeout or interrupt
                 start_new_session=True)
         except OSError as exc:
-            diagnostic = f"rg: {exc}"[:4096]
-            return ExecuteResult(stdout="" if capture_stderr else diagnostic,
-                                 stderr=diagnostic if capture_stderr else "", exit_code=2)
-        # Record the process group as its leader's pid: start_new_session makes this true,
-        # and a getpgid read-back can race with a short-lived rg child.
+            return ExecuteResult(stdout=f"rg: {exc}", exit_code=2)
+        # Record the group at spawn, as LocalEnvironment._run_bash does: rg can exit between the
+        # poll and the kill below, and on macOS a not-yet-reaped child has no pgid any more. It is
+        # rg's pid by construction (start_new_session), never a getpgid read-back that same race loses.
         from gateway.status import get_process_start_time
         proc._hermes_pgid = proc.pid
         proc._hermes_pgid_start = get_process_start_time(proc.pid)
@@ -720,8 +743,7 @@ class SearchMixin:
         proc.wait()
         drainer.join()
         proc.stdout.close()
-        stderr = ""
-        stdout = b"".join(lines).decode("utf-8", errors="replace")
+        stdout = "".join(row_mark + raw.decode("utf-8", errors="replace") for raw in lines)
         if err_drainer is not None:
             err_drainer.join()
             if proc.stderr is not None:
@@ -729,57 +751,27 @@ class SearchMixin:
             err_text = b"".join(err_chunks).decode("utf-8", errors="replace")
             if err_omitted[0]:
                 err_text = err_text.rstrip("\n") + "\n" + _omitted_diagnostics_line(err_omitted[0]) + "\n"
-            if merge_stderr:
-                stdout = err_text + stdout
-            else:
-                stderr = err_text
+            stdout = err_text + stdout
         if exit_code == 124:
-            return ExecuteResult(stdout=stdout + f"\n[Command timed out after {timeout}s]", exit_code=124, stderr=stderr)
+            return ExecuteResult(stdout=stdout + f"\n[Command timed out after {timeout}s]", exit_code=124)
         if exit_code == 130:
-            return ExecuteResult(stdout=stdout + "\n[Command interrupted]", exit_code=130, stderr=stderr)
+            return ExecuteResult(stdout=stdout + "\n[Command interrupted]", exit_code=130)
         # A killed-at-bound rg reports a signal (negative returncode); head would have
         # left the pipeline at 0 unless rg itself already failed.
-        return ExecuteResult(stdout=stdout, exit_code=0 if bounded.is_set() else proc.returncode, stderr=stderr)
+        return ExecuteResult(stdout=stdout, exit_code=0 if bounded.is_set() else proc.returncode)
 
     def _run_rg_bounded(self, words: list[str], fetch_limit: int, timeout: int, *,
                         merge_stderr: bool = False, native_ok: bool = True,
-                        shell_prefix: str = "", capture_stderr: bool = False,
-                        native_cwd: Optional[str] = None) -> ExecuteResult:
+                        shell_prefix: str = "", row_mark: str = "") -> ExecuteResult:
         """Run an rg command (shell-quoted words) and keep the first ``fetch_limit``
         lines: natively on a local POSIX host, else through the backend shell as
-        ``<prefix><words> | head -n N``. ``native_ok=False`` keeps shell-only
-        forms; ``native_cwd`` scopes either transport without changing the
-        enclosing environment wrapper's observed working directory."""
+        ``<prefix><words> | head -n N``. ``native_ok=False`` keeps a form the native
+ lane cannot express (the multi-root ``cd`` prefix); ``shell_prefix`` is shell-only."""
         if native_ok and self._native_read_enabled():
-            return self._run_rg_native(words, fetch_limit, timeout, merge_stderr=merge_stderr,
-                                       capture_stderr=capture_stderr, cwd=native_cwd)
-        if native_cwd:
-            # The environment records pwd after this command. A bare cd would
-            # relocate the shared terminal and break later relative operations.
-            words = [f"(cd -- {self._escape_shell_arg(native_cwd)} && {' '.join(words)})"]
-        if capture_stderr:
-            return self._run_rg_shell_with_stderr(words, fetch_limit, timeout, shell_prefix)
+            return self._run_rg_native(words, fetch_limit, timeout, merge_stderr=merge_stderr, row_mark=row_mark)
         stderr = "" if merge_stderr else " 2>/dev/null"
-        return self._exec(f"{shell_prefix}{' '.join(words)}{stderr} | head -n {fetch_limit}", timeout=timeout)
-
-    def _run_rg_shell_with_stderr(self, words: list[str], fetch_limit: int,
-                                  timeout: int, shell_prefix: str) -> ExecuteResult:
-        """Separate bounded diagnostics without remote temp files or mixed paths."""
-        marker = f"__HERMES_RG_STDERR_{uuid.uuid4().hex}__"
-        # fd 3 carries only the head-bounded paths. Command substitution captures
-        # stderr through a capped, fully drained pipe. pipefail preserves rg's
-        # status through both pipelines, including the benign full-page SIGPIPE.
-        command = (
-            f"{shell_prefix}{{ diagnostic=$( {{ {' '.join(words)} | head -n {fetch_limit}; }} "
-            "2>&1 1>&3 | { head -c 4096; cat >/dev/null; }); status=$?; "
-            f"printf '\n{marker}%s' \"$diagnostic\"; (exit \"$status\"); }} 3>&1"
-        )
-        result = self._exec(command, timeout=timeout)
-        stdout, separator, diagnostic = result.stdout.rpartition(f"\n{marker}")
-        if separator:
-            result.stdout = stdout
-            result.stderr = diagnostic[:4096]
-        return result
+        return self._exec(f"{shell_prefix}{' '.join(words)}{stderr} | head -n {fetch_limit}{_mark_rows(row_mark)}",
+                          timeout=timeout)
 
     def _quote_executable(self, executable: str) -> str:
         """Quote an executable without leaking controller path semantics."""
@@ -1033,6 +1025,31 @@ class SearchMixin:
                 paths = ", ".join(per_file[:5]) + (f" (+{extra} more)" if extra > 0 else "")
                 return template.format(total=total, n=len(per_file), paths=paths)
         return None
+
+    def hidden_match_counts(self, pattern: str, path: str, file_glob: Optional[str]) -> Optional[dict[str, int]]:
+        """Matching-line count per file with hidden and gitignored files included (heavyweight
+        trees still pruned), from one bounded count-only rg run; None without rg or past the bound.
+        A complete result compares it with its own files to say whether the default skip hid
+        anything, the question models otherwise answer by re-running the search with grep."""
+        rg_executable = self._resolve_command('rg')
+        if not rg_executable:
+            return None
+        path = self._expand_path(path)  # the same backend root the primary search used (~ included)
+        glob_expr = f" --glob {self._escape_shell_arg(file_glob)}" if file_glob else ""
+        words = [self._quote_executable(rg_executable), "--hidden --no-ignore --count --with-filename",
+                 f"{glob_expr} {self._search_prune_glob_args()}",
+                 "-e", self._escape_shell_arg(pattern, translate_path=False), "--", self._escape_native_tool_arg(path)]
+        bound = 1000
+        probe = self._run_rg_bounded(words, bound, timeout=30, shell_prefix="set -o pipefail; ")
+        lines = (probe.stdout or "").splitlines()  # no strip: a name may begin with a space
+        if probe.exit_code not in (0, 1) or len(lines) >= bound:
+            return None
+        counts = {}
+        for line in lines:
+            p, _sep, n = line.rpartition(":")
+            if n.isdigit():
+                counts[p] = int(n)
+        return counts
 
     def _is_broad_local_search_root(self, path: str) -> bool:
         """Whether a no-rg LOCAL root (filesystem root, $HOME or an ancestor of it) is
@@ -1476,15 +1493,16 @@ class SearchMixin:
         ``line_cap`` appends ``| cut -c1-2000`` for engines without --max-columns
         (grep): bounds giant single-line matches at the pipe layer; skipped for
         files_only/count where lines are paths/counts."""
-        fetch_limit = limit + offset + (200 if context > 0 else 0)
+        fetch_limit = limit + offset + 1 + (200 if context > 0 else 0)
+        row_mark = _FILE_ROW_MARK if output_mode == "files_only" else ""
         if line_cap:  # grep/find pipelines: shell only, with the column cap
             parts = cmd_parts + ["|", "head", "-n", str(fetch_limit)]
             if output_mode not in ("files_only", "count"):
                 parts += ["|", "cut", "-c1-2000"]
-            result = self._exec("set -o pipefail; " + " ".join(parts), timeout=60)
+            result = self._exec("set -o pipefail; " + " ".join(parts) + _mark_rows(row_mark), timeout=60)
         else:
             result = self._run_rg_bounded(cmd_parts, fetch_limit, timeout=60, merge_stderr=True,
-                                          shell_prefix="set -o pipefail; ")
+                                          shell_prefix="set -o pipefail; ", row_mark=row_mark)
         return _parse_search_output(result, output_mode, limit, offset, context, warning=warning)
 
     def _search_with_rg(self, pattern: str, path: str, file_glob: Optional[str],
@@ -1536,6 +1554,11 @@ class SearchMixin:
                   file_glob: Optional[str] = None) -> list[str]:
         """``head`` + context/include/mode flags + quoted pattern (argument order is fixed)."""
         parts = list(head)
+        # rg honours an inline ``(?i)``; POSIX ERE has no inline flags (grep warns and
+        # matches nothing), so the documented case-insensitive prefix becomes ``-i``.
+        if pattern.startswith("(?i)"):
+            pattern = pattern[len("(?i)"):]
+            parts.append("-i")
         if context > 0:
             parts.extend(["-C", str(context)])
         if file_glob:

@@ -1,0 +1,29 @@
+--- fork diff ae2a81ccc00e..origin/main gateway/run_adapters.py -> gateway/run_adapters.py; target gateway/run_adapters.py
+@@ -862,7 +879,8 @@
+             carry_inbound_dedup(info.get("predecessor"), adapter)
+             self._wire_adapter_handlers(adapter)
+             # is_reconnect keeps the server-side update queue so offline-period messages are delivered.
+-            success = await self._connect_adapter_with_timeout(adapter, platform, is_reconnect=True)
++            success = await self._connect_adapter_with_timeout(
++                adapter, platform, is_reconnect=True, predecessor=info.get("predecessor"))
+             if success:
+                 await self._install_reconnected_adapter(platform, adapter)
+             elif adapter.has_fatal_error and not adapter.fatal_error_retryable:
+@@ -1345,7 +1476,6 @@
+                     (getattr(self, "_profile_failed_platforms", None) or {}).get(profile_name) or {}) or (
+                     (profile_name, platform) in (getattr(self, "_secondary_held_claims", None) or {})):
+                 continue
+-            # No credential in THIS profile's scope: an adapter would fan inbound across every such profile.
+             with _profile_runtime_scope(profile_home, hydrate_secrets=False):
+                 has_credential = _platform_has_bot_credential(platform, platform_config)
+             if multiplex and not has_credential:
+@@ -1355,6 +1485,9 @@
+                     "[MULTIPLEX] Profile '%s': skipping %s - no bot credential "
+                     "in this profile's secrets", profile_name, platform.value,
+                 )
++                continue
++            from gateway import zero_cut_standby as zcs  # after credential gating, like active startup
++            if platform is Platform.TELEGRAM and zcs.defer_platform(self, platform, platform_config, profile=profile_name):
+                 continue
+             # Relay still uses process-level shared ingress; WhatsApp owns a session per profile.
+             if multiplex and platform is Platform.RELAY:

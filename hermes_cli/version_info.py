@@ -61,7 +61,16 @@ def _derived_version(
     return base_version
 
 
+def _git_unusable(cwd: Path | None = None) -> bool:
+    """Missing git, or macOS's uninstalled CLT stub (any launch opens Apple's install dialog)."""
+    from hermes_cli._subprocess_compat import _git_argv0_unusable
+
+    return _git_argv0_unusable(["git"], cwd=cwd)
+
+
 def _run_git(repo_dir: Path, *args: str) -> str | None:
+    if _git_unusable(repo_dir):
+        return None
     try:
         result = subprocess.run(
             ["git", *args], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=3, cwd=str(repo_dir),
@@ -256,36 +265,36 @@ def _git_version_info(repo_dir: Path, *, include_untracked: bool = False, revisi
         status_command = ["git", "--no-optional-locks", "status", "--porcelain"]
         if not include_untracked:
             status_command.append("-uno")
-        dirty_result = subprocess.run(
-            status_command,
-            capture_output=True,
-            text=True, encoding="utf-8", errors="replace",
-            timeout=3,
-            cwd=str(repo_dir),
-            check=False,
-        )
-        dirty = revision == "HEAD" and dirty_result.returncode == 0 and bool((dirty_result.stdout or "").strip())
+        dirty = False
+        if not _git_unusable(repo_dir):
+            dirty_result = subprocess.run(
+                status_command,
+                capture_output=True,
+                text=True, encoding="utf-8", errors="replace",
+                timeout=3,
+                cwd=str(repo_dir),
+                check=False,
+            )
+            dirty = dirty_result.returncode == 0 and bool((dirty_result.stdout or "").strip())
     except (OSError, subprocess.SubprocessError):
         dirty = False
 
-    tags = _run_git(repo_dir, "tag", "--merged", revision, "--list", "v[0-9]*")
+    tags = _run_git(repo_dir, "tag", "--merged", "HEAD", "--list", "v[0-9]*")
     releases = [
         tag[1:]
         for tag in (tags or "").splitlines()
         if STABLE_TAG_RE.fullmatch(tag)
     ]
-    base_version = max(releases, key=_release_key) if releases else "unknown"
-    release_ref = f"v{base_version}"
-    recorded = _recorded_release_baseline(repo_dir, revision)
-    if recorded and (not releases or _release_key(recorded[0]) > _release_key(base_version)):
-        releases.append(recorded[0])
-        base_version, release_ref = recorded
+    base_version = (
+        max(releases, key=lambda value: tuple(int(part) for part in value.split(".")))
+        if releases else "unknown"
+    )
     distance = _parse_nonnegative(
-        _run_git(repo_dir, "rev-list", "--count", f"{release_ref}..{revision}")
+        _run_git(repo_dir, "rev-list", "--count", f"v{base_version}..HEAD")
     ) if releases else None
     if not releases:
-        base_version, distance = _calver_release_version(repo_dir, revision) or ("unknown", None)
-    short_commit = _run_git(repo_dir, "rev-parse", "--short=7", revision)
+        base_version, distance = _calver_release_version(repo_dir) or ("unknown", None)
+    short_commit = _run_git(repo_dir, "rev-parse", "--short=7", "HEAD")
     if base_version == "unknown" and short_commit:
         display_version = f"git.{short_commit}{'.dirty' if dirty else ''}"
     else:

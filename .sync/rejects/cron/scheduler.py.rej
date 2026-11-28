@@ -1,0 +1,376 @@
+--- fork diff ae2a81ccc00e..origin/main cron/scheduler.py -> cron/scheduler.py; target cron/scheduler.py
+@@ -527,13 +562,15 @@
+     _ensure_cron_dir, advance_next_runs, claim_dispatch, claim_job_for_fire, fire_claim_fence,
+     clear_run_claim, get_due_jobs, heartbeat_fire_claim, heartbeat_run_claim, mark_job_run,
+     save_job_output, self_removal_delivery_allowed, self_removal_delivery_scope, use_cron_store)
+-from cron import store_health
++from cron import scheduler_failure_copy, store_health
+ from cron.execution_identity import enter_cron_execution, exit_cron_execution
+ from cron.executions import (
+     FIRER_FINISHED_STATES, _TERMINAL_STATES, HANDOFF_ADOPTION_GRACE_SECONDS, create_execution, finish_execution,
+     get_execution, mark_execution_handoff_pending, mark_execution_running,
+-    recover_interrupted_executions, settle_unstarted_execution, terminalize_dead_owner)
++    record_delivery_outcome, recover_interrupted_executions, settle_unstarted_execution, terminalize_dead_owner)
+ from cron.scheduler_liveness import ExecutionProgressStamper, _inactivity_watchdog_loop
++from cron.scheduler_review import enqueue_review, record_review_suppression
++from cron.scheduler_worker_failure import finish_interrupted_run
+ from cron.scheduler_bookkeeping import _classify_delivery_outcome
+ from cron.cancellation import (CancelRequest, _CancelEventLike, _CombinedCancelEvent, cancel_reason,
+                                clear_cancel, finish_lost_execution,
+@@ -1800,76 +1949,6 @@
+         logger.warning("Job '%s': MCP initialization failed (non-fatal): %s", job_id, _mcp_exc)
+ 
+ 
+-def _open_cron_session_db(job: dict):
+-    """Bound store acquisition separately from the conversation watchdog.
+-
+-    Canonical runs borrow the owner's exact store and fail closed on acquisition
+-    errors. Only the legacy non-owner helper path may return no session store.
+-    """
+-    # Initialize the SQLite session store so cron job messages are persisted and discoverable via
+-    # session_search (same pattern as gateway/run.py) — only now, after every early-return path (wake-gate,
+-    # prompt validation, drift skip) has passed, so a gated run never opens state.db just to abandon the
+-    # handle (#96290). Bounded with its own timeout (separate from HERMES_CRON_TIMEOUT, which only watches
+-    # the agent's run_conversation below): SessionDB.__init__ opens/migrates state.db synchronously and has
+-    # no timeout of its own against a wedged sqlite3.connect (e.g. a stale flock left by a crashed sibling
+-    # process). An unbounded hang here would wedge the job's worker thread, so the init is bounded and a
+-    # timeout proceeds without a session store instead of blocking the run forever.
+-    from gateway.session_cron import current_execution
+-    owner = current_execution()
+-    from agent.runtime_session_store import WorkerPersistenceError, is_worker_process
+-    if owner is None and is_worker_process():
+-        # Do not turn an unsupported worker assignment into the legacy None
+-        # fallback: that would run billed inference without durable persistence.
+-        raise WorkerPersistenceError('worker_cron_registration_required')
+-    _session_db_timeout = _get_session_db_timeout()
+-    try:
+-        from hermes_state_registry import acquire
+-
+-        def acquire_store():
+-            if owner is None:
+-                return acquire()
+-            db = acquire(Path(owner[0].db.db_path))
+-            if db is not owner[0].db:
+-                from hermes_state_registry import release_or_close
+-                release_or_close(db)
+-                raise RuntimeError('cron requires the canonical owner store')
+-            return db
+-
+-        if _session_db_timeout <= 0:
+-            return acquire_store()
+-        _session_db_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+-        # Copy the context so a profile run resolves ITS OWN home/state.db on the worker thread
+-        # instead of the process-global default.
+-        _session_db_context = contextvars.copy_context()
+-        _session_db_future = _session_db_pool.submit(_session_db_context.run, acquire_store)
+-        try:
+-            return _session_db_future.result(timeout=_session_db_timeout)
+-        except concurrent.futures.TimeoutError:
+-            # The abandoned worker may still finish; close its late result or its SQLite FDs leak.
+-            # The worker is abandoned (shutdown below doesn't wait for it). If SessionDB() later completes
+-            # inside it, the future's result would be orphaned and its SQLite FDs (.db, WAL, SHM) leak until
+-            # process exit. Register a done-callback that retrieves and closes any eventual late result
+-            # (#72782).
+-            from cron.scheduler_detached_worker import _close_late_session_db_result
+-            _session_db_future.add_done_callback(_close_late_session_db_result)
+-            raise
+-        finally:
+-            # Abandon a wedged connect() rather than blocking shutdown on it.
+-            _session_db_pool.shutdown(wait=False)
+-    except concurrent.futures.TimeoutError:
+-        if owner is not None:
+-            raise TimeoutError("Canonical cron session store acquisition timed out")
+-        logger.error(
+-            "Job '%s': SessionDB init did not return within %.0fs — proceeding "
+-            "without a session store for this run instead of blocking it forever",
+-            job.get("id", "?"), _session_db_timeout)
+-    except Exception as e:
+-        if owner is not None:
+-            raise
+-        logger.debug("Job '%s': SQLite session store not available: %s", job.get("id", "?"), e)
+-    return None
+-
+-
+ def _raise_inactivity_timeout(agent, job_name: str, limit_s: float) -> None:
+     """Log the agent's last activity, hard-interrupt it and raise TimeoutError."""
+     _activity = {}
+@@ -2155,11 +2241,14 @@
+         logger.debug("Job '%s': failed to set cron session title: %s", job_id, e)
+         # Never leave the session untitled.
+         # Try the next free title in the lineage, then a bare id-stamped title. See #50535.
+-        for _fallback in (
+-            getattr(_session_db, "get_next_title_in_lineage", lambda b: b)(f"cron {job_id}"),
+-            f"cron {job_id} {_final_cron_session_id[-6:]}"):
++        # Resolve each fallback inside the guard: after a cleanup timeout the bounded proxy fails
++        # every call, and an escape here would skip end/release and mask the run's own result.
++        _fallbacks = (
++            lambda: getattr(_session_db, "get_next_title_in_lineage", lambda b: b)(f"cron {job_id}"),
++            lambda: f"cron {job_id} {_final_cron_session_id[-6:]}")
++        for _fallback in _fallbacks:
+             try:
+-                if _set_cron_session_title(_session_db, _final_cron_session_id, _fallback):
++                if _set_cron_session_title(_session_db, _final_cron_session_id, _fallback()):
+                     break
+             except (Exception, KeyboardInterrupt):
+                 continue
+@@ -2233,96 +2322,6 @@
+ _RunResult = tuple[bool, str, str, Optional[str]]
+ 
+ 
+-def _prepare_job_prompt(
+-    job: dict, job_id: str, job_name: str, extra_prompt: Optional[str], cancel_event,
+-) -> tuple[Optional[_RunResult], Optional[str]]:
+-    """Run every pre-agent gate and build the prompt. Returns ``(early_result, prompt)``: an early
+-    result short-circuits ``run_job`` (no_agent job, empty payload, monitor gate, wake gate,
+-    injection block, empty prompt); otherwise ``prompt`` is set."""
+-    # Fail closed on a corrupt config.yaml: defaults would let auto-detection bill a provider the
+-    # user never chose. no_agent jobs are exempt. Escape hatch: HERMES_IGNORE_USER_CONFIG=1.
+-    if not job.get("no_agent"):
+-        from hermes_cli.config import InvalidUserConfigError, require_parseable_user_config
+-
+-        try:
+-            require_parseable_user_config()
+-        except InvalidUserConfigError as exc:
+-            logger.error("Job '%s': refusing to run — %s", job_id, exc)
+-            return (False, f"# Cron Job: {job_name}\n\nError: {exc}\n", "", str(exc)), None
+-
+-    # no_agent short-circuits BEFORE importing run_agent / opening SessionDB.
+-    if job.get("no_agent"):
+-        return _run_no_agent_job(job, job_id, job_name, cancel_event), None
+-
+-    # Legacy / hand-edited job with nothing to run: pause it instead of waking the LLM every fire.
+-    from cron.jobs import EMPTY_PAYLOAD_ERROR, job_payload_is_empty
+-
+-    if job_payload_is_empty(job):
+-        return _block_and_pause_job(job_id, job_name, EMPTY_PAYLOAD_ERROR), None
+-
+-    _early, extra_prompt, monitor_context = _apply_monitor_gate(job, job_id, job_name, extra_prompt)
+-    if _early is not None:
+-        return _early, None
+-
+-    # Wake-gate: run the pre-check script BEFORE building the prompt; its result is passed into
+-    # _build_job_prompt so the script runs only once.
+-    # NOTE: the SQLite session store used to be initialized here, BEFORE the wake-gate and prompt-validation
+-    # early returns below. Every gated run (``wakeAgent: false``, blocked prompt) opened state.db and
+-    # returned without reaching the finally that closes it, relying on GC to release the handle. Init now
+-    # happens inside the main try, right before the agent is constructed — after every early-return path
+-    # (#96290).
+-    prerun_script = None
+-    script_path = job.get("script")
+-    if script_path:
+-        prerun_script = _run_job_script_with_claim_heartbeat(
+-            job,
+-            script_path,
+-            workdir=_resolve_job_workdir(job, job_id),
+-            cancel_event=cancel_event,
+-        )
+-        _ran_ok, _script_output = prerun_script
+-        if _ran_ok and not _parse_wake_gate(_script_output):
+-            logger.info("Job '%s' (ID: %s): wakeAgent=false, skipping agent run", job_name, job_id)
+-            note_cron_skipped(job)
+-            silent_doc = (
+-                f"# Cron Job: {job_name}\n\n"
+-                f"**Job ID:** {job_id}\n"
+-                f"**Run Time:** {_hermes_now().strftime('%Y-%m-%d %H:%M:%S')}\n\n"
+-                "Script gate returned `wakeAgent=false` — agent skipped.\n"
+-            )
+-            return (True, silent_doc, SILENT_MARKER, None), None
+-
+-    try:
+-        prompt = _build_job_prompt(
+-            job, prerun_script=prerun_script, extra_prompt=extra_prompt,
+-            runtime_data_prompt=monitor_context,
+-        )
+-    except CronPromptInjectionBlocked as block_exc:
+-        # Injection scanner tripped: refuse this tick and tell the operator WHY.
+-        logger.warning(
+-            "Job '%s' (ID: %s): blocked by prompt-injection scanner — %s", job_name, job_id, block_exc,
+-        )
+-        blocked_doc = (
+-            f"# Cron Job: {job_name}\n\n"
+-            f"**Job ID:** {job_id}\n"
+-            f"**Run Time:** {_hermes_now().strftime('%Y-%m-%d %H:%M:%S')}\n"
+-            f"**Status:** BLOCKED\n\n"
+-            "The assembled prompt (job prompt, plus any skill content or run data) "
+-            "tripped the cron injection scanner and the agent was NOT run.\n\n"
+-            f"**Scanner result:** {block_exc}\n\n"
+-            "Edit the job prompt, or audit the skill(s) attached to this job, for "
+-            "the pattern named above or invisible-unicode markers. If the content is "
+-            "legitimate and the match is a false positive, rephrase it to avoid the "
+-            "threat pattern (`cron/prompt_scan.py`)."
+-        )
+-        return (False, blocked_doc, "", str(block_exc)), None
+-    if prompt is None:
+-        logger.info("Job '%s': script produced no output, skipping AI call.", job_name)
+-        note_cron_skipped(job)
+-        return (True, "", SILENT_MARKER, None), None
+-    return None, prompt
+-
+-
+ _CRON_DELIVERY_VARS = (
+     "HERMES_CRON_AUTO_DELIVER_PLATFORM",
+     "HERMES_CRON_AUTO_DELIVER_CHAT_ID",
+@@ -2561,26 +2574,33 @@
+     ``extra_prompt``: optional per-run context from ``cronjob(action='run', prompt=...)`` (#57331). Appended
+     to the stored prompt for this fire only — never persisted to the job definition.
+     """
++    job_id = job["id"]
++    job_name = str(job.get("name") or job.get("prompt") or job_id or "cron job")
++    job.pop("_script_failed", None)
++    # no_agent short-circuits BEFORE importing run_agent / opening SessionDB.
++    if job.get("no_agent"):
++        return _run_no_agent_job(job, job_id, job_name, cancel_event)
++    # Malformed jobs need no agent admission. Pause in the firing context so its
++    # run-local ownership marker can still authorize the one blocked-run alert.
++    from cron.jobs import EMPTY_PAYLOAD_ERROR, job_payload_is_empty
++
++    if job_payload_is_empty(job):
++        return _block_and_pause_job(job_id, job_name, EMPTY_PAYLOAD_ERROR)
+     from gateway.session_cron import current_execution
+     owner_execution = current_execution()
+     if owner_execution is not None and owner_execution[2:] != (job['id'], execution_id):
+         owner_execution = None
+-    if not job.get("no_agent") and owner_execution is None:
++    if owner_execution is None:
+         from cron.scheduler_authority import run_canonical_job
+         return run_canonical_job(job, extra_prompt=extra_prompt, cancel_event=cancel_event,
+                                  execution_id=execution_id)
+-    job_id = job["id"]
+-    job_name = str(job.get("name") or job.get("prompt") or job_id or "cron job")
++    job.pop("_session_store_unavailable", None)
++    prompt = str(job.get("prompt") or "")
++    script_error = None
+ 
+-    early, prompt = _prepare_job_prompt(job, job_id, job_name, extra_prompt, cancel_event)
+-    if early is not None:
+-        return early
+-    from run_agent import AIAgent
+-
+     _cron_session_id = (owner_execution[1] if owner_execution is not None else
+                         f"cron_{job_id}_{_hermes_now().strftime('%Y%m%d_%H%M%S')}")
+     logger.info("Running job '%s' (ID: %s)", job_name, job_id)
+-    logger.info("Prompt: %s", prompt[:100])
+ 
+     agent = None
+     model = ""
+@@ -2588,8 +2608,17 @@
+     _audit: Optional[_FireAudit] = None
+     _worker_state: dict = {}
+     scope = _CronRunScope(job, job_id, execution_id)
++    _dependency_started = time.monotonic()
+     try:
+         scope.enter()
++        # Gate scripts and monitors can acknowledge work. Acquire first so a store outage
++        # cannot consume their state, with every early return covered by this finally.
++        _session_db = _open_cron_session_db(job)
++        early, prompt, script_error = _prepare_job_prompt(job, job_id, job_name, extra_prompt, cancel_event)
++        if early is not None:
++            return _merge_script_failure(early, script_error, job=job)
++        from run_agent import AIAgent
++        logger.info("Prompt: %s", prompt[:100])
+         if scope.workdir:
+             logger.info("Job '%s': using task-scoped workdir %s", job_id, scope.workdir)
+         _reload_dotenv_and_publish_delivery_target(job)
+@@ -2599,11 +2628,9 @@
+         model = jc.model
+         setup = _resolve_cron_agent_setup(job, job_id, job_name, jc)
+         if setup.blocked is not None:
+-            return setup.blocked
++            return _merge_script_failure(setup.blocked, script_error, job=job)
+         model = setup.model
+ 
+-        # Open state.db only after every early-return gate has passed.
+-        _session_db = _open_cron_session_db(job)
+         agent = _construct_cron_agent(
+             AIAgent, job, _cfg, setup, workdir=scope.workdir, session_id=_cron_session_id,
+             session_db=_session_db)
+@@ -2581,19 +2610,27 @@
+                             prompt_stamp=f"{_PROMPT_FRAME}{len(framed_prompt)}\n")
+             + f"{_RESPONSE_FRAME}{len(logged_response)}\n{_RESPONSE_HEADING}{logged_response}{_RESPONSE_TERMINATOR}"
+         )
+-        logger.info("Job '%s' completed successfully", job_name)
+-        _audit.write(dict(result, response_silent=_is_cron_silence_response(final_response or "")), None)
+-        return True, output, final_response, None
++        outcome = _merge_script_failure((True, output, final_response, None), script_error, job=job)
++        logger.info("Job '%s' completed (success=%s)", job_name, outcome[0])
++        _audit.write(dict(result, response_silent=_is_cron_silence_response(final_response or "")), outcome[3])
++        return outcome
+ 
+-    except (Exception, ConfigBackendUnavailable) as e:  # the plane being down fails THIS fire only
+-        error_msg = f"{type(e).__name__}: {e!s}"
++    except (Exception, ConfigBackendUnavailable) as e:
++        if isinstance(e, CronSessionStoreUnavailable):
++            job["_session_store_unavailable"] = True
++        from cron.dependency_timeout import annotate_job_failure
++        named = annotate_job_failure(
++            e, base_url=getattr(agent, "base_url", None) or job.get("base_url"),
++            elapsed=time.monotonic() - _dependency_started)
++        error_msg = _merge_script_failure(
++            (False, "", "", f"{type(named).__name__}: {named!s}"), script_error, job=job)[3]
+         logger.exception("Job '%s' failed: %s", job_name, error_msg)
+         # Cowork-style unreachable-model re-run (cron/unreachable_retry.py): flag failures where
+         # the model was never reached (transient network/DNS, zero API calls) so the bookkeeping
+         # tail can schedule a bounded automatic re-run instead of waiting a full period.
+         try:
+             from cron.unreachable_retry import is_model_unreachable_failure
+-            if is_model_unreachable_failure(e, agent):
++            if not isinstance(e, CronSessionStoreUnavailable) and is_model_unreachable_failure(e, agent):
+                 job["_model_unreachable"] = True
+             # Provider usage window closed for a known duration (cron/quota_hold.py): flag it so the
+             # bookkeeping tail parks the job past the window instead of re-firing into it (#89376).
+@@ -2620,8 +2657,19 @@
+             workdir=scope.workdir)
+         scope.exit()
+         if _session_db and not _worker_teardown_deferred:
+-            _finalize_cron_session(_session_db, agent, job_id, job_name, _cron_session_id,
+-                                   workdir=scope.workdir)
++            if agent is None:
++                from hermes_state_registry import release_or_close
++                _run_cron_cleanup_with_timeout(
++                    lambda: release_or_close(_session_db), job_id=job_id,
++                    label="unused session store release")
++            else:
++                # Finalization is best-effort bookkeeping: it must never replace the run's
++                # result or skip the agent teardown below.
++                try:
++                    _finalize_cron_session(_session_db, agent, job_id, job_name, _cron_session_id,
++                                           workdir=scope.workdir)
++                except (Exception, KeyboardInterrupt) as e:
++                    logger.warning("Job '%s': cron session finalization failed: %s", job_id, e)
+         # Tear down the ephemeral agent or the gateway leaks fds per tick (EMFILE). With deferred
+         # teardown, hand the live agent back: delivery needs a live async client.
+         # Release subprocesses, terminal sandboxes, browser daemons, and the main OpenAI/httpx client held
+@@ -3069,18 +3194,27 @@
+         logger.warning("Job '%s': skipping delivery after fire claim ownership loss", job["id"])
+ 
+     if not d.should_deliver:
++        record_review_suppression(job, deliver_content, d.success)
++        if commit_result is not None:
++            commit_result()
+         return
+     d.unresolved_origin = (
+         _normalize_deliver_value(_delivery_lane_value(job, for_failure=not d.success)) == "origin"
+         and not _resolve_delivery_targets(job, for_failure=not d.success)
+     )
+-    execution_id = job.get('execution_id')
+-    if execution_id and not job.get('no_agent'):
+-        from cron.delivery_queue import enqueue
+-        # Nothing to send: an origin-less job is ``not_configured``, never a queued "delivery".
+-        if d.unresolved_origin or _normalize_deliver_value(
+-                _delivery_lane_value(job, for_failure=not d.success)) == "local":
++    normalized_deliver = _normalize_deliver_value(
++        _delivery_lane_value(job, for_failure=not d.success))
++    execution_id = job.get("execution_id")
++    queue_delivery = bool(execution_id and not job.get("no_agent")
++                          and not d.unresolved_origin and normalized_deliver != "local")
++    if execution_id and not job.get("no_agent") and (d.unresolved_origin or normalized_deliver == "local"):
++        # A self-paused blocked run may still send its one failure notice directly. Operator pauses,
++        # and origin-less runs without that exact marker, stay fail-closed.
++        from cron.jobs import _self_pause_delivery_allowed
++        if not _self_pause_delivery_allowed(job):
+             return
++    if queue_delivery:
++        from cron.delivery_queue import enqueue
+         queued_job = dict(job)
+         if d.failure_incident_id:
+             queued_job["_failure_incident_id"] = d.failure_incident_id

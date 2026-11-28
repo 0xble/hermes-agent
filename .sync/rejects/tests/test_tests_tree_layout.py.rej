@@ -1,0 +1,13 @@
+--- fork diff ae2a81ccc00e..origin/main tests/test_tests_tree_layout.py -> tests/test_tests_tree_layout.py; target tests/test_tests_tree_layout.py
+@@ -28,8 +28,10 @@
+ # "installation": python driver for the tests/install shell e2e assets.
+ # "_fixtures": topic modules tests/conftest.py is split into — suite-wide
+ # plumbing (env filtering, live-system guard, platform gating), not tests.
++# "drills": live cross-process Telegram handover harnesses, which intentionally
++# do not mirror a production package.
+ _NON_MIRROR_DIRS = {
+-    "compat", "installation", "_fixtures",
++    "compat", "installation", "_fixtures", "drills",
+     "ci", "conformance", "dashboard", "desktop", "docker", "e2e", "evals",
+     "fakes", "fixtures", "install", "integration", "manual",
+     "monitoring", "perf_guards", "scripts", "secret_sources",

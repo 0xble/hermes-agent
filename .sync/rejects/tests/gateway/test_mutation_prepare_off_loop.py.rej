@@ -1,0 +1,10 @@
+--- fork diff ae2a81ccc00e..origin/main tests/gateway/test_mutation_prepare_off_loop.py -> tests/gateway/test_mutation_prepare_off_loop.py; target tests/gateway/test_mutation_prepare_off_loop.py
+@@ -34,7 +35,7 @@
+                              _resolve_session_agent_runtime=lambda **k: ('frozen', {}))
+     runner._adapter_for_source = lambda source: runner.adapters.get(source.platform)
+     authority = SessionAuthority(runner, profile_id='owned', instance_id='owner', db=db,
+-                                 epoch=rt.begin_runtime_epoch(db, instance_id='owner'))
++                                 epoch=_begin_owned_runtime_epoch(db, instance_id='owner'))
+     owner = AuthorityConnection(authority, object(), {'user_id': 'human'})
+     ref = create_local_session(authority, owner.actor, dict(request_id='m', source='cli', cwd=str(tmp_path),
+                                                             model='frozen', toolsets=[]))

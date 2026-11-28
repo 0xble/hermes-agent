@@ -1,0 +1,55 @@
+--- fork diff ae2a81ccc00e..origin/main gateway/run_turn_hygiene.py -> gateway/run_turn_hygiene.py; target gateway/run_turn_hygiene.py
+@@ -175,10 +286,12 @@
+         with image_cost_context(learned_image_token_cost(hs.model, hs.base_url)):
+             if session_entry.last_prompt_tokens <= 0:
+                 from agent.usage_anchor import persisted_anchor_tokens
+-                _session_db = getattr(self, "_session_db", None)
+-                _anchored = persisted_anchor_tokens(
+-                    getattr(_session_db, "_db", _session_db), session_entry.session_id, history,
+-                )
++                def _read_anchor():
++                    session_db = getattr(self, "_session_db", None)
++                    return persisted_anchor_tokens(
++                        getattr(session_db, "_db", session_db), session_entry.session_id, history,
++                    )
++                _anchored = await asyncio.to_thread(_read_anchor)
+             if session_entry.last_prompt_tokens > 0:
+                 _approx_tokens, _token_source = session_entry.last_prompt_tokens, "actual"
+             elif _anchored is not None:
+@@ -195,20 +308,23 @@
+             # failing compression is not re-triggered on every restart.
+             # The in-memory dict was reset on every restart, re-triggering the same failing compression and
+             # wedging session storage (#74136).
+-            _session_db = getattr(self, "_session_db", None)
+-            _getter = getattr(getattr(_session_db, "_db", _session_db), "get_compression_failure_cooldown", None)
+-            if _getter is not None:
+-                _cooldown_state = None
+-                with suppress(Exception):
+-                    _cooldown_state = _getter(session_entry.session_id)
+-                if _cooldown_state and _cooldown_state.get("remaining_seconds", 0) > 0:
+-                    logger.info(
+-                        "Session hygiene: skipping compression for %s; "
+-                        "previous failure cooldown active for %.1fs",
+-                        session_entry.session_id, _cooldown_state["remaining_seconds"],
+-                    )
+-                    _needs_compress = False
++            def _read_cooldown():
++                session_db = getattr(self, "_session_db", None)
++                getter = getattr(getattr(session_db, "_db", session_db), "get_compression_failure_cooldown", None)
++                return getter(session_entry.session_id) if getter is not None else None
+ 
++            _cooldown_state = None
++            await self._hmwa_hygiene_await_pending_cooldown(session_entry.session_id)
++            with suppress(Exception):
++                _cooldown_state = await asyncio.to_thread(_read_cooldown)
++            if _cooldown_state and _cooldown_state.get("remaining_seconds", 0) > 0:
++                logger.info(
++                    "Session hygiene: skipping compression for %s; "
++                    "previous failure cooldown active for %.1fs",
++                    session_entry.session_id, _cooldown_state["remaining_seconds"],
++                )
++                _needs_compress = False
++
+         if _needs_compress and await self._session_has_compression_in_flight(session_key):
+             # A prior compression still holds the durable lock (e.g. a shielded worker left by /stop):
+             # another attempt would wait up to 600s behind a commit the fence will refuse.

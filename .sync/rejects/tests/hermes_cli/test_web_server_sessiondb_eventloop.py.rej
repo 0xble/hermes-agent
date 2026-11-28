@@ -1,0 +1,10 @@
+--- fork diff ae2a81ccc00e..origin/main tests/hermes_cli/test_web_server_sessiondb_eventloop.py -> tests/hermes_cli/test_web_server_sessiondb_eventloop.py; target tests/hermes_cli/test_web_server_sessiondb_eventloop.py
+@@ -124,7 +124,7 @@
+     from gateway.session_authority import LiveSession, SessionAuthority
+     from gateway.session_contract import SessionActor
+     from hermes_state import SessionDB
+-    from hermes_state_runtime import begin_runtime_epoch
++    from tests.fakes.runtime_owner import begin_runtime_epoch
+ 
+     def _open_db(*_args, **_kwargs):
+         raise AssertionError("rename must not open its own SessionDB writer")

@@ -1,0 +1,11 @@
+--- fork diff ae2a81ccc00e..origin/main tests/gateway/test_control_socket.py -> tests/gateway/test_control_socket.py; target tests/gateway/test_control_socket.py
+@@ -364,7 +376,8 @@
+         try:
+             pointer = home / "gateway.sock.path"
+             target = Path(pointer.read_text(encoding="utf-8"))
+-            assert server._bind_path == target and target.name == "control.sock"
++            assert server._bind_path == target
++            assert target.name.startswith("hermes-gw-") and target.suffix == ".sock"
+             assert stat.S_IMODE(pointer.lstat().st_mode) == 0o600
+             assert stat.S_IMODE(target.parent.lstat().st_mode) == 0o700
+             loop = asyncio.get_running_loop()

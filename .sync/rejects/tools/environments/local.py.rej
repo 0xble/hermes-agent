@@ -1,0 +1,40 @@
+--- fork diff ae2a81ccc00e..origin/main tools/environments/local.py -> tools/environments/local.py; target tools/environments/local.py
+@@ -1264,11 +1334,18 @@
+                   stdin_data: str | None = None) -> subprocess.Popen:
+         bash = _find_bash()
+         run_env = _make_run_env(self.env)
+-        # Login invocations (init_session's env snapshot) source the user's rc /
+-        # custom init files so nvm/asdf/pyenv land on PATH in the snapshot; then the
+-        # spawn env's dirs a resetting profile dropped are re-appended (#56634).
++        # Login invocations still load shell functions and custom init files. A login
++        # profile may reset PATH, so carry the selected toolchain separately through it.
+         if login:
+-            cmd_string = _append_dropped_path_entries(cmd_string, run_env.get("PATH", ""))
++            if not _IS_WINDOWS:
++                from agent.session_client_env import bound_client_env
++                if bound_client_env() is not None or 'PATH' in self.env:
++                    run_env['_HERMES_LOCAL_LAUNCH_PATH'] = run_env.get('PATH', '')
++                    cmd_string = ('export PATH="$_HERMES_LOCAL_LAUNCH_PATH"\n'
++                                  'unset _HERMES_LOCAL_LAUNCH_PATH\n' + cmd_string)
++                else:
++                    # Unbound shells keep login-selected precedence and regain dropped tools.
++                    cmd_string = _append_dropped_path_entries(cmd_string, run_env.get("PATH", ""))
+             cmd_string = _prepend_shell_init(cmd_string, _resolve_shell_init_files())
+         args = [bash, *(["-l"] if login else []), "-c", cmd_string]
+         self._recover_cwd()
+@@ -1368,9 +1457,14 @@
+         import glob
+         try:
+             # Delegated children's per-task snapshots (``_task_snapshot_path``) and their temps.
+-            stale = glob.glob(f"{self._snapshot_path}.tmp.*") + glob.glob(f"{self._snapshot_path[:-3]}-*.sh*")
++            stale = [] if _PROCESS_EXIT_CLEANUP.get() else (
++                glob.glob(f"{self._snapshot_path}.tmp.*")
++                + glob.glob(f"{self._snapshot_path[:-3]}-*.sh*")
++            )
+         except Exception:
+             stale = []
+         for f in (self._snapshot_path, self._cwd_file, *stale):
+             with contextlib.suppress(OSError):
+                 os.unlink(f)
++        from tools.environments.base import _forget_task_snapshots
++        _forget_task_snapshots(self._snapshot_path[:-3])

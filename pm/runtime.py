@@ -5,6 +5,7 @@ application dependencies or adds the manager's dependencies to that process.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -15,7 +16,7 @@ import sys
 from typing import Callable
 import uuid
 
-from pm.filesystem import native
+from pm.filesystem import long_root, native
 from pm.package import InstallError
 
 
@@ -110,8 +111,17 @@ def _validate(python: Path, env: dict[str, str]) -> str:
     return checked.stderr.strip() or f"exit {checked.returncode}" if checked.returncode else ""
 
 
+@contextmanager
+def _prepare_lock(root: Path, *, timeout: float | None):
+    """Serialize staging and collection of *root*'s generations; yields whether the lock is held."""
+    from pm.filesystem import moved_lock
+
+    with moved_lock(root / ".prepare.lock", root.parent / "locks" / "prepare.lock", timeout=timeout) as held:
+        yield held
+
+
 # Generations this process resolved for a child. The lease is taken under
-# .prepare.lock, which the collector also holds, so a publish + `pm gc` between
+# the prepare lock, which the collector also holds, so a publish + `pm gc` between
 # this return and the child's own lease cannot remove the child's generation.
 # It lives as long as this process (one lease per generation, not per call):
 # children may still be starting from an older generation after a newer one
@@ -134,62 +144,50 @@ def prepare_runtime(uv: Path, python: Path, root: Path, *, offline: bool = False
     Generations are immutable after publication. Failed preparation leaves the
     previous generation intact, including when an old worker is still running.
     """
-    from pm.filesystem import lock_fd
     from pm.lock import _write
     from pm.runtime_stage import stage_runtime  # noqa: TID251
-    from pm.environments import record_install_use
-    from hermes_cli.runtime_state import runtime_lock
-    from pm.paths import repo_root
 
-    # PM's dependency project is pm/, but its install state belongs to the
-    # checkout. Recovery, permissions, and GC all fence that checkout's key.
-    install_project = repo_root()
     project = project or Path(__file__).resolve().parent
     identity = _inputs(project, python)
     env = runtime_environment()
-    with runtime_lock(install_project, timeout=None) as held:
-        if not held:
-            raise InstallError("pm-runtime", "dependency install state is busy")
-        root.mkdir(parents=True, exist_ok=True)
-        record_install_use(install_project)
-        with (root / ".prepare.lock").open("a+b") as lock:
-            lock_fd(lock.fileno(), wait=True)
-            selected = root / "selected.json"
-            try:
-                fact = json.loads(selected.read_text(encoding="utf-8"))
-            except FileNotFoundError:
-                fact = {}
-            # Records from before canonicalization spell the path as launched; for a
-            # home under a symlink (/home -> /var/home) that is still this interpreter.
-            if fact.get("inputs") in (identity, _inputs(project, python, as_spelled=True)):
-                environment = root / fact["generation"]
-                if (environment / "pm-runtime.json").is_file() and not _validate(_python(environment), env):
-                    _hold_for_children(environment)
-                    return _python(environment)
-            if not bootstrap:
-                raise InstallError("pm-runtime", "not installed or outdated and lazy installs are disabled",
-                                   "run `hermes pm install` to prepare the independent PM runtime")
-            generation = Path("generations") / uuid.uuid4().hex
-            environment = root / generation
-            try:
-                print("Preparing the isolated Hermes runtime…", file=sys.stderr, flush=True)
-                executable = stage_runtime(uv, python, environment, project=project, offline=offline, cache=cache)
-                (environment / ".lease-managed").touch()
-                _write(environment / "pm-runtime.json", {"inputs": identity})
-                _write(selected, {"inputs": identity, "generation": generation.as_posix()})
-            except BaseException:
-                shutil.rmtree(environment, ignore_errors=True)
-                raise
-            _hold_for_children(environment)
-            return executable
+    root.mkdir(parents=True, exist_ok=True)
+    with _prepare_lock(root, timeout=None):
+        selected = root / "selected.json"
+        try:
+            fact = json.loads(selected.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            fact = {}
+        # Records from before canonicalization spell the path as launched; for a
+        # home under a symlink (/home -> /var/home) that is still this interpreter.
+        if fact.get("inputs") in (identity, _inputs(project, python, as_spelled=True)):
+            environment = root / fact["generation"]
+            if (environment / "pm-runtime.json").is_file() and not _validate(_python(environment), env):
+                _hold_for_children(environment)
+                return _python(environment)
+        if not bootstrap:
+            raise InstallError("pm-runtime", "not installed or outdated and lazy installs are disabled",
+                               "run `hermes pm install` to prepare the independent PM runtime")
+        generation = Path("generations") / uuid.uuid4().hex
+        environment = root / generation
+        try:
+            print("Preparing the isolated Hermes runtime…", file=sys.stderr, flush=True)
+            executable = stage_runtime(uv, python, environment, project=project, offline=offline, cache=cache)
+            (environment / ".lease-managed").touch()
+            _write(environment / "pm-runtime.json", {"inputs": identity})
+            _write(selected, {"inputs": identity, "generation": generation.as_posix()})
+        except BaseException:
+            shutil.rmtree(long_root(environment), ignore_errors=True)
+            raise
+        _hold_for_children(environment)
+        return executable
 
 
 def lease_current_runtime() -> None:
     """Pin the PM runtime this process runs from so the collector leaves it alone."""
     if (Path(sys.prefix) / "pm-runtime.json").is_file():
-        from hermes_cli.runtime_state import lease_generation
+        from hermes_cli.runtime_state import lease_directory
 
-        lease_generation(Path(sys.prefix))
+        lease_directory(Path(sys.prefix))
 
 
 def collect_runtime_generations(root: Path) -> list[Path]:
@@ -200,32 +198,28 @@ def collect_runtime_generations(root: Path) -> list[Path]:
     once every worker launched from it has exited; generations published before leases
     existed stay, as the application collector keeps its own.
     """
-    from pm.environments import install_state_lock
-    from pm.filesystem import lock_fd
-    from hermes_cli.runtime_state import leases_held
+    from hermes_cli.runtime_state import collect_lease_dirs, leases_held
 
     generations = root / "generations"
     removed: list[Path] = []
     if not generations.is_dir():
         return removed
-    with install_state_lock(root.parent) as held:
+    with _prepare_lock(root, timeout=0) as held:
         if not held:
-            return removed
-        with (root / ".prepare.lock").open("a+b") as lock:
-            if not lock_fd(lock.fileno(), wait=False):
-                return removed  # a stage is in flight; maintenance skips rather than queues
-            try:
-                selected = json.loads((root / "selected.json").read_text(encoding="utf-8-sig")).get("generation", "")
-            except FileNotFoundError:
-                selected = ""
-            for generation in sorted(generations.iterdir()):
-                if not generation.is_dir() or generation.is_symlink() or generation == root / selected:
-                    continue
-                published = (generation / "pm-runtime.json").is_file()
-                if published and (not (generation / ".lease-managed").is_file() or leases_held(generation)):
-                    continue
-                shutil.rmtree(generation)
-                removed.append(generation)
+            return removed  # a stage is in flight; maintenance skips rather than queues
+        try:
+            selected = json.loads((root / "selected.json").read_text(encoding="utf-8-sig")).get("generation", "")
+        except FileNotFoundError:
+            selected = ""
+        for generation in sorted(generations.iterdir()):
+            if not generation.is_dir() or generation.is_symlink() or generation == root / selected:
+                continue
+            published = (generation / "pm-runtime.json").is_file()
+            if published and (not (generation / ".lease-managed").is_file() or leases_held(generation)):
+                continue
+            shutil.rmtree(long_root(generation))
+            removed.append(generation)
+        collect_lease_dirs(root.parent / "leases" / "pm-runtime", generations)
     return removed
 
 

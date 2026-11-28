@@ -1,0 +1,42 @@
+--- fork diff ae2a81ccc00e..origin/main tests/gateway/test_session_hosted_rpc.py -> tests/gateway/test_session_hosted_rpc.py; target tests/gateway/test_session_hosted_rpc.py
+@@ -23,8 +23,8 @@
+ 
+     authority, loop, _, _ = hosted_owner
+     service = CanonicalHostedRoomService(authority, loop)
+-    # The component fixture uses a synthetic profile identifier, not a daemon home.
+-    monkeypatch.setattr(service, 'profile_homes', lambda: {'default': Path(authority.profile_id)})
++    # The authority identity is synthetic, while its profile home is the temporary DB parent.
++    monkeypatch.setattr(service, 'profile_homes', lambda: {'default': Path(authority.db.db_path).parent})
+     service.authorize_room('alice', 'room', create=True)
+     gateway = local_authority_gateway_id()
+     members = [
+@@ -93,7 +93,8 @@
+ def test_room_binding_exact_retry_terminal_history_and_unknown(hosted_owner):
+     from gateway.session_hosted_rpc import HostedRoomAuthorityRPC
+     from gateway.hosted_room_driver import TaskIdentity
+-    from hermes_state_runtime import RuntimeStoreError, list_session_admissions, claim_session_input, settle_session_input, begin_runtime_epoch, recover_session_inputs
++    from hermes_state_runtime import RuntimeStoreError, list_session_admissions, claim_session_input, settle_session_input, recover_session_inputs
++    from tests.fakes.runtime_owner import begin_runtime_epoch
+     authority, loop, principal, _ = hosted_owner
+     allowed = [True]
+     seen = []
+@@ -210,7 +211,8 @@
+ def test_unknown_info_is_inactive_with_hosted_not_canonical_generation(hosted_owner):
+     from gateway.session_hosted_rpc import HostedRoomAuthorityRPC
+     from gateway.hosted_room_driver import TaskIdentity
+-    from hermes_state_runtime import claim_session_input, begin_runtime_epoch, recover_session_inputs
++    from hermes_state_runtime import claim_session_input, recover_session_inputs
++    from tests.fakes.runtime_owner import begin_runtime_epoch
+     authority, loop, principal, _ = hosted_owner
+     rpc = HostedRoomAuthorityRPC(authority, loop, room_id='room', member_id='member', profile='default', principal=principal, authorize=lambda *args: True)
+     coords = dict(profile='default', source='bot_room')
+@@ -230,7 +232,8 @@
+ def test_discard_requires_exact_owned_unknown_tuple_without_replay(hosted_owner, monkeypatch):
+     from gateway.session_hosted_rpc import HostedRoomAuthorityRPC
+     from gateway.hosted_room_driver import TaskIdentity
+-    from hermes_state_runtime import RuntimeStoreError, list_session_admissions, claim_session_input, begin_runtime_epoch, recover_session_inputs
++    from hermes_state_runtime import RuntimeStoreError, list_session_admissions, claim_session_input, recover_session_inputs
++    from tests.fakes.runtime_owner import begin_runtime_epoch
+     authority, loop, principal, _ = hosted_owner
+     allowed = [True]
+     rpc = HostedRoomAuthorityRPC(authority, loop, room_id='room', member_id='member', profile='default', principal=principal, authorize=lambda *args: allowed[0])

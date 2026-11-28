@@ -1,0 +1,10 @@
+--- fork diff ae2a81ccc00e..origin/main tests/gateway/test_session_create_tier_cwd.py -> tests/gateway/test_session_create_tier_cwd.py; target tests/gateway/test_session_create_tier_cwd.py
+@@ -28,7 +29,7 @@
+                              _handle_message=None, _peek_session_state=lambda key: None)
+     runner._adapter_for_source = lambda source: runner.adapters.get(source.platform)
+     authority = SessionAuthority(runner, profile_id='owned', instance_id='owner', db=db,
+-                                 epoch=rt.begin_runtime_epoch(db, instance_id='owner'))
++                                 epoch=_begin_owned_runtime_epoch(db, instance_id='owner'))
+     runner.session_authority = authority
+     return store, runner, authority, AuthorityConnection(authority, object(), {'user_id': 'human'})
+ 

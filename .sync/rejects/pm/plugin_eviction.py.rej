@@ -1,0 +1,39 @@
+--- fork diff ae2a81ccc00e..origin/main pm/plugin_eviction.py -> pm/plugin_eviction.py; target pm/plugin_eviction.py
+@@ -198,6 +213,13 @@
+         # The snapshot the update decided from: a user edit since then refuses publication.
+         self.configs = selection_snapshot() if configs is None else configs
+         tried = tried or {}
++        for plugins_dir, name, plugin_dir in entries:
++            reason = reasons.get(plugin_dir.resolve())
++            if reason and _is_bundled_provider((plugins_dir, name, plugin_dir)):
++                raise InstallError(
++                    "venv",
++                    f"bundled memory provider '{name}' cannot be evicted: {reason}",
++                )
+         by_home: dict[Path, list[tuple[str, Path, str | None]]] = {}
+         for plugins_dir, name, plugin_dir in entries:
+             if plugin_dir.resolve() in reasons:
+@@ -317,8 +339,12 @@
+         def fits(plugin_dir: Path) -> bool:
+             return plugin_dir.resolve() not in reasons and plugin_dir.resolve() not in waiting
+ 
++        for entry in entries:
++            if (reason := reasons.get(entry[2].resolve())) and _is_bundled_provider(entry):
++                raise InstallError("venv", f"bundled memory provider '{entry[1]}' cannot be evicted: {reason}")
+         self.kept = list(dict.fromkeys(plugin_dir for _plugins_dir, _name, plugin_dir in entries
+                                        if fits(plugin_dir) and _is_member_candidate(plugin_dir)))
++        self.kept.sort(key=lambda member: not _is_bundled_provider((member.parent, member.name, member)))
+         # A plugin with nothing to build rejoins on its static verdict; one with dependencies is
+         # due only when core's inputs, its own or the enabled plugins beside it changed since the
+         # attempt that failed.
+@@ -329,7 +355,10 @@
+                            if fits(entry[2]) and _is_member_candidate(entry[2])
+                            and record.get("tried") != self.fingerprint(entry[2], self.kept)),
+                           key=lambda entry: "tried" in recorded[entry])
++        from pm.worker_budget import reserve_eviction_builds
+ 
++        reserve_eviction_builds(len(self.kept) + len(self.due))
++
+     def fingerprint(self, plugin_dir: Path, beside: list[Path]) -> str:
+         """What a retry of *plugin_dir* would build: core, the plugin and the enabled plugins."""
+         return self.package.expected_stamp(self.base, plugin_dirs=[*beside, plugin_dir])

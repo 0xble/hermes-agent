@@ -1,0 +1,45 @@
+--- fork diff ae2a81ccc00e..origin/main apps/shared/src/gateway-contract.generated.ts -> apps/shared/src/gateway-contract.generated.ts; target apps/shared/src/gateway-contract.generated.ts
+@@ -1971,6 +1971,43 @@
+   error?: string | null
+   reason?: string | null
+ }
++export interface BrowserControllerRegisterParams {
++  session_id: string
++  controller_id: string
++  browser_profile_id: string
++  capabilities?: string[] | null
++  protocol_version?: unknown | null
++  principal_id?: string | null
++}
++export interface BrowserControllerRegisterResult {
++  scope: ControllerScope
++}
++export interface ControllerScope {
++  principal_id: string
++  profile_id: string
++  session_id: string
++  controller_id: string
++  browser_profile_id: string
++  transport_family: string
++  capabilities: string[]
++}
++export interface BrowserControllerResultParams {
++  session_id: string
++  command_id: string
++  ok?: unknown | null
++  result?: unknown | null
++  error?: unknown | null
++}
++export interface BrowserControllerResultResult {
++  accepted: boolean
++}
++/** Every controller call names the session the controller is attached to. */
++export interface BrowserControllerParams {
++  session_id: string
++}
++export interface BrowserControllerDetachResult {
++  detached?: boolean
++}
+ export interface I18nLanguagesResult {
+   languages: LanguageOption[]
+ }

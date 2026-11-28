@@ -1,0 +1,56 @@
+--- fork diff ae2a81ccc00e..origin/main agent/context_compressor_prune.py -> agent/context_compressor_prune.py; target agent/context_compressor_prune.py
+@@ -10,6 +10,7 @@
+ from __future__ import annotations
+ 
+ import logging
++import time
+ from typing import Any, Optional
+ 
+ logger = logging.getLogger("agent.context_compressor")
+@@ -124,6 +133,8 @@
+         recent-tail protection applies to passes (2) and (3); pass (1) is tail-agnostic by design because
+         dedup is lossless.
+         """
++        if self._optional_archive_cooldown_until > time.monotonic():
++            return messages, 0
+         if not self.would_proactively_prune(current_tokens):
+             return messages, 0
+         if len(messages) <= self.protect_last_n + self._protect_head_size(messages) + 1:
+@@ -171,14 +182,14 @@
+                 rewritten = self._rewrite_pruned_rows_in_place(
+                     session_db, session_id, messages, pruned_msgs, model_config_patch)
+                 if rewritten is None:
+-                    from agent.conversation_compression_archive import coverage_for_commit
++                    from agent.conversation_compression_archive import coverage_for_commit, optional_archive_method
+                     covered_ids, unresolved_held = coverage_for_commit(session_db, session_id, messages)
+-                    session_db.archive_and_compact(
++                    optional_archive_method(session_db)(
+                         session_id, pruned_msgs,
+                         model_config_patch=model_config_patch,
+                         watermark=watermark,
+                         covered_ids=covered_ids, unresolved_held=unresolved_held,
+-                        held_for_cas=messages)
++                        held_for_cas=messages, held_messages=messages)
+             except StaleHeldHistory:
+                 # Another compaction already committed this session's history; a lease-less prune of the
+                 # generation this process holds would publish beside the winner. Leave the input alone.
+@@ -192,6 +203,10 @@
+                 self._warn_reclamation_no_op("prune:stale_generation", current_tokens, before=before)
+                 return messages, 0
+             except Exception as exc:  # health: allow BLE001 -- the commit boundary keeps the original transcript on any store failure (#124102)
++                from agent.runtime_session_journal import OutboxCapacityError
++                if isinstance(exc, OutboxCapacityError):
++                    self._record_optional_archive_capacity_failure()
++                    self._warn_reclamation_no_op("prune:archive_capacity", current_tokens, before=before)
+                 logger.warning("Proactive tool-result prune DB commit failed; keeping the original transcript: %s", exc)
+                 return messages, 0
+             # Shared post-commit stamp site with the in-place commit and micro-compaction sync.
+@@ -204,6 +219,8 @@
+                 stamp_db_persisted_markers([
+                     replacement for original, replacement in zip(messages, pruned_msgs)
+                     if original.get(_DB_PERSISTED_MARKER)])
++        self._consecutive_archive_capacity_failures = 0
++        self._optional_archive_cooldown_until = 0.0
+         self._proactive_prune_rearm_tokens = next_rearm_tokens
+         # Reclamation just ran: let a future lockout warn again.
+         self._last_reclaim_block_warn = None

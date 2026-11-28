@@ -1,0 +1,123 @@
+--- fork diff ae2a81ccc00e..origin/main hermes_cli/loops.py -> hermes_cli/loops.py; target hermes_cli/loops.py
+@@ -274,34 +483,108 @@
+         return None
+ 
+ 
+-def load_loop(session_id: str) -> Optional[LoopState]:
++def load_loop(session_id: str, *, cursor=None) -> Optional[LoopState]:
+     """Load the loop for a session, or None if none exists."""
+     db = _get_session_db() if session_id else None
+     if db is None:
+         return None
+-    raw = _db_op("get_meta", lambda: db.get_meta(_meta_key(session_id)))
+-    return _parse_state(raw, session_id) if raw else None
++    if cursor is not None:
++        row = cursor.execute("SELECT value FROM state_meta WHERE key = ?", (_meta_key(session_id),)).fetchone()
++        raw = row[0] if row else None
++    else:
++        raw = _db_op("get_meta", lambda: db.get_meta(_meta_key(session_id)))
++    state = _parse_state(raw, session_id) if raw else None
++    _remember_control_generation(session_id, state)
++    return state
+ 
+ 
+-def save_loop(session_id: str, state: LoopState) -> None:
+-    """Persist a loop to SessionDB. No-op if DB unavailable."""
++def _next_control_generation(session_id: str, stored: Optional[LoopState], state: LoopState, *,
++                             tick_lifecycle: bool) -> int:
++    """The control fence *state* must carry when it replaces *stored* (the single bump rule).
++
++    The stored row (and this process's fence) is authoritative, never the writer's cached copy,
++    so a stale manager cannot regress the fence. The fence advances when the write changes the
++    status or the loop instance (``created_at``): set, replace, pause, resume, clear, stop
++    verdicts, recovery budget stops and session-reset retirement. Outside the tick lifecycle's own
++    claim/settlement writes it also advances when the in-flight tick is cleared or replaced. A
++    definition-only revise keeps the in-flight tick by design and so leaves the fence alone.
++    """
++    current = max(loop_control_generation(session_id),
++                  int(getattr(stored, "control_generation", 0) or 0))
++    if stored is None:
++        return max(current, int(state.control_generation or 0))
++    changed = stored.status != state.status or stored.created_at != state.created_at
++    if not tick_lifecycle and stored.awaiting_response and (
++        not state.awaiting_response or stored.ticks_fired != state.ticks_fired
++    ):
++        changed = True
++    return current + 1 if changed else current
++
++
++def save_loop(session_id: str, state: Optional[LoopState] = None, *, cursor=None,
++              tick_lifecycle: bool = False, apply=None):
++    """Write a loop or apply a command to the current row under the same control fence.
++
++    Command callbacks validate and edit only their owned fields on the live row. They may
++    be replayed on lock contention and must not mutate a manager's cached state. Return the
++    persisted row and command result only after a successful write; cursor owners see errors.
++    """
+     if not session_id:
+-        return
++        return None
+     db = _get_session_db()
+     if db is None:
++        if cursor is not None:
++            raise RuntimeError("session-control store unavailable")
+         from hermes_cli.goals import _warn_dropped_write
+ 
+         _warn_dropped_write("LoopManager", "loop", session_id)
+-        return
+-    _db_op("set_meta", lambda: db.set_meta(_meta_key(session_id), state.to_json()))
++        return None
++    key = _meta_key(session_id)
+ 
++    def write(conn):
++        row = conn.execute("SELECT value FROM state_meta WHERE key = ?", (key,)).fetchone()
++        stored = _parse_state(row[0]) if row and row[0] else None
++        original = stored.to_json() if stored is not None else None
++        live = _parse_state(original) if original is not None else None
++        result = apply(live) if apply is not None else None
++        updated = live if apply is not None else state
++        if updated is not None and (apply is None or updated.to_json() != original):
++            updated.control_generation = _next_control_generation(
++                session_id, stored, updated, tick_lifecycle=tick_lifecycle)
++            # Every durable write gets a fresh token so snapshot CAS detects same-value (ABA) changes.
++            updated.mutation_id = uuid.uuid4().hex
++            db.set_meta(key, updated.to_json(), cursor=conn)
++        return updated, result
+ 
++    # Transaction owners must see failures, not acknowledge an unapplied control.
++    saved = write(cursor) if cursor is not None else _db_op(
++        "set_meta", lambda: db._execute_write(write))
++    if saved is not None:
++        _remember_control_generation(session_id, saved[0])
++    return saved
++
++
++def _overlay(live: LoopState, staged: LoopState) -> None:
++    """Copy a staged loop onto the live row; ``save_loop`` still assigns the writer-owned tokens."""
++    snapshot = LoopState.from_json(staged.to_json())
++    for item in fields(LoopState):
++        setattr(live, item.name, getattr(snapshot, item.name))
++
++
++def _tick_outcome_applies(stored: Optional[LoopState], instance: Any, fired_ticks: int,
++                          expected_phase: Optional[str] = None, owns_turn=None) -> bool:
++    """The one fence for every tick outcome: still this in-flight tick, and no live owner."""
++    return bool(
++        stored is not None and stored.status == "active" and stored.awaiting_response
++        and stored.created_at == instance and stored.ticks_fired == fired_ticks
++        and (expected_phase is None or stored.claim_phase == expected_phase)
++        and (owns_turn is None or not owns_turn())
++    )
++
++
+ def clear_loop(session_id: str) -> None:
+-    """Mark a loop cleared in the DB (preserved for audit, status=cleared)."""
+-    state = load_loop(session_id)
+-    if state is not None:
+-        state.status = "cleared"
+-        save_loop(session_id, state)
++    """Retire the current loop without overwriting a concurrent definition or tick."""
++    LoopManager(session_id).clear()
+ 
+ 
+ def list_active_loops() -> list[tuple[str, LoopState]]:

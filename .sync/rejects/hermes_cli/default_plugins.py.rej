@@ -1,0 +1,11 @@
+--- fork diff ae2a81ccc00e..origin/main hermes_cli/default_plugins.py -> hermes_cli/default_plugins.py; target hermes_cli/default_plugins.py
+@@ -364,6 +365,9 @@
+     from hermes_cli._subprocess_compat import IS_WINDOWS
+     from pm.environments import dependency_home_root
+     from pm.paths import install_root
++    from pm.install import lazy_installs_env_disabled
++    if lazy_installs_env_disabled():
++        return False  # every home the child would scan is denied by the same environment
+     root = Path(dependency_home_root())
+     if home is not None and fetch_policy(home) == "denied":
+         return False

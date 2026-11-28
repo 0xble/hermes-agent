@@ -19,8 +19,8 @@ A checkout elsewhere (``~/.cache/review-1/head``, a scratch clone outside the da
 be proved deleted, so its missing checkout alone would keep the state forever. It is reclaimed
 once the state has also gone unused for ``worktrees.install_state_retention_days``: every sync
 recreates ``inputs/`` and every launch takes a generation lease (moving its
-``.leases`` dir), so a checkout that still exists behind a mount boundary and is used at all keeps
-its state. One unused for longer is rebuilt by ``hermes pm repair`` / the next activation.
+dir under ``leases/``), so a checkout that still exists behind a mount boundary and is used at all
+keeps its state. One unused for longer is rebuilt by ``hermes pm repair`` / the next activation.
 """
 
 from __future__ import annotations
@@ -31,6 +31,8 @@ import os
 import shutil
 import time
 from pathlib import Path
+
+from pm.filesystem import long_root
 
 logger = logging.getLogger(__name__)
 
@@ -43,9 +45,10 @@ def _provably_deleted(root: Path, data_root: Path) -> bool:
 
 def _last_used(state: Path) -> float:
     """Newest mtime among what a sync (``inputs/`` is recreated, ``facts.json`` rewritten) or a
-    launch (a generation's ``.leases`` dir) moves. Not the state dir itself: a part-way removal
-    moves it, and that must not restart the clock for the retry."""
-    paths = [state / "inputs", state / "facts.json"]
+    launch (a generation's lease dir, under ``leases/`` or an earlier release's ``.leases``)
+    moves. Not the state dir itself: a part-way removal moves it, and that must not restart the
+    clock for the retry."""
+    paths = [state / "inputs", state / "facts.json", *state.glob("leases/*/*")]
     for generations in (state / "environments", state / "pm-runtime" / "generations"):
         if generations.is_dir():
             paths += [generation / ".leases" for generation in generations.iterdir()]
@@ -97,42 +100,18 @@ def orphan_install_states(installs: Path) -> list[Path]:
 
 
 @contextlib.contextmanager
-def _install_fence(state: Path):
-    """Hold both fork install locks and the legacy lock without waiting."""
-    from pm.environments import install_recovery_lock_path, install_state_lock
-    from pm.filesystem import lock_path
-
-    with install_state_lock(state, timeout=0) as stable_held:
-        if not stable_held:
-            yield False
-            return
-        fd = lock_path(install_recovery_lock_path(state), timeout=0)
-        if fd is None:
-            yield False
-            return
-        try:
-            with _install_lock(state) as legacy_held:
-                yield legacy_held
-        finally:
-            os.close(fd)
-
-
-@contextlib.contextmanager
 def _install_lock(state: Path):
-    """Hold the legacy per-state lock without waiting, alongside the stable fork locks."""
-    from pm.filesystem import lock_path
+    """Hold the state's install lock (``runtime_lock``'s) without waiting: yields False while
+    another process holds it, or when it cannot even be opened."""
+    from hermes_cli.runtime_state import install_lock_paths
+    from pm.filesystem import moved_lock
 
-    try:
-        fd = lock_path(state / ".install.lock", timeout=0)
-    except OSError:
-        fd = None
-    if fd is None:
-        yield False
-        return
-    try:
-        yield True
-    finally:
-        os.close(fd)
+    with contextlib.ExitStack() as stack:
+        try:
+            held = stack.enter_context(moved_lock(*install_lock_paths(state), timeout=0))
+        except OSError:
+            held = False
+        yield held
 
 
 def _leased(state: Path) -> bool:
@@ -142,9 +121,20 @@ def _leased(state: Path) -> bool:
     for generations in (state / "environments", state / "pm-runtime" / "generations"):
         if generations.is_dir():
             for generation in generations.iterdir():
-                if generation.is_dir() and (generation / ".leases").is_dir() and leases_held(generation):
+                if generation.is_dir() and leases_held(generation):
                     return True
     return False
+
+
+_KEPT_UNTIL_LAST = frozenset({"inputs", ".install.lock", "locks"})
+
+
+def _unlink_locks(state: Path) -> None:
+    for lock in (state / ".install.lock", *(state / "locks").glob("*")):
+        with contextlib.suppress(OSError):
+            lock.unlink()
+    with contextlib.suppress(OSError):
+        (state / "locks").rmdir()
 
 
 def _remove_contents(state: Path) -> bool:
@@ -156,7 +146,7 @@ def _remove_contents(state: Path) -> bool:
         if child.name in _KEPT_UNTIL_LAST:
             continue
         if child.is_dir() and not child.is_symlink():
-            shutil.rmtree(child, ignore_errors=True)
+            shutil.rmtree(long_root(child), ignore_errors=True)
         else:
             with contextlib.suppress(OSError):
                 child.unlink()
@@ -178,29 +168,26 @@ def collect_orphan_install_states(installs: Path) -> list[Path]:
     retention = _retention_seconds(installs.parent)
     removed: list[Path] = []
     for state in [s for s in sorted(installs.iterdir()) if _is_orphan(s, data_root, retention)]:
-        try:
-            with _install_fence(state) as locked:
-                if not locked or not _is_orphan(state, data_root, retention) or _leased(state):
-                    logger.debug("orphan install state %s is held or back in use; skipped", state.name)
-                    continue
-                emptied = _remove_contents(state)
-                if emptied:  # still under the locks: only the record and legacy lock remain
-                    shutil.rmtree(state / "inputs", ignore_errors=True)
-                    # A legacy waiter must retry on the current inode before writing.
-                    if os.name != "nt":
-                        with contextlib.suppress(OSError):
-                            (state / ".install.lock").unlink()
-        except OSError:
-            logger.debug("orphan install state %s could not be fenced; skipped", state.name, exc_info=True)
-            continue
+        with _install_lock(state) as locked:
+            if not locked or not _is_orphan(state, data_root, retention) or _leased(state):
+                logger.debug("orphan install state %s is held or back in use; skipped", state.name)
+                continue
+            emptied = _remove_contents(state)
+            if emptied:  # still under the lock: only the record is left, so it goes last
+                shutil.rmtree(long_root(state / "inputs"), ignore_errors=True)
+                # POSIX: unlink while still holding it. A launcher already waiting on this file
+                # then sees it gone once it gets the lock and retries on a fresh one (lock_path);
+                # unlinked after release, the path could be a file that launcher just made.
+                if os.name != "nt":
+                    _unlink_locks(state)
         if not emptied:
             logger.debug("orphan install state %s only partly removed; retried next pass", state.name)
             continue
         # Non-recursive: a launch from a checkout recreated at the same path may have taken the
         # lock the moment it was released and written here; its files make rmdir fail, not vanish.
+        if os.name == "nt":  # an open file cannot be unlinked: a waiting launcher keeps it
+            _unlink_locks(state)
         with contextlib.suppress(OSError):
-            if os.name == "nt":  # an open file cannot be unlinked: a waiting launcher keeps it
-                (state / ".install.lock").unlink()
             state.rmdir()
         if not state.exists():
             removed.append(state)

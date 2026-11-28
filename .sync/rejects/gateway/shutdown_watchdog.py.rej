@@ -1,0 +1,24 @@
+--- fork diff ae2a81ccc00e..origin/main gateway/shutdown_watchdog.py -> gateway/shutdown_watchdog.py; target gateway/shutdown_watchdog.py
+@@ -149,9 +175,13 @@
+                     strikes, exit_code)
+             # File + stderr: a console-less launcher (Windows .vbs login item) discards stderr, so a
+             # liveness death used to leave no stack anywhere (#120356, #91097).
++            snapshot = {"strikes": strikes, "probe_interval_s": probe_interval}
++            if store_snapshot_fn is not None:
++                with contextlib.suppress(Exception):
++                    snapshot.update(store_snapshot_fn())
+             _write_watchdog_dump(
+                 get_shutdown_watchdog_dump_path(), delay_s=probe_timeout * strikes,
+-                snapshot={"strikes": strikes, "probe_interval_s": probe_interval},
++                snapshot=snapshot,
+                 event="loop_liveness_watchdog_fired", loop_thread_id=loop_thread_id)
+             if stop_event.is_set():
+                 return
+@@ -300,6 +349,7 @@
+         sys.stderr.write(f"Gateway {event.replace('_', ' ')} after {delay_s:.0f}s "
+                          f"(pid={os.getpid()}); dumping all thread stacks.\n" + loop_section)
+         sys.stderr.flush()
++        write_main_thread_stack(sys.stderr)
+         faulthandler.dump_traceback(all_threads=True)
+ 
+ 

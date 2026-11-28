@@ -1,0 +1,26 @@
+--- fork diff ae2a81ccc00e..origin/main gateway/session_transcript.py -> gateway/session_transcript.py; target gateway/session_transcript.py
+@@ -448,7 +462,12 @@
+             # into the ambient store.
+             raise RuntimeError(
+                 f"no owning session store for {session_id}; deferring transcript write")
++        pending = self._lazy("_pending_outbound_platform_messages", dict)
++        key = (session_id, str(message.get("message_uid") or "")) if message.get("role") == "assistant" else None
++        if key in pending:
++            message = {**message, "platform_message_id": message.get("platform_message_id") or pending[key]}
+         _db.append_message(**transcript_append_kwargs(session_id, message))
++        pending.pop(key, None)  # Consume only after the exact row was successfully written.
+ 
+     @staticmethod
+     def _is_fts_corruption_error(exc: Exception) -> bool:
+@@ -540,6 +618,11 @@
+         or there is no DB, False on failure — callers committing a destructive change on top
+         (/compress repointing) must check it. ``reject_active_turn_lease`` is for user-initiated
+         rewrites that do not own the cross-process turn lease."""
++        private = self._private_history(session_id)
++        if private is not None:
++            from copy import deepcopy
++            private[:] = deepcopy(messages)
++            return True
+         db = self._db_for_session_id(session_id)
+         if not db:
+             return True

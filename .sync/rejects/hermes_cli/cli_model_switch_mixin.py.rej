@@ -1,0 +1,10 @@
+--- fork diff ae2a81ccc00e..origin/main hermes_cli/cli_model_switch_mixin.py -> hermes_cli/cli_model_switch_mixin.py; target hermes_cli/cli_model_switch_mixin.py
+@@ -55,6 +56,8 @@
+     canonical row reader is ``SessionDB.session_gateway_runtime`` (``model_config.gateway_runtime``,
+     else the TUI's top-level keys). Bare ``custom`` is healed because the CLI resolve path
+     hard-fails on it (the TUI gateway keeps it when a base_url exists)."""
++    from agent.fallback_session_route import fallback_restored_row
++    session_meta = fallback_restored_row(session_meta)
+     stored_model = str((session_meta or {}).get("model") or "").strip()
+     if not stored_model:
+         return None

@@ -1,0 +1,14 @@
+--- fork diff ae2a81ccc00e..origin/main tests/gateway/test_slack_replay_display_name.py -> tests/gateway/test_slack_replay_display_name.py; target tests/gateway/test_slack_replay_display_name.py
+@@ -55,10 +57,9 @@
+         await asyncio.wait_for(asyncio.gather(*drains), 10)
+ 
+ 
+-def _rows(authority):
++def _rows(authority, session_id):
+     from hermes_state_runtime import list_session_admissions
+-    return [row for sid in authority.sessions
+-            for row in list_session_admissions(authority.db, session_id=sid, pending_only=False)]
++    return list_session_admissions(authority.db, session_id=session_id, pending_only=False)
+ 
+ 
+ @pytest.mark.asyncio

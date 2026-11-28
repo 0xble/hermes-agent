@@ -1,0 +1,48 @@
+--- fork diff ae2a81ccc00e..origin/main tui_gateway/server.py -> tui_gateway/server.py; target tui_gateway/server.py
+@@ -359,20 +367,6 @@
+         return acquire(db_path)
+     except Exception as exc:
+         raise RuntimeError(f"profile session store unavailable: {db_path}: {exc}") from exc
+-
+-
+-def _bootstrap_served_profile_store(db_path: Path) -> None:
+-    """A served profile whose first RPC is a read (Bot Chat registry lookup on a fresh bot) has no
+-    ``state.db`` yet. Browsing never creates a store, but THIS process is the profile's session
+-    owner (``_open_profile_session_db`` acquires the writer for every agent build), so it seeds the
+-    store it is about to own instead of answering ``storage_unavailable`` until a turn happens."""
+-    try:
+-        if db_path.stat().st_size > 0:
+-            return
+-    except FileNotFoundError:
+-        pass
+-    from hermes_state_registry import acquire, release_or_close
+-    release_or_close(acquire(db_path))
+ 
+ 
+ @contextlib.contextmanager
+@@ -1971,8 +3510,6 @@
+ 
+ # ── Split @method handler modules (see method_ctx.py): imported last so every global the handlers close
+ # over exists; register() rebinds them onto this namespace.
+-from hermes_state import _BARE_BILLING_PROVIDERS
+-
+ from . import (
+     session_registry as _session_registry, agent_factory as _agent_factory,
+     slash_worker_client as _slash_worker_client, methods_voice as _methods_voice, methods_browser as _methods_browser, methods_slash as _methods_slash,
+@@ -2019,13 +3556,15 @@
+     methods_onboarding as _methods_onboarding, methods_i18n as _methods_i18n, methods_machine as _methods_machine,
+     methods_shared_metrics as _methods_shared_metrics, methods_plugin_catalog as _methods_plugin_catalog)
+ 
++_server_stored_session_runtime_overrides = _stored_session_runtime_overrides
++
+ for _m in (
+     _session_registry, _agent_factory, _slash_worker_client,
+     _session_transports, _session_reaper, _session_lifecycle, _session_workdir, _compute_host_bridge, _model_switch,
+     _session_compression, _change_watcher, _tool_progress, _session_notifications,
+     _prompt_attachments, _session_history, _agent_callbacks, _session_auto_continue, _plugin_inject, _rpc_dispatch,
+     _methods_complete_helpers, _methods_slash, _methods_voice, _methods_browser,
+-    _methods_session, _methods_prompt, _methods_config,
++    _methods_browser_control, _methods_session, _methods_prompt, _methods_config,
+     _methods_config_set, _methods_complete, _methods_tools, _methods_tools_plugin_servers, _methods_profiles, _methods_images,
+     _methods_bot_relay, _prompt_turn, _billing_view, _methods_projects, _methods_session_foreign,
+     _methods_session_control, _methods_subagents, _methods_vault, _methods_free_tier, _methods_connectors,

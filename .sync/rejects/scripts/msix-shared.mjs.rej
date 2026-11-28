@@ -1,0 +1,26 @@
+--- fork diff ae2a81ccc00e..origin/main scripts/msix-shared.mjs -> scripts/msix-shared.mjs; target scripts/msix-shared.mjs
+@@ -25,16 +82,14 @@
+   if (env.HERMES_BUILD_COMMIT || env.HERMES_PAYLOAD_TAG) throw new Error('Channel request conflicts with commit or tag identity')
+   // The bundled toolchain already supplies Python. Reuse the authoritative
+   // validator rather than maintaining a third protocol decoder for packaging.
+-  const validator = [
+-    'import sys',
+-    'sys.path.insert(0, sys.argv[1])',
+-    'from hermes_cli.release_channels import decode_json',
+-    'from scripts.bundles.desktop_prepare import validate_channel_request',
+-    'validate_channel_request(decode_json(sys.stdin.buffer.read()))'
+-  ].join('; ')
+-  execFileSync(env.HERMES_PYTHON || 'python', ['-I', '-S', '-c', validator, path.resolve(import.meta.dirname, '..')], {
+-    env, input: env._HERMES_CHANNEL_REQUEST_JSON, encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'], timeout: 30_000
+-  })
++  if (!admittedChannelRequests?.has(channelAdmissionKey(env))) {
++    const validator = [...channelValidator,
++      'validate_channel_request(decode_json(sys.stdin.buffer.read()))'
++    ].join('; ')
++    execFileSync(env.HERMES_PYTHON || 'python', ['-I', '-S', '-c', validator, path.resolve(import.meta.dirname, '..')], {
++      env, input: env._HERMES_CHANNEL_REQUEST_JSON, encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'], timeout: 30_000
++    })
++  }
+   if (env.HERMES_PAYLOAD_VERSION && env.HERMES_PAYLOAD_VERSION !== value.version) throw new Error('Channel package version conflicts with prepared request')
+   Object.freeze(value.identity)
+   Object.freeze(value.bundleEnv)

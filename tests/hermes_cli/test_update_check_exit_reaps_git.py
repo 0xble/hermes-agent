@@ -58,19 +58,23 @@ _CHILD = textwrap.dedent('''
 
     threading.Thread(target=source_releases.resolve_source_release, daemon=True,
                      args=("stable", [fake_git], cwd), kwargs={"repository": "o/r", "pointer": False}).start()
-    # Exit as /exit does: normally once git and its helper are both running; in the
-    # regression case, while registration is blocked and only the bootstrap may exist.
-    deadline = time.monotonic() + 30
-    while time.monotonic() < deadline:
-        if (len(target.read_text().split()) if target.exists() else 0) >= (1 if len(sys.argv) > 4 else 2):
-            break
-        time.sleep(0.05)
+    # Exit as /exit does, once the lookup's git and its helper are both running and the lookup is
+    # waiting on them (its group handed to the owner-death supervisor): the marker lands from the
+    # fake git before the spawning thread registers, so exiting on the marker alone races that.
+    import pathlib
+    from hermes_cli import process_identity
+    from tests.waiting import wait_until
+    pids = wait_until(lambda: (lambda p: len(p) >= 2 and p)(pathlib.Path(marker).read_text().split()),
+                      timeout=30, what="the fake git and its helper to start")
+    wait_until(lambda: int(pids[0]) in process_identity._supervised_pgids, timeout=30,
+               what="the lookup's git group to be handed to the owner-death supervisor")
+    with process_identity._supervisor_lock:  # the register line is written under this lock
+        pass
 ''').replace("@SHA@", SHA)
 
 
 
-@pytest.mark.parametrize('exit_before_registration', [False, True], ids=['running', 'before-registration'])
-def test_exit_during_the_stable_tag_lookup_leaves_no_git_behind(tmp_path, exit_before_registration):
+def test_exit_during_the_stable_tag_lookup_leaves_no_git_behind(tmp_path):
     marker = tmp_path / "pids"
     marker.write_text("")
     fake_git = tmp_path / "git"

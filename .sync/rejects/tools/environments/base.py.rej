@@ -1,0 +1,46 @@
+--- fork diff ae2a81ccc00e..origin/main tools/environments/base.py -> tools/environments/base.py; target tools/environments/base.py
+@@ -516,13 +590,16 @@
+ 
+     def _wrap_command(self, command: str, cwd: str) -> str:
+         """Full bash script: source snapshot, cd, run, re-dump env, emit CWD markers."""
+-        chain = [self._task_snapshot_path(t) for t in _shell_state_chain.get()]
++        from agent.delegation_context import in_process_child_relay_parent_address
++        from agent.incognito import is_incognito
++        chain = self._shell_state_snapshot_paths()
+         seeds = [self._quote_shell_path(p) for p in (*chain[1:], self._snapshot_path)] if chain else []
+         return _wrap_command_script(
+             command,
+             passthrough_names=self._snapshot_excluded_passthrough_names(),
+             snapshot_ready=self._snapshot_ready,
+-            persist_env=self._persist_env,
++            relay_parent_address=in_process_child_relay_parent_address(),
++            persist_env=self._persist_env and not is_incognito(),
+             pipe_marker=self._pipe_marker,
+             seed_snaps=seeds,
+             **self._snapshot_script_kwargs(cwd, chain[0] if chain else None))
+@@ -680,7 +770,8 @@
+         only when THIS command emitted a marker: a killed/timed-out command emits none and
+         ``self.cwd`` keeps the previous value. The environment is shared across sessions, so
+         concurrent callers must read ``result["cwd"]`` rather than ``self.cwd``."""
+-        pipe_split = _split_cwd_marker(result.get("output", ""), self._pipe_marker) if self._pipe_marker else None
++        pipe_split = (_split_cwd_marker(result.get("output", ""), self._pipe_marker, validate_cwd=False)
++                      if self._pipe_marker else None)
+         if pipe_split is not None:
+             statuses, cleaned = pipe_split
+             result["output"] = cleaned
+@@ -725,11 +816,13 @@
+         command: str,
+         cwd: str = "",
+         *,
+-        timeout: int | None = None,
++        timeout: float | None = None,
+         stdin_data: str | None = None,
+         rewrite_compound_background: bool = True,
+         bounded_capture: bool = False,
+-        yield_handler: Callable[[ProcessHandle, str], dict] | None = None) -> dict:
++        yield_handler: Callable[[ProcessHandle, str], dict] | None = None,
++        yield_after_seconds: float | None = None,
++        yield_when: Callable[[], bool] | None = None) -> dict:
+         """Execute a command, return {"output": str, "returncode": int}. ``bounded_capture=True``
+         caps retention at ``tool_output.max_bytes`` WHILE draining; only the foreground terminal
+         tool may set it — internal full-fidelity consumers (file-op ``cat`` reads feeding the

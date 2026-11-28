@@ -1,0 +1,13 @@
+--- fork diff ae2a81ccc00e..origin/main pm/install.py -> pm/install.py; target pm/install.py
+@@ -91,7 +105,10 @@
+                         roots: tuple[Path, ...] | None = None, heal: bool = True):
+     """Prefer the current pin. An explicit read may retain a prior PM install. ``heal=False``
+     keeps the lookup read-only (scripts/tool_store_pins.py asks it about a store it must not touch)."""
+-    search_roots = dict.fromkeys(roots if roots is not None else (paths.store_root(), paths.writable_store_root()))
++    if roots is None:
++        active = _active_install_store.get()
++        roots = ((active.root,) if active is not None else ()) + (paths.store_root(), paths.writable_store_root())
++    search_roots = dict.fromkeys(roots)
+     fallback = None
+     for root in search_roots:
+         store = Store(root)

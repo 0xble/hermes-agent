@@ -1,0 +1,29 @@
+--- fork diff ae2a81ccc00e..origin/main tools/code_execution_tool.py -> tools/code_execution_tool.py; target tools/code_execution_tool.py
+@@ -846,17 +890,19 @@
+ # Per-tool documentation lines for the execute_code description, in canonical display order.
+ _TOOL_DOC_LINES = [
+     ("web_search", "  web_search(query: str, limit: int = 5)\n"
+-     "    Returns {\"data\": {\"web\": [{\"url\", \"title\", \"description\"}, ...]}}"),
++     "    Returns {\"data\": {\"web\": [{\"url\", \"title\", \"description\"}, ...]}}\n"
++     "    Search in rounds of about 5 queries and read results before widening. Do not loop templated searches over a list; for a known URL (or a site: target) use web_extract instead."),
+     ("web_extract", "  web_extract(urls: list[str], char_limit: int = None)\n"
+      "    Returns {\"results\": [{\"url\", \"title\", \"content\", \"error\"}, ...]} where content is markdown.\n"
+      "    No LLM summarization. Pages over char_limit (default 15000) are head+tail truncated; full text stored on disk (path in the content footer)."),
+-    ("read_file", "  read_file(path: str, offset: int = 1, limit: int = 2000)\n"
+-     "    Lines are 1-indexed. Returns {\"content\": \"...\", \"total_lines\": N}"),
+-    ("write_file", "  write_file(path: str, content: str)\n    Always overwrites the entire file; an existing file must be read_file'd first or the write is refused."),
+-    ("search_files", "  search_files(pattern: str, target=\"content\", path=\".\", file_glob=None, limit=50, order=\"discovery\")\n"
+-     "    target: \"content\" (search inside files) or \"files\" (find files by name). Returns {\"matches\": [...]}"),
+-    ("patch", "  patch(path: str, old_string: str, new_string: str, replace_all: bool = False)"),
+-    ("terminal", "  terminal(command: str, timeout=None, workdir=None)\n"
++    ("read_file", "  read_file(path: str, offset: int = 1, limit: int = 2000, node: str = None) -> dict\n"
++     "    Lines are 1-indexed. Returns {\"content\": \"...\", \"total_lines\": N}; errors raise HermesToolError."),
++    ("write_file", "  write_file(path: str, content: str, node: str = None) -> dict\n    Always overwrites the entire file; an existing file must be read_file'd first or the write is refused. Errors raise HermesToolError."),
++    ("search_files", "  search_files(pattern: str, target=\"content\", path=\".\", file_glob=None, limit=50, order=\"discovery\", node: str = None) -> dict\n"
++     "    target: \"content\" (search inside files) or \"files\" (find files by name). Returns {\"matches\": [...]}; errors raise HermesToolError."),
++    ("patch", "  patch(path: str, old_string: str, new_string: str, replace_all: bool = False, node: str = None) -> dict\n"
++     "    Replaces old_string with new_string in the file; errors raise HermesToolError."),
++    ("terminal", "  terminal(command: str, timeout=None, workdir=None, node: str = None) -> dict\n"
+      "    Foreground only (no background/pty). Returns {\"output\": \"...\", \"exit_code\": N}"),
+ ]
+ 

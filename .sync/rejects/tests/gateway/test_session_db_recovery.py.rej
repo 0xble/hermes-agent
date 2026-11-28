@@ -1,0 +1,11 @@
+--- fork diff ae2a81ccc00e..origin/main tests/gateway/test_session_db_recovery.py -> tests/gateway/test_session_db_recovery.py; target tests/gateway/test_session_db_recovery.py
+@@ -331,6 +331,9 @@
+         sessions_dir,
+         GatewayConfig(sessions_dir=sessions_dir, write_sessions_json=False),
+     )
++    # SessionDB opens are lazy; route the store's production routing-home lookup to this
++    # fixture DB so _ensure_loaded performs the first failing access before retry reset.
++    store._routing_home = db_path.parent
+     store._ensure_loaded()
+     store._db_handle_cache._unavailable[db_path].next_retry_at = 0
+ 

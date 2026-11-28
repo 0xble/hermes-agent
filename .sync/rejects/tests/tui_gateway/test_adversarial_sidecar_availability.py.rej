@@ -1,0 +1,10 @@
+--- fork diff ae2a81ccc00e..origin/main tests/tui_gateway/test_adversarial_sidecar_availability.py -> tests/tui_gateway/test_adversarial_sidecar_availability.py; target tests/tui_gateway/test_adversarial_sidecar_availability.py
+@@ -5,7 +5,7 @@
+ from gateway.session_authority import SessionAuthority
+ from gateway.session_controls import AuthorityConnection
+ from hermes_state import SessionDB
+-from hermes_state_runtime import begin_runtime_epoch
++from tests.fakes.runtime_owner import begin_runtime_epoch
+ from tui_gateway import server
+ from tui_gateway.ws import _dispatch_request
+ 

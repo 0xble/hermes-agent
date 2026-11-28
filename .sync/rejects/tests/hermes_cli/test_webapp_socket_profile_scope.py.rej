@@ -1,0 +1,10 @@
+--- fork diff ae2a81ccc00e..origin/main tests/hermes_cli/test_webapp_socket_profile_scope.py -> tests/hermes_cli/test_webapp_socket_profile_scope.py; target tests/hermes_cli/test_webapp_socket_profile_scope.py
+@@ -55,7 +55,7 @@
+     from gateway.session_authority import SessionAuthority
+     from hermes_cli import auth, nous_account, nous_billing
+     from hermes_state import SessionDB
+-    from hermes_state_runtime import begin_runtime_epoch
++    from tests.fakes.runtime_owner import begin_runtime_epoch
+     from tui_gateway import launch_profile_policy, server
+ 
+     launch, b = tmp_path / "launch", tmp_path / "launch" / "profiles" / "b"

@@ -1,0 +1,16 @@
+--- fork diff ae2a81ccc00e..origin/main tests/gateway/test_reset_tip_unknown_barrier.py -> tests/gateway/test_reset_tip_unknown_barrier.py; target tests/gateway/test_reset_tip_unknown_barrier.py
+@@ -21,12 +22,12 @@
+ 
+ def _unknown_after_reset(tmp_path, runner):
+     db = SessionDB(tmp_path / 'state.db')
+-    epoch = rt.begin_runtime_epoch(db, instance_id='crashed')
++    epoch = _begin_owned_runtime_epoch(db, instance_id='crashed')
+     logical = _local_reset(db, epoch, 'logical', 'physical')
+     rt.admit_session_input(db, epoch=epoch, principal_id='human', session_id=logical,
+                            request_id='turn', payload={'text': 'turn'})
+     rt.claim_session_input(db, epoch=epoch, session_id=logical)
+-    epoch = rt.begin_runtime_epoch(db, instance_id='restarted')
++    epoch = _begin_owned_runtime_epoch(db, instance_id='restarted')
+     rt.recover_session_inputs(db, epoch=epoch)  # the crashed turn is now 'unknown'
+     return db, SessionAuthority(runner, profile_id='profile', instance_id='restarted', db=db, epoch=epoch)
+ 

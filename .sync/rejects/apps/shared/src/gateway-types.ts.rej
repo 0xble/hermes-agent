@@ -1,0 +1,17 @@
+--- fork diff ae2a81ccc00e..origin/main apps/shared/src/gateway-types.ts -> apps/shared/src/gateway-types.ts; target apps/shared/src/gateway-types.ts
+@@ -404,12 +407,14 @@
+ 
+ export interface PromptSubmitResponse {
+   input_id?: string
+-  status?: string
+   admission_id?: string
+   target_session_id?: string
+   target_profile_home?: string
+   outcome?: string | null
+   ok?: boolean
++  status?:  'rejected' | AdmissionStatus['status'] | CanonicalCorrectionAck['status'] | PromptSubmitStatus
++  reason?: string
++  message?: string
+   /** Set when the submitted text was a bare voice stop phrase consumed
+    *  server-side to end the voice chat instead of starting a turn. */
+   voice_stopped?: boolean

@@ -1,0 +1,560 @@
+--- fork diff ae2a81ccc00e..origin/main hermes_cli/backup.py -> hermes_cli/backup.py; target hermes_cli/backup.py
+@@ -360,6 +382,8 @@
+         _close_quietly(conn)
+ 
+ 
++
++
+ def is_zeroed_sqlite_file(path: Path, *, probe_bytes: int = 100, force: bool = False) -> bool:
+     """True when *path* looks like the #68474 zeroed-state.db signature.
+ 
+@@ -808,194 +1108,14 @@
+         print("Done. Your Hermes configuration has been restored.")
+ 
+ 
+-def _import_members(
+-    zf: zipfile.ZipFile, members: list[str], prefix: str, hermes_root: Path, file_count: int, keep_host=None,
+-) -> tuple[int, int, list[str], list[str], list[tuple[str, tuple[int, int], tuple[int, int]]]]:
+-    """Reserve all affected profiles before publishing even the first config file."""
+-    from gateway.runtime_ownership import exclusive_maintenance
+-    root_res = hermes_root.resolve()
+-    homes = {hermes_root}
+-    for member in members:
+-        if member.startswith(_EXTERNAL_PREFIX):
+-            continue  # restored under $HOME, outside every runtime authority
+-        rel = member[len(prefix):] if prefix and member.startswith(prefix) else member
+-        parts = Path(rel).parts
+-        if len(parts) >= 3 and parts[0] == "profiles":
+-            home = hermes_root / parts[0] / parts[1]
+-            if home.resolve().is_relative_to(root_res):
+-                homes.add(home)
+-        target = hermes_root / rel
+-        if target.suffix == ".db" and target.resolve().is_relative_to(root_res):
+-            homes.update([target.absolute().parent, target.resolve().parent])
+-    homes.update(keep_host.homes() if keep_host else ())
+-    with exclusive_maintenance(homes):
+-        restore = keep_host.around(_import_members_exclusive) if keep_host else _import_members_exclusive
+-        return restore(zf, members, prefix, hermes_root, file_count)
+ 
+ 
+-def _import_external_member(
+-    zf: zipfile.ZipFile, member: str, home_dir: Path, new_file_mode: int, errors: list[str]
+-) -> bool:
+-    """Publish one ``_external/`` member under the user's home; False (with ``errors`` appended)
+-    when it is a traversal or cannot be written."""
+-    target = home_dir / member[len(_EXTERNAL_PREFIX):]
+-    # Security: the resolved target must stay under the home dir.
+-    try:
+-        target.resolve().relative_to(home_dir)
+-    except ValueError:
+-        errors.append(f"  {member}: path traversal blocked")
+-        return False
+-    try:
+-        target.parent.mkdir(parents=True, exist_ok=True)
+-        _extract_member_atomically(zf, member, target, new_file_mode)
+-        # External provider configs commonly hold credentials.
+-        if target.suffix in {".json", ".env", ".conf"} or target.name in _SECRET_FILE_NAMES:
+-            try:
+-                os.chmod(target, 0o600)
+-            except OSError:
+-                pass
+-        return True
+-    except (OSError, *_ZIP_MEMBER_READ_ERRORS) as exc:
+-        errors.append(f"  {member}: {exc}")
+-        return False
+ 
+ 
+-def _import_members_exclusive(
+-    zf: zipfile.ZipFile, members: list[str], prefix: str, hermes_root: Path, file_count: int, keep_host=None,
+-) -> tuple[int, int, list[str], list[str], list[tuple[str, tuple[int, int], tuple[int, int]]]]:
+-    """Publish every member; return ``(restored, restored_external, errors, skipped_runtime, db_shrunk)``.
+ 
+-    ``db_shrunk`` holds ``(rel, live_counts, imported_counts)`` for every session database the
+-    import replaced with one holding fewer rows — allowed, but never silently (#100960).
+-    """
+-    errors = []
+-    restored = 0
+-    restored_external = 0
+-    skipped_runtime: list[str] = []
+-    db_shrunk: list[tuple[str, tuple[int, int], tuple[int, int]]] = []
+-    home_dir = Path.home().resolve()
+-    # Resolved once: every member is published via a temp file, and mkstemp
+-    # would otherwise create newly restored files as 0600.
+-    new_file_mode = _default_new_file_mode()
+ 
+-    for member in members:
+-        # External memory-provider state captured under the reserved
+-        # ``_external/`` arc prefix restores to its original home-relative
+-        # location (e.g. ~/.honcho/config.json), NOT under HERMES_HOME.
+-        if member.startswith(_EXTERNAL_PREFIX):
+-            if not member[len(_EXTERNAL_PREFIX):]:
+-                continue
+-            if _import_external_member(zf, member, home_dir, new_file_mode, errors):
+-                restored += 1
+-                restored_external += 1
+-            if restored % 500 == 0:
+-                print(f"  {restored}/{file_count} files ...")
+-            continue
+ 
+-        # Strip prefix if detected
+-        if prefix and member.startswith(prefix):
+-            rel = member[len(prefix):]
+-        else:
+-            rel = member
+ 
+-        if not rel:
+-            continue
+-
+-        try:
+-            parts = tuple(normalize_archive_parts(rel))
+-        except ValueError:
+-            errors.append(f"  {rel}: path traversal blocked")
+-            continue
+-
+-        # Never overwrite volatile gateway/process runtime state. These are
+-        # namespaced to the machine/container the backup was taken on;
+-        # clobbering them (especially gateway_state.json) breaks the gateway
+-        # reconciler on the target and disconnects hosted instances from the
+-        # Nous portal. Matched by basename so both the root profile and
+-        # named profiles (profiles/<name>/gateway_state.json) are covered.
+-        if parts[-1] in _IMPORT_SKIP_NAMES or (keep_host is not None and keep_host.skips(parts)):
+-            skipped_runtime.append(rel)
+-            continue
+-
+-        # Older archives may contain PM selections pointing at another machine.
+-        # Match their home-root paths; a plugin's own facts.json is user data.
+-        if profile_root_entry(parts) in PM_RUNTIME_ROOT_DIRS:
+-            skipped_runtime.append(rel)
+-            continue
+-
+-        # A ``.db`` member is page-restored into the live file below; a
+-        # WAL/SHM/journal member from the archive describes a different
+-        # database image, and installing it beside the restored file (over
+-        # a live sidecar, via os.replace) would replay a foreign WAL on
+-        # the next open. Current backups never ship these
+-        # (_EXCLUDED_SUFFIXES); older or hand-built archives might.
+-        if rel.endswith(_SQLITE_SIDECAR_SUFFIXES):
+-            skipped_runtime.append(rel)
+-            continue
+-
+-        target = hermes_root.joinpath(*parts)
+-
+-        # Security: reject absolute paths and traversals
+-        try:
+-            target.resolve().relative_to(hermes_root.resolve())
+-        except ValueError:
+-            errors.append(f"  {rel}: path traversal blocked")
+-            continue
+-
+-        try:
+-            target.parent.mkdir(parents=True, exist_ok=True)
+-            if target.suffix == ".db":
+-                # Count before the write: afterwards the rows this import
+-                # drops are gone and there is nothing left to compare.
+-                before = _count_session_rows(target)
+-                _import_db_member(zf, member, target, new_file_mode)
+-                after = _count_session_rows(target)
+-                if before and after and after[1] < before[1]:
+-                    db_shrunk.append((rel, before, after))
+-            elif keep_host is None or not keep_host.publish(zf, member, parts, target, new_file_mode):
+-                _extract_member_atomically(zf, member, target, new_file_mode)
+-            if target.name == "config.yaml":  # extraction keeps the live file's mode
+-                drop_other_access(target)
+-            if target.name in _SECRET_FILE_NAMES:
+-                os.chmod(target, 0o600)
+-            restored += 1
+-        except (OSError, *_ZIP_MEMBER_READ_ERRORS) as exc:
+-            errors.append(f"  {rel}: {exc}")
+-
+-        if restored % 500 == 0:
+-            print(f"  {restored}/{file_count} files ...")
+-
+-    return restored, restored_external, errors, skipped_runtime, db_shrunk
+-
+-
+-def _revive_gateway_after_import(hermes_root: Path) -> None:
+-    """Start an installed gateway service after a restore, best-effort and prompt-free.
+-
+-    Bot tokens and cron jobs are inert without a gateway (a platform-less gateway is supported, so
+-    this is safe for any backup); failures print a manual fallback, never fail the import. Only
+-    revived when the restore landed in the default home or no other install exists: a sandbox or
+-    profile restore must not install a second gateway on the default service name.
+-    """
+-    native_default = _get_platform_default_hermes_home()
+-    if hermes_root != native_default and any(
+-            (native_default / marker).exists() for marker in ("config.yaml", ".env", "state.db")):
+-        print("\nRestored into a non-default home; leaving the gateway service alone to avoid clashing "
+-              f"with the install at {native_default}.\n"
+-              "To start a gateway for this home, run:  hermes gateway run")
+-        return
+-    try:
+-        from hermes_cli.gateway import _is_service_running
+-        from hermes_cli.gateway_setup_service import ensure_gateway_service
+-        if not _is_service_running():
+-            print()
+-            ensure_gateway_service(context="import")
+-    except Exception:
+-        # Import boundary: the restore already succeeded; any service failure prints the
+-        # manual fallback instead of failing the import.
+-        logger.debug("gateway revive after import failed", exc_info=True)
+-        print("\nStart the gateway to activate cron jobs and messaging:\n  hermes gateway run")
+-
+-
+ # --- Quick state snapshots (used by /snapshot slash command and hermes backup --quick) ---
+ 
+ # Critical state files (relative to HERMES_HOME) for quick snapshots; everything else is
+@@ -1164,325 +1659,64 @@
+             os.chmod(backup_dir, 0o700)
+     except OSError as exc:
+         logger.warning("Could not create %s backup dir %s: %s", what, backup_dir, exc)
++        if raise_errors:
++            raise
+         return None
+     out_path = backup_dir / f"{prefix}{datetime.now().strftime('%Y-%m-%d-%H%M%S')}.zip"
+-    if _write_full_zip_backup(out_path, hermes_root) is None:
+-        # Incomplete runs publish straight to ``*.incomplete.zip`` (all-failed runs are discarded);
+-        # cap those salvages at one without letting them rotate complete backups out.
+-        _prune_incomplete_zips(backup_dir, prefix, prune_what)
++    result: dict = {}
++    written_path = _write_full_zip_backup(out_path, hermes_root, outcome=result, raise_errors=raise_errors)
++    if written_path is None:
+         return None
++    out_path = written_path
++    # The archive is kept either way: a partial rollback point beats none. What it must not
++    # do is rotate out a whole one. Marking it, rather than skipping the prune, keeps that
++    # promise without unbounding the directory -- see _prune_prefixed_zips.
++    if result.get("incomplete"):
++        _mark_archive_incomplete(out_path, result)
++        logger.warning(
++            "automatic backup archive=%s incomplete errors=%d vanished=%d of %d",
++            out_path, result.get("errors", 0), result.get("vanished", 0),
++            result.get("selected", 0))
+     _prune_prefixed_zips(backup_dir, prefix, keep, prune_what)
++    if outcome is not None:
++        outcome.update(result)
+     return out_path
+ 
+ 
+ def create_pre_update_backup(
+-    hermes_home: Optional[Path] = None, keep: int = _PRE_UPDATE_DEFAULT_KEEP) -> Optional[Path]:
++    hermes_home: Optional[Path] = None, keep: int = _PRE_UPDATE_DEFAULT_KEEP,
++    *, outcome: Optional[dict] = None, raise_errors: bool = False) -> Optional[Path]:
+     """Full zip backup to ``backups/pre-update-<timestamp>.zip``, auto-pruned; ``None`` if nothing
+-    was found, the backup failed, or it was incomplete (salvage kept as ``*.incomplete.zip``).
+-    Never raises — ``hermes update`` continues anyway."""
+-    return _create_prefixed_full_backup(hermes_home, _PRE_UPDATE_PREFIX, max(keep, 1), "pre-update", "backup")
++    was found or the backup failed. Never raises — ``hermes update`` continues anyway.
+ 
++    ``raise_errors=True`` narrows ``None`` to "nothing to back up" and raises the reason there is
++    no archive instead (:class:`BackupInProgressError`, ``OSError``, a SQLite snapshot failure),
++    so the updater can tell its user and receipt which one it was."""
++    return _create_prefixed_full_backup(hermes_home, _PRE_UPDATE_PREFIX, max(keep, 1), "pre-update",
++                                       "backup", outcome=outcome, raise_errors=raise_errors)
+ 
++
+ def create_pre_migration_backup(
+-    hermes_home: Optional[Path] = None, keep: int = _PRE_MIGRATION_DEFAULT_KEEP) -> Optional[Path]:
++    hermes_home: Optional[Path] = None, keep: int = _PRE_MIGRATION_DEFAULT_KEEP, *, outcome: Optional[dict] = None) -> Optional[Path]:
+     """Full zip backup to ``backups/pre-migration-<timestamp>.zip`` before a plugin's agent import
+     (``hermes import-agent openclaw``), so its name and signature are API; same dir as update backups
+     so ``hermes import`` finds it. ``None`` if nothing was found, the write failed, or it was
+     incomplete (salvage kept as ``*.incomplete.zip``). Never raises."""
+     return _create_prefixed_full_backup(
+-        hermes_home, _PRE_MIGRATION_PREFIX, max(keep, 0), "pre-migration", "pre-migration backup")
++        hermes_home, _PRE_MIGRATION_PREFIX, max(keep, 0), "pre-migration", "pre-migration backup",
++        outcome=outcome)
+ 
+ 
+ # ---------------------------------------------------------------------------
+ # Quick state snapshots (used by /snapshot slash command and hermes backup --quick)
+ # ---------------------------------------------------------------------------
+ 
+-def create_quick_snapshot(
+-    label: Optional[str] = None,
+-    hermes_home: Optional[Path] = None,
+-    keep: Optional[int] = None,
+-    max_file_size: Optional[int] = None,
+-) -> Optional[str]:
+-    """Create one atomic quick snapshot while holding the shared backup slot."""
+-    home = hermes_home or get_hermes_home()
+-    with _backup_operation_lock(home):
+-        return _create_quick_snapshot_locked(
+-            label=label,
+-            hermes_home=home,
+-            keep=keep,
+-            max_file_size=max_file_size,
+-        )
+ 
+ 
+-def _create_quick_snapshot_locked(
+-    label: Optional[str] = None,
+-    hermes_home: Optional[Path] = None,
+-    keep: Optional[int] = None,
+-    max_file_size: Optional[int] = None,
+-) -> Optional[str]:
+-    """Create a quick state snapshot of critical files.
+ 
+-    Copies STATE_FILES to a timestamped directory under state-snapshots/.
+-    Auto-prunes old snapshots beyond the keep limit.
+ 
+-    Args:
+-        max_file_size: When set, individual files larger than this many bytes
+-            are skipped (with a printed warning) instead of copied. Used by
+-            the pre-update safety snapshot so a multi-GB ``state.db`` can
+-            never stall ``hermes update`` or silently eat disk — the small
+-            pairing/cron/config files the snapshot exists to protect are
+-            always captured. ``None`` (default) copies everything, which
+-            preserves manual ``/snapshot`` and ``hermes backup --quick``
+-            behavior.
+ 
+-    Returns:
+-        Snapshot ID (timestamp-based), or None if no files found.
+-    """
+-    home = hermes_home or get_hermes_home()
+-    root = _quick_snapshot_root(home)
+ 
+-    def _too_large(path: Path, rel_name: str) -> bool:
+-        """True (and warn) when ``path`` exceeds the max_file_size cap."""
+-        if max_file_size is None:
+-            return False
+-        try:
+-            size = path.stat().st_size
+-        except OSError:
+-            return False
+-        if size <= max_file_size:
+-            return False
+-        print(
+-            f"  ⚠ Snapshot: skipping {rel_name} "
+-            f"({_format_size(size)} exceeds {_format_size(max_file_size)} limit)"
+-        )
+-        logger.warning(
+-            "Quick snapshot skipped %s: %d bytes exceeds %d byte limit",
+-            rel_name,
+-            size,
+-            max_file_size,
+-        )
+-        return True
+-
+-    ts = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
+-    base_snap_id = f"{ts}-{label}" if label else ts
+-    snap_id = base_snap_id
+-    suffix = 2
+-    while (root / snap_id).exists():
+-        snap_id = f"{base_snap_id}-{suffix}"
+-        suffix += 1
+-    snap_dir = root / snap_id
+-    staging_dir = root / f".{snap_id}.{os.getpid()}.partial"
+-    shutil.rmtree(staging_dir, ignore_errors=True)
+-    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+-    if os.name != "nt":
+-        os.chmod(root, 0o700)
+-    staging_dir.mkdir(mode=0o700, exist_ok=False)
+-    logger.info("quick snapshot phase=copy status=started id=%s", snap_id)
+-
+-    manifest: dict[str, int] = {}  # rel_path -> file size
+-    failed_dbs: list[str] = []  # present *.db that could not be snapshotted
+-    # #68805: track protected DB files skipped for size — they are snapshot
+-    # incompleteness just like a failed copy, so pruning must be suppressed
+-    # to preserve the older complete snapshot that may contain the only
+-    # recoverable database.
+-    oversized_skipped: list[str] = []
+-
+-    for rel in _QUICK_STATE_FILES:
+-        src = home / rel
+-        if not src.exists():
+-            continue
+-
+-        if src.is_dir():
+-            # Walk the directory and record each file individually in the
+-            # manifest so restore can treat them uniformly.  Empty dirs are
+-            # skipped (nothing to snapshot).
+-            for sub in src.rglob("*"):
+-                if not sub.is_file():
+-                    continue
+-                sub_rel = sub.relative_to(home).as_posix()
+-                # Skip heavy, regenerable per-board subtrees (scratch
+-                # workspaces and task attachments can be large); we only need
+-                # the board databases + their metadata to restore a board.
+-                if "/workspaces/" in f"/{sub_rel}/" or "/attachments/" in f"/{sub_rel}/":
+-                    continue
+-                if _too_large(sub, sub_rel):
+-                    if sub.suffix == ".db":
+-                        oversized_skipped.append(sub_rel)
+-                    continue
+-                dst = staging_dir / sub_rel
+-                dst.parent.mkdir(parents=True, exist_ok=True)
+-                try:
+-                    # Route SQLite DBs through the WAL-safe backup() path so a
+-                    # board DB with an open WAL (the gateway may hold it at
+-                    # snapshot time) is captured consistently.
+-                    if sub.suffix == ".db":
+-                        if not _safe_copy_db(sub, dst):
+-                            failed_dbs.append(sub_rel)
+-                            print(
+-                                f"  ⚠ Snapshot: SQLite safe copy FAILED for {sub_rel} "
+-                                f"— file may be locked or corrupted"
+-                            )
+-                            if is_zeroed_sqlite_file(sub):
+-                                print(
+-                                    f"  ⚠ Snapshot: {sub_rel} looks ZEROED "
+-                                    f"(no SQLite header; {sub.stat().st_size} bytes of NULs?)"
+-                                )
+-                            continue
+-                    else:
+-                        shutil.copy2(sub, dst)
+-                    manifest[sub_rel] = dst.stat().st_size
+-                except (OSError, PermissionError) as exc:
+-                    logger.warning("Could not snapshot %s: %s", sub_rel, exc)
+-            continue
+-
+-        if not src.is_file():
+-            continue
+-
+-        if _too_large(src, rel):
+-            if src.suffix == ".db":
+-                oversized_skipped.append(rel)
+-            continue
+-
+-        dst = staging_dir / rel
+-        dst.parent.mkdir(parents=True, exist_ok=True)
+-
+-        try:
+-            if src.suffix == ".db":
+-                if not _safe_copy_db(src, dst):
+-                    failed_dbs.append(rel)
+-                    print(
+-                        f"  ⚠ Snapshot: SQLite safe copy FAILED for {rel} "
+-                        f"— file may be locked or corrupted"
+-                    )
+-                    if is_zeroed_sqlite_file(src):
+-                        print(
+-                            f"  ⚠ Snapshot: {rel} looks ZEROED "
+-                            f"(no SQLite header; {src.stat().st_size} bytes)"
+-                        )
+-                    continue
+-            else:
+-                shutil.copy2(src, dst)
+-            manifest[rel] = dst.stat().st_size
+-        except (OSError, PermissionError) as exc:
+-            logger.warning("Could not snapshot %s: %s", rel, exc)
+-
+-    if failed_dbs:
+-        # Critical: update path used to log-and-continue with exit 0, so a
+-        # missing state.db backup looked like a successful pre-update snapshot
+-        # (#68474). Surface this on stdout where operators actually look.
+-        print(
+-            "  ⚠ CRITICAL: could not snapshot DB file(s): "
+-            + ", ".join(failed_dbs)
+-        )
+-        print(
+-            f"  ⚠ If sessions disappear after the update, check {root}. {_snapshot_recovery_hint()}"
+-        )
+-        logger.error(
+-            "Quick snapshot failed to capture DB file(s): %s",
+-            ", ".join(failed_dbs),
+-        )
+-
+-    if not manifest:
+-        shutil.rmtree(staging_dir, ignore_errors=True)
+-        if failed_dbs:
+-            # Distinguish "nothing to snapshot" from "state.db present but unreadable"
+-            print(
+-                "  ⚠ Snapshot aborted: no files captured "
+-                f"(failed DBs: {', '.join(failed_dbs)})"
+-            )
+-        return None
+-
+-    # Write manifest
+-    meta = {
+-        "id": snap_id,
+-        "timestamp": ts,
+-        "label": label,
+-        "file_count": len(manifest),
+-        "total_size": sum(manifest.values()),
+-        "files": manifest,
+-        "failed_dbs": failed_dbs,
+-        "oversized_skipped": oversized_skipped,
+-    }
+-    with open(staging_dir / "manifest.json", "w", encoding="utf-8") as f:
+-        json.dump(meta, f, indent=2)
+-
+-    # Make the staged quick snapshot owner-only before it is published. The
+-    # staging directory is private from creation, so copied source modes can
+-    # be normalized safely before the final atomic rename exposes the
+-    # snapshot. Permission failures are intentionally fatal: publishing a
+-    # readable recovery bundle is worse than reporting a failed snapshot.
+-    if os.name != "nt":
+-        os.chmod(root, 0o700)
+-        os.chmod(staging_dir, 0o700)
+-        for path in staging_dir.rglob("*"):
+-            if path.is_dir():
+-                os.chmod(path, 0o700)
+-            elif path.is_file():
+-                os.chmod(path, 0o600)
+-
+-    os.replace(staging_dir, snap_dir)
+-
+-    # Auto-prune. Defaults preserve historical manual /snapshot behavior; callers
+-    # with known high-churn safety snapshots (for example pre-update) can pass a
+-    # smaller keep value so large state.db copies do not accumulate indefinitely.
+-    # #68805 review: skip pruning when a present DB failed to capture OR was
+-    # skipped for size — either way the snapshot is incomplete and the older
+-    # snapshot may contain the only recoverable database.
+-    incomplete = failed_dbs or oversized_skipped
+-    if not incomplete:
+-        _prune_quick_snapshots(root, keep=_QUICK_DEFAULT_KEEP if keep is None else keep)
+-    else:
+-        if oversized_skipped:
+-            print(
+-                "  ⚠ Skipping snapshot prune: DB file(s) skipped for size: "
+-                + ", ".join(oversized_skipped)
+-            )
+-            logger.warning(
+-                "Quick snapshot skipped oversized DB file(s): %s",
+-                ", ".join(oversized_skipped),
+-            )
+-        logger.warning(
+-            "Skipping snapshot prune because %d DB(s) failed to capture "
+-            "and/or %d were oversized — preserving older snapshots as "
+-            "recovery source",
+-            len(failed_dbs), len(oversized_skipped),
+-        )
+-
+-    logger.info(
+-        "quick snapshot phase=copy status=complete id=%s files=%d bytes=%d",
+-        snap_id,
+-        len(manifest),
+-        sum(manifest.values()),
+-    )
+-    return snap_id
+-
+-
+-def list_quick_snapshots(
+-    limit: int = 20,
+-    hermes_home: Optional[Path] = None,
+-) -> list[dict[str, Any]]:
+-    """List existing quick state snapshots, most recent first."""
+-    root = _quick_snapshot_root(hermes_home)
+-    if not root.exists():
+-        return []
+-
+-    results = []
+-    for d in sorted(root.iterdir(), reverse=True):
+-        if not d.is_dir() or d.name.startswith(".") or d.name.endswith(".partial"):
+-            continue
+-        manifest_path = d / "manifest.json"
+-        if manifest_path.exists():
+-            try:
+-                with open(manifest_path, encoding="utf-8-sig") as f:
+-                    results.append(json.load(f))
+-            except (json.JSONDecodeError, OSError):
+-                results.append({"id": d.name, "file_count": 0, "total_size": 0})
+-        if len(results) >= limit:
+-            break
+-
+-    return results
+-
+-
+ def _is_trusted_root_auth_alias(path: Path, home: Path) -> bool:
+     """True only for a file symlink resolving to this restore home's default-root auth store."""
+     if not path.is_symlink():

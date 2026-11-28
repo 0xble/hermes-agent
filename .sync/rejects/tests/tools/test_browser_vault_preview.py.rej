@@ -1,0 +1,10 @@
+--- fork diff ae2a81ccc00e..origin/main tests/tools/test_browser_vault_preview.py -> tests/tools/test_browser_vault_preview.py; target tests/tools/test_browser_vault_preview.py
+@@ -38,7 +38,7 @@
+         expression = request["expression"]
+         if "location.href" in expression:
+             result = self.origin + "/login"
+-        elif "data-hermes-vault-slot\", nonce" in expression:
++        elif 'element.setAttribute("data-hermes-vault-slot", stamp)' in expression:
+             result = json.dumps(CONTROLS)
+         else:
+             result = json.dumps({"filled": 1})

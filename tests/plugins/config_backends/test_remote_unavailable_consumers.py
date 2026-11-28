@@ -47,28 +47,28 @@ def test_cron_tick_fails_only_that_fire_and_never_runs_on_defaults(tmp_path, mon
     Exception``); ``run_job`` — the fire's owner — turns it into this fire's failure result."""
     import run_agent  # run_job imports it; its import-time dotenv load reads config
     from cron import scheduler
-    from hermes_state_registry import acquire, release_or_close
+    monkeypatch.setattr("hermes_cli.config_backend.config_exists", _outage)
+    with pytest.raises(ConfigBackendUnavailable):
+        scheduler._load_cron_job_config({"id": "j", "model": "m"}, "j", "job")
 
-    db = acquire(tmp_path / "outage-session.db")
-    try:
-        monkeypatch.setattr("hermes_cli.config_backend.config_exists", _outage)
-        with pytest.raises(ConfigBackendUnavailable):
-            scheduler._load_cron_job_config({"id": "j", "model": "m"}, "j", "job")
-
-        # The real canonical persistence gate passes before the config read refuses.
-        owner = SimpleNamespace(db=db)
-        monkeypatch.setattr("gateway.session_cron.current_execution", lambda: (owner, "s", "j", "fire"))
-        monkeypatch.setattr(scheduler, "_prepare_job_prompt", lambda *a, **k: (None, "do the thing", None))
-        monkeypatch.setattr(scheduler, "_reload_dotenv_and_publish_delivery_target", lambda job: None)
-        monkeypatch.setattr(scheduler, "_get_hermes_home", lambda: tmp_path)
-        monkeypatch.setattr(run_agent, "AIAgent", lambda *a, **kw: pytest.fail("config outage started an agent"))
+    # Through the real run_job as the fire's owner: the pre-agent gates pass, then the read refuses.
+    from types import SimpleNamespace
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_seed import seed_session
+    db = open_persistence(profile_scope(home=tmp_path))
+    seed_session(db, "s", "cron")
+    monkeypatch.setattr("gateway.session_cron.current_execution", lambda: (SimpleNamespace(persistence=db), "s", "j", "fire"))
+    monkeypatch.setattr(scheduler, "_prepare_job_prompt", lambda *a, **k: (None, "do the thing"))
+    monkeypatch.setattr(scheduler, "_reload_dotenv_and_publish_delivery_target", lambda job: None)
+    monkeypatch.setattr(scheduler, "_get_hermes_home", lambda: tmp_path)
+    with db:
         success, doc, final, error = scheduler.run_job({"id": "j", "name": "job", "prompt": "p"},
                                                        execution_id="fire")
-        assert success is False and final == ""
-        assert error and "ConfigBackendUnavailable" in error and "HTTP 503" in error
-        assert "FAILED" in doc
-    finally:
-        release_or_close(db)
+        assert db.sessions.get("s").ended_at is not None
+        assert db.sessions.get("s").end_reason == "cron_suppressed"
+    assert success is False and final == ""
+    assert error and "ConfigBackendUnavailable" in error and "HTTP 503" in error
+    assert "FAILED" in doc
 
 
 def test_cron_job_body_records_the_outage_and_keeps_the_ticker(monkeypatch, tmp_path):

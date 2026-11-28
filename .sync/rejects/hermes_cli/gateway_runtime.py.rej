@@ -1,0 +1,33 @@
+--- fork diff ae2a81ccc00e..origin/main hermes_cli/gateway_runtime.py -> hermes_cli/gateway_runtime.py; target hermes_cli/gateway_runtime.py
+@@ -393,11 +429,13 @@
+ _RETIRING = frozenset({"idle_exit", "replaced"})
+ 
+ 
+-def _observe_replacing_stale(home: Path, deadline: float, replaced: set[Path]) -> GatewayDiscovery:
++def _observe_replacing_stale(home: Path, deadline: float, replaced: set[Path],
++                             *, client_lease_token: str | None = None) -> GatewayDiscovery:
+     """Discovery, except that a gateway an older Hermes left on this home is stopped once (like
+     ``hermes gateway stop``) and reported as retiring; a refusal keeps ``incompatible`` + its remedy."""
+     from hermes_cli.gateway_runtime_service import remaining
+-    observed = discover_gateway_endpoint(home, timeout=remaining(deadline))
++    kwargs = {"client_lease_token": client_lease_token} if client_lease_token is not None else {}
++    observed = discover_gateway_endpoint(home, timeout=remaining(deadline), **kwargs)
+     if observed.state != "incompatible" or observed.reason_code != "runtime_protocol":
+         return observed
+     if home in replaced:
+@@ -482,10 +521,12 @@
+             # Poll BEFORE discovering: an exit observed first, then "absent", cannot be a child that
+             # published its owner a moment later. A winning racer shows up as starting/ready instead.
+             status = child.poll() if child is not None else None
+-            observed = _observe_replacing_stale(home, deadline, replaced)
++            own_child = live_client_child(child, client_lease, status)
++            observed = _observe_replacing_stale(home, deadline, replaced, **own_child)
+             if observed.reason_code == "control_timeout":
+-                continue  # the probe used its whole budget; the next one raises unless extended
+-            if observed.state == "draining" and observed.reason_code in _RETIRING:
++                continue
++            wait_for_exit, finite_owner = retirement_wait(observed, finite_owner, retiring=retiring)
++            if wait_for_exit:
+                 retiring, requested, child = True, False, None
+                 waiting.clear()
+                 time.sleep(min(0.1, remaining(deadline)))

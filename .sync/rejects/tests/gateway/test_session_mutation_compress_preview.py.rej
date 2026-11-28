@@ -1,0 +1,98 @@
+--- fork diff ae2a81ccc00e..origin/main tests/gateway/test_session_mutation_compress_preview.py -> tests/gateway/test_session_mutation_compress_preview.py; target tests/gateway/test_session_mutation_compress_preview.py
+@@ -35,14 +36,14 @@
+     monkeypatch.setattr(run, '_load_gateway_config', dict)
+     store = SessionStore(tmp_path / 'sessions', GatewayConfig())
+     db = store._db
+-    epoch = rt.begin_runtime_epoch(db, instance_id='owner')
++    epoch = _begin_owned_runtime_epoch(db, instance_id='owner')
+     summaries = []
+     monkeypatch.setattr(ContextCompressor, '__init__', lambda self, *a, **k: None)
+     monkeypatch.setattr(ContextCompressor, 'compress', lambda self, messages, **kw: summaries.append(kw) or messages)
+     runner = SimpleNamespace(session_store=store, _session_db=db, adapters={}, _draining=False,
+                              _evict_cached_agent=lambda route: None,
+                              _resolve_session_agent_runtime=lambda **k: ('frozen', {}))
+-    authority = SessionAuthority(runner, profile_id=str(tmp_path), instance_id='owner', db=db, epoch=epoch)
++    authority = SessionAuthority(runner, profile_id=str(db.db_path.parent), instance_id='owner', db=db, epoch=epoch)
+     owner = AuthorityConnection(authority, object(), {'user_id': 'human'})
+     ref = create_local_session(authority, owner.actor, dict(request_id='preview', source='cli', cwd=str(tmp_path),
+                                                               model='frozen', toolsets=[]))
+@@ -87,8 +88,18 @@
+     monkeypatch.setattr(run, '_load_gateway_config', dict)
+     store = SessionStore(tmp_path / 'sessions', GatewayConfig())
+     db = store._db
+-    epoch = rt.begin_runtime_epoch(db, instance_id='owner')
+-    hooked, summarized = [], []
++    epoch = _begin_owned_runtime_epoch(db, instance_id='owner')
++    from agent import compaction_events
++    from hermes_constants import get_hermes_home
++
++    hooked, summarized, hook_homes = [], [], []
++    original_post_compaction = compaction_events.fire_post_compaction
++
++    def observe_post_compaction(**kwargs):
++        hook_homes.append(get_hermes_home())
++        return original_post_compaction(**kwargs)
++
++    monkeypatch.setattr(compaction_events, 'fire_post_compaction', observe_post_compaction)
+ 
+     class Memory:
+         def on_pre_compress(self, messages, **kwargs):
+@@ -105,7 +116,7 @@
+     runner = SimpleNamespace(session_store=store, _session_db=db, adapters={}, _draining=False,
+                              _evict_cached_agent=lambda route: None, _cached_agent_for=lambda route: live_agent,
+                              _resolve_session_agent_runtime=lambda **k: ('frozen', {}))
+-    authority = SessionAuthority(runner, profile_id=str(tmp_path), instance_id='owner', db=db, epoch=epoch)
++    authority = SessionAuthority(runner, profile_id=str(db.db_path.parent), instance_id='owner', db=db, epoch=epoch)
+     owner = AuthorityConnection(authority, object(), {'user_id': 'human'})
+     ref = create_local_session(authority, owner.actor, dict(request_id='hook', source='cli', cwd=str(tmp_path),
+                                                               model='frozen', toolsets=[]))
+@@ -141,7 +153,7 @@
+     monkeypatch.setattr(run, '_load_gateway_config', dict)
+     store = SessionStore(tmp_path / 'sessions', GatewayConfig())
+     db = store._db
+-    epoch = rt.begin_runtime_epoch(db, instance_id='owner')
++    epoch = _begin_owned_runtime_epoch(db, instance_id='owner')
+     summarizing, release = threading.Event(), threading.Event()
+ 
+     def compress(self, messages, **kw):
+@@ -153,7 +165,7 @@
+     runner = SimpleNamespace(session_store=store, _session_db=db, adapters={}, _draining=False,
+                              _evict_cached_agent=lambda route: None,
+                              _resolve_session_agent_runtime=lambda **k: ('frozen', {}))
+-    authority = SessionAuthority(runner, profile_id=str(tmp_path), instance_id='owner', db=db, epoch=epoch)
++    authority = SessionAuthority(runner, profile_id=str(db.db_path.parent), instance_id='owner', db=db, epoch=epoch)
+     monkeypatch.setattr(authority, '_schedule', lambda ref: None)
+     owner = AuthorityConnection(authority, object(), {'user_id': 'human'})
+     ref = create_local_session(authority, owner.actor, dict(request_id='busy', source='cli', cwd=str(tmp_path),
+@@ -197,13 +209,13 @@
+     monkeypatch.setattr(run, '_load_gateway_config', dict)
+     store = SessionStore(tmp_path / 'sessions', GatewayConfig())
+     db = store._db
+-    epoch = rt.begin_runtime_epoch(db, instance_id='owner')
++    epoch = _begin_owned_runtime_epoch(db, instance_id='owner')
+     monkeypatch.setattr(ContextCompressor, '__init__', lambda self, *a, **k: None)
+     monkeypatch.setattr(ContextCompressor, 'compress', lambda self, messages, **kw: messages)
+     runner = SimpleNamespace(session_store=store, _session_db=db, adapters={}, _draining=False,
+                              _evict_cached_agent=lambda route: None,
+                              _resolve_session_agent_runtime=lambda **k: ('frozen', {}))
+-    authority = SessionAuthority(runner, profile_id=str(tmp_path), instance_id='owner', db=db, epoch=epoch)
++    authority = SessionAuthority(runner, profile_id=str(db.db_path.parent), instance_id='owner', db=db, epoch=epoch)
+     owner = AuthorityConnection(authority, object(), {'user_id': 'human'})
+     ref = create_local_session(authority, owner.actor, dict(request_id='short', source='tui', cwd=str(tmp_path),
+                                                               model='frozen', toolsets=[]))
+@@ -240,13 +252,13 @@
+     monkeypatch.setattr(run, '_load_gateway_config', dict)
+     store = SessionStore(tmp_path / 'sessions', GatewayConfig())
+     db = store._db
+-    epoch = rt.begin_runtime_epoch(db, instance_id='owner')
++    epoch = _begin_owned_runtime_epoch(db, instance_id='owner')
+     monkeypatch.setattr(ContextCompressor, '__init__', lambda self, *a, **k: None)
+     monkeypatch.setattr(ContextCompressor, 'compress', lambda self, messages, **kw: messages)
+     runner = SimpleNamespace(session_store=store, _session_db=db, adapters={}, _draining=False,
+                              _evict_cached_agent=lambda route: None, _cached_agent_for=lambda route: None,
+                              _resolve_session_agent_runtime=lambda **k: ('frozen', {}))
+-    authority = SessionAuthority(runner, profile_id=str(tmp_path), instance_id='owner', db=db, epoch=epoch)
++    authority = SessionAuthority(runner, profile_id=str(db.db_path.parent), instance_id='owner', db=db, epoch=epoch)
+     owner = AuthorityConnection(authority, object(), {'user_id': 'human'})
+     ref = create_local_session(authority, owner.actor, dict(request_id='cold', source='tui', cwd=str(tmp_path),
+                                                               model='frozen', toolsets=[]))

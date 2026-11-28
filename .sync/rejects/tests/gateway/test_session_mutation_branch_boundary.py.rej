@@ -1,0 +1,10 @@
+--- fork diff ae2a81ccc00e..origin/main tests/gateway/test_session_mutation_branch_boundary.py -> tests/gateway/test_session_mutation_branch_boundary.py; target tests/gateway/test_session_mutation_branch_boundary.py
+@@ -28,7 +29,7 @@
+                              _evict_cached_agent=lambda route: None, _cached_agent_for=lambda route: None,
+                              _adapter_for_source=lambda source: None)
+     authority = SessionAuthority(runner, profile_id='owned', instance_id='owner', db=db,
+-                                 epoch=rt.begin_runtime_epoch(db, instance_id='owner'))
++                                 epoch=_begin_owned_runtime_epoch(db, instance_id='owner'))
+     owner = AuthorityConnection(authority, object(), {'user_id': 'human'})
+     ref = create_local_session(authority, owner.actor, dict(request_id='branch-boundary', source='cli',
+                                                               cwd=str(tmp_path), model='m', toolsets=[]))

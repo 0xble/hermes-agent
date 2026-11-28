@@ -1,0 +1,10 @@
+--- fork diff ae2a81ccc00e..origin/main tests/gateway/conftest.py -> tests/gateway/conftest.py; target tests/gateway/conftest.py
+@@ -695,7 +728,7 @@
+     from gateway.session import SessionStore
+     from gateway.session_authority import SessionAuthority
+     from hermes_state import SessionDB
+-    from hermes_state_runtime import begin_runtime_epoch
++    from tests.fakes.runtime_owner import begin_runtime_epoch
+ 
+     db = SessionDB(tmp_path / 'state.db')
+     store = SessionStore(config=GatewayConfig(), sessions_dir=tmp_path / 'sessions')

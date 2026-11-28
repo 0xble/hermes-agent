@@ -400,14 +400,30 @@ def _rewrite_browser_exec(td: dict[str, Any], available: set) -> Optional[dict[s
     """browser_exec runs arbitrary host Python: a session without the terminal surface
     must not regain host execution via the browser toolset. Session-level gate rather
     than a check_fn because check_fns are TTL-cached process-wide across sessions."""
-    if "terminal" not in available:
-        return None
-    from tools.vision_tools import _should_use_native_vision_fast_path
-    if "vision_analyze" in available and not _should_use_native_vision_fast_path(allow_network=False):
-        fn = td["function"]
-        return _fn_def({**fn, "description": fn.get("description", "")
-                        + " For images, pass its capture_screenshot() path to vision_analyze."})
-    return td
+    return td if "terminal" in available else None
+
+
+def _rewrite_browser_exec_vision(td: dict[str, Any], available: set) -> Optional[dict[str, Any]]:
+    """Point a header that says screenshots are not attached at vision_analyze, only when the
+    session has it (an auxiliary vision route alone does not expose the tool)."""
+    from tools.browser_use_cli import SCREENSHOTS_DETACHED
+    fn = td["function"]
+    desc = fn.get("description", "")
+    if "vision_analyze" not in available or SCREENSHOTS_DETACHED not in desc:
+        return td
+    hint = " To inspect one, pass its capture_screenshot() path to vision_analyze."
+    return _fn_def({**fn, "description": desc.replace(SCREENSHOTS_DETACHED, SCREENSHOTS_DETACHED + hint, 1)})
+
+
+def _rewrite_terminal(td: dict[str, Any], available: set) -> Optional[dict[str, Any]]:
+    """Steer file work to the file tools only when the session has all of them, and name
+    execute_code only when it is present (a terminal-only session keeps the shell as its file route)."""
+    from tools.terminal_tool import TERMINAL_EXECUTE_CODE_HINT, TERMINAL_FILE_TOOL_NAMES, TERMINAL_FILE_TOOLS_HINT
+    if not TERMINAL_FILE_TOOL_NAMES <= available:
+        return td
+    hint = TERMINAL_FILE_TOOLS_HINT + (TERMINAL_EXECUTE_CODE_HINT if "execute_code" in available else "") + "."
+    fn = td["function"]
+    return _fn_def({**fn, "description": fn.get("description", "") + hint})
 
 
 def _rewrite_delegate_task(td: dict[str, Any], available: set) -> Optional[dict[str, Any]]:
@@ -510,6 +526,7 @@ _DYNAMIC_SCHEMA_REWRITERS = {
     "browser_vault": _rewrite_browser_vault,
     "drive_preview": _rewrite_input_tool_for_vault,
     "delegate_task": _rewrite_delegate_task,
+    "terminal": _rewrite_terminal,
 }
 
 
@@ -1114,20 +1131,15 @@ def handle_function_call(
         result = _execute_tool(function_name, function_args, original_args, ids, user_task=user_task,
                                enabled_tools=enabled_tools, skip_tool_execution_middleware=skip_tool_execution_middleware)
         duration_ms = _elapsed_ms(start)
-        result = _emit(result, duration_ms=duration_ms)
-        transformed = _apply_transform_tool_result_hook(function_name, function_args, result, duration_ms, ids)
-        from agent.browser_output_egress import scrub_browser_result
-        return scrub_browser_result(function_name, transformed, ids.task_id)
+        _emit(result, duration_ms=duration_ms)
+        return _apply_transform_tool_result_hook(function_name, function_args, result, duration_ms, ids)
 
     except Exception as e:
-        from agent.browser_output_egress import scrub_browser_result
-        # Browser exceptions can quote page values: scrub before the model, hooks or logs see them.
-        detail = scrub_browser_result(function_name, str(e), ids.task_id)
-        error_msg = f"Error executing {function_name}: {detail}"
-        # A traceback repeats the raw message: omit it whenever scrubbing changed the text.
-        logger.error(error_msg, exc_info=detail == str(e))
+        from storage_user_copy import error_type_name
+        error_msg = f"Error executing {function_name}: {e!s}"
+        logger.exception(error_msg)
         return _emit(tool_error(_sanitize_tool_error(error_msg)), duration_ms=_elapsed_ms(start),
-                     status="error", error_type=type(e).__name__, error_message=detail)
+                     status="error", error_type=error_type_name(e), error_message=str(e))
 
 
 # =============================================================================

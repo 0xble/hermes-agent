@@ -1,0 +1,113 @@
+--- fork diff ae2a81ccc00e..origin/main gateway/run_turn_prepare.py -> gateway/run_turn_prepare.py; target gateway/run_turn_prepare.py
+@@ -359,14 +469,10 @@
+         model = getattr(agent, "model", None)
+         if not model:
+             return
++        runtime = {k: getattr(agent, k, None) for k in ("provider", "base_url", "api_mode")}
+         from hermes_cli.runtime_provider_custom import session_provider_identity
+-        runtime = {
+-            "provider": session_provider_identity(getattr(agent, "provider", None),
+-                                                  getattr(agent, "requested_provider", None),
+-                                                  getattr(agent, "base_url", None), model),
+-            "base_url": getattr(agent, "base_url", None),
+-            "api_mode": getattr(agent, "api_mode", None),
+-        }
++        runtime["provider"] = session_provider_identity(
++            runtime.get("provider"), getattr(agent, "requested_provider", None), runtime.get("base_url"), model)
+         runtime["fallback_active"] = bool(getattr(agent, "_fallback_activated", False))
+         runtime = {k: v for k, v in runtime.items() if v not in (None, "")}
+         try:
+@@ -387,7 +493,10 @@
+             if not isinstance(config, dict):
+                 config = {}
+             gateway_runtime = dict(config.get("gateway_runtime") or {})
+-            if row.get("model") == model and all(gateway_runtime.get(k) == v for k, v in runtime.items()):
++            # Off a fallback, the route is the session's own: a stale fallback marker must not undo it (#152333).
++            stale_marker = not runtime["fallback_active"] and config.pop("_fallback_route", None) is not None
++            if (row.get("model") == model and all(gateway_runtime.get(k) == v for k, v in runtime.items())
++                    and not stale_marker):
+                 return
+             config["gateway_runtime"] = runtime
+             db.update_session_meta(session_id, json.dumps(config), model=model)
+@@ -439,36 +549,64 @@
+                 source, touch_activity=not bool(getattr(event, "internal", False)),
+             )
+         session_key = session_entry.session_key
+-        claim = getattr(event, "_claimed_owner", None)
+-        if claim is not None:
+-            from gateway.session_authorities import active_authority
+-            authority, (owner, generation) = active_authority(self), claim
+-            # /new and /reset latch a Stop for the claimed generation before they move the route;
+-            # /resume, /branch and compression don't, so those turns run where the route points.
+-            stopped = generation in (authority.pending_stops.get(owner), authority.delivered_stops.get(owner))
+-            if stopped and session_entry.session_id not in await asyncio.to_thread(
+-                    authority.db.get_compression_chain, owner):  # preflight's continuation walk
+-                # It settles interrupted, as that Stop would have, and never runs on the fresh one.
+-                logger.warning("Dropping a stopped claimed turn: its route moved from %s to %s before it ran",
+-                               owner, session_entry.session_id)
+-                from gateway.session_results import execution_result
+-                captured = execution_result.get()
+-                if captured is not None:
+-                    captured['result'] = {'final_response': '', 'messages': [], 'interrupted': True}
+-                return
+         if not strict_session and pinned_session_id:
+             resolved_entry = await self._resolve_async_delegation_session(session_entry, pinned_session_id, event_metadata.get("gateway_proven_session_id") or "", event_metadata.get("gateway_completion_ids") or ())
+             if resolved_entry is None:
+                 return
+             session_entry = resolved_entry
++        if await asyncio.to_thread(self._claimed_turn_route_was_stopped, event, session_entry.session_id):
++            return
+         self._cache_session_source(session_key, source)
+         if await asyncio.to_thread(self._is_telegram_topic_lane, source):
+             session_entry = await self._hmwa_heal_telegram_topic_binding(source, session_entry, session_key)
++            if strict_session and not await GatewayTurnMixin._wake_pin_matches(
++                    self, event, pinned_session_id, session_entry.session_id):
++                # Topic-binding recovery may switch conversations; a pinned event belongs only to
++                # the session it was admitted for, never to whatever the topic now points at.
++                logger.warning(
++                    "Dropping internally routed event: topic binding moved pinned session=%s to %s",
++                    pinned_session_id, session_entry.session_id,
++                )
++                return
++        from gateway.platforms.event import is_goal_continuation_event
++        if is_goal_continuation_event(event):
++            from hermes_cli.session_controls import refresh_goal_continuation
++            if await self._run_in_executor_with_context(
++                refresh_goal_continuation, event, session_entry.session_id,
++            ) is None:
++                return
++        from hermes_cli.session_controls import LOOP_WAKE_METADATA_KEY, loop_wake_is_current
++        if (getattr(event, "metadata", None) or {}).get(LOOP_WAKE_METADATA_KEY) and not await (
++                self._run_in_executor_with_context(
++                    loop_wake_is_current, event.metadata, session_entry.session_id)):
++            logger.info("Discarding superseded loop wake for session %s", session_entry.session_id)
++            return
+         from gateway.run_heartbeat_acceptance import resolve_heartbeat_owner
+         if not await resolve_heartbeat_owner(self, event, session_entry):
+             return
++        from gateway.meeting_lane import apply_reasoning_default
++        await apply_reasoning_default(self, event, session_key)
+         return source, session_entry, session_key
+ 
++    def _claimed_turn_route_was_stopped(self, event, resolved_session_id):
++        """A /new stops the claimed owner, never the fresh session its route now selects."""
++        claimed = getattr(event, "_claimed_owner", None)
++        if not claimed or claimed[0] == resolved_session_id:
++            return False
++        from gateway.session_authorities import active_authority
++        authority = active_authority(self)
++        if authority is None:
++            return False
++        if claimed[1] not in (authority.pending_stops.get(claimed[0]), authority.delivered_stops.get(claimed[0])):
++            return False
++        if resolved_session_id in authority.db.get_compression_chain(claimed[0]):
++            return False
++        from gateway.session_results import execution_result
++        result = execution_result.get()
++        if result is not None:
++            result["result"] = {"interrupted": True, "completed": False, "final_response": "", "messages": []}
++        return True
++
+     async def _hmwa_heal_telegram_topic_binding(self, source, session_entry, session_key):
+         """Follow the (chat_id, thread_id) topic binding — healed to its compression tip — or record
+         a fresh one. Returns the (possibly switched) session entry."""

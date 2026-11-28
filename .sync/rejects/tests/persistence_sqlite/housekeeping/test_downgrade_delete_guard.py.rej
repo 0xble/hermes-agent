@@ -1,0 +1,19 @@
+--- fork diff ae2a81ccc00e..origin/main tests/hermes_state/test_downgrade_delete_guard.py -> tests/hermes_state/test_downgrade_delete_guard.py; target tests/persistence_sqlite/housekeeping/test_downgrade_delete_guard.py
+@@ -45,7 +46,7 @@
+ def test_an_older_release_delete_of_a_ledgered_session_is_refused_with_the_way_back(tmp_path):
+     path = tmp_path / 'state.db'
+     with closing(SessionDB(path)) as db:
+-        epoch = rt.begin_runtime_epoch(db, instance_id='owner')
++        epoch = _begin_owned_runtime_epoch(db, instance_id='owner')
+         _settled(db, epoch, 'ledgered')
+         db.create_session('plain', source='cli')
+ 
+@@ -68,7 +69,7 @@
+ def test_an_upgraded_store_gains_the_guard_on_its_next_open(tmp_path):
+     path = tmp_path / 'state.db'
+     with closing(SessionDB(path)) as db:
+-        epoch = rt.begin_runtime_epoch(db, instance_id='owner')
++        epoch = _begin_owned_runtime_epoch(db, instance_id='owner')
+         _settled(db, epoch, 's')
+     with closing(sqlite3.connect(path)) as conn:
+         conn.execute('DROP TRIGGER sessions_runtime_ledger_delete_guard')

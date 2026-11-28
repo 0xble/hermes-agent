@@ -144,6 +144,10 @@ export interface ConfigDisplayConfig {
   battery?: boolean
   bell_on_complete?: boolean
   bell_on_prompt?: boolean
+  /** OSC 7577 Program Resume reports (default on). */
+  program_resume?: boolean
+  /** OSC 7501 Program Status reports (default on). */
+  program_status?: boolean
   busy_input_mode?: string
   details_mode?: string
   /** Focus view (/focus) — display-only reduced-output mode. */
@@ -407,14 +411,14 @@ export interface SessionSteerResponse {
 
 export interface PromptSubmitResponse {
   input_id?: string
+  status?: string
   admission_id?: string
   target_session_id?: string
   target_profile_home?: string
   outcome?: string | null
   ok?: boolean
-  status?:  'rejected' | AdmissionStatus['status'] | CanonicalCorrectionAck['status'] | PromptSubmitStatus
-  reason?: string
-  message?: string
+  /** Set when an isolated compute host runs the turn (it writes the session row itself, later). */
+  turn_isolation?: boolean
   /** Set when the submitted text was a bare voice stop phrase consumed
    *  server-side to end the voice chat instead of starting a turn. */
   voice_stopped?: boolean

@@ -1,0 +1,23 @@
+--- fork diff ae2a81ccc00e..origin/main tests/tui_gateway/test_serve_exit_flush.py -> tests/tui_gateway/test_serve_exit_flush.py; target tests/tui_gateway/test_serve_exit_flush.py
+@@ -207,8 +209,8 @@
+     deadline = time.monotonic() + 20.0
+     sleeper = None
+     while sleeper is None and time.monotonic() < deadline:
+-        sleeper = next((p for p in psutil.Process().children(recursive=True)
+-                        if p.name() == "sleep" and "3518" in " ".join(p.cmdline())), None)
++        sleeper = next((p for p in process_children(os.getpid())
++                        if process_name(p) == "sleep" and "3518" in " ".join(process_cmdline(p) or [])), None)
+         time.sleep(0.05)
+     assert sleeper is not None, "test setup: foreground sleep never started"
+ 
+@@ -256,8 +257,8 @@
+     deadline = time.monotonic() + 20.0
+     sleeper = None
+     while sleeper is None and time.monotonic() < deadline:
+-        sleeper = next((p for p in psutil.Process().children(recursive=True)
+-                        if p.name() == "sleep" and "3522" in " ".join(p.cmdline())), None)
++        sleeper = next((p for p in process_children(os.getpid())
++                        if process_name(p) == "sleep" and "3522" in " ".join(process_cmdline(p) or [])), None)
+         time.sleep(0.05)
+     assert sleeper is not None, "test setup: foreground sleep never started"
+     exits: list = []

@@ -1,0 +1,50 @@
+--- fork diff ae2a81ccc00e..origin/main tui_gateway/change_watcher.py -> tui_gateway/change_watcher.py; target tui_gateway/change_watcher.py
+@@ -188,20 +188,11 @@
+     return {"enabled": False}
+ 
+ 
+-# last_activity_at / _description are left out on purpose: the session activity heartbeat restamps
+-# them mid-turn and on idle ticks, so hashing them re-fired sessions.changed every heartbeat window
+-# (#98005). Liveness comes from session.active_list, and a real turn still moves message_count.
+-_SESSION_SIGNATURE_FIELDS = (
+-    "id", "source", "session_key", "display_name", "model", "parent_session_id",
+-    "started_at", "ended_at", "end_reason", "message_count", "tool_call_count",
+-    "cwd", "git_branch", "git_repo_root", "title", "title_source", "profile_name",
+-    "archived", "pinned", "hidden", "last_read_at", "handoff_state",
+-)
+-# path -> (database/WAL mtime, session-table digest, whether that is a fallback rather than a
+-# read answer). The mtime guard keeps the normal 0.5 s watch pass stat-only; SQLite is read only
+-# after another process actually commits (and for ``utils.RACY_MTIME_WINDOW_NS`` after it, see
+-# _settled_mtime).
+-_sessions_db_sig_cache: dict[str, tuple[object, tuple | None, bool]] = {}
++# path -> (database/WAL mtime, session-table digest, incremental projection). Journal-backed stores read
++# only changed session rows after the first scan. The mtime guard keeps the normal 0.5 s watch pass
++# stat-only; SQLite is read only after another process actually commits (and for
++# ``utils.RACY_MTIME_WINDOW_NS`` after it, see _settled_mtime).
++_sessions_db_sig_cache: dict[str, tuple[object, tuple | None, object]] = {}
+ 
+ 
+ _MTIME_FALLBACK = "mtime-fallback"
+@@ -237,22 +228,6 @@
+     return signature
+ 
+ 
+-def _session_rows_sig(conn, mtime):
+-    import hashlib
+-    available = {row[1] for row in conn.execute("PRAGMA table_info(sessions)")}
+-    fields = tuple(field for field in _SESSION_SIGNATURE_FIELDS if field in available)
+-    if not fields:
+-        # A state.db without a readable sessions table (foreign schema, legacy or transient file): keep
+-        # the old mtime contract so any move still wakes the sidebar instead of silently never broadcasting.
+-        return (_MTIME_FALLBACK, mtime), True
+-    order = " ORDER BY id" if "id" in available else ""
+-    digest = hashlib.blake2b(digest_size=16)
+-    for row in conn.execute(f"SELECT {', '.join(fields)} FROM sessions{order}"):
+-        digest.update(repr(tuple(row)).encode("utf-8", "backslashreplace"))
+-        digest.update(b"\0")
+-    return (fields, digest.digest()), False
+-
+-
+ def _session_db_content_sig(db_path: Path):
+     """Digest list/transcript-relevant session rows, excluding unrelated tables.
+ 

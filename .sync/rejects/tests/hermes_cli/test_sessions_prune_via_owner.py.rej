@@ -1,0 +1,43 @@
+--- fork diff ae2a81ccc00e..origin/main tests/hermes_cli/test_sessions_prune_via_owner.py -> tests/hermes_cli/test_sessions_prune_via_owner.py; target tests/hermes_cli/test_sessions_prune_via_owner.py
+@@ -49,7 +51,7 @@
+ def owned_store(monkeypatch, tmp_path):
+     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+     db = SessionDB(db_path=tmp_path / 'state.db')
+-    epoch = rt.begin_runtime_epoch(db, instance_id='owner')
++    epoch = _begin_owned_runtime_epoch(db, instance_id='owner')
+     retired = []
+     runner = SimpleNamespace(_draining=False, session_store=SimpleNamespace(retire_runtime_sessions=retired.extend))
+     authority = SessionAuthority(runner, profile_id=str(tmp_path), instance_id='owner', db=db, epoch=epoch)
+@@ -136,3 +139,32 @@
+         await connection.close()
+     assert refused['error']['message'] == 'permission_denied', refused
+     assert owned_store.db.get_session('old-cli') is not None
++
++
++@pytest.mark.asyncio
++async def test_disconnected_prune_client_cannot_leave_unbounded_owner_work(owned_store, monkeypatch):
++    import hermes_time
++    import hermes_cli.maintenance_window as window
++    from datetime import datetime
++    from tests.hermes_state.test_prune_sql_deadline import _slow_delete
++    monkeypatch.setattr(window, "deletion_window_spec", lambda: "05:00-06:00")
++    monkeypatch.setattr(hermes_time, "now", lambda: datetime(2026, 11, 10, 5, 1))
++    _slow_delete(owned_store.db)
++    connection = _connection(owned_store.authority, operator=True)
++    request = asyncio.create_task(connection.dispatch({
++        'id': 1, 'method': 'session.prune',
++        'params': {'filters': {'older_than_days': 90}, 'max_seconds': 0.15}}))
++    # The owner has admitted a separately tracked operation, not just a client coroutine.
++    for _ in range(100):
++        if getattr(owned_store.authority, '_mutation_tasks', ()):
++            break
++        await asyncio.sleep(0.001)
++    tasks = list(owned_store.authority._mutation_tasks)
++    assert tasks
++    request.cancel()
++    with pytest.raises(asyncio.CancelledError):
++        await request
++    await connection.close()
++    await asyncio.wait_for(asyncio.gather(*tasks), timeout=2)
++    assert not owned_store.authority._mutation_tasks
++    owned_store.db.set_meta('foreground-after-client-disconnect', 'ok')

@@ -1,0 +1,18 @@
+--- fork diff ae2a81ccc00e..origin/main tests/hermes_state/test_state_db_repair_loop_cap.py -> tests/hermes_state/test_state_db_repair_loop_cap.py; target tests/persistence_sqlite/core/test_state_db_repair_loop_cap.py
+@@ -24,11 +24,16 @@
+ from pathlib import Path
+ from unittest.mock import patch
+ 
++import pytest
++
+ import hermes_state
+ import hermes_state_repair
+ from hermes_state_repair import _MAX_MALFORMED_BACKUPS, _MAX_PERSISTENT_REPAIR_ATTEMPTS, _backup_db_file, _existing_malformed_backups, _persistent_repair_attempts_exhausted, _prune_malformed_backups, _record_repair_outcome, _repair_ledger_path, repair_state_db_schema
+ 
+ 
++pytestmark = pytest.mark.usefixtures("adequate_repair_capacity")
++
++
+ def _make_unrepairable_db(tmp_path: Path) -> Path:
+     """A file sqlite3 opens as garbage — no strategy can heal it."""
+     db = tmp_path / "state.db"

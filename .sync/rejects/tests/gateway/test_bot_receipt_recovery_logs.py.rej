@@ -1,0 +1,10 @@
+--- fork diff ae2a81ccc00e..origin/main tests/gateway/test_bot_receipt_recovery_logs.py -> tests/gateway/test_bot_receipt_recovery_logs.py; target tests/gateway/test_bot_receipt_recovery_logs.py
+@@ -8,7 +8,7 @@
+ from types import SimpleNamespace
+ 
+ from hermes_state import SessionDB
+-from hermes_state_runtime import begin_runtime_epoch
++from tests.fakes.runtime_owner import begin_runtime_epoch
+ from tools.bot_live_delivery import _locked, _read, _write
+ 
+ 
