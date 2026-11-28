@@ -284,13 +284,19 @@ _choose_tool_store() {
 }
 if [ -z "${__HERMES_ACTIVATED:-}" ] && _has_pytest "${HERMES_PYTHON:-}"; then
   PYTHON="$HERMES_PYTHON"
+  # The Nix devShell's HERMES_PYTHON is the lock's interpreter, which finds the
+  # uv2nix venv only through PYTHONPATH; keep it across `env -i` below.
+  INHERITED_PYTHONPATH="${PYTHONPATH:-}"
   echo "▶ not activated — using HERMES_PYTHON: $PYTHON"
 else
+  INHERITED_PYTHONPATH=""
   if ! hermes_activation_current "$REPO_ROOT"; then
     if [ -n "${__HERMES_TESTS_REEXEC:-}" ]; then
       echo "error: run-in-hermes-env did not produce a current environment for $REPO_ROOT" >&2
       exit 1
     fi
+    # Fail before re-exec; hermes_sync also enforces this shared admission check.
+    hermes_require_safe_setup "$REPO_ROOT" || exit 1
     _choose_tool_store || exit 1
     echo "▶ environment missing or stale for $REPO_ROOT — re-running under run-in-hermes-env" >&2
     export __HERMES_TESTS_REEXEC=1
@@ -331,12 +337,26 @@ fi
 # credentials, so forwarding them keeps the isolation intent intact. Each is
 # only forwarded when actually set, so POSIX runs are byte-for-byte unchanged.
 WIN_ENV=()
-for _win_var in USERPROFILE HOMEDRIVE HOMEPATH LOCALAPPDATA APPDATA SYSTEMROOT SYSTEMDRIVE TEMP TMP \
-    ComSpec COMSPEC PATHEXT PROGRAMFILES ProgramFiles PROGRAMDATA ProgramData PSModuleAnalysisCachePath; do
+# SystemDrive/ProgramData/ALLUSERSPROFILE are system locations, not per-user
+# AppData. Dropping SystemDrive makes Windows expand Common AppData to a
+# literal %SystemDrive% directory inside the checkout. Git bash is
+# case-sensitive, so both casings must cross this env -i boundary.
+# Portable CI also binds PowerShell's module-analysis cache to its disposable
+# parent home; retain that exact location across the hermetic env boundary.
+for _win_var in USERPROFILE HOMEDRIVE HOMEPATH LOCALAPPDATA APPDATA SYSTEMROOT SystemRoot TEMP TMP \
+    ComSpec COMSPEC PATHEXT PROGRAMFILES ProgramFiles PROGRAMDATA ProgramData ALLUSERSPROFILE \
+    SYSTEMDRIVE SystemDrive PSModuleAnalysisCachePath PSMODULEANALYSISCACHEPATH; do
   if [ -n "${!_win_var:-}" ]; then
     WIN_ENV+=("$_win_var=${!_win_var}")
   fi
 done
+# Missing and explicitly empty differ for PowerShell command discovery. Keep
+# an explicit value (including empty); on Windows use empty when absent so a
+# hermetic child does not rebuild the hosted machine's module search path.
+# Built-in PowerShell modules remain available. This is a location, not a secret.
+if [ "${PSModulePath+x}" = x ] || [ -n "${SYSTEMROOT:-}" ]; then
+  WIN_ENV+=("PSModulePath=${PSModulePath-}")
+fi
 # Native build toolchain (Windows arm64 has no wheels for every pinned C extension, so
 # `uv sync` inside a PM test compiles ruamel-yaml-clib and friends). The MSVC developer
 # environment is exported by scripts/build/windows-deps.ps1 into the job env; without
