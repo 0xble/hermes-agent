@@ -115,6 +115,33 @@ _STALL_FIELD_MAP = (("_stall_quiet_seconds", "stalled_after_quiet_seconds"),
 
 
 # ── Durable ledger (the profile store's async_delegations) ──────────────────
+def _db_path():
+    """The profile state.db that the raw delegation-retry ledger reads and writes."""
+    return get_hermes_home() / "state.db"
+
+
+def _initialize_schema(conn, **kwargs):
+    from tools.async_delegation_ledger import _initialize_schema as initialize
+    return initialize(conn, **kwargs)
+
+
+def _connect():
+    from tools.async_delegation_ledger import _connect as connect
+    return connect()
+
+
+def _transaction(*, immediate: bool = False):
+    """Raw ledger transaction used by tools.delegation_resume's retry/resume claims."""
+    from tools.async_delegation_ledger import _transaction as ledger_transaction
+    return ledger_transaction(immediate=immediate)
+
+
+def resolve_event_ownership(event: dict[str, Any]) -> bool:
+    """Compatibility export for completion ownership resolution after the ledger split."""
+    from tools.async_delegation_recovery import resolve_event_ownership as resolve
+    return resolve(event)
+
+
 def _scope():
     from persistence_assembly import profile_scope
     return profile_scope()
@@ -1518,3 +1545,4 @@ def _reset_for_tests() -> None:
         _reoffered_at.clear()
     with _held_lock:
         _held_copies.clear()
+

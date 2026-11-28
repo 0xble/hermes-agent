@@ -37,6 +37,8 @@ import uuid
 from contextlib import ExitStack, contextmanager
 from typing import Any, Dict, List, Optional, Tuple
 
+from persistence.core.identity import DelegationId
+
 logger = logging.getLogger(__name__)
 
 # Boot-time automatic resume is a parent-facing trigger only. The gateway reads
@@ -1303,6 +1305,43 @@ def _release_unspent_batch_children(conn, delegation_id: str, claim: str) -> Non
     """
     conn.execute("DELETE FROM async_delegation_child_recovery WHERE delegation_id=? "
                  "AND claim=? AND replacement_delegation_id IS NULL", (delegation_id, claim))
+
+
+def recovery_replacement(contexts):
+    """Decode the current recovery brief(s) before starting a detached unit."""
+    from persistence.authority.coordination import DelegationReplacement
+    import re
+
+    contexts = tuple(str(context or "").lstrip() for context in contexts)
+    sources = [recovery_source_id(context) for context in contexts]
+    if not any(sources):
+        return None
+    if len(set(sources)) != 1:
+        raise RetryAdmissionError("a recovery unit must contain only briefs from the same delegation")
+    source_id = sources[0]
+    if source_id is None:
+        return None
+    marker = re.compile(rf"^RECOVERY CHILD INDEX: {re.escape(source_id)}:(\\d+)\\s*$", re.MULTILINE)
+    indexes = []
+    for context in contexts:
+        matches = marker.findall(context)
+        if len(matches) == 1:
+            indexes.append(int(matches[0]))
+        elif len(contexts) > 1 or matches:
+            raise RetryAdmissionError("each recovered batch task must name exactly one claimed child index")
+    if len(indexes) != len(set(indexes)):
+        raise RetryAdmissionError("a claimed child cannot be dispatched twice in one unit")
+    return DelegationReplacement(DelegationId(source_id), tuple(indexes))
+
+
+def recovery_dispatch_refusal(record: dict[str, Any], now: float) -> tuple[Optional[str], bool]:
+    """Recheck the durable cut and retry budget at the replacement's insertion boundary."""
+    if reason := _recovery_admission_error(record):
+        return reason, False
+    if record["retry_state"] == RETRY_DISPATCHING:
+        reason = _retry_budget_reason(record, now)
+        return reason, reason is not None
+    return None, False
 
 
 def release_retry_dispatch(record: dict[str, Any]) -> bool:
