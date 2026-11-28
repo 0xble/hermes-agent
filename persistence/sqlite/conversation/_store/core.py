@@ -125,6 +125,21 @@ def _delete_unreferenced_system_prompts(conn) -> None:
     )
 
 
+def _auto_title_collides(conn, title: str, exclude_session_id: str) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM sessions WHERE id != ? AND title IS NOT NULL AND lower(title) = lower(?) LIMIT 1",
+        (exclude_session_id or "", title),
+    ).fetchone()
+    return row is not None
+
+
+def _delete_prompt_if_unreferenced(conn, prompt_hash: str) -> None:
+    conn.execute(
+        "DELETE FROM system_prompts WHERE hash = ? AND NOT EXISTS ("
+        "SELECT 1 FROM sessions WHERE sessions.system_prompt_hash = system_prompts.hash) AND NOT EXISTS ("
+        "SELECT 1 FROM sessions WHERE sessions.tool_names = system_prompts.hash)", (prompt_hash,))
+
+
 def _session_row_dict(row: sqlite3.Row) -> dict[str, Any]:
     data = dict(row)
     for column in ("system_prompt", "tool_names"):

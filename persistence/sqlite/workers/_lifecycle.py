@@ -4,6 +4,7 @@ import json
 import time
 
 from persistence.core.errors import AuthorityRefusal
+from hermes_state_runtime import RuntimeStoreError
 from persistence.sqlite._schema_ddl import _MERGE_DISPLAY_META
 
 
@@ -70,13 +71,17 @@ def worker_lifecycle(holder, conn, session_id, payload):
 
 
 def worker_title(holder, conn, session_id, payload):
-    if (set(payload) != {'title', 'source'} or payload['source'] not in ('user', 'derived', 'llm')
-            or not (payload['title'] is None or isinstance(payload['title'], str))):
+    if (set(payload) - {'reject_collision'} != {'title', 'source'}
+            or payload['source'] not in ('user', 'derived', 'llm')
+            or not (payload['title'] is None or isinstance(payload['title'], str))
+            or ('reject_collision' in payload
+                and (payload['reject_collision'] is not True or payload['source'] == 'user'))):
         raise AuthorityRefusal('invalid_params')
     from ..conversation._store.titles import _set_session_title_in_transaction
     try:
         value = bool(_set_session_title_in_transaction(
-            holder, conn, session_id, payload['title'], source=payload['source']))
+            holder, conn, session_id, payload['title'], source=payload['source'],
+            reject_auto_collision=payload.get('reject_collision', False)))
     except ValueError:
         # Expected validation/conflict outcomes must not poison the retry journal.
         # Keep candidate authority in the receipt, not an in-memory worker claim.

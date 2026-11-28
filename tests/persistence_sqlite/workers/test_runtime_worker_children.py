@@ -39,7 +39,7 @@ def ledger(backend, scope_a):
     holder = backend.open(scope_a).holder()
     create_session(holder, 'parent', 'kanban', profile_name='coder')
     create_session(holder, 'other', 'cli')
-    epoch = begin_runtime_epoch(holder, instance_id='boot')
+    epoch = _begin_owned_runtime_epoch(holder, instance_id='boot')
     register_worker_execution(holder, epoch=epoch, execution_id='worker', session_id='parent', generation=0,
                               kind='compute', adoption_secret='private-fixture')
     return holder, epoch
@@ -83,15 +83,16 @@ def test_owner_restart_retires_in_flight_children_instead_of_recovering_them(led
     with holder._read_ctx() as conn:
         child_eid, child_sid = conn.execute("SELECT execution_id,session_id FROM worker_executions WHERE kind='child'").fetchone()
     assert _reserve(holder, epoch, 2, limits=(1, 1)) == {'refused': 'delegation_capacity'}
-    replacement = begin_runtime_epoch(holder, instance_id='restart')
+    replacement = _begin_owned_runtime_epoch(holder, instance_id='restart')
     recover_session_inputs(holder, epoch=replacement)
     with holder._read_ctx() as conn:
         states = dict(conn.execute('SELECT execution_id,status FROM worker_executions').fetchall())
     # The root is the recoverable unknown; its child died with the worker and is never adoptable.
     assert states == {'worker': 'unknown', child_eid: 'terminal'}
     assert get_session(holder, child_sid)['end_reason'] == 'agent_close'
-    with pytest.raises(AuthorityRefusal, match='stale_generation|stale_epoch'):
-        _child_append(holder, replacement, {'execution_id': child_eid, 'session_id': child_sid}, 1, 'late')
+    for submitted_epoch in (epoch, replacement):
+        with pytest.raises(AuthorityRefusal, match='^stale_generation$'):
+            _child_append(holder, submitted_epoch, {'execution_id': child_eid, 'session_id': child_sid}, 1, 'late')
 
 
 def test_depth_cap_profile_and_an_early_child_finish_settle_the_child_row(ledger):
@@ -138,7 +139,7 @@ async def test_child_reserve_verifies_the_parent_claim_and_refuses_while_drainin
     def admission_open():
         if draining:
             raise AuthorityRefusal('runtime_draining')
-    authority = SimpleNamespace(epoch=begin_runtime_epoch(holder, instance_id='owner'), profile_id='p', persistence=store,
+    authority = SimpleNamespace(epoch=_begin_owned_runtime_epoch(holder, instance_id='owner'), profile_id='p', persistence=store,
                                 _require_admission_open=admission_open, wake_after_worker=lambda session_id: None,
                                 authorize=lambda actor, ref, capability: None,
                                 sessions={}, logical_owner=lambda sid: sid)

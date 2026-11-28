@@ -1,11 +1,32 @@
 """Cron admissions retain exact job identity and stored-job model policy."""
 import asyncio
+import threading
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
 
 from tests.fixtures.storage_seed import seed_session
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
+
+
+@pytest.mark.asyncio
+async def test_cron_status_restores_before_authorize(monkeypatch):
+    from gateway import session_cron
+    sid = 'cron-session'
+    row = {'admission_id': 'admission', 'target_session_id': sid, 'principal_id': 'cron-owner',
+           'status': 'queued', 'generation': 0, 'request_id': 'cron:job:fire'}
+    authority = SimpleNamespace(profile_id='profile', sessions={}, retired=False, db=object(), epoch='epoch')
+    def authorize(_actor, ref, capability):
+        assert ref.session_id in authority.sessions
+    authority.authorize = authorize
+    monkeypatch.setattr(session_cron, 'get_session_admission', lambda *_args, **_kwargs: row)
+    async def restore(_authority, restored_sid, *, admission_gate):
+        assert restored_sid == sid and admission_gate is False
+        authority.sessions[sid] = object()
+    monkeypatch.setattr(session_cron, '_restore_local_session_for_cron', restore)
+    result = await session_cron.operation(authority, 'status', {'session_id': sid, 'admission_id': 'admission'})
+    assert result['status'] == 'queued'
 
 
 def test_cron_admission_uses_job_model_and_exact_retry(tmp_path, monkeypatch):
@@ -15,6 +36,7 @@ def test_cron_admission_uses_job_model_and_exact_retry(tmp_path, monkeypatch):
     from gateway.session_authority import SessionAuthority
     from gateway.session_contract import SessionActor
     from persistence.core.errors import AuthorityRefusal
+    from tests.fakes.runtime_owner import begin_runtime_epoch
 
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
     monkeypatch.setattr(jobs, 'get_job', lambda jid: {'id': jid, 'prompt': 'original', 'model': 'per-job-model'})
@@ -24,7 +46,7 @@ def test_cron_admission_uses_job_model_and_exact_retry(tmp_path, monkeypatch):
     store = SessionStore(tmp_path / 'sessions', GatewayConfig())
     runner = SimpleNamespace(_draining=False, session_store=store, adapters={})
     authority = SessionAuthority(runner, profile_id=str(tmp_path), instance_id='test', persistence=storage_handle(tmp_path),
-                                 epoch=db.runtime.begin_epoch(instance_id='test'))
+                                 epoch=begin_runtime_epoch(db, instance_id='test'))
     runner.session_authority = authority
     monkeypatch.setattr(authority, '_schedule', lambda ref: None)
     actor = SessionActor('owner', str(tmp_path), frozenset({'session:create', 'session:submit', 'session:control'}), 'viewer')
@@ -277,6 +299,7 @@ def test_draining_owner_still_answers_status_and_cancel_of_admitted_cron_work(tm
     from gateway.session import SessionStore
     from gateway.session_authority import SessionAuthority, admission_row
     from persistence.core.errors import AuthorityRefusal
+    from tests.fakes.runtime_owner import begin_runtime_epoch
 
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
     monkeypatch.setattr(jobs, 'get_job', lambda jid: {'id': jid, 'prompt': 'p', 'model': 'm'})
@@ -285,7 +308,7 @@ def test_draining_owner_still_answers_status_and_cancel_of_admitted_cron_work(tm
     runner = SimpleNamespace(_draining=False, session_store=SessionStore(tmp_path / 'sessions', GatewayConfig()),
                              adapters={})
     authority = SessionAuthority(runner, profile_id=str(tmp_path), instance_id='test', persistence=storage_handle(tmp_path),
-                                 epoch=db.runtime.begin_epoch(instance_id='test'))
+                                 epoch=begin_runtime_epoch(db, instance_id='test'))
     runner.session_authority = authority
     admitted = threading.Event()
     monkeypatch.setattr(authority, '_schedule', lambda ref: admitted.set())

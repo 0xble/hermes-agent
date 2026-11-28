@@ -11,7 +11,9 @@ from persistence.sqlite._schema import (
 from persistence.sqlite._holder import StoreHolder
 from persistence.sqlite._schema_ddl import _COMPRESSION_CHILD_SQL
 from persistence.sqlite.conversation._store.compression import _compression_tip_on, get_compression_tip
-from persistence.sqlite.conversation._store.core import CANONICAL_BOT_CHAT_TITLE, MAX_TITLE_LENGTH, _session_row_dict
+from persistence.sqlite.conversation._store.core import (
+    CANONICAL_BOT_CHAT_TITLE, MAX_TITLE_LENGTH, _auto_title_collides, _session_row_dict,
+)
 from persistence.sqlite.conversation._store.rules import _sanitize_surrogates
 from persistence.sqlite.conversation._store.sessions import _EMPTY_SESSION_WHERE, _LINEAGE_CTE_SQL, get_session
 from persistence.sqlite.conversation._store.sql_common import (
@@ -68,7 +70,8 @@ def _is_compression_ancestor(holder: StoreHolder, conn, *, ancestor_id: str, des
             """, (descendant_id, ancestor_id, descendant_id)).fetchone() is not None
 
 
-def _set_session_title(holder: StoreHolder, session_id: str, title: str, *, source: str) -> bool:
+def _set_session_title(holder: StoreHolder, session_id: str, title: str, *, source: str,
+                       reject_auto_collision: bool = False) -> bool:
     """Write a title, enforcing provenance precedence. A ``user`` write always lands;
     ``derived``/``llm`` land only when the row is untitled or holds strictly lower
     authority (derived upgrades to llm exactly once, nothing overwrites a user name,
@@ -76,11 +79,13 @@ def _set_session_title(holder: StoreHolder, session_id: str, title: str, *, sour
     canonical Bot Chat off its title. Read and write are one compare-and-swap
     transaction, so a manual ``/title`` racing an in-flight generation is not clobbered."""
     return bool(holder._execute_write(
-        lambda conn: _set_session_title_in_transaction(holder, conn, session_id, title, source=source)
+        lambda conn: _set_session_title_in_transaction(
+            holder, conn, session_id, title, source=source, reject_auto_collision=reject_auto_collision)
     ))
 
 
-def _set_session_title_in_transaction(holder: StoreHolder, conn, session_id: str, title: str, *, source: str):
+def _set_session_title_in_transaction(holder: StoreHolder, conn, session_id: str, title: str, *, source: str,
+                                      reject_auto_collision: bool = False):
     """Reuse title rules within an authority-owned transaction; never commit here."""
     title = sanitize_title(title)
     is_user = source == TITLE_SOURCE_USER
@@ -105,6 +110,9 @@ def _set_session_title_in_transaction(holder: StoreHolder, conn, session_id: str
         return []
     if not is_user and current["title"] is not None and _title_rank(current["title_source"]) >= new_rank:
         return []
+    if reject_auto_collision and not is_user and title:
+        if _auto_title_collides(conn, title, session_id):
+            raise ValueError(f"Title '{title}' is already in use")
     if title:
         cleared = _resolve_title_conflict(holder, conn, session_id, title)
         if cleared:
@@ -162,11 +170,13 @@ def set_session_title(holder: StoreHolder, session_id: str, title: str) -> bool:
     return _set_session_title(holder, session_id, title, source=TITLE_SOURCE_USER)
 
 
-def set_auto_title(holder: StoreHolder, session_id: str, title: str, *, source: str) -> bool:
+def set_auto_title(holder: StoreHolder, session_id: str, title: str, *, source: str,
+                   reject_collision: bool = False) -> bool:
     """Set an automatic title; False (untouched) when a higher-authority title holds the row."""
     if source not in (TITLE_SOURCE_DERIVED, TITLE_SOURCE_LLM):
         raise ValueError(f"invalid automatic title source: {source!r}")
-    return _set_session_title(holder, session_id, title, source=source)
+    return _set_session_title(holder, session_id, title, source=source,
+                               reject_auto_collision=reject_collision)
 
 
 def get_session_title(holder: StoreHolder, session_id: str) -> Optional[str]:

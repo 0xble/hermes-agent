@@ -18,6 +18,7 @@ from agent.title_generator import (
     wait_for_title_upgrades,
     _title_language,
 )
+from hermes_state import SessionDB
 from persistence.conversation.sessions import MAX_TITLE_LENGTH, TitleSource
 from tests.fixtures.storage_read import session_row
 from tests.fixtures.storage_seed import seed_session
@@ -1118,22 +1119,29 @@ class TestMaybeAutoTitle:
         assert db.sessions.get_title("sess-1") == "Debug scheduler failures"
         assert session_row(db, "sess-1")["title_source"] == "llm"
 
-    def test_a_placeholder_title_stops_retrying_after_the_third_turn(self, tmp_path):
-        """A derived name gets turns 2-3 to upgrade, not a model call on every later turn."""
+    def test_a_placeholder_stops_model_requests_after_the_third_turn(self, tmp_path):
+        """Cap model requests, not deterministic recovery of a still-provisional name."""
         db = storage_handle(tmp_path)
         seed_session(db, "sess-1", "cli")
         db.sessions.set_auto_title("sess-1", "hi", source=TitleSource.DERIVED)
         history = [{"role": "user", "content": f"turn {n}"} for n in range(3)]
-        with patch("agent.title_generator.auto_title_session") as mock_auto, \
+        with patch("agent.title_generator.generate_title", return_value=None) as generate, \
+                patch("agent.title_generator._hold_until_reply_enabled", return_value=True), \
                 patch("agent.title_generator._auto_title_enabled", return_value=True), \
                 patch("agent.title_generator._model_title_upgrade_enabled", return_value=True):
             maybe_auto_title(db, "sess-1", "and now the real question", history, persistence=db)
             wait_for_title_upgrades(10)
-            assert mock_auto.call_count == 1  # turn 3: the placeholder still gets a model shot
-            history.append({"role": "user", "content": "turn 3"})
-            maybe_auto_title(db, "sess-1", "and now the real question", history, persistence=db)
+            row = session_row(db, "sess-1")
+            assert row is not None
+            assert row["title_source"] == "derived"
+            history.append({"role": "user", "content": "Q4 Invoice Reconciliation"})
+            maybe_auto_title(db, "sess-1", "Q4 Invoice Reconciliation", history)
             wait_for_title_upgrades(10)
-        assert mock_auto.call_count == 1  # turn 4: capped, no call
+        assert generate.call_count == 1
+        assert db.sessions.get_title("sess-1") == "Q4 Invoice Reconciliation"
+        row = session_row(db, "sess-1")
+        assert row is not None
+        assert row["title_source"] == "llm"
 
     def test_instant_title_declines_a_name_collision(self, tmp_path):
         """A colliding derived title is skipped, not scanned into 'hi #2'.
@@ -1171,13 +1179,15 @@ class TestAutoTitleDuplicateHandling:
         seed_session(db, "taken", "cli")
         db.sessions.set_title("taken", "hi")
         seed_session(db, "sess-1", "cli")
-        with patch("agent.title_generator.generate_title", return_value=None):
+        with patch("agent.title_generator.generate_title", return_value=None), \
+             patch("agent.title_generator._hold_until_reply_enabled", return_value=False):
             auto_title_session(db, "sess-1", "hi", persistence=db)
         assert db.sessions.get_title("sess-1") == "hi #2"
 
-    def test_dedupes_duplicate_title_via_lineage(self):
+    def test_collision_at_persistence_never_notifies_unsuffixed_title(self):
         db = MagicMock()
         db.get_session_title_source.return_value = None
+        db.has_auto_title_collision.return_value = False
         # Atomic write path: collision raises ValueError, retry persists.
         db.set_auto_title.side_effect = [ValueError("in use"), True]
         db.get_next_title_in_lineage.return_value = "Debugging Import Error #2"
@@ -1432,4 +1442,83 @@ class TestTitlesThroughTheStorageInterface:
         title = apply_subagent_title(store, "sess-1", "Audit the billing module", persistence=handle)
         assert title == "Subagent: Audit the billing module"
         assert handle.sessions.get_title("sess-1") == title
-        assert store.method_calls == []
+
+
+class TestForkTitleContracts:
+    def test_configured_case_rule_and_recent_titles_reach_prompt(self):
+        response = MagicMock(); response.choices = [MagicMock()]
+        response.choices[0].message.content = '{"title": "1Password Login"}'
+        cfg = {"auxiliary": {"title_generation": {"min_words": 2, "max_words": 5,
+                "case_style": "title_case", "instructions": "Prefer product names",
+                "name_aliases": {"onepass": "1Password"}}}}
+        with patch("agent.title_generator.call_llm", return_value=response) as call, \
+             patch("hermes_cli.config.load_config_readonly", return_value=cfg):
+            assert generate_title("onepass login", recent_titles=["Old Session"], avoid_titles=None) == "1Password Login"
+        prompt = call.call_args.kwargs["messages"][0]["content"]
+        assert "2 to 5 words" in prompt and "Title case" in prompt
+        assert "Sentence case" not in prompt and "Old Session" in prompt
+
+    def test_fence_only_and_length_outputs_are_rejected(self):
+        for content, reason in [("```", "stop"), ("partial", "length")]:
+            response = MagicMock(); response.choices = [MagicMock()]
+            response.choices[0].message.content = content; response.choices[0].finish_reason = reason
+            with patch("agent.title_generator.call_llm", return_value=response):
+                assert generate_title("real user request") is None
+
+    def test_icon_payload_abstain_is_respected(self):
+        response = MagicMock(); response.choices = [MagicMock()]
+        response.choices[0].message.content = '{"title": "Unspecified Subject", "abstain": true, "icons": []}'
+        with patch("agent.title_generator.call_llm", return_value=response), \
+             patch("agent.title_generator._title_link_context", return_value=None):
+            assert generate_title("look at this", icon_options=["🧪"], icon_callback=lambda *_: None) == ""
+
+    def test_icon_request_precedes_examples_and_title_contract_closes_the_prompt(self):
+        response = MagicMock(); response.choices = [MagicMock()]
+        response.choices[0].message.content = '{"title": "Hermes Topic Icons", "icon": "🧪"}'
+        with patch("agent.title_generator.call_llm", return_value=response) as call:
+            generate_title("testing topic icons", icon_options=["🧪", "📊"], icon_callback=lambda *_: None)
+        prompt = call.call_args.kwargs["messages"][0]["content"]
+        assert prompt.index("pick icons") < prompt.index("Bad: {") < prompt.index("Reply with JSON only")
+        assert prompt.rstrip().endswith('{"title": "...", "abstain": false, "icons": ["...", "..."]}')
+
+    def test_icon_request_offers_the_whole_catalog_even_when_icons_were_used_recently(self):
+        response = MagicMock(); response.choices = [MagicMock()]
+        response.choices[0].message.content = '{"title": "Airbnb Refund", "icon": "💸"}'
+        catalog = [{"emoji": e, "custom_emoji_id": e} for e in ["💸", "🏠", "💻", "📚", "🔥", "📈", "💡", "🧪", "🤖"]]
+        chosen = []
+        with patch("agent.title_generator.call_llm", return_value=response) as call:
+            generate_title("refund for the airbnb stay", icon_options=catalog, recent_icons=["💸", "🏠"],
+                           icon_callback=lambda icon, _how: chosen.append(icon))
+        prompt = call.call_args.kwargs["messages"][0]["content"]
+        assert all(item["emoji"] in prompt for item in catalog)
+        assert chosen == ["💸"]
+
+    def test_operator_icon_guidance_replaces_the_default(self):
+        response = MagicMock(); response.choices = [MagicMock()]
+        response.choices[0].message.content = '{"title": "Topic", "icon": "💻"}'
+        with patch("agent.title_generator.call_llm", return_value=response) as call:
+            generate_title("some topic", icon_options=["💻", "🍕"], icon_instructions="Use food icons only.",
+                           icon_callback=lambda *_: None)
+        assert "Use food icons only." in call.call_args.kwargs["messages"][0]["content"]
+
+    def test_ranked_icons_skip_recent_ones_but_never_leave_the_models_picks(self):
+        catalog = [{"emoji": e, "custom_emoji_id": e} for e in ["🤖", "🧠", "💻", "📚", "🔥"]]
+        response = MagicMock(); response.choices = [MagicMock()]
+        response.choices[0].message.content = '{"title": "Agent Memory", "icons": ["🤖", "🧠", "📚"]}'
+        chosen = []
+        with patch("agent.title_generator.call_llm", return_value=response):
+            generate_title("agent memory recall", icon_options=catalog, recent_icons=["🤖"],
+                           icon_callback=lambda icon, _how: chosen.append(icon))
+        assert chosen == ["🧠"]
+
+
+def test_pick_topic_icon_accepts_only_catalog_icons():
+    from types import SimpleNamespace
+    from agent.title_generator import pick_topic_icon
+    options = [{"emoji": "📈", "custom_emoji_id": "a"}, {"emoji": "🔥", "custom_emoji_id": "b"}]
+    def reply(content):
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=content))])
+    with patch("agent.title_generator.call_llm", return_value=reply('{"icon": "📈"}')):
+        assert pick_topic_icon("Quarterly Revenue", options) == "📈"
+    with patch("agent.title_generator.call_llm", return_value=reply('{"icon": "🦄"}')):
+        assert pick_topic_icon("Quarterly Revenue", options) is None
