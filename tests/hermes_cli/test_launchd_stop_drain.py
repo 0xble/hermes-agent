@@ -17,7 +17,7 @@ class TestLaunchdStopWaitsOutTheDrain:
     def stop_env(self, tmp_path, monkeypatch):
         import hermes_cli.gateway_launchd as gateway_launchd
         state = {"bootout_rc": 0, "kills": [], "terms": [], "exit_at": 34.0, "now": 0.0,
-                 "supervised": 77400, "subtree": {4242}}
+                 "supervised": 77400, "subtree": {4242}, "guards": []}
 
         def fake_run(argv, *a, **k):
             if argv[:2] == ["launchctl", "bootout"] and state["bootout_rc"]:
@@ -29,6 +29,8 @@ class TestLaunchdStopWaitsOutTheDrain:
 
         def cli_terminate(pid, force=False, **k):
             (state["kills"] if force else state["terms"]).append(pid)
+            if not force:
+                state["guards"].append(k.get("expected_start_time"))
 
         monkeypatch.setattr(gateway_launchd.subprocess, "run", fake_run)
         monkeypatch.setattr(gateway_launchd, "_launchctl_supervised_pid", lambda *a, **k: state["supervised"])
@@ -43,6 +45,13 @@ class TestLaunchdStopWaitsOutTheDrain:
         monkeypatch.setattr("gateway.status.get_running_pid",
                             lambda *a, **k: None if state["now"] >= state["exit_at"] or state["kills"] else 4242)
         monkeypatch.setattr("gateway.status.get_process_start_time", lambda pid: 1.0)
+
+        def strict_identity(pid_path):
+            if state.get("identity_error"):
+                raise RuntimeError(state["identity_error"])
+            return None if state["now"] >= state["exit_at"] or state["kills"] else (4242, 1.0)
+
+        monkeypatch.setattr("gateway.status.get_running_pid_identity_strict", strict_identity)
         monkeypatch.setattr("gateway.status.terminate_pid", cli_terminate)
         monkeypatch.setattr(gateway_cli, "terminate_pid", cli_terminate)
         return state
@@ -64,7 +73,15 @@ class TestLaunchdStopWaitsOutTheDrain:
         stop_env["exit_at"] = 20.0
         gateway_cli.launchd_stop()
         assert stop_env["terms"] == [4242]
+        assert stop_env["guards"] == [1.0]  # signalled only as the recorded process
         assert stop_env["kills"] == []
+
+    def test_unverifiable_owner_gets_no_unguarded_sigterm(self, stop_env):
+        stop_env["supervised"] = None
+        stop_env["identity_error"] = "gateway PID and lock identities disagree"
+        stop_env["exit_at"] = 20.0
+        gateway_cli.launchd_stop()
+        assert stop_env["terms"] == [] and stop_env["kills"] == []
 
     def test_gateway_launchd_runs_directly_gets_no_cli_sigterm(self, stop_env):
         stop_env["supervised"] = 4242  # no wrapper: launchd's own pid is the gateway
