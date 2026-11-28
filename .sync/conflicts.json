@@ -3695,8 +3695,46 @@
       "failed": 9,
       "fuzzed": 0,
       "bucket": ">5 failed",
-      "status": "partial-rejects",
-      "test": true
+      "status": "resolved",
+      "test": true,
+      "hunks_resolution": [
+        {
+          "resolution": "kept-target",
+          "note": "Preserved current sync target snapshot; rejected upstream snapshot reflects a different tool surface."
+        },
+        {
+          "resolution": "kept-target",
+          "note": "Preserved current sync target snapshot; rejected upstream snapshot reflects a different tool surface."
+        },
+        {
+          "resolution": "kept-target",
+          "note": "Preserved current sync target snapshot; rejected upstream snapshot reflects a different tool surface."
+        },
+        {
+          "resolution": "kept-target",
+          "note": "Preserved current sync target snapshot; rejected upstream snapshot reflects a different tool surface."
+        },
+        {
+          "resolution": "kept-target",
+          "note": "Preserved current sync target snapshot; rejected upstream snapshot reflects a different tool surface."
+        },
+        {
+          "resolution": "kept-target",
+          "note": "Preserved current sync target snapshot; rejected upstream snapshot reflects a different tool surface."
+        },
+        {
+          "resolution": "kept-target",
+          "note": "Preserved current sync target snapshot; rejected upstream snapshot reflects a different tool surface."
+        },
+        {
+          "resolution": "kept-target",
+          "note": "Preserved current sync target snapshot; rejected upstream snapshot reflects a different tool surface."
+        },
+        {
+          "resolution": "kept-target",
+          "note": "Preserved current sync target snapshot; rejected upstream snapshot reflects a different tool surface."
+        }
+      ]
     },
     {
       "path": "tests/fixtures/prompt_surface/tools/execute_code.json",
@@ -4943,8 +4981,42 @@
       "failed": 6,
       "fuzzed": 0,
       "bucket": ">5 failed",
-      "status": "partial-rejects",
-      "test": true
+      "status": "resolved",
+      "test": true,
+      "hunks_resolution": [
+        {
+          "resolution": "already-applied",
+          "note": "Fork behavior is already present in the current target's persistence-fixture test migration and interruption assertions."
+        },
+        {
+          "resolution": "already-applied",
+          "note": "Fork behavior is already present in the current target's persistence-fixture test migration and interruption assertions."
+        },
+        {
+          "resolution": "already-applied",
+          "note": "Fork behavior is already present in the current target's persistence-fixture test migration and interruption assertions."
+        },
+        {
+          "resolution": "already-applied",
+          "note": "Fork behavior is already present in the current target's persistence-fixture test migration and interruption assertions."
+        },
+        {
+          "resolution": "already-applied",
+          "note": "Fork behavior is already present in the current target's persistence-fixture test migration and interruption assertions."
+        },
+        {
+          "resolution": "already-applied",
+          "note": "Fork behavior is already present in the current target's persistence-fixture test migration and interruption assertions."
+        },
+        {
+          "resolution": "already-applied",
+          "note": "Fork behavior is already present in the current target's persistence-fixture test migration and interruption assertions."
+        },
+        {
+          "resolution": "already-applied",
+          "note": "Fork behavior is already present in the current target's persistence-fixture test migration and interruption assertions."
+        }
+      ]
     },
     {
       "path": "tests/gateway/test_resume_latest_local_cli.py",
@@ -8347,8 +8419,50 @@
       "failed": 6,
       "fuzzed": 0,
       "bucket": ">5 failed",
-      "status": "partial-rejects",
-      "test": false
+      "status": "resolved",
+      "test": false,
+      "hunks_resolution": [
+        {
+          "resolution": "ported",
+          "note": "Added sqlite error handling while preserving the current persistence-reader implementation."
+        },
+        {
+          "resolution": "ported",
+          "note": "Updated message storage-state documentation for propagated database errors."
+        },
+        {
+          "resolution": "ported",
+          "note": "Excluded tool-call-only rows from discovery search."
+        },
+        {
+          "resolution": "already-applied",
+          "note": "Current target already has the persistence-reader dispatch architecture; no stale upstream dispatch replacement was applied."
+        },
+        {
+          "resolution": "ported",
+          "note": "Added session-link shaping for non-Desktop surfaces."
+        },
+        {
+          "resolution": "already-applied",
+          "note": "Current target already has the persistence reader entrypoint and lifecycle; no stale SessionDB opener was applied."
+        },
+        {
+          "resolution": "already-applied",
+          "note": "Current target already has the persistence reader entrypoint and lifecycle; no stale SessionDB opener was applied."
+        },
+        {
+          "resolution": "already-applied",
+          "note": "Current target already has the persistence reader entrypoint and lifecycle; no stale SessionDB opener was applied."
+        },
+        {
+          "resolution": "already-applied",
+          "note": "Current target already has the persistence reader entrypoint and lifecycle; no stale SessionDB opener was applied."
+        },
+        {
+          "resolution": "already-applied",
+          "note": "Current target already has the persistence reader entrypoint and lifecycle; no stale SessionDB opener was applied."
+        }
+      ]
     },
     {
       "path": "tools/skills_tool_dedup.py",

@@ -13,13 +13,14 @@ No LLM calls — every shape returns actual DB messages.
 import heapq
 import json
 import logging
+import sqlite3
 import re
 import time
 from contextlib import ExitStack
 from itertools import islice, zip_longest
 from pathlib import Path
-from datetime import datetime, timezone, UTC
-from typing import Any, Dict, List, Optional, Union
+from datetime import datetime, UTC
+from typing import Any, Optional
 
 from agent.redact import redact_derived_text
 from hermes_time import safe_strftime
@@ -239,7 +240,7 @@ def _session_left_live_context(persistence, session_id: str) -> bool:
 
 
 def _get_message_storage_state(persistence, message_id) -> Optional[MessageStorageState]:
-    """Owning session and visibility of *message_id* (None if missing/error)."""
+    """Owning session and visibility flags (None if absent, database errors propagate)."""
     return (message_id and _quiet(lambda: persistence.messages.message_storage_state(message_id), None,
                                   "message storage-state lookup failed for %s", message_id)) or None
 
@@ -507,6 +508,8 @@ def _hydrate_hit(persistence, lineage_root: str, hit: SearchHit, result_detail: 
     hit_sid, msg_id = hit.session_id or lineage_root, hit.message_id
     try:
         view = persistence.messages.read_anchored_view(hit_sid, msg_id, window=5, bookend=3)
+    except sqlite3.Error:
+        raise
     except Exception as e:
         logging.warning("get_anchored_view failed for %s/%s: %s", hit_sid, msg_id, e, exc_info=True)
         return None
@@ -571,7 +574,7 @@ def _discover(persistence, query: str, role_filter: Optional[list[str]], limit: 
             title_result = None
     raw_results, err = _loud(lambda: _search_rows(
         persistence, query, role_filter, _DISCOVER_SCAN_LIMIT, sort, after_ts, before_ts,
-        exclude_sources=list(_HIDDEN_SESSION_SOURCES)), "FTS5 search failed: %s", "Search failed")
+        exclude_sources=list(_HIDDEN_SESSION_SOURCES), exclude_tool_calls=True), "FTS5 search failed: %s", "Search failed")
     if err:
         return err
     # Demote cron rows below interactive ones BEFORE dedup so a high-volume cron corpus
@@ -670,6 +673,26 @@ def _discover(persistence, query: str, role_filter: Optional[list[str]], limit: 
         "as markdown, in backticks, on its own line, or next to the "
         "title/id/date. To read more around a compact result, scroll: "
         "session_search(session_id=..., around_message_id=match_message_id). " + _RESUME_HINT))
+
+
+def _shape_session_links(raw_result: str, platform: str | None = None) -> str:
+    """Keep internal session references on Desktop; other surfaces receive plain-text guidance."""
+    surface = str(getattr(platform, "value", platform) or "").strip().lower()
+    if not surface or surface == "desktop":
+        return raw_result
+    payload = json.loads(raw_result)
+    if not payload.get("success"):
+        return raw_result
+    payload.pop("link", None)
+    for entry in payload.get("results") or []:
+        entry.pop("link", None)
+    if payload.get("mode") in {"discover", "browse", "read"}:
+        payload["link_hint"] = (
+            "Desktop-only session references cannot render here. Refer to the result "
+            "title (or session_meta.title) in plain text; do not write a session "
+            "reference, ID, or Markdown link."
+        )
+    return json.dumps(payload, ensure_ascii=False)
 
 
 def _search_session(persistence, session_id: str, query: str, role_filter: Optional[list[str]], limit: int,
@@ -849,7 +872,7 @@ def _list_recent_sessions(persistence, limit: int, current_session_id: str | Non
             "or session_id+around_message_id to scroll. " + _RESUME_HINT))
 
     out, err = _loud(_browse, "Error listing recent sessions: %s", "Failed to list recent sessions")
-    return err or out
+    return err or out or ""
 
 
 def _clamp_int(value, default: int, lo: int, hi: int) -> int:
@@ -985,7 +1008,7 @@ def session_search(query: str = "", role_filter: str | None = None, limit: int |
                    current_session_id: str | None = None, session_id: str | None = None, around_message_id: int | None = None,
                    window: int = 5, sort: str | None = None, profile: str | None = None, detail: str = "adaptive",
                    after: str | None = None, before: str | None = None, exclude_session_ids: Optional[list[str]] = None,
-                   persistence=None) -> str:
+                   persistence=None, platform: str | None = None) -> str:
     """Run session search through the ``persistence`` handle, or a reader over ``db``'s file without one, closing
     stores opened here. Positional order is frozen for old callers; new parameters are appended after ``detail``."""
     from hermes_constants import get_hermes_home
@@ -1004,7 +1027,7 @@ def session_search(query: str = "", role_filter: str | None = None, limit: int |
         # Cross-profile: swap in the named profile's store (read-only) for every shape;
         # current-lineage guards key off ids that won't collide, so they stay inert.
         try:
-            profile_store = _resolve_profile_db(profile, handles)
+            profile_store = _resolve_profile_db(profile or "", handles)
         except Exception as e:
             logging.debug("session_search: cannot open profile %r", profile, exc_info=True)
             return tool_error(f"profile '{profile}': {e}", success=False)
@@ -1024,9 +1047,10 @@ def session_search(query: str = "", role_filter: str | None = None, limit: int |
             persistence = _quiet(_open_own, None, "session store unavailable for session_search")
             if persistence is None:
                 return tool_error(format_session_db_unavailable(), success=False)
-        return _dispatch(query, role_filter, limit, persistence, current_session_id, session_id,
-                         around_message_id, window, sort, profile, detail,
-                         after=after, before=before, exclude_session_ids=exclude_session_ids)
+        result = _dispatch(query, role_filter, limit, persistence, current_session_id, session_id,
+                           around_message_id, window, sort, profile, detail,
+                           after=after, before=before, exclude_session_ids=exclude_session_ids)
+        return _shape_session_links(result, platform)
     finally:
         _quiet(handles.close, None, "Failed to close the session_search store")
 
