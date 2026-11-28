@@ -131,7 +131,8 @@ def test_multiplexed_auto_archive_tick_sweeps_every_served_profile_store(two_hom
     finally:
         set_multiplex_active(False)
 
-    assert swept == [a / "state.db", b / "state.db"]
+    # The maintenance chore is checked every 5 ticks; each run sweeps A, then B, in its own scope.
+    assert swept and swept == [a / "state.db", b / "state.db"] * (len(swept) // 2)
 
 
 def test_multiplexed_maintenance_tick_prunes_every_served_profile_store(two_homes, monkeypatch):
@@ -210,7 +211,7 @@ def test_a_failing_profile_does_not_strand_the_profiles_after_it(two_homes, monk
     finally:
         set_multiplex_active(False)
 
-    assert swept == [b / "state.db"]
+    assert swept and set(swept) == {b / "state.db"}  # every run still reaches B
     assert get_hermes_home() == a
 
 

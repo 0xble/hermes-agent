@@ -49,6 +49,8 @@ from agent.turn_context import compression_made_progress
 from agent.session_activity import ActivityProvenance, AwakeIdleMeter
 from hermes_cli.config import _is_ssh_remote_tilde_cwd, cfg_get, config_exists
 from gateway.run_common import _csv_or_list_to_set
+from gateway.state_db_maintenance import (
+    StateDbMaintenancePass as _StateDbMaintenancePass, housekeeping_state_db_maintenance as _housekeeping_state_db_maintenance)
 from gateway.turn_executor import _UnboundedThreadExecutor
 from gateway.run_background_admission import GatewayBackgroundAdmissionMixin
 
@@ -4674,48 +4676,6 @@ def _profile_sessions_dir(launch: Optional[tuple[Path, Path]]) -> Path:
     return home / "sessions"
 
 
-def _housekeeping_state_db_maintenance(launch: Optional[tuple[Path, Path]] = None) -> None:
-    """Stale-session auto-archive plus auto-prune/VACUUM for ONE profile's state.db; both are gated
-    by sessions.min_interval_hours (VACUUM additionally by its own throttles). Opens its own
-    SessionDB — SQLite connections are thread-bound.
-
-    Profile-scoped by its caller: ``acquire()``, ``get_hermes_home()`` and ``load_config()`` all
-    resolve through the active scope, so an unscoped run swept only the LAUNCH profile's store with
-    the LAUNCH profile's retention settings and a multiplexed secondary was never archived, pruned
-    or vacuumed by anyone — the dashboard/serve trigger defers to the gateway for every profile a
-    gateway owns (``web_server_sessions``). *launch* carries the launch home's configured transcript
-    dir (:func:`_launch_sessions_dir`) so its override still governs its own profile."""
-    from hermes_cli.config import load_config as _load_full_config
-    from hermes_state_registry import acquire, release_or_close
-    _sess_cfg = (_load_full_config().get("sessions") or {})
-    if not (_sess_cfg.get("auto_archive", False) or _sess_cfg.get("auto_prune", False)):
-        return
-    if _sess_cfg.get("auto_prune", False) and not _sess_cfg.get("auto_archive", False):
-        from hermes_cli.maintenance_window import deletion_window_open
-        if not deletion_window_open():
-            return
-    _adb = acquire()
-    try:
-        if _sess_cfg.get("auto_archive", False):
-            _adb.maybe_auto_archive(
-                idle_days=float(_sess_cfg.get("auto_archive_days", 3)),
-                min_interval_hours=int(_sess_cfg.get("min_interval_hours", 24)))
-        if _sess_cfg.get("auto_prune", False):
-            # Keep the 24-hour throttle unspent until the configured low-I/O window.  This
-            # maintenance path can delete a large FTS cascade and must never do so during the day.
-            from hermes_cli.maintenance_window import deletion_window_open
-            if not deletion_window_open():
-                return
-            _adb.maybe_auto_prune_and_vacuum(
-                retention_days=int(_sess_cfg.get("retention_days", 90)),
-                min_interval_hours=int(_sess_cfg.get("min_interval_hours", 24)),
-                min_vacuum_interval_days=int(_sess_cfg.get("min_vacuum_interval_days", 30)),
-                vacuum=bool(_sess_cfg.get("vacuum_after_prune", True)),
-                sessions_dir=_profile_sessions_dir(launch))
-    finally:
-        release_or_close(_adb)
-
-
 def _housekeeping_deferred_fts_retry() -> None:
     """A SessionDB opened while another process held the rebuild lock fails closed onto the LIKE fallback
     and the gateway stays up for days. Non-blocking, rate-limited inside SessionDB; no-op when not stale."""
@@ -4840,15 +4800,21 @@ def _start_gateway_housekeeping(
         # The ticker's own guards keep its loop alive; this is the outer layer for a thread that has
         # already ended (#111010). Runs every tick so the outage is bounded by one housekeeping interval.
         chores.append((1, "Cron ticker supervisor", cron_thread.restart_if_dead, False))
+    # Every 5 ticks so a nightly pass starts as maintenance.deletion_window opens: on the hourly
+    # cadence it began at a random minute, pruned only until the window closed and skipped some
+    # nights entirely. Outside the window each check is a cached config read. Its own thread: a
+    # pass can run the whole window, and the tick must keep draining deliveries and heartbeats.
+    state_db_maintenance = _StateDbMaintenancePass("state.db maintenance tick", profile_scoped_chore(
+        runner,
+        # Default-bound now, i.e. OUTSIDE any profile scope: this is the launch home's override.
+        lambda _launch=_launch_sessions_dir(getattr(runner, "config", None)):
+            _housekeeping_state_db_maintenance(_launch),
+    ), stop_event)
     chores += [
         # Per served profile: each has its own skills tree, curator state, Nous login and state.db.
         (60, "Curator tick", profile_scoped_chore(runner, lambda: _housekeeping_curator(idle_fence)), False),
-        (60, "state.db maintenance tick", profile_scoped_chore(
-            runner,
-            # Default-bound now, i.e. OUTSIDE any profile scope: this is the launch home's override.
-            lambda _launch=_launch_sessions_dir(getattr(runner, "config", None)):
-                _housekeeping_state_db_maintenance(_launch),
-        ), watch_delivery_queue),  # Bootstrap maintenance follows the first delivery watch window.
+        # Bootstrap maintenance follows the first delivery watch window.
+        (5, "state.db maintenance tick", state_db_maintenance, watch_delivery_queue),
         # Due-gated inside: the first tick after startup runs an overdue check, not tick 60.
         # Per served profile: plugins dir, last-run marker and plugins.auto_apply are all the
         # profile's own (get_hermes_home()/load_config_readonly() bind to the scope).
@@ -4895,6 +4861,8 @@ def _start_gateway_housekeeping(
             break
         for label, fn in deferred_after_watch:
             _housekeeping_chore(label, fn)
+    # Shutdown set stop_event, the pass's cancel signal: it stops at its next transaction boundary.
+    state_db_maintenance.join()
     logger.info("Gateway housekeeping stopped (idle-task runs settled: %s)", idle_fence.close())
 
 
