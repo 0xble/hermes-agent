@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 import re
+import time
 from typing import Any, Optional
 
 logger = logging.getLogger("agent.context_compressor")
@@ -144,6 +145,8 @@ class ProactivePruneMixin:
         recent-tail protection applies to passes (2) and (3); pass (1) is tail-agnostic by design because
         dedup is lossless.
         """
+        if self._optional_archive_cooldown_until > time.monotonic():
+            return messages, 0
         # The cold path needs no trigger: an already-expired cache has no prefix left to break.
         if not (cold_cache or self.would_proactively_prune(current_tokens)):
             return messages, 0
@@ -221,15 +224,15 @@ class ProactivePruneMixin:
                 rewritten = self._rewrite_pruned_rows_in_place(
                     session_db, session_id, messages, pruned_msgs, model_config_patch, persistence=store)
                 if rewritten is None:
-                    from agent.conversation_compression_archive import commit_compaction, coverage_for_commit
+                    from agent.conversation_compression_archive import commit_compaction, coverage_for_commit, optional_archive_method
                     covered_ids, unresolved_held = coverage_for_commit(
                         session_db, session_id, messages, persistence=store)
-                    commit_compaction(
-                        session_db, store, session_id, pruned_msgs,
+                    optional_archive_method(session_db)(
+                        session_id, pruned_msgs,
                         model_config_patch=model_config_patch,
                         watermark=watermark,
                         covered_ids=covered_ids, unresolved_held=unresolved_held,
-                        held_for_cas=messages)
+                        held_for_cas=messages, held_messages=messages)
             except StaleHeldHistory:
                 # Another compaction already committed this session's history; a lease-less prune of the
                 # generation this process holds would publish beside the winner. Leave the input alone.
@@ -245,6 +248,10 @@ class ProactivePruneMixin:
                 self._warn_reclamation_no_op("prune:stale_generation", current_tokens, before=before)
                 return messages, 0
             except Exception as exc:  # health: allow BLE001 -- the commit boundary keeps the original transcript on any store failure (#124102)
+                from agent.runtime_session_journal import OutboxCapacityError
+                if isinstance(exc, OutboxCapacityError):
+                    self._record_optional_archive_capacity_failure()
+                    self._warn_reclamation_no_op("prune:archive_capacity", current_tokens, before=before)
                 # Uncertain outcome (a worker may have committed and lost the reply): the transcript may already
                 # point at these archives, so they stay; the reference-aware retention sweep reclaims unused ones.
                 logger.warning("Proactive tool-result prune DB commit failed; keeping the original transcript: %s", exc)
@@ -259,6 +266,8 @@ class ProactivePruneMixin:
                 stamp_db_persisted_markers([
                     replacement for original, replacement in zip(messages, pruned_msgs)
                     if original.get(_DB_PERSISTED_MARKER)])
+        self._consecutive_archive_capacity_failures = 0
+        self._optional_archive_cooldown_until = 0.0
         self._proactive_prune_rearm_tokens, self._proactive_prune_cold_credit = next_rearm_tokens, cold_credit
         # Reclamation just ran: let a future lockout warn again.
         self._last_reclaim_block_warn = None

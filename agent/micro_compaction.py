@@ -430,14 +430,14 @@ class MicroCompactionMixin:
     def _sync_micro_compact_to_db(
         self, compacted_messages: list[dict[str, Any]], *, held: Optional[list[dict[str, Any]]] = None,
         start_watermark: Optional[int] = None,
-    ) -> bool:
+    ) -> Optional[str]:
         """Persist the micro-compacted set to the session DB atomically and stamp rows persisted.
         Without this the old exchange rows stay ``active=1`` and a resume double-loads both the
-        summary and the originals. Returns False only when *held* turned out to be a stale generation
-        (nothing written); the caller must then discard the pass. Any other outcome returns True."""
+        summary and the originals. Returns a refusal outcome (``stale_generation`` or
+        ``archive_capacity``) when the caller must discard the pass; otherwise None."""
         session_db, session_id = getattr(self, "_session_db", None), getattr(self, "_session_id", "")
         if not session_db or not session_id:
-            return True
+            return None
         from persistence.core.errors import HeldRowRewritten
         try:
             # Micro-compaction is prefix + marker + suffix, not a contiguous tail. Identify the exact
@@ -449,7 +449,7 @@ class MicroCompactionMixin:
                 message for message in compacted_messages
                 if isinstance(message, dict) and message.get(_cc()._DB_PERSISTED_MARKER)
             ]
-            from agent.conversation_compression_archive import commit_compaction, coverage_for_commit
+            from agent.conversation_compression_archive import coverage_for_commit, optional_archive_method
             store = self._store_interface()
             watermark = None
             covered_ids = unresolved_held = None
@@ -457,10 +457,10 @@ class MicroCompactionMixin:
                 watermark = _cc()._archive_watermark_for(
                     session_db, session_id, held, start_watermark, persistence=store)
                 covered_ids, unresolved_held = coverage_for_commit(session_db, session_id, held, persistence=store)
-            commit_compaction(
-                session_db, store, session_id, compacted_messages, carried_messages=carried_messages,
+            optional_archive_method(session_db)(
+                session_id, compacted_messages, carried_messages=carried_messages,
                 watermark=watermark, covered_ids=covered_ids, unresolved_held=unresolved_held,
-                held_for_cas=held)
+                held_for_cas=held, **({"held_messages": held} if held is not None else {}))
             # Shared post-commit stamp site with batch commit and proactive prune.
             # See #98450.
             _cc().stamp_db_persisted_markers(compacted_messages)
@@ -469,18 +469,22 @@ class MicroCompactionMixin:
             # holds the winning generation. The caller discards the pass (original list, pre-pass cursor
             # and summary); otherwise finalize_turn would append the unmarked summary row beside the winner.
             logger.info("Micro-compaction commit skipped, %s", exc)
-            return False
+            return "stale_generation"
         except HeldRowRewritten as exc:
             # The in-transaction CAS fence tripped: a held row changed between the precheck and the
             # commit. Same disposition as a stale generation — nothing written, the pass is discarded.
             logger.info("Micro-compaction commit skipped, %s", exc)
-            return False
-        except Exception:
+            return "stale_generation"
+        except Exception as exc:
+            from agent.runtime_session_journal import OutboxCapacityError
+            if isinstance(exc, OutboxCapacityError):
+                logger.warning("Micro-compaction archive rejected; keeping the original transcript: %s", exc)
+                return "archive_capacity"
             logger.info(
                 "Micro-compaction DB sync failed — resume will double-load "
                 "compacted messages until the next batch compression"
             )
-        return True
+        return None
 
     def _splice_micro_compact_result(
         self, messages: list[dict[str, Any]], splice_start: int, splice_end: int, supersede: bool = True,

@@ -9,15 +9,26 @@ late-bound (``_sched`` / module refs at the bottom) so monkeypatching the defini
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import contextlib
+import contextvars
 import logging
 import os
+import time
 import threading
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, List, Optional
 
 from gateway.inbound_reply_context import record_cron_delivery, recording_cron_delivery
+from cron.scheduler_delivery_media import _send_media_via_adapter
+from gateway.delivery_ledger import (
+    SHORT_FLOOD_WAIT_BUDGET_SECONDS as _LIVE_FLOOD_WAIT_BUDGET_SECS,
+    short_flood_wait as _short_flood_wait,
+)
+
+_LIVE_RECONNECT_WAIT_BUDGET_SECS = 120.0
+_LIVE_RECONNECT_BACKOFF_SECS = (1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 60.0)
 
 
 # Log-record parity with the origin module.
@@ -1707,6 +1718,15 @@ def _prepare_target_delivery(
         opened_thread_id=opened_thread_id, live_adapter_ready=live_adapter_ready)
 
 
+def _uses_external_delivery_queue(job: dict, adapters, targets: list, external_execution: str) -> bool:
+    """Keep pre-commit admission and the actual send lane on the same routing decision."""
+    return bool(
+        external_execution and adapters is None
+        and external_execution == str(job.get("execution_id") or "")
+        and any(target["platform"] not in (BOT_CHAT_PLATFORM, ROOM_PLATFORM) for target in targets)
+    )
+
+
 def _unresolved_delivery_outcome(job: dict, for_failure: bool, skipped: list) -> Optional[str]:
     """``_deliver_result`` outcome when no target resolved: None (not a failure) for ``local`` and
     origin-less ``origin`` (CLI jobs never capture an origin — a spurious error every run), else
@@ -1754,11 +1774,18 @@ def _deliver_result(
     ``failure_deliver`` override when present (NS-788). Returns None on success, else an error."""
     job.pop("_bot_chat_delivery_receipts", None)
     job.pop("_notification_all_targets_suppressed", None)
+    job.pop("_formatting_degraded_targets", None)
+    if (not for_failure and isinstance(job.get("review"), dict)
+            and str(job.get("deliver", "local")).strip().lower() == "local"):
+        from cron.scheduler_review import _deliver_reviewed_result
+        return _deliver_reviewed_result(job, content, adapters, loop)
     skipped: list = []
     targets = _resolve_delivery_targets(job, for_failure=for_failure, skipped=skipped)
     if not targets:
-        job["_delivery_reached_none"] = (
-            outcome := _unresolved_delivery_outcome(job, for_failure, skipped)) is not None
+        from cron.scheduler_delivery_origin import unresolved_delivery_outcome
+        outcome = (unresolved_delivery_outcome(job, for_failure)
+                   if not skipped else _unresolved_delivery_outcome(job, for_failure, skipped))
+        job["_delivery_reached_none"] = outcome is not None  # picked up by _record_delivery_verification
         _record_delivery_verification(job, [])
         return outcome
 

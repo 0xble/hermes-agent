@@ -132,12 +132,14 @@ def _hygiene_cooldown_for_failure(gateway, session_key: str, base_cooldown_secon
     (#79624). The streak is mirrored to SQLite by rotation-stable ``session_key`` so it outlives both the
     per-run agent and gateway restarts; ``PersistentState`` keeps the hot in-process view.
     """
+    store = getattr(gateway, "persistence", None)
+    increment = getattr(getattr(store, "coordination", None), "increment_hygiene_failure_streak", None)
     streak, state = 1, None
     try:
-        state = gateway._session_state(session_key).persistent
+        lookup = gateway._peek_session_state if callable(increment) else gateway._session_state
+        state = getattr(lookup(session_key), "persistent", None)
     except Exception as exc:
         logger.debug("hygiene failure streak update failed: %s", exc)
-    store = getattr(gateway, "persistence", None)
     if store is not None:
         try:
             streak = max(1, int(store.coordination.increment_hygiene_failure_streak(session_key=session_key)))
@@ -3023,6 +3025,24 @@ def _resolve_hermes_bin() -> Optional[list[str]]:
     return None
 
 
+def _resolve_update_hermes_bin(home: Path | None = None, *, project_root: Path | None = None) -> Optional[list[str]]:
+    """Keep release updater code current, with journal-bound source Git authority."""
+    from hermes_cli.immutable_releases import resolved_release, update_source_checkout
+    root = project_root.resolve() if project_root is not None else Path(__file__).parent.parent.resolve()
+    if (root / ".git").exists():
+        return _resolve_hermes_bin()
+    from hermes_constants import get_hermes_home
+    active_home = home or get_hermes_home()
+    source = update_source_checkout(active_home, root)
+    if source is None:
+        if resolved_release(active_home) == root:
+            raise RuntimeError(f"Cannot resolve the source checkout for release-origin /update in {active_home}; "
+                               "repair release-layout.json and retry.")
+        return None
+    from hermes_cli._launchers import runtime_command
+    return runtime_command(root, python=sys.executable)
+
+
 def _parse_session_key(session_key: str) -> dict | None:
     """Parse a session key (``agent:{ns}:{platform}:{chat_type}:{chat_id}[:{extra}...]``).
 
@@ -4649,6 +4669,10 @@ def _housekeeping_state_db_maintenance(launch: Optional[tuple[Path, Path]] = Non
     _sess_cfg = (_load_full_config().get("sessions") or {})
     if not (_sess_cfg.get("auto_archive", False) or _sess_cfg.get("auto_prune", False)):
         return
+    if _sess_cfg.get("auto_prune", False) and not _sess_cfg.get("auto_archive", False):
+        from hermes_cli.maintenance_window import deletion_window_open
+        if not deletion_window_open():
+            return
     from gateway.session_ingress_media import native_inputs_root
     from persistence_assembly import open_persistence, open_store_admin, profile_scope
     from session_retention import run_auto_archive, run_auto_prune_and_vacuum
@@ -4660,6 +4684,9 @@ def _housekeeping_state_db_maintenance(launch: Optional[tuple[Path, Path]] = Non
                 store, idle_days=float(_sess_cfg.get("auto_archive_days", 3)),
                 min_interval_hours=int(_sess_cfg.get("min_interval_hours", 24)))
         if _sess_cfg.get("auto_prune", False):
+            from hermes_cli.maintenance_window import deletion_window_open
+            if not deletion_window_open():
+                return
             run_auto_prune_and_vacuum(
                 store, open_store_admin(scope, read_only=False), store_home=scope.profile_dir,
                 media_root=str(native_inputs_root()),

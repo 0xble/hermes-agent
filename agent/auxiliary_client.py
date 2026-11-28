@@ -2179,6 +2179,11 @@ def _resolve_api_key_provider() -> tuple[Optional[OpenAI], Optional[str]]:
         logger.debug("Auxiliary text client: %s (%s)%s", pconfig.name, model, via)
         # Provider-owned native transport (e.g. Gemini), else OpenAI-wire + Anthropic rewrap.
         base_url = _to_openai_base_url(raw_base_url)
+        if provider_id == "gemini":
+            from agent.gemini_native_adapter import GeminiNativeClient, is_native_gemini_base_url
+            if is_native_gemini_base_url(base_url):
+                return _tag_backend(GeminiNativeClient(api_key=api_key, base_url=base_url,
+                                                       **_openai_http_client_kwargs(base_url)), provider_id), model
         aux_profile_client = _api_key_profile_supplied_client(
             provider_id, api_key=api_key, base_url=base_url, auxiliary_chain=True,
         )
@@ -5436,6 +5441,13 @@ def _resolve_api_key_branch(req: _ResolveRequest, pconfig: Any, resolve_creds: C
     if profile_client is not None:
         logger.debug("resolve_provider_client: %s native client from provider profile (%s)", provider, final_model)
         return _route_client(req, profile_client, final_model)
+    if provider == "gemini":
+        from agent.gemini_native_adapter import GeminiNativeClient, is_native_gemini_base_url
+        if is_native_gemini_base_url(base_url):
+            client = GeminiNativeClient(api_key=api_key, base_url=base_url,
+                                        **_openai_http_client_kwargs(base_url))
+            logger.debug("resolve_provider_client: %s (%s)", provider, final_model)
+            return _route_client(req, client, final_model)
     headers = _endpoint_default_headers(base_url, provider, is_vision=req.is_vision, xai=True)
     client = _create_openai_client(api_key=api_key, base_url=base_url, **({"default_headers": headers} if headers else {}))
     from agent.provider_route_hooks import model_api_mode  # a Responses-only model: call_llm() streams responses
@@ -8349,6 +8361,8 @@ def _call_llm_impl(
                 ),
             ),
             task, provider=request_provider, base_url=req.base_info, client=client)
+        _clear_provider_health(request_provider, req.base_info, req.final_model)
+        return response
     resp, exc = _outcome(_primary)
     if exc is None:
         return resp
@@ -8436,30 +8450,42 @@ async def _async_call_llm_impl(
 
     async def _primary() -> Any:
         import asyncio
-        return await asyncio.to_thread(_validate_llm_response, await _relay_async_completion(
+        response = await asyncio.to_thread(_validate_llm_response, await _relay_async_completion(
             client, kwargs, provider=request_provider, api_mode=req.resolved_api_mode, create=_acreate),
             task, provider=request_provider, base_url=req.base_info, client=client)
+        _clear_provider_health(request_provider, req.base_info, req.final_model)
+        return response
     # Retry ONCE on the same provider for a transient blip before fallback (see call_llm()). (PR #16587)
     resp, exc = await _aoutcome(_primary())
     if exc is None:
         return resp
     failure = _primary_failure(req, exc)
-    # The async Codex adapter wraps the sync stream via to_thread: same TimeoutError here.
     if _should_retry_same_provider(task, failure, " (async)"):
-        logger.info("Auxiliary %s (async): transient transport error; retrying "
-                    "once on the same provider before fallback: %s", task or "call", failure.error)
-        resp, exc = await _aoutcome(_primary())
-        if exc is None:
-            return resp
-        failure = _primary_failure(req, exc)
+        import asyncio
+        retries = _transient_retry_count()
+        for attempt in range(1, retries + 1):
+            backoff = min(_TRANSIENT_RETRY_BACKOFF_BASE * (2.0 ** (attempt - 1)), 8.0)
+            logger.info("Auxiliary %s (async): transient transport error (attempt %d/%d); retrying after %.1fs",
+                        task or "call", attempt, retries, backoff)
+            await asyncio.sleep(backoff)
+            resp, exc = await _aoutcome(_primary())
+            if exc is None:
+                return resp
+            failure = _primary_failure(req, exc)
+            if not aux_errors.same_provider_retry(failure.verdict):
+                break
 
     async def _perform(step: _LadderStep) -> Any:
         kind, args, kw = _ladder_step_call(step, req, retry_kwargs, candidate_kwargs)
         if kind == "call":
             import asyncio
-            return await asyncio.to_thread(_validate_llm_response, await _relay_async_completion(*args, **kw), task)
+            response = await asyncio.to_thread(_validate_llm_response, await _relay_async_completion(*args, **kw), task)
+            _clear_provider_health(req.request_provider, req.base_info, req.final_model)
+            return response
         if kind == "retry":
-            return await _retry_same_provider_async(**kw)
+            response = await _retry_same_provider_async(**kw)
+            _clear_provider_health(req.request_provider, req.base_info, req.final_model)
+            return response
         fb_client, fb_model, fb_label = args
         # The converted client drops the sync client's route tags: classify on the sync client's backend.
         classify_as = _candidate_classification_provider(fb_client, fb_model, fb_label, task)
