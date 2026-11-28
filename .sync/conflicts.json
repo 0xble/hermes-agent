@@ -3933,40 +3933,40 @@
       "test": true,
       "hunks_resolution": [
         {
-          "resolution": "kept-target",
-          "note": "Preserved current sync target snapshot; rejected upstream snapshot reflects a different tool surface."
+          "type": "ported",
+          "note": "Ported all 9 rejected fork fixture hunks, including browser-tool surface entries, compact_context, tool-token totals, and platform-specific prompt counts."
         },
         {
-          "resolution": "kept-target",
-          "note": "Preserved current sync target snapshot; rejected upstream snapshot reflects a different tool surface."
+          "type": "ported",
+          "note": "Ported all 9 rejected fork fixture hunks, including browser-tool surface entries, compact_context, tool-token totals, and platform-specific prompt counts."
         },
         {
-          "resolution": "kept-target",
-          "note": "Preserved current sync target snapshot; rejected upstream snapshot reflects a different tool surface."
+          "type": "ported",
+          "note": "Ported all 9 rejected fork fixture hunks, including browser-tool surface entries, compact_context, tool-token totals, and platform-specific prompt counts."
         },
         {
-          "resolution": "kept-target",
-          "note": "Preserved current sync target snapshot; rejected upstream snapshot reflects a different tool surface."
+          "type": "ported",
+          "note": "Ported all 9 rejected fork fixture hunks, including browser-tool surface entries, compact_context, tool-token totals, and platform-specific prompt counts."
         },
         {
-          "resolution": "kept-target",
-          "note": "Preserved current sync target snapshot; rejected upstream snapshot reflects a different tool surface."
+          "type": "ported",
+          "note": "Ported all 9 rejected fork fixture hunks, including browser-tool surface entries, compact_context, tool-token totals, and platform-specific prompt counts."
         },
         {
-          "resolution": "kept-target",
-          "note": "Preserved current sync target snapshot; rejected upstream snapshot reflects a different tool surface."
+          "type": "ported",
+          "note": "Ported all 9 rejected fork fixture hunks, including browser-tool surface entries, compact_context, tool-token totals, and platform-specific prompt counts."
         },
         {
-          "resolution": "kept-target",
-          "note": "Preserved current sync target snapshot; rejected upstream snapshot reflects a different tool surface."
+          "type": "ported",
+          "note": "Ported all 9 rejected fork fixture hunks, including browser-tool surface entries, compact_context, tool-token totals, and platform-specific prompt counts."
         },
         {
-          "resolution": "kept-target",
-          "note": "Preserved current sync target snapshot; rejected upstream snapshot reflects a different tool surface."
+          "type": "ported",
+          "note": "Ported all 9 rejected fork fixture hunks, including browser-tool surface entries, compact_context, tool-token totals, and platform-specific prompt counts."
         },
         {
-          "resolution": "kept-target",
-          "note": "Preserved current sync target snapshot; rejected upstream snapshot reflects a different tool surface."
+          "type": "ported",
+          "note": "Ported all 9 rejected fork fixture hunks, including browser-tool surface entries, compact_context, tool-token totals, and platform-specific prompt counts."
         }
       ]
     },
