@@ -11,7 +11,7 @@ import json
 import threading
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, Optional
+from typing import TYPE_CHECKING, Any, Optional
 from utils import atomic_json_write
 
 if TYPE_CHECKING:
@@ -113,6 +113,8 @@ def _apply_to_held_row(data: dict, mutate) -> Optional[dict]:
 class SessionPersistenceMixin:
     """SessionStore storage plumbing: storage interface handle resolution and routing-index load/save."""
 
+    _db_handle_cache: Any
+
     def retire_runtime_sessions(self, session_ids):
         """Publish committed retirement; durable fences reject delayed saves."""
         with self._lock:
@@ -172,7 +174,7 @@ class SessionPersistenceMixin:
             if len(kept) < len(data):
                 atomic_json_write(sessions_file, kept, mode=0o600)
 
-    def _open_persistence_for_active_scope(self, home: Optional[Path] = None):
+    def _open_persistence_for_active_scope(self, home: Optional[Path] = None, *, wait_for_open: bool = False):
         """Storage interface handle for the active profile scope's store. ``home`` pins the profile;
         otherwise the scope follows the context-local HERMES_HOME (resolved per call so multiplexed
         profiles reach their own store). Handles are cached per profile folder; failed opens enter
@@ -194,7 +196,8 @@ class SessionPersistenceMixin:
                     print(f"[gateway] Warning: SQLite session store unavailable, falling back to JSONL: {e}")
                 raise
 
-        return self._db_handle_cache.get(scope.profile_dir, _open, non_cacheable=_is_live_system_guard)
+        return self._db_handle_cache.get(
+            scope.profile_dir, _open, non_cacheable=_is_live_system_guard, wait_for_open=wait_for_open)
 
     def _pinned_db(self):
         """Return the explicitly pinned DB (``store._db = x``), else ``_DB_UNPINNED``."""
@@ -242,7 +245,9 @@ class SessionPersistenceMixin:
             if home is None:
                 return self._open_persistence_for_active_scope()
             return self._open_persistence_for_active_scope(home=home)
-        except (AttributeError, RuntimeError):  # a bare instance without the cache, or the live-system guard
+        except Exception as exc:
+            if _is_live_system_guard(exc):
+                raise
             return None
 
     def _named_profile_for_key(self, session_key: Optional[str]) -> Optional[str]:
@@ -303,7 +308,9 @@ class SessionPersistenceMixin:
                 return self._open_persistence_for_active_scope()
             try:
                 return self._open_persistence_for_active_scope(home=routing_home)
-            except (AttributeError, RuntimeError):
+            except Exception as exc:
+                if _is_live_system_guard(exc):
+                    raise
                 return None
         home = self._profile_home_for_key(session_key)
         if home is None:
@@ -315,7 +322,9 @@ class SessionPersistenceMixin:
             return None
         try:
             return self._open_persistence_for_active_scope(home=home)
-        except (AttributeError, RuntimeError):
+        except Exception as exc:
+            if _is_live_system_guard(exc):
+                raise
             return None  # degrades to the JSONL fallback, as a failed open does
 
     def _owner_key_for_session_id(self, session_id: Optional[str]) -> Optional[str]:
@@ -747,8 +756,8 @@ class SessionPersistenceMixin:
             store = self._routing_persistence
             if store is not None:
                 try:
-                    retired = store.routing.replace_routing_entries(
-                        {k: json.dumps(v) for k, v in data.items()}, routing_scope=self._routing_scope())
+                    retired = self._write_routing_index_locked(
+                        store.routing.replace_routing_entries, {k: json.dumps(v) for k, v in data.items()})
                     db_saved = True
                     # A retired route the save skipped stays out of the mirror too: its fence may
                     # age out (a prune's), and the next start's legacy import would restore it.

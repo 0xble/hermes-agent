@@ -896,8 +896,82 @@
       "failed": 12,
       "fuzzed": 0,
       "bucket": ">5 failed",
-      "status": "partial-rejects",
-      "test": false
+      "status": "resolved",
+      "test": false,
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "ported all rejected ledger hunks from origin/main; retained the target persistence boundary by using the shared state.db ledger implementation"
+        },
+        {
+          "type": "ported",
+          "note": "ported all rejected ledger hunks from origin/main; retained the target persistence boundary by using the shared state.db ledger implementation"
+        },
+        {
+          "type": "ported",
+          "note": "ported all rejected ledger hunks from origin/main; retained the target persistence boundary by using the shared state.db ledger implementation"
+        },
+        {
+          "type": "ported",
+          "note": "ported all rejected ledger hunks from origin/main; retained the target persistence boundary by using the shared state.db ledger implementation"
+        },
+        {
+          "type": "ported",
+          "note": "ported all rejected ledger hunks from origin/main; retained the target persistence boundary by using the shared state.db ledger implementation"
+        },
+        {
+          "type": "ported",
+          "note": "ported all rejected ledger hunks from origin/main; retained the target persistence boundary by using the shared state.db ledger implementation"
+        },
+        {
+          "type": "ported",
+          "note": "ported all rejected ledger hunks from origin/main; retained the target persistence boundary by using the shared state.db ledger implementation"
+        },
+        {
+          "type": "ported",
+          "note": "ported all rejected ledger hunks from origin/main; retained the target persistence boundary by using the shared state.db ledger implementation"
+        },
+        {
+          "type": "ported",
+          "note": "ported all rejected ledger hunks from origin/main; retained the target persistence boundary by using the shared state.db ledger implementation"
+        },
+        {
+          "type": "ported",
+          "note": "ported all rejected ledger hunks from origin/main; retained the target persistence boundary by using the shared state.db ledger implementation"
+        },
+        {
+          "type": "ported",
+          "note": "ported all rejected ledger hunks from origin/main; retained the target persistence boundary by using the shared state.db ledger implementation"
+        },
+        {
+          "type": "ported",
+          "note": "ported all rejected ledger hunks from origin/main; retained the target persistence boundary by using the shared state.db ledger implementation"
+        },
+        {
+          "type": "ported",
+          "note": "ported all rejected ledger hunks from origin/main; retained the target persistence boundary by using the shared state.db ledger implementation"
+        },
+        {
+          "type": "ported",
+          "note": "ported all rejected ledger hunks from origin/main; retained the target persistence boundary by using the shared state.db ledger implementation"
+        },
+        {
+          "type": "ported",
+          "note": "ported all rejected ledger hunks from origin/main; retained the target persistence boundary by using the shared state.db ledger implementation"
+        },
+        {
+          "type": "ported",
+          "note": "ported all rejected ledger hunks from origin/main; retained the target persistence boundary by using the shared state.db ledger implementation"
+        },
+        {
+          "type": "ported",
+          "note": "ported all rejected ledger hunks from origin/main; retained the target persistence boundary by using the shared state.db ledger implementation"
+        },
+        {
+          "type": "ported",
+          "note": "ported all rejected ledger hunks from origin/main; retained the target persistence boundary by using the shared state.db ledger implementation"
+        }
+      ]
     },
     {
       "path": "gateway/lifecycle_ledger.py",
@@ -1459,8 +1533,50 @@
       "failed": 9,
       "fuzzed": 0,
       "bucket": ">5 failed",
-      "status": "partial-rejects",
-      "test": false
+      "status": "resolved",
+      "test": false,
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "ported all rejected local-recovery hunks from origin/main, including async restore, blocking completion-route restore, and reader-side handoff candidate scan"
+        },
+        {
+          "type": "ported",
+          "note": "ported all rejected local-recovery hunks from origin/main, including async restore, blocking completion-route restore, and reader-side handoff candidate scan"
+        },
+        {
+          "type": "ported",
+          "note": "ported all rejected local-recovery hunks from origin/main, including async restore, blocking completion-route restore, and reader-side handoff candidate scan"
+        },
+        {
+          "type": "ported",
+          "note": "ported all rejected local-recovery hunks from origin/main, including async restore, blocking completion-route restore, and reader-side handoff candidate scan"
+        },
+        {
+          "type": "ported",
+          "note": "ported all rejected local-recovery hunks from origin/main, including async restore, blocking completion-route restore, and reader-side handoff candidate scan"
+        },
+        {
+          "type": "ported",
+          "note": "ported all rejected local-recovery hunks from origin/main, including async restore, blocking completion-route restore, and reader-side handoff candidate scan"
+        },
+        {
+          "type": "ported",
+          "note": "ported all rejected local-recovery hunks from origin/main, including async restore, blocking completion-route restore, and reader-side handoff candidate scan"
+        },
+        {
+          "type": "ported",
+          "note": "ported all rejected local-recovery hunks from origin/main, including async restore, blocking completion-route restore, and reader-side handoff candidate scan"
+        },
+        {
+          "type": "ported",
+          "note": "ported all rejected local-recovery hunks from origin/main, including async restore, blocking completion-route restore, and reader-side handoff candidate scan"
+        },
+        {
+          "type": "ported",
+          "note": "ported all rejected local-recovery hunks from origin/main, including async restore, blocking completion-route restore, and reader-side handoff candidate scan"
+        }
+      ]
     },
     {
       "path": "gateway/session_persistence.py",
@@ -1473,8 +1589,62 @@
       "failed": 6,
       "fuzzed": 0,
       "bucket": ">5 failed",
-      "status": "partial-rejects",
-      "test": false
+      "status": "resolved",
+      "test": false,
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "ported rejected persistence hunks; retained the target storage-interface refactor and its routing-index reconciliation helper while preserving live-system guard behavior"
+        },
+        {
+          "type": "ported",
+          "note": "ported rejected persistence hunks; retained the target storage-interface refactor and its routing-index reconciliation helper while preserving live-system guard behavior"
+        },
+        {
+          "type": "ported",
+          "note": "ported rejected persistence hunks; retained the target storage-interface refactor and its routing-index reconciliation helper while preserving live-system guard behavior"
+        },
+        {
+          "type": "ported",
+          "note": "ported rejected persistence hunks; retained the target storage-interface refactor and its routing-index reconciliation helper while preserving live-system guard behavior"
+        },
+        {
+          "type": "ported",
+          "note": "ported rejected persistence hunks; retained the target storage-interface refactor and its routing-index reconciliation helper while preserving live-system guard behavior"
+        },
+        {
+          "type": "ported",
+          "note": "ported rejected persistence hunks; retained the target storage-interface refactor and its routing-index reconciliation helper while preserving live-system guard behavior"
+        },
+        {
+          "type": "ported",
+          "note": "ported rejected persistence hunks; retained the target storage-interface refactor and its routing-index reconciliation helper while preserving live-system guard behavior"
+        },
+        {
+          "type": "ported",
+          "note": "ported rejected persistence hunks; retained the target storage-interface refactor and its routing-index reconciliation helper while preserving live-system guard behavior"
+        },
+        {
+          "type": "ported",
+          "note": "ported rejected persistence hunks; retained the target storage-interface refactor and its routing-index reconciliation helper while preserving live-system guard behavior"
+        },
+        {
+          "type": "ported",
+          "note": "ported rejected persistence hunks; retained the target storage-interface refactor and its routing-index reconciliation helper while preserving live-system guard behavior"
+        },
+        {
+          "type": "ported",
+          "note": "ported rejected persistence hunks; retained the target storage-interface refactor and its routing-index reconciliation helper while preserving live-system guard behavior"
+        },
+        {
+          "type": "ported",
+          "note": "ported rejected persistence hunks; retained the target storage-interface refactor and its routing-index reconciliation helper while preserving live-system guard behavior"
+        },
+        {
+          "type": "ported",
+          "note": "ported rejected persistence hunks; retained the target storage-interface refactor and its routing-index reconciliation helper while preserving live-system guard behavior"
+        }
+      ]
     },
     {
       "path": "gateway/session_picker_fields.py",
