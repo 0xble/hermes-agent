@@ -284,10 +284,10 @@ class GatewayTurnProgressMixin:
         try:
             if event_type == "tool.started" and tool_name and ctx._run_still_current():
                 from agent.display import build_status_phrase
-                call_typing_with_metadata(adapter.set_status_text, ctx.source.chat_id, build_status_phrase(tool_name, args if ctx._live_status_mode == "full" else None), metadata=typing_metadata_for_source(ctx.source, ctx.event_message_id))
+                call_typing_with_metadata(adapter.set_status_text, ctx.source.chat_id, build_status_phrase(tool_name, args if ctx._live_status_mode == "full" else None), metadata=typing_metadata_for_source(ctx.source, ctx.status_anchor_id))
             elif event_type == "tool.completed":
                 # Between tools the model is genuinely "thinking" again — revert to the static default.
-                call_typing_with_metadata(adapter.set_status_text, ctx.source.chat_id, None, metadata=typing_metadata_for_source(ctx.source, ctx.event_message_id))
+                call_typing_with_metadata(adapter.set_status_text, ctx.source.chat_id, None, metadata=typing_metadata_for_source(ctx.source, ctx.status_anchor_id))
         except Exception as err:
             logger.debug("live status update failed: %s", err)
 
@@ -725,7 +725,7 @@ class GatewayTurnProgressMixin:
         if ctx._run_still_current():
             # On this turn's own message, as its refresh: the chat's latest may be a newer one.
             await st.adapter.send_typing(ctx.source.chat_id, metadata=typing_metadata_for_turn(
-                st.adapter, ctx.source.chat_id, ctx.event_message_id, ctx._progress_metadata))
+                st.adapter, ctx.source.chat_id, ctx.status_anchor_id, ctx._progress_metadata))
 
     async def _progress_send_or_edit(self, st, msg) -> bool:
         """Deliver this tick's bubble. Returns False on a transient edit failure (retry next tick).

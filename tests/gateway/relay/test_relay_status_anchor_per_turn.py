@@ -319,9 +319,29 @@ async def test_progress_restores_the_status_on_the_turns_own_message():
     from gateway.run_turn_progress import GatewayTurnProgressMixin
 
     adapter, stub, event = await _adapter_with_two_inbounds(FLAT_REPLIES)
+    from gateway.turn_context import TurnContext
+
     progress = GatewayTurnProgressMixin()
-    progress._ctx = SimpleNamespace(source=event.source, event_message_id=event.message_id,
-                                    _progress_metadata=None, _run_still_current=lambda: True)
+    progress._ctx = TurnContext(source=event.source, event_message_id=event.message_id,
+                                _progress_metadata=None, _run_still_current=lambda: True)
+    await progress._progress_restore_typing(SimpleNamespace(adapter=adapter))
+    typing = [f for f in stub.sent if f['op'] == 'typing']
+    assert [(f['metadata'] or {}).get('thread_id') for f in typing] == ['1700000000.000700']
+
+
+@pytest.mark.asyncio
+async def test_progress_restore_after_a_redirect_stays_on_the_turn_start_message():
+    """A redirect moves the reply anchor to the newer message (``_redirect_active_turn``), but the
+    turn's status heartbeat stays on the message it started on; a restore must not plant a second
+    status on the redirect's thread."""
+    from gateway.run_turn_progress import GatewayTurnProgressMixin
+    from gateway.turn_context import TurnContext
+
+    adapter, stub, event = await _adapter_with_two_inbounds(FLAT_REPLIES)
+    progress = GatewayTurnProgressMixin()
+    progress._ctx = TurnContext(source=event.source, event_message_id=event.message_id,
+                                _progress_metadata=None, _run_still_current=lambda: True)
+    progress._ctx.event_message_id = '1700000000.000701'
     await progress._progress_restore_typing(SimpleNamespace(adapter=adapter))
     typing = [f for f in stub.sent if f['op'] == 'typing']
     assert [(f['metadata'] or {}).get('thread_id') for f in typing] == ['1700000000.000700']

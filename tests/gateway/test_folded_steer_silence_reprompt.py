@@ -306,6 +306,19 @@ async def test_human_fold_owns_machinery_silence_without_rewriting_opener(
 
 
 @pytest.mark.asyncio
+async def test_retry_keeps_the_turn_start_status_surface_after_a_redirect(harness):
+    """The retry inherits the redirected reply anchor, but it runs inside the same adapter handler,
+    whose typing refresh still renders the surface fixed when the turn started. Its live status
+    and typing restores must stay there."""
+    h = harness
+    result = await _run(h, ["NO_REPLY", ANSWER])
+    assert result["final_response"] == ANSWER
+    first, retry = h.calls
+    assert first.event_message_id == retry.event_message_id == "typed-1"
+    assert first.status_anchor_id == retry.status_anchor_id == "relay-1"
+
+
+@pytest.mark.asyncio
 async def test_retry_preserves_redirected_terminal_ledger_identity(harness):
     h = harness
     redirect_event = MessageEvent(
