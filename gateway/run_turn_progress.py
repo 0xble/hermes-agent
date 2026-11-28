@@ -725,7 +725,7 @@ class GatewayTurnProgressMixin:
         if ctx._run_still_current():
             # On this turn's own message, as its refresh: the chat's latest may be a newer one.
             await st.adapter.send_typing(ctx.source.chat_id, metadata=typing_metadata_for_turn(
-                st.adapter, ctx.source.chat_id, ctx.event_message_id, ctx._progress_metadata))
+                st.adapter, ctx.source.chat_id, ctx.status_anchor_id, ctx._progress_metadata))
 
     async def _progress_send_or_edit(self, st, msg) -> bool:
         """Deliver this tick's bubble. Returns False on a transient edit failure (retry next tick).

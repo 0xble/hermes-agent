@@ -24,6 +24,7 @@ import time
 from agent.i18n import t
 from gateway.run_busy_approval import approval_input_words
 from agent.session_activity import format_iteration_progress
+from gateway.compression_probe import UnreadableLockEpisodes
 from gateway.config import Platform
 from gateway.platforms.base import EphemeralReply
 from gateway.platforms.event import MessageEvent, MessageType, turn_origin_for_event
@@ -378,23 +379,7 @@ class GatewayBusySessionMixin(GatewayBusyRestartMixin):
         session_store = getattr(self, "session_store", None)
         if not session_key or session_store is None:
             return False
-        episodes = self.__dict__.setdefault("_compression_probe_unknown_since", {})
-        def _assume_active(what: str, ident) -> bool:
-            # A real compressor refreshes or loses its lease within the lease TTL, so unreadable lock
-            # state holds the session only that long: a persistent read error must not stall it.
-            hold_s = 300.0  # hermes_state_compression's default lease_ttl_seconds
-            now, first = time.monotonic(), session_key not in episodes
-            started = episodes.setdefault(session_key, now)
-            held = started is not None and now - started < hold_s
-            if first or (started is not None and not held):  # once per phase, not per poll
-                logger.warning("Compression in-flight check failed while reading %s %s; %s", what, ident,
-                               f"treating compression as active for up to {hold_s:.0f}s to avoid interrupting a "
-                               "possible parent-session rotation" if held else "still failing, proceeding",
-                               exc_info=True)
-            if not held:
-                episodes[session_key] = None
-            return held
-
+        episodes = self.__dict__.setdefault("_compression_probe_episodes", UnreadableLockEpisodes())
         try:
             session_id = await asyncio.to_thread(
                 self._lookup_session_id_under_store_lock, session_store, session_key
@@ -402,15 +387,15 @@ class GatewayBusySessionMixin(GatewayBusyRestartMixin):
         except (AttributeError, TypeError):
             return False
         except Exception:
-            return _assume_active("session", session_key)
+            return episodes.failed(session_key, "session", session_key)
         session_db = await asyncio.to_thread(lambda: getattr(self, "_session_db", None))
         if not session_id or session_db is None:
-            episodes.pop(session_key, None)
+            episodes.read_ok(session_key)
             return False
         raw_db = getattr(session_db, "_db", session_db)
         try:
             holder = await asyncio.to_thread(raw_db.get_compression_lock_holder, str(session_id))
-            episodes.pop(session_key, None)
+            episodes.read_ok(session_key)
             # Production returns Optional[str]. Reject non-strings so a MagicMock auto-attr (or any
             # unexpected truthy) cannot look like a held lock and skip hygiene.
             # See #96953.
@@ -418,7 +403,7 @@ class GatewayBusySessionMixin(GatewayBusyRestartMixin):
         except (AttributeError, TypeError):
             return False
         except Exception:
-            return _assume_active("lock holder for session", session_id)
+            return episodes.failed(session_key, "lock holder for session", session_id)
 
     async def _defer_compression_locked_event(
         self, session_key: str, event: MessageEvent, *, prepend: bool = False,

@@ -20,6 +20,9 @@ from hermes_state_transactions import execute_transcript_write
 # Log-record parity with the origin module (caplog tests pin "hermes_state").
 logger = logging.getLogger("hermes_state")
 
+# Default compression-lock lease; a live compression's refresher renews it before expiry.
+COMPRESSION_LOCK_TTL_SECONDS = 300.0
+
 _COOLDOWN_ROW_SQL = (
     "SELECT compression_failure_cooldown_until, compression_failure_error FROM sessions WHERE id = ?"
 )
@@ -384,7 +387,7 @@ class SessionCompressionMixin:
         messages: list[dict[str, Any]], model: str | None = None, model_config: dict[str, Any] | None = None,
         system_prompt: str | None = None, cwd: str | None = None, profile_name: str | None = None,
         compression_lock_holder: str | None = None, require_compression_lease: bool = True,
-        require_lease_refresh: bool = False, lease_ttl_seconds: float = 300.0,
+        require_lease_refresh: bool = False, lease_ttl_seconds: float = COMPRESSION_LOCK_TTL_SECONDS,
         watermark: Optional[int] = None, watermark_ceiling: Optional[int] = None) -> None:
         """Atomically close a parent and publish its durable compression child: closure, child row, and
         handoff commit in one transaction, so readers see the live parent or a complete child, never an
@@ -417,7 +420,7 @@ class SessionCompressionMixin:
             messages: list[dict[str, Any]], model: str | None = None, model_config: dict[str, Any] | None = None,
             system_prompt: str | None = None, cwd: str | None = None, profile_name: str | None = None,
             compression_lock_holder: str | None = None, require_compression_lease: bool = True,
-            require_lease_refresh: bool = False, lease_ttl_seconds: float = 300.0,
+            require_lease_refresh: bool = False, lease_ttl_seconds: float = COMPRESSION_LOCK_TTL_SECONDS,
             watermark: Optional[int] = None, watermark_ceiling: Optional[int] = None) -> None:
         """:meth:`publish_compression_child` on the caller's write transaction (never commits). The
         owner and the worker/canonical-mutation verbs share this one body so they cannot drift."""
@@ -646,7 +649,7 @@ class SessionCompressionMixin:
             return None if row is None else int(row[0])
         return self._execute_write(_do, session_ids=(session_id,))
 
-    def refresh_compression_lock(self, session_id: str, holder: str, ttl_seconds: float = 300.0) -> bool:
+    def refresh_compression_lock(self, session_id: str, holder: str, ttl_seconds: float = COMPRESSION_LOCK_TTL_SECONDS) -> bool:
         """Extend the compression lock lease if ``holder`` still owns it. Ownership is decided by ``holder``
         alone, deliberately NOT ``expires_at``: a live owner whose refresher stalled past its TTL must be
         able to revive its still-unclaimed row, otherwise it keeps compressing with no lease — the window in
@@ -665,7 +668,7 @@ class SessionCompressionMixin:
             logger.warning("refresh_compression_lock(%s) failed: %s", session_id, exc)
             return False
 
-    def try_acquire_compression_lock(self, session_id: str, holder: str, ttl_seconds: float = 300.0) -> bool:
+    def try_acquire_compression_lock(self, session_id: str, holder: str, ttl_seconds: float = COMPRESSION_LOCK_TTL_SECONDS) -> bool:
         """Try to atomically acquire the compression lock for ``session_id``. ``False``: another holder owns
         a live lock and the caller MUST NOT compress (its rotation would split the lineage). Expired
         locks and structured holders whose local ``pid=`` is dead are reclaimed transparently."""
@@ -734,7 +737,7 @@ class SessionCompressionMixin:
             return self._session_turn_lease_key_on_conn(conn, session_id)
 
     def try_acquire_session_turn_lease(
-        self, session_id: str, holder: str, *, ttl_seconds: float = 300.0, patience_s: Optional[float] = None,
+        self, session_id: str, holder: str, *, ttl_seconds: float = COMPRESSION_LOCK_TTL_SECONDS, patience_s: Optional[float] = None,
     ) -> bool:
         """Atomically acquire the cross-process turn lease for a conversation (keyed by the
         lineage root). The walk, the INSERT, and reclaim of expired or dead-local-PID leases
@@ -759,7 +762,7 @@ class SessionCompressionMixin:
         return bool(self._execute_write(_do, patience_s=patience_s, session_ids=(session_id,), skip_result=True))
 
     def acquire_session_turn_lease(
-        self, session_id: str, holder: str, *, ttl_seconds: float = 300.0,
+        self, session_id: str, holder: str, *, ttl_seconds: float = COMPRESSION_LOCK_TTL_SECONDS,
         wait_seconds: float = 1800.0, poll_interval_seconds: float = 1.0, on_wait=None,
         wait_notice_interval_seconds: float = 15.0, should_abort=None, acquire_patience_s: float = 0.5,
         on_contended=None,
@@ -832,7 +835,7 @@ class SessionCompressionMixin:
         return float(row[0]) if row else None
 
     def refresh_session_turn_lease(
-        self, session_id: str, holder: str, *, ttl_seconds: float = 300.0, patience_s: Optional[float] = None,
+        self, session_id: str, holder: str, *, ttl_seconds: float = COMPRESSION_LOCK_TTL_SECONDS, patience_s: Optional[float] = None,
     ) -> bool:
         """Extend a turn lease only while ``holder`` still owns it. ``expires_at`` is stamped before
         the write-lock wait, so a caller timestamp taken before this call never exceeds it."""
