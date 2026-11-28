@@ -411,7 +411,9 @@ export interface SessionSteerResponse {
 
 export interface PromptSubmitResponse {
   input_id?: string
-  status?: string
+  status?:  'rejected' | AdmissionStatus['status'] | CanonicalCorrectionAck['status'] | PromptSubmitStatus
+  reason?: string
+  message?: string
   admission_id?: string
   target_session_id?: string
   target_profile_home?: string
