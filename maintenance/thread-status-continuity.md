@@ -29,9 +29,10 @@ source inspection alone.
 
 - Patch identity: `thread-status-continuity`.
 - Source surfaces: `gateway/platforms/typing_state.py`, `gateway/platforms/base.py`, typing/status callers in `gateway/` (the live-status phrase lives in `gateway/run_turn_progress.py`), and the Slack and Telegram adapters.
-- Regression: `tests/gateway/test_slack_thread_status.py`, `tests/gateway/test_typing_stale_cleanup.py`, `tests/gateway/test_typing_surface_ownership.py`, `tests/gateway/test_typing_prompt_lifecycle.py`, `tests/gateway/test_typing_adapter_boundaries.py`, `tests/gateway/test_typing_refresh_interval.py`, `tests/gateway/test_telegram_typing_retrigger.py`, and legacy clarify/approval adapter tests.
+- Regression: `tests/gateway/test_slack_thread_status.py`, `tests/gateway/test_typing_stale_cleanup.py`, `tests/gateway/test_typing_surface_ownership.py`, `tests/gateway/test_typing_prompt_lifecycle.py`, `tests/gateway/test_typing_adapter_boundaries.py`, `tests/gateway/test_redirect_status_surface.py`, `tests/gateway/test_typing_refresh_interval.py`, `tests/gateway/test_telegram_typing_retrigger.py`, and legacy clarify/approval adapter tests.
 - Metadata is forwarded only when an adapter override accepts it, preserving legacy pause, resume and status signatures.
 - Prompt pause/resume records the original refresh surface by session on the delivery adapter. Typed approval, deny, clarify and relay answers consume that record instead of deriving a new surface from the answer event. Turn cleanup retires abandoned records.
+- A redirect re-anchors the reply (`TurnContext.event_message_id`), never the status surface. Live status phrases resolve from `TurnContext.status_anchor_id`, the turn-start anchor that `_keep_typing` renders (`tests/gateway/test_redirect_status_surface.py`).
 - Typing uses `typing_metadata_for_source`, independently of message-delivery metadata. Top-level Mattermost and Buzz progress can target a synthetic root while their refresh transport remains chat-scoped. Slack's synthetic typing root must never flow into message delivery, including approval/clarify prompts and status notices. Preserve actual source threads while keeping `reply_in_thread: false` sends flat.
 
 ## Verification and Retirement
@@ -56,4 +57,4 @@ Remove the fork delta when released upstream provides equivalent per-thread
 ownership and intermediate-post continuity. Roll back by reverting this focused
 commit, without changing the separate Telegram cadence or Slack API patches.
 
-Contract tests: `tests/gateway/test_slack_thread_status.py`, `tests/gateway/test_typing_stale_cleanup.py`, `tests/gateway/test_typing_surface_ownership.py`, `tests/gateway/test_typing_prompt_lifecycle.py`, `tests/gateway/test_typing_adapter_boundaries.py`, `tests/gateway/test_typing_refresh_interval.py`, `tests/gateway/test_telegram_typing_retrigger.py`.
+Contract tests: `tests/gateway/test_slack_thread_status.py`, `tests/gateway/test_typing_stale_cleanup.py`, `tests/gateway/test_typing_surface_ownership.py`, `tests/gateway/test_typing_prompt_lifecycle.py`, `tests/gateway/test_typing_adapter_boundaries.py`, `tests/gateway/test_redirect_status_surface.py`, `tests/gateway/test_typing_refresh_interval.py`, `tests/gateway/test_telegram_typing_retrigger.py`.
