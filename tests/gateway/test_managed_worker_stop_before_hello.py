@@ -5,12 +5,11 @@ import subprocess
 import sys
 from types import SimpleNamespace
 
-import psutil
 import pytest
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 
 from gateway.session_contract import SessionActor, SessionRef
-from tests.waiting import async_wait_until
+from tests.waiting import async_wait_until, process_alive
 
 
 @pytest.mark.platforms("linux")
@@ -81,6 +80,8 @@ def test_stop_acknowledged_during_spawn_never_bootstraps_the_worker(tmp_path, mo
     from gateway.session_policy import build_policy
     from persistence_assembly import open_persistence, profile_scope
     from tests.fixtures.storage_seed import seed_session
+
+    from tests.fakes.runtime_owner import begin_runtime_epoch
 
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
     db = open_persistence(profile_scope(home=tmp_path))

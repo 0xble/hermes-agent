@@ -408,71 +408,21 @@ def _identity() -> str:
     return current_install_identity(install_root()) or ""
 
 
-def _defaults_hash(entries: list) -> str:
-    """Stable digest of the sorted default plugin names and pinned SHAs."""
-    spec = "\n".join(sorted(f"{e.name}:{getattr(e, 'sha', '')}" for e in entries))
-    return hashlib.sha256(spec.encode("utf-8")).hexdigest()
-
-
-def _live_cache_signature() -> Optional[str]:
-    """Fast freshness + file-stat signature of ``cache/plugin-catalog.json`` when present and within TTL."""
-    from hermes_cli.plugin_catalog import live_cache_signature
-    return live_cache_signature()
-
-
-def _read_settled_record(path: Path) -> dict:
-    """Read ``cache/default-plugins.settled``; legacy plain-text identity files return ``defaults_hash=None``."""
-    empty = {"identity": "", "defaults_hash": None, "defaults": None, "live_cache_sig": None}
-    try:
-        raw = path.read_text(encoding="utf-8-sig").strip() if path.is_file() else ""
-    except OSError:
-        return empty
-    if not raw:
-        return empty
-    if not raw.startswith("{"):
-        return {**empty, "identity": raw}
-    try:
-        data = json.loads(raw)
-    except ValueError:
-        return empty
-    if not isinstance(data, dict):
-        return empty
-    dhash, live_sig, defaults = data.get("defaults_hash"), data.get("live_cache_sig"), data.get("defaults")
-    return {
-        "identity": data["identity"] if isinstance(data.get("identity"), str) else "",
-        "defaults_hash": dhash if isinstance(dhash, str) and dhash else None,
-        "defaults": [str(n) for n in defaults] if isinstance(defaults, list) else None,
-        "live_cache_sig": live_sig if isinstance(live_sig, str) and live_sig else None,
-    }
-
-
-def _read_settled(path: Path) -> tuple[str, Optional[str]]:
-    """Read ``(identity, defaults_hash)`` from ``cache/default-plugins.settled``."""
-    rec = _read_settled_record(path)
-    return rec["identity"], rec["defaults_hash"]
-
-
-def _write_settled(path: Path, identity: str, defaults_hash: str, *,
-                   default_names: Optional[list[str]] = None, live_cache_sig: Optional[str] = None) -> None:
-    from utils import atomic_write_text
-    path.parent.mkdir(parents=True, exist_ok=True)
-    payload: dict = {"identity": identity, "defaults_hash": defaults_hash}
-    if default_names is not None:
-        payload["defaults"] = sorted(default_names)
-    if live_cache_sig is not None:
-        payload["live_cache_sig"] = live_cache_sig
-    atomic_write_text(path, json.dumps(payload), tmp_prefix=f"{path.name}.tmp-")
-
-
-def _is_settled_for(root: Path, entries: list) -> bool:
-    saved_id, saved_hash = _read_settled(_state(root, "settled"))
-    return saved_hash is not None and saved_id == _identity() and saved_hash == _defaults_hash(entries)
-
-
-def _fast_settled_hit(root: Path, allowed_homes: list[Path]) -> bool:
-    """True when the settled marker proves the install identity, fresh live catalog cache, and every
-    allowed home's recorded defaults are unchanged — avoiding parsing all in-tree catalog YAML files."""
-    if default_entries is not _UNPATCHED_DEFAULT_ENTRIES:
+def spawn_install(home: Optional[Path] = None) -> bool:
+    """Start the detached child that installs the defaults for every home (*home*, when given, must allow
+    fetching), unless the last attempt failed recently. A running child sees the request when it finishes
+    and scans again. Never waits."""
+    from hermes_cli._launchers import runtime_command
+    from hermes_cli._subprocess_compat import windows_detach_flags_without_breakaway, windows_detach_popen_kwargs
+    from hermes_cli.memory_provider_migration import _failed_recently
+    from hermes_cli._subprocess_compat import IS_WINDOWS
+    from pm.environments import dependency_home_root
+    from pm.paths import install_root
+    from pm.install import lazy_installs_env_disabled
+    if lazy_installs_env_disabled():
+        return False  # every home the child would scan is denied by the same environment
+    root = Path(dependency_home_root())
+    if home is not None and fetch_policy(home) == "denied":
         return False
     rec = _read_settled_record(_state(root, "settled"))
     if rec["defaults_hash"] is None or rec["live_cache_sig"] is None or rec["defaults"] is None:

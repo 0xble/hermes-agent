@@ -1072,7 +1072,9 @@ class GatewayInboundMixin(
             # Input (and a command's turn) that arrived before this and is not committed yet never
             # commits after it; one that committed before the fence is in the second listing and
             # cancelled below. A paused FIFO keeps both, like its queued followers.
-            authority.fence_route(_quick_key)
+            if not fenced:
+                authority.fence_route(_quick_key)
+                fenced = True
             if (ordered := getattr(authority, '_ordered_writes', None)) is not None:
                 # An input that passed the fence before it moved commits before the listing, which cancels it.
                 async with ordered:
@@ -1083,9 +1085,11 @@ class GatewayInboundMixin(
                 # Claimed meanwhile (stale_generation): it runs as main's post-claim race does.
                 with suppress(AuthorityRefusal):
                     await authority.cancel_queued(actor, ref, row.admission_id)
+        if authority is None or sid not in authority.sessions:
+            return
         handle = authority._handle(ref)
         if handle.execution_state == 'running':
-            # Settled meanwhile (stale_generation): there is no claimed turn left to stop.
+            # The claim can settle between the snapshot and this generation-fenced Stop.
             with suppress(AuthorityRefusal):
                 await authority.interrupt(actor, ref, handle.execution_generation)
 

@@ -37,6 +37,7 @@ async def test_restart_recovery_keeps_every_profiles_held_images_and_collects_ea
     from gateway.session_authorities import SessionAuthorities
     from gateway.session_authority import SessionAuthority
 
+
     launch = tmp_path / '.hermes'
     beta = launch / 'profiles' / 'beta'
     beta.mkdir(parents=True)

@@ -1,4 +1,5 @@
 """An explicit canonical reset on an ACP session is offered and reopened by its retained owner."""
+
 from dataclasses import asdict
 
 from acp_adapter.catalog import catalog_sessions, logical_session_id
@@ -30,6 +31,7 @@ def test_reset_child_maps_to_its_owner_while_legacy_reset_histories_stay_indepen
     path = tmp_path
     with open_persistence(profile_scope(home=tmp_path)) as db:
         epoch = db.runtime.begin_epoch(instance_id='owner')
+
         sid = _acp_local_session(db, epoch, tmp_path)
         seed_messages(db, sid, {'role': 'user', 'content': 'before reset'})
         row = session_row(db, sid)

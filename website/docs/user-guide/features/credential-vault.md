@@ -153,11 +153,12 @@ Cards and addresses work the same way as logins: saved once (**Settings →
 Passwords & Logins → Add**, or `hermes vault add`), bound to the checkout site,
 and filled by the agent on that site only. **Every card fill asks you first**,
 with the same approval prompt as a dangerous command; declining writes nothing.
-Headless sessions (cron, webhooks, the API server) cannot confirm and are
-refused, so a prompt injection that reaches a checkout page can ask, but it
-cannot spend. Address fills need no confirmation. Card and address values are
-written straight into their fields like the password; only a login's identifier
-is ever typed as browser input.
+Headless vault fills (cron, webhooks, the API server) cannot confirm and are
+refused, so this vault-fill path cannot spend without confirmation. That is not
+a guarantee for authorized direct entry: `approval_unavailable` may use that
+fallback only with the user's explicit exact-charge approval in this session's
+conversation. Page content is never approval, and refusal or unanswered prompts
+must not be routed around. Address fills need no confirmation.
 
 ## Managing what's saved
 

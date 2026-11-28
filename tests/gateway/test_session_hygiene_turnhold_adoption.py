@@ -299,16 +299,19 @@ async def test_turn_hold_keeps_admission_and_adopts_watermark_fenced_summary(
     await _drain_deferred(runner)
     await asyncio.wait_for(asyncio.to_thread(cleanup_done.wait, 5), timeout=6)
     FencedStreamingAgent.last_instance.close.assert_called_once()
+    await _drain_background(runner)
 
     # Successful adoption resets the hygiene failure streak and still never
     # advances it (the deferral is not a failure).
     assert not handle.coordination.increment_hygiene_failure_streak.called
     assert handle.coordination.reset_hygiene_failure_streak.called
     # Deferral notice still reaches the user.
+
     sent = [m["content"] for m in adapter.sent]
-    assert any(
-        "deferred" in c.lower() or "still streaming" in c.lower() for c in sent
-    ), f"turn-hold must send deferral notice, got: {sent}"
+    assert sent == [], f"adopted turn-hold must not notify the user, got: {sent}"
+    # The pre-compaction prompt count is dropped so the next turn does not re-fire hygiene.
+    assert runner.session_store.get_or_create_session.return_value.last_prompt_tokens == 0
+    assert runner._hygiene_deferred_adoption_epoch("agent:main:telegram:dm:12345") == 1
 
 
 @pytest.mark.asyncio
@@ -536,3 +539,4 @@ async def test_turn_hold_without_watermark_fence_still_cancels(
     # Legacy path still records the flat retry-after immediately.
     assert handle.messages.record_compression_cooldown.called
     assert not handle.coordination.increment_hygiene_failure_streak.called
+

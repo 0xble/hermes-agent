@@ -35,6 +35,7 @@ def _authority(home):
     return SimpleNamespace(profile_id=str(home), persistence=_STORAGE_HANDLES[-1])
 
 
+
 def _runner(tmp_path, monkeypatch, *, window=0.2):
     home = tmp_path / "home"
     home.mkdir()

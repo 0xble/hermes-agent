@@ -175,6 +175,7 @@ async def test_fenced_webhook_retry_only_observes_existing_receipt(fence):
             authority.runner._draining = True
         else:
             authority.persistence.runtime.begin_epoch(instance_id='replacement-owner')
+
         schedules = []
         authority._schedule = schedules.append
         async def forbidden_admission(event):

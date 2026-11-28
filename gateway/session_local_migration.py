@@ -77,6 +77,7 @@ def legacy_launch_params(row):
     route = {key: value.strip() for key in ('provider', 'base_url', 'api_mode')
              if isinstance(value := getattr(route, key), str) and value.strip()}
     billing_base_url = row.billing_base_url
+
     if 'base_url' not in route and isinstance(billing_base_url, str) and billing_base_url.strip():
         route['base_url'] = billing_base_url.strip()
         # The reader returns a bare ``custom`` billing provider with its endpoint and drops ``auto``:

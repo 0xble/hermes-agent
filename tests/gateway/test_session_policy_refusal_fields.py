@@ -126,6 +126,7 @@ async def test_the_frame_carries_the_field_and_the_gateway_logs_it(tmp_path, cap
     from gateway.session_controls import AuthorityConnection
     from persistence_assembly import open_persistence, profile_scope
 
+
     detail = "unknown or invalid toolset name: 'gone_plugin'"
     db = open_persistence(profile_scope(home=tmp_path))
     try:
@@ -157,6 +158,7 @@ async def test_a_bare_refusal_does_not_warn(tmp_path, caplog):
     from gateway.session_authority import SessionAuthority
     from gateway.session_controls import AuthorityConnection
     from persistence_assembly import open_persistence, profile_scope
+
 
     db = open_persistence(profile_scope(home=tmp_path))
     try:

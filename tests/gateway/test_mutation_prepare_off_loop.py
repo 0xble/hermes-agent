@@ -37,6 +37,7 @@ async def test_model_prepare_waiting_on_a_contended_writer_keeps_the_loop_live(t
     runner._adapter_for_source = lambda source: runner.adapters.get(source.platform)
     authority = SessionAuthority(runner, profile_id='owned', instance_id='owner', persistence=db,
                                  epoch=db.runtime.begin_epoch(instance_id='owner'))
+
     owner = AuthorityConnection(authority, object(), {'user_id': 'human'})
     ref = create_local_session(authority, owner.actor, dict(request_id='m', source='cli', cwd=str(tmp_path),
                                                             model='frozen', toolsets=[]))

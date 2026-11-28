@@ -9,6 +9,8 @@ from persistence_assembly import open_persistence, profile_scope
 from tests.fixtures.storage_holder import raw_holder
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 
+from tests.fakes.runtime_owner import begin_runtime_epoch
+
 
 @pytest.mark.asyncio
 async def test_room_owner_survives_service_restart_and_foreign_actor_cannot_claim(tmp_path, monkeypatch):

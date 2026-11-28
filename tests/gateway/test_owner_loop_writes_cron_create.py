@@ -14,6 +14,8 @@ from gateway.session_authority import SessionAuthority
 from persistence_assembly import store_location
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 
+from tests.fakes.runtime_owner import begin_runtime_epoch
+
 
 def test_cron_submit_creation_commit_waits_off_the_owner_loop(tmp_path, monkeypatch):
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))

@@ -1,15 +1,15 @@
 """Standalone ``serve`` (no session authority) must not run a legacy turn past the gateway's
 durable ledger: an ``unknown`` admission is never replayed, queued input runs in FIFO order."""
 
-import contextlib
-import types
-
+from tests.tui_gateway._thread_fixtures import patch_server_threads
 import pytest
 
-from persistence_assembly import open_persistence, profile_scope
-from tests.fixtures.storage_read import conversation
-from tests.fixtures.storage_seed import seed_session
+from hermes_state import SessionDB
+from hermes_state_runtime import admit_session_input, claim_session_input, list_session_admissions, recover_session_inputs, resolve_unknown_session_input
+from tests.fakes.runtime_owner import begin_runtime_epoch
 from tui_gateway import server
+
+pytestmark = pytest.mark.usefixtures("without_write_stall_sampler")
 
 
 class _InlineThread:

@@ -70,11 +70,13 @@ _CHILD = textwrap.dedent('''
                what="the lookup's git group to be handed to the owner-death supervisor")
     with process_identity._supervisor_lock:  # the register line is written under this lock
         pass
+
 ''').replace("@SHA@", SHA)
 
 
 
-def test_exit_during_the_stable_tag_lookup_leaves_no_git_behind(tmp_path):
+@pytest.mark.parametrize('exit_before_registration', [False, True], ids=['running', 'before-registration'])
+def test_exit_during_the_stable_tag_lookup_leaves_no_git_behind(tmp_path, exit_before_registration):
     marker = tmp_path / "pids"
     marker.write_text("")
     fake_git = tmp_path / "git"

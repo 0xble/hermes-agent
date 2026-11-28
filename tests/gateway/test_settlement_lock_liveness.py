@@ -158,6 +158,7 @@ async def test_submit_claim_and_discard_behind_a_held_writer_leave_the_loop_free
     """Admission, the FIFO claim and Discard wait on a held writer in a worker thread, tracked so
     retirement joins them; the claim's execution stamp still lands with its commit."""
     from gateway.session_runtime_workers import mutation_tasks
+
     db, authority = _authority(tmp_path, monkeypatch)
     monkeypatch.setattr(authority, '_schedule', lambda ref: None)
     live = authority.sessions['s']
@@ -178,6 +179,7 @@ async def test_submit_claim_and_discard_behind_a_held_writer_leave_the_loop_free
             tmp_path, lambda: authority.resolve_unknown(ACTOR, REF, receipt.admission_id, row['generation']))
         assert (resolved.status, resolved.outcome) == ('terminal', 'interrupted')
         assert authority.persistence.admissions.get(admission_id=receipt.admission_id).status == 'terminal'
+
         from gateway.session_runtime_workers import join_authority_work
         await join_authority_work(authority, timeout=5)
         assert not mutation_tasks(authority)
