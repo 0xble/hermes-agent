@@ -29,7 +29,12 @@ def escape_like(text: str) -> str:
     return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
-_PREVIEW_CONTENT_SQL = "REPLACE(REPLACE(m.content, X'0A', ' '), X'0D', ' ')"
+def _preview_normalized_window_sql(start: int, length: int) -> str:
+    # CR/LF -> space preserves character length, so slice before normalizing.
+    # CAST keeps legacy BLOB content on the same character (not byte) boundaries
+    # that REPLACE's implicit text conversion used before this optimization.
+    window = f"SUBSTR(CAST(m.content AS TEXT), {start}, {length})"
+    return f"REPLACE(REPLACE({window}, X'0A', ' '), X'0D', ' ')"
 
 
 # User-invoked and gateway auto-load scaffolds both get the head+tail excerpt window:
@@ -105,15 +110,22 @@ _PREVIEW_ELIGIBLE_SQL = (f"(COALESCE(m.display_kind, '') <> 'hidden'"
     f" AND LENGTH({_sql_trim_whitespace(_PREVIEW_MERGED_PRIOR_UNWRAPPED_SQL)}) > 0)))")
 
 
+# The plain head drops leading whitespace BEFORE the slice, so that whitespace never shortens the head below the
+# crop length ``_shape_preview`` cuts at (a preview that is cut is what tells its readers a word may be partial).
+# CR/LF -> space keeps character length, so it runs on the slice only.
+_PREVIEW_HEAD_SQL = (
+    f"REPLACE(REPLACE(SUBSTR({_sql_ltrim_whitespace('CAST(m.content AS TEXT)')}, 1, {_PREVIEW_HEAD_CHARS}),"
+    " X'0A', ' '), X'0D', ' ')")
+
 # ``_preview_raw`` SELECT for every listing query (scaffolded rows: head + tail around SKILL_EXCERPT_JOINT).
 _PREVIEW_RAW_SELECT = (
     f"CASE WHEN {_PREVIEW_STANDALONE_SUMMARY_SQL} THEN {_PREVIEW_FORCE_USER_REMAINDER_SQL}"
     f" WHEN {_PREVIEW_MERGED_SUMMARY_SQL} THEN {_PREVIEW_MERGED_PRIOR_UNWRAPPED_SQL}"
     f" WHEN {_PREVIEW_SCAFFOLDED_SQL} AND LENGTH(m.content) > {_PREVIEW_SCAFFOLD_WINDOW * 2}"
-    f" THEN SUBSTR({_PREVIEW_CONTENT_SQL}, 1, {_PREVIEW_SCAFFOLD_WINDOW}) || '{SKILL_EXCERPT_JOINT}'"
-    f" || SUBSTR({_PREVIEW_CONTENT_SQL}, -{_PREVIEW_SCAFFOLD_WINDOW})"
-    f" WHEN {_PREVIEW_SCAFFOLDED_SQL} THEN SUBSTR({_PREVIEW_CONTENT_SQL}, 1, {_PREVIEW_SCAFFOLD_WINDOW * 2})"
-    f" ELSE SUBSTR({_sql_ltrim_whitespace(_PREVIEW_CONTENT_SQL)}, 1, {_PREVIEW_HEAD_CHARS}) END")
+    f" THEN {_preview_normalized_window_sql(1, _PREVIEW_SCAFFOLD_WINDOW)} || '{SKILL_EXCERPT_JOINT}'"
+    f" || {_preview_normalized_window_sql(-_PREVIEW_SCAFFOLD_WINDOW, _PREVIEW_SCAFFOLD_WINDOW)}"
+    f" WHEN {_PREVIEW_SCAFFOLDED_SQL} THEN {_preview_normalized_window_sql(1, _PREVIEW_SCAFFOLD_WINDOW * 2)}"
+    f" ELSE {_PREVIEW_HEAD_SQL} END")
 
 
 def _sql_preview_raw(session_id_expr: str = "s.id") -> str:

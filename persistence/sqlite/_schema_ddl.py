@@ -5,7 +5,9 @@ import re
 import sqlite3
 from typing import Sequence
 
-from persistence.sqlite._state.keys import CRON_PRINCIPAL_ID
+from persistence.sqlite._state.keys import CRON_PRINCIPAL_ID, POLICY_PREFIX
+from persistence.sqlite._state.common import HELD_MEDIA_WHERE
+from hermes_state_session_signature import SESSION_SIGNATURE_TABLE_SQL, SESSION_SIGNATURE_TRIGGER_SQL
 
 # Pre-split logger identity so log filtering/capture is unchanged.
 logger = logging.getLogger("hermes_state")
@@ -273,6 +275,15 @@ CREATE TABLE IF NOT EXISTS session_admissions (
 );
 CREATE INDEX IF NOT EXISTS session_admissions_pending
     ON session_admissions(target_session_id, status, seq);
+CREATE INDEX IF NOT EXISTS idx_session_admissions_held
+    ON session_admissions(seq) WHERE """ + HELD_MEDIA_WHERE + """;
+-- Worker adoption searches by generation/epoch and only ever considers started or unknown admissions.
+-- Keep terminal and queued history out of that writer-transaction candidate scan; the literal predicate
+-- is intentional because SQLite can only prove a parameterized status list satisfies a partial index at
+-- prepare time when the values are written into the SQL.
+CREATE INDEX IF NOT EXISTS idx_session_admissions_worker_adoption
+    ON session_admissions(generation, owner_epoch, status, seq)
+    WHERE status IN ('started', 'unknown');
 -- Cron run history finds a job's unified-runtime runs by the scheduler principal's request ids
 -- (``cron:<job>:<execution>``); without this a lookup walked
 -- every cron admission of every job. Partial: interactive turns, the bulk of admissions, pay
@@ -281,6 +292,14 @@ CREATE INDEX IF NOT EXISTS session_admissions_pending
 -- The WHERE is built from CRON_PRINCIPAL_ID, the literal the run queries inline, so they cannot drift.
 CREATE INDEX IF NOT EXISTS idx_session_admissions_cron_request
     ON session_admissions(principal_id, request_id, target_session_id) WHERE principal_id = '""" + CRON_PRINCIPAL_ID + """';
+-- Restart recovery (``recover_session_inputs``) settles only the rows a lost owner left in flight.
+-- Without these it scanned the whole wide table at every start (status, outcome and owner_epoch sit
+-- behind the payload and lineage overflow pages), holding the writer ~20 s. Partial: settled history
+-- pays nothing. The query names the same literals, so the planner can prove the index applies.
+CREATE INDEX IF NOT EXISTS idx_session_admissions_started
+    ON session_admissions(owner_epoch) WHERE status = 'started';
+CREATE INDEX IF NOT EXISTS idx_session_admissions_steering
+    ON session_admissions(owner_epoch) WHERE status = 'terminal' AND outcome = 'steering';
 CREATE TABLE IF NOT EXISTS worker_executions (
     execution_id TEXT PRIMARY KEY,
     session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE RESTRICT,
@@ -295,6 +314,9 @@ CREATE TABLE IF NOT EXISTS worker_executions (
 -- inside the write transaction; without this each probe scanned the whole (only-growing) table.
 CREATE INDEX IF NOT EXISTS idx_worker_executions_session_status
     ON worker_executions(session_id, status);
+-- Restart recovery fences only live executions; terminal history (one per turn) stays out of it.
+CREATE INDEX IF NOT EXISTS idx_worker_executions_live
+    ON worker_executions(owner_epoch) WHERE status != 'terminal';
 CREATE TABLE IF NOT EXISTS worker_receipts (
     execution_id TEXT NOT NULL REFERENCES worker_executions(execution_id) ON DELETE RESTRICT,
     sequence INTEGER NOT NULL CHECK (sequence > 0),
@@ -307,6 +329,10 @@ CREATE TABLE IF NOT EXISTS state_meta (
     key TEXT PRIMARY KEY,
     value TEXT
 );
+CREATE INDEX IF NOT EXISTS idx_state_meta_local_policy_route ON state_meta(
+    (CASE WHEN json_valid(value) THEN json_extract(value, '$.entry.session_id') END),
+    (CASE WHEN json_valid(value) THEN json_extract(value, '$.route') END), key)
+    WHERE key GLOB '""" + POLICY_PREFIX + """*';
 
 CREATE TABLE IF NOT EXISTS gateway_routing (
     scope TEXT NOT NULL DEFAULT '',
@@ -410,8 +436,58 @@ CREATE TABLE IF NOT EXISTS async_delegations (
     -- async_delegations shapes depending on whether the delegation tool had
     -- ever run, breaking rebuild/replay pipelines that reconstruct state.db
     -- from the canonical schema (#94691).
-    origin_session_id TEXT NOT NULL DEFAULT ''
+    origin_session_id TEXT NOT NULL DEFAULT '',
+    -- Explicit parent-driven recovery of an interrupted single-task delegation.
+    resume_state TEXT NOT NULL DEFAULT 'none',
+    resume_attempts INTEGER NOT NULL DEFAULT 0,
+    resume_claim TEXT,
+    resume_claimed_at REAL,
+    -- One-shot boot notice claim; boot never reconstructs or respawns a child.
+    auto_resume_state TEXT NOT NULL DEFAULT 'none',
+    auto_resume_claim TEXT,
+    auto_resume_claimed_at REAL,
+    -- Durable automatic retry state and lineage budget.
+    retry_state TEXT NOT NULL DEFAULT 'none',
+    retry_reason TEXT,
+    retry_due_at REAL,
+    retry_notices INTEGER NOT NULL DEFAULT 0,
+    retry_claim TEXT,
+    retry_claimed_at REAL,
+    retry_root TEXT,
+    retry_attempt INTEGER NOT NULL DEFAULT 0,
+    retry_root_started_at REAL,
+    retry_replacement TEXT
 );
+
+CREATE TABLE IF NOT EXISTS async_delegation_child_recovery (
+    delegation_id TEXT NOT NULL,
+    task_index INTEGER NOT NULL,
+    claim TEXT NOT NULL,
+    claimed_at REAL NOT NULL,
+    replacement_delegation_id TEXT,
+    PRIMARY KEY (delegation_id, task_index)
+);
+
+CREATE INDEX IF NOT EXISTS idx_async_delegation_child_recovery_claim
+    ON async_delegation_child_recovery(delegation_id, claimed_at);
+
+CREATE TABLE IF NOT EXISTS async_delegation_events (
+    event_id TEXT PRIMARY KEY,
+    delegation_id TEXT NOT NULL,
+    event_kind TEXT NOT NULL,
+    event_json TEXT NOT NULL,
+    result_json TEXT,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    delivery_state TEXT NOT NULL DEFAULT 'pending',
+    delivery_attempts INTEGER NOT NULL DEFAULT 0,
+    delivered_at REAL,
+    delivery_claim TEXT,
+    delivery_claimed_at REAL
+);
+
+CREATE INDEX IF NOT EXISTS idx_async_delegation_events_delivery
+    ON async_delegation_events(delivery_state, updated_at);
 
 -- Durable subagent records (persistence.authority.subagents): what delegate_task(action='continue') rebuilds a
 -- child from after a restart or crash, and the worktree pin the startup sweep honours (``pinned``).
@@ -448,7 +524,7 @@ CREATE INDEX IF NOT EXISTS idx_session_model_usage_session ON session_model_usag
 CREATE INDEX IF NOT EXISTS idx_session_model_usage_model ON session_model_usage(model);
 CREATE INDEX IF NOT EXISTS idx_async_delegations_delivery
     ON async_delegations(delivery_state, completed_at);
-"""
+""" + SESSION_SIGNATURE_TABLE_SQL
 
 # Indexes on later-added columns must run AFTER _reconcile_columns(), or executescript fails on legacy DBs.
 # sessions_runtime_ledger_delete_guard: every delete path in this release retires a session's ledger rows
@@ -597,7 +673,7 @@ CREATE INDEX IF NOT EXISTS idx_sessions_effective_activity
 CREATE INDEX IF NOT EXISTS idx_sessions_local_created_started
     ON sessions(created_source, started_at DESC)
     WHERE source = 'local';
-"""
+""" + SESSION_SIGNATURE_TRIGGER_SQL
 
 
 # ── Deferred FTS rebuild bookkeeping (schema v23) ──

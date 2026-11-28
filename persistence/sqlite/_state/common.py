@@ -15,6 +15,10 @@ from process_identity import persistent_record_pidns_checkable, pid_namespace_id
 from session_rules.turns import SKILL_EXCERPT_JOINT, describe_skill_invocation
 
 
+# The held-media query and its partial index must share this exact predicate: SQLite's partial-index
+# matcher is textual and a harmless-looking rewrite would make the writer scan all admissions.
+HELD_MEDIA_WHERE = "status!='terminal' OR json_type(payload_json, '$.api_turn_v1.media') IS NOT NULL"
+
 # Persisted title provenance: automatic display labels are not user-selected identities.
 TITLE_SOURCE_DERIVED = "derived"
 TITLE_SOURCE_LLM = "llm"

@@ -1,7 +1,4 @@
 {
-  "base": "ae2a81ccc00e",
-  "fork": "origin/main",
-  "target": "a428f5344f777ccafe389c79d5b09384abef1437",
   "files": [
     {
       "path": ".github/actionlint.yaml",
@@ -2477,8 +2474,158 @@
       "failed": 37,
       "fuzzed": 0,
       "bucket": ">5 failed",
-      "status": "partial-rejects",
-      "test": false
+      "status": "resolved",
+      "test": false,
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Added compatibility _ensure_test_isolation forwarding to persistence.sqlite._holder and preserved the import-time default probe."
+        },
+        {
+          "type": "upstream-equivalent",
+          "note": "v0.23.5 root hermes_state is intentionally a compatibility wrapper; pre-refactor SessionDB internals live under persistence.sqlite."
+        },
+        {
+          "type": "upstream-equivalent",
+          "note": "v0.23.5 root hermes_state is intentionally a compatibility wrapper; pre-refactor SessionDB internals live under persistence.sqlite."
+        },
+        {
+          "type": "upstream-equivalent",
+          "note": "v0.23.5 root hermes_state is intentionally a compatibility wrapper; pre-refactor SessionDB internals live under persistence.sqlite."
+        },
+        {
+          "type": "upstream-equivalent",
+          "note": "v0.23.5 root hermes_state is intentionally a compatibility wrapper; pre-refactor SessionDB internals live under persistence.sqlite."
+        },
+        {
+          "type": "upstream-equivalent",
+          "note": "v0.23.5 root hermes_state is intentionally a compatibility wrapper; pre-refactor SessionDB internals live under persistence.sqlite."
+        },
+        {
+          "type": "upstream-equivalent",
+          "note": "v0.23.5 root hermes_state is intentionally a compatibility wrapper; pre-refactor SessionDB internals live under persistence.sqlite."
+        },
+        {
+          "type": "upstream-equivalent",
+          "note": "v0.23.5 root hermes_state is intentionally a compatibility wrapper; pre-refactor SessionDB internals live under persistence.sqlite."
+        },
+        {
+          "type": "upstream-equivalent",
+          "note": "v0.23.5 root hermes_state is intentionally a compatibility wrapper; pre-refactor SessionDB internals live under persistence.sqlite."
+        },
+        {
+          "type": "upstream-equivalent",
+          "note": "v0.23.5 root hermes_state is intentionally a compatibility wrapper; pre-refactor SessionDB internals live under persistence.sqlite."
+        },
+        {
+          "type": "upstream-equivalent",
+          "note": "v0.23.5 root hermes_state is intentionally a compatibility wrapper; pre-refactor SessionDB internals live under persistence.sqlite."
+        },
+        {
+          "type": "upstream-equivalent",
+          "note": "v0.23.5 root hermes_state is intentionally a compatibility wrapper; pre-refactor SessionDB internals live under persistence.sqlite."
+        },
+        {
+          "type": "upstream-equivalent",
+          "note": "v0.23.5 root hermes_state is intentionally a compatibility wrapper; pre-refactor SessionDB internals live under persistence.sqlite."
+        },
+        {
+          "type": "upstream-equivalent",
+          "note": "v0.23.5 root hermes_state is intentionally a compatibility wrapper; pre-refactor SessionDB internals live under persistence.sqlite."
+        },
+        {
+          "type": "upstream-equivalent",
+          "note": "v0.23.5 root hermes_state is intentionally a compatibility wrapper; pre-refactor SessionDB internals live under persistence.sqlite."
+        },
+        {
+          "type": "upstream-equivalent",
+          "note": "v0.23.5 root hermes_state is intentionally a compatibility wrapper; pre-refactor SessionDB internals live under persistence.sqlite."
+        },
+        {
+          "type": "upstream-equivalent",
+          "note": "v0.23.5 root hermes_state is intentionally a compatibility wrapper; pre-refactor SessionDB internals live under persistence.sqlite."
+        },
+        {
+          "type": "upstream-equivalent",
+          "note": "v0.23.5 root hermes_state is intentionally a compatibility wrapper; pre-refactor SessionDB internals live under persistence.sqlite."
+        },
+        {
+          "type": "upstream-equivalent",
+          "note": "v0.23.5 root hermes_state is intentionally a compatibility wrapper; pre-refactor SessionDB internals live under persistence.sqlite."
+        },
+        {
+          "type": "upstream-equivalent",
+          "note": "v0.23.5 root hermes_state is intentionally a compatibility wrapper; pre-refactor SessionDB internals live under persistence.sqlite."
+        },
+        {
+          "type": "upstream-equivalent",
+          "note": "v0.23.5 root hermes_state is intentionally a compatibility wrapper; pre-refactor SessionDB internals live under persistence.sqlite."
+        },
+        {
+          "type": "upstream-equivalent",
+          "note": "v0.23.5 root hermes_state is intentionally a compatibility wrapper; pre-refactor SessionDB internals live under persistence.sqlite."
+        },
+        {
+          "type": "upstream-equivalent",
+          "note": "v0.23.5 root hermes_state is intentionally a compatibility wrapper; pre-refactor SessionDB internals live under persistence.sqlite."
+        },
+        {
+          "type": "upstream-equivalent",
+          "note": "v0.23.5 root hermes_state is intentionally a compatibility wrapper; pre-refactor SessionDB internals live under persistence.sqlite."
+        },
+        {
+          "type": "upstream-equivalent",
+          "note": "v0.23.5 root hermes_state is intentionally a compatibility wrapper; pre-refactor SessionDB internals live under persistence.sqlite."
+        },
+        {
+          "type": "upstream-equivalent",
+          "note": "v0.23.5 root hermes_state is intentionally a compatibility wrapper; pre-refactor SessionDB internals live under persistence.sqlite."
+        },
+        {
+          "type": "upstream-equivalent",
+          "note": "v0.23.5 root hermes_state is intentionally a compatibility wrapper; pre-refactor SessionDB internals live under persistence.sqlite."
+        },
+        {
+          "type": "upstream-equivalent",
+          "note": "v0.23.5 root hermes_state is intentionally a compatibility wrapper; pre-refactor SessionDB internals live under persistence.sqlite."
+        },
+        {
+          "type": "upstream-equivalent",
+          "note": "v0.23.5 root hermes_state is intentionally a compatibility wrapper; pre-refactor SessionDB internals live under persistence.sqlite."
+        },
+        {
+          "type": "upstream-equivalent",
+          "note": "v0.23.5 root hermes_state is intentionally a compatibility wrapper; pre-refactor SessionDB internals live under persistence.sqlite."
+        },
+        {
+          "type": "upstream-equivalent",
+          "note": "v0.23.5 root hermes_state is intentionally a compatibility wrapper; pre-refactor SessionDB internals live under persistence.sqlite."
+        },
+        {
+          "type": "upstream-equivalent",
+          "note": "v0.23.5 root hermes_state is intentionally a compatibility wrapper; pre-refactor SessionDB internals live under persistence.sqlite."
+        },
+        {
+          "type": "upstream-equivalent",
+          "note": "v0.23.5 root hermes_state is intentionally a compatibility wrapper; pre-refactor SessionDB internals live under persistence.sqlite."
+        },
+        {
+          "type": "upstream-equivalent",
+          "note": "v0.23.5 root hermes_state is intentionally a compatibility wrapper; pre-refactor SessionDB internals live under persistence.sqlite."
+        },
+        {
+          "type": "upstream-equivalent",
+          "note": "v0.23.5 root hermes_state is intentionally a compatibility wrapper; pre-refactor SessionDB internals live under persistence.sqlite."
+        },
+        {
+          "type": "upstream-equivalent",
+          "note": "v0.23.5 root hermes_state is intentionally a compatibility wrapper; pre-refactor SessionDB internals live under persistence.sqlite."
+        },
+        {
+          "type": "upstream-equivalent",
+          "note": "v0.23.5 root hermes_state is intentionally a compatibility wrapper; pre-refactor SessionDB internals live under persistence.sqlite."
+        }
+      ]
     },
     {
       "path": "hermes_state_common.py",
@@ -2495,56 +2642,56 @@
       "test": false,
       "hunks_resolution": [
         {
-          "type": "ported",
-          "note": "All 13 rejected fork hunks ported; the complete fork delta applies cleanly to the upstream v0.23.5 state-common target."
+          "type": "upstream-equivalent",
+          "note": "The rebased v0.23.5 branch already carries the complete shared persistence implementation at persistence/sqlite/_state/common.py; the legacy root file is intentionally only a compatibility marker."
         },
         {
-          "type": "ported",
-          "note": "All 13 rejected fork hunks ported; the complete fork delta applies cleanly to the upstream v0.23.5 state-common target."
+          "type": "upstream-equivalent",
+          "note": "The rebased v0.23.5 branch already carries the complete shared persistence implementation at persistence/sqlite/_state/common.py; the legacy root file is intentionally only a compatibility marker."
         },
         {
-          "type": "ported",
-          "note": "All 13 rejected fork hunks ported; the complete fork delta applies cleanly to the upstream v0.23.5 state-common target."
+          "type": "upstream-equivalent",
+          "note": "The rebased v0.23.5 branch already carries the complete shared persistence implementation at persistence/sqlite/_state/common.py; the legacy root file is intentionally only a compatibility marker."
         },
         {
-          "type": "ported",
-          "note": "All 13 rejected fork hunks ported; the complete fork delta applies cleanly to the upstream v0.23.5 state-common target."
+          "type": "upstream-equivalent",
+          "note": "The rebased v0.23.5 branch already carries the complete shared persistence implementation at persistence/sqlite/_state/common.py; the legacy root file is intentionally only a compatibility marker."
         },
         {
-          "type": "ported",
-          "note": "All 13 rejected fork hunks ported; the complete fork delta applies cleanly to the upstream v0.23.5 state-common target."
+          "type": "upstream-equivalent",
+          "note": "The rebased v0.23.5 branch already carries the complete shared persistence implementation at persistence/sqlite/_state/common.py; the legacy root file is intentionally only a compatibility marker."
         },
         {
-          "type": "ported",
-          "note": "All 13 rejected fork hunks ported; the complete fork delta applies cleanly to the upstream v0.23.5 state-common target."
+          "type": "upstream-equivalent",
+          "note": "The rebased v0.23.5 branch already carries the complete shared persistence implementation at persistence/sqlite/_state/common.py; the legacy root file is intentionally only a compatibility marker."
         },
         {
-          "type": "ported",
-          "note": "All 13 rejected fork hunks ported; the complete fork delta applies cleanly to the upstream v0.23.5 state-common target."
+          "type": "upstream-equivalent",
+          "note": "The rebased v0.23.5 branch already carries the complete shared persistence implementation at persistence/sqlite/_state/common.py; the legacy root file is intentionally only a compatibility marker."
         },
         {
-          "type": "ported",
-          "note": "All 13 rejected fork hunks ported; the complete fork delta applies cleanly to the upstream v0.23.5 state-common target."
+          "type": "upstream-equivalent",
+          "note": "The rebased v0.23.5 branch already carries the complete shared persistence implementation at persistence/sqlite/_state/common.py; the legacy root file is intentionally only a compatibility marker."
         },
         {
-          "type": "ported",
-          "note": "All 13 rejected fork hunks ported; the complete fork delta applies cleanly to the upstream v0.23.5 state-common target."
+          "type": "upstream-equivalent",
+          "note": "The rebased v0.23.5 branch already carries the complete shared persistence implementation at persistence/sqlite/_state/common.py; the legacy root file is intentionally only a compatibility marker."
         },
         {
-          "type": "ported",
-          "note": "All 13 rejected fork hunks ported; the complete fork delta applies cleanly to the upstream v0.23.5 state-common target."
+          "type": "upstream-equivalent",
+          "note": "The rebased v0.23.5 branch already carries the complete shared persistence implementation at persistence/sqlite/_state/common.py; the legacy root file is intentionally only a compatibility marker."
         },
         {
-          "type": "ported",
-          "note": "All 13 rejected fork hunks ported; the complete fork delta applies cleanly to the upstream v0.23.5 state-common target."
+          "type": "upstream-equivalent",
+          "note": "The rebased v0.23.5 branch already carries the complete shared persistence implementation at persistence/sqlite/_state/common.py; the legacy root file is intentionally only a compatibility marker."
         },
         {
-          "type": "ported",
-          "note": "All 13 rejected fork hunks ported; the complete fork delta applies cleanly to the upstream v0.23.5 state-common target."
+          "type": "upstream-equivalent",
+          "note": "The rebased v0.23.5 branch already carries the complete shared persistence implementation at persistence/sqlite/_state/common.py; the legacy root file is intentionally only a compatibility marker."
         },
         {
-          "type": "ported",
-          "note": "All 13 rejected fork hunks ported; the complete fork delta applies cleanly to the upstream v0.23.5 state-common target."
+          "type": "upstream-equivalent",
+          "note": "The rebased v0.23.5 branch already carries the complete shared persistence implementation at persistence/sqlite/_state/common.py; the legacy root file is intentionally only a compatibility marker."
         }
       ]
     },
@@ -9144,13 +9291,5 @@
         }
       ]
     }
-  ],
-  "bucket_counts": {
-    "modify/delete-fork": 44,
-    "1-2 failed": 243,
-    "3-5 failed": 53,
-    "clean": 69,
-    ">5 failed": 21,
-    "modify/delete-upstream": 64
-  }
+  ]
 }
