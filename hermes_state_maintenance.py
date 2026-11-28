@@ -45,6 +45,45 @@ def _seconds_since(now: float, raw) -> Optional[float]:
         return None
 
 
+def cron_retention_days(sessions_cfg) -> Optional[int]:
+    """``sessions.cron_retention_days`` as whole days, or None (unset, malformed, non-finite or
+    negative: off). Never raises: a bad value must not skip the general prune with it."""
+    import math
+    value = sessions_cfg.get("cron_retention_days")
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        if not math.isfinite(value) or value < 0:
+            return None
+    except OverflowError:  # an int too large for a float
+        return None
+    return int(value)
+
+
+def _cron_fire_only_filter(_value) -> tuple[list[str], list]:
+    """A cron session holding only its own fire: an admission proves the cron owner fired it, every
+    admission is that owner's fire, and it holds at most one distinct user message (the fire's
+    prompt), counting archived rows and deduplicating compaction's copies by ``message_uid``. A person
+    who replied in it, branched into it or drove it through another principal leaves a second
+    admission or user message, and a legacy row with no admission proves nothing, so both are kept.
+    A fire with any child other than its own delegate subagents (a branch someone continued, of any
+    source) is kept too, so the cron pass never orphans a conversation that grew out of it.
+
+    The admission ledger is the proof that nobody talked in it: every input into a local session,
+    including a person's message to a read-only cron session (refused by ``gateway/session_cron.py``
+    ``execute`` with ``cron_session_read_only``), is admitted under the sender's principal first."""
+    from hermes_state_keys import CRON_PRINCIPAL_ID, CRON_REQUEST_PREFIX
+    fire = "a.principal_id = ? AND a.request_id GLOB ?"
+    return ([
+        "s.source = 'cron'",
+        f"EXISTS (SELECT 1 FROM session_admissions a WHERE a.target_session_id = s.id AND {fire})",
+        f"NOT EXISTS (SELECT 1 FROM session_admissions a WHERE a.target_session_id = s.id AND NOT ({fire}))",
+        "(SELECT COUNT(DISTINCT COALESCE(m.message_uid, m.id)) FROM messages m WHERE m.session_id = s.id"
+        " AND m.role = 'user') <= 1",
+        "NOT EXISTS (SELECT 1 FROM sessions c WHERE c.parent_session_id = s.id AND c.source != 'subagent')",
+    ], [CRON_PRINCIPAL_ID, CRON_REQUEST_PREFIX + '*', CRON_PRINCIPAL_ID, CRON_REQUEST_PREFIX + '*'])
+
+
 # Prune/archive filters in evaluation order: (kwarg, applies-when, builder -> (clauses, params)).
 # ``applies-when``: "notnone" (numeric/time bounds; 0 is a real bound) or "truthy" ("" = unset).
 _PRUNE_FILTERS = (
@@ -74,6 +113,7 @@ _PRUNE_FILTERS = (
     ("max_cost", "notnone", _one(_COST_SQL + " <= ?")),
     ("min_tool_calls", "notnone", _one("COALESCE(s.tool_call_count, 0) >= ?")),
     ("max_tool_calls", "notnone", _one("COALESCE(s.tool_call_count, 0) <= ?")),
+    ("cron_fire_only", "truthy", _cron_fire_only_filter),
 )
 _PRUNE_FILTER_NAMES = frozenset(name for name, _, _ in _PRUNE_FILTERS) | {"archived", "include_pinned", "lineage_tips_only"}
 
@@ -650,6 +690,7 @@ class SessionMaintenanceMixin:
         self, retention_days: int = 90, min_interval_hours: int = 24, vacuum: bool = True,
         sessions_dir: Optional[Path] = None, min_vacuum_interval_days: int = 30,
         min_vacuum_freelist_ratio: float = AUTO_VACUUM_MIN_FREELIST_RATIO,
+        cron_retention_days: Optional[int] = None,
     ) -> dict[str, Any]:
         """Idempotent startup auto-maintenance (never raises): prune inactive sessions, reap stale open
         state-owned rows, optional VACUUM.  Runs at most once per ``min_interval_hours``; VACUUM has its own
@@ -710,6 +751,14 @@ class SessionMaintenanceMixin:
                 older_than_days=retention_days, sessions_dir=sessions_dir, exclude_active_write_guards=True,
                 within_deletion_window=True)
             from hermes_state_prune_budget import prune_cancelled
+            if (cron_retention_days is not None and 0 <= cron_retention_days < retention_days
+                    and deletion_window_open() and not prune_cancelled()):
+                # Finished cron sessions nobody talked in age out on their own, shorter window
+                # (sessions.cron_retention_days), through the same deletion fence.
+                result["pruned_cron"] = cron_pruned = self.prune_sessions(
+                    older_than_days=cron_retention_days, sessions_dir=sessions_dir, exclude_active_write_guards=True,
+                    within_deletion_window=True, cron_fire_only=True)
+                result["pruned"] = pruned = pruned + cron_pruned
             if not deletion_window_open() or prune_cancelled():
                 # Each batch already committed. The throttle stays unspent so the next window resumes
                 # the backlog; the partial stamp makes a pass that ends at the window every night visible.

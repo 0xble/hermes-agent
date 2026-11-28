@@ -2360,8 +2360,8 @@ DEFAULT_CONFIG = {
         "auto_prune": False,
         # Inactive days of ended-session history to keep (= `hermes sessions prune`).
         "retention_days": 90,
-        # Auto-archive (soft-hide, never delete) sessions with no activity for auto_archive_days,
-        # once per min_interval_hours. Pinned sessions are exempt.
+        "cron_retention_days": None,  # shorter, for finished cron fires nobody talked in; None = retention_days
+        # Auto-archive (soft-hide, never delete) sessions idle auto_archive_days, once per min_interval_hours; pins exempt.
         "auto_archive": False,
         # Idle days before auto-archive hides a session (only when auto_archive is true).
         "auto_archive_days": 3,

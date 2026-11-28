@@ -19,6 +19,7 @@ def housekeeping_state_db_maintenance(launch: Optional[tuple[Path, Path]] = None
     gateway owns (``web_server_sessions``). *launch* carries the launch home's configured transcript
     dir (:func:`_launch_sessions_dir`) so its override still governs its own profile."""
     from gateway.run import _profile_sessions_dir
+    from hermes_state_maintenance import cron_retention_days
     from hermes_cli.config import load_config as _load_full_config
     from hermes_state_registry import acquire, release_or_close
     _sess_cfg = (_load_full_config().get("sessions") or {})
@@ -45,7 +46,8 @@ def housekeeping_state_db_maintenance(launch: Optional[tuple[Path, Path]] = None
                 min_interval_hours=int(_sess_cfg.get("min_interval_hours", 24)),
                 min_vacuum_interval_days=int(_sess_cfg.get("min_vacuum_interval_days", 30)),
                 vacuum=bool(_sess_cfg.get("vacuum_after_prune", True)),
-                sessions_dir=_profile_sessions_dir(launch))
+                sessions_dir=_profile_sessions_dir(launch),
+                cron_retention_days=cron_retention_days(_sess_cfg))
     finally:
         release_or_close(_adb)
 
