@@ -5246,39 +5246,19 @@ def _handle_no_backend(subcommand: str, *, wsl: bool, s6: bool) -> None:
 
 
 def _install_systemd_from_cli(args, *, force: bool, system: bool, run_as_user) -> None:
-    if is_wsl():
-        print_warning("WSL detected — systemd services may not survive WSL restarts.")
-        _print_info_lines(
-            "  Consider running in foreground instead: hermes gateway run",
-            "  Or use tmux/screen for persistence: tmux new -s hermes 'hermes gateway run'",
-        )
-        print()
-    # Honor --start-now/--start-on-login; else prompt on a TTY, default True headless.
-    non_interactive = not (hasattr(sys.stdin, "isatty") and sys.stdin.isatty())
-
-    def _flag(name: str, question: str) -> bool:
-        value = getattr(args, name, None)
-        if value is not None:
-            return value
-        return prompt_yes_no(question, True) if not non_interactive else True
-
-    start_now = _flag("start_now", "Start the gateway now after installing the service?")
-    start_on_login = _flag("start_on_login", "Start the gateway automatically on login/boot with systemd?")
-    systemd_install(
-        force=force, system=system, run_as_user=run_as_user,
-        enable_on_startup=start_on_login, non_interactive=non_interactive,
-        force_unit_path=getattr(args, "force_unit_path", False),
-    )
-    if start_now:
-        systemd_start(system=system)
+    from hermes_cli.gateway_install_cli import install_systemd
+    install_systemd(args, force=force, system=system, run_as_user=run_as_user)
 
 
 def _cmd_install(args):
     if is_managed():
         managed_error("install gateway service")
         return
-    from hermes_cli.gateway_setup_service import install_after_setup
-    if getattr(args, "if_missing", False) and not install_after_setup(args):
+    # Installing/bootstrapping the legacy service beside a live withdrawn generation job would
+    # start a second poller on the same bot token.
+    _refuse_forward_only_leftovers()
+    if getattr(args, "if_missing", False) and _is_service_installed():
+        print("✓ Gateway service already installed")
         return
     force = getattr(args, "force", False)
     # `--force` doubles as the reinstall flag here; a served profile's unit would only ever exit 78.

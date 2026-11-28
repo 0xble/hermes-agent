@@ -321,7 +321,9 @@ class TestDelegateTask(unittest.TestCase):
                 child_db = kwargs["session_db"]
                 self.assertIsInstance(child_db, Persistence)
                 self.assertIsNot(child_db, parent_db)
-                self.assertEqual((child_db.scope, child_db.scope.profile_dir), (parent_db.scope, profile_home.resolve()))
+                self.assertEqual(
+                    os.path.realpath(child_db.db_path), os.path.realpath(parent_db.db_path)
+                )
                 child_db.sessions.create(NewSession(session_id="child-in-profile", source="subagent"))
                 self.assertIsNotNone(parent_db.sessions.get("child-in-profile"))
             finally:

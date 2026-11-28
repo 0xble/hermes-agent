@@ -42,7 +42,7 @@ def _owner(home, monkeypatch):
     runner._adapter_for_source = lambda source: runner.adapters.get(source.platform)
     persistence = storage_handle(home)
     authority = SessionAuthority(runner, profile_id='owned', instance_id='owner', persistence=persistence,
-                                 epoch=persistence.runtime.begin_epoch(instance_id='owner'))
+                                 epoch=_begin_owned_runtime_epoch(db, instance_id='owner'))
     runner.session_authority = authority
     return store, authority, AuthorityConnection(authority, object(), {'user_id': 'human'})
 

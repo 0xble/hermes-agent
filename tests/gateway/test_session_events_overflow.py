@@ -31,6 +31,8 @@ async def test_overflowed_subscriber_is_detached_and_told_to_resume(tmp_path):
     from gateway.session_authority import LiveSession, SessionAuthority
     from gateway.session_contract import SessionRef
     from gateway.session_controls import AuthorityConnection
+    from hermes_state import SessionDB
+    from tests.fakes.runtime_owner import begin_runtime_epoch
     from tui_gateway.transport import FanoutTransport
 
     with storage_handle(tmp_path) as db:

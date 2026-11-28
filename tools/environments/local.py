@@ -961,6 +961,10 @@ def _make_run_env(env: dict) -> dict:
     if published:
         run_env.update(published)
         run_env.pop("WAYLAND_DISPLAY", None)  # X11 desktop; a leaked Wayland socket flips GTK/Chromium backends
+    from agent.incognito_private_dir import private_path_for_current_session
+    if private_path_for_current_session() is not None:
+        from hermes_constants import apply_scratch_tmp_env
+        apply_scratch_tmp_env(run_env)
     return run_env
 
 
@@ -1339,28 +1343,18 @@ class LocalEnvironment(BaseEnvironment):
                   stdin_data: str | None = None) -> subprocess.Popen:
         bash = _find_bash()
         run_env = _make_run_env(self.env)
-        handoff = getattr(self, "_secret_handoff", None)  # absent on bare test doubles (__new__)
-        session_id = getattr(self, "_session_id", "")
-        token = _secret_fd_token(session_id)
-        secret_fd, source_fd, restore_fd, secret_reader = -1, -1, -1, None
-        if handoff is not None and token in cmd_string:
-            # This session's secret exports ride the command's own env, never the snapshot file;
-            # the dump writes the new set to the pipe (``local_secret_handoff``, #62336). Names the
-            # wrapper save/restores (declared key holders, profile passthrough) take the run env's
-            # value, exactly as when the snapshot carried them, so a scrubbed key stays scrubbed.
-            if not login:
-                source_fd, restore_fd = handoff.open_source(
-                    self._shell_state_paths(), skip=self._snapshot_excluded_passthrough_names())
-                cmd_string = (cmd_string.replace(_secret_src_token(session_id), str(source_fd))
-                              .replace(_secret_restore_token(session_id), str(restore_fd)))
-            generation = handoff.new_generation()
-            secret_fd, secret_reader = handoff.start_reader(self._snapshot_write_path(login), generation)
-            cmd_string = cmd_string.replace(token, str(secret_fd)).replace(_secret_gen_token(session_id), generation)
-        # Login invocations (init_session's env snapshot) source the user's rc /
-        # custom init files so nvm/asdf/pyenv land on PATH in the snapshot; then the
-        # spawn env's dirs a resetting profile dropped are re-appended (#56634).
+        # Login invocations still load shell functions and custom init files. A login
+        # profile may reset PATH, so carry the selected toolchain separately through it.
         if login:
-            cmd_string = _append_dropped_path_entries(cmd_string, run_env.get("PATH", ""))
+            if not _IS_WINDOWS:
+                from agent.session_client_env import bound_client_env
+                if bound_client_env() is not None or 'PATH' in self.env:
+                    run_env['_HERMES_LOCAL_LAUNCH_PATH'] = run_env.get('PATH', '')
+                    cmd_string = ('export PATH="$_HERMES_LOCAL_LAUNCH_PATH"\n'
+                                  'unset _HERMES_LOCAL_LAUNCH_PATH\n' + cmd_string)
+                else:
+                    # Unbound shells keep login-selected precedence and regain dropped tools.
+                    cmd_string = _append_dropped_path_entries(cmd_string, run_env.get("PATH", ""))
             cmd_string = _prepend_shell_init(cmd_string, _resolve_shell_init_files())
         args = [bash, *(["-l"] if login else []), "-c", cmd_string]
         # Not spawn_owned: an awaited command needs no spawn-ledger entry; own_process_groups below hands
@@ -1486,11 +1480,14 @@ class LocalEnvironment(BaseEnvironment):
         import glob
         try:
             # Delegated children's per-task snapshots (``_task_snapshot_path``) and their temps.
-            stale = glob.glob(f"{self._snapshot_path}.tmp.*") + glob.glob(f"{self._snapshot_path[:-3]}-*.sh*")
+            stale = [] if _PROCESS_EXIT_CLEANUP.get() else (
+                glob.glob(f"{self._snapshot_path}.tmp.*")
+                + glob.glob(f"{self._snapshot_path[:-3]}-*.sh*")
+            )
         except Exception:
             stale = []
         for f in (self._snapshot_path, self._cwd_file, *stale):
             with contextlib.suppress(OSError):
                 os.unlink(f)
-        if (handoff := getattr(self, "_secret_handoff", None)) is not None:
-            handoff.forget()
+        from tools.environments.base import _forget_task_snapshots
+        _forget_task_snapshots(self._snapshot_path[:-3])

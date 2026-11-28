@@ -24,10 +24,11 @@ async def test_claim_pending_read_keeps_the_owner_loop_ticking(tmp_path, monkeyp
     from gateway.session_authority import LiveSession, SessionAuthority
     from gateway.session_contract import SessionRef
     from persistence.sqlite.authority.admissions import SQLiteAdmissionRepository
+    from tests.fakes.runtime_owner import begin_runtime_epoch
     db = storage_handle(tmp_path)
     seed_session(db, 's', 'cron')
     authority = SessionAuthority(SimpleNamespace(_draining=False, adapters={}), profile_id='p', instance_id='t',
-                                 persistence=db, epoch=db.runtime.begin_epoch(instance_id='t'))
+                                 persistence=db, epoch=begin_runtime_epoch(db, instance_id='t'))
     live = authority.sessions['s'] = LiveSession(SimpleNamespace(platform=None, user_id='u'), 'route')
     row, _ = db.admissions.admit(epoch=authority.epoch, principal_id='u', session_id='s',
                                  request_id='r1', payload={'text': 'x'})

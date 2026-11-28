@@ -211,8 +211,8 @@ def test_shutdown_mid_tool_kills_the_command_and_keeps_its_result(monkeypatch):
     deadline = time.monotonic() + 20.0
     sleeper = None
     while sleeper is None and time.monotonic() < deadline:
-        sleeper = next(iter(children_matching(
-            os.getpid(), lambda p: p.name() == "sleep" and "3518" in " ".join(p.cmdline()), recursive=True)), None)
+        sleeper = next(iter(children_matching((p for p in process_children(os.getpid())
+                        if process_name(p) == "sleep" and "3518" in " ".join(process_cmdline(p) or [])), None)), None)
         time.sleep(0.05)
     assert sleeper is not None, "test setup: foreground sleep never started"
 
@@ -259,8 +259,8 @@ def test_sigterm_grace_hard_exit_kills_a_sigterm_ignoring_command(monkeypatch):
     deadline = time.monotonic() + 20.0
     sleeper = None
     while sleeper is None and time.monotonic() < deadline:
-        sleeper = next(iter(children_matching(
-            os.getpid(), lambda p: p.name() == "sleep" and "3522" in " ".join(p.cmdline()), recursive=True)), None)
+        sleeper = next(iter(children_matching((p for p in process_children(os.getpid())
+                        if process_name(p) == "sleep" and "3522" in " ".join(process_cmdline(p) or [])), None)), None)
         time.sleep(0.05)
     assert sleeper is not None, "test setup: foreground sleep never started"
     exits: list = []

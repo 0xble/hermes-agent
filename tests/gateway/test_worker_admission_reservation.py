@@ -11,7 +11,8 @@ import pytest
 
 from tests.fixtures.storage_holder import raw_holder
 from tests.fixtures.storage_seed import seed_session
-from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
+from hermes_state_runtime import admit_session_input, claim_session_input, register_worker_execution, settle_session_input
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 
 def hello(process):
@@ -111,7 +112,8 @@ async def test_input_queued_behind_a_live_worker_is_released_then_runs_when_it_f
                              _adapter_for_source=lambda source: None)
     authority = SessionAuthority(runner, profile_id='p', instance_id='owner',
                                  epoch=db.runtime.begin_epoch(instance_id='owner'), persistence=db)
-    authority.sessions['owned'] = LiveSession(SimpleNamespace(platform=Platform.TELEGRAM, user_id='human'), 'route')
+    source = SessionSource(platform=Platform.TELEGRAM, chat_id='chat', user_id='human')
+    authority.sessions['owned'] = LiveSession(source, 'route')
     ran = []
 
     async def execute(authority, ref, row):

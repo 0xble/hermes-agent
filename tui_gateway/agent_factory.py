@@ -274,8 +274,12 @@ def _persist_live_session_runtime(session: dict | None) -> None:
     from persistence.conversation.sessions import ReplaceSessionConfig
     try:
         with _persistence_for(db) as persistence:
-            row = persistence.sessions.get(session_key)
-            model_config = _runtime_model_config(agent, row.model_config if row is not None else None)
+            row = db.get_session(session_key) or {}
+            model_config = _runtime_model_config(agent, _parse_model_config(row.get("model_config")))
+            if not getattr(agent, "_provider_fallback_active", False):
+                # The live route is the session's own (a pick, or the restored primary), not a fallback's.
+                from agent.fallback_session_route import clear_fallback_markers
+                clear_fallback_markers(model_config)
             if isinstance(composer_profile := session.get("composer_override_profile"), dict):
                 model_config["composer_override_profile"] = composer_profile
             elif "composer_override_profile" in session:
@@ -283,6 +287,8 @@ def _persist_live_session_runtime(session: dict | None) -> None:
             if (tier_override := session.get("create_service_tier_override")) is not None:
                 # agent.service_tier is None for explicit normal; without this the distinction is erased on every persist.
                 model_config["service_tier"] = tier_override or "normal"
+            if "model_pinned" in session:
+                model_config["model_pinned"] = bool(session["model_pinned"])
             model = str(model_config.get("model") or "").strip()
             persistence.sessions.replace_session_config(session_key, ReplaceSessionConfig(model_config, model or None))
     except Exception:

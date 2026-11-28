@@ -83,7 +83,8 @@ class TestDeleteSessionCompressionChain(_SessionsCompressionEndpoints):
         from gateway.session_authority import LiveSession, SessionAuthority
         from hermes_cli.web_server import app
         from hermes_constants import get_hermes_home
-        from persistence_assembly import open_persistence, profile_scope
+        from hermes_state import SessionDB
+        from tests.fakes.runtime_owner import begin_runtime_epoch
 
         db = open_persistence(profile_scope())
         try:

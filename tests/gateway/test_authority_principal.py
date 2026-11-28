@@ -6,8 +6,8 @@ from tests.gateway.fixtures.storage_handles import close_storage_handles, storag
 
 from gateway.session_authority import LiveSession, SessionAuthority
 from gateway.session_controls import AuthorityConnection
-from persistence_assembly import open_persistence, profile_scope
-from tests.fixtures.storage_seed import seed_session
+from hermes_state import SessionDB
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 
 @pytest.mark.asyncio

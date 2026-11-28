@@ -47,23 +47,27 @@ def api_settings(authority, ref):
 
 
 def check_api_turn(authority, ref, payload):
-    live = authority.sessions[ref.session_id]
-    if live.source.platform == Platform.API_SERVER:
+    live = authority.sessions.get(ref.session_id)
+    if live is None or live.source.platform == Platform.API_SERVER:
+        # Startup recovery and session reaping can race the off-loop binding restore. Reconcile
+        # the durable API receipt once more before treating the request as a missing session.
         restore_api_session(authority, ref.session_id)
+        live = authority.sessions.get(ref.session_id)
+    if live is None:
+        raise RuntimeStoreError('runtime_draining')
     adapter = authority.runner._adapter_for_source(live.source)
     if adapter is None or getattr(adapter, 'gateway_runner', None) is not authority.runner:
         raise AuthorityRefusal('runtime_draining')
     if 'api_turn_v1' in payload:
         data = payload['api_turn_v1']
-        # 'browser_control' is accepted and ignored: admissions persisted while the removed
-        # browser-extension control existed may carry it and must still recover.
         if (set(data) - {'history', 'settings', 'turn_author', 'media', 'run_owner_scope', 'browser_control',
                          'relay_metadata', 'resume_unanswered'}
                 or data.get('resume_unanswered', True) is not True
                 or not {'history', 'settings'} <= set(data)
                 or not isinstance(data.get('relay_metadata', {}), dict)
                 or (data['history'] is not None and not isinstance(data['history'], list))
-                or ('run_owner_scope' in data and not _valid_owner_scope(data['run_owner_scope']))):
+                or ('run_owner_scope' in data and not _valid_owner_scope(data['run_owner_scope']))
+                or ('browser_control' in data and not _valid_browser_control(data['browser_control']))):
             raise AuthorityRefusal('invalid_params')
         if set(data['settings']) - set(_SETTING_KEYS):
             raise AuthorityRefusal('invalid_params')
@@ -269,15 +273,13 @@ def _admit_api_payload(authority, adapter, sid, request_id, payload, settings, d
         return authority, SessionRef(authority.profile_id, sid), admission_row(row)
     ref = yield from bind_api_steps(authority, sid, hosted_dispatch=kwargs.get("room_dispatch"), declared_key=declared_key,
                                     caller_key=kwargs.get('gateway_session_key'), walked_from=kwargs.get('walked_from'))
-    check_api_turn(authority, ref, payload)
-    # In the admission's own off-loop transaction: one target per request id (an Idempotency-Key; a
-    # deleted session's tombstone still spends a client key), and the session's settings for its later
-    # payload-less (internal) turns, committed with the admitted turn rather than by the drain (N50).
-    target = ApiTargetClaim(settings=payload['api_turn_v1']['settings'], client_key=bool(kwargs.get('request_id')))
-    row, _created = yield lambda: store.admissions.admit(
-        epoch=authority.epoch, principal_id='api', session_id=sid, request_id=request_id, payload=payload,
-        gate=authority.gate_refusal(), api_target=target)
-    return authority, ref, admission_row(row)
+    yield partial(check_api_turn, authority, ref, payload)
+    row = yield partial(admit_session_input, authority.db, epoch=authority.epoch, principal_id='api',
+                        session_id=sid, request_id=request_id, payload=payload,
+                        _authorize_write=authority._admission_gate(partial(
+                            _admit_target, sid, request_id, payload['api_turn_v1']['settings'],
+                            client_key=bool(kwargs.get('request_id')))))
+    return authority, ref, row
 
 
 def owns_api_run(adapter, run_id, owner_scope):

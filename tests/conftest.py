@@ -363,6 +363,11 @@ def _hermetic_environment(tmp_path, tmp_path_factory, monkeypatch):
     (fake_hermes_home / "memories").mkdir()
     (fake_hermes_home / "skills").mkdir()
     monkeypatch.setenv("HERMES_HOME", str(fake_hermes_home))
+    # Incognito intervals live outside HERMES_HOME. Use a sibling sandbox even when a
+    # test selects tmp_path itself as its home and snapshots every file beneath it.
+    from agent import incognito_private_dir as _incognito_private_dir
+    private_root = tmp_path_factory.mktemp("incognito-private")
+    monkeypatch.setattr(_incognito_private_dir, "_configured_root", lambda: private_root)
     # Synthetic authority ids such as "owned" are relative profile homes in scope
     # readers. Keep their real initialization (including SOUL.md) inside this test,
     # rather than materializing those profiles in the checkout shared by workers.
@@ -594,9 +599,19 @@ def _neutralize_git_safe_directory_read(request, monkeypatch):
     monkeypatch.setattr(_subprocess_compat, "_user_safe_directories", lambda base_env: [], raising=False)
 
 
+@pytest.fixture
+def monkeypatch(_close_leaked_session_dbs, monkeypatch):
+    """Restore native patches before retiring the resources they may replace.
+
+    Pytest resolves the same-name dependency to its original fixture. Its
+    undo runs before this dependency, preserving the native MonkeyPatch API.
+    """
+    return monkeypatch
+
+
 @pytest.fixture(autouse=True)
-def _close_leaked_session_dbs():
-    """Close every store holder a test constructed but forgot to close.
+def _close_leaked_session_dbs(tmp_path):
+    """Close every SessionDB a test constructed but forgot to close.
 
     Root cause of OOM incident 20260816: ~40 files under tests/hermes_cli/
     built store handles directly and never called ``close()``. Each open
@@ -641,12 +656,7 @@ def _close_leaked_session_dbs():
     wait = getattr(sys.modules.get("agent.title_generator"), "wait_for_title_upgrades", None)
     if wait is not None:
         wait()
-    try:
-        from persistence.sqlite._state.guard import _test_instance_registry as registry
-    except Exception:
-        return
-    if not registry:
-        return
+    registry = getattr(sys.modules.get("hermes_state_guard"), "_test_instance_registry", ())
     for db in list(registry):
         if getattr(db, "_shared_registry_owned", False) and getattr(db, "_reference", None) is None:
             continue

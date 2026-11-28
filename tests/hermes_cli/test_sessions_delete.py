@@ -1,3 +1,4 @@
+from tests.fakes.runtime_owner import begin_runtime_epoch as _begin_owned_runtime_epoch
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -85,11 +86,11 @@ def test_sessions_delete_with_unfinished_turn_points_to_discard(tmp_path, monkey
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
     with open_persistence(profile_scope(home=tmp_path)) as store:
         seed_session(store, 's1', 'cli')
-        epoch = store.runtime.begin_epoch(instance_id='a')
+        epoch = _begin_owned_runtime_epoch(db, instance_id='a')
         store.admissions.admit(epoch=epoch, principal_id='p', session_id='s1', request_id='r', payload={'text': 'x'})
         if status == 'unknown':
             store.admissions.claim(epoch=epoch, session_id='s1')
-            store.admissions.recover(epoch=store.runtime.begin_epoch(instance_id='b'))
+            store.admissions.recover(epoch=_begin_owned_runtime_epoch(db, instance_id='b'))
     monkeypatch.setattr(sys, 'argv', ['hermes', 'sessions', 'delete', 's1', '--yes'])
     with pytest.raises(SystemExit) as exited:
         main_mod.main()

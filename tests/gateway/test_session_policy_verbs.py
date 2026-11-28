@@ -22,6 +22,10 @@ def _owner(tmp_path, monkeypatch, handle):
     from gateway.session_authority import SessionAuthority
     from gateway.session_controls import AuthorityConnection
     from gateway.session_local import create_local_session
+    import hermes_state_runtime as rt
+
+    # The symbolic profile resolves relative to cwd; keep its home out of the checkout.
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(run, '_load_gateway_config', lambda *a: {})
     store = SessionStore(tmp_path / 'sessions', GatewayConfig())
     db = store.persistence
@@ -30,8 +34,8 @@ def _owner(tmp_path, monkeypatch, handle):
                              _set_session_reasoning_override=lambda route, value: None,
                              _handle_message=handle, _resolve_session_agent_runtime=lambda **k: ('frozen', {}))
     runner._adapter_for_source = lambda source: runner.adapters.get(source.platform)
-    authority = SessionAuthority(runner, profile_id='owned', instance_id='owner', persistence=storage_handle(db.scope.profile_dir),
-                                 epoch=db.runtime.begin_epoch(instance_id='owner'))
+    authority = SessionAuthority(runner, profile_id='owned', instance_id='owner', db=db,
+                                 epoch=_begin_owned_runtime_epoch(db, instance_id='owner'))
     owner = AuthorityConnection(authority, object(), {'user_id': 'human'})
     start = tmp_path / 'project-a'
     start.mkdir()

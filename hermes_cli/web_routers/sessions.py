@@ -122,9 +122,13 @@ def _prune_sessions(body: SessionPrune):
         from session_retention import after_sessions_removed
 
         sessions_dir = profile_home / "sessions"
-        outcome = store.maintenance.prune_sessions(
-            effective_older_than, source, criteria=criteria, exclude_active_write_guards=True,
-            media_root=_media_root())
+        from hermes_state_prune_pacing import DeletionWindowClosedError, PruneInProgressError
+        try:
+            outcome = store.maintenance.prune_sessions(
+                effective_older_than, source, criteria=criteria, exclude_active_write_guards=True,
+                within_deletion_window=not body.now, media_root=_media_root())
+        except (DeletionWindowClosedError, PruneInProgressError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         after_sessions_removed(store, store.scope.profile_dir, outcome.deleted_ids, reason="prune",
                                sessions_dir=sessions_dir if sessions_dir.exists() else None)
         return {"ok": True, "removed": outcome.count, "skipped_open": skipped_open}

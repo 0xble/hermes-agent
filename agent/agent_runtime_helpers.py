@@ -33,7 +33,7 @@ from agent.credential_pool import (
     credential_pool_matches_provider,
 )
 from agent.error_classifier import FailoverReason
-from agent.credential_pool_model_cooldowns import record_plan_window, usage_allowance_spent
+from agent.shared_primary_cooldown_runtime import _adopt_shared_primary_cooldown
 from agent.retry_utils import parse_retry_after_seconds, reset_delay_from_message
 from agent.agent_runtime_helpers_placeholders import _INTERRUPTED_PLACEHOLDER
 from agent.primary_runtime_snapshot import _build_primary_runtime_snapshot
@@ -1067,20 +1067,24 @@ def restore_primary_runtime(agent) -> bool:
         fallback_route = (getattr(agent, "model", ""), getattr(agent, "provider", ""))
     previous_model, previous_provider = (str(v or "unknown") for v in fallback_route)
     provider_fallback_active = bool(getattr(agent, "_provider_fallback_active", False))
+    from agent.shared_primary_probe_runtime import claim_primary_probe, probe_claim_allows_primary, release_primary_probe
+    probe_outcome = claim_primary_probe(agent, shared_state)
+    if not probe_claim_allows_primary(probe_outcome):
+        return False
+    probe_token = getattr(agent, "_shared_primary_probe_token", None)
     try:
         from agent.route_binding import reinstall_primary_runtime
         reinstall_primary_runtime(
             agent, rt, primary_provider, primary_model, _matches_primary, _load_primary_pool, prefetched_pool, prefetched,
         )
         logger.info("Primary runtime restored for new turn: %s (%s)", agent.model, agent.provider)
-        agent._provider_fallback_active = False
-        agent._provider_fallback_route = None
-        if provider_fallback_active:
-            from agent.fallback_notice import announce_primary_restored
-            announce_primary_restored(agent, previous_model, previous_provider)
+        from agent.fallback_notice import finish_fallback_restore
+        finish_fallback_restore(agent, provider_fallback_active, held_shared_record,
+                                previous_model, previous_provider)
         return True
     except Exception as e:
-        logger.warning("Failed to restore primary runtime: %s", e)
+        release_primary_probe(agent, probe_token)
+        logger.warning("Failed to restore primary runtime: %s", e, exc_info=True)
         return False
 
 

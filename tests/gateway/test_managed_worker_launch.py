@@ -13,8 +13,23 @@ import time
 import pytest
 
 from tests.gateway.fixtures.local_recovery_probe import daemon, rpc, websocket
-from tests.process_scan import children_matching
-from tests.waiting import async_wait_until
+from tests.waiting import async_wait_until, process_alive
+
+
+@pytest.mark.parametrize('error_name', ['NoSuchProcess', 'ZombieProcess'])
+def test_background_pid_probe_tolerates_reap(monkeypatch, error_name):
+    """The same check/status probe used by background teardown must accept a mid-read reap."""
+    import psutil
+    status = []
+
+    def reaped(process):
+        status.append(process.pid)
+        raise getattr(psutil, error_name)(process.pid)
+
+    monkeypatch.setattr(psutil, 'pid_exists', lambda pid: True)
+    monkeypatch.setattr(psutil.Process, 'status', reaped)
+    assert process_alive(os.getpid()) is False
+    assert status == [os.getpid()]
 
 
 class Model(BaseHTTPRequestHandler):

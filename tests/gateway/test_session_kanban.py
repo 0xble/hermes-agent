@@ -8,11 +8,12 @@ import pytest
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 
 
-def test_claim_freezes_task_policy_and_rejects_forgery(tmp_path, monkeypatch):
+def _claimed_card(tmp_path, monkeypatch, **task_fields):
+    """A claimed card on board ``owned`` assigned to the default profile, its workspace, and the
+    owner connection and params ``build_kanban_policy`` takes."""
     from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_db_connect import connect
     from gateway.session_contract import SessionActor
-    from persistence.core.errors import AuthorityRefusal
     monkeypatch.setenv('HERMES_KANBAN_HOME', str(tmp_path))
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
     monkeypatch.setenv('HOME', str(tmp_path / 'home'))

@@ -24,9 +24,10 @@ class Owner:
         from gateway.session_authority import LiveSession, SessionAuthority
         from gateway.session_contract import SessionRef
         from gateway.session_controls import AuthorityConnection
-        from persistence_assembly import open_persistence, profile_scope
-        from tests.fixtures.storage_seed import seed_session
+        from hermes_state import SessionDB
+        from tests.fakes.runtime_owner import begin_runtime_epoch
         self.loop, self.events, self.running = asyncio.get_running_loop(), asyncio.Queue(), threading.Event()
+        self.blocked, self.reattached = threading.Event(), threading.Event()
         self.pause, self.gaps, self.turns, self.ref = pause, [], [], SessionRef("owned", "s")
         self.running.set()
         self.store = open_persistence(profile_scope(home=db_path.parent))

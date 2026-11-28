@@ -106,7 +106,8 @@ class _SourceTask:
         from gateway import hosted_room_driver as tasks
         from gateway.hosted_rooms import local_authority_gateway_id
         from gateway.hosted_room_attachments import HostedRoomAttachmentStore
-        from persistence_assembly import open_persistence, profile_scope
+        from hermes_state import SessionDB
+        from tests.fakes.runtime_owner import begin_runtime_epoch
         import gateway.run
         monkeypatch.setenv('HERMES_HOME', str(tmp_path))
         self.homes = {'other': str(tmp_path / 'profiles' / 'other')}

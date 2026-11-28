@@ -43,7 +43,7 @@ def repo(tmp_path):
 def _ledgered_store(home):
     home.mkdir(parents=True, exist_ok=True)
     with open_persistence(profile_scope(home=home)) as db:
-        epoch = db.runtime.begin_epoch(instance_id="owner")
+        epoch = _begin_owned_runtime_epoch(db, instance_id="owner")
         seed_session(db, "s", "cli")
         db.admissions.admit(epoch=epoch, principal_id="p", session_id="s", request_id="r", payload={"text": "x"})
 

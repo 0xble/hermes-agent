@@ -85,6 +85,22 @@ def test_long_home_fallback_server_starts_and_answers(tmp_path: Path, monkeypatc
     assert _run(scenario()) == {"pid": 1}
 
 
+def test_long_home_fallback_server_starts_and_answers(tmp_path: Path, monkeypatch):
+    monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+    home = tmp_path / ("x" * 120) / ".hermes"
+    home.mkdir(parents=True)
+
+    async def scenario():
+        server = GatewayControlServer(home, verb_handlers={"identify": lambda: {"pid": 1}})
+        assert await server.start()
+        try:
+            return await asyncio.to_thread(query_gateway_control, home, "identify")
+        finally:
+            await server.stop()
+
+    assert _run(scenario()) == {"pid": 1}
+
+
 def test_client_resolution_prefers_direct_then_pointer(home: Path, tmp_path: Path):
     assert resolve_client_socket_path(home) is None
     # pointer file to an existing socket-ish file
@@ -375,8 +391,9 @@ def test_home_refusing_sockets_listens_on_private_fallback_both_clients_reach(sh
         assert await server.start()
         try:
             pointer = home / "gateway.sock.path"
-            target = Path(pointer.read_text(encoding="utf-8-sig"))
-            assert server._bind_path == target and target.name == "control.sock"
+            target = Path(pointer.read_text(encoding="utf-8"))
+            assert server._bind_path == target
+            assert target.name.startswith("hermes-gw-") and target.suffix == ".sock"
             assert stat.S_IMODE(pointer.lstat().st_mode) == 0o600
             assert stat.S_IMODE(target.parent.lstat().st_mode) == 0o700
             loop = asyncio.get_running_loop()

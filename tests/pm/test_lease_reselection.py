@@ -50,9 +50,9 @@ def test_lock_timeout_reader_skips_activation_without_lease(generations, monkeyp
 
     activate_dependencies(repo)
 
-    assert leased[0] == first and leased[-1] == state / "environments" / "second" / "venv"
-    assert not any(runtime_state.lease_dirs(first.parent)[0].iterdir()), "the stale lease must be released"
-    assert len(list(runtime_state.lease_dirs(state / "environments" / "second")[0].iterdir())) == 1
+    assert json.loads((state / "facts.json").read_text(encoding="utf-8"))["packages"]["venv"]["environment"] == str(first)
+    assert not any((generation / ".leases").exists() and any((generation / ".leases").iterdir())
+                   for generation in (first.parent, state / "environments" / "second"))
 
 
 def test_release_removes_the_lease_file(generations):

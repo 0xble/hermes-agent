@@ -263,7 +263,11 @@ class StatusOutputMixin:
         self._pending_fallback_notice = None
         from agent.fallback_notice import announce_fallback_switch
         for item in notice if isinstance(notice, list) else [notice]:
-            announce_fallback_switch(self, item)
+            try:
+                self._emit_diagnostic_status(ContextNotice(item))
+            except Exception:
+                # One surface failure must not hide later switches from the same chain.
+                continue
 
     def _flush_status_buffer(self) -> None:
         """Emit buffered retry messages — call on terminal failure so the user sees what was tried."""

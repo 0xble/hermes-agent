@@ -1996,27 +1996,43 @@ export interface BotRelayReplyParams {
   error?: string | null
   reason?: string | null
 }
-/** ``profile`` is the SENDER bot; it routes the call to that profile's connection. */
-export interface BotDeliveryListParams {
-  profile?: string | null
+export interface BrowserControllerRegisterParams {
+  session_id: string
+  controller_id: string
+  browser_profile_id: string
+  capabilities?: string[] | null
+  protocol_version?: unknown | null
+  principal_id?: string | null
 }
-export interface BotDeliveryListResult {
-  sender: string
-  deliveries: BotDeliveryRow[]
+export interface BrowserControllerRegisterResult {
+  scope: ControllerScope
 }
-/** ``tools/bot_delivery_status.py::list_sender_deliveries``. ``since`` is the receipt's last write (epoch seconds); ``waiting_on`` is set for ``waiting_on_you``, ``reason`` (+ ``error``) for ``failed`` — ``unknown_outcome`` means the target may have acted: never resend it. */
-export interface BotDeliveryRow {
-  delivery_id: string
-  target: string
-  target_handle: string
-  state: BotDeliveryState
-  since: number
-  preview: string
-  waiting_on?: string | null
-  reason?: string | null
-  error?: string | null
+export interface ControllerScope {
+  principal_id: string
+  profile_id: string
+  session_id: string
+  controller_id: string
+  browser_profile_id: string
+  transport_family: string
+  capabilities: string[]
 }
-export type BotDeliveryState = 'queued' | 'claimed' | 'working' | 'waiting_on_you' | 'failed'
+export interface BrowserControllerResultParams {
+  session_id: string
+  command_id: string
+  ok?: unknown | null
+  result?: unknown | null
+  error?: unknown | null
+}
+export interface BrowserControllerResultResult {
+  accepted: boolean
+}
+/** Every controller call names the session the controller is attached to. */
+export interface BrowserControllerParams {
+  session_id: string
+}
+export interface BrowserControllerDetachResult {
+  detached?: boolean
+}
 export interface I18nLanguagesResult {
   languages: LanguageOption[]
 }

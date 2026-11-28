@@ -124,7 +124,8 @@ def test_worker_store_persists_and_restores_the_tools_prefix_pin(tmp_path):
     from types import SimpleNamespace
     from persistence_assembly import open_persistence, profile_scope
     from tests.fixtures.storage_read import session_row
-    from tests.fixtures.storage_seed import seed_session
+    from hermes_state_runtime import mutate_worker_execution, register_worker_execution
+    from tests.fakes.runtime_owner import begin_runtime_epoch
     from tools.mcp_tool_agent import persist_agent_tool_names
     db = open_persistence(profile_scope(home=tmp_path))
     try:

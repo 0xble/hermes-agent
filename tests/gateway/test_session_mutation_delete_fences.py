@@ -15,7 +15,7 @@ async def test_delete_cannot_remove_a_live_delegate_without_a_claim(tmp_path):
     with open_persistence(profile_scope(home=tmp_path)) as db:
         seed_session(db, 's', 'test')
         seed_session(db, 'child', 'test', parent_session_id='s', model_config={'_delegate_from': 's'})
-        epoch = db.runtime.begin_epoch(instance_id='owner')
+        epoch = _begin_owned_runtime_epoch(db, instance_id='owner')
         authority = SessionAuthority(SimpleNamespace(_draining=False), profile_id='owned', instance_id='owner', epoch=epoch, persistence=storage_handle(tmp_path))
         authority.sessions['s'] = LiveSession(None, 'route')
         authority.sessions['child'] = LiveSession(None, 'child-route')

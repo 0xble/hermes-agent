@@ -104,8 +104,8 @@ def test_fresh_process_resume_restores_identical_full_prompt_without_callback(tm
         from agent.system_prompt import build_system_prompt, invalidate_system_prompt
         from hermes_cli import plugins
         from hermes_cli.plugins import PluginContext, PluginManager, PluginManifest
-        from persistence.conversation.sessions import NewSession
-        from persistence_assembly import open_persistence, profile_scope
+        from tests.plugin_helpers import mark_plugin_discovery_complete
+        from hermes_state import SessionDB
         from run_agent import AIAgent
 
         db = open_persistence(profile_scope(home=Path(os.environ["TEST_DB"]).parent))

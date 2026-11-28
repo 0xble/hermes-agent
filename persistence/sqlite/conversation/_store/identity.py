@@ -2,11 +2,48 @@
 
 
 from __future__ import annotations
+import hashlib
 import json
-from typing import Any, Mapping, MutableMapping, Optional
-from session_rules.turns import ABSORBED_MESSAGE_UIDS, MESSAGE_UID, TOOL_CALL_UIDS, uid_list, coalesce_tool_call_id
-from persistence.sqlite._state.common import _json_or
+import sqlite3
+from typing import Any, Mapping, MutableMapping, Optional, Sequence, TypeVar
+from session_rules.turns import ABSORBED_MESSAGE_UIDS, MESSAGE_UID, TOOL_CALL_UIDS, uid_list, coalesce_tool_call_id, stamp_message_uid
+from persistence.sqlite._state.common import _json_or, _placeholders
 from persistence.sqlite.conversation._store.rules import TOOL_CALL_UID
+
+_MessageRow = TypeVar("_MessageRow", dict[str, Any], sqlite3.Row)
+
+
+def _compaction_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    for message in messages:
+        stamp_message_uid(message)
+    return _newest_message_uid_rows(messages)
+
+
+def _newest_message_uid_rows(rows: Sequence[_MessageRow]) -> list[_MessageRow]:
+    seen: set[str] = set()
+    kept = []
+    for row in reversed(rows):
+        uid = row[MESSAGE_UID] if MESSAGE_UID in row.keys() else None
+        if isinstance(uid, str) and uid:
+            if uid in seen:
+                continue
+            seen.add(uid)
+        kept.append(row)
+    return kept[::-1]
+
+
+def _carried_tail_slots(conn: sqlite3.Connection, tail_ids: list[int], messages: list[dict[str, Any]], tail_count: int) -> int:
+    if not tail_ids or tail_count <= 0:
+        return 0
+    uids = {row[0] for row in conn.execute(f"SELECT message_uid FROM messages WHERE id IN ({_placeholders(tail_ids)})", tail_ids) if row[0]}
+    return sum(1 for message in messages[-tail_count:] if isinstance(message.get(MESSAGE_UID), str) and message[MESSAGE_UID] in uids)
+
+
+def _unrepresented_tail_rows(conn: sqlite3.Connection, tail_ids: list[int], session_id: Optional[str] = None) -> list[sqlite3.Row]:
+    rows = conn.execute(f"SELECT id, session_id, message_uid, tool_calls FROM messages WHERE id IN ({_placeholders(tail_ids)}) ORDER BY id", tail_ids).fetchall()
+    targets = {session_id or row["session_id"] for row in rows}
+    represented = {(row["session_id"], row[MESSAGE_UID]) for row in conn.execute(f"SELECT session_id, message_uid FROM messages WHERE session_id IN ({_placeholders(targets)}) AND active = 1", tuple(targets)).fetchall()} if targets else set()
+    return [row for row in _newest_message_uid_rows(rows) if not row[MESSAGE_UID] or (session_id or row["session_id"], row[MESSAGE_UID]) not in represented]
 
 
 def _live_or_column(msg: Mapping[str, Any], live_key: str, column: str) -> Any:
