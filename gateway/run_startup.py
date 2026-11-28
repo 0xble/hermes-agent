@@ -52,20 +52,20 @@ if TYPE_CHECKING:
 
 # Log-record parity with the origin module.
 logger = logging.getLogger("gateway.run")
-# What adapters' ``get_chat_info`` reports for a chat every member reads (a handoff home that is no DM).
-_HANDOFF_SHARED_CHAT_TYPES = frozenset({"group", "channel", "forum", "room", "supergroup", "thread"})
+# Long turns release opening admission after this window, without releasing session ownership.
+_STARTUP_RESUME_CONCURRENCY = 4
+_STARTUP_RESUME_OPENING_S = 15.0
 
 
-def recover_left_core_in(home: Path, *, hydrate_secrets: bool = True) -> list[str]:
+def recover_left_core_in(home: Path, *, hydrate_secrets: bool = True) -> bool:
     """Install the catalog plugin of every feature that left core (Home Assistant) *home* uses, and every
     catalog platform plugin whose credentials *home* has (:mod:`hermes_cli.catalog_platforms`), in *home*'s
     runtime scope (its config, secrets and allow_lazy_installs); once per process per home and settings
-    fingerprint. Returns the installed plugin names. Blocking: call it off the event loop."""
+    fingerprint. Returns whether a plugin was installed. Blocking: call it off the event loop."""
     from gateway.run import _profile_runtime_scope
-    from hermes_cli.catalog_platforms import recover_in
-    from hermes_cli.left_core_migration import defer_startup_notice, recover_at_startup
+    from hermes_cli.left_core_migration import recover_at_startup
     with _profile_runtime_scope(Path(home), hydrate_secrets=hydrate_secrets):
-        return recover_at_startup(gateway_start=True) + recover_in(Path(home), report=defer_startup_notice)
+        return bool(recover_at_startup(gateway_start=True))
 
 
 def recover_left_core_at_gateway_start() -> bool:
@@ -74,36 +74,17 @@ def recover_left_core_at_gateway_start() -> bool:
     secondary). Every secondary runs :func:`recover_left_core_in` before its plugins are discovered,
     so a platform plugin it gets starts its adapter in the same gateway start. True when a plugin
     that ships a gateway platform was installed: platform config loaded before it lacks the platform."""
-    from hermes_cli.left_core_migration import LEFT_CORE, gateway_start_lock_budget
     from hermes_constants import get_default_hermes_root, get_hermes_home
-    # The launch home too runs in its own scope: a multiplexing config load already armed fail-closed
-    # secret reads, so an unscoped install read of its own .env raised. Its sources were hydrated at boot.
-    launch = Path(get_hermes_home())
-    with gateway_start_lock_budget():  # another installer holds the start back at most this long, in all
-        installed = recover_left_core_in(launch, hydrate_secrets=False)
-        root = Path(get_default_hermes_root())
-        if root.resolve() != launch.resolve():
-            installed += recover_left_core_in(root)
-    moved = {feature.plugin for feature in LEFT_CORE if not feature.platform}
-    return any(name not in moved for name in installed)  # every catalog platform install ships one
+    launch_home = Path(get_hermes_home())
+    installed = recover_left_core_in(launch_home)
+    root = Path(get_default_hermes_root())
+    if root.resolve() != launch_home.resolve():
+        installed = recover_left_core_in(root) or installed
+    return installed
+from gateway.run_startup_secrets import _own_policy_envs
 
 
-
-def _own_policy_envs(platform) -> Optional[tuple]:
-    """``(dm_policy_env, group_policy_env, allow_all_env)`` for a platform that declares
-    ``own_policy_env``, else None. The live entry wins; a bundled platform whose entry is absent
-    (plugin disabled, safe mode) or lacks the field (a user plugin overriding it) falls back to the
-    names its ``gateway_env.AUTHZ`` declares, so the startup refusal never weakens."""
-    from gateway.platform_env import authz_field
-    from gateway.platform_registry import platform_registry
-    entry = platform_registry.get(platform.value)
-    own = authz_field(platform.value, "own_policy_env", entry)
-    if not own:
-        return None
-    return (*own, authz_field(platform.value, "allow_all_env", entry))
-
-
-class GatewayStartupMixin:
+class GatewayStartupMixin(GatewayStartupHandoffMixin, GatewayStartupSecretsMixin, RestartRecoveryMixin, RuntimeDeliveryRecoveryMixin):
     """Startup sequence, resume/restore and handoff methods for GatewayRunner."""
 
     @staticmethod
@@ -1459,9 +1440,11 @@ class GatewayStartupMixin:
                 )
                 _multiplex_skipped_platforms.append(platform)
                 continue
+            from gateway import zero_cut_standby as zcs
+            if platform is Platform.TELEGRAM and zcs.defer_platform(self, platform, platform_config):
+                continue
             enabled_platform_count += 1
-            build_print = await asyncio.to_thread(self._primary_build_print, platform, platform_config)
-            adapter = await self._prepare_primary_adapter(platform, platform_config, build_print)
+            adapter = self._create_adapter(platform, platform_config)
             if adapter:
                 _pending_connects.append((platform, platform_config, adapter))
         return False, enabled_platform_count, _multiplex_skipped_platforms, _pending_connects
@@ -1902,6 +1885,10 @@ class GatewayStartupMixin:
 
     def _start_spawn_background_watchers(self) -> None:
         """Spawn the long-lived supervised background watchers."""
+        from gateway.zero_cut_standby import is_standby
+        if is_standby():
+            self._spawn_reconnect_watcher()
+            return
         for method in self._PRE_RECONNECT_WATCHERS:
             self._spawn_supervised(getattr(self, method), method[1:])
         if self._failed_platforms:
@@ -1930,6 +1917,7 @@ class GatewayStartupMixin:
         except Exception:
             logger.debug("scale-to-zero: arm check failed at startup", exc_info=True)
         self._start_status_report_watcher()
+        self._start_zero_cut_busy_watcher()
         # Drain-control watcher: reconciles new-turn acceptance with the dashboard's ``.drain_request.json``
         # marker (prior-instantiation markers are ignored via epoch).
         self._spawn_supervised(self._drain_control_watcher, "drain_control_watcher")
@@ -1966,15 +1954,29 @@ class GatewayStartupMixin:
 
     async def start(self) -> bool:
         """Start the gateway and all configured platform adapters."""
+        startup_succeeded = False
         try:
-            return await self._start_impl()
+            from gateway.run_client_owned import start_runner_for_owner
+            result = await start_runner_for_owner(self)
+            startup_succeeded = bool(result and getattr(self, "_running", False))
+            return result
+        except Exception:
+            self._suppress_clean_shutdown_receipt = True
+            try:
+                await self.stop()
+            except Exception:
+                logger.exception("Gateway cleanup failed after startup error")
+            raise
         finally:
+            mcp_ready = getattr(self, "_mcp_discovery_ready", None)
+            if isinstance(mcp_ready, asyncio.Event) and not startup_succeeded:
+                mcp_ready.set()
             # Every startup path (early aborts included) ends here: bound startup on the latest
             # diagnostic snapshot once, instead of flushing at each return.
             await self._start_flush_runtime_status()
 
     async def _start_impl(self) -> bool:
-        logger.info("Starting Hermes Gateway...")
+        self._suppress_clean_shutdown_receipt = True
         await self._note_boot_platform_signature()  # before boot builds adapters from the config it read
         self._start_install_faulthandler()
         await self._start_log_startup_environment()
@@ -1982,12 +1984,21 @@ class GatewayStartupMixin:
             return True
         if self._start_check_access_policy():
             return True
+        await asyncio.to_thread(self._start_register_plugins_relay_hooks)
+        self._start_relay_provision_retry()
+        with _log_suppressed(logging.WARNING, "plugin re-wire subscription failed", exc_info=True):
+            from hermes_cli.plugins import get_plugin_manager
+            self._subscribe_plugin_rewire(get_plugin_manager())
+        self.hooks.discover_and_load()
+        await self._run_free_tier_bootstrap()
+        self._mcp_discovery_ready = asyncio.Event()
         await self._start_recover_previous_run()
         # Serialize startup restore against inbound: adapters receive as soon as they connect, so inbound
         # queues until every synthetic resume turn has finished.
         self._startup_restore_in_progress = True
         self._startup_restore_queue = []
         self._startup_restore_tasks = []
+        self._start_mcp_discovery()
         # Fresh boot: the gate opens while the turn machinery is still cold (skeleton prompts). Warm NOW
         # to overlap the connects; _finish_startup_restore awaits it (bounded).
         self._start_startup_warmup()

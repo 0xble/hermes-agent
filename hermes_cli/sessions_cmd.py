@@ -758,6 +758,18 @@ def _now_param(args):
     return params
 
 
+def _prune_runtime_refusal(args):
+    from hermes_state_prune_budget import validate_max_seconds
+    value = getattr(args, "max_seconds", None)
+    try:
+        validate_max_seconds(value)
+    except ValueError as exc:
+        return str(exc)
+    if value is not None and getattr(args, "never_active", False):
+        return "--max-seconds applies to retention prune, not --never-active"
+    return None
+
+
 def _prune_never_active_keyed(store, args):
     """`prune --never-active`: drop keyed gateway rows opened and never used (mostly escaped test
     fixtures). Separate from the shared prune/archive selector, which is pinned to `ended_at IS NOT
@@ -839,6 +851,9 @@ def _note_pinned_skipped(store, filters, action):
 
 def _cmd_prune_or_archive(args, action, *, persistence=None):
     prune = action == "prune"
+    if prune and (refusal := _prune_runtime_refusal(args)):
+        print(f"Error: {refusal}")
+        return 1
     if prune and getattr(args, "never_active", False):
         return _prune_never_active_keyed(persistence, args)
     from hermes_cli.session_filters import build_prune_filters, describe_filters, format_epoch
@@ -915,7 +930,8 @@ def _cmd_prune_or_archive(args, action, *, persistence=None):
         from hermes_cli.gateway_client import GatewayClientError
         from hermes_cli.sessions_owner import owner_prune, report_owner_failure
         try:
-            print(f"Pruned {owner_prune(args.owner_endpoint, filters=filters)['deleted']} session(s).")
+            pruned = owner_prune(args.owner_endpoint, filters=filters, **_now_param(args))
+            print(f"Pruned {pruned['deleted']} session(s).")
         except (GatewayClientError, OSError, TimeoutError) as exc:
             return report_owner_failure(exc)
     elif prune:
@@ -1090,6 +1106,28 @@ def _cmd_optimize(args, *, persistence=None):
         return 1
     print(f"Optimized {n} FTS index(es).")
     _print_size_change(admin, db_path, before_mb)
+
+
+def _cmd_optimize_next_start(args):
+    """Record or withdraw the one-shot request without opening the store."""
+    from hermes_state import _default_db_path
+    from hermes_state_compaction import cancel_request, read_request, request_compaction
+
+    db_path = _default_db_path()
+    if getattr(args, "cancel_next_start", False):
+        print("Withdrew the pending next-start optimization." if cancel_request(db_path)
+              else "No next-start optimization was pending.")
+        return 0
+    if not db_path.exists():
+        print(f"No session database at {db_path} — nothing to optimize.")
+        return 1
+    already = read_request(db_path) is not None
+    path = request_compaction(db_path)
+    print(f"{'Renewed' if already else 'Recorded'} a one-shot optimization (FTS merge + VACUUM) of {db_path}.\n"
+          f"  Request: {path}\n"
+          "  The next gateway start runs it before connecting any platform, then clears the request.\n"
+          "  Withdraw with: hermes sessions optimize --cancel-next-start")
+    return 0
 
 
 def _cmd_clean_markers(args, *, persistence=None):
@@ -1302,6 +1340,7 @@ def _cmd_repair_prompts(args, *, persistence=None):
             return 1
         record = persistence.sessions.get(session_id)
         if record and record.system_prompt:
+            snapshots[record.session_id] = (record.system_prompt, record.tool_names)
             findings.append({
                 "id": record.session_id, "reason": "targeted clear", "prompt_chars": len(record.system_prompt),
             })
@@ -1326,7 +1365,7 @@ def _cmd_repair_prompts(args, *, persistence=None):
                 pin = _repair_prompts_pin_names(record)
                 entry = {"id": record.session_id, "prompt_chars": len(record.system_prompt)}
                 if "skill_manage" in (pin or ()):
-                    snapshots[row["id"]] = (row["system_prompt"], row.get("tool_names"))
+                    snapshots[record.session_id] = (record.system_prompt, record.tool_names)
                     findings.append({
                         **entry,
                         "reason": "skill_manage guidance missing while the tools[] pin carries skill_manage",
@@ -1390,12 +1429,18 @@ def _cmd_repair_prompts(args, *, persistence=None):
 
     cleared = []
     for finding in findings:
-        persistence.sessions.update_system_prompt(finding["id"], None)
-        cleared.append(finding["id"])
+        prompt, pin = snapshots[finding["id"]]
+        if persistence.sessions.clear_system_prompt_if_unchanged(
+                finding["id"], expected_prompt=prompt, expected_tool_names=pin):
+            cleared.append(finding["id"])
+        else:
+            skipped.append({"id": finding["id"], "reason": "prompt or tools changed since scan"})
 
     if as_json:
         print(json.dumps(_payload(cleared), indent=2))
     else:
+        for row in skipped:
+            print(f"Skipped {row['id']}: {row['reason']}.")
         print(f"\nCleared {len(cleared)} stored prompt(s); the next turn for each rebuilds and persists "
               "a healthy prompt.")
         print("One 'Stored system prompt ... is null' warning per repaired session is expected on that rebuild.")
@@ -1508,6 +1553,9 @@ def cmd_sessions(args, sessions_parser=None):
     pre = _PRE_DB_HANDLERS.get(action)
     if pre is not None:
         return pre(args)
+    if action == "optimize" and (getattr(args, "at_next_start", False)
+                                 or getattr(args, "cancel_next_start", False)):
+        return _cmd_optimize_next_start(args)
     from hermes_constants import get_hermes_home
     # Verified deletion is an explicit mutation, not a read-only export.
     deleting_export = (

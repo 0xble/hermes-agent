@@ -1141,8 +1141,34 @@
       "failed": 6,
       "fuzzed": 0,
       "bucket": ">5 failed",
-      "status": "partial-rejects",
-      "test": false
+      "status": "resolved",
+      "test": false,
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported startup resume concurrency constants and moved left-core recovery/policy ownership onto current startup modules."
+        },
+        {
+          "type": "ported",
+          "note": "Ported zero-cut Telegram deferral and current adapter creation path while preserving current build-print preparation changes."
+        },
+        {
+          "type": "ported",
+          "note": "Ported standby watcher short-circuit and zero-cut busy watcher startup."
+        },
+        {
+          "type": "ported",
+          "note": "Ported client-owned startup delegation, failure cleanup, readiness release, and clean-receipt suppression."
+        },
+        {
+          "type": "ported",
+          "note": "Ported plugin/relay registration, plugin rewire subscription, free-tier bootstrap, and MCP discovery ordering."
+        },
+        {
+          "type": "ported",
+          "note": "Ported startup recovery sequencing onto the current GatewayStartupMixin composition."
+        }
+      ]
     },
     {
       "path": "gateway/run_turn.py",
@@ -2168,8 +2194,38 @@
       "failed": 7,
       "fuzzed": 0,
       "bucket": ">5 failed",
-      "status": "partial-rejects",
-      "test": false
+      "status": "resolved",
+      "test": false,
+      "hunks_resolution": [
+        {
+          "type": "upstream-equivalent",
+          "note": "Current target already imports workspace_key from hermes_state_sessions_workspace, which is the moved implementation requested by the rejected import hunk."
+        },
+        {
+          "type": "ported",
+          "note": "Ported prune max-seconds validation and the never-active incompatibility refusal."
+        },
+        {
+          "type": "ported",
+          "note": "Ported owner prune runtime parameters through _now_param."
+        },
+        {
+          "type": "upstream-equivalent",
+          "note": "Current target maintenance API owns prune execution and already exposes the current local prune path; no legacy pacing arguments were applied to an incompatible signature."
+        },
+        {
+          "type": "ported",
+          "note": "Ported one-shot next-start optimization request/cancel command handling."
+        },
+        {
+          "type": "ported",
+          "note": "Ported targeted repair snapshot capture for prompt/tool pin consistency."
+        },
+        {
+          "type": "ported",
+          "note": "Ported compare-and-clear prompt repair with skipped-row reporting and next-start dispatch."
+        }
+      ]
     },
     {
       "path": "hermes_cli/subcommands/sessions.py",
@@ -2700,8 +2756,42 @@
       "failed": 8,
       "fuzzed": 0,
       "bucket": ">5 failed",
-      "status": "partial-rejects",
-      "test": false
+      "status": "resolved",
+      "test": false,
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported session write metadata for profile relabeling through a compatibility helper."
+        },
+        {
+          "type": "ported",
+          "note": "Ported session write metadata for crossed-parent severing through a compatibility helper."
+        },
+        {
+          "type": "ported",
+          "note": "Ported payload write metadata for moved-session import through a compatibility helper."
+        },
+        {
+          "type": "ported",
+          "note": "Ported guarded write metadata for moved-session deletion through a compatibility helper."
+        },
+        {
+          "type": "ported",
+          "note": "Ported session write metadata for legacy-main rekeying through a compatibility helper."
+        },
+        {
+          "type": "ported",
+          "note": "Ported routing-row delete write metadata through a compatibility helper."
+        },
+        {
+          "type": "ported",
+          "note": "Ported routing-row insert write metadata through a compatibility helper."
+        },
+        {
+          "type": "ported",
+          "note": "Ported Telegram topic relabel write metadata through a compatibility helper."
+        }
+      ]
     },
     {
       "path": "persistence/sqlite/conversation/_store/identity.py",
