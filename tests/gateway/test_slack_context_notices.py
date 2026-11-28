@@ -288,6 +288,26 @@ async def test_multi_chunk_notice_uses_normal_rendering(adapter):
     assert all("blocks" not in call.kwargs for call in client.chat_postMessage.await_args_list)
 
 
+@pytest.mark.asyncio
+async def test_context_fallback_text_is_escaped_on_every_transport(adapter):
+    """Slack parses the plain ``text`` fallback as mrkdwn, so a notice's control sequences must
+    arrive escaped: ``<!channel>`` would otherwise mention the whole channel, and a bare ``&``,
+    ``<`` or ``>`` breaks rendering. Post, edit and ephemeral notices share one fallback rule."""
+    slack, client = adapter
+    client.chat_postEphemeral.return_value = {"ok": True, "ts": "1.2"}
+    slack._client_for = MagicMock(return_value=client)
+    metadata = {"thread_id": "1.0", "notice_style": "context"}
+    content = "✓ **Saved:** <!channel> R&D <b> > 2"
+    escaped = "✓ Saved: &lt;!channel&gt; R&amp;D &lt;b&gt; &gt; 2"
+    await slack.send_or_update_status("C1", "receipt", content, metadata=metadata)
+    await slack.send_or_update_status("C1", "receipt", content, metadata=metadata)
+    assert (await slack.send_private_notice("C1", "U1", content, metadata=metadata)).success
+    for method in (client.chat_postMessage, client.chat_update, client.chat_postEphemeral):
+        payload = method.await_args.kwargs
+        assert payload["blocks"][0]["type"] == "context"
+        assert payload["text"] == escaped, method
+
+
 def test_command_marker_preserves_ephemeral_type_and_expiry():
     from agent.notice_style import ContextNotice
     from gateway.platforms.base import CommandReply, EphemeralReply, as_command_reply

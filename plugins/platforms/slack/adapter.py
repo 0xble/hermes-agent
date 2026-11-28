@@ -76,6 +76,7 @@ try:  # sibling modules; support both package and flat plugin-dir import
     from .adapter_thread_titles import SlackThreadTitlesMixin
     from .adapter_vault_code import SlackVaultCodeMixin
     from .adapter_image_batch import collect_image_uploads
+    from .message_delivery import apply_context_fallback
     from .adapter_forwarded import (
         append_forwards, files_with_forwarded, is_forward, own_bot_ids, shared_message_sections,
         slack_file_marker as _slack_file_marker)
@@ -94,6 +95,7 @@ except ImportError:  # pragma: no cover - plugin loaded outside package context
     from adapter_thread_titles import SlackThreadTitlesMixin  # type: ignore
     from adapter_vault_code import SlackVaultCodeMixin  # type: ignore
     from adapter_image_batch import collect_image_uploads  # type: ignore
+    from message_delivery import apply_context_fallback  # type: ignore
     from adapter_forwarded import (  # type: ignore
         append_forwards, files_with_forwarded, is_forward, own_bot_ids, shared_message_sections,
         slack_file_marker as _slack_file_marker)
@@ -2445,10 +2447,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackReactionsMixin, SlackThreadSt
                 blocks = self._maybe_blocks(content, metadata)
                 if blocks or (metadata or {}).get("notice_style") == "context":
                     update_kwargs["blocks"] = blocks or []
-                if blocks:
-                    if blocks[0]["type"] == "context":
-                        from gateway.platforms.helpers import strip_markdown
-                        update_kwargs["text"] = strip_markdown(content)
+                apply_context_fallback(update_kwargs, content)
             await self._call_with_block_fallback(
                 lambda: self._client_for(chat_id, metadata), "chat_update", update_kwargs, "edit")
             if finalize:
@@ -3084,10 +3083,9 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackReactionsMixin, SlackThreadSt
     def _context_notice_payload(self, content: str, metadata: Optional[dict[str, Any]]) -> dict:
         """Context-only fields for ephemeral transports, without changing unmarked replies."""
         if (metadata or {}).get("notice_style") == "context":
-            blocks = self._maybe_blocks(content, metadata)
-            if blocks and blocks[0]["type"] == "context":
-                from gateway.platforms.helpers import strip_markdown
-                return {"blocks": blocks, "text": strip_markdown(content)}
+            payload = apply_context_fallback({"blocks": self._maybe_blocks(content, metadata)}, content)
+            if "text" in payload:
+                return payload
         return {}
 
     def _maybe_blocks(
