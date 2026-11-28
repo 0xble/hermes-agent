@@ -63,7 +63,7 @@ _MODEL_INFO_PROBE_BUDGET_S = 5.0
 
 
 def _context_length_with_endpoint_key(model: str, model_cfg, base_url: str, provider: str,
-                                      profile: Optional[str]) -> int:
+                                      profile: Optional[str], api_mode: str = "") -> int:
     """The auto context length, probed with the key the runtime sends to ``model.base_url``.
 
     Runs on the probe worker, so it binds the request's profile itself: ``key_env`` reads that
@@ -75,11 +75,11 @@ def _context_length_with_endpoint_key(model: str, model_cfg, base_url: str, prov
     with _config_profile_scope(profile):
         api_key = main_endpoint_key_for(model_cfg, base_url)
         return get_model_context_length(model=model, base_url=base_url, provider=provider, api_key=api_key,
-                                        config_context_length=None)
+                                        config_context_length=None, api_mode=api_mode)
 
 
 def _bounded_context_length_probe(model: str, model_cfg, base_url: str, provider: str,
-                                  profile: Optional[str]) -> int:
+                                  profile: Optional[str], api_mode: str = "") -> int:
     """:func:`_context_length_with_endpoint_key` with the route's blocking budget.
 
     The key lookup is inside the budget: loading a credential pool can persist ``auth.json``
@@ -96,7 +96,7 @@ def _bounded_context_length_probe(model: str, model_cfg, base_url: str, provider
         # task-local override the bare worker thread would not see.
         return pool.submit(
             contextvars.copy_context().run, _context_length_with_endpoint_key, model, model_cfg, base_url,
-            provider, profile,
+            provider, profile, api_mode,
         ).result(timeout=_MODEL_INFO_PROBE_BUDGET_S)
     except concurrent.futures.TimeoutError:
         _log.warning(
@@ -128,7 +128,9 @@ def get_model_info(profile: Optional[str] = None):
             # config_context_length=None: ignore the override — we want the auto value.
             # Bounded: the resolver's provider probes can hang for tens of seconds
             # when model.base_url is unreachable (#63214).
-            auto_ctx = _bounded_context_length_probe(model_name, model_cfg, base_url, provider, profile)
+            auto_ctx = _bounded_context_length_probe(
+                model_name, model_cfg, base_url, provider, profile,
+                api_mode=(model_cfg.get("api_mode") or "") if isinstance(model_cfg, dict) else "")
         except Exception:
             auto_ctx = 0
 

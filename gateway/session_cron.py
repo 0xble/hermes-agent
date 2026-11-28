@@ -15,6 +15,7 @@ from gateway.session_contract import SessionActor, SessionRef
 from gateway.session_persistence import authority_persistence
 from persistence.authority.bindings import cron_request_id
 from persistence.authority.vocabulary import CRON_PRINCIPAL_ID
+from hermes_state_runtime import RuntimeStoreError
 from persistence.core.errors import AuthorityRefusal
 
 _execution: ContextVar[tuple | None] = ContextVar('cron_owner_execution', default=None)
@@ -192,10 +193,9 @@ async def operation(authority, name, params, actor=None):
         if row is None:
             return {'status': 'missing', 'result': None}
         state = await operation(authority, 'status', {'session_id': sid, 'admission_id': row.admission_id}, actor)
-        from gateway.session_local_recovery import restore_local_session
-        restore_local_session(authority, sid)
         from gateway.config import Platform
         from gateway.session_local_recovery import local_adapter_map
+        await _restore_local_session_for_cron(authority, sid, admission_gate=False)
         policy = local_adapter_map(authority)[Platform.LOCAL].policies[sid]
         frozen = json.loads(policy.request_json)
         if frozen['extra_prompt'] != params['extra_prompt']:
@@ -214,11 +214,9 @@ async def operation(authority, name, params, actor=None):
         from gateway.session_runtime_workers import tracked_write
         if isinstance(ref, dict):
             # The creation commit waits on the writer off the owner loop, like session.create (N50).
-            from gateway.session_local import commit_local_session
-            from gateway.session_local_recovery import restore_local_session
-            await tracked_write(authority, partial(
-                commit_local_session, authority_persistence(authority), epoch=authority.epoch, receipt=ref))
-            ref = restore_local_session(authority, ref['session_id'])
+            from hermes_state_local import commit_local_session
+            await tracked_write(authority, partial(commit_local_session, authority.db, epoch=authority.epoch, receipt=ref))
+            ref = await _restore_local_session_for_cron(authority, ref['session_id'], admission_gate=True)
         from gateway.session_authority import admission_row
         store = authority_persistence(authority)
         receipt = await tracked_write(authority, lambda: admission_row(store.admissions.admit(
@@ -342,13 +340,19 @@ async def execute(authority, ref, row, policy):
         from cron.cancellation import CancelRequest, _CombinedCancelEvent
 
         from agent.runtime_scope import bind_turn, claim_fence
-        with (_profile_runtime_scope(authority_persistence(authority).scope.profile_dir),
-              bind_turn(ref.session_id, row['admission_id'], claim_fence(row))):
-            # The forwarded ``cron.cancel`` carries no reason, so the operator's marker is read here
-            # first: a stopped agent run reports "cancelled on request", not a lost fire claim.
-            stop = _CombinedCancelEvent(CancelRequest(execution_id), cancel)
-            result = await asyncio.to_thread(_run_identified, run_job, job, execution_id,
-                                             extra_prompt=data['extra_prompt'], cancel_event=stop)
+        db_path = await asyncio.to_thread(Path(authority.db.db_path).resolve)
+        with _profile_runtime_scope(db_path.parent), bind_turn(ref.session_id, row['admission_id'], claim_fence(row)):
+            from cron.detached_authority import detached_assignment, observe_detached
+            if await asyncio.to_thread(detached_assignment, job['id'], execution_id):
+                observed = await observe_detached(row)
+                result = tuple(observed['result'])
+                job.update(observed['job_flags'])
+            else:
+                # Read the operator's marker before the forwarded cancellation event so the
+                # run retains its requested-cancellation reason rather than losing its claim.
+                stop = _CombinedCancelEvent(CancelRequest(execution_id), cancel)
+                result = await asyncio.to_thread(_run_identified, run_job, job, execution_id,
+                                                 extra_prompt=data['extra_prompt'], cancel_event=stop)
         # run_job stamps run-side verdicts on ITS job copy (quota hold, unreachable model); the
         # firing scheduler's bookkeeping reads them off its own dict, so they ride the result.
         flags = {key: job[key] for key in RUN_JOB_FLAGS if key in job}

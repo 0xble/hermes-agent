@@ -48,8 +48,21 @@ def build_kanban_policy(connection, params, config):
     except (ValueError, OSError, sqlite3.Error) as exc:
         raise AuthorityRefusal('invalid_kanban_claim') from exc
     cwd = task.workspace_path
+    from hermes_cli.model_alias_runtime import ModelAliasError, card_launch_route
+    from gateway.session_policy import build_policy
+    try:
+        launch, alias = card_launch_route(task.model_override, task.provider_override, task.reasoning_effort, config)
+    except ModelAliasError as exc:
+        _block_unresolved_alias(path, task, str(exc))
+        raise AuthorityRefusal('invalid_kanban_claim', field='model_override', detail=str(exc)) from exc
     private = {}
-    policy = kanban_launch_policy(task, cwd, config, private)
+    params_policy = {'source': 'cli', 'cwd': cwd, **launch}
+    policy = build_policy(params_policy, config, private_secrets=private)
+    if alias is not None and (alias.base_url or alias.api_key):
+        policy = _pin_alias_credential(policy, private, task.model_override[1:], config)
+    if policy.model is None:
+        from gateway.run import _resolve_gateway_model
+        policy = replace(policy, model=_resolve_gateway_model(policy.config()))
     context = dict(params, workspace=cwd, branch=task.branch_name, tenant=task.tenant,
         profile=task.assignee, workspaces_root=str(kb.workspaces_root(board=board).resolve()),
         skills=skills, goal_mode=task.goal_mode, goal_max_turns=task.goal_max_turns,
@@ -62,31 +75,45 @@ def build_kanban_policy(connection, params, config):
                    request_json=json.dumps(request, sort_keys=True), kanban_json=json.dumps(context)), private
 
 
-def kanban_launch_policy(task, cwd, config, private=None):
-    """The launch policy a claimed card runs, its model resolved by ``task_model`` (shared with the
-    dispatcher's pre-spawn refusal). Refuses ``invalid_params`` (field ``model``) only when nothing
-    can name one, before a receipt or a worker exists."""
-    from gateway.session_policy import build_policy
-    from hermes_cli.kanban_worker_preflight import missing_model_detail, task_model
-    params = {'source': 'cli', 'cwd': cwd}
-    for name, value in (('model', task.model_override), ('provider', task.provider_override), ('reasoning', task.reasoning_effort)):
-        if value:
-            params[name] = value
-    policy = build_policy(params, config, private_secrets={} if private is None else private)
-    if policy.model is None:
-        model, unresolved = task_model(task, config)
-        if unresolved:
-            from hermes_constants import get_hermes_home
-            raise AuthorityRefusal('invalid_params', field='model', detail=missing_model_detail(task.assignee, get_hermes_home()))
-        policy = replace(policy, model=model)
-    return policy
+def _block_unresolved_alias(path, task, reason):
+    """A card pinned to an alias its owner no longer defines cannot run as intended: block it for the
+    operator instead of running another model or burning its retries."""
+    from hermes_cli.kanban_db_connect import connect_closing
+    from hermes_cli import kanban_db as kb
+    with connect_closing(path) as conn:
+        kb.block_task(conn, task.id, reason=f'model pin cannot run: {reason}', kind='needs_input',
+                      expected_run_id=task.current_run_id)
 
 
+def _pin_alias_credential(policy, private, name, config):
+    """An alias with its own endpoint or key owns the route's credential: the profile's key, key
+    pointers and endpoint pins never pair with the alias's host. The alias's literal key rides the
+    private config secrets at its own path (``api_key_from``, as a committed ``/model`` pick does);
+    a ``key_env`` pointer is re-read each turn."""
+    from gateway.session_route_identity import ROUTE_BOUND_KEYS
+    frozen = json.loads(policy.config_json)
+    model = frozen.setdefault('model', {})
+    for key in set(ROUTE_BOUND_KEYS) - {'provider', 'base_url'}:
+        model.pop(key, None)
+        private.pop(('model', key), None)
+    model_section = config.get('model')
+    sections = ((('model_aliases',), config.get('model_aliases')),
+                (('model', 'aliases'), model_section.get('aliases') if isinstance(model_section, dict) else None))
+    entry = next(((path, written, value) for path, entries in sections if isinstance(entries, dict)
+                  for written, value in entries.items()
+                  if str(written).strip().lower() == name and isinstance(value, dict)), None)
+    if entry and entry[2].get('api_key'):
+        source = (*entry[0], entry[1], 'api_key')
+        private[source] = entry[2]['api_key']
+        model.update(api_key=None, api_key_from=list(source))
+    elif entry and entry[2].get('key_env'):
+        model['key_env'] = str(entry[2]['key_env']).strip()
+    return replace(policy, config_json=json.dumps(frozen))
 async def run_task(connection, params):
     if not connection.native_owner or 'session:create' not in connection.actor.capabilities:
         raise AuthorityRefusal('permission_denied')
     from gateway.run import _load_gateway_config
-    from gateway.session_local import create_local_session
+    from gateway.session_local import create_local_session_async
     from gateway.session_contract import Submission
     from persistence.authority.bindings import local_session_id
     from gateway.session_persistence import authority_persistence
@@ -109,12 +136,13 @@ async def run_task(connection, params):
         if (not connection.native_owner or set(params) not in ({'board', 'task_id', 'run_id', 'claim_lock'}, {'board', 'task_id', 'run_id', 'claim_lock', 'db'})
                 or any(params[k] != context.get(k) for k in params)):
             raise AuthorityRefusal('permission_denied')
-        from gateway.session_local_recovery import restore_local_session
-        ref = restore_local_session(authority, sid)
+        from gateway.session_local_recovery import restore_local_session_settled
+        ref = await restore_local_session_settled(authority, sid)  # store lock: off the loop
     else:
         policy, private = build_kanban_policy(connection, params, _load_gateway_config())
-        ref = create_local_session(authority, connection.actor, {'request_id': request_id},
-                                   trusted_policy=policy, trusted_secrets=private)
+        # The creation commit (state.db writer) and the store restore run off the loop.
+        ref = await create_local_session_async(authority, connection.actor, {'request_id': request_id},
+                                               trusted_policy=policy, trusted_secrets=private)
     from hermes_cli.kanban_db_connect import connect_closing
     from hermes_cli import kanban_db as kb
     import os
