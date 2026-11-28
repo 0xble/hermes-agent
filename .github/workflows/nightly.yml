@@ -56,6 +56,7 @@ jobs:
           uv python install 3.14.7
           npm install --global npm@12.0.0
       - name: Broad exact-SHA source profile
+        id: ci
         shell: bash
         run: |
           # Root is only needed for apt and the pinned toolchain installation.
@@ -66,6 +67,24 @@ jobs:
           chown -R ci:ci "$GITHUB_WORKSPACE" "$HOME"
           runuser -u ci -- env HOME="$HOME" ./bin/ci nightly '${{ github.sha }}' \
             --lane static --lane node --lane docs --lane rust --lane container-lint --lane nightly-only-e2e
+      # The qualification job reads this job's outcomes; a job without them stays red.
+      - name: Record nightly job outcome
+        if: always()
+        shell: bash
+        env:
+          CI_OUTCOME: ${{ steps.ci.outcome }}
+        run: |
+          mkdir -p .ci/outcomes
+          printf '{"ci": "%s", "post": []}\n' "$CI_OUTCOME" > .ci/outcomes/job.json
+      - name: Upload nightly outcomes
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: nightly-outcomes-linux
+          path: .ci/outcomes/
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 14
   python-shard:
     name: Python and e2e (${{ matrix.shard }}/10)
     runs-on: ubuntu-latest
@@ -105,11 +124,30 @@ jobs:
           uv python install 3.14.7
           npm install --global npm@12.0.0
       - name: Exact-SHA Python shard
+        id: ci
         shell: bash
         run: |
           useradd --uid 1001 --create-home --shell /bin/bash ci
           chown -R ci:ci "$GITHUB_WORKSPACE" "$HOME"
           runuser -u ci -- env HOME="$HOME" ./bin/ci nightly '${{ github.sha }}' --shard '${{ matrix.shard }}/10'
+      # The qualification job reads this job's outcomes; a job without them stays red.
+      - name: Record nightly job outcome
+        if: always()
+        shell: bash
+        env:
+          CI_OUTCOME: ${{ steps.ci.outcome }}
+        run: |
+          mkdir -p .ci/outcomes
+          printf '{"ci": "%s", "post": []}\n' "$CI_OUTCOME" > .ci/outcomes/job.json
+      - name: Upload nightly outcomes
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: nightly-outcomes-python-shard-${{ matrix.shard }}
+          path: .ci/outcomes/
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 14
   native:
     name: Native OS (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -192,6 +230,7 @@ jobs:
           security list-keychains -d user -s "$CI_KEYCHAIN" </dev/null
           security default-keychain -s "$CI_KEYCHAIN" </dev/null
       - name: Qualify native OS at exact SHA
+        id: ci
         shell: bash
         run: |
           # Windows PowerShell fixture startup competes with other test-file
@@ -200,6 +239,7 @@ jobs:
           # a UI timeout; preserve the existing macOS file concurrency.
           ./bin/ci nightly-native '${{ github.sha }}' --workers ${{ matrix.os == 'windows-2025-vs2026' && '1' || '4' }}
       - name: Clean up isolated macOS keychain
+        id: cleanup-keychain
         if: always() && runner.os == 'macOS'
         shell: bash
         env:
@@ -218,6 +258,7 @@ jobs:
           fi
           security delete-keychain "$CI_KEYCHAIN" || true
       - name: Clean up case-sensitive macOS scratch
+        id: cleanup-scratch
         if: always() && runner.os == 'macOS'
         shell: bash
         env:
@@ -233,6 +274,26 @@ jobs:
           if [ -d "$CI_SCRATCH" ]; then
             rmdir "$CI_SCRATCH"
           fi
+      # The qualification job reads this job's outcomes; a job without them stays red.
+      - name: Record nightly job outcome
+        if: always()
+        shell: bash
+        env:
+          CI_OUTCOME: ${{ steps.ci.outcome }}
+          KEYCHAIN_OUTCOME: ${{ steps.cleanup-keychain.outcome }}
+          SCRATCH_OUTCOME: ${{ steps.cleanup-scratch.outcome }}
+        run: |
+          mkdir -p .ci/outcomes
+          printf '{"ci": "%s", "post": ["%s", "%s"]}\n' "$CI_OUTCOME" "$KEYCHAIN_OUTCOME" "$SCRATCH_OUTCOME" > .ci/outcomes/job.json
+      - name: Upload nightly outcomes
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: nightly-outcomes-native-${{ matrix.os }}
+          path: .ci/outcomes/
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 14
   desktop-core:
     # The deterministic Desktop core E2E suite (transcript integrity, backend
     # lifecycle/orphans, clarify+approval). Its only caller was the retired ci.yaml.
@@ -242,13 +303,29 @@ jobs:
     needs: [linux, python-shard, desktop-core, native]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 1
+          sparse-checkout: |
+            scripts/ci/qualify_nightly.py
+            .github/known-flakes.json
+          sparse-checkout-cone-mode: false
+      - name: Download nightly outcomes
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: nightly-outcomes-*
+          path: ${{ runner.temp }}/nightly-outcomes
+      # Every job green, or red only on registered, unexpired known flakes
+      # (.github/known-flakes.json). Missing, cancelled or unexplained failures stay red.
       - name: Require every nightly job
         env:
           NEEDS_JSON: ${{ toJSON(needs) }}
-        run: |
-          python3 - <<'PY'
-          import json, os, sys
-          results = {name: job['result'] for name, job in json.loads(os.environ['NEEDS_JSON']).items()}
-          print(results)
-          sys.exit(0 if results and all(result == 'success' for result in results.values()) else 1)
-          PY
+          # One outcome artifact per flake-tolerant job and matrix entry, matching the matrices above.
+          EXPECTED_ARTIFACTS: >-
+            {"linux": ["linux"],
+             "python-shard": ["python-shard-1", "python-shard-2", "python-shard-3", "python-shard-4", "python-shard-5",
+                              "python-shard-6", "python-shard-7", "python-shard-8", "python-shard-9", "python-shard-10"],
+             "native": ["native-macos-26", "native-windows-2025-vs2026"]}
+        run: python3 scripts/ci/qualify_nightly.py --artifacts "$RUNNER_TEMP/nightly-outcomes" --registry .github/known-flakes.json

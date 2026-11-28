@@ -25,6 +25,11 @@ sys.path.insert(0, str(ROOT))
 from scripts.ci.temporary import temporary_parent
 
 STATE = ROOT / '.ci'
+# Nightly runs record each test-runner invocation here (see aggregate and
+# scripts/ci/qualify_nightly.py). None outside nightly and nightly-native.
+OUTCOMES = STATE / 'outcomes'
+OUTCOME_ENV = 'HERMES_CI_OUTCOME_FILE'
+OUTCOME_FILE: Path | None = None
 # Checkout-owned npm and ripgrep at the exact pins; host tools only bootstrap them.
 TOOLCHAIN = STATE / 'toolchain'
 PINS = json.loads((ROOT / 'scripts/ci/toolchain.json').read_text(encoding='utf-8-sig'))
@@ -830,17 +835,63 @@ def python(env: dict[str, str]) -> str:
     return str(executable)
 
 
-def aggregate(actions: list[tuple[str, Callable[[], None]]]) -> bool:
+def outcome_records() -> list[dict | None]:
+    """Every runner record so far; an unparseable line is kept as None so it can never read clean."""
+    if OUTCOME_FILE is None or not OUTCOME_FILE.is_file():
+        return []
+    records: list[dict | None] = []
+    for line in OUTCOME_FILE.read_text(encoding='utf-8-sig').splitlines():
+        try:
+            record = json.loads(line)
+        except ValueError:
+            record = None
+        records.append(record if isinstance(record, dict) else None)
+    return records
+
+
+def taint_outcomes(reason: str) -> None:
+    """Record a failure the test runner did not attribute, so no enclosing step reads clean."""
+    if OUTCOME_FILE is None:
+        return
+    OUTCOME_FILE.parent.mkdir(parents=True, exist_ok=True)
+    with OUTCOME_FILE.open('a', encoding='utf-8') as handle:
+        handle.write(json.dumps({'rc': 1, 'failed_ids': [], 'unattributed': [reason], 'no_tests': False},
+                                sort_keys=True) + '\n')
+
+
+def clean_test_failure(records: list[dict | None]) -> bool:
+    """True when a failed step's records explain it entirely as named pytest failures."""
+    if not records or any(record is None for record in records):
+        return False
+    failing = [record for record in records if record.get('rc') != 0]
+    return (any(record.get('rc') == 1 for record in failing)
+            and all(record.get('rc') == 1 and record.get('failed_ids') and not record.get('unattributed')
+                    and not record.get('no_tests') for record in failing))
+
+
+def aggregate(actions: list[tuple[str, Callable[[], None]]], summary: Path | None = None) -> bool:
     failed = []
+    steps = []
     for name, action in actions:
         print(f'\n=== {name} ===', flush=True)
+        before = len(outcome_records())
         try:
             action()
         except (OSError, RuntimeError, subprocess.CalledProcessError) as error:
             print(f'FAIL {name}: {error}', file=sys.stderr, flush=True)
             failed.append(name)
+            records = outcome_records()[before:]
+            clean = clean_test_failure(records)
+            if not clean:
+                taint_outcomes(f'step {name}: {error}')
+            ids = sorted({test for record in records if record for test in record.get('failed_ids') or ()})
+            steps.append({'name': name, 'clean': clean, 'failed_ids': ids})
     if failed:
         print('Failed: ' + ', '.join(failed), file=sys.stderr)
+    if summary is not None:
+        summary.parent.mkdir(parents=True, exist_ok=True)
+        summary.write_text(json.dumps({'passed': not failed, 'failed_steps': steps}, indent=2, sort_keys=True) + '\n',
+                           encoding='utf-8')
     return not failed
 
 
@@ -1024,6 +1075,20 @@ def require_wal_capable_sqlite(py: str, env: dict[str, str]) -> None:
 
 def python_tests(env: dict[str, str], roots: list[str], workers: int,
                  pytest_args: list[str] | None = None, file_timeout: int | None = None) -> None:
+    before = len(outcome_records())
+    try:
+        _python_tests(env, roots, workers, pytest_args, file_timeout)
+    except (OSError, RuntimeError, subprocess.CalledProcessError) as error:
+        # The runner records its own failures. Anything that failed without a
+        # failing record (setup, Playwright provisioning, a runner that died early)
+        # is not a named test failure.
+        if not any(record is None or record.get('rc') != 0 for record in outcome_records()[before:]):
+            taint_outcomes(f'python_tests {" ".join(roots)}: {error}')
+        raise
+
+
+def _python_tests(env: dict[str, str], roots: list[str], workers: int,
+                  pytest_args: list[str] | None, file_timeout: int | None) -> None:
     py = python(env)
     require_wal_capable_sqlite(py, env)
     require_tools(('rg',), env)
@@ -1040,6 +1105,8 @@ def python_tests(env: dict[str, str], roots: list[str], workers: int,
              'p = sync_playwright().start(); assert Path(p.chromium.executable_path).is_file(); p.stop()'], env=env)
     if file_timeout is not None:
         env['HERMES_TEST_FILE_TIMEOUT'] = str(file_timeout)
+    if OUTCOME_FILE is not None:
+        env[OUTCOME_ENV] = str(OUTCOME_FILE)
     command = ['bash', 'scripts/run_tests.sh', '-j', str(workers), '--file-retries', '0',
                *roots, *(pytest_args or [])]
     # The runner provides a disk-backed original HOME outside the checkout.
@@ -1254,6 +1321,11 @@ def main() -> int:
         print('Residual platform/integration/release coverage: maintenance/portable-ci.md')
         return 0
     STATE.mkdir(exist_ok=True)
+    global OUTCOME_FILE
+    if args.command in ('nightly', 'nightly-native'):
+        shutil.rmtree(OUTCOMES, ignore_errors=True)
+        OUTCOMES.mkdir(parents=True)
+        OUTCOME_FILE = OUTCOMES / 'runner.jsonl'
     with checkout_lock(), external_temporary_directory('hermes-ci-home-') as home, source_unchanged():
         if sys.platform == 'darwin':
             require_case_sensitive_tmpdir(home)
@@ -1283,7 +1355,8 @@ def main() -> int:
                      ['native-os'] if args.command == 'nightly-native' else list(LANES)))
         if args.shard:
             lanes['python-shard'] = lambda: python_shard(env, args.workers, shard_index, shard_count)
-        passed = aggregate([(name, lanes[name]) for name in dict.fromkeys(selected)])
+        passed = aggregate([(name, lanes[name]) for name in dict.fromkeys(selected)],
+                           summary=OUTCOMES / 'summary.json' if OUTCOME_FILE is not None else None)
         if exact:
             assert_exact_checkout(args.expected_sha)
         scope = ('GATE' if args.command == 'gate' else 'NIGHTLY' if exact else
@@ -1292,9 +1365,17 @@ def main() -> int:
         return 0 if passed else 1
 
 
+def record_exit(code: int) -> None:
+    """Mark a nightly profile that ran to completion, after every post-run source and checkout check."""
+    if OUTCOME_FILE is not None:
+        (OUTCOMES / 'exit.json').write_text(json.dumps({'exit': code}) + '\n', encoding='utf-8')
+
+
 if __name__ == '__main__':
     try:
-        sys.exit(main())
+        code = main()
+        record_exit(code)
+        sys.exit(code)
     except (OSError, RuntimeError, subprocess.CalledProcessError) as exc:
         print(f'CI failed: {exc}', file=sys.stderr)
         sys.exit(1)

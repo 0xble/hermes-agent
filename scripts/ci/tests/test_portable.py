@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, nullcontext
 from threading import Barrier
 import importlib.util
+import json
 import os
 import ntpath
 import re
@@ -260,6 +261,79 @@ class PortableGateTests(unittest.TestCase):
 
         self.assertFalse(ci.aggregate([('broken', fail), ('next', lambda: seen.append('next'))]))
         self.assertEqual(seen, ['failure', 'next'])
+
+    def test_aggregate_attributes_failed_steps_to_named_test_failures(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(ci, 'OUTCOME_FILE', Path(directory) / 'runner.jsonl'):
+            outcome = ci.OUTCOME_FILE
+
+            def runner(record):
+                def action():
+                    with outcome.open('a', encoding='utf-8') as handle:
+                        handle.write(json.dumps(record) + '\n')
+                    if record['rc']:
+                        raise subprocess.CalledProcessError(record['rc'], ['run_tests.sh'])
+                return action
+
+            def flake(test):
+                return {'rc': 1, 'failed_ids': [test], 'unattributed': [], 'no_tests': False}
+
+            def cargo():
+                raise subprocess.CalledProcessError(101, ['cargo', 'test'])
+
+            summary = Path(directory) / 'summary.json'
+            passed = ci.aggregate([
+                ('green', runner({'rc': 0, 'failed_ids': [], 'unattributed': [], 'no_tests': False})),
+                ('flaky', runner(flake('tests/x.py::test_y'))),
+                ('timeout', runner({'rc': 1, 'failed_ids': [], 'unattributed': ['tests/slow.py'], 'no_tests': False})),
+                ('mixed', runner({'rc': 1, 'failed_ids': ['tests/m.py::t'], 'unattributed': ['tests/n.py'],
+                                  'no_tests': False})),
+                ('rust', cargo),
+                ('crashed', runner({'rc': 2, 'failed_ids': ['tests/z.py::t'], 'unattributed': [], 'no_tests': False})),
+            ], summary=summary)
+
+            self.assertFalse(passed)
+            steps = {step['name']: step for step in json.loads(summary.read_text(encoding='utf-8-sig'))['failed_steps']}
+            self.assertEqual(set(steps), {'flaky', 'timeout', 'mixed', 'rust', 'crashed'})
+            self.assertEqual(steps['flaky'], {'name': 'flaky', 'clean': True, 'failed_ids': ['tests/x.py::test_y']})
+            for name in ('timeout', 'mixed', 'rust', 'crashed'):
+                self.assertFalse(steps[name]['clean'], name)
+
+    def test_nested_unclean_failure_taints_the_enclosing_step(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(ci, 'OUTCOME_FILE', Path(directory) / 'runner.jsonl'):
+            def pytest_flake():
+                with ci.OUTCOME_FILE.open('a', encoding='utf-8') as handle:
+                    handle.write(json.dumps({'rc': 1, 'failed_ids': ['tests/a.py::t'], 'unattributed': [],
+                                             'no_tests': False}) + '\n')
+                raise subprocess.CalledProcessError(1, ['run_tests.sh'])
+
+            def installer():
+                raise subprocess.CalledProcessError(1, ['pwsh', 'installer'])
+
+            def native_lane():
+                if not ci.aggregate([('macos', pytest_flake), ('pwsh installer', installer)]):
+                    raise RuntimeError('Native OS checks failed.')
+
+            summary = Path(directory) / 'summary.json'
+            self.assertFalse(ci.aggregate([('native-os', native_lane)], summary=summary))
+            (step,) = json.loads(summary.read_text(encoding='utf-8-sig'))['failed_steps']
+            self.assertFalse(step['clean'], 'an installer failure hid behind a pytest flake in the same lane')
+
+    def test_python_tests_failing_before_the_runner_records_is_unclean(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(ci, 'OUTCOME_FILE', Path(directory) / 'runner.jsonl'):
+            with patch.object(ci, '_python_tests', side_effect=subprocess.CalledProcessError(1, ['playwright'])):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    ci.python_tests({}, ['tests/x.py'], 1)
+            records = ci.outcome_records()
+            self.assertEqual(len(records), 1)
+            self.assertFalse(ci.clean_test_failure(records))
+
+    def test_clean_test_failure_requires_records_and_rejects_garbage(self):
+        flake = {'rc': 1, 'failed_ids': ['tests/a.py::t'], 'unattributed': [], 'no_tests': False}
+        self.assertTrue(ci.clean_test_failure([flake, {'rc': 0, 'failed_ids': [], 'unattributed': [], 'no_tests': False}]))
+        self.assertFalse(ci.clean_test_failure([]))
+        self.assertFalse(ci.clean_test_failure([flake, None]))
+        self.assertFalse(ci.clean_test_failure([{**flake, 'no_tests': True}]))
+        self.assertFalse(ci.clean_test_failure([{'rc': 0, 'failed_ids': [], 'unattributed': [], 'no_tests': False}]))
 
     def test_clean_environment_blocks_credentials_personal_plugins_and_partial_selection(self):
         with tempfile.TemporaryDirectory() as directory:

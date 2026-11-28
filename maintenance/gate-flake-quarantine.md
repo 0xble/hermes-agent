@@ -23,9 +23,11 @@ Not quarantined because the failures were real regressions or had a quick repair
 
 ## Known nightly flakes
 
-`.github/known-flakes.json` lists nightly test failures that already have an owner task and a fix in progress. The serial lander (`repo lander`, see `docs/lander.md` in `0xble/repo`) reads it at the exact main commit of a red Repository nightly. When every failure in that run is listed with an unexpired entry, the run does not start a `main-red` pause. It never counts as green, never clears an existing pause, and never skips a test: the nightly still runs and reports every listed test.
+`.github/known-flakes.json` lists nightly test failures that already have an owner task and a fix in progress. The Repository nightly's `qualification` job (`scripts/ci/qualify_nightly.py`) passes a run whose only failures are listed, unexpired tests, so a known flake does not turn main red or pause the serial lander. It never skips a test: the nightly still runs every listed test, and the job prints each tolerated failure as a warning with its owner task.
 
-Each entry names the exact pytest node ID, including any parameter ID, the owner task UUID, the reason with its run evidence, and an exclusive UTC expiry date. Remove the entry in the PR that fixes the flake. An expired entry counts as unknown, so the lane pauses again rather than extending it silently.
+The judgment fails closed. Each job uploads its outcomes (`.ci/outcomes/`): one record per test-runner invocation, written by `scripts/run_tests_parallel.py` when `HERMES_CI_OUTCOME_FILE` is set, and a per-step summary from `scripts/ci/portable.py`. A failure counts as a named test failure only when pytest exited 1 and its short summary lists exactly the failed tests. A file timeout, signal, crash, setup error or collection error does not, and neither does any non-pytest step (lint, Node, Rust, docs, installers, provisioning). A run is still red when a job is cancelled, skipped or missing, when its outcomes are missing or the CI profile did not complete, when a step after `./bin/ci` failed, when the Desktop core job fails, or when the registry is unreadable or has a malformed entry.
+
+Each entry names the exact pytest node ID, including any parameter ID, the owner task UUID, the reason with its run evidence, and an exclusive UTC expiry date. Windows `\` separators are normalized to `/` before matching. Remove the entry in the PR that fixes the flake. An expired entry counts as unknown, so the nightly is red again rather than extending it silently.
 
 ## Test-spawned children never lazy-install
 
@@ -37,4 +39,4 @@ A child process that a test spawns with a rebuilt environment loses `HERMES_DISA
 
 Run active quarantined files on every nightly with `scripts/run_tests.sh --file-retries 0`. A withdrawn implementation retires its selector with an explicit coverage disposition. A maintained implementation leaves quarantine only after its race has a deterministic fix and exact-SHA evidence passes.
 
-Contract tests: `tests/gateway/test_zero_cut_handover.py` `tests/plugins/test_received_handover.py` `tests/gateway/test_shutdown_unstarted_turn_replay.py`
+Contract tests: `tests/gateway/test_zero_cut_handover.py` `tests/plugins/test_received_handover.py` `tests/gateway/test_shutdown_unstarted_turn_replay.py` `scripts/ci/tests/test_qualify_nightly.py`

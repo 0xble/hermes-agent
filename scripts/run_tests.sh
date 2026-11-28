@@ -283,6 +283,9 @@ _pf86="$(env | sed -n 's/^ProgramFiles(x86)=//p' | head -n1)"
 #     tests/tools/test_docker_backend_real.py); remote-backends.yml points them at
 #     a throwaway sshd container and a small public image. The key is a
 #     per-run throwaway, never a credential.
+#   * HERMES_CI_OUTCOME_FILE is where the nightly profile collects the runner's
+#     failed-test record for scripts/ci/qualify_nightly.py; the runner removes it
+#     from its own environment so test children never write to it.
 #   * VAULT_BROWSER_FIXTURE_MODULES / SOURCE opt into the isolated native
 #     checkout fixture using installed companion modules/source, not user profiles.
 #
@@ -324,7 +327,7 @@ done
 for _test_var in HERMES_PYTHON HERMES_TEST_IMAGE HERMES_TEST_PATHS \
   HERMES_TEST_FILE_TIMEOUT HERMES_TEST_FILE_RETRIES HERMES_TEST_SLICE \
   HERMES_TEST_SCRATCH_ROOT PLAYWRIGHT_BROWSERS_PATH \
-  HERMES_TEST_FORKSERVER \
+  HERMES_TEST_FORKSERVER HERMES_CI_OUTCOME_FILE \
   SSL_CERT_FILE SSL_CERT_DIR HERMES_GATEWAY_LOCK_DIR HERMES_E2E_REQUIRE_TUI CI GITHUB_ACTIONS \
   HERMES_E2E_WINDOWS_INSTALL HERMES_E2E_MACHINE_ROOT HERMES_E2E_PROFILES_ROOT HERMES_E2E_ARTIFACTS \
   HERMES_E2E_STRICT_ACCEPTANCE HERMES_E2E_UPGRADE_BASE HERMES_E2E_N1_REF \
