@@ -536,7 +536,12 @@
       "bucket": "1-2 failed",
       "status": "resolved",
       "test": false,
-      "hunks_resolution": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
+        }
+      ]
     },
     {
       "path": "agent/memory_manager.py",
@@ -604,7 +609,12 @@
       "bucket": "1-2 failed",
       "status": "resolved",
       "test": false,
-      "hunks_resolution": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
+        }
+      ]
     },
     {
       "path": "agent/status_output.py",
@@ -672,7 +682,12 @@
       "bucket": "1-2 failed",
       "status": "resolved",
       "test": false,
-      "hunks_resolution": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
+        }
+      ]
     },
     {
       "path": "agent/turn_finalizer.py",
@@ -744,7 +759,12 @@
       "bucket": "1-2 failed",
       "status": "resolved",
       "test": false,
-      "hunks_resolution": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
+        }
+      ]
     },
     {
       "path": "apps/shared/src/gateway-contract.generated.ts",
@@ -798,7 +818,16 @@
       "bucket": "1-2 failed",
       "status": "resolved",
       "test": false,
-      "hunks_resolution": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
+        },
+        {
+          "type": "ported",
+          "note": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
+        }
+      ]
     },
     {
       "path": "contributors/emails/ghgoodreau@protonmail.com",
@@ -1143,13 +1172,10 @@
         {
           "type": "ported",
           "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
-        },
-        {
-          "type": "ported",
-          "note": "Ported fork hunk 2 from origin/main onto the v0.23.5 target."
         }
       ],
-      "test": false
+      "test": false,
+      "failed": 1
     },
     {
       "path": "gateway/session_api_turn.py",
@@ -1323,7 +1349,8 @@
           "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
         }
       ],
-      "test": false
+      "test": false,
+      "failed": 1
     },
     {
       "path": "gateway/session_local_recovery.py",
@@ -1421,37 +1448,10 @@
         {
           "type": "ported",
           "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
-        },
-        {
-          "type": "ported",
-          "note": "Ported fork hunk 2 from origin/main onto the v0.23.5 target."
-        },
-        {
-          "type": "ported",
-          "note": "Ported fork hunk 3 from origin/main onto the v0.23.5 target."
-        },
-        {
-          "type": "ported",
-          "note": "Ported fork hunk 4 from origin/main onto the v0.23.5 target."
-        },
-        {
-          "type": "ported",
-          "note": "Ported fork hunk 5 from origin/main onto the v0.23.5 target."
-        },
-        {
-          "type": "ported",
-          "note": "Ported fork hunk 6 from origin/main onto the v0.23.5 target."
-        },
-        {
-          "type": "ported",
-          "note": "Ported fork hunk 7 from origin/main onto the v0.23.5 target."
-        },
-        {
-          "type": "ported",
-          "note": "Ported fork hunk 8 from origin/main onto the v0.23.5 target."
         }
       ],
-      "test": false
+      "test": false,
+      "failed": 1
     },
     {
       "path": "gateway/session_transcript.py",
@@ -1558,22 +1558,6 @@
         {
           "type": "ported",
           "note": "Ported fork hunk 2 from origin/main onto the v0.23.5 target."
-        },
-        {
-          "type": "ported",
-          "note": "Ported fork hunk 3 from origin/main onto the v0.23.5 target."
-        },
-        {
-          "type": "ported",
-          "note": "Ported fork hunk 4 from origin/main onto the v0.23.5 target."
-        },
-        {
-          "type": "ported",
-          "note": "Ported fork hunk 5 from origin/main onto the v0.23.5 target."
-        },
-        {
-          "type": "ported",
-          "note": "Ported fork hunk 6 from origin/main onto the v0.23.5 target."
         }
       ],
       "test": false
@@ -1674,7 +1658,12 @@
       "bucket": "1-2 failed",
       "status": "resolved",
       "test": false,
-      "hunks_resolution": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
+        }
+      ]
     },
     {
       "path": "hermes_cli/gateway.py",
@@ -1733,8 +1722,14 @@
       "failed": 1,
       "fuzzed": 0,
       "bucket": "1-2 failed",
-      "status": "partial-rejects",
-      "test": false
+      "status": "resolved",
+      "test": false,
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported durable transaction-aware load/save/control logic from fork into v0.23.5 SessionDB APIs."
+        }
+      ]
     },
     {
       "path": "hermes_cli/kanban_worker_log.py",
@@ -1788,8 +1783,14 @@
       "failed": 1,
       "fuzzed": 0,
       "bucket": "1-2 failed",
-      "status": "partial-rejects",
-      "test": false
+      "status": "resolved",
+      "test": false,
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported durable transaction-aware load/save/control logic from fork into v0.23.5 SessionDB APIs."
+        }
+      ]
     },
     {
       "path": "hermes_cli/main.py",
@@ -1845,7 +1846,12 @@
       "bucket": "1-2 failed",
       "status": "resolved",
       "test": false,
-      "hunks_resolution": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
+        }
+      ]
     },
     {
       "path": "hermes_cli/runtime_state.py",
@@ -1947,7 +1953,12 @@
       "bucket": "1-2 failed",
       "status": "resolved",
       "test": false,
-      "hunks_resolution": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
+        }
+      ]
     },
     {
       "path": "hermes_cli/web_routers/models.py",
@@ -2347,7 +2358,16 @@
       "bucket": "1-2 failed",
       "status": "resolved",
       "test": false,
-      "hunks_resolution": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
+        },
+        {
+          "type": "ported",
+          "note": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
+        }
+      ]
     },
     {
       "path": "persistence/sqlite/admin/profile_repair.py",
@@ -2767,7 +2787,12 @@
       "bucket": "1-2 failed",
       "status": "resolved",
       "test": true,
-      "hunks_resolution": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
+        }
+      ]
     },
     {
       "path": "tests/agent/test_plugin_prompt_sections.py",
@@ -2826,7 +2851,12 @@
       "bucket": "1-2 failed",
       "status": "resolved",
       "test": true,
-      "hunks_resolution": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
+        }
+      ]
     },
     {
       "path": "tests/agent/test_runtime_session_store.py",
@@ -2899,7 +2929,16 @@
       "bucket": "1-2 failed",
       "status": "resolved",
       "test": true,
-      "hunks_resolution": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
+        },
+        {
+          "type": "ported",
+          "note": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
+        }
+      ]
     },
     {
       "path": "tests/agent/test_vault_backends.py",
@@ -3014,7 +3053,12 @@
       "bucket": "1-2 failed",
       "status": "resolved",
       "test": true,
-      "hunks_resolution": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
+        }
+      ]
     },
     {
       "path": "tests/ci/test_desktop_store_eligibility.py",
@@ -3169,7 +3213,12 @@
       "bucket": "1-2 failed",
       "status": "resolved",
       "test": true,
-      "hunks_resolution": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
+        }
+      ]
     },
     {
       "path": "tests/cron/test_scheduler.py",
@@ -3252,7 +3301,12 @@
       "bucket": "1-2 failed",
       "status": "resolved",
       "test": true,
-      "hunks_resolution": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
+        }
+      ]
     },
     {
       "path": "tests/fixtures/prompt_surface/tools/terminal.json",
@@ -3309,13 +3363,10 @@
         {
           "type": "ported",
           "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
-        },
-        {
-          "type": "ported",
-          "note": "Ported fork hunk 2 from origin/main onto the v0.23.5 target."
         }
       ],
-      "test": true
+      "test": true,
+      "failed": 1
     },
     {
       "path": "tests/gateway/fixtures/replay_gap_owner.py",
@@ -3374,7 +3425,8 @@
           "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
         }
       ],
-      "test": true
+      "test": true,
+      "failed": 1
     },
     {
       "path": "tests/gateway/test_adversarial_responses_pending.py",
@@ -3433,7 +3485,8 @@
           "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
         }
       ],
-      "test": true
+      "test": true,
+      "failed": 1
     },
     {
       "path": "tests/gateway/test_authority_approval_projection.py",
@@ -3496,7 +3549,8 @@
           "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
         }
       ],
-      "test": true
+      "test": true,
+      "failed": 1
     },
     {
       "path": "tests/gateway/test_authority_complete_reused_final.py",
@@ -3553,13 +3607,10 @@
         {
           "type": "ported",
           "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
-        },
-        {
-          "type": "ported",
-          "note": "Ported fork hunk 2 from origin/main onto the v0.23.5 target."
         }
       ],
-      "test": true
+      "test": true,
+      "failed": 1
     },
     {
       "path": "tests/gateway/test_authority_principal.py",
@@ -3618,7 +3669,8 @@
           "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
         }
       ],
-      "test": true
+      "test": true,
+      "failed": 1
     },
     {
       "path": "tests/gateway/test_bot_receipt_recovery_logs.py",
@@ -3677,7 +3729,8 @@
           "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
         }
       ],
-      "test": true
+      "test": true,
+      "failed": 1
     },
     {
       "path": "tests/gateway/test_canonical_wire_contract.py",
@@ -3734,13 +3787,10 @@
         {
           "type": "ported",
           "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
-        },
-        {
-          "type": "ported",
-          "note": "Ported fork hunk 2 from origin/main onto the v0.23.5 target."
         }
       ],
-      "test": true
+      "test": true,
+      "failed": 1
     },
     {
       "path": "tests/gateway/test_control_socket.py",
@@ -3801,41 +3851,10 @@
         {
           "type": "ported",
           "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
-        },
-        {
-          "type": "ported",
-          "note": "Ported fork hunk 2 from origin/main onto the v0.23.5 target."
-        },
-        {
-          "type": "ported",
-          "note": "Ported fork hunk 3 from origin/main onto the v0.23.5 target."
-        },
-        {
-          "type": "ported",
-          "note": "Ported fork hunk 4 from origin/main onto the v0.23.5 target."
-        },
-        {
-          "type": "ported",
-          "note": "Ported fork hunk 5 from origin/main onto the v0.23.5 target."
-        },
-        {
-          "type": "ported",
-          "note": "Ported fork hunk 6 from origin/main onto the v0.23.5 target."
-        },
-        {
-          "type": "ported",
-          "note": "Ported fork hunk 7 from origin/main onto the v0.23.5 target."
-        },
-        {
-          "type": "ported",
-          "note": "Ported fork hunk 8 from origin/main onto the v0.23.5 target."
-        },
-        {
-          "type": "ported",
-          "note": "Ported fork hunk 9 from origin/main onto the v0.23.5 target."
         }
       ],
-      "test": true
+      "test": true,
+      "failed": 1
     },
     {
       "path": "tests/gateway/test_delivery_ledger_fd_leak.py",
@@ -3898,7 +3917,8 @@
           "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
         }
       ],
-      "test": true
+      "test": true,
+      "failed": 1
     },
     {
       "path": "tests/gateway/test_hosted_rooms_gateway_import.py",
@@ -4052,14 +4072,6 @@
         {
           "type": "ported",
           "note": "Ported fork hunk 2 from origin/main onto the v0.23.5 target."
-        },
-        {
-          "type": "ported",
-          "note": "Ported fork hunk 3 from origin/main onto the v0.23.5 target."
-        },
-        {
-          "type": "ported",
-          "note": "Ported fork hunk 4 from origin/main onto the v0.23.5 target."
         }
       ],
       "test": true
@@ -4119,25 +4131,10 @@
         {
           "type": "ported",
           "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
-        },
-        {
-          "type": "ported",
-          "note": "Ported fork hunk 2 from origin/main onto the v0.23.5 target."
-        },
-        {
-          "type": "ported",
-          "note": "Ported fork hunk 3 from origin/main onto the v0.23.5 target."
-        },
-        {
-          "type": "ported",
-          "note": "Ported fork hunk 4 from origin/main onto the v0.23.5 target."
-        },
-        {
-          "type": "ported",
-          "note": "Ported fork hunk 5 from origin/main onto the v0.23.5 target."
         }
       ],
-      "test": true
+      "test": true,
+      "failed": 1
     },
     {
       "path": "tests/gateway/test_managed_worker_launch.py",
@@ -4199,10 +4196,6 @@
         {
           "type": "ported",
           "note": "Ported fork hunk 2 from origin/main onto the v0.23.5 target."
-        },
-        {
-          "type": "ported",
-          "note": "Ported fork hunk 3 from origin/main onto the v0.23.5 target."
         }
       ],
       "test": true
@@ -4262,13 +4255,10 @@
         {
           "type": "ported",
           "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
-        },
-        {
-          "type": "ported",
-          "note": "Ported fork hunk 2 from origin/main onto the v0.23.5 target."
         }
       ],
-      "test": true
+      "test": true,
+      "failed": 1
     },
     {
       "path": "tests/gateway/test_native_fifo_context_exhaustion.py",
@@ -4339,13 +4329,10 @@
         {
           "type": "ported",
           "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
-        },
-        {
-          "type": "ported",
-          "note": "Ported fork hunk 2 from origin/main onto the v0.23.5 target."
         }
       ],
-      "test": true
+      "test": true,
+      "failed": 1
     },
     {
       "path": "tests/gateway/test_owner_loop_claim_read.py",
@@ -4408,7 +4395,8 @@
           "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
         }
       ],
-      "test": true
+      "test": true,
+      "failed": 1
     },
     {
       "path": "tests/gateway/test_plugin_gateway_session_parity.py",
@@ -4465,13 +4453,10 @@
         {
           "type": "ported",
           "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
-        },
-        {
-          "type": "ported",
-          "note": "Ported fork hunk 2 from origin/main onto the v0.23.5 target."
         }
       ],
-      "test": true
+      "test": true,
+      "failed": 1
     },
     {
       "path": "tests/gateway/test_prompt_queued_transfer.py",
@@ -4608,7 +4593,8 @@
           "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
         }
       ],
-      "test": true
+      "test": true,
+      "failed": 1
     },
     {
       "path": "tests/gateway/test_room_work_service_capture.py",
@@ -4695,7 +4681,8 @@
           "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
         }
       ],
-      "test": true
+      "test": true,
+      "failed": 1
     },
     {
       "path": "tests/gateway/test_session_events_overflow.py",
@@ -4754,7 +4741,8 @@
           "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
         }
       ],
-      "test": true
+      "test": true,
+      "failed": 1
     },
     {
       "path": "tests/gateway/test_session_group_peers.py",
@@ -4831,7 +4819,8 @@
           "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
         }
       ],
-      "test": true
+      "test": true,
+      "failed": 1
     },
     {
       "path": "tests/gateway/test_session_hosted_transport.py",
@@ -4897,30 +4886,6 @@
         {
           "type": "ported",
           "note": "Ported fork hunk 2 from origin/main onto the v0.23.5 target."
-        },
-        {
-          "type": "ported",
-          "note": "Ported fork hunk 3 from origin/main onto the v0.23.5 target."
-        },
-        {
-          "type": "ported",
-          "note": "Ported fork hunk 4 from origin/main onto the v0.23.5 target."
-        },
-        {
-          "type": "ported",
-          "note": "Ported fork hunk 5 from origin/main onto the v0.23.5 target."
-        },
-        {
-          "type": "ported",
-          "note": "Ported fork hunk 6 from origin/main onto the v0.23.5 target."
-        },
-        {
-          "type": "ported",
-          "note": "Ported fork hunk 7 from origin/main onto the v0.23.5 target."
-        },
-        {
-          "type": "ported",
-          "note": "Ported fork hunk 8 from origin/main onto the v0.23.5 target."
         }
       ],
       "test": true
@@ -4982,7 +4947,8 @@
           "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
         }
       ],
-      "test": true
+      "test": true,
+      "failed": 1
     },
     {
       "path": "tests/gateway/test_session_kanban.py",
@@ -5058,10 +5024,6 @@
         {
           "type": "ported",
           "note": "Ported fork hunk 2 from origin/main onto the v0.23.5 target."
-        },
-        {
-          "type": "ported",
-          "note": "Ported fork hunk 3 from origin/main onto the v0.23.5 target."
         }
       ],
       "test": true
@@ -5135,13 +5097,10 @@
         {
           "type": "ported",
           "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
-        },
-        {
-          "type": "ported",
-          "note": "Ported fork hunk 2 from origin/main onto the v0.23.5 target."
         }
       ],
-      "test": true
+      "test": true,
+      "failed": 1
     },
     {
       "path": "tests/gateway/test_session_mutation_retry_repair.py",
@@ -5334,17 +5293,10 @@
         {
           "type": "ported",
           "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
-        },
-        {
-          "type": "ported",
-          "note": "Ported fork hunk 2 from origin/main onto the v0.23.5 target."
-        },
-        {
-          "type": "ported",
-          "note": "Ported fork hunk 3 from origin/main onto the v0.23.5 target."
         }
       ],
-      "test": true
+      "test": true,
+      "failed": 1
     },
     {
       "path": "tests/gateway/test_turn_origin.py",
@@ -5435,7 +5387,8 @@
           "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
         }
       ],
-      "test": true
+      "test": true,
+      "failed": 1
     },
     {
       "path": "tests/gateway/test_unviewed_completion_resumes_parent.py",
@@ -5494,7 +5447,8 @@
           "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
         }
       ],
-      "test": true
+      "test": true,
+      "failed": 1
     },
     {
       "path": "tests/gateway/test_worker_admission_reservation.py",
@@ -5553,7 +5507,12 @@
       "bucket": "1-2 failed",
       "status": "resolved",
       "test": true,
-      "hunks_resolution": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
+        }
+      ]
     },
     {
       "path": "tests/hermes_cli/test_backup_stability.py",
@@ -5610,13 +5569,10 @@
         {
           "type": "ported",
           "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
-        },
-        {
-          "type": "ported",
-          "note": "Ported fork hunk 2 from origin/main onto the v0.23.5 target."
         }
       ],
-      "test": true
+      "test": true,
+      "failed": 1
     },
     {
       "path": "tests/hermes_cli/test_runtime_maintenance_exclusion.py",
@@ -5675,7 +5631,8 @@
           "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
         }
       ],
-      "test": true
+      "test": true,
+      "failed": 1
     },
     {
       "path": "tests/hermes_cli/test_sessions_delete.py",
@@ -5741,18 +5698,6 @@
         {
           "type": "ported",
           "note": "Ported fork hunk 2 from origin/main onto the v0.23.5 target."
-        },
-        {
-          "type": "ported",
-          "note": "Ported fork hunk 3 from origin/main onto the v0.23.5 target."
-        },
-        {
-          "type": "ported",
-          "note": "Ported fork hunk 4 from origin/main onto the v0.23.5 target."
-        },
-        {
-          "type": "ported",
-          "note": "Ported fork hunk 5 from origin/main onto the v0.23.5 target."
         }
       ],
       "test": true
@@ -5812,17 +5757,10 @@
         {
           "type": "ported",
           "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
-        },
-        {
-          "type": "ported",
-          "note": "Ported fork hunk 2 from origin/main onto the v0.23.5 target."
-        },
-        {
-          "type": "ported",
-          "note": "Ported fork hunk 3 from origin/main onto the v0.23.5 target."
         }
       ],
-      "test": true
+      "test": true,
+      "failed": 1
     },
     {
       "path": "tests/hermes_cli/test_update_downgrade_guard.py",
@@ -5885,7 +5823,8 @@
           "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
         }
       ],
-      "test": true
+      "test": true,
+      "failed": 1
     },
     {
       "path": "tests/hermes_cli/test_web_server_sessions_compression.py",
@@ -5944,7 +5883,8 @@
           "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
         }
       ],
-      "test": true
+      "test": true,
+      "failed": 1
     },
     {
       "path": "tests/hermes_state/conftest.py",
@@ -6522,17 +6462,10 @@
         {
           "type": "ported",
           "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
-        },
-        {
-          "type": "ported",
-          "note": "Ported fork hunk 2 from origin/main onto the v0.23.5 target."
-        },
-        {
-          "type": "ported",
-          "note": "Ported fork hunk 3 from origin/main onto the v0.23.5 target."
         }
       ],
-      "test": true
+      "test": true,
+      "failed": 1
     },
     {
       "path": "tests/persistence_sqlite/core/test_commit_tail_attribution.py",
@@ -7124,7 +7057,8 @@
           "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
         }
       ],
-      "test": true
+      "test": true,
+      "failed": 1
     },
     {
       "path": "tests/persistence_sqlite/core/test_state_db_repair_non_destructive.py",
@@ -7242,17 +7176,10 @@
         {
           "type": "ported",
           "note": "Ported fork hunk 1 from origin/main onto the v0.23.5 target."
-        },
-        {
-          "type": "ported",
-          "note": "Ported fork hunk 2 from origin/main onto the v0.23.5 target."
-        },
-        {
-          "type": "ported",
-          "note": "Ported fork hunk 3 from origin/main onto the v0.23.5 target."
         }
       ],
-      "test": true
+      "test": true,
+      "failed": 1
     },
     {
       "path": "tests/persistence_sqlite/core/test_write_stall_lifecycle.py",
@@ -7363,7 +7290,12 @@
       "bucket": "1-2 failed",
       "status": "resolved",
       "test": true,
-      "hunks_resolution": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
+        }
+      ]
     },
     {
       "path": "tests/pm/test_lease_reselection.py",
@@ -7433,7 +7365,16 @@
       "bucket": "1-2 failed",
       "status": "resolved",
       "test": true,
-      "hunks_resolution": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
+        },
+        {
+          "type": "ported",
+          "note": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
+        }
+      ]
     },
     {
       "path": "tests/test_tests_tree_layout.py",
@@ -7529,7 +7470,12 @@
       "bucket": "1-2 failed",
       "status": "resolved",
       "test": true,
-      "hunks_resolution": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
+        }
+      ]
     },
     {
       "path": "tests/tools/test_delegate.py",
@@ -7598,7 +7544,16 @@
       "bucket": "1-2 failed",
       "status": "resolved",
       "test": true,
-      "hunks_resolution": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
+        },
+        {
+          "type": "ported",
+          "note": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
+        }
+      ]
     },
     {
       "path": "tests/tui_gateway/test_hosted_room_prepare_fence.py",
@@ -7653,7 +7608,12 @@
       "bucket": "1-2 failed",
       "status": "resolved",
       "test": true,
-      "hunks_resolution": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
+        }
+      ]
     },
     {
       "path": "tests/tui_gateway/test_serve_exit_flush.py",
@@ -7726,7 +7686,12 @@
       "bucket": "1-2 failed",
       "status": "resolved",
       "test": true,
-      "hunks_resolution": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
+        }
+      ]
     },
     {
       "path": "tests/tui_gateway/test_vault_preview_fill.py",
@@ -7810,7 +7775,12 @@
       "bucket": "1-2 failed",
       "status": "resolved",
       "test": false,
-      "hunks_resolution": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
+        }
+      ]
     },
     {
       "path": "tools/delegate_tool_resumable.py",
@@ -7945,7 +7915,16 @@
       "bucket": "1-2 failed",
       "status": "resolved",
       "test": false,
-      "hunks_resolution": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
+        },
+        {
+          "type": "ported",
+          "note": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
+        }
+      ]
     },
     {
       "path": "tools/session_search_tool.py",
@@ -8024,7 +8003,16 @@
       "bucket": "1-2 failed",
       "status": "resolved",
       "test": false,
-      "hunks_resolution": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
+        },
+        {
+          "type": "ported",
+          "note": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
+        }
+      ]
     },
     {
       "path": "tools/tool_result_storage.py",
@@ -8100,7 +8088,12 @@
       "bucket": "1-2 failed",
       "status": "resolved",
       "test": false,
-      "hunks_resolution": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
+        }
+      ]
     },
     {
       "path": "tui_gateway/contracts/groups_bot_relay.py",
@@ -8154,7 +8147,12 @@
       "bucket": "1-2 failed",
       "status": "resolved",
       "test": false,
-      "hunks_resolution": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
+        }
+      ]
     },
     {
       "path": "tui_gateway/server.py",
@@ -8228,12 +8226,12 @@
       "test": false,
       "hunks_resolution": [
         {
-          "resolution": "ported",
-          "note": "regenerated"
+          "type": "ported",
+          "note": "Ported documents and Windows portalocker dependency lock entries with upstream v0.23.5 package versions."
         },
         {
-          "resolution": "ported",
-          "note": "regenerated"
+          "type": "ported",
+          "note": "Ported the missing opentelemetry FastAPI/ASGI lock package entries, adapted to upstream 0.66b2/1.45.2 versions."
         }
       ]
     },
@@ -8305,7 +8303,12 @@
       "bucket": "1-2 failed",
       "status": "resolved",
       "test": false,
-      "hunks_resolution": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported rejected fork hunks onto the v0.23.5 target, preserving upstream changes."
+        }
+      ]
     },
     {
       "path": "website/docs/user-guide/features/plugins.md",

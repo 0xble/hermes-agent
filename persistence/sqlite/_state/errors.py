@@ -227,7 +227,7 @@ _PERSISTENCE_CAUSE_BY_PHRASE = (
     # RPC-wrapped errors lose their exception type; retain the same sidecar/main-file split.
     (("deleted state.db-wal", "deleted state.db-shm"), "deleted_wal"),
     (("was replaced underneath",), "replaced"),
-    (_DB_CORRUPTION_MARKERS, "corrupt"),
+    (_MALFORMED_DB_MARKERS, "corrupt"),
     (("locked", "busy"), "locked"),
     # A flush rejected by the session-row FK: the row was removed under a live agent (#123583).
     (("foreign key constraint failed",), "session_row_missing"),
