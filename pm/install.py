@@ -110,6 +110,7 @@ def _installed_location(package: Package, lockfile: Lockfile, target: str, *,
         active = _active_install_store.get()
         roots = ((active.root,) if active is not None else ()) + (paths.store_root(), paths.writable_store_root())
     search_roots = dict.fromkeys(roots)
+    primary = paths.store_root() if root_facts is None else None
     fallback = None
     for root in search_roots:
         store = Store(root)
