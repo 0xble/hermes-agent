@@ -262,10 +262,11 @@ async def test_pending_machine_turn_never_published_gets_one_queued_ack_and_no_i
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('starting', [False, True], ids=['published', 'pending-then-published'])
-@pytest.mark.parametrize('message_type', [MessageType.VOICE, MessageType.PHOTO, MessageType.DOCUMENT],
-                         ids=['voice', 'photo', 'document'])
+@pytest.mark.parametrize('message_type', [MessageType.VOICE, MessageType.AUDIO, MessageType.PHOTO,
+                                          MessageType.VIDEO, MessageType.DOCUMENT],
+                         ids=['voice', 'audio', 'photo', 'video', 'document'])
 async def test_media_behind_machine_turn_is_soft_preempted_once(tmp_path, monkeypatch, starting, message_type):
-    """A voice note or photo cuts a machine turn in queue mode exactly as typed text does."""
+    """Every preempting media type cuts a machine turn in queue mode exactly as typed text does."""
     from gateway.run import _AGENT_PENDING_SENTINEL
 
     def opener(runner, source, turn, agent):
