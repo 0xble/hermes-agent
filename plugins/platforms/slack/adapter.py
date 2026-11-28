@@ -77,6 +77,8 @@ try:  # sibling modules; support both package and flat plugin-dir import
     from .adapter_vault_code import SlackVaultCodeMixin
     from .adapter_image_batch import collect_image_uploads
     from .message_delivery import apply_context_fallback
+    from .mrkdwn_escape import HTML_ENTITIES as _SLACK_HTML_ENTITIES, HTML_ENTITY_RE as _SLACK_HTML_ENTITY_RE
+    from .mrkdwn_escape import escape_broadcasts, escape_mrkdwn
     from .adapter_forwarded import (
         append_forwards, files_with_forwarded, is_forward, own_bot_ids, shared_message_sections,
         slack_file_marker as _slack_file_marker)
@@ -96,6 +98,8 @@ except ImportError:  # pragma: no cover - plugin loaded outside package context
     from adapter_vault_code import SlackVaultCodeMixin  # type: ignore
     from adapter_image_batch import collect_image_uploads  # type: ignore
     from message_delivery import apply_context_fallback  # type: ignore
+    from mrkdwn_escape import HTML_ENTITIES as _SLACK_HTML_ENTITIES, HTML_ENTITY_RE as _SLACK_HTML_ENTITY_RE  # type: ignore
+    from mrkdwn_escape import escape_broadcasts, escape_mrkdwn  # type: ignore
     from adapter_forwarded import (  # type: ignore
         append_forwards, files_with_forwarded, is_forward, own_bot_ids, shared_message_sections,
         slack_file_marker as _slack_file_marker)
@@ -233,7 +237,6 @@ def _slack_response_payload(response: Any) -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
-_SLACK_SPECIAL_MENTION_RE = re.compile(r"<!(?:everyone|channel|here)(?:\|[^>\n]*)?>", re.IGNORECASE)
 
 # Thread-root images delivered on a mid-thread cold start; other messages' files
 # are text markers only (the root is usually the artifact the mention is about).
@@ -733,8 +736,6 @@ _SLACK_DATE_RE = re.compile(r"<!date\^([^>|]*)(?:\|([^>]*))?>")
 #: query differ between flat text and a ``channel_id``/``message_ts``-only payload).
 _SLACK_PERMALINK_RE = re.compile(r"https?://[^\s/]+/(archives/[A-Za-z0-9]+/p\d+)(?:\?[^\s)]*)?")
 _SLACK_INLINE_STYLE_RE = re.compile(r"([*_~])([^\n]+?)\1")
-_SLACK_HTML_ENTITY_RE = re.compile(r"&(amp|lt|gt);")
-_SLACK_HTML_ENTITIES = {"amp": "&", "lt": "<", "gt": ">"}
 
 
 def _unescape_slack_entities(text: str) -> str:
@@ -2447,7 +2448,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackReactionsMixin, SlackThreadSt
                 blocks = self._maybe_blocks(content, metadata)
                 if blocks or (metadata or {}).get("notice_style") == "context":
                     update_kwargs["blocks"] = blocks or []
-                apply_context_fallback(update_kwargs, content)
+                apply_context_fallback(update_kwargs, content, metadata)
             await self._call_with_block_fallback(
                 lambda: self._client_for(chat_id, metadata), "chat_update", update_kwargs, "edit")
             if finalize:
@@ -3083,7 +3084,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackReactionsMixin, SlackThreadSt
     def _context_notice_payload(self, content: str, metadata: Optional[dict[str, Any]]) -> dict:
         """Context-only fields for ephemeral transports, without changing unmarked replies."""
         if (metadata or {}).get("notice_style") == "context":
-            payload = apply_context_fallback({"blocks": self._maybe_blocks(content, metadata)}, content)
+            payload = apply_context_fallback({"blocks": self._maybe_blocks(content, metadata)}, content, metadata)
             if "text" in payload:
                 return payload
         return {}
@@ -3148,8 +3149,8 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackReactionsMixin, SlackThreadSt
             placeholders[key] = value
             return key
 
-        # <!everyone>/<!channel>/<!here> broadcast even from bots; escape the leading `<`.
-        text = _SLACK_SPECIAL_MENTION_RE.sub(lambda m: m.group(0).replace("<", "&lt;", 1), content)
+        # Broadcast mentions are escaped before code is protected, so even a code span cannot ping.
+        text = escape_broadcasts(content)
 
         def _protect_fence(m):
             # Slack renders the language tag literally, so drop it — only for a line-start
@@ -3176,14 +3177,12 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackReactionsMixin, SlackThreadSt
             zw = "\u200b" if inner and not (inner[-1].isalnum() or inner[-1] == "_") else ""
             return _ph(f"*{inner}{zw}*")
 
-        # Ordered passes: protect code/links/entities/quotes, escape, then convert emphasis.
-        # Escaping unescapes first in ONE regex pass (sequential replaces would decode
-        # "&amp;lt;" twice). ``None`` marks the escape step.
+        # Ordered passes: protect code/links/quotes, escape (setting entities aside), then convert
+        # emphasis. ``None`` marks the escape step.
         passes = (
             (r"(```(?:[^\n]*\n)?[\s\S]*?```)", _protect_fence, 0),
             (r"(`[^`]+`)", lambda m: _ph(m.group(0)), 0),
             (r"(?<!!)\[([^\]]+)\]\(([^()]*(?:\([^()]*\)[^()]*)*)\)", _convert_markdown_link, 0),
-            (r"(<(?:[@#!]|(?:https?|mailto|tel):)[^>\n]+>)", lambda m: _ph(m.group(1)), 0),
             (r"^(>+\s)", lambda m: _ph(m.group(0)), re.MULTILINE),
             None,
             (r"^#{1,6}\s+(.+)$", _convert_header, re.MULTILINE),
@@ -3194,8 +3193,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackReactionsMixin, SlackThreadSt
             (r"~~(.+?)~~", lambda m: _ph(f"~{m.group(1)}~"), 0))
         for step in passes:
             if step is None:
-                text = _SLACK_HTML_ENTITY_RE.sub(lambda m: _SLACK_HTML_ENTITIES[m.group(1)], text)
-                text = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+                text = escape_mrkdwn(text, set_aside=_ph)  # entities stay behind placeholders
             else:
                 pattern, fn, flags = step
                 text = re.sub(pattern, fn, text, flags=flags)

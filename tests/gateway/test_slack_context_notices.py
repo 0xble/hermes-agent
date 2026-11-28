@@ -290,15 +290,19 @@ async def test_multi_chunk_notice_uses_normal_rendering(adapter):
 
 @pytest.mark.asyncio
 async def test_context_fallback_text_is_escaped_on_every_transport(adapter):
-    """Slack parses the plain ``text`` fallback as mrkdwn, so a notice's control sequences must
-    arrive escaped: ``<!channel>`` would otherwise mention the whole channel, and a bare ``&``,
-    ``<`` or ``>`` breaks rendering. Post, edit and ephemeral notices share one fallback rule."""
+    """Slack parses the plain ``text`` fallback as mrkdwn, and posts it as the visible message when
+    it rejects the blocks. It is escaped like the rendered block: ``<!channel>`` cannot mention the
+    channel and a bare ``&``, ``<`` or ``>`` cannot break it, while user and channel mentions and
+    links stay live and already-escaped text is not escaped twice. Post, edit and ephemeral notices
+    share one fallback rule."""
     slack, client = adapter
     client.chat_postEphemeral.return_value = {"ok": True, "ts": "1.2"}
     slack._client_for = MagicMock(return_value=client)
     metadata = {"thread_id": "1.0", "notice_style": "context"}
-    content = "✓ **Saved:** <!channel> R&D <b> > 2"
-    escaped = "✓ Saved: &lt;!channel&gt; R&amp;D &lt;b&gt; &gt; 2"
+    content = ("✓ **Saved:** <!channel> for <@U123> in <#C9|ops>, <https://x.io/a?b=1&c=2|docs>. "
+               "R&D, R&amp;D <b> > 2")
+    escaped = ("✓ Saved: &lt;!channel&gt; for <@U123> in <#C9|ops>, <https://x.io/a?b=1&c=2|docs>. "
+               "R&amp;D, R&amp;D &lt;b&gt; &gt; 2")
     await slack.send_or_update_status("C1", "receipt", content, metadata=metadata)
     await slack.send_or_update_status("C1", "receipt", content, metadata=metadata)
     assert (await slack.send_private_notice("C1", "U1", content, metadata=metadata)).success
@@ -306,6 +310,24 @@ async def test_context_fallback_text_is_escaped_on_every_transport(adapter):
         payload = method.await_args.kwargs
         assert payload["blocks"][0]["type"] == "context"
         assert payload["text"] == escaped, method
+
+
+@pytest.mark.asyncio
+async def test_rich_reply_with_a_leading_context_line_keeps_its_formatted_text():
+    """Only producer-marked notices get the stripped fallback. An ordinary rich reply whose first
+    line renders as a ``-#`` context block keeps its formatted mrkdwn text."""
+    slack = SlackAdapter(PlatformConfig(enabled=True, token="xoxb-test", extra={"rich_blocks": True}))
+    slack._app = MagicMock()
+    slack._running = True
+    client = AsyncMock()
+    client.chat_postMessage.return_value = {"ts": "1.2"}
+    slack._get_client = MagicMock(return_value=client)
+    slack.stop_typing = AsyncMock()
+    content = "-# fine print for <@U123>\n**The answer** is 42"
+    assert (await slack.send("C1", content)).success
+    payload = client.chat_postMessage.await_args.kwargs
+    assert payload["blocks"][0]["type"] == "context"
+    assert payload["text"] == slack.format_message(content)
 
 
 def test_command_marker_preserves_ephemeral_type_and_expiry():

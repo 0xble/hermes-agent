@@ -5,21 +5,28 @@ from __future__ import annotations
 import re
 from typing import Any, Optional
 
+try:
+    from .mrkdwn_escape import escape_mrkdwn
+except ImportError:  # pragma: no cover - plugin loaded outside package context
+    from mrkdwn_escape import escape_mrkdwn  # type: ignore
+
 
 _SPEAKER = re.compile(r"^\*([^*\n]{1,200}):\*", re.MULTILINE)
 
 
-def apply_context_fallback(payload: dict[str, Any], content: str) -> dict[str, Any]:
-    """Give a context-block notice its plain ``text`` fallback, escaped for Slack's mrkdwn parse.
+def apply_context_fallback(
+    payload: dict[str, Any], content: str, metadata: Optional[dict[str, Any]],
+) -> dict[str, Any]:
+    """Give a context notice's payload its plain ``text`` fallback, escaped like the rendered block.
 
-    Slack reads ``text`` for notifications and screen readers: ``<!channel>`` there would mention
-    the channel, and a bare ``&``, ``<`` or ``>`` breaks rendering. Other payloads are unchanged.
+    Slack reads ``text`` for notifications and screen readers, and posts it as the visible message
+    when it rejects the blocks. Only producer-marked notices get it: a rich reply whose first line
+    is a ``-#`` context line keeps its formatted text. Other payloads are unchanged.
     """
     blocks = payload.get("blocks")
-    if blocks and blocks[0]["type"] == "context":
+    if (metadata or {}).get("notice_style") == "context" and blocks and blocks[0]["type"] == "context":
         from gateway.platforms.helpers import strip_markdown
-        text = strip_markdown(content)
-        payload["text"] = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        payload["text"] = escape_mrkdwn(strip_markdown(content))
     return payload
 
 
@@ -72,7 +79,7 @@ async def post_chunks(
         messages = [dict(text=chunk, mrkdwn=True, **({"blocks": blocks} if blocks and i == 0 else {}))
                     for i, chunk in enumerate(chunks)]
     if transcript is None and blocks:
-        apply_context_fallback(messages[0], content)
+        apply_context_fallback(messages[0], content, metadata)
     broadcast = adapter.config.extra.get("reply_broadcast", False)
     last_result = None
     for i, message in enumerate(messages):
