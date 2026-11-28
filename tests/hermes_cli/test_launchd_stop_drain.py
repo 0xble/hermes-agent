@@ -17,7 +17,7 @@ class TestLaunchdStopWaitsOutTheDrain:
     def stop_env(self, tmp_path, monkeypatch):
         import hermes_cli.gateway_launchd as gateway_launchd
         state = {"bootout_rc": 0, "kills": [], "terms": [], "exit_at": 34.0, "now": 0.0,
-                 "supervised": 77400, "subtree": {4242}, "guards": []}
+                 "supervised": 77400, "subtree": {4242}, "guards": [], "probed": []}
 
         def fake_run(argv, *a, **k):
             if argv[:2] == ["launchctl", "bootout"] and state["bootout_rc"]:
@@ -47,11 +47,13 @@ class TestLaunchdStopWaitsOutTheDrain:
         monkeypatch.setattr("gateway.status.get_process_start_time", lambda pid: 1.0)
 
         def strict_identity(pid_path):
+            state["probed"].append(pid_path)
             if state.get("identity_error"):
                 raise RuntimeError(state["identity_error"])
             return None if state["now"] >= state["exit_at"] or state["kills"] else (4242, 1.0)
 
         monkeypatch.setattr("gateway.status.get_running_pid_identity_strict", strict_identity)
+        monkeypatch.setattr("gateway.status._get_pid_path", lambda: tmp_path / "gateway.b.pid")
         monkeypatch.setattr("gateway.status.terminate_pid", cli_terminate)
         monkeypatch.setattr(gateway_cli, "terminate_pid", cli_terminate)
         return state
@@ -74,6 +76,7 @@ class TestLaunchdStopWaitsOutTheDrain:
         gateway_cli.launchd_stop()
         assert stop_env["terms"] == [4242]
         assert stop_env["guards"] == [1.0]  # signalled only as the recorded process
+        assert stop_env["probed"][0].name == "gateway.b.pid"  # the serving slot, e.g. a promoted b
         assert stop_env["kills"] == []
 
     def test_unverifiable_owner_gets_no_unguarded_sigterm(self, stop_env):

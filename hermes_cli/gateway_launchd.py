@@ -1093,12 +1093,12 @@ def _launchd_stop_locked():
         # A SIGTERMed gateway drains (notify, then cron and delegation waits) and launchd SIGKILLs a
         # job it owns at ExitTimeOut anyway. A 5s CLI SIGKILL cut that drain short, so interrupted
         # turns were never marked for resume and the next boot paid unclean recovery.
-        from gateway.status import get_running_pid_identity_strict, terminate_pid
+        from gateway.status import _get_pid_path, get_running_pid_identity_strict, terminate_pid
         try:
             # The start time comes from the PID and lock records validated against the live
             # process, so a recycled PID is refused. Ambiguous runtime state skips the signal; the
             # wait below still ends a stuck owner with its own guarded backstop.
-            identity = get_running_pid_identity_strict(_gw().get_hermes_home() / "gateway.pid")
+            identity = get_running_pid_identity_strict(_get_pid_path())  # the serving slot's files
         except (RuntimeError, OSError):
             identity = None
         if identity is not None and identity[0] not in launchd_owned:
