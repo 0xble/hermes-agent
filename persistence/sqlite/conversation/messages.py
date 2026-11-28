@@ -52,6 +52,7 @@ from ._store.todo import get_latest_todo_result
 from ._store.transcript_repair import _active_logical_message_row, transcript_row_snapshot
 from ._errors import refusals
 from ._store import stored_reads, timeline
+from hermes_state_prune_budget import check_prune_budget, prune_sql
 
 __all__ = ["SQLiteMessageRepository"]
 
@@ -740,10 +741,12 @@ class SQLiteMessageRepository:
         # No row cap: a capped read answered "unknown" past it and the sweep then kept every file for good.
         holder = self._store.holder()
         with _refusals(holder):
-            with holder._read_ctx() as conn:
+            with holder._read_ctx() as conn, prune_sql(conn):
                 cur = conn.execute(f"SELECT content, api_content FROM messages WHERE {SPILLOVER_SQL_FILTER}")
                 while rows := cur.fetchmany(2000):
-                    yield from ((content, api_content) for content, api_content in rows)
+                    for content, api_content in rows:
+                        check_prune_budget()
+                        yield content, api_content
 
     def read_snapshot(self) -> ContextManager[ReadCheck]:
         return self._store.holder().transcript_read_snapshot()
