@@ -212,6 +212,13 @@ class PluginEviction:
         # The snapshot the update decided from: a user edit since then refuses publication.
         self.configs = selection_snapshot() if configs is None else configs
         self.tried = tried = tried or {}
+        for plugins_dir, name, plugin_dir in entries:
+            reason = reasons.get(plugin_dir.resolve())
+            if reason and _is_bundled_provider((plugins_dir, name, plugin_dir)):
+                raise InstallError(
+                    "venv",
+                    f"bundled memory provider '{name}' cannot be evicted: {reason}",
+                )
         by_home: dict[Path, list[tuple[str, Path, str | None]]] = {}
         for plugins_dir, name, plugin_dir in entries:
             if plugin_dir.resolve() in reasons:
@@ -333,12 +340,16 @@ class _EvictingUpdate:
         def fits(plugin_dir: Path) -> bool:
             return plugin_dir.resolve() not in reasons and plugin_dir.resolve() not in waiting
 
+        for entry in entries:
+            if (reason := reasons.get(entry[2].resolve())) and _is_bundled_provider(entry):
+                raise InstallError("venv", f"bundled memory provider '{entry[1]}' cannot be evicted: {reason}")
         # Keep every fitting package-declaring plugin through retries so core-satisfied
         # constraints stay in any shared solve triggered by a retried plugin.
         self.kept = list(dict.fromkeys(
             plugin_dir for _plugins_dir, _name, plugin_dir in entries
             if fits(plugin_dir) and read_python_declaration(plugin_dir).installs_packages
         ))
+        self.kept.sort(key=lambda member: not _is_bundled_provider((member.parent, member.name, member)))
 
         def _needs_trial(plugin_dir: Path) -> bool:
             if not read_python_declaration(plugin_dir).installs_packages:
@@ -359,6 +370,9 @@ class _EvictingUpdate:
                            if fits(entry[2]) and _needs_trial(entry[2])
                            and record.get("tried") != self.fingerprint(entry[2], baseline)),
                           key=lambda entry: "tried" in recorded[entry])
+        from pm.worker_budget import reserve_eviction_builds
+
+        reserve_eviction_builds(len(self.kept) + len(self.due))
 
     def _effective_members(self, candidates: list[Path]) -> list[Path]:
         from pm.workspace import select_workspace_members

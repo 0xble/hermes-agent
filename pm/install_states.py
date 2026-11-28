@@ -100,9 +100,29 @@ def orphan_install_states(installs: Path) -> list[Path]:
 
 
 @contextlib.contextmanager
+def _install_fence(state: Path):
+    """Hold the stable, recovery, and legacy install locks without waiting."""
+    from pm.environments import install_recovery_lock_path, install_state_lock
+    from pm.filesystem import lock_path
+
+    with install_state_lock(state, timeout=0) as stable_held:
+        if not stable_held:
+            yield False
+            return
+        fd = lock_path(install_recovery_lock_path(state), timeout=0, create_dir=True)
+        if fd is None:
+            yield False
+            return
+        try:
+            with _install_lock(state) as legacy_held:
+                yield legacy_held
+        finally:
+            os.close(fd)
+
+
+@contextlib.contextmanager
 def _install_lock(state: Path):
-    """Hold the state's install lock (``runtime_lock``'s) without waiting: yields False while
-    another process holds it, or when it cannot even be opened."""
+    """Hold the legacy per-state lock without waiting, alongside stable locks."""
     from hermes_cli.runtime_state import install_lock_paths
     from pm.filesystem import moved_lock
 
@@ -153,9 +173,6 @@ def _remove_contents(state: Path) -> bool:
     return not any(child.name not in _KEPT_UNTIL_LAST for child in state.iterdir())
 
 
-_KEPT_UNTIL_LAST = frozenset({"inputs", ".install.lock"})
-
-
 def collect_orphan_install_states(installs: Path) -> list[Path]:
     """Remove every unheld orphan state dir under *installs*; returns what was removed.
 
@@ -168,18 +185,22 @@ def collect_orphan_install_states(installs: Path) -> list[Path]:
     retention = _retention_seconds(installs.parent)
     removed: list[Path] = []
     for state in [s for s in sorted(installs.iterdir()) if _is_orphan(s, data_root, retention)]:
-        with _install_lock(state) as locked:
-            if not locked or not _is_orphan(state, data_root, retention) or _leased(state):
-                logger.debug("orphan install state %s is held or back in use; skipped", state.name)
-                continue
-            emptied = _remove_contents(state)
-            if emptied:  # still under the lock: only the record is left, so it goes last
-                shutil.rmtree(long_root(state / "inputs"), ignore_errors=True)
-                # POSIX: unlink while still holding it. A launcher already waiting on this file
-                # then sees it gone once it gets the lock and retries on a fresh one (lock_path);
-                # unlinked after release, the path could be a file that launcher just made.
-                if os.name != "nt":
-                    _unlink_locks(state)
+        try:
+            with _install_fence(state) as locked:
+                if not locked or not _is_orphan(state, data_root, retention) or _leased(state):
+                    logger.debug("orphan install state %s is held or back in use; skipped", state.name)
+                    continue
+                emptied = _remove_contents(state)
+                if emptied:  # still under the locks: only the record and legacy locks remain
+                    shutil.rmtree(long_root(state / "inputs"), ignore_errors=True)
+                    # POSIX: unlink while still holding it. A launcher already waiting on this file
+                    # then sees it gone once it gets the lock and retries on a fresh one (lock_path);
+                    # unlinked after release, the path could be a file that launcher just made.
+                    if os.name != "nt":
+                        _unlink_locks(state)
+        except OSError:
+            logger.debug("orphan install state %s could not be fenced; skipped", state.name, exc_info=True)
+            continue
         if not emptied:
             logger.debug("orphan install state %s only partly removed; retried next pass", state.name)
             continue
