@@ -1561,8 +1561,15 @@
    "failed": 1,
    "fuzzed": 0,
    "bucket": "1-2 failed",
-   "status": "partial-rejects",
-   "test": false
+   "status": "resolved",
+   "test": false,
+   "hunks_resolution": [
+    {
+     "hunk": 2,
+     "type": "upstream-equivalent",
+     "note": "Target already contains the upstream v0.23.5 change for this rejected hunk."
+    }
+   ]
   },
   {
    "path": "hermes_cli/default_plugins.py",
@@ -1609,8 +1616,20 @@
    "failed": 2,
    "fuzzed": 0,
    "bucket": "1-2 failed",
-   "status": "partial-rejects",
-   "test": false
+   "status": "resolved",
+   "test": false,
+   "hunks_resolution": [
+    {
+     "hunk": 2,
+     "type": "upstream-equivalent",
+     "note": "Target already contains the upstream v0.23.5 change for this rejected hunk."
+    },
+    {
+     "hunk": 18,
+     "type": "upstream-equivalent",
+     "note": "Target already contains the upstream v0.23.5 change for this rejected hunk."
+    }
+   ]
   },
   {
    "path": "hermes_cli/goals.py",
@@ -1657,8 +1676,15 @@
    "failed": 1,
    "fuzzed": 0,
    "bucket": "1-2 failed",
-   "status": "partial-rejects",
-   "test": false
+   "status": "resolved",
+   "test": false,
+   "hunks_resolution": [
+    {
+     "hunk": 2,
+     "type": "upstream-equivalent",
+     "note": "Target already contains the upstream v0.23.5 change for this rejected hunk."
+    }
+   ]
   },
   {
    "path": "hermes_cli/loops.py",
@@ -1705,8 +1731,15 @@
    "failed": 1,
    "fuzzed": 0,
    "bucket": "1-2 failed",
-   "status": "partial-rejects",
-   "test": false
+   "status": "resolved",
+   "test": false,
+   "hunks_resolution": [
+    {
+     "hunk": 2,
+     "type": "upstream-equivalent",
+     "note": "Target already contains the upstream v0.23.5 change for this rejected hunk."
+    }
+   ]
   },
   {
    "path": "hermes_cli/plugin_host.py",
@@ -1799,8 +1832,15 @@
    "failed": 1,
    "fuzzed": 0,
    "bucket": "1-2 failed",
-   "status": "partial-rejects",
-   "test": false
+   "status": "resolved",
+   "test": false,
+   "hunks_resolution": [
+    {
+     "hunk": 2,
+     "type": "upstream-equivalent",
+     "note": "Target already contains the upstream v0.23.5 change for this rejected hunk."
+    }
+   ]
   },
   {
    "path": "hermes_cli/version_info.py",
@@ -2425,8 +2465,15 @@
    "failed": 1,
    "fuzzed": 0,
    "bucket": "1-2 failed",
-   "status": "partial-rejects",
-   "test": false
+   "status": "resolved",
+   "test": false,
+   "hunks_resolution": [
+    {
+     "hunk": 2,
+     "type": "upstream-equivalent",
+     "note": "Target already contains the upstream v0.23.5 change for this rejected hunk."
+    }
+   ]
   },
   {
    "path": "scripts/run_tests.sh",
@@ -2477,8 +2524,15 @@
    "failed": 1,
    "fuzzed": 0,
    "bucket": "1-2 failed",
-   "status": "partial-rejects",
-   "test": false
+   "status": "resolved",
+   "test": false,
+   "hunks_resolution": [
+    {
+     "hunk": 2,
+     "type": "upstream-equivalent",
+     "note": "Target already contains the upstream v0.23.5 change for this rejected hunk."
+    }
+   ]
   },
   {
    "path": "tests/acp_adapter/test_gateway_catalog_reset_owner.py",
@@ -5525,8 +5579,15 @@
    "failed": 1,
    "fuzzed": 0,
    "bucket": "1-2 failed",
-   "status": "partial-rejects",
-   "test": true
+   "status": "resolved",
+   "test": true,
+   "hunks_resolution": [
+    {
+     "hunk": 2,
+     "type": "upstream-equivalent",
+     "note": "Target already contains the upstream v0.23.5 change for this rejected hunk."
+    }
+   ]
   },
   {
    "path": "tests/persistence_sqlite/core/test_active_conversation_replay.py",
@@ -6165,8 +6226,15 @@
    "failed": 1,
    "fuzzed": 0,
    "bucket": "1-2 failed",
-   "status": "partial-rejects",
-   "test": true
+   "status": "resolved",
+   "test": true,
+   "hunks_resolution": [
+    {
+     "hunk": 2,
+     "type": "upstream-equivalent",
+     "note": "Target already contains the upstream v0.23.5 change for this rejected hunk."
+    }
+   ]
   },
   {
    "path": "tests/persistence_sqlite/core/test_state_db_repair_loop_mtime.py",
@@ -6249,8 +6317,15 @@
    "failed": 1,
    "fuzzed": 0,
    "bucket": "1-2 failed",
-   "status": "partial-rejects",
-   "test": true
+   "status": "resolved",
+   "test": true,
+   "hunks_resolution": [
+    {
+     "hunk": 2,
+     "type": "upstream-equivalent",
+     "note": "Target already contains the upstream v0.23.5 change for this rejected hunk."
+    }
+   ]
   },
   {
    "path": "tests/persistence_sqlite/core/test_worker_admission_index.py",
@@ -6357,8 +6432,20 @@
    "failed": 2,
    "fuzzed": 0,
    "bucket": "1-2 failed",
-   "status": "partial-rejects",
-   "test": true
+   "status": "resolved",
+   "test": true,
+   "hunks_resolution": [
+    {
+     "hunk": 2,
+     "type": "upstream-equivalent",
+     "note": "Target already contains the upstream v0.23.5 change for this rejected hunk."
+    },
+    {
+     "hunk": 11,
+     "type": "upstream-equivalent",
+     "note": "Target already contains the upstream v0.23.5 change for this rejected hunk."
+    }
+   ]
   },
   {
    "path": "tests/persistence_sqlite/workers/test_runtime_worker_children.py",
@@ -6433,8 +6520,15 @@
    "failed": 1,
    "fuzzed": 0,
    "bucket": "1-2 failed",
-   "status": "partial-rejects",
-   "test": true
+   "status": "resolved",
+   "test": true,
+   "hunks_resolution": [
+    {
+     "hunk": 2,
+     "type": "upstream-equivalent",
+     "note": "Target already contains the upstream v0.23.5 change for this rejected hunk."
+    }
+   ]
   },
   {
    "path": "tests/test_session_spillover_cleanup.py",
@@ -6521,8 +6615,15 @@
    "failed": 1,
    "fuzzed": 0,
    "bucket": "1-2 failed",
-   "status": "partial-rejects",
-   "test": true
+   "status": "resolved",
+   "test": true,
+   "hunks_resolution": [
+    {
+     "hunk": 2,
+     "type": "upstream-equivalent",
+     "note": "Target already contains the upstream v0.23.5 change for this rejected hunk."
+    }
+   ]
   },
   {
    "path": "tests/tools/test_cron_run_notice_usage.py",
@@ -6745,8 +6846,15 @@
    "failed": 1,
    "fuzzed": 0,
    "bucket": "1-2 failed",
-   "status": "partial-rejects",
-   "test": false
+   "status": "resolved",
+   "test": false,
+   "hunks_resolution": [
+    {
+     "hunk": 2,
+     "type": "upstream-equivalent",
+     "note": "Target already contains the upstream v0.23.5 change for this rejected hunk."
+    }
+   ]
   },
   {
    "path": "tools/async_delegation.py",
@@ -6881,8 +6989,20 @@
    "failed": 2,
    "fuzzed": 0,
    "bucket": "1-2 failed",
-   "status": "partial-rejects",
-   "test": false
+   "status": "resolved",
+   "test": false,
+   "hunks_resolution": [
+    {
+     "hunk": 2,
+     "type": "upstream-equivalent",
+     "note": "Target already contains the upstream v0.23.5 change for this rejected hunk."
+    },
+    {
+     "hunk": 15,
+     "type": "upstream-equivalent",
+     "note": "Target already contains the upstream v0.23.5 change for this rejected hunk."
+    }
+   ]
   },
   {
    "path": "tools/process_registry.py",
@@ -6961,8 +7081,20 @@
    "failed": 2,
    "fuzzed": 0,
    "bucket": "1-2 failed",
-   "status": "partial-rejects",
-   "test": false
+   "status": "resolved",
+   "test": false,
+   "hunks_resolution": [
+    {
+     "hunk": 2,
+     "type": "upstream-equivalent",
+     "note": "Target already contains the upstream v0.23.5 change for this rejected hunk."
+    },
+    {
+     "hunk": 17,
+     "type": "upstream-equivalent",
+     "note": "Target already contains the upstream v0.23.5 change for this rejected hunk."
+    }
+   ]
   },
   {
    "path": "tools/terminal_tool_background.py",
@@ -7208,8 +7340,15 @@
    "failed": 1,
    "fuzzed": 0,
    "bucket": "1-2 failed",
-   "status": "partial-rejects",
-   "test": false
+   "status": "resolved",
+   "test": false,
+   "hunks_resolution": [
+    {
+     "hunk": 2,
+     "type": "upstream-equivalent",
+     "note": "Target already contains the upstream v0.23.5 change for this rejected hunk."
+    }
+   ]
   },
   {
    "path": "website/docs/user-guide/configuration.md",

@@ -1,9 +1,0 @@
---- fork diff ae2a81ccc00e..origin/main hermes_cli/config_migrations.py -> hermes_cli/config_migrations.py; target hermes_cli/config_migrations.py
-@@ -926,6 +927,7 @@
-         section="agent", key="clarify_timeout", old=3600, new=90,
-         added="agent.clarify_timeout=90",
-         message="  ✓ Lowered agent.clarify_timeout from 3600 to 90 seconds (unanswered questions no longer hold the chat for an hour)")),
-+    (54, migrate_to_54),
- )
- 
- #: Steps triggered by a legacy key or identifier (a renamed or retired key, a removed plugin or
