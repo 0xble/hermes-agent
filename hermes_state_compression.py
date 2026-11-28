@@ -737,7 +737,7 @@ class SessionCompressionMixin:
             return self._session_turn_lease_key_on_conn(conn, session_id)
 
     def try_acquire_session_turn_lease(
-        self, session_id: str, holder: str, *, ttl_seconds: float = COMPRESSION_LOCK_TTL_SECONDS, patience_s: Optional[float] = None,
+        self, session_id: str, holder: str, *, ttl_seconds: float = 300.0, patience_s: Optional[float] = None,
     ) -> bool:
         """Atomically acquire the cross-process turn lease for a conversation (keyed by the
         lineage root). The walk, the INSERT, and reclaim of expired or dead-local-PID leases
@@ -762,7 +762,7 @@ class SessionCompressionMixin:
         return bool(self._execute_write(_do, patience_s=patience_s, session_ids=(session_id,), skip_result=True))
 
     def acquire_session_turn_lease(
-        self, session_id: str, holder: str, *, ttl_seconds: float = COMPRESSION_LOCK_TTL_SECONDS,
+        self, session_id: str, holder: str, *, ttl_seconds: float = 300.0,
         wait_seconds: float = 1800.0, poll_interval_seconds: float = 1.0, on_wait=None,
         wait_notice_interval_seconds: float = 15.0, should_abort=None, acquire_patience_s: float = 0.5,
         on_contended=None,
@@ -835,7 +835,7 @@ class SessionCompressionMixin:
         return float(row[0]) if row else None
 
     def refresh_session_turn_lease(
-        self, session_id: str, holder: str, *, ttl_seconds: float = COMPRESSION_LOCK_TTL_SECONDS, patience_s: Optional[float] = None,
+        self, session_id: str, holder: str, *, ttl_seconds: float = 300.0, patience_s: Optional[float] = None,
     ) -> bool:
         """Extend a turn lease only while ``holder`` still owns it. ``expires_at`` is stamped before
         the write-lock wait, so a caller timestamp taken before this call never exceeds it."""
