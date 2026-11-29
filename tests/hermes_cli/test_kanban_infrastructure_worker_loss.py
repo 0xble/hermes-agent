@@ -76,11 +76,14 @@ def test_card_side_worker_exception_is_not_mistaken_for_a_channel_loss(board):  
     assert "infrastructure" not in json.loads(run["metadata"] or "{}")
 
 
-def test_worker_error_frame_reserves_managed_worker_failed_for_persistence_errors():
+def test_worker_error_frame_reserves_managed_worker_failed_for_owner_link_loss():
     from agent.managed_worker import worker_error_reason
-    from agent.runtime_session_store import WorkerPersistenceError
+    from agent.runtime_session_store import WorkerOwnerLinkLost, WorkerPersistenceError
 
-    assert worker_error_reason(WorkerPersistenceError("owner_unavailable")) == "managed_worker_failed"
+    assert worker_error_reason(WorkerOwnerLinkLost("owner_unavailable")) == "managed_worker_failed"
+    # An owner's refusal is an answer, not a lost link: it stays a card crash.
+    for refusal in ("invalid_params", "permission_denied", "stale_generation"):
+        assert worker_error_reason(WorkerPersistenceError(refusal)) == "managed_worker_exception"
     assert worker_error_reason(RuntimeError("card-side failure")) == "managed_worker_exception"
     from agent.runtime_session_store import WorkerAnswerTimeout
     assert worker_error_reason(WorkerAnswerTimeout("worker.persist phase=answer timeout=20s")) == "managed_worker_failed"
@@ -137,3 +140,108 @@ def test_infrastructure_losses_do_not_count_toward_the_systemic_fingerprint(boar
     tripped = kbd._account_crashes(board.conn, [(f"t_mix{n}", 1, "c", d) for n, d in enumerate(dead)])
     assert tripped == []
     assert [board.state(f"t_mix{n}")["consecutive_failures"] for n in range(3)] == [1, 1, 0]
+
+
+def test_a_card_tools_own_websocket_close_stays_a_card_crash():
+    """A ConnectionClosed a card raised itself (an MCP or websocket tool) is not the owner link."""
+    from websockets.exceptions import ConnectionClosedError
+    from websockets.frames import Close
+
+    from agent.managed_worker import worker_error_reason
+
+    closed = ConnectionClosedError(Close(1011, "tool server went away"), None)
+    assert worker_error_reason(closed) == "managed_worker_exception"
+    try:
+        try:
+            raise closed
+        except ConnectionClosedError as exc:
+            raise RuntimeError("mcp call failed") from exc
+    except RuntimeError as wrapped:
+        assert worker_error_reason(wrapped) == "managed_worker_exception"
+
+
+def _owner_rpc(monkeypatch, tmp_path, owner):
+    """A real WorkerRPC dialing a loopback owner whose handler is *owner*."""
+    import threading
+    from types import SimpleNamespace
+
+    from websockets.sync.server import serve
+
+    from agent import runtime_session_store as store
+    from hermes_cli import gateway_client, gateway_runtime
+    import hermes_cli.gateway_runtime_discovery as discovery
+
+    server = serve(owner, "127.0.0.1", 0, subprotocols=["hermes-gateway-v1"])
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    endpoint = SimpleNamespace(api_origin=f"http://127.0.0.1:{server.socket.getsockname()[1]}", control_home=None)
+    monkeypatch.setattr(gateway_runtime, "discover_gateway_endpoint",
+                        lambda home, timeout: SimpleNamespace(state="ready", endpoint=endpoint, reason_code=None))
+    monkeypatch.setattr(discovery, "query_identify", lambda home, timeout: {"pid": -1})
+    monkeypatch.setattr(gateway_client, "_session_ticket", lambda home, endpoint, purpose, timeout=5: "ticket")
+    for name in ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    return store.WorkerRPC(tmp_path), server
+
+
+def test_an_owner_refusal_over_the_real_link_stays_a_card_crash(monkeypatch, tmp_path):
+    import json
+
+    from agent.managed_worker import worker_error_reason
+    from agent.runtime_session_store import WorkerOwnerLinkLost, WorkerPersistenceError
+
+    def owner(ws):
+        request = json.loads(ws.recv())
+        ws.send(json.dumps({"jsonrpc": "2.0", "id": request["id"],
+                            "error": {"code": -32602, "message": "invalid_params"}}))
+
+    rpc, server = _owner_rpc(monkeypatch, tmp_path, owner)
+    try:
+        with pytest.raises(WorkerPersistenceError, match="invalid_params") as refused:
+            rpc("worker.persist")
+    finally:
+        server.shutdown()
+    assert not isinstance(refused.value, WorkerOwnerLinkLost)
+    assert worker_error_reason(refused.value) == "managed_worker_exception"
+
+
+def test_an_owner_that_drops_the_link_mid_call_is_channel_loss(monkeypatch, tmp_path):
+    from agent.managed_worker import worker_error_reason
+    from agent.runtime_session_store import WorkerOwnerLinkLost
+
+    def owner(ws):
+        ws.recv()
+        ws.close()  # the owner goes away before answering
+
+    rpc, server = _owner_rpc(monkeypatch, tmp_path, owner)
+    try:
+        with pytest.raises(WorkerOwnerLinkLost, match="owner_link_lost") as lost:
+            rpc("worker.persist")
+    finally:
+        server.shutdown()
+    assert worker_error_reason(lost.value) == "managed_worker_failed"
+
+
+@pytest.mark.parametrize(
+    ("raised", "reason"),
+    [("link", "managed_worker_failed"), ("refusal", "managed_worker_exception")],
+)
+def test_a_stored_failure_keeps_its_kind_when_flush_raises_it_again(tmp_path, raised, reason):
+    """flush_token_counts re-raises the journal's stored failure: a lost link stays channel loss
+    and an owner refusal stays a card crash."""
+    from agent.managed_worker import worker_error_reason
+    from agent.runtime_session_store import RuntimeSessionStore, WorkerOwnerLinkLost, WorkerPersistenceError
+
+    def rpc(method, **params):
+        if raised == "link":
+            raise WorkerOwnerLinkLost("owner_link_lost: ConnectionResetError")
+        raise WorkerPersistenceError("invalid_params")
+
+    store = RuntimeSessionStore(rpc, {"session_id": "s"}, tmp_path / "private")
+    try:
+        with pytest.raises(WorkerPersistenceError):
+            store.append_message("s", "user", "hi")
+        with pytest.raises(WorkerPersistenceError) as again:
+            store.flush_token_counts()
+        assert worker_error_reason(again.value) == reason
+    finally:
+        store._outbox_owner.close()

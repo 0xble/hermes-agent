@@ -156,8 +156,11 @@ def test_in_flight_call_on_a_dropped_connection_fails_and_is_not_resent(owner, t
         monkeypatch.setattr(rpc.link.ws, 'send', possible_write)
     started = time.monotonic()
     # The write may have landed: the caller sees the transport error (outcome unknown), never a silent retry.
-    with pytest.raises(ConnectionClosed):
+    # Typed as the owner link's loss, so the managed worker reports channel loss, not a card crash.
+    from agent.runtime_session_store import WorkerOwnerLinkLost
+    with pytest.raises(WorkerOwnerLinkLost, match='owner_link_lost') as lost:
         rpc('worker.persist')
+    assert isinstance(lost.value.__cause__, ConnectionClosed)
     assert time.monotonic() - started < 5
     assert owner.requests == ['worker.persist', 'worker.persist']
     assert rpc('worker.persist') == {'n': 3}
@@ -212,8 +215,10 @@ def test_a_redial_whose_send_also_fails_is_not_retried_again(owner, tmp_path, mo
     rpc = WorkerRPC(tmp_path)
     assert rpc('worker.persist') == {'n': 1}
     owner.sabotage = 2
-    with pytest.raises(ConnectionClosed):
+    from agent.runtime_session_store import WorkerOwnerLinkLost
+    with pytest.raises(WorkerOwnerLinkLost, match='owner_link_lost') as lost:
         rpc('worker.persist')
+    assert isinstance(lost.value.__cause__, ConnectionClosed)
     assert owner.requests == ['worker.persist']
     assert (owner.connections, owner.tickets) == (2, 2)
     assert rpc.link is None

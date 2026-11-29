@@ -542,24 +542,13 @@ def hello():
 def worker_error_reason(exc):
     """The typed worker error frame reason, never exception text.
 
-    ``managed_worker_failed`` means the worker could not reach its owner: a persistence failure,
-    an owner RPC / handshake that timed out, or a dropped owner link.
-    Any other exception is card-side and stays an ordinary Kanban crash.
+    ``managed_worker_failed`` means the worker lost its owner link: a typed link failure, an owner
+    RPC or handshake that timed out, or an owner that did not return in time. An owner's refusal
+    and any other exception, including a card tool's own websocket close, stay card-side and
+    remain an ordinary Kanban crash.
     """
-    from agent.runtime_session_store import GatewayHandshakeTimeout, WorkerAnswerTimeout, WorkerPersistenceError
-    from hermes_state_errors import GatewayOwnerRestartError
-    from websockets.exceptions import ConnectionClosed
-    # Raw OSError is deliberately absent: a card's own tool can raise it. WorkerRPC types the owner
-    # link's socket errors as WorkerPersistenceError instead.
-    lost = (WorkerPersistenceError, WorkerAnswerTimeout, GatewayHandshakeTimeout,
-            GatewayOwnerRestartError, ConnectionClosed)
-    seen = set()
-    while exc is not None and id(exc) not in seen:
-        if isinstance(exc, lost):
-            return 'managed_worker_failed'
-        seen.add(id(exc))
-        exc = exc.__cause__  # explicit chaining only: an incidental __context__ is not the cause
-    return 'managed_worker_exception'
+    from agent.runtime_session_store import owner_link_lost
+    return 'managed_worker_failed' if owner_link_lost(exc) else 'managed_worker_exception'
 
 
 def main():
