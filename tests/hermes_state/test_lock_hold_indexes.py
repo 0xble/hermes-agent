@@ -70,15 +70,15 @@ def test_moved_receipts_is_indexed_and_matches_not_indexed_for_all_target_modes(
         for target_ids in (None, {"s2"}):
             recorder = _RecordingConnection(db._conn)
             actual = moved_receipts(recorder, target_ids)
-            sql, params = next(call for call in recorder.calls if "FROM state_meta" in call[0])
+            scans = [call for call in recorder.calls if "FROM state_meta" in call[0]]
+            # One query, no "no query solution" fallback: SQLite cannot plan a forced partial index
+            # from a bound GLOB, so the production query carries the index's literal predicate.
+            assert len(scans) == 1
+            sql, params = scans[0]
             assert "INDEXED BY idx_state_meta_local_policy_route" in sql
-            assert "m.key GLOB ?" in sql
-            assert POLICY_PREFIX + "*" in params
+            assert f"m.key GLOB '{POLICY_PREFIX}*'" in sql
             assert ("json_each(?)" in sql) is (target_ids is not None)
-            # SQLite cannot plan a forced partial index from a bound GLOB parameter. Keep the
-            # production query parameterized, but use the equivalent literal only for plan proof.
-            plan_sql = sql.replace("m.key GLOB ?", f"m.key GLOB '{POLICY_PREFIX}*'")
-            plan_params = (params[0], *params[2:])
+            plan_sql, plan_params = sql, params
             assert "idx_state_meta_local_policy_route" in " ".join(_plan(db._conn, plan_sql, plan_params))
 
             reference_sql = plan_sql.replace(
