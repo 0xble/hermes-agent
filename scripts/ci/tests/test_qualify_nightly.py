@@ -16,6 +16,7 @@ spec.loader.exec_module(qn)
 TODAY = dt.date(2026, 11, 28)
 EXPECTED = {'linux': ['linux'], 'python-shard': ['python-shard-1', 'python-shard-2'],
             'native': ['native-macos-26', 'native-windows-2025-vs2026']}
+OWNER = '0420718e-8922-44eb-b6ac-02d0a92dcd75'
 FLAKE = 'tests/gateway/test_owner_loop_claim_read.py::test_claim_pending_read_keeps_the_owner_loop_ticking'
 
 
@@ -32,7 +33,7 @@ class QualifyNightlyTests(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.artifacts = self.root / 'outcomes'
         self.registry = self.root / 'known-flakes.json'
-        self.write_registry([{'test_id': FLAKE, 'owner_task': 'task-1', 'reason': 'load', 'expires': '2026-12-05'}])
+        self.write_registry([{'test_id': FLAKE, 'owner_task': OWNER, 'reason': 'load', 'expires': '2026-12-05'}])
 
     def write_registry(self, entries):
         self.registry.write_text(json.dumps(entries), encoding='utf-8')
@@ -75,7 +76,7 @@ class QualifyNightlyTests(unittest.TestCase):
         self.assertTrue(ok, lines)
 
     def test_expired_entry_is_red(self):
-        self.write_registry([{'test_id': FLAKE, 'owner_task': 'task-1', 'reason': 'load', 'expires': '2026-11-27'}])
+        self.write_registry([{'test_id': FLAKE, 'owner_task': OWNER, 'reason': 'load', 'expires': '2026-11-27'}])
         self.green_shards('python-shard-1')
         self.artifact('python-shard-2', steps=[{'name': 'python-shard', 'clean': True, 'failed_ids': [FLAKE]}])
         ok, lines = self.qualify(needs(**{'python-shard': 'failure'}))
@@ -87,7 +88,7 @@ class QualifyNightlyTests(unittest.TestCase):
         self.artifact('python-shard-2', steps=[{'name': 'python-shard', 'clean': True, 'failed_ids': [FLAKE]}])
         for expires, tolerated in (('2026-11-28', False), ('2026-11-29', True)):
             with self.subTest(expires=expires):
-                self.write_registry([{'test_id': FLAKE, 'owner_task': 'task-1', 'reason': 'load', 'expires': expires}])
+                self.write_registry([{'test_id': FLAKE, 'owner_task': OWNER, 'reason': 'load', 'expires': expires}])
                 self.assertEqual(self.qualify(needs(**{'python-shard': 'failure'}))[0], tolerated)
 
     def test_unregistered_id_is_red(self):
@@ -130,7 +131,13 @@ class QualifyNightlyTests(unittest.TestCase):
         self.artifact('python-shard-2', steps=[{'name': 'python-shard', 'clean': True, 'failed_ids': [FLAKE]}])
         for broken in ('{not json', json.dumps({'test_id': FLAKE}),
                        json.dumps([{'test_id': FLAKE, 'owner_task': '', 'reason': 'x', 'expires': '2026-12-05'}]),
-                       json.dumps([{'test_id': FLAKE, 'owner_task': 't', 'reason': 'x', 'expires': 'soon'}])):
+                       json.dumps([{'test_id': FLAKE, 'owner_task': OWNER, 'reason': 'x', 'expires': 'soon'}]),
+                       json.dumps([{'test_id': FLAKE, 'owner_task': 'task-1', 'reason': 'x', 'expires': '2026-12-05'}]),
+                       json.dumps([{'test_id': FLAKE, 'owner_task': OWNER.upper(), 'reason': 'x', 'expires': '2026-12-05'}]),
+                       # a later duplicate must not silently replace an earlier (expired) entry
+                       json.dumps([{'test_id': FLAKE, 'owner_task': OWNER, 'reason': 'x', 'expires': '2026-11-27'},
+                                   {'test_id': FLAKE.replace('/', '\\'), 'owner_task': OWNER, 'reason': 'x',
+                                    'expires': '2026-12-05'}])):
             with self.subTest(registry=broken):
                 self.registry.write_text(broken, encoding='utf-8')
                 ok, lines = self.qualify(needs(**{'python-shard': 'failure'}))

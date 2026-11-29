@@ -31,6 +31,7 @@ import datetime as dt
 import json
 import os
 import sys
+import uuid
 from pathlib import Path
 
 ARTIFACT_PREFIX = 'nightly-outcomes-'
@@ -64,7 +65,16 @@ def load_registry(path: Path) -> dict[str, dict]:
             dt.date.fromisoformat(entry['expires'])
         except ValueError as error:
             raise RegistryError(f'{path}[{index}]: expires {entry["expires"]!r} is not YYYY-MM-DD') from error
-        registry[normalize(entry['test_id'])] = entry
+        try:
+            owner_ok = str(uuid.UUID(entry['owner_task'])) == entry['owner_task']
+        except ValueError:
+            owner_ok = False
+        if not owner_ok:
+            raise RegistryError(f'{path}[{index}]: owner_task {entry["owner_task"]!r} is not a lowercase task UUID')
+        test_id = normalize(entry['test_id'])
+        if test_id in registry:
+            raise RegistryError(f'{path}[{index}]: duplicate test_id {test_id!r}')
+        registry[test_id] = entry
     return registry
 
 
