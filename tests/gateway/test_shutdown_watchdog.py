@@ -145,6 +145,47 @@ def test_arm_shutdown_watchdog_fires_with_dump_and_exit(tmp_path):
 
 
 
+def test_watchdog_exits_when_its_snapshot_blocks_on_a_held_lock(tmp_path, monkeypatch):
+    # 2026-11-29: a wedged stop held a lock the snapshot reads; the leash expired with no dump and
+    # no exit, and the gateway refused work for 5 minutes.
+    monkeypatch.setattr(shutdown_watchdog_module, "WATCHDOG_SNAPSHOT_TIMEOUT_S", 0.2)
+    held = threading.Lock()
+    held.acquire()
+    fired, exit_codes = threading.Event(), []
+    dump = tmp_path / "watchdog.log"
+
+    def fake_exit(code):
+        exit_codes.append(code)
+        fired.set()
+
+    try:
+        with patch("gateway.shutdown_watchdog.os._exit", side_effect=fake_exit):
+            arm_shutdown_watchdog(0.1, done_event=threading.Event(), snapshot_fn=lambda: held.acquire() and {},
+                                  dump_path=dump, exit_code=7)
+            assert fired.wait(timeout=5.0), "a blocked snapshot kept the watchdog from exiting"
+    finally:
+        held.release()
+    assert exit_codes[0] == 7
+    assert "timed out after" in dump.read_text(encoding="utf-8")
+
+
+def test_watchdog_exit_ceiling_fires_when_the_exit_path_blocks(tmp_path, monkeypatch):
+    monkeypatch.setattr(shutdown_watchdog_module, "WATCHDOG_EXIT_CEILING_S", 0.3)
+    # The dump step never returns: the daemon watchdog thread stays parked there for the rest of
+    # the test process, so it can never reach a real os._exit after the patch below ends.
+    monkeypatch.setattr(shutdown_watchdog_module, "_write_watchdog_dump", lambda *a, **k: threading.Event().wait())
+    fired, exit_codes = threading.Event(), []
+
+    def fake_exit(code):
+        exit_codes.append(code)
+        fired.set()
+
+    with patch("gateway.shutdown_watchdog.os._exit", side_effect=fake_exit):
+        arm_shutdown_watchdog(0.1, done_event=threading.Event(), snapshot_fn=dict,
+                              dump_path=tmp_path / "watchdog.log", exit_code=5)
+        assert fired.wait(timeout=5.0), "nothing forced the exit while the dump step blocked"
+    assert exit_codes == [5]
+
 async def _run_heartbeat_until_payload(tmp_path, timeout_s=10.0):
     """Run loop_heartbeat_forever as a task until a heartbeat payload exists.
 

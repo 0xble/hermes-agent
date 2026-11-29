@@ -15,6 +15,15 @@ drain (including zero), pending-input spool, transcript flush, session-DB
 quiesce, receipts and lifecycle writes before exit. The shutdown watchdog stays
 armed as a backstop; it is not the normal exit timer.
 
+Once the watchdog's leash expires, nothing may keep the process alive. Its snapshot
+runs in a helper thread bounded by `WATCHDOG_SNAPSHOT_TIMEOUT_S`, and a separate
+thread calls `os._exit` after `WATCHDOG_EXIT_CEILING_S` whatever the dump, ledger,
+status or foreground-kill steps still wait on. The exit function is bound when the
+ceiling is armed. On 2026-11-29 at 15:27 a 58s leash expired with no dump and no
+exit, after "cron interrupt notices done". The snapshot reads counters under locks
+a wedged stop can hold, such as cron `_running_lock`. The old gateway refused all
+work for 5 minutes until an operator SIGKILLed it.
+
 Both process entrypoints call the existing flushed hard-exit path **inside**
 their main coroutine, after `start_gateway` completes all teardown/finally blocks.
 Calling it after `asyncio.run` is too late: `Runner.close` first cancels tasks
