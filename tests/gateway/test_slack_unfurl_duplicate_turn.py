@@ -417,7 +417,7 @@ class TestOldThreadRootMetadataUpdate:
         }
         event = {
             "type": "message", "subtype": "message_changed", "channel": self.DM,
-            "channel_type": "im", "team": TEAM, "ts": self.CHANGE_TS, "event_ts": self.CHANGE_TS,
+            "channel_type": "im", "hidden": True, "team": TEAM, "ts": self.CHANGE_TS, "event_ts": self.CHANGE_TS,
             "message": dict(root, reply_count=191, latest_reply=self.CHANGE_TS),
         }
         if previous:
