@@ -37,6 +37,38 @@ _warned = False
 _NO_WRITER_REPLACEMENT = "the store's own write verbs (the SQLite backend's writer helpers have no public replacement)"
 _NO_READ_POOL_REPLACEMENT = "the store's own read verbs (the SQLite backend's read pool has no public replacement)"
 
+
+# Raw state.db compatibility hooks used by legacy shared-database openers. The
+# implementation lives with the SQLite backend; keep these aliases here while
+# the old module remains a compatibility surface.
+def _connect_tracked_db(path, tracking_path=None, **kwargs):
+    from persistence.sqlite._state.dbfile import _connect_tracked_db as connect
+    return connect(path, tracking_path=tracking_path, **kwargs)
+
+
+def _secure_state_db_files(db_path, *, create_main=False):
+    import os
+    from pathlib import Path
+    db_path = Path(db_path)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    if create_main and not db_path.exists():
+        db_path.touch(mode=0o600)
+    for path in (db_path, Path(str(db_path) + "-wal"), Path(str(db_path) + "-shm")):
+        try:
+            path.chmod(0o600)
+        except FileNotFoundError:
+            pass
+
+
+def has_invalid_sqlite_header_preopen(path, *, probe_bytes=100, force=False):
+    from persistence.sqlite._state.dbfile import has_invalid_sqlite_header_preopen as invalid
+    return invalid(path, probe_bytes=probe_bytes, force=force)
+
+
+def quarantine_cross_process_lock(path, timeout=5.0):
+    from persistence.sqlite._state.dbfile import quarantine_cross_process_lock as quarantine
+    return quarantine(path, timeout=timeout)
+
 # Compatibility hook retained for fork test fixtures; the guard itself lives with the
 # upstream StoreHolder so every persistence entry point shares the same boundary.
 def _ensure_test_isolation(db_path):

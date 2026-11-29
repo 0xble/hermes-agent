@@ -116,3 +116,32 @@ def test_compression_agent_refreshes_auto_ttl_after_context_engine_start(monkeyp
         assert agent._cache_ttl == "5m"
     finally:
         agent.close()
+
+
+@pytest.mark.parametrize("seed", [None, ""])
+def test_empty_hygiene_seed_rebuilds_on_the_next_real_turn(tmp_path, seed):
+    from agent.conversation_loop import _restore_or_build_system_prompt
+    from hermes_state import SessionDB
+
+    db = SessionDB(tmp_path / "state.db")
+    sid = db.create_session("empty-seed", "telegram", system_prompt=seed)
+    hygiene, built = _agent(session_id=sid)
+    assert _seed_hygiene_system_prompt(hygiene, db.get_session(sid)) is False
+    boundary_prompt = _rebuild(hygiene)
+    assert boundary_prompt == "" and built == []
+    # This is the same persistence call used by in-place compaction. Empty is a
+    # stored string, not NULL, so exercise its actual SQLite readback and restore.
+    db.update_system_prompt(sid, boundary_prompt)
+    assert db.get_session(sid)["system_prompt"] == ""
+    live = SimpleNamespace(
+        session_id=sid, _session_db=db, _cached_system_prompt=None,
+        _build_system_prompt=lambda _message: STORED,
+        _persist_disabled=False, model="test", provider="test", platform="telegram",
+        tools=[], enabled_toolsets=None, disabled_toolsets=None, _use_prompt_caching=False,
+    )
+    try:
+        _restore_or_build_system_prompt(live, None, [{"role": "user", "content": "continue"}])
+        assert live._cached_system_prompt == STORED
+        assert db.get_session(sid)["system_prompt"] == STORED
+    finally:
+        db.close()

@@ -4009,8 +4009,27 @@
       "failed": 0,
       "fuzzed": 0,
       "bucket": "clean",
-      "status": "clean",
-      "test": true
+      "status": "resolved",
+      "test": true,
+      "note": "was silently identical to upstream at merge",
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        }
+      ]
     },
     {
       "path": "tests/cron/test_sessiondb_init_hang.py",
@@ -4781,8 +4800,19 @@
       "failed": 0,
       "fuzzed": 0,
       "bucket": "clean",
-      "status": "clean",
-      "test": true
+      "status": "resolved",
+      "test": true,
+      "note": "was silently identical to upstream at merge",
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        }
+      ]
     },
     {
       "path": "tests/gateway/test_kanban_finite_admission.py",
@@ -8808,8 +8838,379 @@
       "failed": 0,
       "fuzzed": 0,
       "bucket": "clean",
-      "status": "clean",
-      "test": true
+      "status": "resolved",
+      "test": true,
+      "note": "was silently identical to upstream at merge",
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        }
+      ]
     },
     {
       "path": "tests/tui_gateway/test_tui_gateway_server_deep_truncate.py",
@@ -8903,8 +9304,119 @@
       "failed": 0,
       "fuzzed": 0,
       "bucket": "clean",
-      "status": "clean",
-      "test": false
+      "status": "resolved",
+      "test": false,
+      "note": "was silently identical to upstream at merge",
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        },
+        {
+          "type": "ported",
+          "note": "Ported the full fork hunk onto upstream v0.23.5; the merge incorrectly treated this byte-identical file as clean."
+        }
+      ]
     },
     {
       "path": "tools/browser_vault_tool.py",
