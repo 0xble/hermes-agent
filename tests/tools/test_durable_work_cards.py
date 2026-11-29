@@ -13,7 +13,7 @@ def test_delegate_guidance_sends_durable_work_to_a_task_keyed_card():
     for independent in (False, True):
         text = _build_top_level_description(independent_completions=independent)
         assert "kanban_create" in text
-        assert '"task:<id>"' in text
+        assert "after checking for an existing card or task" in text
         assert "goal_mode=true" in text
         assert "cronjob or terminal(background" not in text
         assert "a scheduled job -> cronjob" in text
@@ -23,7 +23,10 @@ def test_kanban_create_guidance_invites_any_session_to_start_durable_work():
     text = _kanban_create_description()
     assert "Any session" in text
     assert "instead of a background delegate" in text
-    assert '"task:<id>"' in text
+    # Check for existing work first, and key to a task only when the card delivers all of it
+    # (2026-11-29: a card was created without a check and keyed task:vps-preswitch-qa-20261129).
+    assert "First check for existing work" in text and "kanban_list" in text and "is:open" in text
+    assert "task:<that task's uuid>" in text and "else omit the key" in text
     assert "Done when:" in text and "Proof:" in text
     assert "Orchestrator workers also use it" in text
 
