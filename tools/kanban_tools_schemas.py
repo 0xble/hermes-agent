@@ -397,10 +397,15 @@ KANBAN_CREATE_SCHEMA = _schema(
     {
         "title": _prop("string", "Short task title (required)."),
         "assignee": _prop("string", (
-                "Profile name that should execute this task "
-                "(e.g. 'researcher-a', 'reviewer', 'writer'). "
-                "Required — tasks without an assignee are never "
-                "dispatched."
+                "Installed profile that should execute this task "
+                "(e.g. 'default'). Required — tasks without an assignee "
+                "are never dispatched, and a name that is not an "
+                "installed profile is refused unless ``lane`` is true."
+        )),
+        "lane": _prop("boolean", (
+                "Set true only to park the card for a non-profile pull "
+                "lane that something else claims (the dispatcher never "
+                "runs it). Defaults to false."
         )),
         "body": _prop("string", (
                 "Opening post: full spec, acceptance criteria, "

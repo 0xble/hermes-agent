@@ -1129,10 +1129,11 @@ def _handle_create(args: dict, **kw) -> str:
                      "task (the dispatcher will only spawn tasks with an assignee)")
     # A non-profile assignee is a pull lane the dispatcher never spawns: the card would sit in
     # `ready` with one skipped_nonspawnable event and the creating agent would never hear of it.
-    # Pull lanes are created through the CLI, not by an agent mid-conversation.
-    _check(_assignee_installed(str(assignee)),
+    # A deliberate pull lane opts in with ``lane: true``; anything else is a typo to fix now.
+    _check(args.get("lane") is True or _assignee_installed(str(assignee)),
            f"assignee profile {assignee!r} is not installed, so the dispatcher would never run "
-           f"this card. Installed profiles: {', '.join(_installed_profiles())}")
+           f"this card. Installed profiles: {', '.join(_installed_profiles())}. Pass lane: true "
+           f"only if this is a deliberate pull lane that something else claims.")
     # Workspace sharing is always explicit: omitted fields mean a fresh scratch workspace
     # even for a dispatcher-spawned creator (reusing the parent's path would let a child
     # mutate review evidence or race its checkout). Project identity is the one safe thing

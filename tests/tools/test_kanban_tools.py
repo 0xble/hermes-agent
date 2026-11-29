@@ -1506,3 +1506,9 @@ def test_create_refuses_an_assignee_that_is_not_an_installed_profile(monkeypatch
     assert "default, isolated" in refused["error"]
     accepted = json.loads(kt._handle_create({"title": "provision schema", "assignee": "default"}))
     assert "error" not in accepted and accepted.get("task_id")
+    # A deliberate pull lane opts in and is created as before.
+    lane = json.loads(kt._handle_create({"title": "external review", "assignee": "codex", "lane": True}))
+    assert "error" not in lane and lane.get("task_id")
+    # Only a real boolean opts in: a truthy string is not consent.
+    sloppy = json.loads(kt._handle_create({"title": "typo", "assignee": "worker", "lane": "yes"}))
+    assert "error" in sloppy
