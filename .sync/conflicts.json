@@ -543,8 +543,26 @@
       "failed": 4,
       "fuzzed": 0,
       "bucket": "3-5 failed",
-      "status": "partial-rejects",
-      "test": false
+      "status": "resolved",
+      "test": false,
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Imported ContextNotice used by compression status reporting."
+        },
+        {
+          "type": "ported",
+          "note": "Preserved the proactive-prune cold-credit field and ported optional archive cooldown/failure state fields."
+        },
+        {
+          "type": "ported",
+          "note": "Wrapped legacy SessionDB compression-child publication in retry_publication with publication telemetry."
+        },
+        {
+          "type": "upstream-equivalent",
+          "note": "The large compaction commit hunk is already present in agent/conversation_compression_publication.py after the publication refactor."
+        }
+      ]
     },
     {
       "path": "agent/conversation_loop.py",

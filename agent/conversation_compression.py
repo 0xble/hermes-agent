@@ -45,6 +45,7 @@ from storage_user_copy import error_type_name
 from agent.model_metadata import estimate_messages_tokens_rough, estimate_request_tokens_rough
 from agent.session_activity import ActivityProvenance, normalize_activity_provenance
 from agent.usage_anchor import set_usage_anchor
+from agent.notice_style import ContextNotice
 from process_identity import holder_namespace_token
 from session_rules.session_ids import new_session_id as mint_session_id
 from agent.conversation_compression_watermark import held_archive_watermark
@@ -191,6 +192,7 @@ _COMPRESSOR_ATTEMPT_STATE_FIELDS = (
     "_summary_model_fallen_back", "summary_model",
     "_last_compression_telemetry", "_active_compression_telemetry", "_compression_telemetry_seed",
     "_proactive_prune_rearm_tokens", "_proactive_prune_cold_credit",
+    "_optional_archive_cooldown_until", "_consecutive_archive_capacity_failures",
 )
 
 _COMPRESSOR_COOLDOWN_STATE_FIELDS = ("_summary_failure_cooldown_until", "_last_summary_error", "_cooldown_persist_failed")
@@ -3380,7 +3382,8 @@ def _publish_rotated_compaction(
             [NewMessage.from_live(message) for message in compressed], **lease_terms)
         stamp_live(compressed, ReplaceResult(rows=stamps))
     else:
-        agent._session_db.publish_compression_child(
+        from agent.conversation_compression_publication import retry_publication
+        retry_publication(agent._session_db.publish_compression_child, publication_seed=publication_seed,
             parent_session_id=old_session_id, child_session_id=new_session_id, messages=compressed, **child,
             **lease_terms)
     # `already_present` stamping is done by run_agent's _sync_persisted_markers;
