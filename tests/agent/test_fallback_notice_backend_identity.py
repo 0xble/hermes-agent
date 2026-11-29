@@ -38,10 +38,11 @@ def agent(tmp_path, monkeypatch):
         instance.close()
 
 
-def test_first_class_credential_switch_and_verified_recovery_both_notify(agent):
+def test_first_class_credential_switch_notifies_without_model_cooldown(agent):
     emitted = []
     agent.status_callback = lambda kind, message: emitted.append(message)
-    # Keep resolver, binder, cooldown persistence and notice delivery real. Only clients are inert.
+    # Keep resolver, lane rotation and notice delivery real. Billing is lane-scoped, so it must
+    # not create a model-wide cooldown or a model recovery notice.
     with patch("agent.auxiliary_client.OpenAI", return_value=MagicMock(
         base_url="https://api.x.ai/v1", api_key="api-key-fixture")):
         assert agent._try_activate_fallback(FailoverReason.billing)
@@ -49,16 +50,8 @@ def test_first_class_credential_switch_and_verified_recovery_both_notify(agent):
     assert (agent.provider, agent.model, agent.api_mode) == ("xai", "grok-4.5", "codex_responses")
     assert len([message for message in emitted if "using grok-4.5 via xai" in message]) == 1
     assert agent._provider_fallback_silent_retry is False
-    emitted.clear()
-    record = agent._shared_primary_cooldown_record
-    with (
-        patch("agent.shared_primary_cooldown.time.time", return_value=record["reset_at"] + 1),
-        patch("agent.agent_runtime_helpers._rebuild_primary_client"),
-    ):
-        assert agent._restore_primary_runtime()
-        assert not emitted  # shared recovery waits for a successful primary response
-        assert complete_primary_recovery(agent)
-    assert len([message for message in emitted if "Primary model restored" in message]) == 1
+    assert agent._shared_primary_cooldown_record is None
+    assert agent._provider_fallback_active is True
 
 
 def _restore(agent):

@@ -1,10 +1,11 @@
 """Bounded mid-turn primary re-check for a fallback episode that armed no cooldown.
 
-A rate limit, billing refusal or overload arms a cooldown, and that deadline is what lets a long
-turn return to the primary (``fallback_route_recovery``). A generic 5xx, a timeout, an empty
-response or a pre-send admission switch arms nothing, so such an episode had no deadline at all
-and lasted until the next user turn. A delegated child is one turn of hundreds of calls, so it
-stayed on its spare for good.
+A rate limit or overload arms a cooldown, and that deadline is what lets a long
+turn return to the primary (``fallback_route_recovery``). A billing refusal is lane-scoped and
+arms no model-wide cooldown, so it takes the bounded re-check below like a generic 5xx. Generic
+5xx, timeouts, empty responses and pre-send admission switches arm nothing, so those episodes
+had no deadline at all and lasted until the next user turn. A delegated child is one turn of
+hundreds of calls, so it stayed on its spare for good.
 
 These helpers give that episode a local re-check deadline with exponential spacing: the primary
 is retried a bounded number of times, never per request. The deadline is per agent and in
@@ -27,7 +28,8 @@ UNCOOLED_RECHECK_CAP_S = 900.0
 # fail every re-check the same way, so it stays turn-scoped.
 _RECHECK_REASONS = frozenset({
     FailoverReason.timeout, FailoverReason.server_error, FailoverReason.overloaded,
-    FailoverReason.rate_limit, FailoverReason.upstream_rate_limit, FailoverReason.unknown,
+    FailoverReason.rate_limit, FailoverReason.upstream_rate_limit, FailoverReason.billing,
+    FailoverReason.unknown,
 })
 
 
