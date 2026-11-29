@@ -388,8 +388,11 @@ KANBAN_CREATE_SCHEMA = _schema(
     (
         "Create a kanban task, optionally a child of the current one (via ``parents``). Any session "
         "starts durable work here instead of a background delegate: work that changes the world, runs "
-        "over about 20 minutes, or must not be dropped gets a card keyed to its task (idempotency_key "
-        "\"task:<id>\", goal_mode=true) and a body with `Done when:` and `Proof:` lines. "
+        "over about 20 minutes, or must not be dropped gets a card (goal_mode=true) with a body that "
+        "has `Done when:` and `Proof:` lines. First check for existing work: kanban_list for an open "
+        "card on the same work (continue it instead), and `tasks query '<key words> is:open'` for an "
+        "open task it delivers (put its #number in the title; key the card idempotency_key "
+        "\"task:<that task's uuid>\" only when it delivers the whole task, else omit the key). "
         "Orchestrator workers also use it to fan out — decompose work into child tasks with specific "
         "assignees, link them into a pipeline, then complete your own task. The dispatcher picks up "
         "the new tasks on its next tick and spawns the assigned profiles."
