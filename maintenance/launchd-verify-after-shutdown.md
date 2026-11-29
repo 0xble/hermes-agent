@@ -107,6 +107,15 @@ Regressions: `tests/gateway/test_planned_restart_signal.py`,
 Retire with the bootout path itself, or when upstream distinguishes a planned
 launchd reload from an external kill.
 
+## Stop path
+
+`launchd_stop` uses the same principle. Before `launchctl bootout`, it records whether launchd runs this home's gateway, either directly or as a descendant of its wrapper, using `_launchctl_supervised_pid` and `_gateway_descendants_of`.
+
+- **Launchd owns the gateway:** bootout SIGTERMs it, and launchd enforces `ExitTimeOut` itself.
+- **A detached owner beside a parked job:** the CLI sends it the same SIGTERM, but only to the identity `get_running_pid_identity_strict` validates from the serving slot's PID and lock records, guarded by its start time. If that state is ambiguous, the CLI sends no signal.
+
+In both cases the CLI waits the larger of `_launchd_old_gateway_exit_budget()` and the full stop envelope, `resolve_systemd_timeout_stop_sec(restart_drain, cron_drain)`, before its SIGKILL backstop, instead of 5 seconds. The envelope matters for a detached owner, since no launchd `ExitTimeOut` stands behind it, and an unbounded configured drain stays unbounded, as under systemd. A 5-second kill cut a busy gateway's drain short (notify, then the cron and delegation waits), which skipped resume marking and forced unclean native recovery at the next boot. The short PID fallback remains only when bootout itself failed (already unloaded, or unsupported domain). `TestLaunchdStopWaitsOutTheDrain` covers each branch.
+
 ## Verification and retirement
 
 Commit `d389ff3baa` (a sync regression-batch repair that landed with the v0.22.5 sync, #776, on 2026-10-26) restored upstream's
