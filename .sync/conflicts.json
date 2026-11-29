@@ -2232,8 +2232,38 @@
       "failed": 7,
       "fuzzed": 0,
       "bucket": ">5 failed",
-      "status": "partial-rejects",
-      "test": false
+      "status": "resolved",
+      "test": false,
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported bounded spool scanning, deferred shutdown follow-up recovery, visible stale/decline outcomes, internal/media replay metadata, ambient DB avoidance, and quarantine symbols onto the current persistence API."
+        },
+        {
+          "type": "ported",
+          "note": "Ported bounded spool scanning, deferred shutdown follow-up recovery, visible stale/decline outcomes, internal/media replay metadata, ambient DB avoidance, and quarantine symbols onto the current persistence API."
+        },
+        {
+          "type": "ported",
+          "note": "Ported bounded spool scanning, deferred shutdown follow-up recovery, visible stale/decline outcomes, internal/media replay metadata, ambient DB avoidance, and quarantine symbols onto the current persistence API."
+        },
+        {
+          "type": "ported",
+          "note": "Ported bounded spool scanning, deferred shutdown follow-up recovery, visible stale/decline outcomes, internal/media replay metadata, ambient DB avoidance, and quarantine symbols onto the current persistence API."
+        },
+        {
+          "type": "ported",
+          "note": "Ported bounded spool scanning, deferred shutdown follow-up recovery, visible stale/decline outcomes, internal/media replay metadata, ambient DB avoidance, and quarantine symbols onto the current persistence API."
+        },
+        {
+          "type": "ported",
+          "note": "Ported bounded spool scanning, deferred shutdown follow-up recovery, visible stale/decline outcomes, internal/media replay metadata, ambient DB avoidance, and quarantine symbols onto the current persistence API."
+        },
+        {
+          "type": "ported",
+          "note": "Ported bounded spool scanning, deferred shutdown follow-up recovery, visible stale/decline outcomes, internal/media replay metadata, ambient DB avoidance, and quarantine symbols onto the current persistence API."
+        }
+      ]
     },
     {
       "path": "gateway/shutdown_watchdog.py",
