@@ -9,7 +9,7 @@ from tests.gateway.test_session_viewer_automation import owner
 
 
 @pytest.mark.asyncio
-async def test_native_goal_peer_rpc_uses_authorized_parent_snapshot(owner):
+async def test_native_goal_peer_rpc_uses_authorized_parent_snapshot(owner):  # health: allow F811 -- pytest injects the imported owner fixture by parameter name
     reply = await owner.call("goal", "set", "Return the verified artifact")
     instance = json.loads(reply["state"])["created_at"]
     reply = await owner.call("goal", "wait_on_peer", "hermes:default/peer", "existing-work",
@@ -29,7 +29,7 @@ async def test_native_goal_peer_rpc_uses_authorized_parent_snapshot(owner):
 
 
 @pytest.mark.asyncio
-async def test_native_goal_peer_command_saves_valid_and_refuses_malformed_waits(owner):
+async def test_native_goal_peer_command_saves_valid_and_refuses_malformed_waits(owner):  # health: allow F811 -- pytest injects the imported owner fixture by parameter name
     reply = await owner.call("goal", "set", "Return the verified artifact")
     instance = json.loads(reply["state"])["created_at"]
     reply = await owner.call("goal", "command", f'PEER\twait {instance} hermes:other/peer existing-work "artifact readback"')
