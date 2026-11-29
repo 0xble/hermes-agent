@@ -10032,8 +10032,26 @@
       "failed": 4,
       "fuzzed": 0,
       "bucket": "3-5 failed",
-      "status": "partial-rejects",
-      "test": false
+      "status": "resolved",
+      "test": false,
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Excluded turn origin, relay parent, browser-control, and delegated parent environment markers from snapshots."
+        },
+        {
+          "type": "ported",
+          "note": "Centralized export/function/alias snapshot dumping for bootstrap and per-command persistence, retaining secret-channel arguments."
+        },
+        {
+          "type": "ported",
+          "note": "Wrapped command evaluation in a shell group to protect epilogue parsing and added relay parent export support already present in the current code."
+        },
+        {
+          "type": "ported",
+          "note": "Allowed generic PIPESTATUS marker bodies while validating actual CWD markers as absolute single-line paths."
+        }
+      ]
     },
     {
       "path": "tools/environments/local.py",

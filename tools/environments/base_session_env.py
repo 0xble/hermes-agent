@@ -230,11 +230,14 @@ def _export_dump_excluding_session_vars(
         # Scope markers stamped onto a delegate_task child's / cron run's subprocess
         # env; a snapshot taken inside that window would re-assert them on every
         # later ``source`` and fence the PARENT session's kanban CLI (#90782).
-        "HERMES_DELEGATED_CHILD_CONTEXT HERMES_CRON_SESSION "
+        "HERMES_DELEGATED_CHILD_CONTEXT HERMES_CRON_SESSION HERMES_TURN_ORIGIN "
+        # A child's parent identity: persisted, it would refuse a later
+        # top-level session's relay sends to that parent.
+        "HERMES_DELEGATED_PARENT_SESSION_ID RELAY_PARENT_ADDRESS "
         # Remote code-execution channel vars (RPC token, kernel/rpc dirs): a
         # leaked token in the snapshot would re-export into every later command
         # on the backend and outlive the private dir it protects.
-        "${!HERMES_RPC_*} HERMES_KERNEL_DIR "
+        "${!HERMES_RPC_*} HERMES_KERNEL_DIR ${!HERMES_BROWSER_CONTROL_*} "
         f"HERMES_UI_SESSION_ID{extra_unset} 2>/dev/null; "
         # Shell-option mirrors are read-only, so bash 3.2's ``declare -rx SHELLOPTS=…`` line fails
         # on ``source`` and an inherited errexit then ends every later command; options are not
@@ -243,6 +246,22 @@ def _export_dump_excluding_session_vars(
         f"{handoff}export -p; ) || true; }} "
         # ``>|``: the target is mktemp's existing file, which ``set -C`` would refuse with ``>``.
         f">| {tmp_path}")
+
+
+def _shell_state_dump(tmp_path: str, excluded_names: Iterable[str] = (), *, secret_fd: str = "",
+                      secret_names: Iterable[str] = (), secret_gen: str = "") -> str:
+    """Shell snippet writing the whole replayable shell state to *tmp_path*: exports (via
+    ``_export_dump_excluding_session_vars``), then functions and aliases. Both snapshot writers
+    (the bootstrap and the per-command re-dump) MUST use this one snippet."""
+    dump = _export_dump_excluding_session_vars(
+        tmp_path, excluded_names, secret_fd=secret_fd, secret_names=secret_names, secret_gen=secret_gen)
+    return (
+        dump + " && "
+        "{ __hermes_fns=$(declare -F | awk '{print $3}' | grep -vE '^_[^_]') || true; "
+        "if [ -n \"$__hermes_fns\" ]; then declare -f $__hermes_fns 2>/dev/null; fi; "
+        "alias -p; "
+        "printf '%s\\n' 'shopt -s expand_aliases' 'set +e' 'set +u'; "
+        f"}} >> {tmp_path}")
 
 
 def _snapshot_bootstrap_script(
@@ -261,15 +280,9 @@ def _snapshot_bootstrap_script(
     return (
         "umask 077\n"
         f"__hermes_snap_tmp=$(mktemp {snap_tmp_template}) || exit 1\n"
-        f"{_export_dump_excluding_session_vars(_SNAP_TMP, excluded_names, secret_fd=secret_fd, secret_names=secret_names, secret_gen=secret_gen)}\n"
-        "__hermes_fns=$(declare -F | awk '{print $3}' | grep -vE '^_[^_]') || true\n"
-        f"[ -n \"$__hermes_fns\" ] && declare -f $__hermes_fns >> {_SNAP_TMP} 2>/dev/null || true\n"
-        f"alias -p >> {_SNAP_TMP}\n"
-        f"echo 'shopt -s expand_aliases' >> {_SNAP_TMP}\n"
-        f"echo 'set +e' >> {_SNAP_TMP}\n"
-        f"echo 'set +u' >> {_SNAP_TMP}\n"
         # Publish only if assembly succeeded; otherwise drop the partial temp.
-        f"mv -f {_SNAP_TMP} {quoted_snap} || rm -f {_SNAP_TMP}\n"
+        f"{_shell_state_dump(_SNAP_TMP, excluded_names, secret_fd=secret_fd, secret_names=secret_names, secret_gen=secret_gen)} && mv -f {_SNAP_TMP} {quoted_snap} "
+        f"|| rm -f {_SNAP_TMP}\n"
         f"builtin cd -- {quoted_cwd} 2>/dev/null || true\n"
         f"{_cwd_marker_printf(cwd_marker)}\n")
 
@@ -342,14 +355,17 @@ def _wrap_command_script(
     parts += [
         'export AI_AGENT="${AI_AGENT:-hermes-agent}" HERMES_AGENT="${HERMES_AGENT:-true}"',
         'export GIT_PAGER="${GIT_PAGER:-cat}" PAGER="${PAGER:-cat}"',
-        # ``--`` keeps hyphen-prefixed directory names from being parsed as options.
         _cd_with_fallback(quoted_cwd, cwd_fallback_marker),
+        # Bash before bash52-018 can corrupt parser recovery after malformed
+        # eval. Parse its entire epilogue before eval runs, but after sourcing
+        # the snapshot so restored aliases and shell options still apply.
+        "{",
         f"{run} {secret_fd}>&-{f' {secret_src}>&- {secret_restore}<&-' if snapshot_ready and secret_src else ''}"
         if secret_fd else run,
         "__hermes_ec=$?",
         "umask 077"]
     if snapshot_ready and persist_env:
-        dump = _export_dump_excluding_session_vars(
+        dump = _shell_state_dump(
             _SNAP_TMP, passthrough_names, secret_fd=secret_fd, secret_names=secret_names, secret_gen=secret_gen)
         parts.append(
             f"__hermes_snap_tmp=$(mktemp {snap_tmp_template}) && "
@@ -358,7 +374,7 @@ def _wrap_command_script(
             f"2>/dev/null || rm -f {_SNAP_TMP} 2>/dev/null || true")
     if capture:
         parts.append(_pipe_marker_printf(pipe_marker))
-    parts += [_cwd_marker_printf(cwd_marker), "exit $__hermes_ec"]
+    parts += [_cwd_marker_printf(cwd_marker), "exit $__hermes_ec", "}"]
     return "\n".join(parts)
 
 
@@ -367,10 +383,12 @@ def relay_parent_export_line(address: str) -> str:
     return f"export RELAY_PARENT_ADDRESS={shlex.quote(address)}"
 
 
-def _split_cwd_marker(output: str, marker: str) -> tuple[str | None, str] | None:
-    """Locate the last ``marker<path>marker`` pair in *output*. Returns
-    ``(cwd_path_or_None, output_without_marker_line)``, or ``None`` when no complete pair
-    exists. The stripped span runs from the ``\\n`` the wrapper injected before the marker
+def _split_cwd_marker(output: str, marker: str, *, validate_cwd: bool = True) -> tuple[str | None, str] | None:
+    """Locate the last ``marker<body>marker`` pair in *output*. Returns
+    ``(body_or_None, output_without_marker_line)``, or ``None`` when no complete pair
+    exists. CWD bodies must be absolute, single-line paths; ``validate_cwd=False``
+    keeps the generic body for other wrapper markers such as PIPESTATUS.
+    The stripped span runs from the ``\\n`` the wrapper injected before the marker
     through the end of the marker line."""
     last = output.rfind(marker)
     if last == -1:
@@ -379,7 +397,9 @@ def _split_cwd_marker(output: str, marker: str) -> tuple[str | None, str] | None
     first = output.rfind(marker, search_start, last)
     if first == -1 or first == last:
         return None
-    cwd_path = output[first + len(marker) : last] or None  # verbatim: a directory name may end in a space
+    cwd_path = output[first + len(marker) : last].removesuffix("\n")
+    if validate_cwd and (not cwd_path.startswith("/") or "\n" in cwd_path or "\r" in cwd_path):
+        cwd_path = None
     line_start = output.rfind("\n", 0, first)
     if line_start == -1:
         line_start = first
