@@ -15,7 +15,7 @@ class TestLaunchdStopWaitsOutTheDrain:
 
     @pytest.fixture
     def stop_env(self, tmp_path, monkeypatch):
-        import hermes_cli.gateway_launchd as gateway_launchd
+        from hermes_cli import gateway_launchd
         state = {"bootout_rc": 0, "kills": [], "terms": [], "exit_at": 34.0, "now": 0.0,
                  "supervised": 77400, "subtree": {4242}, "guards": [], "probed": []}
 
@@ -102,6 +102,17 @@ class TestLaunchdStopWaitsOutTheDrain:
         assert stop_env["terms"] == [4242]
         assert stop_env["kills"] == []
         assert stop_env["now"] >= 34.0
+
+    def test_detached_owner_backstop_covers_the_cron_drain_envelope(self, stop_env, monkeypatch):
+        # No launchd ExitTimeOut stands behind a detached owner: a 300s cron drain must not be
+        # SIGKILLed at the 180s chat-drain budget.
+        monkeypatch.setattr(gateway_cli, "_get_restart_drain_timeout", lambda: 180.0)
+        monkeypatch.setattr(gateway_cli, "_get_cron_drain_timeout", lambda: 300.0)
+        stop_env["supervised"] = None
+        stop_env["exit_at"] = 310.0
+        gateway_cli.launchd_stop()
+        assert stop_env["terms"] == [4242]
+        assert stop_env["kills"] == []
 
     @pytest.mark.parametrize("rc", [3, 5])  # already unloaded; domain unsupported (detached fallback)
     def test_failed_bootout_keeps_the_short_pid_fallback(self, stop_env, rc):

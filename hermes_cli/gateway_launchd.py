@@ -1108,7 +1108,12 @@ def _launchd_stop_locked():
             pid, started = identity
             with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
                 terminate_pid(pid, force=False, expected_start_time=started)
-        budget = _launchd_old_gateway_exit_budget()
+        # A launchd job dies at ExitTimeOut regardless; a detached owner has no such clock, so the
+        # backstop must also cover the full stop envelope (cron drain plus cleanup), as systemd's
+        # TimeoutStopSec does. An unbounded configured drain stays unbounded, as it is there.
+        from gateway.restart import resolve_systemd_timeout_stop_sec
+        budget = max(_launchd_old_gateway_exit_budget(), resolve_systemd_timeout_stop_sec(
+            _gw()._get_restart_drain_timeout(), _gw()._get_cron_drain_timeout()))
         _gw()._wait_for_gateway_exit(timeout=budget + 5.0, force_after=budget)
     else:
         _gw()._wait_for_gateway_exit(timeout=10.0, force_after=5.0)
