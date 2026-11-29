@@ -1187,17 +1187,17 @@ class GatewayInboundMixin(
         adapter = self._delivery_adapter_for(source)
         if self._draining or adapter is None or running_agent is None:
             return False
-        # A voice note, photo or file is the person speaking as much as typed text is, so it cuts a
-        # machine turn the same way; behind the person's own turn media keeps main's busy handling.
-        # An authorized bot's attachment is not the person speaking, so it never preempts.
+        # Human provenance gates the preemption decision for both typed text and attachments.  An
+        # event may carry text and media while still being a bot, webhook, notification or relay.
+        human_preempts = (_is_human_event(event)
+                          and self._human_preempts_autonomous_turn(event, state))
         media_preempts = (event.message_type in _PREEMPTING_MEDIA_TYPES and mode == "queue"
                           and not superseded and not getattr(source, "is_bot", False)
-                          and _is_human_event(event)
-                          and self._human_preempts_autonomous_turn(event, state))
-        if (running_agent is _AGENT_PENDING_SENTINEL or media_preempts
-                or (event.message_type == MessageType.TEXT and mode != "steer" and not superseded
-                    and self._effective_busy_text_mode(source) == "queue")):
-            if self._human_preempts_autonomous_turn(event, state):
+                          and human_preempts)
+        text_busy = (event.message_type == MessageType.TEXT and mode != "steer"
+                     and not superseded and self._effective_busy_text_mode(source) == "queue")
+        if (running_agent is _AGENT_PENDING_SENTINEL or media_preempts or text_busy):
+            if human_preempts:
                 if mode == "queue" and (event.message_type == MessageType.TEXT or media_preempts):
                     # Keep the user message as a durable FIFO row and cut the machine turn
                     # cooperatively; admission never awaits publication or the interrupt.

@@ -20,21 +20,18 @@ task.
 
 Preemption happens only when all of these hold:
 
-- the waiter is a genuine user turn (`_is_user_turn_event`, not agent-origin text): typed `TEXT`,
-  or `VOICE`, `AUDIO`, `PHOTO`, `VIDEO` or `DOCUMENT` (`_PREEMPTING_MEDIA_TYPES`); media also
-  passes the default-deny provenance classifier `_is_human_event` in `gateway/platforms/event.py`
-  so machine ingress, notification stamps and connector-relayed events stay queued
+- the waiter is a genuine human user turn (`_is_human_event`, default-deny, not agent-origin text): typed `TEXT`,
+  or `VOICE`, `AUDIO`, `PHOTO`, `VIDEO` or `DOCUMENT` (`_PREEMPTING_MEDIA_TYPES`); bot, webhook, notification-stamped
+  and connector-relayed typed text or media stays queued
 - the holder's event is internal
 - the busy mode is `queue` or `interrupt` (`steer` keeps waiting)
 - the holder agent has no active subagents and no compression in flight
 - the holder has a live agent (a pending sentinel or missing agent means wait)
 
-Only typed `TEXT` and the media above, in `queue` mode, preempt; `steer` mode keeps queue
-semantics. Typed text behind a person's own turn stays silent, as on main, and media behind it
+Only typed `TEXT` and the media above, in `queue` mode, preempt when `_is_human_event` accepts the event; bot, webhook,
+notification-stamped and connector-relayed typed text no longer preempts, a deliberate change from main under the
+default-deny classifier. `steer` mode keeps queue semantics. Typed text behind a person's own turn stays silent, as on main, and media behind it
 keeps main's busy handling.
-
-The typed-text path intentionally remains on `_is_user_turn_event` and is not covered by this
-media-only provenance fence.
 
 For the authority path's pending-agent window, wait in the background on the
 turn's `agent_published_event` or `turn_ended_event`, bounded by
