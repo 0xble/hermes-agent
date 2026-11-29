@@ -26,8 +26,9 @@ explicit model routes. It skips a request rebuild that is still retrying a
 just-activated fallback. Mid-turn primary probes require a local cooldown
 deadline or a held shared cooldown record: the normal restore path reads the
 cross-process record and honors an active outage, expiry, or clearance elsewhere.
-A generic-500/transport primary that never armed a cooldown has no such deadline,
-so it gets a local one (`agent/fallback_route_recovery_uncooled.py`): the first
+A generic-500/transport primary that never armed a cooldown, a billing-lane failure, or an
+unknown transient classification has no durable deadline, so each gets a local one
+(`agent/fallback_route_recovery_uncooled.py`): the first
 re-check is 60 seconds after the fallback, and a primary that fails again soon
 after a re-check doubles the spacing up to 15 minutes. Without it the episode
 lasted until the next user turn, and a delegated child is a single turn of
