@@ -5,8 +5,29 @@ from __future__ import annotations
 import re
 from typing import Any, Optional
 
+try:
+    from .mrkdwn_escape import escape_mrkdwn
+except ImportError:  # pragma: no cover - plugin loaded outside package context
+    from mrkdwn_escape import escape_mrkdwn  # type: ignore
+
 
 _SPEAKER = re.compile(r"^\*([^*\n]{1,200}):\*", re.MULTILINE)
+
+
+def apply_context_fallback(
+    payload: dict[str, Any], content: str, metadata: Optional[dict[str, Any]],
+) -> dict[str, Any]:
+    """Give a context notice's payload its plain ``text`` fallback, escaped like the rendered block.
+
+    Slack reads ``text`` for notifications and screen readers, and posts it as the visible message
+    when it rejects the blocks. Only producer-marked notices get it: a rich reply whose first line
+    is a ``-#`` context line keeps its formatted text. Other payloads are unchanged.
+    """
+    blocks = payload.get("blocks")
+    if (metadata or {}).get("notice_style") == "context" and blocks and blocks[0]["type"] == "context":
+        from gateway.platforms.helpers import strip_markdown
+        payload["text"] = escape_mrkdwn(strip_markdown(content))
+    return payload
 
 
 def transcript_messages(transcript: str, shared_by: str):
@@ -57,9 +78,8 @@ async def post_chunks(
         blocks = adapter._maybe_blocks(content, metadata) if len(chunks) == 1 else None
         messages = [dict(text=chunk, mrkdwn=True, **({"blocks": blocks} if blocks and i == 0 else {}))
                     for i, chunk in enumerate(chunks)]
-    if transcript is None and blocks and blocks[0]["type"] == "context":
-        from gateway.platforms.helpers import strip_markdown
-        messages[0]["text"] = strip_markdown(content)
+    if transcript is None and blocks:
+        apply_context_fallback(messages[0], content, metadata)
     broadcast = adapter.config.extra.get("reply_broadcast", False)
     last_result = None
     for i, message in enumerate(messages):
