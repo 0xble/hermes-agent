@@ -274,6 +274,9 @@ def _title_preferences() -> dict:
     case_style = str(cfg.get("case_style", "sentence_case")).strip().lower()
     if case_style not in {"sentence_case", "title_case"}:
         case_style = "sentence_case"
+    style = str(cfg.get("style", "noun")).strip().lower()
+    if style not in {"noun", "verb_first"}:
+        style = "noun"
     instructions = cfg.get("instructions", "")
     if isinstance(instructions, (list, tuple)):
         instructions = " ".join(str(item) for item in instructions)
@@ -282,8 +285,17 @@ def _title_preferences() -> dict:
     if not isinstance(aliases, dict):
         aliases = {}
     aliases = {str(k): str(v) for k, v in aliases.items() if str(k).strip() and str(v).strip()}
-    return {"min_words": min_words, "max_words": max_words, "case_style": case_style,
+    return {"min_words": min_words, "max_words": max_words, "case_style": case_style, "style": style,
             "instructions": instructions, "name_aliases": aliases}
+
+
+def configured_title_style() -> str:
+    """``auxiliary.title_generation.style`` for platform sessions: ``noun`` (default) or ``verb_first``."""
+    try:
+        return _title_preferences()["style"]
+    except Exception:
+        logger.debug("Failed to read title_generation.style", exc_info=True)
+        return "noun"
 
 
 def _title_prompt(*, language: str, recent_titles=None, prefs: Optional[dict] = None, icon_rule: str = "",

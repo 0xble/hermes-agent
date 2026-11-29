@@ -993,6 +993,7 @@ prompt_caching:
 #     min_words: 3
 #     max_words: 7
 #     case_style: sentence_case # sentence_case or title_case
+#     style: noun              # noun, or verb_first for job-like titles ("Review wikis")
 #     instructions: ""         # trusted operator guidance appended to the prompt
 #     name_aliases: {}          # model spelling -> canonical display spelling
 #

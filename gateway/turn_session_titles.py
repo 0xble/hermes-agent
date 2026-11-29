@@ -24,7 +24,8 @@ class TurnSessionTitlesMixin:
             agent._title_failure_callback = lambda task, exc: logger.debug(
                 "Gateway auto-title failure suppressed (not user-visible): %s: %s", task, exc,
             )
-            agent._title_style = "noun"
+            from agent.title_generator import configured_title_style
+            agent._title_style = configured_title_style()
             session_id = getattr(agent, "session_id", None)
             runner = self._runner
             session_key = getattr(ctx, "session_key", None)

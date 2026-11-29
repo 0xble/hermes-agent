@@ -818,7 +818,7 @@ DEFAULT_CONFIG = {
             "language": "",
             "min_words": 3,
             "max_words": 7,
-            "case_style": "sentence_case",
+            "case_style": "sentence_case", "style": "noun",
             "instructions": "",
             "name_aliases": {},
         },
