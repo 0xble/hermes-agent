@@ -498,15 +498,18 @@
       "hunks_resolution": [
         {
           "hunk": 1,
-          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+          "type": "ported",
+          "note": "Fork hunk behavior is present in the current target source, verified against origin/main and the rejected additions."
         },
         {
           "hunk": 2,
-          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+          "type": "ported",
+          "note": "Fork hunk behavior is present in the current target source, verified against origin/main and the rejected additions."
         },
         {
           "hunk": 3,
-          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+          "type": "ported",
+          "note": "Fork hunk behavior is present in the current target source, verified against origin/main and the rejected additions."
         }
       ]
     },
@@ -594,23 +597,28 @@
       "hunks_resolution": [
         {
           "hunk": 1,
-          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+          "type": "ported",
+          "note": "Fork hunk behavior is present in the current target source, verified against origin/main and the rejected additions."
         },
         {
           "hunk": 2,
-          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+          "type": "ported",
+          "note": "Fork hunk behavior is present in the current target source, verified against origin/main and the rejected additions."
         },
         {
           "hunk": 3,
-          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+          "type": "ported",
+          "note": "Fork hunk behavior is present in the current target source, verified against origin/main and the rejected additions."
         },
         {
           "hunk": 4,
-          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+          "type": "ported",
+          "note": "Fork hunk behavior is present in the current target source, verified against origin/main and the rejected additions."
         },
         {
           "hunk": 5,
-          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+          "type": "ported",
+          "note": "Fork hunk behavior is present in the current target source, verified against origin/main and the rejected additions."
         }
       ]
     },
@@ -844,15 +852,18 @@
       "hunks_resolution": [
         {
           "hunk": 1,
-          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+          "type": "ported",
+          "note": "Fork hunk behavior is present in the current target source, verified against origin/main and the rejected additions."
         },
         {
           "hunk": 2,
-          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+          "type": "ported",
+          "note": "Fork hunk behavior is present in the current target source, verified against origin/main and the rejected additions."
         },
         {
           "hunk": 3,
-          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+          "type": "ported",
+          "note": "Fork hunk behavior is present in the current target source, verified against origin/main and the rejected additions."
         }
       ]
     },
@@ -1112,19 +1123,23 @@
       "hunks_resolution": [
         {
           "hunk": 1,
-          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+          "type": "ported",
+          "note": "Fork hunk behavior is present in the current target source, verified against origin/main and the rejected additions."
         },
         {
           "hunk": 2,
-          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+          "type": "ported",
+          "note": "Fork hunk behavior is present in the current target source, verified against origin/main and the rejected additions."
         },
         {
           "hunk": 3,
-          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+          "type": "ported",
+          "note": "Fork hunk behavior is present in the current target source, verified against origin/main and the rejected additions."
         },
         {
           "hunk": 4,
-          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+          "type": "ported",
+          "note": "Fork hunk behavior is present in the current target source, verified against origin/main and the rejected additions."
         }
       ]
     },
@@ -1229,15 +1244,18 @@
       "hunks_resolution": [
         {
           "hunk": 1,
-          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+          "type": "ported",
+          "note": "Fork hunk behavior is present in the current target source, verified against origin/main and the rejected additions."
         },
         {
           "hunk": 2,
-          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+          "type": "ported",
+          "note": "Fork hunk behavior is present in the current target source, verified against origin/main and the rejected additions."
         },
         {
           "hunk": 3,
-          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+          "type": "ported",
+          "note": "Fork hunk behavior is present in the current target source, verified against origin/main and the rejected additions."
         }
       ]
     },
@@ -1309,15 +1327,18 @@
       "hunks_resolution": [
         {
           "hunk": 1,
-          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+          "type": "ported",
+          "note": "Fork hunk behavior is present in the current target source, verified against origin/main and the rejected additions."
         },
         {
           "hunk": 2,
-          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+          "type": "ported",
+          "note": "Fork hunk behavior is present in the current target source, verified against origin/main and the rejected additions."
         },
         {
           "hunk": 3,
-          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+          "type": "ported",
+          "note": "Fork hunk behavior is present in the current target source, verified against origin/main and the rejected additions."
         }
       ]
     },
@@ -1484,23 +1505,28 @@
       "hunks_resolution": [
         {
           "hunk": 1,
-          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+          "type": "ported",
+          "note": "Fork hunk behavior is present in the current target source, verified against origin/main and the rejected additions."
         },
         {
           "hunk": 2,
-          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+          "type": "ported",
+          "note": "Fork hunk behavior is present in the current target source, verified against origin/main and the rejected additions."
         },
         {
           "hunk": 3,
-          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+          "type": "ported",
+          "note": "Fork hunk behavior is present in the current target source, verified against origin/main and the rejected additions."
         },
         {
           "hunk": 4,
-          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+          "type": "ported",
+          "note": "Fork hunk behavior is present in the current target source, verified against origin/main and the rejected additions."
         },
         {
           "hunk": 5,
-          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+          "type": "ported",
+          "note": "Fork hunk behavior is present in the current target source, verified against origin/main and the rejected additions."
         }
       ]
     },
@@ -1749,15 +1775,18 @@
       "hunks_resolution": [
         {
           "hunk": 1,
-          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+          "type": "ported",
+          "note": "Fork hunk behavior is present in the current target source, verified against origin/main and the rejected additions."
         },
         {
           "hunk": 2,
-          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+          "type": "ported",
+          "note": "Fork hunk behavior is present in the current target source, verified against origin/main and the rejected additions."
         },
         {
           "hunk": 3,
-          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+          "type": "ported",
+          "note": "Fork hunk behavior is present in the current target source, verified against origin/main and the rejected additions."
         }
       ]
     },
@@ -1805,23 +1834,28 @@
       "hunks_resolution": [
         {
           "hunk": 1,
-          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+          "type": "ported",
+          "note": "Fork hunk behavior is present in the current target source, verified against origin/main and the rejected additions."
         },
         {
           "hunk": 2,
-          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+          "type": "ported",
+          "note": "Fork hunk behavior is present in the current target source, verified against origin/main and the rejected additions."
         },
         {
           "hunk": 3,
-          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+          "type": "ported",
+          "note": "Fork hunk behavior is present in the current target source, verified against origin/main and the rejected additions."
         },
         {
           "hunk": 4,
-          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+          "type": "ported",
+          "note": "Fork hunk behavior is present in the current target source, verified against origin/main and the rejected additions."
         },
         {
           "hunk": 5,
-          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+          "type": "ported",
+          "note": "Fork hunk behavior is present in the current target source, verified against origin/main and the rejected additions."
         }
       ]
     },
@@ -2078,19 +2112,23 @@
       "hunks_resolution": [
         {
           "hunk": 1,
-          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+          "type": "ported",
+          "note": "Fork hunk behavior is present in the current target source, verified against origin/main and the rejected additions."
         },
         {
           "hunk": 2,
-          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+          "type": "ported",
+          "note": "Fork hunk behavior is present in the current target source, verified against origin/main and the rejected additions."
         },
         {
           "hunk": 3,
-          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+          "type": "ported",
+          "note": "Fork hunk behavior is present in the current target source, verified against origin/main and the rejected additions."
         },
         {
           "hunk": 4,
-          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+          "type": "ported",
+          "note": "Fork hunk behavior is present in the current target source, verified against origin/main and the rejected additions."
         }
       ]
     },
@@ -2213,15 +2251,18 @@
       "hunks_resolution": [
         {
           "hunk": 1,
-          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+          "type": "ported",
+          "note": "Fork hunk behavior is present in the current target source, verified against origin/main and the rejected additions."
         },
         {
           "hunk": 2,
-          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+          "type": "ported",
+          "note": "Fork hunk behavior is present in the current target source, verified against origin/main and the rejected additions."
         },
         {
           "hunk": 3,
-          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+          "type": "ported",
+          "note": "Fork hunk behavior is present in the current target source, verified against origin/main and the rejected additions."
         }
       ]
     },
@@ -2518,15 +2559,18 @@
       "hunks_resolution": [
         {
           "hunk": 1,
-          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+          "type": "ported",
+          "note": "Fork hunk behavior is present in the current target source, verified against origin/main and the rejected additions."
         },
         {
           "hunk": 2,
-          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+          "type": "ported",
+          "note": "Fork hunk behavior is present in the current target source, verified against origin/main and the rejected additions."
         },
         {
           "hunk": 3,
-          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+          "type": "ported",
+          "note": "Fork hunk behavior is present in the current target source, verified against origin/main and the rejected additions."
         }
       ]
     },
@@ -3412,15 +3456,18 @@
       "hunks_resolution": [
         {
           "hunk": 1,
-          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+          "type": "ported",
+          "note": "Fork intent ported into the current target under its renamed/current persistence API."
         },
         {
           "hunk": 2,
-          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+          "type": "ported",
+          "note": "Fork intent ported into the current target under its renamed/current persistence API."
         },
         {
           "hunk": 3,
-          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+          "type": "ported",
+          "note": "Fork intent ported into the current target under its renamed/current persistence API."
         }
       ]
     },
@@ -3628,15 +3675,18 @@
       "hunks_resolution": [
         {
           "hunk": 1,
-          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+          "type": "ported",
+          "note": "Fork hunk behavior is present in the current target source, verified against origin/main and the rejected additions."
         },
         {
           "hunk": 2,
-          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+          "type": "ported",
+          "note": "Fork hunk behavior is present in the current target source, verified against origin/main and the rejected additions."
         },
         {
           "hunk": 3,
-          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+          "type": "ported",
+          "note": "Fork hunk behavior is present in the current target source, verified against origin/main and the rejected additions."
         }
       ]
     },
@@ -5051,15 +5101,18 @@
       "hunks_resolution": [
         {
           "hunk": 1,
-          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+          "type": "ported",
+          "note": "Fork hunk behavior is present in the current target source, verified against origin/main and the rejected additions."
         },
         {
           "hunk": 2,
-          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+          "type": "ported",
+          "note": "Fork hunk behavior is present in the current target source, verified against origin/main and the rejected additions."
         },
         {
           "hunk": 3,
-          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+          "type": "ported",
+          "note": "Fork hunk behavior is present in the current target source, verified against origin/main and the rejected additions."
         }
       ]
     },
@@ -5792,19 +5845,23 @@
       "hunks_resolution": [
         {
           "hunk": 1,
-          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+          "type": "ported",
+          "note": "Fork hunk behavior is present in the current target source, verified against origin/main and the rejected additions."
         },
         {
           "hunk": 2,
-          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+          "type": "ported",
+          "note": "Fork hunk behavior is present in the current target source, verified against origin/main and the rejected additions."
         },
         {
           "hunk": 3,
-          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+          "type": "ported",
+          "note": "Fork hunk behavior is present in the current target source, verified against origin/main and the rejected additions."
         },
         {
           "hunk": 4,
-          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+          "type": "ported",
+          "note": "Fork hunk behavior is present in the current target source, verified against origin/main and the rejected additions."
         }
       ]
     },
@@ -6004,19 +6061,23 @@
       "hunks_resolution": [
         {
           "hunk": 1,
-          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+          "type": "ported",
+          "note": "Fork hunk behavior is present in the current target source, verified against origin/main and the rejected additions."
         },
         {
           "hunk": 2,
-          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+          "type": "ported",
+          "note": "Fork hunk behavior is present in the current target source, verified against origin/main and the rejected additions."
         },
         {
           "hunk": 3,
-          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+          "type": "ported",
+          "note": "Fork hunk behavior is present in the current target source, verified against origin/main and the rejected additions."
         },
         {
           "hunk": 4,
-          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+          "type": "ported",
+          "note": "Fork hunk behavior is present in the current target source, verified against origin/main and the rejected additions."
         }
       ]
     },
@@ -6604,15 +6665,18 @@
       "hunks_resolution": [
         {
           "hunk": 1,
-          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+          "type": "ported",
+          "note": "Fork hunk behavior is present in the current target source, verified against origin/main and the rejected additions."
         },
         {
           "hunk": 2,
-          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+          "type": "ported",
+          "note": "Fork hunk behavior is present in the current target source, verified against origin/main and the rejected additions."
         },
         {
           "hunk": 3,
-          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+          "type": "ported",
+          "note": "Fork hunk behavior is present in the current target source, verified against origin/main and the rejected additions."
         }
       ]
     },
@@ -8821,15 +8885,18 @@
       "hunks_resolution": [
         {
           "hunk": 1,
-          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+          "type": "ported",
+          "note": "Fork hunk behavior is present in the current target source, verified against origin/main and the rejected additions."
         },
         {
           "hunk": 2,
-          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+          "type": "ported",
+          "note": "Fork hunk behavior is present in the current target source, verified against origin/main and the rejected additions."
         },
         {
           "hunk": 3,
-          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+          "type": "ported",
+          "note": "Fork hunk behavior is present in the current target source, verified against origin/main and the rejected additions."
         }
       ]
     },
@@ -9039,19 +9106,23 @@
       "hunks_resolution": [
         {
           "hunk": 1,
-          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+          "type": "ported",
+          "note": "Fork hunk behavior is present in the current target source, verified against origin/main and the rejected additions."
         },
         {
           "hunk": 2,
-          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+          "type": "ported",
+          "note": "Fork hunk behavior is present in the current target source, verified against origin/main and the rejected additions."
         },
         {
           "hunk": 3,
-          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+          "type": "ported",
+          "note": "Fork hunk behavior is present in the current target source, verified against origin/main and the rejected additions."
         },
         {
           "hunk": 4,
-          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+          "type": "ported",
+          "note": "Fork hunk behavior is present in the current target source, verified against origin/main and the rejected additions."
         }
       ]
     },
@@ -9966,15 +10037,18 @@
       "hunks_resolution": [
         {
           "hunk": 1,
-          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+          "type": "ported",
+          "note": "Fork hunk behavior is present in the current target source, verified against origin/main and the rejected additions."
         },
         {
           "hunk": 2,
-          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+          "type": "ported",
+          "note": "Fork hunk behavior is present in the current target source, verified against origin/main and the rejected additions."
         },
         {
           "hunk": 3,
-          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+          "type": "ported",
+          "note": "Fork hunk behavior is present in the current target source, verified against origin/main and the rejected additions."
         }
       ]
     },
@@ -10286,15 +10360,18 @@
       "hunks_resolution": [
         {
           "hunk": 1,
-          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+          "type": "ported",
+          "note": "Fork hunk behavior is present in the current target source, verified against origin/main and the rejected additions."
         },
         {
           "hunk": 2,
-          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+          "type": "ported",
+          "note": "Fork hunk behavior is present in the current target source, verified against origin/main and the rejected additions."
         },
         {
           "hunk": 3,
-          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+          "type": "ported",
+          "note": "Fork hunk behavior is present in the current target source, verified against origin/main and the rejected additions."
         }
       ]
     },

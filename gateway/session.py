@@ -7,24 +7,28 @@ import logging
 import os
 import json
 import threading
+from itertools import count
 from pathlib import Path
 from datetime import datetime, timedelta
 from dataclasses import dataclass, field, fields
 from typing import Dict, List, Optional, Any
 
+from hermes_loop_guard import LoopGuardedLock
+
 from .config import Platform, GatewayConfig, HomeChannel
 from .whatsapp_identity import canonical_whatsapp_identifier
 from gateway.session_detached import detached_route_of
 from gateway.session_identity import transport_profile_of
+from gateway.session_attended import SessionAttendedMixin
 from gateway.session_persistence import SessionPersistenceMixin, _DB_UNPINNED
 from gateway.session_prompt_pin import SessionPromptPinMixin, sanitize_prompt_pin
 from gateway.session_recovery import SessionRecoveryMixin
-from gateway.session_lifecycle import SessionLifecycleMixin, _iso, _new_session_id, _now, _parse_iso
+from gateway.session_lifecycle import SessionLifecycleMixin, _iso, _local_iso, _local_naive, _new_session_id, _now, _parse_iso
 from gateway.session_transcript import SessionTranscriptMixin
-# Inverse of _session_key_namespace, defined in the neutral session_keys module (storage must not import gateway).
-from session_keys import profile_from_session_key_namespace
+from hermes_state_keys import profile_from_session_key_namespace
 
 logger = logging.getLogger(__name__)
+_route_versions = count()
 
 
 # -- PII redaction helpers --------------------------------------------------------------------
@@ -973,7 +977,7 @@ class SessionStore(
     SessionIncognitoMixin, SessionPersistenceMixin, SessionRecoveryMixin, SessionLifecycleMixin, SessionTranscriptMixin,
     SessionPromptPinMixin, SessionAttendedMixin,
 ):
-    """Session routing index + transcripts: SQLite through the storage interface, legacy JSONL fallback."""
+    """Session routing index + transcripts: SQLite (SessionDB), legacy JSONL fallback."""
 
     def __init__(self, sessions_dir: Path, config: GatewayConfig, has_active_processes_fn=None):
         self.sessions_dir = sessions_dir
@@ -1016,19 +1020,9 @@ class SessionStore(
         self._has_active_processes_fn = has_active_processes_fn
         self._write_sessions_json = bool(getattr(config, "write_sessions_json", True))
 
-        # Storage handles are cached per profile and resolved for the active scope per call, never bound
-        # once: a multiplexed gateway serves every profile from ONE process and a handle frozen to
-        # the root home would land every profile's rows in the root state.db.
-        # Initialize SQLite session database. A multiplexed gateway serves every profile from a SINGLE
-        # process, so a handle bound during __init__ is frozen to the process's own root home; every
-        # profile's rows then land in the root state.db even though ``_profile_runtime_scope`` has already
-        # redirected ``get_hermes_home()`` for the turn (its docstring lists "sessions" among what it
-        # scopes). The row still carries the right ``profile_name``, so the damage is invisible in the data
-        # and shows up only as the desktop listing a profile's session under the default bot --
-        # ``_open_session_db_for_profile`` reads ``profiles/<name>/state.db``, which never received the
-        # write. See #88532. Priming the handle for the current scope here keeps the startup diagnostics
-        # exactly where they were: the live-DB isolation guard still raises during construction, and the
-        # JSONL-fallback warning is still printed once at startup rather than on first use.
+        # Construction only initializes the cache and makes no state.db probe. The expensive routing load,
+        # stale-row recovery, archive/prune and VACUUM remain demand-time/off-loop; AsyncSessionStore and
+        # startup recovery offload those operations before admitting restored turns.
         self._db_pinned = _DB_UNPINNED
         self._db_handles: dict[Path, Any] = {}
         self._db_handles_lock = threading.Lock()
@@ -1045,14 +1039,16 @@ class SessionStore(
             handles=self._db_handles, lock=self._db_handles_lock
         )
         # The routing index needs exactly one home for its lifetime: the gateway's own, captured
-        # before any profile scope exists (see ``_routing_persistence``).
+        # before any profile scope exists (see ``_routing_db``).
         try:
             from hermes_constants import get_hermes_home
 
             self._routing_home: Optional[Path] = Path(get_hermes_home())
         except Exception:
             self._routing_home = None
-        self._open_persistence_for_active_scope()
+        # Do not probe state.db during construction: another Hermes process may hold its writer lock.
+        # First use resolves the active profile lazily, and async callers cross the thread boundary
+        # before invoking blocking SQLite work.
 
     def _lazy(self, name: str, factory):
         """``self.<name>``, created via *factory* when missing/None (suites build bare stores via
@@ -1135,10 +1131,9 @@ class SessionStore(
 
     def has_any_sessions(self) -> bool:
         """Whether any session has ever been created. SQLite is the source of truth."""
-        store = self._scoped_persistence()
-        if store is not None:
+        if self._db:
             try:
-                return store.sessions.count_at_least(2)
+                return self._db.session_count_ge(2)
             except Exception:
                 pass  # fall through to heuristic
         with self._lock:
@@ -1283,7 +1278,7 @@ class SessionStore(
                 # Honour an explicit suspension/reset decision instead of silently reopening via recovery.
                 if reset_reason:
                     decision.schedule_reset(reset_reason, entry, entry.last_prompt_tokens > 0)
-                self._drop_routes_locked([session_key])
+                self._entries.pop(session_key, None)
                 decision.needs_recover = True
             else:
                 # Internal/system events preserve the user-activity clock.
@@ -1587,12 +1582,10 @@ class SessionStore(
             return 0
         old_ns, new_ns = f"agent:{old}:", f"agent:{new}:"
         with self._lock:
-            held = getattr(self, "_unparsed_routes", None) or {}
             moving = [key for key in self._entries if key.startswith(old_ns)]
-            moving_held = [key for key in held if key.startswith(old_ns)]
             collisions = [
-                new_ns + key[len(old_ns):] for key in (*moving, *moving_held)
-                if new_ns + key[len(old_ns):] in self._entries or new_ns + key[len(old_ns):] in held]
+                new_ns + key[len(old_ns):] for key in moving
+                if new_ns + key[len(old_ns):] in self._entries]
             if collisions:
                 raise ValueError(
                     f"profile routing collision while renaming {old!r} to {new!r}: "
@@ -1604,15 +1597,9 @@ class SessionStore(
                 if origin is not None and getattr(origin, "profile", None) == old:
                     origin = _dc_replace(origin, profile=new)
                 self._entries[new_key] = _dc_replace(entry, session_key=new_key, origin=origin)
-            for key in moving_held:  # a held row (platform not registered yet) moves with its profile too
-                new_key = new_ns + key[len(old_ns):]
-                data = held.pop(key)
-                origin = data["origin"]
-                held[new_key] = {**data, "session_key": new_key,
-                                 "origin": {**origin, "profile": new} if origin.get("profile") == old else origin}
-            if moving or moving_held:
+            if moving:
                 self._save()
-        return len(moving) + len(moving_held)
+        return len(moving)
 
     def purge_profile_routing(self, profile: str) -> int:
         """Drop a deleted profile's live routing entries and persist the drop (#111926, delete side).
@@ -1627,10 +1614,9 @@ class SessionStore(
             return 0
         ns = f"agent:{name}:"
         with self._lock:
-            held = getattr(self, "_unparsed_routes", None) or {}
             dropped = [key for key in self._entries if key.startswith(ns)]
-            dropped += [key for key in held if key.startswith(ns) and key not in self._entries]
-            self._drop_routes_locked(dropped)
+            for key in dropped:
+                self._entries.pop(key, None)
             if dropped:
                 self._save()
         return len(dropped)
@@ -1654,16 +1640,16 @@ class SessionStore(
         The routing index is written back by THIS process, so removing only the state.db rows
         elsewhere in a delete flow is undone by the next whole-index save: the surviving entry
         hands the same id to the next inbound message and run_agent's INSERT OR IGNORE
-        re-creates the row — the deleted conversation comes back (#42422). A held route (its
-        platform's plugin not registered yet) goes too, or that save writes it back. Idempotent;
-        returns the number of routes dropped.
+        re-creates the row — the deleted conversation comes back (#42422). Idempotent; returns
+        the number of entries dropped.
         """
         if not session_id:
             return 0
         with self._lock:
             self._ensure_loaded_locked()
-            dropped = self._route_keys_for_sessions_locked({session_id})
-            self._drop_routes_locked(dropped)
+            dropped = [key for key, entry in self._entries.items() if entry.session_id == session_id]
+            for key in dropped:
+                self._entries.pop(key, None)
             if dropped:
                 hints = getattr(self, "_session_owner_hints", None)
                 if hints is not None:
@@ -1682,7 +1668,7 @@ class SessionStore(
             entry = self._entry_locked(session_key)
             if entry is None or entry.session_id != session_id:
                 return False
-            self._drop_routes_locked([session_key])
+            self._entries.pop(session_key, None)
             self._save()
         return True
 
@@ -1696,7 +1682,7 @@ class SessionStore(
                 return False
             self._entries[entry.session_key] = entry
             self._save()
-        if self._persistence_for_key(entry.session_key):
+        if self._db_for_key(entry.session_key):
             self._reopen_session_row(entry.session_key, entry.session_id)
         self._announce_route(entry.session_key, entry)
         return True
@@ -1715,61 +1701,50 @@ class SessionStore(
         the key no longer points at that session, so a caller that resolved against a snapshot
         across an await (async-delegation re-pin) cannot overwrite a concurrent /new or /resume.
         Prompt pins follow non-boundary repoints by default; /resume opts out explicitly because it
-        starts a different conversation on the same routing key.
+        starts a different conversation on the same routing key. Attended pins also follow
+        non-boundary repoints; /resume and /branch explicitly drop them.
         """
         with self._lock:
             old_entry = self._entry_locked(session_key)
             refused = old_entry is None or (
                 expected_session_id is not None and old_entry.session_id != expected_session_id)
             if refused and old_entry is not None:
-                logger.info(
-                    "Session switch for %s refused: route moved from %s to %s after the caller's snapshot",
-                    session_key, expected_session_id, old_entry.session_id,
-                )
+                logger.info("Session switch for %s refused: route moved from %s to %s after the caller's snapshot",
+                            session_key, expected_session_id, old_entry.session_id)
+            if refused:
+                return None
             # Adopt a delegate target under the route lock, after the CAS and BEFORE the route moves: a
             # failed marker write leaves the old route intact, and a refused switch never adopts, so it
             # has nothing to undo that an overlapping successful switch onto the same row relies on.
-            if not refused and self._persistence_for_key(session_key):
+            if self._db_for_key(session_key):
                 self._adopt_delegate_row(session_key, target_session_id)
-            if not refused and old_entry.session_id != target_session_id:
-                new_entry = self._replace_route_locked(
-                    session_key, old_entry, target_session_id, _now(),
-                    display_name=old_entry.display_name, model_override=old_entry.model_override,
-                    yolo=old_entry.yolo,
-                    prompt_pin=(
-                        dict(old_entry.prompt_pin)
-                        if preserve_prompt_pin and old_entry.prompt_pin is not None else None
-                    ),
-                    # Keep this chat's terminal cwd over non-boundary repoints (e.g. compression-tip
-                    # binding heals). An explicit /resume opts out, and /new takes the reset path.
-                    metadata=(
-                        {"terminal_cwd": old_entry.metadata["terminal_cwd"]}
-                        if preserve_prompt_pin and "terminal_cwd" in old_entry.metadata else {}
-                    ),
-                )
-        if refused:
-            return None
-        if old_entry.session_id == target_session_id:
-            return old_entry
-
+            if old_entry.session_id == target_session_id:
+                return old_entry
+            new_entry = self._replace_route_locked(
+                session_key, old_entry, target_session_id, _now(),
+                display_name=old_entry.display_name, model_override=old_entry.model_override,
+                yolo=old_entry.yolo, reasoning_override=old_entry.reasoning_override,
+                last_user_activity_at=old_entry.last_user_activity_at,
+                attended_route_active=old_entry.attended_route_active,
+                attended_pinned=old_entry.attended_pinned if preserve_attended_pin else False,
+                attended_pin_until=old_entry.attended_pin_until if preserve_attended_pin else None,
+                model_role=old_entry.model_role,
+                prompt_pin=(dict(old_entry.prompt_pin)
+                            if preserve_prompt_pin and old_entry.prompt_pin is not None else None),
+                metadata=({"terminal_cwd": old_entry.metadata["terminal_cwd"]}
+                          if preserve_prompt_pin and "terminal_cwd" in old_entry.metadata else {}),
+            )
         try:
-            if self._persistence_for_key(session_key) and old_entry.session_id:
-                self._promote_session_reset(
-                    session_key, old_entry.session_id, "session_switch",
-                    log=lambda e: logger.debug("Session DB end_session failed: %s", e),
-                )
-            if self._persistence_for_key(session_key):
-                # An explicit /resume/handoff/branch repoint is real user activity: the row is
-                # reopened (a repoint onto a finalized row must resume it, not write into a dead row).
-                # Mount-time reads (TUI session.resume) no longer reopen (#85303) — only this path does.
-                self._reopen_session_row(
-                    session_key, target_session_id, log_prefix="Session DB reopen_session failed"
-                )
+            if self._db_for_key(session_key) and old_entry.session_id:
+                self._promote_session_reset(session_key, old_entry.session_id, "session_switch",
+                                            log=lambda e: logger.debug("Session DB end_session failed: %s", e))
+            if self._db_for_key(session_key):
+                self._reopen_session_row(session_key, target_session_id,
+                                         log_prefix="Session DB reopen_session failed")
                 self._record_gateway_session_peer(
                     target_session_id, session_key, new_entry.origin,
                     display_name=new_entry.display_name, include_compression_ancestors=True,
-                    transport_profile=new_entry.transport_profile,
-                )
+                    transport_profile=new_entry.transport_profile)
         finally:
             self._row_settled(target_session_id)
         self._announce_route(session_key, new_entry)

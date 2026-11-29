@@ -15,7 +15,7 @@ import os
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.session import SessionSource
 from gateway.session_ingress_media import capture_native_media, restore_native_media
-from persistence.core.errors import AuthorityRefusal
+from hermes_state_runtime import RuntimeStoreError
 
 logger = logging.getLogger(__name__)
 
@@ -176,7 +176,7 @@ def _refuse(event, reason, clause):
     log('Native admission refused: %s (%s) platform=%s chat=%s message=%s', reason, clause,
                    getattr(getattr(source, 'platform', None), 'value', None), getattr(source, 'chat_id', None),
                    event.message_id)
-    raise AuthorityRefusal(reason, field=clause)
+    raise RuntimeStoreError(reason, field=clause)
 
 
 def _media_clause(event):
@@ -349,7 +349,7 @@ def _native_payload(runner, event, provenance, fresh_roles=False, encoded_source
         from gateway.platforms.webhook_delivery import route_digest, snapshot_destination
         adapter = runner._adapter_for_source(event.source)
         if provenance is None:
-            raise AuthorityRefusal('permission_denied')
+            raise RuntimeStoreError('permission_denied')
         delivery = snapshot_destination(adapter, adapter._delivery_info.get(event.source.chat_id))
         envelope['webhook_delivery'] = delivery
         envelope['webhook_route'] = route_digest(adapter, event.source.chat_id)
@@ -381,21 +381,49 @@ def _native_payload(runner, event, provenance, fresh_roles=False, encoded_source
             envelope['event']['media_filenames'] = list(event.media_filenames)
     # Keep the private dispatch key so previously committed text-only rows recover
     # under the same authority; optional media/context fields extend that envelope.
-    payload = {'text': event.text, 'native_text_v1': envelope}
+    return {'text': event.text, 'native_text_v1': envelope}
+
+
+def _legacy_retry_payload(runner, event, payload, entry):
     # Only an exact persisted legacy retry retains its old fingerprint. New
     # ordinary admissions must bind homes too, including execution after restart.
-    if provenance is not None and not getattr(runner.config, 'multiplex_profiles', False):
-        from gateway.session_authorities import active_authority
-        from gateway.session_persistence import authority_persistence
-        authority = active_authority(runner)
-        entry = runner.session_store.lookup_by_session_key(envelope['route'])
-        if entry is not None:
-            legacy = deepcopy(payload)
-            legacy['native_text_v1'].pop('provenance')
-            for row in authority_persistence(authority).admissions.list(session_id=entry.session_id, pending_only=False):
-                if row.request_id == event.message_id and row.payload == legacy:
-                    return legacy
+    from hermes_state_runtime import list_session_admissions
+    from gateway.session_authorities import active_authority
+    if entry is None:
+        return payload
+    legacy = deepcopy(payload)
+    legacy['native_text_v1'].pop('provenance')
+    legacy['native_text_v1'].pop('attended_activity', None)
+    legacy['native_text_v1'].pop('absorbed_synthetic', None)
+    authority = active_authority(runner)
+    for row in list_session_admissions(authority.db, session_id=entry.session_id, pending_only=False):
+        prior = deepcopy(row['payload'])
+        if isinstance(prior.get('native_text_v1'), dict):
+            prior['native_text_v1'].pop('attended_activity', None)
+            prior['native_text_v1'].pop('absorbed_synthetic', None)
+        if row['request_id'] == event.message_id and prior == legacy:
+            return row['payload']
     return payload
+
+
+def _snapshot_native(runner, event, provenance, fresh_roles=False, encoded_source=None, media=None):
+    """Build a sync snapshot; sync callers may acquire the SessionStore lock."""
+    payload = _native_payload(runner, event, provenance, fresh_roles, encoded_source, media)
+    if provenance is not None and not getattr(runner.config, 'multiplex_profiles', False):
+        entry = runner.session_store.lookup_by_session_key(payload['native_text_v1']['route'])
+        return _legacy_retry_payload(runner, event, payload, entry)
+    return payload
+
+
+async def _snapshot_native_async(runner, event, provenance, fresh_roles=False,
+                                 encoded_source=None, media=None):
+    """Build an ingress snapshot without acquiring SessionStore._lock on the loop."""
+    payload = _native_payload(runner, event, provenance, fresh_roles, encoded_source, media)
+    if provenance is None or getattr(runner.config, 'multiplex_profiles', False):
+        return payload
+    from gateway.session_store_async import run_store_call, run_store_lookup
+    entry = await run_store_lookup(runner.session_store, 'lookup_by_session_key', payload['native_text_v1']['route'])
+    return await run_store_call(_legacy_retry_payload, runner, event, payload, entry)
 
 
 def restore_native_source(payload, runner=None):
@@ -457,8 +485,6 @@ def restore_native(payload, runner=None):
         from gateway.session_automation import automation_display_metadata, automation_notification_metadata
         event.metadata.update(automation_notification_metadata(envelope['automation']))
         event.metadata.update(automation_display_metadata(envelope['automation']))
-        from gateway.session_automation import restore_origin
-        restore_origin(event, envelope['automation'])
         from gateway.session_automation import automation_checkin_metadata
         event.metadata.update(automation_checkin_metadata(envelope['automation']))
         from gateway.session_automation import automation_retry_metadata
@@ -487,17 +513,17 @@ async def check_native_route(runner, payload, session_id, available_source, adap
     store = runner.session_store
     if (store._generate_session_key(event.source) != route
             or store._generate_session_key(available_source) != route):
-        raise AuthorityRefusal('admission_conflict')
+        raise RuntimeStoreError('admission_conflict')
     from gateway.session_store_async import run_store_lookup
     entry = await run_store_lookup(store, 'lookup_by_session_key', route)
     if entry is None or entry.session_id != session_id:
-        raise AuthorityRefusal('admission_conflict')
+        raise RuntimeStoreError('admission_conflict')
     if adapter is None or runner._adapter_for_source(event.source) is not adapter:
-        raise AuthorityRefusal('not_found')
+        raise RuntimeStoreError('not_found')
     if event.source.platform.value == 'webhook':
         from gateway.platforms.webhook_delivery import route_digest, validate_destination
         envelope = payload['native_text_v1']
         validate_destination(envelope.get('webhook_delivery'))
         if envelope.get('webhook_route') != route_digest(adapter, event.source.chat_id):
-            raise AuthorityRefusal('admission_conflict')
+            raise RuntimeStoreError('admission_conflict')
     return event.source, route

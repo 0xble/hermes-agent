@@ -229,89 +229,198 @@ def _held_reason(source, platform: str, multiplexed: bool) -> str:
     return f"no live {platform} transport for profile {runtime!r}; the row stays pending until it connects"
 
 
-def _raw_process_event_session_id(evt: dict) -> str:
-    """Recognize API routes, not malformed structured or partial messaging routes."""
-    session_key = str(evt.get("session_key") or "").strip()
-    platform = str(evt.get("platform") or "").strip().lower()
-    if session_key.startswith("agent:") or platform not in {"", "api_server"}:
-        return ""
-    if not platform and any(evt.get(field) for field in ("chat_id", "chat_type", "thread_id")):
-        return ""
-    return str(evt.get("origin_session_id") or session_key or "").strip()
+def _media_send_succeeded(result) -> bool:
+    """A media send counts as delivered only on an explicit successful SendResult."""
+    return bool(getattr(result, "success", False))
 
 
-def _process_event_turn_origin(evt: dict) -> str:
-    """The ``turn_origin()`` of the turn a process-registry event wakes: an async delegation's result,
-    or a background process's own notice (completion, watch match, liveness tick)."""
-    return "delegation_result" if str(evt.get("type") or "").startswith("async_delegation") else "process_notification"
+from gateway.run_notifications_delegation import GatewayNotificationsMixin as GatewayDelegationNotificationsMixin
 
 
-def _watch_notification_metadata(evt: dict, source) -> dict[str, Any]:
-    """Synthetic-event metadata for a watch/completion notification: routing pins, proof ids,
-    automation identities, and the local async-result card."""
-    metadata: dict[str, Any] = {"notification_origin": "process_registry_synthetic"}
-    session_key = str(evt.get("session_key") or "").strip()
-    from agent.notification_presentation import diagnostic_process_event
-    if diagnostic_process_event(evt):
-        metadata["notification_category"] = "diagnostic"
-    if session_key.startswith("agent:"):
-        metadata["gateway_session_key"] = session_key
-    parent_session_id = str(evt.get("parent_session_id") or "").strip()
-    if parent_session_id:
-        metadata["gateway_session_id"] = parent_session_id
-    if evt.get('_automation_identities'):
-        metadata['automation_identities'] = evt['_automation_identities']
-    if source.platform == Platform.LOCAL:
-        # A local completion persists as the async-result card the in-process TUI wrote, and a tick
-        # carries its CLI receipt; messaging rows stay internal_notification, as on main.
-        metadata.update(_local_completion_card(evt))
-        from tools.process_registry_notifications import completion_resumes_parent, delegation_wakes_parent
-        if delegation_wakes_parent(evt):
-            metadata["completion_wakes_parent"] = True
-        if completion_resumes_parent(evt) and "notification_category" not in metadata:
-            metadata["completion_resumes_parent"] = True
-    proven_session_id = str(evt.get("proven_session_id") or "").strip()
-    if proven_session_id:
-        metadata["gateway_proven_session_id"] = proven_session_id
-    requester_user_id = str(evt.get("user_id") or "").strip()
-    if requester_user_id:
-        metadata["requester_user_id"] = requester_user_id
-    if completion_ids := evt.get("completion_ids"):
-        metadata["gateway_completion_ids"] = list(completion_ids)
-    return metadata
+from gateway.run_notifications_completion import GatewayNotificationsMixin as GatewayCompletionNotificationsMixin
 
 
-class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotificationOwnershipMixin, GatewayRestartNoticeMixin):
+from gateway.run_notifications_media import GatewayNotificationsMixin as GatewayMediaNotificationsMixin
+
+
+class GatewayNotificationsMixin(
+    GatewayMediaNotificationsMixin, GatewayCompletionNotificationsMixin, GatewayDelegationNotificationsMixin,
+    GatewayUpdateNotificationsMixin, GatewayNotificationOwnershipMixin, GatewayRestartNoticeMixin,
+    GatewayProcessEventSourcesMixin, GatewayProcessNotificationsMixin,
+):
     """Process/completion/update notifications, media delivery and async-delegation delivery for GatewayRunner."""
 
-    # Coalescing keys: process completions (short-window fan-in) and async delegations (+ parent session).
-    _COMPLETION_BATCH_KEY_FIELDS = ("session_key", "platform", "chat_type", "chat_id", "thread_id", "user_id")
-    _ASYNC_GROUP_KEY_FIELDS = ("session_key", "parent_session_id", "task_failure_notice", *_COMPLETION_BATCH_KEY_FIELDS[1:])
+    # Coalescing keys. Both partition by the spawning session (``parent_session_id``): a batch is
+    # formatted into one message before per-event /new boundary validation, so a held result from a
+    # closed session must never share a batch with its replacement's. Delegations also split the
+    # diagnostic task-failure lane. ``session_key`` stays first (``_release_held_completions``).
+    _COMPLETION_BATCH_KEY_FIELDS = (
+        "session_key", "parent_session_id", "platform", "chat_type", "chat_id", "thread_id", "user_id")
+    _ASYNC_GROUP_KEY_FIELDS = ("session_key", "parent_session_id", "task_failure_notice", *_COMPLETION_BATCH_KEY_FIELDS[2:])
 
-    @dataclasses.dataclass
-    class _CompletionClaim:
-        """Pre-flight outcome for one completion delivery."""
+    # Fan-in for routine completion wakes (#70300). While a session is mid-turn or started a turn
+    # within ``gateway.completion_notification_batch_window_seconds`` (default 300), a successful
+    # process or delegation result is held so every result that lands in the window reaches the
+    # agent as ONE synthetic turn. Failures and results a parked goal explicitly waits on are never
+    # held. A prompt result joins its own route's held batch, and releases the conversation's other
+    # held batches (the other kind, or the diagnostic task-failure notice lane, which keeps its own
+    # turn and mute policy) so nothing waits behind a wake that is happening anyway. 0 keeps only
+    # the same-tick fan-in floor. Held results are never dropped: delivery failure retries, and
+    # shutdown releases them into the durable drain spool.
+    _COMPLETION_FAN_IN_FLOOR_S = 0.1
+    _COMPLETION_BATCH_WINDOW_DEFAULT_S = 300.0
+    _COMPLETION_BATCH_WINDOW_MAX_S = 3600.0
+    _COMPLETION_SHUTDOWN_FLUSH_S = 5.0
+    _DELEGATION_OK_STATUSES = frozenset({"completed", "success"})
 
-        delegation_id: str = ""
-        claim_id: str = ""
-        proceed: bool = True
-        early_result: Optional[bool] = None
-        owner_session_id: str = ""  # owning session the pre-flight proved for the completion's pin
-        proven_session_id: str = ""  # session the pre-flight proved delivery reaches (a compression tip included)
-        defer: bool = False  # unadmitted retry: settle without spending a delivery attempt
+    def _completion_notification_batch_window_from_config(self) -> float:
+        """Configured hold window; invalid or negative values keep the default rather than disable it."""
+        default = self._COMPLETION_BATCH_WINDOW_DEFAULT_S
+        try:
+            from hermes_cli.config import load_config_readonly
+            gateway_cfg = (load_config_readonly() or {}).get("gateway") or {}
+            parsed = float(gateway_cfg.get("completion_notification_batch_window_seconds", default))
+        except Exception:
+            return default
+        if not (math.isfinite(parsed) and parsed >= 0):
+            return default
+        return min(parsed, self._COMPLETION_BATCH_WINDOW_MAX_S)
 
-    async def _deliver_platform_notice(self, source, content: str) -> None:
-        """Deliver a setup/operational notice using platform-specific privacy rules."""
+    def _completion_notification_window_seconds(self) -> float:
+        """Explicit runner override (tests), else the ambient profile's configured window."""
+        value = getattr(self, "_completion_notification_batch_window", None)
+        return self._completion_notification_batch_window_from_config() if value is None else float(value)
+
+    @classmethod
+    def _completion_is_failure(cls, evt: dict) -> bool:
+        """Non-zero exits, abnormal ends and failed delegations wake promptly; unknown kinds too."""
+        if evt.get("task_failure_notice"):
+            return True
+        if evt.get("type") == "completion":
+            return evt.get("exit_code") != 0 or str(evt.get("completion_reason") or "exited") != "exited"
+        if evt.get("type") == "async_delegation":
+            statuses = [evt.get("status")] + [
+                r.get("status") for r in (evt.get("results") or []) if isinstance(r, dict)]
+            return any(str(s or "completed").lower() not in cls._DELEGATION_OK_STATUSES for s in statuses)
+        return True
+
+    @staticmethod
+    def _completion_awaited_by_goal(evt: dict) -> bool:
+        """Blocking: whether the session's active goal is explicitly parked on this result
+        (``/goal wait`` on its process session or pid, or a wait on live delegations)."""
+        from hermes_cli.goals import _get_session_db, load_goal
+        parent_session_id = str(evt.get("parent_session_id") or "").strip()
+        state = load_goal(parent_session_id)
+        if (state is None or state.status != "active") and parent_session_id:
+            # Compression migrates the goal to the continuation session and clears this row,
+            # while the event keeps the spawning id: follow the chain to its live tip.
+            db = _get_session_db()
+            tip = db.get_compression_tip(parent_session_id) if db is not None else None
+            if tip and tip != parent_session_id:
+                state = load_goal(tip)
+        if state is None or state.status != "active":
+            return False
+        if evt.get("type") == "async_delegation":
+            return state.waiting_on_delegations > 0
+        process_id = str(evt.get("session_id") or "")
+        if state.waiting_on_session:
+            return state.waiting_on_session == process_id
+        if state.waiting_on_pid is not None:
+            from tools.process_registry import process_registry
+            session = process_registry.get(process_id) if process_id else None
+            return session is not None and getattr(session, "pid", None) == state.waiting_on_pid
+        return False
+
+    async def _completion_hold_seconds(self, evt: dict, *, session_busy: bool = False) -> float:
+        """How long to hold this result before waking its session; 0 means deliver promptly.
+
+        Window and goal state are read in the owning profile's scope (multiplexed gateways)."""
+        session_key = str(evt.get("session_key") or "").strip()
+        if not session_key or self._completion_is_failure(evt):
+            return 0.0
+        if evt.get("type") == "completion" and await asyncio.to_thread(self._build_process_event_source, evt) is None:
+            # Raw API-server routes have no drain-spool form, so a held copy could not survive
+            # shutdown: deliver them as before.
+            return 0.0
+        try:
+            async with self._completion_event_scope(evt):
+                window = self._completion_notification_window_seconds()
+                state = self._peek_session_state(session_key)
+                started = state.conversation.last_turn_started_at if state is not None else 0.0
+                running = session_busy or self._is_session_running(session_key)
+                remaining = (started + window - time.time()) if started else 0.0
+                if window <= 0 or (not running and remaining <= 0):
+                    return 0.0
+                if await asyncio.to_thread(self._completion_awaited_by_goal, evt):
+                    return 0.0
+        except Exception:
+            logger.debug("Completion hold check failed; delivering promptly", exc_info=True)
+            return 0.0
+        return window if running else min(window, remaining)
+
+    def _ensure_completion_batch_state(self) -> None:
+        """Lazy defaults: lifecycle tests build GatewayRunner via ``object.__new__``."""
+        for attr, default in (
+            ("_completion_notification_batches", dict), ("_completion_notification_batch_tasks", dict),
+            ("_completion_notification_batch_releases", dict), ("_completion_notification_batch_flush_tasks", set),
+            ("_completion_notification_batches_stopping", lambda: False),
+            ("_async_delegation_batches", dict), ("_async_delegation_batch_tasks", dict),
+            ("_async_delegation_batch_releases", dict), ("_async_delegation_batch_flush_tasks", set),
+            ("_background_tasks", set),
+        ):
+            if not hasattr(self, attr):
+                setattr(self, attr, default())
+
+    def _schedule_batch_flush(self, tasks: dict, releases: dict, flush_tasks: set, key, hold: float, flush) -> None:
+        """Start the route's flush, or release a held one early when a prompt result joins it."""
+        if key in tasks:
+            if hold <= self._COMPLETION_FAN_IN_FLOOR_S and key in releases:
+                releases[key].set()
+            return
+        release = releases[key] = asyncio.Event()
+        task = asyncio.create_task(flush(key, max(hold, self._COMPLETION_FAN_IN_FLOOR_S), release))
+        tasks[key] = task
+        # Keep the flush alive under the gateway's normal lifecycle accounting.
+        self._retain_background_task(task)
+        self._track_task_in(flush_tasks, task)
+
+    def _release_held_completions(self, session_key: str) -> None:
+        """A prompt wake is happening anyway: let this conversation's held results join it now."""
+        for releases in (self._completion_notification_batch_releases, self._async_delegation_batch_releases):
+            for key, release in list(releases.items()):
+                if key and key[0] == session_key:
+                    release.set()
+
+    @classmethod
+    async def _wait_batch_window(cls, delay: float, release: asyncio.Event) -> None:
+        """Hold until the window ends or a prompt result releases it; either way keep the
+        same-tick floor so results landing together still share one turn."""
+        floor = cls._COMPLETION_FAN_IN_FLOOR_S
+        with suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(release.wait(), timeout=max(0.0, delay - floor))
+        await asyncio.sleep(floor)
+
+    @staticmethod
+    def _detach_batch_flush(tasks: dict, releases: dict, key, task, release) -> None:
+        """Detach only this flush; a newer flush may already own the route key."""
+        if tasks.get(key) is task:
+            tasks.pop(key, None)
+        if releases.get(key) is release:
+            releases.pop(key, None)
+
+
+    async def _deliver_platform_notice(self, source, content: str, *, notice_style: Optional[str] = None) -> bool:
+        """Deliver with platform privacy rules; return only an affirmative send receipt."""
         from gateway.bot_peer_notices import automatic_notices_allowed
         from gateway.run import _is_slack_ignored_channel
         adapter = self._delivery_adapter_for(source) if automatic_notices_allowed(source) else None
         if not adapter:
-            return
+            return False
         config = getattr(self, "config", None)
         chat_id = getattr(source, "chat_id", None)
         if config and getattr(source, "platform", None) == Platform.SLACK and _is_slack_ignored_channel(config, chat_id, adapter):
             logger.info("Skipping Slack platform notice for configured ignored channel %s", chat_id)
-            return
+            return False
         # The routed adapter carries ITS profile's ``platforms.<p>`` block; ``self.config`` is the
         # launch profile's, so a served secondary's ``notice_delivery: private`` would be ignored.
         adapter_config = getattr(adapter, "config", None)
@@ -557,16 +666,583 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         inbound id the ledger falls back to the event's own (empty) message id. Adapters without
         the base contract and sends without a session key keep the plain send."""
         if session_key and isinstance(adapter, BasePlatformAdapter):
+            queued_event = MessageEvent(
+                text="", source=source, ledger_message_id=inbound_message_id)
+            if transcript_message_uid:
+                queued_event._transcript_message_uid = str(transcript_message_uid)  # type: ignore[attr-defined]
             result, _ = await adapter.send_final_ledgered(
-                MessageEvent(text="", source=source, ledger_message_id=inbound_message_id),
-                session_key, text_content, _mark_notify_metadata(metadata), reply_to=event_message_id)
+                queued_event, session_key, text_content, _mark_notify_metadata(metadata), reply_to=event_message_id)
         else:
             result = await adapter.send(source.chat_id, text_content, metadata=metadata)
+        from gateway.reply_latency import current_receipt, record_final_reply
+        record_final_reply(current_receipt(), text_content, result)
         if not getattr(result, "success", False):
             logger.warning(
                 "Queued-lane final send to %s failed: %s", getattr(source, "chat_id", "?"),
                 getattr(result, "error", None) or "no result")
         return result
+
+    def _schedule_update_notice_retry(self, loop: asyncio.AbstractEventLoop) -> None:
+        """Housekeeping thread hands retries to the adapter's owning event loop."""
+        loop.call_soon_threadsafe(self._retry_update_notice_if_due)
+
+    def _retry_update_notice_if_due(self) -> None:
+        from gateway.update_notifications import read_pending
+        from gateway.run import _hermes_home
+        current = read_pending(_hermes_home)
+        if not current or current[1].get("notification_version") != 2:
+            return
+        watcher = getattr(self, "_update_notification_task", None)
+        if (watcher is not None and not watcher.done()) or getattr(self, "_update_final_send_active", False):
+            return
+        now = datetime.now(UTC).timestamp()
+        try:
+            due = float(current[1].get("notice_retry_at", 0))
+        except (TypeError, ValueError):
+            due = 0
+        if now < due:
+            return
+        # Only one retry task per tick, even when a network send spans multiple ticks.
+        task = getattr(self, "_update_notice_retry_task", None)
+        if task is not None and not task.done():
+            return
+        self._update_notice_retry_task = asyncio.create_task(self._send_update_notification())
+
+    def _defer_update_notice(self, marker: Path, pending: dict, result=None) -> None:
+        from gateway.update_notifications import save_pending
+        from gateway.delivery_ledger import flood_wait_seconds
+        attempts = min(int(pending.get("notice_attempts", 0)) + 1, 6)
+        retry_after = getattr(result, "retry_after", None)
+        if retry_after is None:
+            retry_after = flood_wait_seconds(getattr(result, "error", None), default=0)
+        pending["notice_attempts"] = attempts
+        pending["notice_retry_at"] = datetime.now(UTC).timestamp() + max(
+            60, min(3600, 60 * 2 ** (attempts - 1)), float(retry_after or 0))
+        save_pending(marker, pending)
+
+    def _schedule_update_notification_watch(self) -> None:
+        """Ensure a background task is watching for update completion."""
+        existing_task = getattr(self, "_update_notification_task", None)
+        if existing_task and not existing_task.done():
+            # A completed notice may have been superseded while this watcher was
+            # awaiting its last send; start the next request as soon as it exits.
+            existing_task.add_done_callback(lambda _task: self._schedule_update_notification_watch()
+                                            if self._update_paths().any_pending() else None)
+            return
+        try:
+            self._update_notification_task = asyncio.create_task(self._watch_update_progress())
+        except RuntimeError:
+            logger.debug("Skipping update notification watcher: no running event loop")
+
+    @classmethod
+    def _update_paths(cls) -> GatewayNotificationsMixin._UpdatePaths:
+        from gateway.run import _hermes_home
+        return cls._UpdatePaths(
+            pending=_hermes_home / ".update_pending.json",
+            claimed=_hermes_home / ".update_pending.claimed.json", output=_hermes_home / ".update_output.txt",
+            exit_code=_hermes_home / ".update_exit_code",
+            prompt=_hermes_home / ".update_prompt.json", response=_hermes_home / ".update_response",
+        )
+
+    @staticmethod
+    def _marker_profile(data: dict) -> Optional[str]:
+        """Owning profile of a persisted restart/update marker: explicit ``profile``, else the
+        ``agent:<profile>:`` lane of its ``session_key`` (markers written before ``profile`` was
+        persisted); ``None`` = default profile."""
+        profile = str(data.get("profile") or "").strip()
+        if profile:
+            return profile
+        from gateway.session import profile_from_session_key_namespace
+        parts = str(data.get("session_key") or "").split(":")
+        if len(parts) >= 5 and parts[0] == "agent" and parts[1] not in ("main", ""):
+            return profile_from_session_key_namespace(parts[1])
+        return None
+
+    @staticmethod
+    def _marker_age_seconds(data: dict) -> Optional[float]:
+        """Age of a persisted update marker, from the ``timestamp`` stamped by its writer.
+
+        ``None`` when the marker carries no parseable stamp — the field is absent on markers
+        written before it existed, and callers keep the old retry behavior rather than guess.
+        """
+        raw = str(data.get("timestamp") or "").strip()
+        if not raw:
+            return None
+        try:
+            stamped = datetime.fromisoformat(raw)
+        except ValueError:
+            return None
+        # The writer stamps a naive local ``datetime.now()``; tolerate a tz-aware one too.
+        now = datetime.now(stamped.tzinfo) if stamped.tzinfo else datetime.now()
+        return (now - stamped).total_seconds()
+
+    def _resolve_update_target(self, paths: _UpdatePaths) -> Optional[_UpdateTarget]:
+        """Resolve adapter/chat/session for update watcher messages from the pending marker."""
+        for path in (paths.claimed, paths.pending):
+            if not path.exists():
+                continue
+            with suppress(Exception):
+                pending = json.loads(path.read_text(encoding="utf-8-sig"))
+                platform_str = pending.get("platform")
+                chat_id = pending.get("chat_id")
+                session_key = pending.get("session_key")
+                if not (platform_str and chat_id):
+                    continue  # BASE: an incomplete marker falls through to the next path, not "unresolved"
+                platform = Platform(platform_str)
+                # The requester's OWN profile bot (marker ``profile``, else the ``agent:<profile>:`` key
+                # lane); a bare self.adapters lookup is the default bot under multiplex.
+                profile = self._marker_profile(pending)
+                adapter = self._authorization_adapter(platform, profile)
+                if not adapter:
+                    return None
+                metadata = self._pending_marker_metadata(platform, chat_id, pending, adapter)
+                # Fallback session key if not stored (old pending files)
+                return self._UpdateTarget(
+                    adapter, chat_id, session_key or f"{platform_str}:{chat_id}", metadata, platform,
+                    resolve_adapter=lambda: self._authorization_adapter(platform, profile),
+                )
+        return None
+
+    def _pending_marker_metadata(self, platform, chat_id, data: dict, adapter):
+        """Thread metadata for a persisted update/restart marker (thread_id/chat_type/message_id keys)."""
+        return self._thread_metadata_for_target(
+            platform, chat_id, data.get("thread_id"), chat_type=data.get("chat_type"),
+            reply_to_message_id=data.get("message_id"), adapter=adapter,
+        )
+
+    @staticmethod
+    def _current_update(paths: _UpdatePaths, original: dict) -> Optional[tuple[Path, dict]]:
+        """A notice must not adopt state belonging to a later admission."""
+        from gateway.update_notifications import read_pending, same_update
+        current = read_pending(paths.pending.parent)
+        return current if current and same_update(current[0], original) else None
+
+    async def _watch_update_completion_only(self, paths: _UpdatePaths, deadline: float, poll_interval: float,
+                                            original: dict) -> None:
+        loop = asyncio.get_running_loop()
+        while paths.any_pending() and loop.time() < deadline:
+            if not self._current_update(paths, original):
+                return
+            if await self._send_update_notification(original=original):
+                return
+            if not self._current_update(paths, original):
+                return
+            await asyncio.sleep(poll_interval)
+        if self._current_update(paths, original):
+            await self._send_update_notification(timed_out=True, original=original)
+
+    @staticmethod
+    def _update_exit_code(paths: _UpdatePaths) -> int:
+        return int(paths.exit_code.read_text(encoding="utf-8-sig").strip() or "1")
+
+    @staticmethod
+    def _update_result_heading(home: Path, pending: dict, exit_code: int) -> tuple[str, str]:
+        """Return the stable result label, including the no-op ``Already Latest`` result."""
+        if exit_code:
+            return "❌ Update Failed", f"The updater exited with code {exit_code}. Runtime state is unverified."
+        try:
+            from gateway.update_notifications import expected_revision, update_receipt_path
+            receipt = json.loads(update_receipt_path(home).read_text(encoding="utf-8-sig"))
+            pre_sha = str((receipt.get("pre_update") or {}).get("sha") or "")
+            raw_post_sha = str((receipt.get("post_update") or {}).get("sha") or "")
+            same_revision = bool(pre_sha and raw_post_sha and pre_sha == raw_post_sha)
+            # Name the revision that runs: an immutable home's source HEAD is frozen by design.
+            expected, disagreement = expected_revision(home, receipt)
+            if disagreement:
+                # The pointer can move between final_outcome and this heading; never label a
+                # receipt/pointer mismatch as success or "Already Latest".
+                return "❌ Update Failed", disagreement
+            post_sha = str(expected or "")
+            # Same classification as ``final_outcome``: a same-SHA run that restarted the
+            # gateway or verified a fleet (checkout repair, fleet catch-up) is not a no-op.
+            if same_revision and not receipt.get("gateway_restart") and not receipt.get("fleet"):
+                return "ℹ️ Already Latest", (
+                    f"Hermes is already running revision {post_sha[:12]}. "
+                    "No changes were applied, and the gateway was not restarted."
+                )
+            if same_revision:
+                return "✅ Update Complete", (
+                    f"Hermes stayed on revision {post_sha[:12]}; the gateway was restarted "
+                    "and the running revision was verified."
+                )
+            if post_sha:
+                return "✅ Update Complete", f"Hermes updated successfully to revision {post_sha[:12]}."
+        except (OSError, ValueError, TypeError, AttributeError):
+            pass
+        return "✅ Update Complete", "Hermes update finished successfully."
+
+    @staticmethod
+    def _read_update_output_since(path: Path, offset: int) -> tuple[bytes, int]:
+        """Keep the original bytes: a replacement character cannot reconstruct its file offset."""
+        try:
+            data = path.read_bytes()
+        except OSError:
+            return b"", offset
+        if len(data) <= offset:
+            return b"", len(data)
+        return data[offset:], len(data)
+
+    async def _send_update_output(self, target: _UpdateTarget, data: bytes, original: dict,
+                                  *, trailer: str = "") -> int:
+        """Return the exact raw byte prefix delivered (or blank), even on partial failure.
+
+        Surrogateescape keeps invalid UTF-8 round-trippable for offsets; only the display copy
+        decodes with replacement. Chunk boundaries are Unicode-character boundaries, extended
+        past any crossing ANSI escape, so stripping each chunk cannot leak half an escape.
+        """
+        from tools.ansi_strip import strip_ansi, _ANSI_ESCAPE_RE
+        raw = data.decode("utf-8", errors="surrogateescape")
+        consumed = 0
+        pos = 0
+        while pos < len(raw):
+            current = self._current_update(self._update_paths(), original)
+            if not current:
+                return consumed
+            if float(current[1].get("notice_retry_at", 0)) > datetime.now(UTC).timestamp():
+                return consumed
+            end = min(pos + 3500, len(raw))
+            while len(raw[pos:end].encode("utf-8", errors="surrogateescape")) > 3500:
+                end -= 1
+            for match in _ANSI_ESCAPE_RE.finditer(raw):
+                if match.start() < end < match.end():
+                    end = match.end()
+                    break
+            chunk = raw[pos:end]
+            clean = strip_ansi(chunk.encode("utf-8", errors="surrogateescape")
+                               .decode("utf-8", errors="replace")).strip()
+            if trailer and end == len(raw):
+                clean += trailer
+            if clean:
+                try:
+                    result = await target.send(f"```\n{clean}\n```")
+                    current = self._current_update(self._update_paths(), original)
+                    if not current:
+                        return consumed
+                    if _send_failed(result):
+                        if current[1].get("notification_version") == 2:
+                            self._defer_update_notice(*current, result)
+                        return consumed
+                except Exception:
+                    current = self._current_update(self._update_paths(), original)
+                    if current and current[1].get("notification_version") == 2:
+                        self._defer_update_notice(*current)
+                    logger.debug("Update stream send failed", exc_info=True)
+                    return consumed
+            consumed += len(chunk.encode("utf-8", errors="surrogateescape"))
+            pos = end
+        return consumed
+
+    async def _forward_update_prompt(self, target: _UpdateTarget, prompt_text: str, default: str, original: dict) -> None:
+        """Forward an update prompt: platform-native buttons first (Discord, Telegram), else text."""
+        sent_buttons = False
+        adapter = target.adapter
+        if getattr(type(adapter), "send_update_prompt", None) is not None:
+            with _log_suppressed(logging.DEBUG, "Button-based update prompt failed: %s"):
+                await adapter.send_update_prompt(
+                    chat_id=target.chat_id, prompt=prompt_text, default=default,
+                    session_key=target.session_key, metadata=target.send_metadata(),
+                )
+                if not self._current_update(self._update_paths(), original):
+                    return
+                sent_buttons = True
+        if not self._current_update(self._update_paths(), original):
+            return
+        if not sent_buttons:
+            default_hint = t("gateway.update.prompt_default", default=default) if default else ""
+            _p = getattr(adapter, "typed_command_prefix", "/")
+            await target.send(t("gateway.update.prompt", prompt=prompt_text, default_hint=default_hint, prefix=_p))
+        if not self._current_update(self._update_paths(), original):
+            return
+        # Keep the prompt marker on disk until answered so a restarted watcher can re-forward it.
+        self._session_state(target.session_key).persistent.update_prompt_pending = True
+        logger.info("Forwarded update prompt to %s: %s", target.session_key, prompt_text[:80])
+
+    def _clear_update_markers(self, paths: _UpdatePaths, session_key: Optional[str], pending: dict) -> bool:
+        from gateway.update_notifications import locked_update_marker, read_pending, same_update
+        with locked_update_marker(paths.pending.parent):
+            current = read_pending(paths.pending.parent)
+            if not current or not same_update(current[0], pending):
+                return False
+            paths.unlink_all()
+            (paths.pending.parent / ".update_process_exit_code").unlink(missing_ok=True)
+        state = self._peek_session_state(session_key)
+        if state is not None:
+            state.persistent.update_prompt_pending = False
+        return True
+
+    async def _watch_update_progress(
+        self, poll_interval: float = 2.0, stream_interval: float = 4.0, timeout: float = 1800.0
+    ) -> None:
+        """Watch ``hermes update --gateway``, streaming output + forwarding prompts.
+
+        Polls ``.update_output.txt`` for new content and sends chunks to the user periodically;
+        detects ``.update_prompt.json`` (written when the update process needs input) and forwards it.
+        """
+        paths = self._update_paths()
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        from gateway.update_notifications import final_outcome, read_pending, save_pending
+        record = read_pending(paths.pending.parent)
+        if not record:
+            return
+        original = record[1]
+        target = self._resolve_update_target(paths)
+        if target is None:
+            await self._watch_update_completion_only(paths, deadline, poll_interval, original)
+            return
+        session_key = target.session_key
+        bytes_sent = int(original.get("output_offset", 0))
+        last_stream_time = loop.time()
+        buffer = b""
+
+        def _checkpoint_output() -> None:
+            current = self._current_update(paths, original)
+            if current:
+                marker, pending = current
+                pending["output_offset"] = bytes_sent - len(buffer)
+                save_pending(marker, pending)
+
+        async def _flush_buffer() -> None:
+            nonlocal buffer, last_stream_time
+            if buffer and not buffer.strip():
+                # Consume whitespace without sending, including after a partial delivery.
+                buffer = b""
+                _checkpoint_output()
+                return
+            if buffer:
+                delivered = await self._send_update_output(target, buffer, original)
+                buffer = buffer[delivered:]
+                if delivered:
+                    last_stream_time = loop.time()
+                    _checkpoint_output()
+
+        def _read_new_output() -> None:
+            nonlocal buffer, bytes_sent
+            if paths.output.exists():
+                with suppress(OSError):
+                    chunk, bytes_sent = self._read_update_output_since(paths.output, bytes_sent)
+                    buffer += chunk
+
+        while loop.time() < deadline:
+            if not paths.any_pending():
+                return
+            current = self._current_update(paths, original)
+            if not current:
+                return
+            if current[1].get("notification_version") == 2 and not await self._send_update_phase("updating", original=original):
+                await asyncio.sleep(poll_interval)
+                continue
+            current = self._current_update(paths, original)
+            if not current:
+                return
+            if final_outcome(paths.pending.parent, current[1]) is not None:
+                _read_new_output()
+                await _flush_buffer()
+                if not self._current_update(paths, original):
+                    return
+                if not buffer and await self._send_update_notification(original=original):
+                    return
+            _read_new_output()
+            if buffer.strip() and (loop.time() - last_stream_time) >= stream_interval:
+                await _flush_buffer()
+                if not self._current_update(paths, original):
+                    return
+            # Forward a prompt only when none is pending, else every poll re-forwards the same prompt.
+            _pending_state = self._peek_session_state(session_key) if session_key else None
+            if paths.prompt.exists() and session_key and not getattr(
+                getattr(_pending_state, "persistent", None), "update_prompt_pending", False
+            ):
+                try:
+                    prompt_data = json.loads(paths.prompt.read_text(encoding="utf-8-sig"))
+                    prompt_text = prompt_data.get("prompt", "")
+                    if prompt_text:
+                        await _flush_buffer()  # user sees context before the prompt
+                        if not self._current_update(paths, original):
+                            return
+                        await self._forward_update_prompt(target, prompt_text, prompt_data.get("default", ""), original)
+                except (json.JSONDecodeError, OSError) as e:
+                    logger.debug("Failed to read update prompt: %s", e)
+            await asyncio.sleep(poll_interval)
+        if not self._current_update(paths, original):
+            return
+        await _flush_buffer()
+        if self._current_update(paths, original):
+            await self._send_update_notification(timed_out=True, original=original)
+
+    async def _send_update_phase(self, phase: str, *, original: Optional[dict] = None) -> bool:
+        lock = getattr(self, "_update_phase_send_lock", None)
+        if lock is None:
+            lock = self._update_phase_send_lock = asyncio.Lock()
+        async with lock:
+            return await self._send_update_phase_inner(phase, original=original)
+
+    async def _send_update_phase_inner(self, phase: str, *, original: Optional[dict] = None) -> bool:
+        from gateway.update_notifications import notice, read_pending, save_pending
+        paths = self._update_paths()
+        current = self._current_update(paths, original) if original is not None else read_pending(paths.pending.parent)
+        if not current:
+            return False
+        target = self._resolve_update_target(paths)
+        if target is None:
+            return False
+        marker, pending = current
+        original = original if original is not None else pending.copy()
+        flag = phase + "_notified"
+        if pending.get(flag):
+            return True
+        if float(pending.get("notice_retry_at", 0)) > datetime.now(UTC).timestamp():
+            return False
+        if phase == "restarting":
+            heading = "🔄 Restarting"
+            detail = "The gateway is restarting. If work is interrupted, recovery will be attempted where supported; it is not guaranteed."
+        else:
+            heading = "⬆️ Updating"
+            detail = "The native update was started. Progress follows here."
+        try:
+            result = await target.send(ContextNotice(notice(heading, pending, detail)))
+            current = self._current_update(paths, original)
+            if not current:
+                return False
+            marker, pending = current
+            if _send_failed(result):
+                if pending.get("notification_version") == 2:
+                    self._defer_update_notice(marker, pending, result)
+                return False
+            pending[flag] = True
+            save_pending(marker, pending)
+            return True
+        except Exception:
+            current = self._current_update(paths, original)
+            if current and current[1].get("notification_version") == 2:
+                marker, pending = current
+                self._defer_update_notice(marker, pending)
+            logger.warning("Update phase notification failed", exc_info=True)
+            return False
+
+    async def _send_update_notification(self, *, timed_out: bool = False, original: Optional[dict] = None) -> bool:
+        """One final send path for live watchers and startup; retain state on send failure."""
+        from gateway.update_notifications import final_outcome, notice, read_pending, save_pending
+        if getattr(self, "_update_final_send_active", False):
+            return False
+        self._update_final_send_active = True
+        legacy_marker = False
+        paths = None
+        pending = None
+        try:
+            paths = self._update_paths()
+            current = self._current_update(paths, original) if original is not None else read_pending(paths.pending.parent)
+            if not current:
+                return False
+            target = self._resolve_update_target(paths)
+            marker, pending = current
+            original = original if original is not None else pending.copy()
+            if target is None and not (pending.get("platform") and pending.get("chat_id")):
+                # Cron and CLI requests carry no chat to report back to. Hold the admission
+                # until the updater process has really exited, then release it; raising here
+                # kept the marker forever and refused every later update. Only the real
+                # process-exit sentinel proves the updater is gone (the launcher's own
+                # admission rule): a legacy marker's ``.update_exit_code`` is written before the
+                # gateway restart, and a watcher timeout says nothing about the process.
+                if not (paths.pending.parent / ".update_process_exit_code").exists():
+                    return False
+                if final_outcome(paths.pending.parent, pending) is None and not timed_out:
+                    return False
+                logger.info("Update %s finished with no notification route; releasing its admission",
+                            pending.get("request_id") or "<legacy>")
+                return self._clear_update_markers(paths, pending.get("session_key"), pending)
+            if target is None:
+                # Expire only a valid destination whose adapter never returned. Malformed
+                # metadata must not be mistaken for a confirmed transport outage.
+                platform = Platform(pending.get("platform"))
+                age = self._marker_age_seconds(pending)
+                if (pending.get("chat_id") and age is not None
+                        and age > _UPDATE_NOTIFY_MAX_ADAPTER_WAIT_SECONDS
+                        and not self._authorization_adapter(platform, self._marker_profile(pending))):
+                    logger.warning(
+                        "Post-update notification for %s:%s dropped after %.1fh: adapter never connected",
+                        platform.value, pending["chat_id"], age / 3600.0)
+                    self._clear_update_markers(paths, pending.get("session_key"), pending)
+                    return True
+                return False
+            legacy_marker = pending.get("notification_version") != 2
+            if (not legacy_marker and target is not None and
+                    float(pending.get("notice_retry_at", 0)) > datetime.now(UTC).timestamp()):
+                return False
+            outcome = final_outcome(paths.pending.parent, pending)
+            if outcome is None:
+                if not timed_out:
+                    return False
+                outcome = (False, "Update finalization could not be verified before the notification deadline. Runtime state is unknown. Inspect the update output before retrying.")
+            success, detail = outcome
+            if pending.get("notification_version") == 2 and not pending.get("updating_notified"):
+                if not await self._send_update_phase("updating", original=original):
+                    return False
+                current = self._current_update(paths, original)
+                if not current:
+                    return False
+                marker, pending = current
+            # Startup can reach here without a live watcher; preserve unsent native output.
+            offset = int(pending.get("output_offset", 0))
+            output, end_offset = self._read_update_output_since(paths.output, offset)
+            output_sent = False
+            if output.strip():
+                trailer = (("\n\nHermes update finished successfully." if success
+                            else f"\n\nHermes update failed. {detail}") if legacy_marker else "")
+                delivered = await self._send_update_output(target, output, original, trailer=trailer)
+                current = self._current_update(paths, original)
+                if not current:
+                    return False
+                marker, pending = current
+                if delivered:
+                    pending["output_offset"] = offset + delivered
+                    save_pending(marker, pending)
+                if delivered != len(output):
+                    if legacy_marker:
+                        # Pre-v2 markers retain their historical terminal failure contract.
+                        self._clear_update_markers(paths, target.session_key, pending)
+                    return False
+                output_sent = True
+            elif output:
+                current = self._current_update(paths, original)
+                if not current:
+                    return False
+                marker, pending = current
+                pending["output_offset"] = end_offset
+                save_pending(marker, pending)
+            if legacy_marker and output_sent:
+                self._clear_update_markers(paths, target.session_key, pending)
+                return True
+            if success:
+                heading, detail = self._update_result_heading(paths.pending.parent, pending, 0)
+            else:
+                heading = "❌ Update Failed"
+            detail = _bounded_previous_update_detail(detail, pending)
+            text = _bounded_update_notice(notice(heading, pending, detail))
+            result = await target.send(ContextNotice(text) if success else text)
+            current = self._current_update(paths, original)
+            if not current:
+                return False
+            marker, pending = current
+            if _send_failed(result):
+                if legacy_marker:
+                    self._clear_update_markers(paths, target.session_key, pending)
+                else:
+                    self._defer_update_notice(marker, pending, result)
+                return False
+            return self._clear_update_markers(paths, target.session_key, pending)
+        except Exception:
+            logger.warning("Update final notification failed", exc_info=True)
+            # Pre-v2 markers did not support retry-safe delivery; preserve that legacy
+            # cleanup contract while native reason-bearing markers remain durable.
+            if legacy_marker and paths is not None and pending is not None:
+                self._clear_update_markers(paths, None, original)
+            elif paths is not None and original is not None:
+                current = self._current_update(paths, original)
+                if current and current[1].get("notification_version") == 2:
+                    self._defer_update_notice(*current)
+            return False
+        finally:
+            self._update_final_send_active = False
 
     def _home_channel_transports(self):
         """Yield ``(platform, platform_cfg, home, transport)`` for every home channel with a live transport."""
@@ -620,7 +1296,8 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
                     metadata["user_id"] = home.user_id
                 if home.scope_id:
                     metadata["scope_id"] = home.scope_id
-            send_metadata = _non_conversational_metadata(metadata, platform=platform)
+            send_metadata = notice_metadata(_non_conversational_metadata(metadata, platform=platform),
+                                            platform=platform, style=getattr(message, "notice_style", None))
             if send_metadata is not None or transport.is_relay:
                 result = await transport.send(platform, str(home.chat_id), message, metadata=send_metadata)
             else:
@@ -688,7 +1365,7 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         """
         delivered: set[tuple[str, str, Optional[str]]] = set()
         skipped = skip_targets or set()
-        message = t("gateway.startup.online")
+        message = ContextNotice(t("gateway.startup.online"))
         targets = list(self._served_home_channel_transports())
         # A chat already notified for ANOTHER profile is not notified again.
         notified_chats = {
@@ -735,20 +1412,19 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         # releases it. The cache's opener clears ``_session_db_init_error`` on recovery, so a stale
         # startup failure must not be broadcast as current (#108031).
         if getattr(self, "_session_db_handle_cache", None) is not None:
-            self._open_session_db_for_active_scope()
+            await asyncio.to_thread(self._open_session_db_for_active_scope)
             error = self._session_db_init_error
             if not error:
                 logger.info("state.db recovered before the home-channel warning went out; not broadcasting")
                 return
         from hermes_constants import get_default_hermes_root, profile_cli_selector
-        from storage_errors import classify_persistence_error
+        from hermes_state import _default_db_path, classify_persistence_error
         cause = classify_persistence_error(error)
         # Copy-pasteable, so name the real store and pin the profile: a bare `hermes` follows
         # active_profile, which may be a different database (#105887).
         profile_arg = profile_cli_selector()
         if cause == "corrupt":
-            from persistence_assembly import profile_scope, store_location
-            db_path = store_location(profile_scope())
+            db_path = _default_db_path()
             backups_dir = get_default_hermes_root() / "backups"
             message = t("gateway.startup.db_corrupt", profile_arg=profile_arg, db_path=db_path, backups_dir=backups_dir)
         elif cause == "fts_index":
@@ -756,7 +1432,7 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
             # restore advice above would be destructive on a healthy file (#97794).
             message = t("gateway.startup.db_fts_corrupt", profile_arg=profile_arg)
         else:
-            from storage_user_copy import describe_storage_failure
+            from hermes_state_user_copy import describe_storage_failure
             failure = describe_storage_failure(error)
             # The cause table owns the remedy: for a held retired-WAL generation a bare `doctor --fix`
             # is the second-writer trap this notice used to send users into (#110054). Its copy is
@@ -773,117 +1449,6 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
                 lambda: self._send_home_channel_message(
                     platform, home, transport, message, "state.db warning notification failed for %s:%s: %s"),
                 platform=platform)
-
-    def _build_process_event_source(self, evt: dict):
-        """Resolve the canonical source for a synthetic background-process event.
-
-        Prefer the persisted session-store origin; the active foreground event causes cross-topic bleed.
-        """
-        from gateway.run import _parse_session_key
-        session_key = str(evt.get("session_key") or "").strip()
-        derived = {}
-        if session_key:
-            try:
-                self.session_store._ensure_loaded()
-                entry = self.session_store._entries.get(session_key)
-                if entry and getattr(entry, "origin", None):
-                    return self._restored_source(entry)
-            except Exception as exc:
-                logger.debug("Synthetic process-event session-store lookup failed for %s: %s", session_key, exc)
-            from gateway.session_detached import detached_live_source
-            cached_source = detached_live_source(self, session_key) or self._get_cached_session_source(session_key)
-            if cached_source is not None:
-                return cached_source
-            derived = _parse_session_key(session_key) or {}
-        profile = derived.get("profile")
-        platform_name = str(evt.get("platform") or derived.get("platform") or "").strip().lower()
-        chat_type = str(evt.get("chat_type") or derived.get("chat_type") or "").strip().lower()
-        chat_id = str(evt.get("chat_id") or derived.get("chat_id") or "").strip()
-        if not platform_name or not chat_type or not chat_id:
-            # Raw API keys legitimately have no messaging source. Resolve persisted
-            # origins first, then leave this recognized route to the API dispatcher.
-            if _raw_process_event_session_id(evt):
-                return None
-            logger.warning(
-                "Synthetic event source unresolvable: "
-                "session_key=%r platform=%r chat_type=%r chat_id=%r evt_type=%s",
-                session_key, platform_name, chat_type, chat_id, evt.get("type", "?"),
-            )
-            return None
-        try:
-            platform = Platform(platform_name)
-            # Reject dynamic pseudo-members: plugin platforms must be registered.
-            if platform.value not in _BUILTIN_PLATFORM_VALUES:
-                try:
-                    from gateway.platform_registry import platform_registry
-                    if not platform_registry.is_registered(platform.value):
-                        raise ValueError(platform_name)
-                except Exception:
-                    raise ValueError(platform_name)
-        except Exception:
-            logger.warning("Synthetic process event has invalid platform metadata: %r", platform_name)
-            return None
-
-        def _opt(field: str) -> Optional[str]:
-            return str(evt.get(field) or "").strip() or None
-
-        scope_id = _opt("scope_id")
-        if scope_id is None and chat_type not in ("dm", "thread"):
-            # Reconstructed scoped-chat source without scope_id: a relay connector's tenant guard may
-            # decline the reply. Warn, don't fail (native adapters need no scope_id).
-            logger.warning(
-                "Synthetic event source for %s chat=%s (%s) reconstructed "
-                "without scope_id; scoped relay egress may be declined by "
-                "the connector's tenant guard (user_id fallback only).", platform_name, chat_id, chat_type,
-            )
-        return SessionSource(
-            platform=platform, chat_id=chat_id, chat_type=chat_type, thread_id=_opt("thread_id"),
-            user_id=_opt("user_id"), user_name=_opt("user_name"), scope_id=scope_id, profile=profile,
-        )
-
-    async def _drain_watch_notifications(self, completion_queue) -> None:
-        """Consume queued watch events and inject them when notifications are enabled.
-
-        The queue is ALWAYS drained (so watch events don't rot or requeue-spin) but injection is
-        skipped when the OWNING profile's ``display.background_process_notifications`` is ``off``
-        — one shared queue carries every served profile's events, so the gate is evaluated per
-        event inside its profile scope, never once for the ambient (launch) profile.
-
-        See #9290.
-        """
-        from gateway.run import _drain_gateway_watch_events, _format_gateway_process_notification
-        watch_events = _drain_gateway_watch_events(completion_queue)
-        for evt in watch_events:
-            next_retry_at = evt.get("_watch_next_retry_at")
-            if next_retry_at is not None and next_retry_at > time.monotonic():
-                # Backoff between refused injections: hold the event for a later drain tick
-                # instead of re-attempting admission every 2 s (#140899).
-                completion_queue.put(evt)
-                continue
-            scope = await completion_event_scope_or_refuse(self, evt, "watch notification")
-            if scope is None:
-                continue  # only this event: the rest of the batch still delivers
-            async with scope:
-                from tools.process_registry_notifications import should_surface_notification
-                if not should_surface_notification(evt):
-                    continue
-                if self._load_background_notifications_mode() == "off":
-                    continue
-                if evt.get("type") == "heartbeat":
-                    from gateway.session_automation import deliver_heartbeat
-                    delivered = await deliver_heartbeat(self, evt)
-                else:
-                    synth_text = _format_gateway_process_notification(evt)
-                    if not synth_text:
-                        continue
-                    try:
-                        delivered = await self._inject_watch_notification(synth_text, evt)
-                    except Exception:
-                        logger.exception("Watch notification injection error")
-                        delivered = False
-            # The original event: a requeued tick folds again from what is still queued.
-            if delivered is False:
-                self._requeue_refused_watch_event(completion_queue, evt)
 
     @staticmethod
     def _requeue_refused_watch_event(completion_queue, evt: dict) -> None:
@@ -930,6 +1495,8 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         if evt.get("type") == "async_delegation":
             info = "Async delegation completion — persisting delivery row for api_server session %s (no wake turn)"
             fail = "Async delegation delivery persist failed for session %s: %s"
+            # This route is persist-only: the client owns the next model turn, so
+            # keep the durable row's content exactly as produced.
             deliver = lambda: persist_delegation_delivery(adapter, text=synth_text, session_id=raw_sid, evt=evt)
         else:
             info = "Watch pattern notification — waking api_server session %s via self-post"
@@ -1023,7 +1590,7 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         from gateway.session_authorities import active_authority
         from gateway.session_automation import committed_route_envelope
         from gateway.session_envelope import restore_native
-        from persistence.core.errors import AuthorityRefusal
+        from hermes_state_runtime import RuntimeStoreError
         authority = active_authority(self)
         if authority is None:
             return None
@@ -1035,7 +1602,7 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         try:
             restored = restore_native({'text': '', 'native_text_v1': {
                 key: value for key, value in envelope.items() if key != 'media'}}, self)
-        except AuthorityRefusal:
+        except RuntimeStoreError:
             return None
         return self._adapter_for_source(restored.source)
 
@@ -1200,7 +1767,6 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
                 text=synth_text, message_type=MessageType.TEXT, source=source, internal=True,
                 metadata=metadata,
             )
-            synth_event.set_turn_origin(_process_event_turn_origin(evt))
             logger.info(
                 "Watch pattern notification — injecting for %s chat=%s thread=%s",
                 platform_name, source.chat_id, source.thread_id,
@@ -1228,10 +1794,10 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
                 return self._preserve_drain_event(self._session_key_for_source(source), synth_event)
             if authority is not None:
                 from gateway.session_automation import admit_process_notice
-                from persistence.core.errors import AuthorityRefusal
+                from hermes_state_runtime import RuntimeStoreError
                 try:
                     await admit_process_notice(self, authority, adapter, synth_event, evt)
-                except AuthorityRefusal as exc:
+                except RuntimeStoreError as exc:
                     raise WakeNotAccepted(str(exc), reason=exc.reason) from exc
             else:
                 await admit_internal_event(adapter, synth_event)
@@ -1257,705 +1823,50 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
             logger.error("Watch notification injection error: %s", e)
             return False
 
-    @staticmethod
-    def _completion_delivery_identity(evt: dict) -> Optional[tuple[str, str, object]]:
-        """Return a producer-stable identity when one is available.
+    # Ledger transitions write state.db: run them off the loop (see ``gateway.run_notifications_ledger``).
+    _settle_durable_claim = staticmethod(settle_durable_claim)
 
-        Delegation UUIDs identify one producer completion. Process session IDs include the
-        persisted spawn epoch so a reused ID is a distinct incarnation; legacy events without
-        ``started_at`` are delivered undeduplicated rather than risk suppressing a real completion.
-        """
-        evt_type = str(evt.get("type") or "")
-        if evt_type == "async_delegation":
-            producer_id = str(evt.get("delegation_id") or "")
-            if not producer_id:
-                return None
-            if evt.get("task_failure_notice"):
-                # An interim per-task notice is its own producer event: it must not mark the
-                # batch's final result as already delivered, nor a sibling's notice.
-                task_idx = ((evt.get("results") or [{}])[0] or {}).get("task_index", "")
-                return (evt_type, producer_id, f"task_failure:{task_idx}")
-            return (evt_type, producer_id, "")
-        # A liveness tick is one watch event like a match: without an identity the session authority
-        # refuses it and the drain requeues it forever.
-        if evt_type in {"watch_match", "watch_disabled", "heartbeat"} and evt.get("event_id"):
-            return (evt_type, str(evt["session_id"]), str(evt["event_id"]))
-        if evt_type == "completion":
-            producer_id = str(evt.get("session_id") or "")
-            started_at = evt.get("started_at")
-            if producer_id and started_at is not None:
-                return (evt_type, producer_id, started_at)
-        return None
-
-    def _mark_completions_delivered_locked(self, identities) -> None:
-        """Move identities inflight -> delivered and trim retention. Caller holds ``_completion_delivery_lock``."""
-        for identity in identities:
-            self._completion_deliveries_inflight.discard(identity)
-            self._completion_deliveries_delivered[identity] = None
-        while len(self._completion_deliveries_delivered) > self._completion_delivery_retention:
-            self._completion_deliveries_delivered.popitem(last=False)
-
-    def _completion_identity_seen(self, identity, *, claim: bool = False) -> bool:
-        """True when ``identity`` is inflight or already delivered this gateway lifecycle.
-
-        With ``claim`` an unseen identity is atomically marked inflight (same lock hold).
-        """
-        with self._completion_delivery_lock:
-            seen = (
-                identity in self._completion_deliveries_inflight
-                or identity in self._completion_deliveries_delivered
-            )
-            if claim and not seen:
-                self._completion_deliveries_inflight.add(identity)
-            return seen
-
-    async def _classify_completion_target(self, parent_session_id: str, session_key: str = "") -> str:
-        """Classify an async-completion target before adapter acceptance: ``"deliver"`` (spawning
-        session live or compression-rotated with a live continuation; the resolver still retargets),
-        ``"terminal"`` (parent gone for good — unknown / user boundary like /new; drop the durable row
-        rather than falsely ack), ``"retry"`` (DB unavailable / rotation mid-flight; defer the claim)."""
-        return (await self._classify_completion_owner(parent_session_id, session_key))[0]
-
-    async def _classify_completion_owner(self, parent_session_id: str, session_key: str = "") -> tuple[str, str, str]:
-        """``_classify_completion_target``'s verdict and, on ``"deliver"``, the owning session it proved
-        (a delegate child's pin resolved through ``model_config._delegate_from``) and the session delivery
-        reaches (the owner, or its compression tip)."""
-        from gateway.run import _USER_BOUNDARY_END_REASONS
-        store = getattr(self, "persistence", None)
-        if store is None:
-            return "retry", "", ""
-        entry = None
-        if session_key:
-            try:
-                session_store: SessionStore = cast(Any, self).session_store
-                await asyncio.to_thread(session_store._ensure_loaded)
-                entry = session_store._entries.get(session_key)
-            except Exception:
-                logger.debug("Completion route lookup failed for %s", session_key, exc_info=True)
-                return "retry", "", ""
-        verdict, parent_session_id, parent = await self._lookup_completion_owner(
-            parent_session_id, entry.session_id if entry else "",
-        )
-        target_session_id = parent_session_id
-        # A local conversation a viewer closed keeps its own work as a note on its closed tip (#134889 LC-7).
-        closed_tip = await self._closed_local_target(store.aio, entry, parent_session_id, parent)
-        if closed_tip:
-            verdict, target_session_id = "deliver", closed_tip
-        elif verdict == "deliver" and parent is not None and parent.ended_at:
-            end_reason = str(parent.end_reason or "")
-            if end_reason != "compression":
-                # Only a USER-closed session (/new, user_exit, session_switch) is unreachable; idle/timeout
-                # ends stay routable and the resolver retargets. Boundary set shared with the resolver.
-                verdict = "terminal" if end_reason in _USER_BOUNDARY_END_REASONS else "deliver"
-            else:
-                verdict, target_session_id = await self._resolve_compression_lineage_target(
-                    store.aio, entry, parent_session_id,
-                )
-        if verdict != "deliver":
-            return verdict, "", ""
-        return verdict, parent_session_id, target_session_id or parent_session_id
-
-    @staticmethod
-    def _settle_durable_claim(kind: str, delegation_id: str, claim_id: str) -> None:
-        """Best-effort ``drop``/``release`` of a durable completion claim."""
-        fn_name, fail_msg = _DURABLE_CLAIM_OPS[kind]
-        try:
-            import tools.async_delegation as _ad
-            getattr(_ad, fn_name)(delegation_id, claim_id)
-        except Exception:
-            logger.log(logging.WARNING if kind == "complete" else logging.DEBUG, fail_msg, exc_info=True)
-
-    async def _completion_delivery_ready(self, evt: dict) -> bool:
-        """Unavailable owners/transports must not spend a durable delivery attempt."""
-        from gateway.wake import adapter_supports_push
-
-        parent_session_id = str(evt.get("parent_session_id") or "").strip()
-        if parent_session_id:
-            verdict = await self._classify_completion_target(parent_session_id, str(evt.get("session_key") or ""))
-            if verdict != "deliver":
-                # Definitively closed targets still need the normal terminal disposition.
-                return verdict == "terminal"
-        source = await asyncio.to_thread(self._build_process_event_source, evt)
-        if source is not None:
-            platform = source.platform.value if hasattr(source.platform, "value") else str(source.platform)
-            adapter = self._resolve_injection_adapter(platform, source)
-        else:
-            raw_sid = _raw_process_event_session_id(evt)
-            adapter = self.adapters.get(Platform.API_SERVER) if raw_sid else None
-            if adapter is not None and adapter_supports_push(adapter):
-                return False
-        warned = self.__dict__.setdefault("_completion_no_transport_warned", set())
-        key = (getattr(source, "profile", None), platform) if source is not None else None
-        if adapter is None:
-            # The watcher requeues silently every tick; say once per outage which lane has no transport.
-            evt["_no_transport"] = True  # stays durable; a restart wait does not hold for it
-            if key is not None and key not in warned:
-                warned.add(key)
-                logger.warning("Async completion held: %s", _held_reason(
-                    source, platform, getattr(getattr(self, "config", None), "multiplex_profiles", False)))
-            return False
-        warned.discard(key)
-        evt.pop("_no_transport", None)
-        if not adapter_supports_push(adapter):
-            ensure = getattr(adapter, "_ensure_store", None)
-            try:
-                if not callable(ensure) or await asyncio.to_thread(ensure) is None:
-                    return False
-            except Exception:
-                logger.debug("Async-completion delivery DB unavailable", exc_info=True)
-                return False
-        return True
-
-    async def _preflight_completion_delivery(self, evt: dict) -> _CompletionClaim:
-        """Claim the durable row (async delegations) and verify the target before adapter acceptance.
-
-        Adapter acceptance is not proof of delivery: the inner resolver can still fail closed inside
-        the pipeline after acceptance, falsely acking the durable row. Verifying first gives drops an
-        honest durable disposition.
-        """
-        claim = self._CompletionClaim()
-        evt_type = evt.get("type")
-        if evt_type == "async_delegation" and not await self._completion_delivery_ready(evt):
-            claim.proceed, claim.early_result = False, False
-            return claim
-        # An interim per-task notice shares the batch's delegation_id but is not the durable
-        # completion; claiming that row here would acknowledge the FINAL result before it exists.
-        if evt_type == "async_delegation" and not evt.get("task_failure_notice"):
-            claim.delegation_id = str(evt.get("delegation_id") or "")
-            if claim.delegation_id:
-                try:
-                    from tools.async_delegation import claim_completion_delivery
-                    claim.claim_id = f"gateway:{id(self)}:{__import__('uuid').uuid4().hex}"
-                    if not claim_completion_delivery(claim.delegation_id, claim.claim_id):
-                        claim.proceed = False
-                        return claim
-                except Exception as exc:
-                    logger.warning("Could not claim durable async completion %s: %s", claim.delegation_id, exc)
-                    claim.proceed, claim.early_result = False, False
-                    return claim
-        elif evt_type != "completion":
-            return claim
-        # Background completions carry only session_key, so after /new the OLD session's notification
-        # would land in the NEW one. Stamped events get the async-delegation pre-flight; unstamped deliver.
-        parent_session_id = str(evt.get("parent_session_id") or "").strip()
-        if not parent_session_id:
-            return claim
-        # Pre-flight (#65838-class): adapter acceptance is NOT proof of delivery — the inner #55578 resolver
-        # can still fail closed inside the message pipeline AFTER the adapter accepted, which would falsely
-        # acknowledge the durable row as delivered. Verify the target here, before acceptance, and give
-        # drops an honest durable disposition.
-        verdict, claim.owner_session_id, claim.proven_session_id = await self._classify_completion_owner(
-            parent_session_id, str(evt.get("session_key") or ""))
-        if verdict == "terminal":
-            if evt_type == "async_delegation":
-                logger.warning(
-                    "Async delegation %s targets permanently-gone session %s; "
-                    "terminally dropping delivery (result remains in the delegation records).",
-                    claim.delegation_id or "<legacy>", parent_session_id,
-                )
-                if claim.claim_id:
-                    self._settle_durable_claim("drop", claim.delegation_id, claim.claim_id)
-            else:
-                logger.warning(
-                    "Background process %s completion targets "
-                    "permanently-gone session %s (user boundary such as "
-                    "/new); dropping notification (output remains available via process(action='log')).",
-                    evt.get("session_id") or "<unknown>", parent_session_id,
-                )
-            claim.proceed = False
-        elif verdict == "retry":
-            # Transient uncertainty before admission: re-poll without spending a delivery attempt.
-            claim.proceed, claim.early_result, claim.defer = False, False, True
-        return claim
-
-    def _completion_event_scope(self, evt: dict):
-        """Profile runtime scope of the session a completion event targets (a no-op context when the
-        event is the default profile's or the scope is already installed).
-
-        The pre-flight (``_classify_completion_target`` → ``_session_db``) and every durable-ledger op
-        (``tools.async_delegation`` → ``get_hermes_home()/state.db``) resolve from the ambient scope.
-        The supervised ``_async_delegation_watcher`` and startup-recovered process watchers run under
-        the ROOT scope, so a secondary profile's completion was looked up in the DEFAULT profile's
-        state.db — classified ``terminal`` and dropped, its ledger row stranded ``pending`` forever."""
-        from gateway.run import _async_profile_runtime_scope
-        from hermes_constants import get_hermes_home_override
-        source = self._build_process_event_source(evt)
-        if source is None or not getattr(source, "profile", None):
-            raw_sid = _raw_process_event_session_id(evt)
-            if raw_sid and getattr(getattr(self, "config", None), "multiplex_profiles", False):
-                return self._served_api_server_event_scope(evt, raw_sid)
-            # No routed profile: the launch profile's own completion. Bind ITS scope once the
-            # process multiplexes — unscoped, a fail-closed ledger read raises on a legitimate
-            # launch-profile event (no-op while single-profile).
-            from tui_gateway.launch_profile_policy import async_launch_profile_scope_if_multiplexed
-            return async_launch_profile_scope_if_multiplexed()
-        profile_home = self._resolve_profile_home_for_source(source)
-        if get_hermes_home_override() == str(profile_home):
-            return contextlib.nullcontext()  # already inside this profile's scope
-        return _async_profile_runtime_scope(profile_home)
-
-    @contextlib.asynccontextmanager
-    async def _served_api_server_event_scope(self, evt: dict, raw_sid: str):
-        """Scope of the served profile whose own store holds a raw api_server session (its events name no
-        profile), else the launch profile's, as for any unrouted event."""
-        from gateway.run import _async_profile_runtime_scope
-        from tui_gateway.launch_profile_policy import async_launch_profile_scope_if_multiplexed
-        served = await asyncio.to_thread(self._served_api_server_wake_profile, evt, raw_sid)
-        if served:
-            source = SessionSource(platform=Platform.API_SERVER, chat_id=raw_sid, profile=served)
-            scope = _async_profile_runtime_scope(self._resolve_profile_home_for_source(source))
-        else:
-            scope = async_launch_profile_scope_if_multiplexed()
-        async with scope:
-            yield
-
-    async def _deliver_completion_notification(
-        self, synth_text: str, evt: dict, *, sibling_claims=(),
-    ) -> Optional[bool]:
-        """Acknowledge one admitted batch, refund refusals, or release failed deliveries.
-
-        True means adapter admission, not model execution; None means deduplicated or
-        terminal. False remains retryable. Claims are settled together for every sibling.
-        """
-        scope = await completion_event_scope_or_refuse(self, evt, "completion notification")
-        if scope is None:
-            return None  # terminal: never retried
-        async with scope:
-            return await self._deliver_completion_notification_scoped(
-                synth_text, evt, sibling_claims=sibling_claims)
-
-    async def _deliver_completion_notification_scoped(
-        self, synth_text: str, evt: dict, *, sibling_claims=(),
-    ) -> Optional[bool]:
-        from gateway.session_local_recovery import restore_completion_route
-        from gateway.wake import WakeNotAccepted
-        from tools.process_registry_notifications import should_surface_notification
-        if not should_surface_notification(evt):
-            return None  # Suppressed noise is terminal, not a consumed process result.
-        restore_completion_route(self, str(evt.get("session_key") or ""))
-        from gateway.session_detached import follow_detached_pin
-        evt = await follow_detached_pin(self, evt)
-        identity = self._completion_delivery_identity(evt)
-        claim = self._CompletionClaim()
-        accepted = identity_claimed = refused = False
-        try:
-            claim = await self._preflight_completion_delivery(evt)
-            if not claim.proceed:
-                return claim.early_result
-            if getattr(self, 'session_authority', None) is not None:
-                from gateway.session_automation import completion_admission
-                if completion_admission(self, evt) is not None:
-                    accepted = True  # Lost ACK: finish durable claims, never infer again.
-                    return True
-            if identity is not None:
-                if self._completion_identity_seen(identity, claim=True):
-                    return None
-                identity_claimed = True
-            if claim.owner_session_id:
-                # Admission settles the durable claim, so the resolver starts from the owner proven here.
-                evt = {**evt, "parent_session_id": claim.owner_session_id,
-                       "proven_session_id": claim.proven_session_id}
-            # The rows this admission settles: a turn that cannot confirm the owner offers them again.
-            completion_ids = [claim.delegation_id] if claim.claim_id else []
-            completion_ids += [sibling["delegation_id"] for sibling, claim_id in sibling_claims if claim_id]
-            evt = {**evt, "completion_ids": completion_ids}
-            injection_result = await self._inject_watch_notification(synth_text, evt, raise_not_accepted=True)
-            if injection_result is not True:
-                return injection_result
-            accepted = True
-            if identity is not None:
-                with self._completion_delivery_lock:
-                    self._mark_completions_delivered_locked((identity,))
-            return True
-        except WakeNotAccepted as exc:
-            # A proven-permanent refusal spends its durable attempt, so the row converges to
-            # ``dropped`` across restarts too (#141153); any other (restart wait, full FIFO, an owner
-            # not yet proven) is refunded and never drops a completion the owner will take later.
-            refused = not exc.permanent
-            return False
-        finally:
-            if identity_claimed and not accepted:
-                with self._completion_delivery_lock:
-                    self._completion_deliveries_inflight.discard(identity)
-            operation = "complete" if accepted else "defer" if refused or claim.defer else "release"
-            if claim.claim_id:
-                self._settle_durable_claim(operation, claim.delegation_id, claim.claim_id)
-            for sibling, claim_id in sibling_claims:
-                if claim_id:
-                    self._settle_durable_claim(operation, sibling["delegation_id"], claim_id)
-            if accepted and sibling_claims:
-                self._record_coalesced_completion_siblings([event for event, _claim_id in sibling_claims])
-
-    @staticmethod
-    def _event_route_key(evt: dict, fields: tuple[str, ...]) -> tuple[str, ...]:
-        return tuple(str(evt.get(field) or "") for field in fields)
-
-    @staticmethod
-    def _format_coalesced_process_completions(entries: list[tuple[str, dict, asyncio.Future]]) -> str:
-        """Build one bounded synthetic event from several redacted completions."""
-        from gateway.run import _redact_gateway_user_facing_secrets
-        lines = [
-            f"[IMPORTANT: {len(entries)} background processes completed for this session.",
-            "Treat these results as one completion batch and send at most one "
-            "consolidated user-facing response.",
-        ]
-        shown = entries[:10]
-        for _text, evt, _future in shown:
-            session_id = str(evt.get("session_id") or "unknown")
-            exit_code = evt.get("exit_code")
-            reason = str(evt.get("completion_reason") or "exited")
-            # Unconditional gateway redaction floor (the producer-seam redactor is configurable). Redact
-            # BEFORE slicing: truncating first can leave a credential fragment the patterns miss.
-            output = _redact_gateway_user_facing_secrets(str(evt.get("output") or "")).strip()
-            if len(output) > 800:
-                output = f"[… truncated …]\n{output[-800:]}"
-            lines.append(f"\n- {session_id}: exit_code={exit_code}, reason={reason}")
-            if output:
-                lines.append(output)
-        omitted = len(entries) - len(shown)
-        if omitted:
-            lines.append(
-                f"\n- … and {omitted} more completion(s); inspect them with "
-                "the process tool if they affect the conclusion."
-            )
-        lines.append("If a result does not change the current conclusion, absorb it silently.]")
-        return "\n".join(lines)
-
-    def _record_coalesced_completion_siblings(self, events: list[dict]) -> None:
-        """Extend a successful primary delivery claim to its batched siblings."""
-        identities = [i for i in map(self._completion_delivery_identity, events) if i is not None]
-        with self._completion_delivery_lock:
-            self._mark_completions_delivered_locked(identities)
-
-    async def _flush_process_completion_batch(self, key: tuple[str, ...]) -> None:
-        """Deliver one short-window completion batch and resolve its waiters."""
-        current_task = asyncio.current_task()
-        entries: list[tuple[str, dict, asyncio.Future]] = []
-        delivered: Optional[bool] = False
-        try:
-            await asyncio.sleep(self._completion_notification_batch_window)
-            entries = self._completion_notification_batches.pop(key, [])
-            # Detach before delivery so a completion arriving mid-flight can schedule the next flush.
-            if self._completion_notification_batch_tasks.get(key) is current_task:
-                self._completion_notification_batch_tasks.pop(key, None)
-            if not entries:
-                return
-            if getattr(self, 'session_authority', None) is not None:
-                from gateway.session_automation import completion_admission, producer_identity
-                entries_to_deliver = [item for item in entries if completion_admission(self, item[1]) is None]
-                if not entries_to_deliver:
-                    delivered = True
-                    return
-            else:
-                entries_to_deliver = entries
-            synth_text = (entries_to_deliver[0][0] if len(entries_to_deliver) == 1
-                          else self._format_coalesced_process_completions(entries_to_deliver))
-            from tools.process_registry_notifications import process_completion_display_text
-            display_text = process_completion_display_text([evt for _text, evt, _future in entries_to_deliver])
-            # A duplicate primary returns None from the dedupe seam; try the next identity so a fresh
-            # sibling is never discarded with it.
-            delivered = None
-            for _text, candidate_evt, _future in entries_to_deliver:
-                candidate_evt = dict(candidate_evt, _display_text=display_text)
-                if getattr(self, 'session_authority', None) is not None:
-                    candidate_evt = dict(candidate_evt, _automation_identities=[
-                        producer_identity(self, evt) for _text, evt, _future in entries_to_deliver])
-                delivered = await self._deliver_completion_notification(synth_text, candidate_evt)
-                if delivered is not None:
-                    break
-            if delivered is True and len(entries) > 1:
-                self._record_coalesced_completion_siblings([evt for _text, evt, _future in entries])
-        except asyncio.CancelledError:
-            # Shutdown cancellation: recover undetached entries and resolve every waiter as retryable.
-            delivered = False
-            if not entries:
-                entries = self._completion_notification_batches.pop(key, [])
-            raise
-        except Exception:
-            logger.exception("Coalesced process completion delivery failed")
-            delivered = False
-        finally:
-            # Never strand watcher futures: False = watcher retry path; None = ordinary dedupe result.
-            self._settle_batch_waiters(entries, delivered)
-            # Do not remove a newer flush task that reused the same route key.
-            if self._completion_notification_batch_tasks.get(key) is current_task:
-                self._completion_notification_batch_tasks.pop(key, None)
-
-    @staticmethod
-    def _settle_batch_waiters(entries, result) -> None:
-        for _text, _evt, future in entries:
-            if not future.done():
-                future.set_result(result)
-
-    async def _cancel_process_completion_batch_tasks(self) -> None:
-        """Settle pending completion batches before adapter teardown."""
-        self._completion_notification_batches_stopping = True
-        tasks = {
-            task
-            for task in getattr(self, "_completion_notification_batch_flush_tasks", set())
-            if not task.done()
-        }
-        for task in tasks:
-            task.cancel()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
-        # Defensive cleanup for an orphaned queue with no live flush task.
-        batches = getattr(self, "_completion_notification_batches", {})
-        for entries in batches.values():
-            self._settle_batch_waiters(entries, False)
-        batches.clear()
-        getattr(self, "_completion_notification_batch_tasks", {}).clear()
-        getattr(self, "_completion_notification_batch_flush_tasks", set()).clear()
-
-    async def _enqueue_process_completion_notification(self, synth_text: str, evt: dict) -> Optional[bool]:
-        """Fan in policy-admitted process completions with compatible pinned owners."""
-        # Filter each event before it can contaminate (or suppress) a foreground batch.
-        # The shared queue may be drained outside the owning profile's runtime scope.
-        scope = await completion_event_scope_or_refuse(self, evt, "process completion")
-        if scope is None:
-            return None
-        async with scope:
-            from tools.process_registry_notifications import should_surface_notification
-            if not should_surface_notification(evt):
-                return None
-        # Lazy defaults: lifecycle tests build GatewayRunner via object.__new__.
-        for attr, default in (
-            ("_completion_notification_batches", dict), ("_completion_notification_batch_tasks", dict),
-            ("_completion_notification_batch_flush_tasks", set),
-            ("_completion_notification_batch_window", lambda: 0.1),
-            ("_completion_notification_batches_stopping", lambda: False), ("_background_tasks", set),
-        ):
-            if not hasattr(self, attr):
-                setattr(self, attr, default())
-        if self._completion_notification_batches_stopping:
-            return False
-        # A route key alone is not ownership: /new can leave old and new pins
-        # in the same queue. Never settle one pin on another pin's acceptance.
-        key = self._event_route_key(
-            evt, (*self._COMPLETION_BATCH_KEY_FIELDS, "parent_session_id", "origin_session_id"),
-        )
-        future = asyncio.get_running_loop().create_future()
-        self._completion_notification_batches.setdefault(key, []).append((synth_text, evt, future))
-        if key not in self._completion_notification_batch_tasks:
-            task = asyncio.create_task(self._flush_process_completion_batch(key))
-            self._completion_notification_batch_tasks[key] = task
-            # Keep the flush alive under the gateway's normal lifecycle accounting.
-            self._retain_background_task(task)
-            self._track_task_in(self._completion_notification_batch_flush_tasks, task)
-        return await future
-
-    def _enrich_async_delegation_routing(self, evt: dict) -> None:
-        """Fill platform/chat_id/thread_id/chat_type on an async-delegation event.
-
-        Such events only carry ``session_key`` (the daemon worker lacks per-message routing
-        metadata). Best-effort: a CLI-origin event (empty session_key) is left as-is and won't route.
-        """
-        from gateway.run import _parse_session_key
-        if evt.get("platform"):
-            return  # already enriched
-        parsed = _parse_session_key(evt.get("session_key", "") or "")
-        if not parsed:
-            return
-        evt["platform"] = parsed.get("platform", "")
-        evt["chat_type"] = parsed.get("chat_type", "")
-        evt["chat_id"] = parsed.get("chat_id", "")
-        if parsed.get("thread_id"):
-            evt["thread_id"] = parsed["thread_id"]
-
-    async def _deliver_async_delegation_group(self, group: list[dict]) -> Optional[bool]:
-        """Deliver a same-session batch of async completions as ONE turn: the primary carries the
-        consolidated text of every sibling THIS runner claimed (siblings owned elsewhere are excluded;
-        their claims are acked only after adapter acceptance). True after acceptance, False to requeue
-        the group, None when nothing is deliverable here (retry siblings requeued)."""
-        # The group shares one session_key, hence one profile: scope the pre-checks and sibling claims too.
-        scope = await completion_event_scope_or_refuse(self, group[0], "async delegation completions")
-        if scope is None:
-            return None  # dropped from the queue, not requeued: no retry storm
-        async with scope:
-            return await self._deliver_async_delegation_group_scoped(group)
-
-    async def _deliver_async_delegation_group_scoped(self, group: list[dict]) -> Optional[bool]:
-        from gateway.run import _format_gateway_process_notification
-        from gateway.session_local_recovery import restore_completion_route
-        from tools.process_registry import process_registry as _pr
-        restore_completion_route(self, str(group[0].get("session_key") or ""))
-        # API delivery does not start a model turn, so there is nothing to coalesce.
-        # Keep each unit's stable identity with its row across partial delivery/retry.
-        if group and group[0].get("origin_session_id"):
-            outcomes = []
-            for evt in group:
-                text = _format_gateway_process_notification(evt)
-                if text:
-                    outcomes.append(await self._deliver_completion_notification(text, evt))
-            return False if False in outcomes else True
-        deliverable: list[tuple[dict, str]] = []
-        acknowledged = False
-        for evt in group:
-            synth_text = _format_gateway_process_notification(evt)
-            if not synth_text:
+    @owns_notice_work
+    async def _drain_watch_notifications(self, completion_queue) -> None:
+        """Consume watches in their owning profile, backing off refusals even during drain."""
+        from gateway.run import _drain_gateway_watch_events, _format_gateway_process_notification
+        watch_events = coalesce_pending_watch_matches(_drain_gateway_watch_events(completion_queue))
+        for evt in watch_events:
+            next_retry_at = evt.get("_watch_next_retry_at")
+            draining = getattr(self, "_draining", False)
+            drain_offered = evt.pop("_watch_drain_offered", False)
+            if draining:
+                evt["_watch_drain_offered"] = True
+            # Offer a held event once per drain for spooling, not on every refused tick.
+            if (next_retry_at is not None and next_retry_at > time.monotonic()
+                    and (not draining or drain_offered)):
+                # Refused injections back off to a later drain tick, not every 2 s (#140899).
+                completion_queue.put(evt)
                 continue
-            if getattr(self, 'session_authority', None) is not None:
-                from gateway.session_automation import completion_admission
-                if completion_admission(self, evt) is not None:
-                    acknowledged = await self._deliver_completion_notification(synth_text, evt) is True or acknowledged
+            scope = await completion_event_scope_or_refuse(self, evt, "watch notification")
+            if scope is None:
+                continue  # only this event: the rest of the batch still delivers
+            async with scope:
+                from tools.process_registry_notifications import should_surface_notification
+                if not should_surface_notification(evt):
                     continue
-            parent = str(evt.get("parent_session_id") or "")
-            if parent and await self._classify_completion_target(parent, str(evt.get("session_key") or "")) == "terminal":
-                await self._deliver_completion_notification(synth_text, evt)
-                continue
-            identity = self._completion_delivery_identity(evt)
-            if identity is not None and self._completion_identity_seen(identity):
-                continue
-            deliverable.append((evt, synth_text))
-        if not deliverable:
-            return True if acknowledged else None
-        if len(deliverable) == 1:
-            evt, synth_text = deliverable[0]
-            return await self._deliver_completion_notification(synth_text, evt)
-        # Check the entire group before claiming ANY row: an unavailable sibling must
-        # not exhaust its budget just because the primary has a usable route.
-        for evt, _text in deliverable:
-            if not await self._completion_delivery_ready(evt):
-                return False
-        from tools.async_delegation import claim_event_delivery
-        primary_evt, primary_text = deliverable[0]
-        blocks = [primary_text]
-        siblings: list[tuple[dict, str]] = []
-        for evt, synth_text in deliverable[1:]:
-            claim_id = claim_event_delivery(evt, f"gateway-batch:{id(self)}")
-            if claim_id is None:
-                # Another consumer owns this row: keep it out of our text so it is never double-injected.
-                continue
-            siblings.append((evt, claim_id))
-            blocks.append(synth_text)
-        if not siblings:
-            return await self._deliver_completion_notification(primary_text, primary_evt)
-        header = (
-            f"[IMPORTANT: {len(blocks)} background subagent delegations "
-            "completed for this session. Treat these results as one "
-            "completion batch and send at most one consolidated user-facing "
-            "response. If a result does not change the current conclusion, absorb it silently.]"
-        )
-        consolidated = "\n\n".join([header, *blocks])
-        if getattr(self, 'session_authority', None) is not None:
-            from gateway.session_automation import producer_identity
-            from tools.process_registry_notifications import completion_resumes_parent, delegation_wakes_parent
-            primary_evt = dict(primary_evt, _automation_identities=[
-                producer_identity(self, event) for event in [primary_evt, *(e for e, _ in siblings)]],
-                # One admission carries the whole batch: a failed sibling wakes the parent too, and a
-                # sibling the parent carries on from resumes it under a cron-run primary.
-                **({"_sibling_failed": True} if any(delegation_wakes_parent(e) for e, _ in siblings) else {}),
-                **({"_sibling_resumes": True} if any(completion_resumes_parent(e) for e, _ in siblings) else {}))
-        delivered = await self._deliver_completion_notification(
-            consolidated, primary_evt, sibling_claims=siblings,
-        )
-        if delivered is None:
-            # Primary dropped/owned elsewhere: retry the unadmitted siblings.
-            for evt, _claim_id in siblings:
-                _pr.completion_queue.put(evt)
-        return delivered
-
-    def _restore_secondary_completion_ledgers(self, profile_homes) -> None:
-        """Re-queue undelivered async completions from every SECONDARY profile's ledger. The process
-        registry's ``restore_completions()`` covers only the launch profile's ``state.db``; a
-        secondary's rows would otherwise never be replayed after a restart."""
-        from tools.async_delegation import restore_undelivered_completions
-        from tools.process_registry import process_registry as _pr
-        self._each_secondary_ledger(profile_homes, lambda: restore_undelivered_completions(_pr.completion_queue),
-                                    "Restored")
-
-    def _sweep_orphaned_completion_ledgers(self) -> None:
-        """Offer completions whose owner process died while this gateway runs (#97202): the launch
-        ledger in the launch scope, each served secondary under its own. Startup replay only covers
-        owners that were already gone when the gateway started."""
-        from tools.async_delegation import sweep_orphaned_completions
-        from tools.process_registry import process_registry as _pr
-        sweep = lambda: sweep_orphaned_completions(_pr.completion_queue)
-        with _log_suppressed(logging.DEBUG, "Orphaned async completion sweep failed: %s"):
-            if count := sweep():
-                logger.info("Re-offered %d orphaned async completion(s)", count)
-        self._each_secondary_ledger((getattr(self, "_served_profile_homes", None) or {}).items(), sweep,
-                                    "Re-offered orphaned")
-
-    def _each_secondary_ledger(self, profile_homes, fn, verb: str) -> None:
-        """Run ``fn`` (returns a completion count) once per SECONDARY profile, bound to that profile."""
-        from gateway.run import _profile_runtime_scope
-        primary = getattr(self, "_primary_profile_name", None)
-        for profile_name, profile_home in profile_homes:
-            if profile_name == primary:
-                continue
-            try:
-                with _profile_runtime_scope(Path(profile_home), {}):
-                    count = fn()
-            except Exception:
-                logger.warning("Could not replay async completions for profile %r", profile_name, exc_info=True)
-                continue
-            if count:
-                logger.info("%s %d undelivered async completion(s) for profile %r", verb, count, profile_name)
-
-    async def _async_delegation_watcher(self, interval: float = 2.0) -> None:
-        """Drain async completions and pattern notifications even while sessions are idle.
-
-        Background subagents and process pattern events have no per-process notification
-        consumer; both must progress without a later foreground turn.
-        """
-        await asyncio.sleep(3)  # let platforms finish connecting
-        from tools.async_delegation import ORPHAN_SWEEP_INTERVAL_S
-        from tools.process_registry import process_registry as _pr
-        last_orphan_sweep = None
-        while self._running:
-            with _log_suppressed(logging.DEBUG, "Async delegation watcher error: %s"):
-                # Completions whose owner process died while this gateway runs (#97202).
-                if last_orphan_sweep is None or time.monotonic() - last_orphan_sweep >= ORPHAN_SWEEP_INTERVAL_S:
-                    last_orphan_sweep = time.monotonic()
-                    await asyncio.to_thread(self._sweep_orphaned_completion_ledgers)
-                # Pattern events also need an idle consumer; foreground turns are optional.
-                await self._drain_watch_notifications(_pr.completion_queue)
-                # Process completions remain owned by their per-process watchers.
-                requeue = []
-                async_events = []
-                while not _pr.completion_queue.empty():
+                if self._load_background_notifications_mode() == "off":
+                    continue
+                if evt.get("type") == "heartbeat":
+                    from gateway.session_automation import deliver_heartbeat
+                    delivered = await deliver_heartbeat(self, evt)
+                else:
+                    synth_text = _format_gateway_process_notification(evt)
+                    if not synth_text:
+                        continue
                     try:
-                        evt = _pr.completion_queue.get_nowait()
+                        delivered = await self._inject_watch_notification(synth_text, evt)
                     except Exception:
-                        break
-                    (async_events if evt.get("type") == "async_delegation" else requeue).append(evt)
-                for evt in requeue:
-                    _pr.completion_queue.put(evt)
-                # A fan-out finishing together yields N completions for one session; group by full route +
-                # parent session so each group becomes ONE consolidated turn.
-                # A same-tick drain often carries several completions for the SAME originating session (a
-                # fan-out of background subagents finishing together). Events for different sessions never
-                # coalesce. See #70300.
-                groups: dict[tuple[str, ...], list[dict]] = {}
-                # Dequeued but not yet admitted: a restart waiting for idle still counts these.
-                self._async_notices_in_delivery = list(async_events)
-                try:
-                    for evt in async_events:
-                        self._enrich_async_delegation_routing(evt)
-                        groups.setdefault(self._event_route_key(evt, self._ASYNC_GROUP_KEY_FIELDS), []).append(evt)
-                    await self._deliver_async_delegation_groups(groups, _pr)
-                finally:
-                    self._async_notices_in_delivery = []
-            await asyncio.sleep(interval)
-
-    async def _deliver_async_delegation_groups(self, groups: dict, _pr) -> None:
-        """Deliver each route group as one turn; a refused or failed group goes back on the queue."""
-        for group in groups.values():
-            if any(evt.get("_watch_next_retry_at", 0) > time.monotonic() for evt in group):
-                for evt in group:
-                    _pr.completion_queue.put(evt)
-                continue
-            try:
-                delivered = await self._deliver_async_delegation_group(group)
-                if delivered is False:
-                    self._back_off_refused_completions(group)
-                    for evt in group:
-                        _pr.completion_queue.put(evt)
-            except Exception as e:
-                for evt in group:
-                    _pr.completion_queue.put(evt)
-                logger.error("Async delegation injection error: %s", e, exc_info=True)
+                        logger.exception("Watch notification injection error")
+                        delivered = False
+            # The original event: a requeued tick folds again from what is still queued.
+            if delivered is False:
+                self._requeue_refused_watch_event(completion_queue, evt)
 
     @staticmethod
     def _back_off_refused_completions(group: list[dict]) -> None:
@@ -2000,29 +1911,21 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         from gateway.run import _redact_gateway_user_facing_secrets
         from agent.redact import redact_terminal_output
         from tools.ansi_strip import strip_ansi
-        from tools.process_registry import COMPLETION_OUTPUT_CHARS, transform_process_output
+        from tools.process_registry import transform_process_output
         _command = getattr(session, "command", "") or ""
         _raw = strip_ansi(session.output_buffer) if session.output_buffer else ""
         _raw = transform_process_output(_raw, command=_command, returncode=session.exit_code,
                                         task_id=getattr(session, "task_id", "") or "") if _raw else _raw
         _raw = redact_terminal_output(_raw, _command)
-        # Mask before cutting: a window that starts inside a credential hides its prefix from the masker.
-        _raw = _redact_gateway_user_facing_secrets(_raw)
-        # Sized like the spawner asked: when the output IS the payload (a bot DM reply) the process
-        # carries a larger completion_output_chars, same budget as the registry's completion (#115334).
-        _LIMIT = getattr(session, "completion_output_chars", 0) or COMPLETION_OUTPUT_CHARS
+        # Keep the last ~2000 chars snapped to a line boundary, with a marker when cut.
+        _LIMIT = 2000
         # Truncate at line boundaries so notifications never start mid-line (fixes #23284). Keep the last
-        # _LIMIT chars but snap to the nearest preceding newline, then prepend a truncation marker when
+        # ~2000 chars but snap to the nearest preceding newline, then prepend a truncation marker when
         # output was cut.
         if len(_raw) > _LIMIT:
             _tail = _raw[-_LIMIT:]
             _nl = _tail.find("\n")
-            # The snap targets a *preceding* newline (#23284). When the only
-            # newline in the window merely terminates it (single-line JSON /
-            # results), nothing but that terminator follows, so slicing would
-            # empty the tail (#131786) — keep the full window instead.
-            if _nl != -1 and _tail[_nl + 1:].strip():
-                _tail = _tail[_nl + 1:]
+            _tail = _tail[_nl + 1:] if _nl != -1 else _tail
             _out = f"[… output truncated — showing last {len(_tail)} chars]\n{_tail}"
         else:
             _out = _raw
