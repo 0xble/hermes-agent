@@ -1109,6 +1109,16 @@ def _persisted_session_id(session_id: Optional[str]) -> Optional[str]:
         state.close()
 
 
+def _assignee_installed(name: str) -> bool:
+    from hermes_cli.profiles import profile_exists
+    return profile_exists(name)
+
+
+def _installed_profiles() -> list:
+    from hermes_cli.profiles import list_profile_names
+    return list_profile_names()
+
+
 @_kanban_handler("kanban_create")
 def _handle_create(args: dict, **kw) -> str:
     """Create a (child) task; orchestrator workers use this to fan out."""
@@ -1117,6 +1127,12 @@ def _handle_create(args: dict, **kw) -> str:
     assignee = args.get("assignee")
     _check(assignee, "assignee is required — name the profile that should execute this "
                      "task (the dispatcher will only spawn tasks with an assignee)")
+    # A non-profile assignee is a pull lane the dispatcher never spawns: the card would sit in
+    # `ready` with one skipped_nonspawnable event and the creating agent would never hear of it.
+    # Pull lanes are created through the CLI, not by an agent mid-conversation.
+    _check(_assignee_installed(str(assignee)),
+           f"assignee profile {assignee!r} is not installed, so the dispatcher would never run "
+           f"this card. Installed profiles: {', '.join(_installed_profiles())}")
     # Workspace sharing is always explicit: omitted fields mean a fresh scratch workspace
     # even for a dispatcher-spawned creator (reusing the parent's path would let a child
     # mutate review evidence or race its checkout). Project identity is the one safe thing

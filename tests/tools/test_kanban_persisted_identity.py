@@ -16,6 +16,14 @@ import pytest
 from hermes_constants import reset_hermes_home_override, set_hermes_home_override
 
 
+
+@pytest.fixture(autouse=True)
+def _assignees_are_installed(monkeypatch):
+    """These tests name throwaway assignees in a scratch home with no profiles; kanban_create's
+    installed-profile check has its own tests."""
+    from tools import kanban_tools
+    monkeypatch.setattr(kanban_tools, "_assignee_installed", lambda name: True)
+
 @pytest.fixture
 def board_env(tmp_path, monkeypatch):
     """A root-profile board with two served profiles beside it and no env pin at all."""

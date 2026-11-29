@@ -16,6 +16,14 @@ import pytest
 # Shared fixture — mirrors test_kanban_tools.py
 # ---------------------------------------------------------------------------
 
+
+@pytest.fixture(autouse=True)
+def _assignees_are_installed(monkeypatch):
+    """These tests name throwaway assignees in a scratch home with no profiles; kanban_create's
+    installed-profile check has its own tests."""
+    from tools import kanban_tools
+    monkeypatch.setattr(kanban_tools, "_assignee_installed", lambda name: True)
+
 @pytest.fixture
 def worker_env(monkeypatch, tmp_path):
     """Isolated HERMES_HOME with a running task; returns the task id."""
