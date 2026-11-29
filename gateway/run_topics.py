@@ -20,7 +20,7 @@ from gateway.config import Platform
 from gateway.platforms.base import _prefix_within_utf16_limit, utf16_len
 from gateway.platforms.event import MessageEvent
 from gateway.session import SessionSource
-from hermes_state_telegram import TELEGRAM_TOPIC_ICON_HISTORY_LIMIT
+from persistence.sqlite.conversation._store.telegram import TELEGRAM_TOPIC_ICON_HISTORY_LIMIT
 from gateway.session_identity import replace_source
 from persistence import TopicAlreadyLinked
 from utils import is_truthy_value

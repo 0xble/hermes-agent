@@ -2707,11 +2707,12 @@
       "fork": "hermes_state_compression.py",
       "tgt": null,
       "kind": "modify/delete-upstream",
-      "status": "provisional-kept-fork-version",
+      "status": "resolved",
       "bucket": "modify/delete-upstream",
       "hunks": 0,
       "failed": 0,
-      "test": false
+      "test": false,
+      "hunks_resolution": []
     },
     {
       "path": "hermes_state_coverage.py",
@@ -2719,11 +2720,12 @@
       "fork": "hermes_state_coverage.py",
       "tgt": null,
       "kind": "modify/delete-upstream",
-      "status": "provisional-kept-fork-version",
+      "status": "resolved",
       "bucket": "modify/delete-upstream",
       "hunks": 0,
       "failed": 0,
-      "test": false
+      "test": false,
+      "hunks_resolution": []
     },
     {
       "path": "hermes_state_detached_results.py",
@@ -2731,11 +2733,12 @@
       "fork": "hermes_state_detached_results.py",
       "tgt": null,
       "kind": "modify/delete-upstream",
-      "status": "provisional-kept-fork-version",
+      "status": "resolved",
       "bucket": "modify/delete-upstream",
       "hunks": 0,
       "failed": 0,
-      "test": false
+      "test": false,
+      "hunks_resolution": []
     },
     {
       "path": "hermes_state_fts.py",
@@ -2743,11 +2746,12 @@
       "fork": "hermes_state_fts.py",
       "tgt": null,
       "kind": "modify/delete-upstream",
-      "status": "provisional-kept-fork-version",
+      "status": "resolved",
       "bucket": "modify/delete-upstream",
       "hunks": 0,
       "failed": 0,
-      "test": false
+      "test": false,
+      "hunks_resolution": []
     },
     {
       "path": "hermes_state_gateway.py",
@@ -2755,11 +2759,12 @@
       "fork": "hermes_state_gateway.py",
       "tgt": null,
       "kind": "modify/delete-upstream",
-      "status": "provisional-kept-fork-version",
+      "status": "resolved",
       "bucket": "modify/delete-upstream",
       "hunks": 0,
       "failed": 0,
-      "test": false
+      "test": false,
+      "hunks_resolution": []
     },
     {
       "path": "hermes_state_local.py",
@@ -2767,11 +2772,12 @@
       "fork": "hermes_state_local.py",
       "tgt": null,
       "kind": "modify/delete-upstream",
-      "status": "provisional-kept-fork-version",
+      "status": "resolved",
       "bucket": "modify/delete-upstream",
       "hunks": 0,
       "failed": 0,
-      "test": false
+      "test": false,
+      "hunks_resolution": []
     },
     {
       "path": "hermes_state_local_lineage.py",
@@ -2779,11 +2785,12 @@
       "fork": "hermes_state_local_lineage.py",
       "tgt": null,
       "kind": "modify/delete-upstream",
-      "status": "provisional-kept-fork-version",
+      "status": "resolved",
       "bucket": "modify/delete-upstream",
       "hunks": 0,
       "failed": 0,
-      "test": false
+      "test": false,
+      "hunks_resolution": []
     },
     {
       "path": "hermes_state_maintenance.py",
@@ -2791,11 +2798,12 @@
       "fork": "hermes_state_maintenance.py",
       "tgt": null,
       "kind": "modify/delete-upstream",
-      "status": "provisional-kept-fork-version",
+      "status": "resolved",
       "bucket": "modify/delete-upstream",
       "hunks": 0,
       "failed": 0,
-      "test": false
+      "test": false,
+      "hunks_resolution": []
     },
     {
       "path": "hermes_state_media.py",
@@ -2803,11 +2811,12 @@
       "fork": "hermes_state_media.py",
       "tgt": null,
       "kind": "modify/delete-upstream",
-      "status": "provisional-kept-fork-version",
+      "status": "resolved",
       "bucket": "modify/delete-upstream",
       "hunks": 0,
       "failed": 0,
-      "test": false
+      "test": false,
+      "hunks_resolution": []
     },
     {
       "path": "hermes_state_messages.py",
@@ -2815,11 +2824,12 @@
       "fork": "hermes_state_messages.py",
       "tgt": null,
       "kind": "modify/delete-upstream",
-      "status": "provisional-kept-fork-version",
+      "status": "resolved",
       "bucket": "modify/delete-upstream",
       "hunks": 0,
       "failed": 0,
-      "test": false
+      "test": false,
+      "hunks_resolution": []
     },
     {
       "path": "hermes_state_mutation_chat_pick.py",
@@ -2827,11 +2837,12 @@
       "fork": "hermes_state_mutation_chat_pick.py",
       "tgt": null,
       "kind": "modify/delete-upstream",
-      "status": "provisional-kept-fork-version",
+      "status": "resolved",
       "bucket": "modify/delete-upstream",
       "hunks": 0,
       "failed": 0,
-      "test": false
+      "test": false,
+      "hunks_resolution": []
     },
     {
       "path": "hermes_state_mutation_prepared.py",
@@ -2839,11 +2850,12 @@
       "fork": "hermes_state_mutation_prepared.py",
       "tgt": null,
       "kind": "modify/delete-upstream",
-      "status": "provisional-kept-fork-version",
+      "status": "resolved",
       "bucket": "modify/delete-upstream",
       "hunks": 0,
       "failed": 0,
-      "test": false
+      "test": false,
+      "hunks_resolution": []
     },
     {
       "path": "hermes_state_mutation_retirement.py",
@@ -2851,11 +2863,12 @@
       "fork": "hermes_state_mutation_retirement.py",
       "tgt": null,
       "kind": "modify/delete-upstream",
-      "status": "provisional-kept-fork-version",
+      "status": "resolved",
       "bucket": "modify/delete-upstream",
       "hunks": 0,
       "failed": 0,
-      "test": false
+      "test": false,
+      "hunks_resolution": []
     },
     {
       "path": "hermes_state_portability.py",
@@ -2863,11 +2876,12 @@
       "fork": "hermes_state_portability.py",
       "tgt": null,
       "kind": "modify/delete-upstream",
-      "status": "provisional-kept-fork-version",
+      "status": "resolved",
       "bucket": "modify/delete-upstream",
       "hunks": 0,
       "failed": 0,
-      "test": false
+      "test": false,
+      "hunks_resolution": []
     },
     {
       "path": "hermes_state_prune_rewrite.py",
@@ -2875,11 +2889,12 @@
       "fork": "hermes_state_prune_rewrite.py",
       "tgt": null,
       "kind": "modify/delete-upstream",
-      "status": "provisional-kept-fork-version",
+      "status": "resolved",
       "bucket": "modify/delete-upstream",
       "hunks": 0,
       "failed": 0,
-      "test": false
+      "test": false,
+      "hunks_resolution": []
     },
     {
       "path": "hermes_state_rewind.py",
@@ -2887,11 +2902,12 @@
       "fork": "hermes_state_rewind.py",
       "tgt": null,
       "kind": "modify/delete-upstream",
-      "status": "provisional-kept-fork-version",
+      "status": "resolved",
       "bucket": "modify/delete-upstream",
       "hunks": 0,
       "failed": 0,
-      "test": false
+      "test": false,
+      "hunks_resolution": []
     },
     {
       "path": "hermes_state_runtime.py",
@@ -2899,11 +2915,12 @@
       "fork": "hermes_state_runtime.py",
       "tgt": null,
       "kind": "modify/delete-upstream",
-      "status": "provisional-kept-fork-version",
+      "status": "resolved",
       "bucket": "modify/delete-upstream",
       "hunks": 0,
       "failed": 0,
-      "test": false
+      "test": false,
+      "hunks_resolution": []
     },
     {
       "path": "hermes_state_schema.py",
@@ -2911,11 +2928,12 @@
       "fork": "hermes_state_schema.py",
       "tgt": null,
       "kind": "modify/delete-upstream",
-      "status": "provisional-kept-fork-version",
+      "status": "resolved",
       "bucket": "modify/delete-upstream",
       "hunks": 0,
       "failed": 0,
-      "test": false
+      "test": false,
+      "hunks_resolution": []
     },
     {
       "path": "hermes_state_search.py",
@@ -2923,11 +2941,12 @@
       "fork": "hermes_state_search.py",
       "tgt": null,
       "kind": "modify/delete-upstream",
-      "status": "provisional-kept-fork-version",
+      "status": "resolved",
       "bucket": "modify/delete-upstream",
       "hunks": 0,
       "failed": 0,
-      "test": false
+      "test": false,
+      "hunks_resolution": []
     },
     {
       "path": "hermes_state_sessions.py",
@@ -2935,11 +2954,12 @@
       "fork": "hermes_state_sessions.py",
       "tgt": null,
       "kind": "modify/delete-upstream",
-      "status": "provisional-kept-fork-version",
+      "status": "resolved",
       "bucket": "modify/delete-upstream",
       "hunks": 0,
       "failed": 0,
-      "test": false
+      "test": false,
+      "hunks_resolution": []
     },
     {
       "path": "hermes_state_stored_reads.py",
@@ -2947,11 +2967,12 @@
       "fork": "hermes_state_stored_reads.py",
       "tgt": null,
       "kind": "modify/delete-upstream",
-      "status": "provisional-kept-fork-version",
+      "status": "resolved",
       "bucket": "modify/delete-upstream",
       "hunks": 0,
       "failed": 0,
-      "test": false
+      "test": false,
+      "hunks_resolution": []
     },
     {
       "path": "hermes_state_telegram.py",
@@ -2959,11 +2980,12 @@
       "fork": "hermes_state_telegram.py",
       "tgt": null,
       "kind": "modify/delete-upstream",
-      "status": "provisional-kept-fork-version",
+      "status": "resolved",
       "bucket": "modify/delete-upstream",
       "hunks": 0,
       "failed": 0,
-      "test": false
+      "test": false,
+      "hunks_resolution": []
     },
     {
       "path": "hermes_state_titles.py",
@@ -2971,11 +2993,12 @@
       "fork": "hermes_state_titles.py",
       "tgt": null,
       "kind": "modify/delete-upstream",
-      "status": "provisional-kept-fork-version",
+      "status": "resolved",
       "bucket": "modify/delete-upstream",
       "hunks": 0,
       "failed": 0,
-      "test": false
+      "test": false,
+      "hunks_resolution": []
     },
     {
       "path": "hermes_state_todo.py",
@@ -2983,11 +3006,12 @@
       "fork": "hermes_state_todo.py",
       "tgt": null,
       "kind": "modify/delete-upstream",
-      "status": "provisional-kept-fork-version",
+      "status": "resolved",
       "bucket": "modify/delete-upstream",
       "hunks": 0,
       "failed": 0,
-      "test": false
+      "test": false,
+      "hunks_resolution": []
     },
     {
       "path": "hermes_state_usage.py",
@@ -2995,11 +3019,12 @@
       "fork": "hermes_state_usage.py",
       "tgt": null,
       "kind": "modify/delete-upstream",
-      "status": "provisional-kept-fork-version",
+      "status": "resolved",
       "bucket": "modify/delete-upstream",
       "hunks": 0,
       "failed": 0,
-      "test": false
+      "test": false,
+      "hunks_resolution": []
     },
     {
       "path": "model_tools.py",

@@ -9,6 +9,9 @@ from persistence.sqlite._holder import StoreHolder
 from persistence.sqlite.conversation._store.portability import _rich_row
 
 
+TELEGRAM_TOPIC_ICON_HISTORY_LIMIT = 12
+
+
 def _normalize_telegram_topic_profile_name(profile_name: Optional[str] = None) -> str:
     """Empty/missing → ``"default"`` (single namespace for non-multiplexed gateways).
     Multiplexed callers must pass the *routed* profile (``source.profile``), never the

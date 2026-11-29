@@ -33,7 +33,7 @@ from persistence.authority.subagents import SubagentLimits, SubagentRecovery
 from process_identity import holder_process_is_dead
 
 from .._backend import SQLiteStore, register_repository, translated
-from ..conversation._store.compression import _session_turn_lease_key_on_conn
+from ..conversation._store.compression import COMPRESSION_LOCK_TTL_SECONDS, _session_turn_lease_key_on_conn
 from ..conversation._store.write_guards import _guarded_ids, _write_guards_reject
 from ..gateway._delivery_ledger import LEDGER_PATIENCE_S, DeliveryObligationVerbs
 from .subagents import KEEP_WAITING_UNITS_SQL, SubagentLedgerVerbs, recover_subagents
@@ -194,7 +194,7 @@ class SQLiteCoordinationRepository(DeliveryObligationVerbs, SubagentLedgerVerbs)
 
     # ── compression lock ────────────────────────────────────────────────────
 
-    def try_acquire_compression_lock(self, *, session_id: SessionId, holder: str, ttl_seconds: float = 300.0) -> bool:
+    def try_acquire_compression_lock(self, *, session_id: SessionId, holder: str, ttl_seconds: float = COMPRESSION_LOCK_TTL_SECONDS) -> bool:
         if not session_id:
             return False
         now = time.time()

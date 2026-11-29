@@ -20,6 +20,10 @@ from persistence.sqlite._holder import StoreHolder
 logger = logging.getLogger("hermes_state")
 
 
+# Default compression-lock lease; a live compression's refresher renews it before expiry.
+COMPRESSION_LOCK_TTL_SECONDS = 300.0
+
+
 _COOLDOWN_ROW_SQL = (
     "SELECT compression_failure_cooldown_until, compression_failure_error FROM sessions WHERE id = ?"
 )
@@ -342,7 +346,7 @@ def publish_compression_child(
     messages: list[dict[str, Any]], model: str | None = None, model_config: dict[str, Any] | None = None,
     system_prompt: str | None = None, cwd: str | None = None, profile_name: str | None = None,
     compression_lock_holder: str | None = None, require_compression_lease: bool = True,
-    require_lease_refresh: bool = False, lease_ttl_seconds: float = 300.0,
+    require_lease_refresh: bool = False, lease_ttl_seconds: float = COMPRESSION_LOCK_TTL_SECONDS,
     watermark: Optional[int] = None, watermark_ceiling: Optional[int] = None) -> None:
     """Atomically close a parent and publish its durable compression child: closure, child row, and
     handoff commit in one transaction, so readers see the live parent or a complete child, never an
@@ -372,7 +376,7 @@ def _publish_compression_child_on_conn(
         messages: list[dict[str, Any]], model: str | None = None, model_config: dict[str, Any] | None = None,
         system_prompt: str | None = None, cwd: str | None = None, profile_name: str | None = None,
         compression_lock_holder: str | None = None, require_compression_lease: bool = True,
-        require_lease_refresh: bool = False, lease_ttl_seconds: float = 300.0,
+        require_lease_refresh: bool = False, lease_ttl_seconds: float = COMPRESSION_LOCK_TTL_SECONDS,
         watermark: Optional[int] = None, watermark_ceiling: Optional[int] = None) -> None:
     """:meth:`publish_compression_child` on the caller's write transaction (never commits). The
     owner and the worker/canonical-mutation verbs share this one body so they cannot drift."""

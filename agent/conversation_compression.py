@@ -2798,7 +2798,7 @@ def _acquire_compression_lease(
     # /compress after an auto lock-skip falsely reports "already in progress".
     agent._compression_skipped_due_to_lock = None
     _try_acquire_lock, _lock_lookup_error = _resolve_lock_api(_lock_db, _lock_store)
-    from hermes_state_compression import COMPRESSION_LOCK_TTL_SECONDS as _lock_ttl
+    from persistence.sqlite.conversation._store.compression import COMPRESSION_LOCK_TTL_SECONDS as _lock_ttl
     with contextlib.suppress(TypeError, ValueError):
         _lock_ttl = float(getattr(agent, "_compression_lock_ttl_seconds", None) or _lock_ttl)
     lease = _CompressionLease(
