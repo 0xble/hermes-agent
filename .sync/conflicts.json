@@ -386,8 +386,22 @@
       "failed": 3,
       "fuzzed": 0,
       "bucket": "3-5 failed",
-      "status": "partial-rejects",
-      "test": false
+      "status": "resolved",
+      "test": false,
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported incognito session persistence and checkpoint/session-db behavior; incognito registration was already present as register_foreground_session."
+        },
+        {
+          "type": "ported",
+          "note": "Disabled external context engine selection for incognito agents."
+        },
+        {
+          "type": "ported",
+          "note": "Passed the incognito-filtered agent session database into context engine setup."
+        }
+      ]
     },
     {
       "path": "agent/agent_runtime_helpers.py",

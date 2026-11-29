@@ -1067,16 +1067,22 @@ def _init_session_state(agent, session_id, session_db, parent_session_id, reason
     agent.logs_dir = get_hermes_home() / "sessions"
     agent.logs_dir.mkdir(parents=True, exist_ok=True)
     _set_defaults(agent, _SESSION_STATE)
+    agent._persist_disabled = getattr(agent, "incognito", False)
+    if agent.incognito:
+        agent.save_trajectories = False
+        agent.skip_background_review = True
 
     # Filesystem checkpoint manager (transparent — not a tool)
     from agent.checkpoints.manager import CheckpointManager
     agent._checkpoint_mgr = CheckpointManager(
-        enabled=checkpoints_enabled, max_snapshots=checkpoint_max_snapshots,
+        enabled=checkpoints_enabled and not agent.incognito, max_snapshots=checkpoint_max_snapshots,
         max_total_size_mb=checkpoint_max_total_size_mb,
         max_file_size_mb=checkpoint_max_file_size_mb,
     )
 
-    agent._session_db, agent.persistence = session_db, persistence  # optional store and its storage interface
+    agent._incognito_session_db = session_db if agent.incognito else None
+    agent._session_db = None if agent.incognito else session_db  # optional SQLite store
+    agent.persistence = persistence
     agent._parent_session_id = parent_session_id
     agent._session_init_model_config = {
         "max_iterations": agent.max_iterations,
@@ -1816,7 +1822,7 @@ def _compressor_max_tokens(agent):
 
 def _build_context_engine(agent, _agent_cfg, cs, _custom_providers, _effective_context_length, session_db,
                           persistence=None):
-    _selected_engine = _select_context_engine(_agent_cfg)
+    _selected_engine = None if getattr(agent, 'incognito', False) else _select_context_engine(_agent_cfg)
     if _selected_engine is not None:
         agent.context_compressor = _selected_engine
         # External engines own compaction policy — the host threshold (and its Codex
@@ -2206,7 +2212,7 @@ def init_agent(
     _config_context_length, _custom_providers, _effective_context_length, _model_cfg = _resolve_context_length(
         agent, _agent_cfg, base_url
     )
-    _build_context_engine(agent, _agent_cfg, cs, _custom_providers, _effective_context_length, session_db,
+    _build_context_engine(agent, _agent_cfg, cs, _custom_providers, _effective_context_length, agent._session_db,
                           persistence=persistence)
     _configure_ollama_num_ctx(agent, _model_cfg, _config_context_length)
     _enforce_minimum_context(agent)
