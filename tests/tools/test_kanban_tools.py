@@ -1483,3 +1483,22 @@ class TestDefaultTaskId:
         assert kt._default_task_id("") == worker_env
         assert kt._default_task_id("   ") == worker_env
         assert kt._default_task_id(None) == worker_env
+
+
+@pytest.mark.parametrize(("configured", "expected"), [
+    ("wake", "wake"),            # the topic is woken and decides what the user sees
+    ("notify+wake", "notify+wake"),
+    ("loud", "notify+wake"),     # an unknown value keeps the default
+    (None, "notify+wake"),
+])
+def test_auto_subscription_uses_the_configured_delivery_mode(monkeypatch, worker_env, configured, expected):
+    from tools import kanban_tools as kt
+    kanban_cfg = {} if configured is None else {"auto_subscribe_delivery_mode": configured}
+    monkeypatch.setattr(kt, "load_config", lambda: {"kanban": kanban_cfg})
+    monkeypatch.setenv("HERMES_SESSION_PLATFORM", "telegram")
+    monkeypatch.setenv("HERMES_SESSION_CHAT_ID", "chat-42")
+    monkeypatch.setenv("HERMES_SESSION_THREAD_ID", "thread-7")
+    d = json.loads(kt._handle_create({"title": "quiet card", "assignee": "peer"}))
+    assert d["subscribed"] is True, d
+    [sub] = _sub_index(_list_subs_for_task(d["task_id"]))
+    assert sub["delivery_mode"] == expected

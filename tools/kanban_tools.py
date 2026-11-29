@@ -1245,6 +1245,18 @@ def _resolve_notify_target() -> Optional[dict[str, Any]]:
         delivery_metadata=delivery_metadata or None)
 
 
+def _auto_subscribe_delivery_mode() -> str:
+    """``kanban.auto_subscribe_delivery_mode`` for a card an agent creates from a gateway session:
+    ``notify+wake`` (default: post the status line and wake the topic), ``wake`` (wake the topic
+    only, so it decides what the user sees) or ``notify``. An unknown value keeps the default."""
+    from hermes_cli import kanban_db_notify as _kbn
+    try:
+        mode = cfg_get(load_config(), "kanban", "auto_subscribe_delivery_mode", default="notify+wake")
+    except Exception:
+        mode = "notify+wake"
+    return mode if mode in _kbn._NOTIFY_DELIVERY_MODES else "notify+wake"
+
+
 def _maybe_auto_subscribe(conn: Any, task_id: str) -> bool:
     """Subscribe the calling session to completion/block events; True iff a row was
     written (surfaced as ``subscribed`` so an orchestrator can fall back to explicit
@@ -1267,6 +1279,8 @@ def _maybe_auto_subscribe(conn: Any, task_id: str) -> bool:
                and (sub["thread_id"] or "") == (target["thread_id"] or "")
                for sub in _kbn.list_notify_subs(conn, task_id)):
             return True
+        if target.get("delivery_mode"):
+            target = {**target, "delivery_mode": _auto_subscribe_delivery_mode()}
         _kbn.add_notify_sub(conn, task_id=task_id, **target)
         return True
     except Exception as _exc:
