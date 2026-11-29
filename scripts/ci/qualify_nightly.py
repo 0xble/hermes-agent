@@ -93,7 +93,7 @@ def judge_artifact(directory: Path, registry: dict[str, dict], today: dt.date) -
     job = read_json(directory / 'job.json')
     if not isinstance(job, dict):
         return False, [f'RED {name}: job.json missing or unreadable']
-    post = job.get('post', [])
+    post = job.get('post')
     if not isinstance(post, list) or any(outcome not in PASSING_STEP_OUTCOMES for outcome in post):
         return False, [f'RED {name}: a step after ./bin/ci did not pass: {post!r}']
     if job.get('ci') == 'success':

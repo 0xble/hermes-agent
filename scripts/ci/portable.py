@@ -859,9 +859,18 @@ def taint_outcomes(reason: str) -> None:
                                 sort_keys=True) + '\n')
 
 
+def well_formed_outcome(record: dict | None) -> bool:
+    """A record carries every field the test runner writes, with its type."""
+    if not isinstance(record, dict) or set(record) != {'rc', 'failed_ids', 'unattributed', 'no_tests'}:
+        return False
+    return (type(record['rc']) is int and type(record['no_tests']) is bool
+            and all(isinstance(record[key], list) and all(isinstance(item, str) for item in record[key])
+                    for key in ('failed_ids', 'unattributed')))
+
+
 def clean_test_failure(records: list[dict | None]) -> bool:
     """True when a failed step's records explain it entirely as named pytest failures."""
-    if not records or any(record is None for record in records):
+    if not records or not all(well_formed_outcome(record) for record in records):
         return False
     failing = [record for record in records if record.get('rc') != 0]
     return (any(record.get('rc') == 1 for record in failing)

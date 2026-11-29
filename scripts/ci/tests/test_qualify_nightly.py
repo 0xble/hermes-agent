@@ -106,6 +106,13 @@ class QualifyNightlyTests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertTrue(any("'rust'" in line for line in lines), lines)
 
+    def test_job_record_without_post_is_red(self):
+        directory = self.artifact('linux', steps=[{'name': 'python-shard', 'clean': True, 'failed_ids': [FLAKE]}])
+        (directory / 'job.json').write_text(json.dumps({'ci': 'failure'}), encoding='utf-8')
+        ok, lines = self.qualify(needs(linux='failure'))
+        self.assertFalse(ok)
+        self.assertTrue(any('after ./bin/ci did not pass: None' in line for line in lines), lines)
+
     def test_missing_artifact_is_red(self):
         self.green_shards('python-shard-1')
         ok, lines = self.qualify(needs(**{'python-shard': 'failure'}))

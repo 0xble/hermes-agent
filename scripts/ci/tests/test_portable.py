@@ -334,6 +334,16 @@ class PortableGateTests(unittest.TestCase):
         self.assertFalse(ci.clean_test_failure([flake, None]))
         self.assertFalse(ci.clean_test_failure([{**flake, 'no_tests': True}]))
         self.assertFalse(ci.clean_test_failure([{'rc': 0, 'failed_ids': [], 'unattributed': [], 'no_tests': False}]))
+        for malformed in ({'rc': 1, 'failed_ids': ['tests/a.py::t']},
+                          {**flake, 'extra': 1},
+                          {**flake, 'rc': True},
+                          {**flake, 'rc': '1'},
+                          {**flake, 'no_tests': 0},
+                          {**flake, 'failed_ids': 'tests/a.py::t'},
+                          {**flake, 'failed_ids': [1]},
+                          {**flake, 'unattributed': None}):
+            with self.subTest(record=malformed):
+                self.assertFalse(ci.clean_test_failure([malformed]))
 
     def test_clean_environment_blocks_credentials_personal_plugins_and_partial_selection(self):
         with tempfile.TemporaryDirectory() as directory:
