@@ -77,12 +77,15 @@ def test_worker_lineage_and_settlement(tmp_path, mode, invariant):
                                        timeout=30, interval=.02, what='failed worker admission unknown')
                 assert peer.requests == []
                 # Settlement follows enqueueing the warning, not the QueueListener's file flush.
+                # A worker that fails its own initialization reports managed_worker_exception: it is
+                # the card's failure, not the managed channel's loss (managed_worker_failed).
                 await async_wait_until(
-                    lambda: 'Managed worker lost: managed_worker_failed' in
+                    lambda: 'Managed worker lost: managed_worker_exception' in
                     (home / 'logs/errors.log').read_text(),
                     what='managed worker loss logged')
                 errors = (home / 'logs/errors.log').read_text()
-                assert 'Managed worker lost: managed_worker_failed' in errors
+                assert 'Managed worker lost: managed_worker_exception' in errors
+                assert 'Managed worker lost: managed_worker_failed' not in errors
                 assert 'invalid_worker_frame' not in errors
                 return
             snap = await settled(ws, sid, 'before')
