@@ -9495,8 +9495,22 @@
       "failed": 3,
       "fuzzed": 0,
       "bucket": "3-5 failed",
-      "status": "partial-rejects",
-      "test": false
+      "status": "resolved",
+      "test": false,
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Persisted the delegation id as a fallback unit id when no explicit async unit id exists."
+        },
+        {
+          "type": "ported",
+          "note": "Moved recovery planning to a read-only ledger probe before git pin checks."
+        },
+        {
+          "type": "ported",
+          "note": "Added read-only persistence access with writer fallback when the reader cannot open or query."
+        }
+      ]
     },
     {
       "path": "tools/environments/base.py",
