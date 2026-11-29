@@ -2143,8 +2143,34 @@
       "failed": 6,
       "fuzzed": 0,
       "bucket": ">5 failed",
-      "status": "partial-rejects",
-      "test": false
+      "status": "resolved",
+      "test": false,
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported async live worker identity claim and verification off the owner loop, serving fences, canonical cron registration, and runtime worker operations onto the current hermes_state_runtime APIs."
+        },
+        {
+          "type": "ported",
+          "note": "Ported async live worker identity claim and verification off the owner loop, serving fences, canonical cron registration, and runtime worker operations onto the current hermes_state_runtime APIs."
+        },
+        {
+          "type": "ported",
+          "note": "Ported async live worker identity claim and verification off the owner loop, serving fences, canonical cron registration, and runtime worker operations onto the current hermes_state_runtime APIs."
+        },
+        {
+          "type": "ported",
+          "note": "Ported async live worker identity claim and verification off the owner loop, serving fences, canonical cron registration, and runtime worker operations onto the current hermes_state_runtime APIs."
+        },
+        {
+          "type": "ported",
+          "note": "Ported async live worker identity claim and verification off the owner loop, serving fences, canonical cron registration, and runtime worker operations onto the current hermes_state_runtime APIs."
+        },
+        {
+          "type": "ported",
+          "note": "Ported async live worker identity claim and verification off the owner loop, serving fences, canonical cron registration, and runtime worker operations onto the current hermes_state_runtime APIs."
+        }
+      ]
     },
     {
       "path": "gateway/session_worker_reservation.py",
