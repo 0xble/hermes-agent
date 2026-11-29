@@ -24,6 +24,18 @@ class DetachedHandshakeTimeout(TimeoutError):
     """The gateway handshake budget was exhausted before cron work started."""
 
 
+_OWNER_LIFECYCLE = ('owner_unavailable', 'gateway_unavailable', 'storage_unavailable', 'stale_epoch')
+
+
+def _terminal_refusal(exc):
+    """A returned authorization or assignment refusal ends the detached run. Owner absence, a
+    lost owner link and the released epoch are lifecycle events it retries and re-adopts through."""
+    from agent.runtime_session_store import WorkerOwnerLinkLost, WorkerPersistenceError
+    if not isinstance(exc, WorkerPersistenceError) or isinstance(exc, WorkerOwnerLinkLost):
+        return False
+    return str(exc) not in _OWNER_LIFECYCLE
+
+
 def detached_assignment(job_id, execution_id):
     from cron.executions import get_execution
     row = get_execution(execution_id) if execution_id else None
@@ -273,8 +285,7 @@ def _attach_worker(rpc, scope):
             operation = 'adopt'
             return rpc('worker.adopt', **scope)
         except (WorkerPersistenceError, GatewayOwnerRestartError, ConnectionClosed, OSError) as exc:
-            if isinstance(exc, WorkerPersistenceError) and str(exc) not in (
-                    'owner_unavailable', 'gateway_unavailable', 'storage_unavailable', 'stale_epoch'):
+            if _terminal_refusal(exc):
                 raise
             if attempt == 3:
                 phase = timeout_phase(exc, operation)
@@ -337,8 +348,7 @@ def run_detached(job, receipt, state, record, save, *, execution_id, extra_promp
                 # WorkerRPC never blindly resends an ambiguous send. After
                 # authenticated adoption, this wrapper replays the identical
                 # journal entry, deduplicated by the owner's stored receipt.
-                if isinstance(exc, WorkerPersistenceError) and str(exc) not in (
-                        'owner_unavailable', 'gateway_unavailable', 'storage_unavailable', 'stale_epoch'):
+                if _terminal_refusal(exc):
                     raise
                 try:
                     # The callback is shared by child stores: authenticate the execution
@@ -346,8 +356,7 @@ def run_detached(job, receipt, state, record, save, *, execution_id, extra_promp
                     current = {k: params[k] for k in scope if k != 'epoch'}
                     next_owner = rpc('worker.adopt', **current)
                 except (WorkerPersistenceError, GatewayOwnerRestartError, ConnectionClosed, OSError, TimeoutError) as adoption:
-                    if isinstance(adoption, WorkerPersistenceError) and str(adoption) not in (
-                            'owner_unavailable', 'gateway_unavailable', 'storage_unavailable', 'stale_epoch'):
+                    if _terminal_refusal(adoption):
                         raise
                     time.sleep(.1)
                     continue
