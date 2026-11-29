@@ -6,6 +6,15 @@ method_ctx.bind_module), so they reference server.py globals bare.
 
 from __future__ import annotations
 
+if False:
+    from .server import (
+        SessionNotOwned,
+        _deferred_build_agent_kwargs,
+        _persistence_for,
+        _resolve_agent_model_runtime,
+        _send_claimed_compute_host_control,
+    )
+
 import contextlib
 
 from .method_ctx import HandlerRegistry, bind_module

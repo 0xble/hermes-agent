@@ -1,3 +1,8 @@
+
+if False:
+    from .server import (
+        _persistence_for,
+    )
 import threading
 from pathlib import Path
 

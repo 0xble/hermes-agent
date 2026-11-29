@@ -7,6 +7,22 @@ knobs _SESSION_TTL_S, _REAPER_SCAN_S, _EXIT_FLUSH_BUDGET_S and _INCREMENTAL_FLUS
 
 from __future__ import annotations
 
+if False:
+    from .server import (
+        CompressionBusy,
+        CompressionLockHeld,
+        SessionNotOwned,
+        _compress_session_history,
+        _manual_compress_turn,
+        _persistence_for,
+        _release_active_session_slot,
+        _release_gateway_wake_owner,
+        _session_holds_transcript_claim,
+        _session_owns_pending_process_notification,
+        _session_uses_compute_host,
+        _sync_session_key_after_compress,
+    )
+
 import concurrent.futures
 import contextlib
 import queue

@@ -4,6 +4,16 @@ server.py's globals at install time (method_ctx.bind_module), so they use them b
 
 from __future__ import annotations
 
+if False:
+    from .server import (
+        SessionNotOwned,
+        _history_to_messages,
+        _hold_transcript_claim,
+        _session_profile_runtime_scope,
+        _str_param,
+        queue,
+    )
+
 import contextlib
 import threading
 

@@ -8,6 +8,13 @@ the launch store is its own handle and a dedicated store gets a reference of its
 
 from __future__ import annotations
 
+if False:
+    from .server import (
+        Path,
+        _db,
+        _get_db,
+    )
+
 import contextlib
 
 from .method_ctx import bind_module

@@ -4,6 +4,13 @@ globals at install time (method_ctx.bind_module), so they reference server.py gl
 
 from __future__ import annotations
 
+if False:
+    from .server import (
+        _is_handle,
+        _persistence_beside,
+        _release_persistence,
+    )
+
 import json
 
 import contextlib

@@ -7,6 +7,11 @@ change, through the same single writer the wizard uses.
 Bodies are rebound onto server.py's globals (method_ctx.bind_module) and reference them bare.
 """
 
+
+if False:
+    from .server import (
+        _write_config_changes,
+    )
 import logging
 
 from .method_ctx import HandlerRegistry, bind_module

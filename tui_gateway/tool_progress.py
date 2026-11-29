@@ -3,6 +3,12 @@ projection. Bodies are rebound onto server.py's globals (method_ctx.bind_module)
 
 from __future__ import annotations
 
+if False:
+    from .server import (
+        _publish_session_control_snapshot,
+        _publish_session_frame,
+    )
+
 import json
 import logging
 

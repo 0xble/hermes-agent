@@ -299,8 +299,10 @@ class PeerRunsHTTPClient:
         self, path: str, *, method: str = "GET", body: Mapping[str, Any] | None = None,
         headers: Mapping[str, str] | None = None, room_grant: str | None = None) -> dict[str, Any]:
         from hermes_cli.urllib_security import open_credentialed_url
+        open_url = open_credentialed_url
         if self.total_deadline:
-            from tui_gateway.hosted_room_peer_deadline import open_peer_url as open_credentialed_url
+            from tui_gateway.hosted_room_peer_deadline import open_peer_url
+            open_url = open_peer_url
         deadline, ambiguous = time.monotonic() + self.timeout_seconds, method == "POST"
         request = urllib.request.Request(
             f"{self.base_url}{path}", method=method,
@@ -311,7 +313,7 @@ class PeerRunsHTTPClient:
                 "Content-Type": "application/json", "User-Agent": "Hermes-RoomLink/1.0",
                 **(headers or {})})
         try:
-            with open_credentialed_url(request, timeout=self.timeout_seconds) as response:
+            with open_url(request, timeout=self.timeout_seconds) as response:
                 raw = _read_body(
                     response, max_bytes=MAX_PEER_RESPONSE_BYTES, deadline=deadline, kind="",
                     ambiguous=ambiguous)

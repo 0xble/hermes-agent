@@ -4,6 +4,14 @@ are rebound onto server.py's globals (method_ctx.bind_module) and reference them
 Keys match exactly except ``details_mode.<section>`` (prefix) and ``_DISPLAY_TOGGLE_KEYS``.
 """
 
+
+if False:
+    from .server import (
+        _config_model_target,
+        _persistence_for,
+        _write_config_changes,
+        _write_config_keys,
+    )
 import os
 import time
 

@@ -4,6 +4,13 @@ time (method_ctx.bind_module), so they reference server.py globals bare."""
 
 from __future__ import annotations
 
+if False:
+    from .server import (
+        _load_fallback_model,
+        _persistence_for,
+        _transcript_claim,
+    )
+
 import contextlib
 import copy
 import time

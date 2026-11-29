@@ -4,6 +4,11 @@ onto server.py's globals (method_ctx.bind_module) and reference them bare."""
 
 from __future__ import annotations
 
+if False:
+    from .server import (
+        _require_transcript_owner,
+    )
+
 import contextlib
 
 from utils import is_truthy_value

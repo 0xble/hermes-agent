@@ -4,6 +4,12 @@ busy-submit handling. Bodies are rebound onto server.py's globals at install tim
 
 from __future__ import annotations
 
+if False:
+    from .server import (
+        _notif_release_claim,
+        _persistence_for,
+    )
+
 import contextlib
 import os
 

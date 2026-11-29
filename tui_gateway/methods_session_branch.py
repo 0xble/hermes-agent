@@ -5,6 +5,13 @@ the bodies close over server.py globals through ``method_ctx.bind_module`` exact
 publication still runs from the parent's ``register()``.
 """
 
+
+if False:
+    from .server import (
+        _persistence_beside,
+        _persistence_for,
+        _release_persistence,
+    )
 from .method_ctx import HandlerRegistry, bind_module
 
 _registry = HandlerRegistry()

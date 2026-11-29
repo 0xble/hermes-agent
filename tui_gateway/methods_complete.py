@@ -4,6 +4,12 @@ Rebound onto server.py's globals at install time (``method_ctx.bind_module``), s
 bodies reference server globals bare (``_ok``, ``_err``, ``_sessions``, ...).
 """
 
+
+if False:
+    from .server import (
+        Path,
+        _is_remote_launch_cwd,
+    )
 from .method_ctx import HandlerRegistry, bind_module
 
 _registry = HandlerRegistry()

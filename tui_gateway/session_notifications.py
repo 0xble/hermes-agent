@@ -4,6 +4,16 @@ desktop UI wiring, HUD surface note. Bodies are rebound onto server.py's globals
 
 from __future__ import annotations
 
+if False:
+    from .server import (
+        _persistence_for,
+        _publish_session_control_snapshot,
+        _session_has_live_transport,
+        _session_transport_contains,
+        _stdio_is_rpc_channel,
+        _stdio_transport,
+    )
+
 import contextlib
 
 from .method_ctx import bind_module

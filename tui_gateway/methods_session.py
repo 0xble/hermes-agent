@@ -4,6 +4,26 @@ Bodies are rebound onto server.py's globals at install time (method_ctx.py), so 
 helpers (``_sessions``, ``_ok``, ``_err``, ...) bare; module-level helpers are published onto
 server.py the same way (tests monkeypatching ``server.X`` still intercept)."""
 
+
+if False:
+    from .server import (
+        SessionNotOwned,
+        _billing_pick,
+        _compress_via_compute_host,
+        _delete_unfinished_chat,
+        _display_count_field,
+        _new_session_publisher,
+        _persistence_beside,
+        _persistence_for,
+        _profile_session_db,
+        _release_db,
+        _release_persistence,
+        _seed_branch_row,
+        _seed_row,
+        _session_not_owned_err,
+        _tools_mod,
+        _usage_nous_fields,
+    )
 import contextlib
 
 from .method_ctx import HandlerRegistry, bind_module

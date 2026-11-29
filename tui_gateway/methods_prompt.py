@@ -4,6 +4,17 @@ Bodies are rebound onto server.py's globals at install time (see
 method_ctx.bind_module), so they reference server.py globals bare.
 """
 
+
+if False:
+    from .server import (
+        SessionNotOwned,
+        _end_session_voice_chat,
+        _new_message,
+        _persistence_for,
+        _require_transcript_owner,
+        _session_voice_enabled,
+        _store_error_text,
+    )
 import contextlib
 import time
 

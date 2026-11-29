@@ -4,6 +4,12 @@ server.py's globals (method_ctx.bind_module) and use them bare; module-level nam
 onto server.py, so they must not collide with its globals.
 """
 
+
+if False:
+    from .server import (
+        _launch_home,
+        _persistence_for,
+    )
 import contextlib
 import logging
 

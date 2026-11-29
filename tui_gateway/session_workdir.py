@@ -5,6 +5,12 @@ install time (method_ctx.bind_module), so they reference server.py globals bare.
 
 from __future__ import annotations
 
+if False:
+    from .server import (
+        _persistence_for,
+        _require_transcript_owner,
+    )
+
 import contextlib
 from typing import Any
 

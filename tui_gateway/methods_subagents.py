@@ -4,6 +4,15 @@ Async projection adapted from JoaoMarcos44's PR #70899; controls reuse the
 existing subagent.steer RPC rather than introducing a second steering runtime.
 """
 
+
+if False:
+    from .server import (
+        Path,
+        _hermes_home,
+        _profile_db,
+        _profile_home,
+        _served_profile_homes,
+    )
 from .method_ctx import HandlerRegistry, bind_module
 
 _registry = HandlerRegistry()

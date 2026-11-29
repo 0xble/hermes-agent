@@ -4,6 +4,15 @@ rebound onto server.py's globals at install time (method_ctx.bind_module)."""
 
 from __future__ import annotations
 
+if False:
+    from .server import (
+        _event_frame,
+        _live_transports,
+        _live_transports_lock,
+        reset_hermes_home_override,
+        set_hermes_home_override,
+    )
+
 import itertools
 from pathlib import Path
 

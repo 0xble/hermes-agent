@@ -5,6 +5,16 @@ bodies reference server globals bare (``_ok``, ``_err``, ``_sessions``, ...).
 Helper names must not collide with server.py's own (``_cmd_`` / ``_toolset_`` / ``_mcp_`` prefixes).
 """
 
+
+if False:
+    from .server import (
+        SessionNotOwned,
+        _dispatch_plugin_in_profile_scope,
+        _persistence_for,
+        _plugin_tool_ownership,
+        _session_not_owned_err,
+        _transcript_claim,
+    )
 from tui_gateway.methods_tools_plugin_settings import (
     _plugins_onboarding, _plugins_presence, _plugins_settings
 )

@@ -4,6 +4,22 @@ Bodies are rebound onto server.py's globals at install time (``method_ctx.bind_m
 helpers bare; the parent's ``register()`` installs this module.
 """
 
+
+if False:
+    from .server import (
+        _branch_title,
+        _current_profile_name,
+        _ensure_session_db_row,
+        _is_remote_launch_cwd,
+        _new_message,
+        _persist_branch_seed,
+        _persistence_for,
+        _session_auth_user_id,
+        _session_db,
+        _session_default_route,
+        logger,
+        profile_name_for_home,
+    )
 import contextlib
 
 from .method_ctx import bind_module

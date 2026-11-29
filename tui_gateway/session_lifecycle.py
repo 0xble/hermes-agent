@@ -5,6 +5,13 @@ globals at install time (method_ctx.bind_module), so they reference server.py gl
 
 from __future__ import annotations
 
+if False:
+    from .server import (
+        FanoutTransport,
+        _persistence_for,
+        _session_owns_pending_process_notification,
+    )
+
 import logging
 import time
 
