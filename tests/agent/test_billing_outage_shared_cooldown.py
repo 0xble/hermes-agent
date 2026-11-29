@@ -236,3 +236,11 @@ def test_billing_fallback_episode_gets_bounded_primary_recheck():
     agent = SimpleNamespace()
     begin_uncooled_episode(agent, FailoverReason.billing)
     assert agent._uncooled_recheck_at is not None and agent._uncooled_recheck_delay > 0
+
+    from agent.fallback_route_recovery_uncooled import settle_uncooled_recheck, uncooled_recheck_due
+
+    assert uncooled_recheck_due(agent) is False
+    agent._uncooled_recheck_at = 0.0
+    assert uncooled_recheck_due(agent) is True
+    settle_uncooled_recheck(agent, restored=False)
+    assert uncooled_recheck_due(agent) is False

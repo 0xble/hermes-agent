@@ -52,6 +52,9 @@ def test_first_class_credential_switch_notifies_without_model_cooldown(agent):
     assert agent._provider_fallback_silent_retry is False
     assert agent._shared_primary_cooldown_record is None
     assert agent._provider_fallback_active is True
+    # The production caller scheduled the bounded primary re-check, since no cooldown deadline exists.
+    assert agent._fallback_episode_cooled is False
+    assert agent._uncooled_recheck_at is not None
 
 
 def _restore(agent):
