@@ -112,6 +112,8 @@ def _webapp_unavailable_reason(exc: BaseException, *, host: str, port: int, run_
 
 
 async def start_gateway_runtime_api(runner, *, address_wait: float = WEBAPP_ADDRESS_WAIT_SECONDS):
+    if not hasattr(runner, "session_runtime_descriptor"):
+        return
     from gateway import run_api, run_runtime
     from gateway.run_common import startup_should_abort
     from gateway.webapp_listener import (
@@ -167,5 +169,9 @@ async def start_gateway_runtime_api(runner, *, address_wait: float = WEBAPP_ADDR
             if own := bind_origin(host, port):  # a specific address: the one a browser opens
                 runner.webapp_status["address"] = own
     runner.session_runtime_descriptor['api_origin'] = runner.session_api.api_origin
+    if getattr(runner, "_client_owned", False):
+        return
+    from gateway.session_authority import UNCLAIMED_EPOCH
     for authority in run_runtime._authorities(runner):
-        await run_runtime._recover_profile_bot_mailbox(runner, authority)
+        if getattr(authority, 'epoch', None) != UNCLAIMED_EPOCH:  # a standby recovers it at promotion
+            await run_runtime._recover_profile_bot_mailbox(runner, authority)

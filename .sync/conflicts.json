@@ -1353,8 +1353,38 @@
       "failed": 7,
       "fuzzed": 0,
       "bucket": ">5 failed",
-      "status": "partial-rejects",
-      "test": false
+      "status": "resolved",
+      "test": false,
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported profile DB/claim initialization, system stop source and runtime errors, listener compatibility and standby recovery, threaded mailbox recovery, and bounded async ACP cleanup onto current gateway APIs."
+        },
+        {
+          "type": "ported",
+          "note": "Ported profile DB/claim initialization, system stop source and runtime errors, listener compatibility and standby recovery, threaded mailbox recovery, and bounded async ACP cleanup onto current gateway APIs."
+        },
+        {
+          "type": "ported",
+          "note": "Ported profile DB/claim initialization, system stop source and runtime errors, listener compatibility and standby recovery, threaded mailbox recovery, and bounded async ACP cleanup onto current gateway APIs."
+        },
+        {
+          "type": "ported",
+          "note": "Ported profile DB/claim initialization, system stop source and runtime errors, listener compatibility and standby recovery, threaded mailbox recovery, and bounded async ACP cleanup onto current gateway APIs."
+        },
+        {
+          "type": "ported",
+          "note": "Ported profile DB/claim initialization, system stop source and runtime errors, listener compatibility and standby recovery, threaded mailbox recovery, and bounded async ACP cleanup onto current gateway APIs."
+        },
+        {
+          "type": "ported",
+          "note": "Ported profile DB/claim initialization, system stop source and runtime errors, listener compatibility and standby recovery, threaded mailbox recovery, and bounded async ACP cleanup onto current gateway APIs."
+        },
+        {
+          "type": "ported",
+          "note": "Ported profile DB/claim initialization, system stop source and runtime errors, listener compatibility and standby recovery, threaded mailbox recovery, and bounded async ACP cleanup onto current gateway APIs."
+        }
+      ]
     },
     {
       "path": "gateway/run_startup.py",
@@ -6306,8 +6336,38 @@
       "failed": 7,
       "fuzzed": 0,
       "bucket": ">5 failed",
-      "status": "partial-rejects",
-      "test": true
+      "status": "resolved",
+      "test": true,
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported owned epoch helper, profile identity, and post-compaction Hermes-home observation onto current SessionAuthority(db=...) fixtures."
+        },
+        {
+          "type": "ported",
+          "note": "Ported owned epoch helper, profile identity, and post-compaction Hermes-home observation onto current SessionAuthority(db=...) fixtures."
+        },
+        {
+          "type": "ported",
+          "note": "Ported owned epoch helper, profile identity, and post-compaction Hermes-home observation onto current SessionAuthority(db=...) fixtures."
+        },
+        {
+          "type": "ported",
+          "note": "Ported owned epoch helper, profile identity, and post-compaction Hermes-home observation onto current SessionAuthority(db=...) fixtures."
+        },
+        {
+          "type": "ported",
+          "note": "Ported owned epoch helper, profile identity, and post-compaction Hermes-home observation onto current SessionAuthority(db=...) fixtures."
+        },
+        {
+          "type": "ported",
+          "note": "Ported owned epoch helper, profile identity, and post-compaction Hermes-home observation onto current SessionAuthority(db=...) fixtures."
+        },
+        {
+          "type": "ported",
+          "note": "Ported owned epoch helper, profile identity, and post-compaction Hermes-home observation onto current SessionAuthority(db=...) fixtures."
+        }
+      ]
     },
     {
       "path": "tests/gateway/test_session_mutation_coordinator.py",

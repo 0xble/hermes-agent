@@ -43,30 +43,19 @@ async def _build_profile_authority(runner, name, home, *, register, claim=True):
     instance_id = runner.session_runtime_descriptor['instance_id']
     # Each home's store resolves through the runner's scope-following handle cache, exactly
     # the handle every later scoped read of that profile uses (one writer per state.db).
-    persistence = await asyncio.to_thread(open_profile_store, runner, home)
+    db = await asyncio.to_thread(open_profile_store, runner, home)
     with _profile_runtime_scope(home, hydrate_secrets=False):
-        if persistence is None:
+        if db is None:
             raise RuntimeError(_store_open_failure(runner, home))
-        from persistence_assembly import open_persistence, store_location
-        location = store_location(persistence.scope)
-        owner = (persistence.scope.profile_dir if location is None
-                 else (await asyncio.to_thread(Path(location).resolve)).parent)
-        if owner != home:
+        if (await asyncio.to_thread(Path(db.db_path).resolve)).parent != home:
             raise RuntimeError(f'session authority database does not belong to the reserved profile {home}')
         registry.add(home, None, name=name)
-        # The authority reads and writes through its own reference on its store, held until it retires: the stop
-        # closes the runner's handles while startup recovery may still read through the authority, and the store
-        # must answer it then.
-        reference = open_persistence(persistence.scope)
         try:
             authority = await initialize_session_authority(
-                runner, profile_id=str(home), instance_id=instance_id, persistence=reference,
-                register=register)
+                runner, profile_id=str(home), instance_id=instance_id, db=db, register=register, claim=claim)
         except BaseException:
-            reference.close()
             registry.remove(home)
             raise
-        authority.store_reference = reference
     registry.replace(home, authority)
     return authority
 
@@ -382,7 +371,7 @@ def stop_authority_turns(authority, *, in_process=False, reason=None):
     ``reason`` (a gateway restart/shutdown) is recorded on each worker it signals, so the turn settles
     with that cause; a worker already stopped (the user's Stop came first) keeps none. A worker
     still being spawned gets the same Stop and cause through latches (``_stop_spawning_managed``)."""
-    from persistence.core.errors import AuthorityRefusal
+    from hermes_state_runtime import RuntimeStoreError
     signalled = 0
     workers = getattr(authority, '_managed_workers', {})
     for worker in list(workers.values()):
@@ -390,8 +379,8 @@ def stop_authority_turns(authority, *, in_process=False, reason=None):
             continue
         worker.stop_cause = reason
         try:
-            worker.control({'type': 'stop'})
-        except AuthorityRefusal as exc:
+            worker.control({'type': 'stop', 'source': 'system'})
+        except RuntimeStoreError as exc:
             # A full control queue: control() latched worker.stop first, and the owner's read
             # loop escalates on that latch alone (terminate after STOP_ACK_SECONDS).
             logger.debug('managed Stop not queued (%s); the latch escalates it', exc.reason)
@@ -492,15 +481,12 @@ async def _retire_profile_authority(authority, timeout=None):
     authority.retired = True
     # No drain is left to answer an observer (a session_busy pause keeps API/webhook/Bot ones
     # waiting): release them all. Their rows stay queued for the next owner, so nothing is resent.
-    from persistence.core.errors import AuthorityRefusal
+    from hermes_state_runtime import RuntimeStoreError
     authority.native_waiters.clear()
     for waiter in authority.waiters.values():
         if not waiter.done():
-            waiter.set_exception(AuthorityRefusal('runtime_draining'))
+            waiter.set_exception(RuntimeStoreError('runtime_draining'))
     authority.waiters.clear()
-    reference, authority.store_reference = getattr(authority, 'store_reference', None), None
-    if reference is not None:
-        reference.close()
     return True
 
 
@@ -622,11 +608,7 @@ async def recover_bot_mailbox(authority):
     try:
         await recover_bot_deliveries(authority)
     except MailboxUnusable as exc:
-        from gateway.session_persistence import authority_persistence
-        from persistence_assembly import store_location
-        store = authority_persistence(authority)
-        logger.warning('Bot Chat recovery skipped for %s: %s',
-                       store_location(store.scope) if store is not None else authority.profile_id, exc)
+        logger.warning('Bot Chat recovery skipped for %s: %s', authority.db.db_path, exc)
 
 
 async def _recover_profile_bot_mailbox(runner, authority):
@@ -823,6 +805,12 @@ async def drain_gateway_runtime(runner):
             adapter.set_message_handler(None)
 
 
+async def start_gateway_runtime_api(runner, **kwargs):
+    """Compatibility entry point for callers that historically imported the listener here."""
+    from gateway.run_runtime_listener import start_gateway_runtime_api as start_listener
+    return await start_listener(runner, **kwargs)
+
+
 async def settle_gateway_runtime(runner, budget=None, reason=None):
     """Keep authority tasks alive until their last durable settlement write, within a bound.
 
@@ -858,16 +846,17 @@ async def settle_gateway_runtime(runner, budget=None, reason=None):
                            getattr(authority, 'profile_id', '?'))
     # Work settled above. ACP has no per-session destroy,
     # so the stop is the end of every ACP session nobody is viewing (#118216).
+    from gateway.session_acp_lifecycle import end_idle_acp_sessions
     for authority in _authorities(runner):
         try:
-            from gateway.session_acp_lifecycle import end_idle_acp_sessions
-            end_idle_acp_sessions(authority)
+            await end_idle_acp_sessions(authority, deadline)
+        except TimeoutError:
+            logger.warning('ACP shutdown cleanup for %s exceeded the settle budget',
+                           getattr(authority, 'profile_id', '?'))
         except Exception:
-            # Best-effort bookkeeping: a store that cannot answer, or a module that no longer imports
-            # (its tree replaced under this process), must not abort the stop sequence.
-            import logging
-            logging.getLogger(__name__).warning('ACP sessions of %s not ended at shutdown',
-                                                getattr(authority, 'profile_id', '?'), exc_info=True)
+            # Best-effort bookkeeping: a store that cannot answer must not abort the stop sequence.
+            logger.warning('ACP sessions of %s not ended at shutdown',
+                           getattr(authority, 'profile_id', '?'), exc_info=True)
     from gateway.run_api import stop_gateway_api
     store = getattr(runner, 'session_ticket_store', None)
     if store is not None:
