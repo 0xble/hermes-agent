@@ -1058,8 +1058,50 @@
       "failed": 10,
       "fuzzed": 0,
       "bucket": ">5 failed",
-      "status": "partial-rejects",
-      "test": false
+      "status": "resolved",
+      "test": false,
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported scheduler failure-copy, delivery, review, and interrupted-run integrations."
+        },
+        {
+          "type": "ported",
+          "note": "Ported bounded cron session-store acquisition via scheduler_session_store."
+        },
+        {
+          "type": "ported",
+          "note": "Ported cleanup timeout and guarded fallback behavior."
+        },
+        {
+          "type": "ported",
+          "note": "Ported prompt preparation via scheduler_prompt."
+        },
+        {
+          "type": "ported",
+          "note": "Ported run-job preflight and split-module integration."
+        },
+        {
+          "type": "ported",
+          "note": "Ported script-failure merge and final response wrapping."
+        },
+        {
+          "type": "ported",
+          "note": "Ported session finalization and detached-worker teardown handling."
+        },
+        {
+          "type": "ported",
+          "note": "Ported blocked-config and generic failure notices."
+        },
+        {
+          "type": "ported",
+          "note": "Ported delivery outcome recording."
+        },
+        {
+          "type": "ported",
+          "note": "Ported review suppression and interrupted-execution finalization."
+        }
+      ]
     },
     {
       "path": "cron/scheduler_delivery.py",

@@ -562,13 +562,15 @@ from cron.jobs import (
     _ensure_cron_dir, advance_next_runs, claim_dispatch, claim_job_for_fire, fire_claim_fence,
     clear_run_claim, get_due_jobs, heartbeat_fire_claim, heartbeat_run_claim, mark_job_run,
     save_job_output, self_removal_delivery_allowed, self_removal_delivery_scope, use_cron_store)
-from cron import store_health
+from cron import scheduler_failure_copy, store_health
 from cron.execution_identity import enter_cron_execution, exit_cron_execution
 from cron.executions import (
     FIRER_FINISHED_STATES, _TERMINAL_STATES, HANDOFF_ADOPTION_GRACE_SECONDS, create_execution, finish_execution,
     get_execution, mark_execution_handoff_pending, mark_execution_running,
-    recover_interrupted_executions, settle_unstarted_execution, terminalize_dead_owner)
+    record_delivery_outcome, recover_interrupted_executions, settle_unstarted_execution, terminalize_dead_owner)
 from cron.scheduler_liveness import ExecutionProgressStamper, _inactivity_watchdog_loop
+from cron.scheduler_review import enqueue_review, record_review_suppression
+from cron.scheduler_worker_failure import finish_interrupted_run
 from cron.scheduler_bookkeeping import _BoundedCronSessionDB, _classify_delivery_outcome
 from cron.cancellation import (CancelRequest, _CancelEventLike, _CombinedCancelEvent, cancel_reason,
                                clear_cancel, finish_lost_execution,
@@ -1719,7 +1721,6 @@ def _load_cron_job_config(job: dict, job_id: str, job_name: str) -> _CronJobConf
     from hermes_cli.config_backend import config_exists
     cfg: dict = {}
     try:
-        from hermes_cli.config_backend import config_exists
         from hermes_cli.config_effective import load_user_config_effective
         cfg_path = _get_hermes_home() / "config.yaml"
         if config_exists(cfg_path):
@@ -1947,79 +1948,6 @@ def _init_cron_mcp_tools(job_id: str) -> None:
         logger.warning("Job '%s': MCP initialization failed (non-fatal): %s", job_id, _mcp_exc)
 
 
-def _open_cron_session_db(job: dict):
-    """Bound store acquisition separately from the conversation watchdog.
-
-    Canonical runs open a handle on the owner's store and fail closed on acquisition
-    errors. Only the legacy non-owner helper path may return no session store.
-    """
-    # Initialize the SQLite session store so cron job messages are persisted and discoverable via
-    # session_search (same pattern as gateway/run.py) — only now, after every early-return path (wake-gate,
-    # prompt validation, drift skip) has passed, so a gated run never opens state.db just to abandon the
-    # handle (#96290). Bounded with its own timeout (separate from HERMES_CRON_TIMEOUT, which only watches
-    # the agent's run_conversation below): the eager open opens/migrates state.db synchronously and has
-    # no timeout of its own against a wedged sqlite3.connect (e.g. a stale flock left by a crashed sibling
-    # process). An unbounded hang here would wedge the job's worker thread, so the init is bounded and a
-    # timeout proceeds without a session store instead of blocking the run forever.
-    from gateway.session_cron import current_execution
-    owner = current_execution()
-    from agent.runtime_session_store import WorkerPersistenceError, is_worker_process
-    if owner is None and is_worker_process():
-        # Do not turn an unsupported worker assignment into the legacy None
-        # fallback: that would run billed inference without durable persistence.
-        raise WorkerPersistenceError('worker_cron_registration_required')
-    _session_db_timeout = _get_session_db_timeout()
-    try:
-        from persistence_assembly import open_persistence, profile_scope
-
-        def acquire_store():
-            if owner is None:
-                return open_persistence(profile_scope(), eager=True)
-            store = open_persistence(owner[0].persistence.scope, eager=True)
-            try:
-                # The owner's accepted-work record and this run's writes must land in one store generation: a
-                # handle opened after the file was replaced, or after the owner's store closed, holds another.
-                same = owner[0].persistence.serves_same_store(store)
-            except Exception:  # health: allow BLE001 -- a failing owner handle means its store is closed
-                same = False
-            if not same:
-                store.close()
-                raise RuntimeError('cron requires the canonical owner store')
-            return store
-
-        if _session_db_timeout <= 0:
-            return acquire_store()
-        _session_db_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-        # Copy the context so a profile run resolves ITS OWN home/state.db on the worker thread
-        # instead of the process-global default.
-        _session_db_context = contextvars.copy_context()
-        _session_db_future = _session_db_pool.submit(_session_db_context.run, acquire_store)
-        try:
-            return _session_db_future.result(timeout=_session_db_timeout)
-        except concurrent.futures.TimeoutError:
-            # The abandoned worker may still finish; close its late result or its SQLite FDs leak.
-            # The worker is abandoned (shutdown below doesn't wait for it). If the open later completes
-            # inside it, the future's result would be orphaned and its SQLite FDs (.db, WAL, SHM) leak until
-            # process exit. Register a done-callback that retrieves and closes any eventual late result
-            # (#72782).
-            from cron.scheduler_detached_worker import _close_late_session_db_result
-            _session_db_future.add_done_callback(_close_late_session_db_result)
-            raise
-        finally:
-            # Abandon a wedged connect() rather than blocking shutdown on it.
-            _session_db_pool.shutdown(wait=False)
-    except concurrent.futures.TimeoutError:
-        if owner is not None:
-            raise TimeoutError("Canonical cron session store acquisition timed out")
-        logger.error(
-            "Job '%s': SessionDB init did not return within %.0fs — proceeding "
-            "without a session store for this run instead of blocking it forever",
-            job.get("id", "?"), _session_db_timeout)
-    except Exception as e:
-        if owner is not None:
-            raise
-        logger.debug("Job '%s': SQLite session store not available: %s", job.get("id", "?"), e)
-    return None
 
 
 def _raise_inactivity_timeout(agent, job_name: str, limit_s: float) -> None:
@@ -2345,94 +2273,6 @@ def _run_doc_header(job: dict, title: str, job_id: str, prompt: str, *, prompt_s
 _RunResult = tuple[bool, str, str, Optional[str]]
 
 
-def _prepare_job_prompt(
-    job: dict, job_id: str, job_name: str, extra_prompt: Optional[str], cancel_event,
-) -> tuple[Optional[_RunResult], Optional[str]]:
-    """Run every pre-agent gate and build the prompt. Returns ``(early_result, prompt)``: an early
-    result short-circuits ``run_job`` (no_agent job, empty payload, monitor gate, wake gate,
-    injection block, empty prompt); otherwise ``prompt`` is set."""
-    # Fail closed on a corrupt config.yaml: defaults would let auto-detection bill a provider the
-    # user never chose. no_agent jobs are exempt. Escape hatch: HERMES_IGNORE_USER_CONFIG=1.
-    if not job.get("no_agent"):
-        from hermes_cli.config import InvalidUserConfigError, require_parseable_user_config
-
-        try:
-            require_parseable_user_config()
-        except InvalidUserConfigError as exc:
-            logger.error("Job '%s': refusing to run — %s", job_id, exc)
-            return (False, f"# Cron Job: {job_name}\n\nError: {exc}\n", "", str(exc)), None
-
-    # no_agent short-circuits BEFORE importing run_agent / opening the store.
-    if job.get("no_agent"):
-        return _run_no_agent_job(job, job_id, job_name, cancel_event), None
-
-    # Legacy / hand-edited job with nothing to run: pause it instead of waking the LLM every fire.
-    from cron.jobs import EMPTY_PAYLOAD_ERROR, job_payload_is_empty
-
-    if job_payload_is_empty(job):
-        return _block_and_pause_job(job_id, job_name, EMPTY_PAYLOAD_ERROR), None
-
-    _early, extra_prompt, monitor_context = _apply_monitor_gate(job, job_id, job_name, extra_prompt)
-    if _early is not None:
-        return _early, None
-
-    # Wake-gate: run the pre-check script BEFORE building the prompt; its result is passed into
-    # _build_job_prompt so the script runs only once.
-    # NOTE: the SQLite session store used to be initialized here, BEFORE the wake-gate and prompt-validation
-    # early returns below. Every gated run (``wakeAgent: false``, blocked prompt) opened state.db and
-    # returned without reaching the finally that closes it, relying on GC to release the handle. Init now
-    # happens inside the main try, right before the agent is constructed — after every early-return path
-    # (#96290).
-    prerun_script = None
-    script_path = job.get("script")
-    if script_path:
-        prerun_script = _run_job_script_with_claim_heartbeat(
-            job,
-            script_path,
-            workdir=_resolve_job_workdir(job, job_id),
-            cancel_event=cancel_event,
-        )
-        _ran_ok, _script_output = prerun_script
-        if _ran_ok and not _parse_wake_gate(_script_output):
-            logger.info("Job '%s' (ID: %s): wakeAgent=false, skipping agent run", job_name, job_id)
-            note_cron_skipped(job)
-            silent_doc = (
-                f"# Cron Job: {job_name}\n\n"
-                f"**Job ID:** {job_id}\n"
-                f"**Run Time:** {_hermes_now().strftime('%Y-%m-%d %H:%M:%S')}\n\n"
-                "Script gate returned `wakeAgent=false` — agent skipped.\n"
-            )
-            return (True, silent_doc, SILENT_MARKER, None), None
-
-    try:
-        prompt = _build_job_prompt(
-            job, prerun_script=prerun_script, extra_prompt=extra_prompt,
-            runtime_data_prompt=monitor_context,
-        )
-    except CronPromptInjectionBlocked as block_exc:
-        # Injection scanner tripped: refuse this tick and tell the operator WHY.
-        logger.warning(
-            "Job '%s' (ID: %s): blocked by prompt-injection scanner — %s", job_name, job_id, block_exc,
-        )
-        blocked_doc = (
-            f"# Cron Job: {job_name}\n\n"
-            f"**Job ID:** {job_id}\n"
-            f"**Run Time:** {_hermes_now().strftime('%Y-%m-%d %H:%M:%S')}\n"
-            f"**Status:** BLOCKED\n\n"
-            "The assembled prompt (job prompt, plus any skill content or run data) "
-            "tripped the cron injection scanner and the agent was NOT run.\n\n"
-            f"**Scanner result:** {block_exc}\n\n"
-            "Edit the job prompt, or audit the skill(s) attached to this job, for "
-            "the pattern named above or invisible-unicode markers. If the content is "
-            "legitimate and the match is a false positive, rephrase it to avoid the "
-            "threat pattern (`cron/prompt_scan.py`)."
-        )
-        return (False, blocked_doc, "", str(block_exc)), None
-    if prompt is None:
-        logger.info("Job '%s': script produced no output, skipping AI call.", job_name)
-        note_cron_skipped(job)
-        return (True, "", SILENT_MARKER, None), None
-    return None, prompt
 
 
 _CRON_DELIVERY_VARS = (
@@ -4770,8 +4610,6 @@ def _maybe_reap_dead_owners() -> None:
         return
     _last_dead_owner_reap_at[_reap_key] = _reap_now
     try:
-        from cron.executions import recover_interrupted_executions
-
         _reclaimed = recover_interrupted_executions()
         if _reclaimed:
             logger.warning(
