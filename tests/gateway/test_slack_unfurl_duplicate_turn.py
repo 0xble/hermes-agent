@@ -23,6 +23,7 @@ pin the behaviour at that seam.
 
 import asyncio
 import importlib
+import logging
 import sys
 import time
 from importlib.machinery import PathFinder
@@ -349,7 +350,7 @@ class TestColdCacheChanges:
     """
 
     @pytest.mark.parametrize("variant", list(_METADATA_VARIANTS))
-    def test_metadata_change_does_not_dispatch_a_user_turn(self, variant):
+    def test_metadata_change_does_not_dispatch_a_user_turn(self, variant, caplog):
         delivered = []
         adapter = _make_adapter(delivered)
         adapter._resolve_user_name = AsyncMock(return_value="richard")
@@ -361,10 +362,16 @@ class TestColdCacheChanges:
         if variant.startswith("no_previous"):
             event.pop("previous_message")
 
-        asyncio.run(adapter._handle_slack_message(event, _body()))
+        with caplog.at_level(logging.INFO, logger="plugins.platforms.slack.message_changes"):
+            asyncio.run(adapter._handle_slack_message(event, _body()))
 
         assert delivered == []
         assert ORIGINAL_TS not in adapter._processed_message_ts
+        assert any(
+            "Ignoring metadata-only message_changed" in record.getMessage()
+            and f"message_ts={ORIGINAL_TS}" in record.getMessage()
+            for record in caplog.records
+        )
 
     @pytest.mark.parametrize("variant", ["text", "files", "edited_without_previous"])
     def test_genuine_change_dispatches_once_on_a_fresh_adapter(self, variant):
@@ -386,4 +393,63 @@ class TestColdCacheChanges:
             await adapter._handle_slack_message(event, _body())
 
         asyncio.run(scenario())
+        assert len(delivered) == 1
+
+
+class TestOldThreadRootMetadataUpdate:
+    """Slack's reply-count refresh on a month-old DM thread root is not a new turn.
+
+    Shape follows the Events API ``message_changed`` payload for a root that gained a
+    reply: ``thread_ts == message.ts``, ``reply_count``/``latest_reply`` updated, the
+    envelope ``ts`` newer than the root, and a ``previous_message`` snapshot. The live
+    2026-10 redelivery carried a retained ``edited`` marker as well.
+    """
+
+    ROOT_TS = "1792890589.001579"
+    CHANGE_TS = "1793761953.381539"
+    DM = "D0CCRNV0XEC"
+
+    def _root_update(self, *, previous: bool):
+        root = {
+            "type": "message", "user": USER, "text": "old opener", "ts": self.ROOT_TS,
+            "thread_ts": self.ROOT_TS, "client_msg_id": "cmid-root",
+            "edited": {"user": USER, "ts": "1792890600.000000"},
+        }
+        event = {
+            "type": "message", "subtype": "message_changed", "channel": self.DM,
+            "channel_type": "im", "hidden": True, "team": TEAM, "ts": self.CHANGE_TS, "event_ts": self.CHANGE_TS,
+            "message": dict(root, reply_count=191, latest_reply=self.CHANGE_TS),
+        }
+        if previous:
+            event["previous_message"] = dict(root, reply_count=190)
+        return event
+
+    @pytest.mark.parametrize("previous", [True, False])
+    def test_old_root_metadata_update_is_rejected_with_a_logged_reason(self, previous, caplog):
+        delivered = []
+        adapter = _make_adapter(delivered)
+        adapter._resolve_user_name = AsyncMock(return_value="richard")
+
+        with caplog.at_level(logging.INFO, logger="plugins.platforms.slack.message_changes"):
+            asyncio.run(adapter._handle_slack_message(
+                self._root_update(previous=previous), {"team_id": TEAM, "event_id": "Ev0ROOT"}))
+
+        assert delivered == []
+        assert self.ROOT_TS not in adapter._processed_message_ts
+        messages = [record.getMessage() for record in caplog.records]
+        assert any(
+            "Ignoring metadata-only message_changed" in m and f"message_ts={self.ROOT_TS}" in m
+            for m in messages)
+        assert any("ingress:" in m and "subtype=message_changed" in m for m in messages)
+        assert not any("old opener" in m for m in messages)
+
+    def test_a_real_edit_of_the_same_root_still_dispatches(self):
+        delivered = []
+        adapter = _make_adapter(delivered)
+        adapter._resolve_user_name = AsyncMock(return_value="richard")
+        event = self._root_update(previous=True)
+        event["message"]["text"] = "old opener, corrected"
+
+        asyncio.run(adapter._handle_slack_message(event, {"team_id": TEAM, "event_id": "Ev0EDIT"}))
+
         assert len(delivered) == 1
