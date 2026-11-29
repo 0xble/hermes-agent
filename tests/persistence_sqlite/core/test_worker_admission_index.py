@@ -1,8 +1,12 @@
 """Worker-adoption candidate lookup stays bounded by non-terminal admissions."""
 
-from hermes_state import SessionDB
-import hermes_state_runtime as runtime
+from persistence.sqlite.authority._admission_store import get_session_admission
+from persistence.sqlite.authority._runtime import _linked_worker_admission
+from persistence.sqlite.conversation._store.sessions import create_session
+from persistence.sqlite.workers._executions import adopt_worker_execution, register_worker_execution
+from persistence_assembly import open_persistence, profile_scope
 from tests.fakes.runtime_owner import begin_runtime_epoch
+from tests.fixtures.storage_holder import raw_holder
 
 
 _INDEX_NAME = "idx_session_admissions_worker_adoption"
@@ -28,16 +32,17 @@ def _adoption_candidate_plan(db, *, generation, owner_epoch, session_id):
     """EXPLAIN the exact candidate SQL and parameters _linked_worker_admission executes."""
     with db._read_ctx() as conn:
         recorder = _RecordingConnection(conn)
-        runtime._linked_worker_admission(recorder, session_id, generation, owner_epoch, ("started", "unknown"))
+        _linked_worker_admission(recorder, session_id, generation, owner_epoch, ("started", "unknown"))
         sql, params = next(call for call in recorder.calls if "FROM session_admissions" in call[0])
         return [row["detail"] for row in conn.execute("EXPLAIN QUERY PLAN " + sql, params)]
 
 
 def test_worker_adoption_uses_partial_index_and_ignores_terminal_history(tmp_path):
-    db = SessionDB(db_path=tmp_path / "state.db")
+    store = open_persistence(profile_scope(home=tmp_path))
+    db = raw_holder(store)
     try:
-        db.create_session("target", source="test")
-        epoch = begin_runtime_epoch(db, instance_id="index-test")
+        create_session(db, "target", source="test")
+        epoch = begin_runtime_epoch(store, instance_id="index-test")
         generation = 7
         db._execute_write(
             lambda conn: conn.execute(
@@ -78,7 +83,7 @@ def test_worker_adoption_uses_partial_index_and_ignores_terminal_history(tmp_pat
                 rows,
             )
 
-        runtime.register_worker_execution(
+        register_worker_execution(
             db,
             epoch=epoch,
             execution_id="worker",
@@ -93,7 +98,7 @@ def test_worker_adoption_uses_partial_index_and_ignores_terminal_history(tmp_pat
         assert any(_INDEX_NAME in detail for detail in plan), plan
         assert not any("SCAN session_admissions" in detail for detail in plan), plan
 
-        adopted = runtime.adopt_worker_execution(
+        adopted = adopt_worker_execution(
             db,
             epoch=epoch,
             execution_id="worker",
@@ -102,9 +107,9 @@ def test_worker_adoption_uses_partial_index_and_ignores_terminal_history(tmp_pat
             adoption_secret="secret",
         )
         assert adopted["status"] == "running"
-        live = runtime.get_session_admission(db, admission_id="live-started")
-        other = runtime.get_session_admission(db, admission_id="other-unknown")
-        queued = runtime.get_session_admission(db, admission_id="queued")
+        live = get_session_admission(db, admission_id="live-started")
+        other = get_session_admission(db, admission_id="other-unknown")
+        queued = get_session_admission(db, admission_id="queued")
         assert live is not None and live["status"] == "started"
         assert other is not None and other["status"] == "unknown"
         assert queued is not None and queued["status"] == "queued"
@@ -114,4 +119,4 @@ def test_worker_adoption_uses_partial_index_and_ignores_terminal_history(tmp_pat
             ).fetchone()[0]
         assert terminal_count == 1_000
     finally:
-        db.close()
+        store.close()

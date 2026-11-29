@@ -1,4 +1,6 @@
-"""SessionDB permission tightening tolerates SQLite's last-holder cleanup."""
+"""The store holder's permission tightening tolerates SQLite's last-holder cleanup.
+
+Each opener is its own ``StoreHolder`` (not the process registry's shared one), as each fork ``SessionDB`` was."""
 
 import errno
 import os
@@ -6,16 +8,17 @@ import stat
 
 import pytest
 
+from persistence.sqlite._holder import StoreHolder
+from persistence.sqlite.conversation._store.sessions import create_session, get_session
+
 
 @pytest.mark.platforms("posix")
 @pytest.mark.parametrize("suffix", ["-wal", "-shm"])
 def test_startup_survives_sidecar_removed_after_lstat(tmp_path, monkeypatch, suffix):
-    import hermes_state as hs
-
     db = tmp_path / "state.db"
     damaged = bytes(4096)
     db.write_bytes(damaged)
-    owner = hs.SessionDB(db_path=db)
+    owner = StoreHolder(db_path=db)
     sidecar = db.with_name(db.name + suffix)
     real_chmod = os.chmod
     closed = False
@@ -29,17 +32,17 @@ def test_startup_survives_sidecar_removed_after_lstat(tmp_path, monkeypatch, suf
         return real_chmod(path, mode, *args, **kwargs)
 
     try:
-        owner.create_session("before-close", source="cli")
+        create_session(owner, "before-close", source="cli")
         assert sidecar.exists()
-        monkeypatch.setattr(hs.os, "chmod", close_last_holder_before_chmod)
+        monkeypatch.setattr(os, "chmod", close_last_holder_before_chmod)
 
-        with hs.SessionDB(db_path=db) as reopened:
+        with StoreHolder(db_path=db) as reopened:
             assert closed, "The opener must reach chmod after a successful lstat"
-            before = reopened.get_session("before-close")
+            before = get_session(reopened, "before-close")
             assert before is not None
             assert before["source"] == "cli"
-            reopened.create_session("after-close", source="cli")
-            after = reopened.get_session("after-close")
+            create_session(reopened, "after-close", source="cli")
+            after = get_session(reopened, "after-close")
             assert after is not None
             assert after["source"] == "cli"
             for ending in ("", "-wal", "-shm"):
@@ -59,8 +62,6 @@ def test_startup_survives_sidecar_removed_after_lstat(tmp_path, monkeypatch, suf
 def test_startup_preserves_sidecar_chmod_errors(
     tmp_path, monkeypatch, suffix, error_number
 ):
-    import hermes_state as hs
-
     db = tmp_path / "state.db"
     sidecar = db.with_name(db.name + suffix)
     real_chmod = os.chmod
@@ -71,10 +72,10 @@ def test_startup_preserves_sidecar_chmod_errors(
             raise failure
         return real_chmod(path, mode, *args, **kwargs)
 
-    with hs.SessionDB(db_path=db):
+    with StoreHolder(db_path=db):
         assert sidecar.exists()
-        monkeypatch.setattr(hs.os, "chmod", refuse_sidecar_chmod)
+        monkeypatch.setattr(os, "chmod", refuse_sidecar_chmod)
         with pytest.raises(OSError) as caught:
-            with hs.SessionDB(db_path=db):
+            with StoreHolder(db_path=db):
                 pass
         assert caught.value is failure

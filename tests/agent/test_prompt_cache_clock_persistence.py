@@ -169,14 +169,11 @@ def test_a_managed_worker_clock_carries_the_owner_generation(tmp_path, monkeypat
         from gateway.runtime_ownership import exclusive_maintenance
 
         with exclusive_maintenance([tmp_path], purpose="prompt-cache-test"):
-            epoch = begin_runtime_epoch(db, instance_id="fixture")
-            execution_id = "w"
-            session_id = "s1"
-            generation = 0
-            register_worker_execution(db, epoch=epoch, execution_id=execution_id, session_id=session_id,
-                                      generation=generation, kind="compute", adoption_secret="secret")
-            scope = dict(epoch=epoch, execution_id=execution_id, session_id=session_id, generation=generation)
-            store = RuntimeSessionStore(lambda method, **p: mutate_worker_execution(db, **p), scope, tmp_path / "outbox")
+            scope = dict(epoch=db.runtime.begin_epoch(instance_id="fixture"), execution_id="w", session_id="s1",
+                         generation=0)
+            db.worker_executions.register(**scope, kind="compute", adoption_secret="secret")
+            store = RuntimeSessionStore(lambda method, **p: db.worker_executions.persist_operation(**p), scope,
+                                        tmp_path / "outbox")
             try:
                 agent = _resumed_agent(store, "s1")
                 record_attempt_sent(agent, {"messages": [{"role": "system", "content": [
@@ -190,13 +187,13 @@ def test_a_managed_worker_clock_carries_the_owner_generation(tmp_path, monkeypat
                 store.queue_token_counts("s1", input_tokens=10, cache_write_tokens=4800, api_call_count=1,
                                          prompt_cache_clock=event_to_json(event))
                 assert store.failure is None
-                saved = db.get_session("s1")
+                saved = db.sessions.get("s1")
                 assert saved is not None
-                clock = event_from_json(saved["prompt_cache_clock"])
+                clock = event_from_json(saved.prompt_cache_clock)
                 assert clock is not None
                 assert clock.generation == owner_generation
-                stored = stored_cache_window(saved["prompt_cache_clock"], session_id="s1",
-                                             generation=db.prompt_cache_generation("s1"))
+                stored = stored_cache_window(saved.prompt_cache_clock, session_id="s1",
+                                             generation=db.usage.prompt_cache_generation("s1"))
                 assert stored is not None
                 assert (stored["confidence"], stored["tier"]) == ("declared", "1h")
                 # A prune in the same worker archives in place without moving compression_count: the

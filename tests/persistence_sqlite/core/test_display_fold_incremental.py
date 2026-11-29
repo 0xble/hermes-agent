@@ -14,7 +14,26 @@ from agent.context_compressor import (
     HISTORICAL_TASK_HEADING, MODEL_ONLY_DISPLAY_METADATA_KEY, SUMMARY_PREFIX,
     _MERGED_PRIOR_CONTEXT_HEADER, _MERGED_SUMMARY_DELIMITER, _SUMMARY_END_MARKER,
 )
-from hermes_state import SessionDB
+from persistence.sqlite.conversation._store import messages as message_store
+from persistence.sqlite.conversation._store.messages import (
+    _clone_message_rows,
+    _display_identity,
+    _reconcile_display_orders,
+    append_messages_batch,
+    archive_and_compact,
+    get_active_message_watermark,
+    get_messages,
+    get_messages_as_conversation,
+)
+from persistence.sqlite.conversation._store.sessions import create_session
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_holder import raw_holder
+
+
+def _open(home):
+    """A writable store in its own profile folder *home* (one ``state.db`` per case)."""
+    home.mkdir(parents=True, exist_ok=True)
+    return open_persistence(profile_scope(home=home))
 
 
 def _state(db):
@@ -24,23 +43,23 @@ def _state(db):
 
 
 def _projections(db):
-    return [db.get_messages("s", include_compacted=True, **kwargs) for kwargs in (
+    return [get_messages(db, "s", include_compacted=True, **kwargs) for kwargs in (
         {}, {"limit": 7}, {"limit": 7, "offset": 3}, {"limit": 7, "latest": True})]
 
 
 def _assert_full_equivalent(db):
     before = _state(db)
     projection = _projections(db)
-    db._execute_write(lambda conn: db._reconcile_display_orders(conn, "s"))
+    db._execute_write(lambda conn: _reconcile_display_orders(db, conn, "s"))
     assert _state(db) == before
     assert _projections(db) == projection
-    db._execute_write(lambda conn: db._reconcile_display_orders(conn, "s"))
+    db._execute_write(lambda conn: _reconcile_display_orders(db, conn, "s"))
     assert _state(db) == before
 
 
 def _fixture(db, seed):
     rng = random.Random(seed)
-    db.create_session("s", source="test")
+    create_session(db, "s", source="test")
     summary = f"{SUMMARY_PREFIX}\n\n{HISTORICAL_TASK_HEADING}\nold work\n\n{_SUMMARY_END_MARKER}"
     handoff = f"{_MERGED_PRIOR_CONTEXT_HEADER}\nlive ask\n\n{_MERGED_SUMMARY_DELIMITER}\n\n{summary}"
     messages = [
@@ -57,13 +76,13 @@ def _fixture(db, seed):
              "name": "terminal", "arguments": "{}"}}]},
         {"role": "tool", "content": "result", "tool_call_id": "call_a", "timestamp": 152.0},
     ]
-    db.append_messages_batch("s", messages)
+    append_messages_batch(db, "s", messages)
     ids = [row[0] for row in db._read_all("SELECT id FROM messages ORDER BY id")]
 
     def generations(conn):
-        db._clone_message_rows(conn, ids[:12])
+        _clone_message_rows(db, conn, ids[:12])
         conn.execute("UPDATE messages SET active = 0, compacted = 1 WHERE session_id = 's'")
-        db._clone_message_rows(conn, ids[24:])
+        _clone_message_rows(db, conn, ids[24:])
         # Reentry and model-only metadata remain fold population members.
         conn.execute("UPDATE messages SET display_metadata = ? WHERE id = ?",
                      (json.dumps({MODEL_ONLY_DISPLAY_METADATA_KEY: True}), ids[4]))
@@ -91,9 +110,10 @@ def _fixture(db, seed):
 def test_alias_only_repair_requires_stored_alias_expansion(tmp_path):
     states = {}
     for expand_aliases in (True, False):
-        with closing(SessionDB(tmp_path / f"aliases-{expand_aliases}.sqlite")) as db:
-            db.create_session("s", source="test")
-            db.append_messages_batch("s", [
+        with _open(tmp_path / f"aliases-{expand_aliases}") as store:
+            db = raw_holder(store)
+            create_session(db, "s", source="test")
+            append_messages_batch(db, "s", [
                 {"role": "assistant", "content": "same identity", "timestamp": 100.0},
                 {"role": "assistant", "content": "same identity", "timestamp": 100.0},
             ])
@@ -114,11 +134,11 @@ def test_alias_only_repair_requires_stored_alias_expansion(tmp_path):
             def incremental(conn):
                 selection = db._begin_display_fold(conn, plan)
                 assert type(selection).__name__ == "_AffectedFold"
-                db._reconcile_display_orders(conn, "s", selection)
+                _reconcile_display_orders(db, conn, "s", selection)
 
             db._execute_write(incremental)
             states[expand_aliases] = _state(db)
-            db._execute_write(lambda conn: db._reconcile_display_orders(conn, "s"))
+            db._execute_write(lambda conn: _reconcile_display_orders(db, conn, "s"))
             oracle = _state(db)
             assert (states[expand_aliases] == oracle) is expand_aliases
             assert [row[2] for row in oracle] == [min(ids), min(ids)]
@@ -129,18 +149,19 @@ def test_alias_only_repair_requires_stored_alias_expansion(tmp_path):
 @pytest.mark.parametrize("mode", ["incremental", "no_plan", "missing_index", "missing_backfill", "guard_unavailable", "replacement", "retry"])
 def test_randomized_incremental_equals_full_fold(tmp_path, monkeypatch, caplog, named, mode):
     for seed in range(20):
-        db = SessionDB(tmp_path / f"case-{seed}.sqlite")
+        store = _open(tmp_path / f"case-{seed}")
+        db = raw_holder(store)
         try:
             _fixture(db, seed)
-            db.create_session("foreign", source="test")
-            db.append_messages_batch("foreign", [{"role": "assistant", "content": "foreign peer"}] * 2)
+            create_session(db, "foreign", source="test")
+            append_messages_batch(db, "foreign", [{"role": "assistant", "content": "foreign peer"}] * 2)
             db._write_sql("UPDATE messages SET display_identity = (SELECT display_identity FROM messages "
                           "WHERE session_id = 's' AND id = 2) WHERE session_id = 'foreign'")
             foreign = [tuple(row) for row in db._read_all("SELECT * FROM messages WHERE session_id = 'foreign'")]
             untouched = [tuple(row) for row in db._read_all(
                 "SELECT id, display_identity, display_order FROM messages WHERE id BETWEEN 21 AND 24 ORDER BY id")]
-            live = db.get_messages_as_conversation("s", include_row_ids=True)
-            watermark = db.get_active_message_watermark("s")
+            live = get_messages_as_conversation(db, "s", include_row_ids=True)
+            watermark = get_active_message_watermark(db, "s")
             # Omit a held interior row to drive the named coverage-gap clone path.
             covered = [msg["_row_id"] for msg in live if msg != live[3]]
             carried = copy.deepcopy(live[-5:])
@@ -163,18 +184,18 @@ def test_randomized_incremental_equals_full_fold(tmp_path, monkeypatch, caplog, 
                     return plan
 
                 monkeypatch.setattr(db, "_display_fold_plan", replaced)
-            reconcile = db._reconcile_display_orders
+            reconcile = message_store._reconcile_display_orders
             attempts = []
             if mode == "retry":
-                def retry_after_fold(conn, sid, plan=None):
-                    attempts.append(type(plan).__name__)
-                    reconcile(conn, sid, plan)
+                def retry_after_fold(holder, conn, sid, *plan):
+                    attempts.append(type(plan[0] if plan else None).__name__)
+                    reconcile(holder, conn, sid, *plan)
                     if len(attempts) == 1:
                         # Exercise the real writer retry after inserts and display
                         # updates. total_changes survives the transaction rollback.
                         raise sqlite3.OperationalError("database is locked")
 
-                monkeypatch.setattr(db, "_reconcile_display_orders", retry_after_fold)
+                monkeypatch.setattr(message_store, "_reconcile_display_orders", retry_after_fold)
             with monkeypatch.context() as local:
                 if mode == "guard_unavailable":
                     import hermes_state_display_fold as fold
@@ -188,8 +209,7 @@ def test_randomized_incremental_equals_full_fold(tmp_path, monkeypatch, caplog, 
                     local.setattr(fold, "_freshness", unavailable)
                 local.setattr(db, "_WRITE_LOCK_WARN_S", 0.0)
                 caplog.clear()
-                db.archive_and_compact(
-                    "s", compacted, watermark=watermark, tail_count=5,
+                archive_and_compact(db, "s", compacted, watermark=watermark, tail_count=5,
                     carried_messages=[live[0]], covered_ids=covered if named else None)
             expected = "display_incremental=1" if mode == "incremental" else "display_fallback=1"
             assert any(expected in record.message for record in caplog.records)
@@ -197,13 +217,13 @@ def test_randomized_incremental_equals_full_fold(tmp_path, monkeypatch, caplog, 
                 # Rollback invalidates total_changes. This legacy fixture has missing
                 # identities, so the original prefix cannot certify a retry.
                 assert attempts == ["_AffectedFold", "_FoldPlan"]
-                monkeypatch.setattr(db, "_reconcile_display_orders", reconcile)
+                monkeypatch.setattr(message_store, "_reconcile_display_orders", reconcile)
             assert [tuple(row) for row in db._read_all("SELECT * FROM messages WHERE session_id = 'foreign'")] == foreign
             assert [tuple(row) for row in db._read_all(
                 "SELECT id, display_identity, display_order FROM messages WHERE id BETWEEN 21 AND 24 ORDER BY id")] == untouched
             _assert_full_equivalent(db)
         finally:
-            db.close()
+            store.close()
 
 
 def _interleaved_write(db, conn, mutation):
@@ -233,33 +253,33 @@ def _interleaved_write(db, conn, mutation):
 @pytest.mark.parametrize("mutation", ["append", "duplicate_append", "unrelated", "payload", "non_null",
                                        "visibility", "delete", "metadata", "rollback", "payload_without_identity"])
 def test_snapshot_interleaving_preserves_correctness(tmp_path, monkeypatch, caplog, named, external, mutation):
-    db = SessionDB(tmp_path / "interleaving.sqlite")
+    store = _open(tmp_path / "interleaving")
+    db = raw_holder(store)
     try:
-        db.create_session("s", source="test")
-        db.create_session("other", source="test")
-        db.append_messages_batch("s", [{"role": "assistant", "content": f"row {i}", "timestamp": 100 + i}
+        create_session(db, "s", source="test")
+        create_session(db, "other", source="test")
+        append_messages_batch(db, "s", [{"role": "assistant", "content": f"row {i}", "timestamp": 100 + i}
                                        for i in range(8)])
         db._write_sql("UPDATE messages SET active = 0, compacted = 0 WHERE id = 1")
         if mutation == "payload_without_identity":
             db._write_sql("UPDATE messages SET display_identity = NULL, display_order = NULL WHERE id = 2")
-        live = db.get_messages_as_conversation("s", include_row_ids=True)
+        live = get_messages_as_conversation(db, "s", include_row_ids=True)
         entered, release = threading.Event(), threading.Event()
-        original_key = db._display_dedupe_key
+        original_key = message_store._display_dedupe_key
 
-        def pause(row):
+        def pause(holder, row):
             if threading.current_thread().name == "planner" and not entered.is_set():
                 entered.set()
                 assert release.wait(20)
-            return original_key(row)
+            return original_key(holder, row)
 
-        monkeypatch.setattr(db, "_display_dedupe_key", pause)
+        monkeypatch.setattr(message_store, "_display_dedupe_key", pause)
         monkeypatch.setattr(db, "_WRITE_LOCK_WARN_S", 0.0)
         errors = []
 
         def compact():
             try:
-                db.archive_and_compact(
-                    "s", [{"role": "user", "content": "summary"}],
+                archive_and_compact(db, "s", [{"role": "user", "content": "summary"}],
                     watermark=live[-1]["_row_id"],
                     covered_ids=[msg["_row_id"] for msg in live] if named else None)
             except BaseException as exc:
@@ -290,16 +310,16 @@ def test_snapshot_interleaving_preserves_correctness(tmp_path, monkeypatch, capl
             assert "display_fallback=1" in warning
         _assert_full_equivalent(db)
     finally:
-        db.close()
+        store.close()
 
 
 def _bulk_history(db, size, group_size=3, nulls=0):
-    db.create_session("s", source="test")
+    create_session(db, "s", source="test")
     rows = []
     for index in range(size):
         logical = index // group_size if index < 20 * group_size else index
         content, timestamp = f"history {logical}:" + "x" * 256, float(logical)
-        identity = db._display_identity(("assistant", content, timestamp, None, None, None))
+        identity = _display_identity(("assistant", content, timestamp, None, None, None))
         order = logical * group_size + 1 if index < 20 * group_size else index + 1
         rows.append(("s", "assistant", content, timestamp, identity, order))
 
@@ -318,27 +338,28 @@ def _bulk_history(db, size, group_size=3, nulls=0):
 def test_enumerated_work_is_bounded_by_affected_population(tmp_path, monkeypatch, caplog):
     counts, vm_work = [], []
     for size, group_size, nulls in [(30000, 3, 0), (60000, 3, 0), (100000, 3, 0), (9000, 9, 0), (9000, 3, 17), (9000, 3, 601)]:
-        db = SessionDB(tmp_path / f"work-{size}-{group_size}-{nulls}.sqlite")
+        store = _open(tmp_path / f"work-{size}-{group_size}-{nulls}")
+        db = raw_holder(store)
         try:
             compacted = _bulk_history(db, size, group_size, nulls)
             statements = []
-            real_reconcile = db._reconcile_display_orders
+            real_reconcile = message_store._reconcile_display_orders
 
-            def traced(conn, sid, plan=None):
+            def traced(holder, conn, sid, *plan):
                 ticks = [0]
                 conn.set_trace_callback(statements.append)
                 conn.set_progress_handler(lambda: ticks.__setitem__(0, ticks[0] + 100) or 0, 100)
                 try:
-                    return real_reconcile(conn, sid, plan)
+                    return real_reconcile(holder, conn, sid, *plan)
                 finally:
                     conn.set_progress_handler(None, 0)
                     conn.set_trace_callback(None)
                     vm_work.append(ticks[0])
 
-            monkeypatch.setattr(db, "_reconcile_display_orders", traced)
+            monkeypatch.setattr(message_store, "_reconcile_display_orders", traced)
             monkeypatch.setattr(db, "_WRITE_LOCK_WARN_S", 0.0)
             caplog.clear()
-            db.archive_and_compact("s", compacted)
+            archive_and_compact(db, "s", compacted)
             warning = next(record.message for record in caplog.records if "held the write lock" in record.message)
             assert "display_incremental=1" in warning
             rows = dict((name, int(value)) for name, value in re.findall(r"(\w+)=(\d+)(?=,|\])", warning))
@@ -346,10 +367,10 @@ def test_enumerated_work_is_bounded_by_affected_population(tmp_path, monkeypatch
             assert rows["display_new_rows"] == 40
             scans = [sql for sql in statements if sql.startswith("SELECT") and "idx_messages_display_identity" in sql]
             assert scans and all("display_identity IN (" in sql for sql in scans)
-            monkeypatch.setattr(db, "_reconcile_display_orders", real_reconcile)
+            monkeypatch.setattr(message_store, "_reconcile_display_orders", real_reconcile)
             _assert_full_equivalent(db)
         finally:
-            db.close()
+            store.close()
     assert counts[:3] == [100, 100, 100]
     assert max(vm_work[:3]) <= min(vm_work[:3]) + 100
     assert counts[3:] == [220, 117, 701]

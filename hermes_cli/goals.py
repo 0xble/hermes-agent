@@ -1886,7 +1886,9 @@ def collect_goal_evidence(session_id: Optional[str], since: float = 0.0, *,
     if db is None:
         return []
     try:
-        rows = db.get_messages(session_id, limit=_EVIDENCE_SCAN_ROWS + 1, latest=True)
+        from persistence.conversation.messages import TranscriptRead
+        rows = [row.as_wire_row() for row in db.messages.read_transcript(
+            session_id, TranscriptRead(limit=_EVIDENCE_SCAN_ROWS + 1, latest=True))]
     except Exception as exc:
         logger.debug("goal evidence: message read failed: %s", exc)
         return []
@@ -2042,11 +2044,11 @@ def last_visible_report(session_id: Optional[str], since: float = 0.0) -> str:
     Hidden rows, compression summaries and tool-call commentary are not visible reports.
     """
     db = _get_session_db()
-    reader = getattr(db, "messages_by_role", None) if db is not None else None
-    if not session_id or since <= 0 or db is None or reader is None:
+    if not session_id or since <= 0 or db is None:
         return ""
     try:
-        for row in reader(session_id, "assistant", since=since, limit=500):
+        from persistence.core.identity import MessageId
+        for row in (r.as_dict() for r in db.messages.messages_by_role(session_id, "assistant", since=since, limit=500)):
             content = row.get("content")
             if not isinstance(content, str) or not content.strip() or row.get("compressed_summary") or row.get("display_kind") == "hidden":
                 continue
@@ -2054,8 +2056,8 @@ def last_visible_report(session_id: Optional[str], since: float = 0.0) -> str:
                 continue
             # The role audit includes assistant tool-call rows. Only final prose
             # is a visible report; consult the original row, not a display summary.
-            original = db.get_messages_around(session_id, row["id"], window=0).get("window") or []
-            if original and not original[0].get("tool_calls"):
+            original = db.messages.read_around(session_id, MessageId(row["id"]), window=0).window
+            if original and not original[0].tool_calls:
                 return content
     except Exception as exc:
         logger.debug("goal last visible report: message read failed: %s", exc)
@@ -2073,10 +2075,14 @@ def resolve_cited_evidence(session_id: Optional[str], response: str, since: floa
     if not session_id or not needles:
         return empty
     db = _get_session_db()
-    finder = getattr(db, "find_messages_containing", None) if db is not None else None
-    call_finder = getattr(db, "find_tool_results_for_call", None) if db is not None else None
-    if finder is None:
+    if db is None:
         return empty
+
+    def finder(*args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+        return [match.as_dict() for match in db.messages.find_messages_containing(*args, **kwargs)]
+
+    def call_finder(*args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+        return [match.as_dict() for match in db.messages.find_tool_results_for_call(*args, **kwargs)]
     try:
         from agent.redact import redact_sensitive_text
     except Exception:  # pragma: no cover - redaction module is part of the runtime
@@ -2485,7 +2491,8 @@ def _authenticated_relay_sender(db: Any, relay: dict[str, Any], goal_session_id:
     if row_id is None or str(row_id) != str(relay.get("id")):
         return None
     try:
-        info = db.get_session(sender[1]) or {}
+        record = db.sessions.get(sender[1])
+        info = {} if record is None else {"source": record.source, "model_config": record.model_config}
     except Exception:
         return None
     if not info or str(info.get("source") or "") in _NON_HUMAN_SESSION_SOURCES:
@@ -2555,9 +2562,11 @@ def _user_message_rows(session_id: str, since: float, *, until: float = 0.0,
     """Newest-first typed user rows in ``[since, until)`` (``until`` 0 means now). Page raw rows
     until the typed bound is satisfied, so runtime rows cannot evict an approval from the window."""
     db = _get_session_db()
-    reader = getattr(db, "messages_by_role", None) if db is not None else None
-    if not session_id or reader is None:
+    if not session_id or db is None:
         return []
+
+    def reader(*args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+        return [row.as_dict() for row in db.messages.messages_by_role(*args, **kwargs)]
     try:
         wanted = max(int(limit), 1)
         page_size = 500
@@ -2591,8 +2600,8 @@ def _relay_rows(db: Any, session_id: str, since: float, *, limit: Optional[int] 
     relays: list[dict[str, Any]] = []
     while wanted is None or len(relays) < wanted:
         try:
-            page = db.messages_by_role(session_id, "user", since=since, limit=page_size,
-                                       before_id=before_id, current_only=True)
+            page = [row.as_dict() for row in db.messages.messages_by_role(
+                session_id, "user", since=since, limit=page_size, before_id=before_id or None, current_only=True)]
         except Exception as exc:
             logger.debug("goal judge: relay row read failed: %s", exc)
             break
@@ -2637,7 +2646,7 @@ def _render_user_messages_block(session_id: Optional[str], since: float) -> str:
             continue
         title = None
         try:
-            title = db.get_session_title(sender_session)
+            title = db.sessions.get_title(sender_session)
         except Exception:
             pass
         label = title or sender_session

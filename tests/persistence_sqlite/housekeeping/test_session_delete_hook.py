@@ -142,22 +142,21 @@ def test_raising_callback_never_breaks_deletion(store, hook):
     assert [e["session_id"] for e in events] == ["s1", "s2"]  # later observers still ran
 
 # Fork cases relocated from tests/hermes_state/test_session_delete_hook.py.
-def db(tmp_path):
-    session_db = SessionDB(db_path=tmp_path / "state.db")
-    yield session_db
-    session_db.close()
-def test_prune_hook_sessiondb_write_does_not_inherit_prune_budget(db, hook):
+def test_prune_hook_sessiondb_write_does_not_inherit_prune_budget(store, hook):
     manager, _ = hook
     seen = []
 
     def _write_from_hook(**_):
-        from hermes_state_prune_budget import current_budget
+        from persistence.sqlite.admin.prune_budget import current_budget
         seen.append(current_budget())
-        db.set_meta("hook-write", "ok")
+        store.state_meta.set("hook-write", "ok")
 
     manager._hooks["on_session_delete"].append(_write_from_hook)
-    db.create_session("old", source="cron")
-    db.end_session("old", "done")
-    assert db.prune_sessions(older_than_days=0, max_seconds=60) == 1
+    holder = store.holder()
+    create_session(holder, "old", source="cron")
+    end_session(holder, "old", "done")
+    pruned = store.maintenance.prune_sessions(older_than_days=0, max_seconds=60, media_root=MEDIA_ROOT)
+    assert pruned.count == 1
+    _deleted(store, pruned.deleted_ids, "prune")
     assert seen == [None]
-    assert db.get_meta("hook-write") == "ok"
+    assert store.state_meta.get("hook-write") == "ok"

@@ -13,13 +13,25 @@ from gateway.response_filters import display_kind_for_event
 from gateway.session import SessionSource
 from gateway import run_checkins
 from hermes_cli.checkins import CheckinConfig, CheckinManager
-from hermes_state import SessionDB
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_seed import seed_session
+
+
+class _PendingStore:
+    """The authority's storage interface handle, with its pending-admission read answered from *pending*."""
+
+    def __init__(self, db, pending):
+        self._db = db
+        self.admissions = SimpleNamespace(list=lambda **_: [SimpleNamespace(**row) for row in pending])
+
+    def __getattr__(self, name):
+        return getattr(self._db, name)
 
 
 @pytest.fixture
 def fixture(tmp_path, monkeypatch):
-    db = SessionDB(db_path=tmp_path / "state.db")
-    db.create_session("owner", source="telegram")
+    db = open_persistence(profile_scope(home=tmp_path))
+    seed_session(db, "owner", "telegram")
     clock = SimpleNamespace(now=100.0)
     time = SimpleNamespace(time=lambda: clock.now)
     monkeypatch.setattr(run_checkins, "time", time)
@@ -29,7 +41,7 @@ def fixture(tmp_path, monkeypatch):
     source = SessionSource(platform=Platform.TELEGRAM, chat_id="42", user_id="7", thread_id="3", message_id="human")
     entry = SimpleNamespace(session_key="topic-route", session_id="owner", origin=source, suspended=False)
     store = SimpleNamespace(list_sessions=lambda: [entry], lookup_by_session_key=lambda _: entry,
-                            _db_for_key=lambda _: db)
+                            _persistence_for_key=lambda _: db)
     adapter = SimpleNamespace(_pending_messages={}, _text_batches={}, _active_sessions={})
     runner = SimpleNamespace(session_store=store, _draining=False, _is_session_running=lambda _: False,
                              _restored_source=lambda _: source, _async_profile_scope_for_source=lambda _: nullcontext(),
@@ -38,9 +50,9 @@ def fixture(tmp_path, monkeypatch):
                              # Fork bot-loop accounting (0754ec0e) runs on every delivered reply.
                              _note_bot_reply=lambda *_: None)
     pending = []
-    authority = SimpleNamespace(db=db, logical_owner=lambda _: "owner", admit_automation=AsyncMock())
+    authority = SimpleNamespace(persistence=_PendingStore(db, pending), logical_owner=lambda _: "owner",
+                                admit_automation=AsyncMock())
     monkeypatch.setattr("gateway.session_authorities.active_authority", lambda _: authority)
-    monkeypatch.setattr("hermes_state_runtime.list_session_admissions", lambda *a, **k: list(pending))
     work = [{"kind": "delegation", "id": "child", "name": "tests", "status": "running", "started_at": 100}]
     monkeypatch.setattr(run_checkins, "outstanding_work", lambda *args: list(work))
     yield SimpleNamespace(db=db, clock=clock, runner=runner, source=source, entry=entry, adapter=adapter,
@@ -122,7 +134,7 @@ async def test_execution_time_fence_drops_completion_or_visible_reset_after_admi
 @pytest.mark.asyncio
 async def test_queued_user_wins_at_execution_time_and_active_goal_does_not_defer(fixture):
     f = fixture
-    f.db.set_meta("goal:owner", '{"goal":"ship", "status":"active"}')
+    f.db.state_meta.set("goal:owner", '{"goal":"ship", "status":"active"}')
     await run_checkins.reconcile_turn(f.runner, f.source, f.entry.session_key)
     f.clock.now = 1300
     await run_checkins.poll_checkins(f.runner)
@@ -144,7 +156,7 @@ async def test_watch_restores_after_restart_without_using_heartbeat_or_loop_slot
     f.clock.now = 1500
     await run_checkins.poll_checkins(f.runner)
     f.authority.admit_automation.assert_awaited_once()
-    assert not f.db.get_meta("heartbeat:owner") and not f.db.get_meta("loop:owner")
+    assert not f.db.state_meta.get("heartbeat:owner") and not f.db.state_meta.get("loop:owner")
 
 
 @pytest.mark.asyncio
@@ -163,7 +175,7 @@ async def test_registry_error_retains_supervision_for_next_scan(fixture, monkeyp
 async def test_send_and_streamed_edit_ack_reset_correct_topic_only(fixture):
     f = fixture
     sibling = SessionSource(platform=Platform.TELEGRAM, chat_id="42", user_id="7", thread_id="4")
-    f.db.create_session("sibling", source="telegram")
+    seed_session(f.db, "sibling", "telegram")
     other = SimpleNamespace(session_key="sibling-route", session_id="sibling", origin=sibling, suspended=False)
     f.runner.session_store.list_sessions = lambda: [f.entry, other]
     f.runner._restored_source = lambda entry: entry.origin

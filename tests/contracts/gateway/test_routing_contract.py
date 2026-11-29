@@ -221,7 +221,7 @@ def test_a_store_without_topic_tables_reads_empty_and_cleanups_create_nothing(ba
 def test_topic_mode_is_keyed_to_the_enabling_user_and_survives_a_disable_cycle(backend, scope_a):
     store_a = backend.open(scope_a)
     store_a.routing.enable_topic_mode(chat_id="c", user_id="u1", has_topics_enabled=True, allows_users_to_create_topics=False)
-    assert store_a.state_meta.get(TOPIC_SCHEMA_META_KEY) == "3"
+    assert store_a.state_meta.get(TOPIC_SCHEMA_META_KEY) == "4"
     assert store_a.routing.is_topic_mode_enabled(chat_id="c", user_id="u1") is True
     assert store_a.routing.is_topic_mode_enabled(chat_id="c", user_id="u2") is False
     store_a.routing.disable_topic_mode(chat_id="c")
@@ -381,7 +381,7 @@ def test_bind_needs_an_existing_session_and_a_deleted_session_drops_its_binding(
     with pytest.raises(SessionRowMissing):
         store_a.routing.bind_topic(chat_id="c", thread_id="t", user_id="u", session_key="k", session_id="ghost")
     assert store_a.routing.get_topic_binding(chat_id="c", thread_id="t") is None
-    assert store_a.state_meta.get(TOPIC_SCHEMA_META_KEY) == "3"
+    assert store_a.state_meta.get(TOPIC_SCHEMA_META_KEY) == "4"
     assert store_a.sessions.get(SessionId("ghost")) is None
     _sessions(backend, scope_a, "s")
     store_a.routing.bind_topic(chat_id="c", thread_id="t", user_id="u", session_key="k", session_id="s")

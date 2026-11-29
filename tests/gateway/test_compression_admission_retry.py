@@ -9,14 +9,19 @@ import pytest
 from gateway.config import GatewayConfig, Platform
 from gateway.platforms.event import MessageEvent
 from gateway.run import GatewayRunner
-from hermes_state_runtime import list_session_admissions
+from gateway.session_authority import admission_row
+from persistence.conversation.messages import NewMessage
 from tests.fakes.runtime_owner import initialize_session_authority
 from tests.gateway.test_shared_busy_receive_loop import Adapter
 from tests.waiting import async_wait_until
+from tests.fixtures.storage_read import transcript_rows
+from tests.fixtures.storage_seed import append_message
 
 
 async def _owner(monkeypatch, tmp_path, durable_outbox=False):
     monkeypatch.setenv('TELEGRAM_ALLOWED_USERS', 'fixture-user')
+    # gateway.run resolves its home at import; keep the runner's home files in this test's home.
+    monkeypatch.setattr('gateway.run._hermes_home', tmp_path)
     runner = GatewayRunner(GatewayConfig(sessions_dir=tmp_path / 'sessions', durable_outbox_enabled=durable_outbox))
     adapter = Adapter()
     adapter.gateway_runner = runner
@@ -31,7 +36,7 @@ async def _owner(monkeypatch, tmp_path, durable_outbox=False):
 
 
 def _rows(owner, ref):
-    return list_session_admissions(owner.db, session_id=ref.session_id, pending_only=False)
+    return [admission_row(r) for r in owner.persistence.admissions.list(session_id=ref.session_id, pending_only=False)]
 
 
 def _complete_model_turn(runner, kwargs):
@@ -67,7 +72,7 @@ async def _cleanup(runner, adapter, owner):
 @pytest.mark.parametrize('durable_outbox', [False, True], ids=['without-outbox', 'durable-outbox'])
 async def test_native_compression_deferral_keeps_claim_until_commit(monkeypatch, tmp_path, during_hygiene, durable_outbox):
     runner, adapter, owner, source, ref, key = await _owner(monkeypatch, tmp_path, durable_outbox)
-    db, sid = owner.db, ref.session_id
+    db, sid = owner.persistence, ref.session_id
     started, release, committed = threading.Event(), threading.Event(), threading.Event()
     executions, hooks = [], []
 
@@ -76,10 +81,10 @@ async def test_native_compression_deferral_keeps_claim_until_commit(monkeypatch,
 
     monkeypatch.setattr(runner, '_run_post_turn_hooks', post_turn)
     summary = [{'role': 'assistant', 'content': 'committed summary'}]
-    db.append_message(sid, 'user', 'old history')
-    db.append_message(sid, 'assistant', 'old answer')
-    db.append_message(sid, 'user', 'more history')
-    db.append_message(sid, 'assistant', 'more answer')
+    append_message(db, sid, 'user', 'old history')
+    append_message(db, sid, 'assistant', 'old answer')
+    append_message(db, sid, 'user', 'more history')
+    append_message(db, sid, 'assistant', 'more answer')
     monkeypatch.setattr('gateway.run._resolve_runtime_agent_kwargs', lambda: {'api_key': 'fake'})
 
     class Compressor:
@@ -93,7 +98,7 @@ async def test_native_compression_deferral_keeps_claim_until_commit(monkeypatch,
             self.close = MagicMock()
 
         def _compress_context(self, messages, *_args, commit_fence=None, **kwargs):
-            assert db.try_acquire_compression_lock(sid, 'fixture-compressor')
+            assert db.coordination.try_acquire_compression_lock(session_id=sid, holder='fixture-compressor')
             commit_fence.mark_commit_watermark_fenced()
             started.set()
             try:
@@ -106,11 +111,11 @@ async def test_native_compression_deferral_keeps_claim_until_commit(monkeypatch,
                 finally:
                     commit_fence.finish_commit()
             finally:
-                db.release_compression_lock(sid, 'fixture-compressor')
+                db.coordination.release_compression_lock(session_id=sid, holder='fixture-compressor')
 
     def _commit():
         # A real committed transcript replacement, not a mocked history reader.
-        db.archive_and_compact(sid, summary)
+        db.messages.compact(sid, [NewMessage.from_live(m) for m in summary], lock_holder='fixture-compressor')
         committed.set()
 
     if during_hygiene:
@@ -134,7 +139,7 @@ async def test_native_compression_deferral_keeps_claim_until_commit(monkeypatch,
 
         monkeypatch.setattr(runner, '_hmwa_hygiene_wait_for_summary', wait_for_started)
     else:
-        assert db.try_acquire_compression_lock(sid, 'fixture-compressor')
+        assert db.coordination.try_acquire_compression_lock(session_id=sid, holder='fixture-compressor')
         started.set()
 
     async def model(**kwargs):
@@ -173,7 +178,7 @@ async def test_native_compression_deferral_keeps_claim_until_commit(monkeypatch,
         release.set()
         if not during_hygiene:
             _commit()
-            db.release_compression_lock(sid, 'fixture-compressor')
+            db.coordination.release_compression_lock(session_id=sid, holder='fixture-compressor')
         # Replies are delivered before deferred post-turn bookkeeping. Wait for the
         # tracked cleanup task too so the hook assertion observes the same settled
         # boundary as the durable admission rows.
@@ -190,13 +195,13 @@ async def test_native_compression_deferral_keeps_claim_until_commit(monkeypatch,
             for row in rows:
                 transport_id = f"admission:{row['admission_id']}:{row['generation']}"
                 assert outbox.lookup('default', 'telegram', transport_id, 'text')[1] == 'completed'
-        assert [m['content'] for m in db.get_messages(sid)] == [
+        assert [m['content'] for m in transcript_rows(db, sid)] == [
             'committed summary', 'A', 'REPLY_A', 'B', 'REPLY_B', 'C', 'REPLY_C',
         ]
     finally:
         release.set()
         if not during_hygiene:
-            db.release_compression_lock(sid, 'fixture-compressor')
+            db.coordination.release_compression_lock(session_id=sid, holder='fixture-compressor')
         await _cleanup(runner, adapter, owner)
 
 
@@ -206,9 +211,9 @@ async def test_compression_wait_honors_control_before_any_model_call(monkeypatch
     from gateway.run_runtime import recover_profile_native_sessions
 
     runner, adapter, owner, source, ref, _key = await _owner(monkeypatch, tmp_path)
-    db, sid = owner.db, ref.session_id
-    db.append_message(sid, 'assistant', 'earlier turn')
-    assert db.try_acquire_compression_lock(sid, 'fixture-compressor')
+    db, sid = owner.persistence, ref.session_id
+    append_message(db, sid, 'assistant', 'earlier turn')
+    assert db.coordination.try_acquire_compression_lock(session_id=sid, holder='fixture-compressor')
     executions = []
 
     async def model(**kwargs):
@@ -248,7 +253,7 @@ async def test_compression_wait_honors_control_before_any_model_call(monkeypatch
             runner._draining = False
             owner = await initialize_session_authority(runner, profile_id='default', instance_id='successor')
             await recover_profile_native_sessions(runner, owner)
-        db.release_compression_lock(sid, 'fixture-compressor')
+        db.coordination.release_compression_lock(session_id=sid, holder='fixture-compressor')
         if control == 'restart':
             await async_wait_until(lambda: len(adapter.sent) == 2, timeout=15)
             assert executions == ['A', 'B'], (adapter.sent, _rows(owner, ref))
@@ -261,5 +266,5 @@ async def test_compression_wait_honors_control_before_any_model_call(monkeypatch
             await async_wait_until(lambda: executions == ['C'], timeout=10)
     finally:
         runner._draining = False
-        db.release_compression_lock(sid, 'fixture-compressor')
+        db.coordination.release_compression_lock(session_id=sid, holder='fixture-compressor')
         await _cleanup(runner, adapter, owner)

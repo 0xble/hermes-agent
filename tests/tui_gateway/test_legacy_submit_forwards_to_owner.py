@@ -3,7 +3,7 @@ delivery) is admitted into the OWNER's durable FIFO and runs after that turn, ex
 refused ``SESSION_NOT_OWNED``, nothing runs in the legacy backend, and the Desktop gets a queued
 receipt, then the owner's start and completion for that admission.
 
-Real: the SessionDB, the gateway turn's started admission (``admit_session_input`` +
+Real: the profile store, the gateway turn's started admission (``admit_session_input`` +
 ``claim_session_input``), the legacy ``prompt.submit`` and its ledger gate, and the owner
 (``SessionAuthority`` + ``AuthorityConnection``: attach, admission, claim stamp, settlement and
 publication). Replaced: only the owner's discovery and socket dial (``owner_forward.discover_owner`` /
@@ -14,11 +14,38 @@ from types import SimpleNamespace
 
 import pytest
 
-from hermes_state import SessionDB
-from hermes_state_runtime import admit_session_input, claim_session_input, list_session_admissions, recover_session_inputs, settle_session_input
+from persistence.sqlite.authority import _admission_store as _admissions
+from persistence_assembly import open_persistence, profile_scope
 from tests.fakes.runtime_owner import begin_runtime_epoch
+from tests.fixtures.storage_holder import raw_holder
+from tests.fixtures.storage_read import conversation
+from tests.fixtures.storage_seed import seed_session
 from tui_gateway import server
 from tests.waiting import wait_until
+
+
+def _store(tmp_path):
+    return open_persistence(profile_scope(home=tmp_path))
+
+
+def admit_session_input(db, **kwargs):
+    return _admissions.admit_session_input(raw_holder(db), **kwargs)[0]
+
+
+def claim_session_input(db, **kwargs):
+    return _admissions.claim_session_input(raw_holder(db), **kwargs)
+
+
+def settle_session_input(db, **kwargs):
+    return _admissions.settle_session_input(raw_holder(db), **kwargs)
+
+
+def list_session_admissions(db, **kwargs):
+    return _admissions.list_session_admissions(raw_holder(db), **kwargs)
+
+
+def recover_session_inputs(db, **kwargs):
+    return _admissions.recover_session_inputs(raw_holder(db), **kwargs)
 
 
 class _OwnerClient:
@@ -60,7 +87,7 @@ def _legacy(monkeypatch, db):
 def _owner(monkeypatch, db, key, epoch):
     from gateway.session_authority import LiveSession, SessionAuthority
     authority = SessionAuthority(SimpleNamespace(_draining=False), profile_id="owned", instance_id="gateway",
-                                 db=db, epoch=epoch)
+                                 persistence=db, epoch=epoch)
     authority.sessions[key] = LiveSession(SimpleNamespace(platform=None, user_id="desktop"), "route")
     monkeypatch.setattr(authority, "_schedule", lambda ref: None)  # the test drives the FIFO
     try:
@@ -78,10 +105,10 @@ def _owner(monkeypatch, db, key, epoch):
 
 
 def test_desktop_prompt_during_a_gateway_turn_runs_after_it_in_the_owner_fifo(monkeypatch, tmp_path):
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = _store(tmp_path)
     sid, key, turns, emitted = _legacy(monkeypatch, db)
     try:
-        db.create_session(key, "test")
+        seed_session(db, key, "test")
         epoch = begin_runtime_epoch(db, instance_id="gateway")
         # The gateway is running a Bot Chat delivery on this session.
         bot = admit_session_input(db, epoch=epoch, principal_id="bot", session_id=key, request_id="dm-1",
@@ -95,7 +122,7 @@ def test_desktop_prompt_during_a_gateway_turn_runs_after_it_in_the_owner_fifo(mo
 
         assert "error" not in reply, reply  # main: 4090 SESSION_NOT_OWNED
         assert reply["result"]["status"] == "queued" and reply["result"]["forwarded"] is True
-        assert turns == [] and db.get_messages_as_conversation(key) == []  # nothing ran here
+        assert turns == [] and conversation(db, key) == []  # nothing ran here
         rows = list_session_admissions(db, session_id=key)
         assert [(r["principal_id"], r["status"]) for r in rows] == [("bot", "started"), (rows[1]["principal_id"], "queued")]
         mine = rows[1]
@@ -136,10 +163,10 @@ def test_desktop_prompt_during_a_gateway_turn_runs_after_it_in_the_owner_fifo(mo
 
 def test_outcome_unknown_work_is_still_refused_and_never_forwarded(monkeypatch, tmp_path):
     """Only Discard resolves an ``unknown`` admission: a prompt is never queued past it."""
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = _store(tmp_path)
     sid, key, turns, _emitted = _legacy(monkeypatch, db)
     try:
-        db.create_session(key, "test")
+        seed_session(db, key, "test")
         first = begin_runtime_epoch(db, instance_id="gateway-1")
         admit_session_input(db, epoch=first, principal_id="bot", session_id=key, request_id="dm-1",
                             payload={"text": "lost?"})
@@ -181,10 +208,10 @@ def test_an_unconfirmed_forward_is_never_reported_as_not_sent(monkeypatch, tmp_p
     """The owner's receipt timed out but the relay keeps going, so the prompt may already sit in the
     owner's FIFO: the refusal says to check the chat, with a reason the client never offers Retry for
     (a retry would admit a second copy under a fresh submission id)."""
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = _store(tmp_path)
     sid, key, turns, _emitted = _legacy(monkeypatch, db)
     try:
-        db.create_session(key, "test")
+        seed_session(db, key, "test")
         epoch = begin_runtime_epoch(db, instance_id="gateway")
         admit_session_input(db, epoch=epoch, principal_id="bot", session_id=key, request_id="dm-1",
                             payload={"text": "a DM"})
@@ -224,10 +251,10 @@ def test_a_receipt_lost_after_the_owner_queued_it_is_unconfirmed_not_resendable(
     from websockets.asyncio.server import serve
     from tui_gateway import owner_forward
 
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = _store(tmp_path)
     sid, key, turns, _emitted = _legacy(monkeypatch, db)
     try:
-        db.create_session(key, "test")
+        seed_session(db, key, "test")
         epoch = begin_runtime_epoch(db, instance_id="gateway")
         admit_session_input(db, epoch=epoch, principal_id="bot", session_id=key, request_id="dm-1",
                             payload={"text": "a DM"})
@@ -287,10 +314,10 @@ def test_an_owner_error_after_its_commit_is_unconfirmed_not_resendable(monkeypat
     in the owner's FIFO and survives a restart, so "Nothing was sent. Send it again" would queue a
     second copy under a fresh submission id: only a refusal raised before the write may say so."""
     import sqlite3
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = _store(tmp_path)
     sid, key, turns, _emitted = _legacy(monkeypatch, db)
     try:
-        db.create_session(key, "test")
+        seed_session(db, key, "test")
         epoch = begin_runtime_epoch(db, instance_id="gateway")
         admit_session_input(db, epoch=epoch, principal_id="bot", session_id=key, request_id="dm-1",
                             payload={"text": "a DM"})
@@ -327,10 +354,10 @@ def test_an_owner_error_after_its_commit_is_unconfirmed_not_resendable(monkeypat
 def test_a_prompt_the_owner_cannot_queue_is_refused_with_why_and_when(monkeypatch, tmp_path, case):
     """Where admission is impossible the refusal names why and says to send when the turn ends,
     with a transient reason (not SESSION_NOT_OWNED, whose card offers a new chat)."""
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = _store(tmp_path)
     sid, key, turns, _emitted = _legacy(monkeypatch, db)
     try:
-        db.create_session(key, "test")
+        seed_session(db, key, "test")
         epoch = begin_runtime_epoch(db, instance_id="gateway")
         admit_session_input(db, epoch=epoch, principal_id="bot", session_id=key, request_id="dm-1",
                             payload={"text": "a DM"})
@@ -347,8 +374,7 @@ def test_a_prompt_the_owner_cannot_queue_is_refused_with_why_and_when(monkeypatc
             monkeypatch.setattr(owner_forward, "connect_owner", refused)
         elif case == "owner_queue_full":
             # Sent, and refused by the owner's ledger inside its write: nothing was queued.
-            import hermes_state_runtime
-            monkeypatch.setattr(hermes_state_runtime, "ADMISSION_QUEUE_MAX", 0)
+            monkeypatch.setattr(_admissions, "ADMISSION_QUEUE_MAX", 0)
         else:
             params.update(truncate_before_user_ordinal=0, confirm_truncate=True)
         reply = server.handle_request({"id": "p", "method": "prompt.submit", "params": params})
@@ -366,10 +392,10 @@ def test_a_prompt_the_owner_cannot_queue_is_refused_with_why_and_when(monkeypatc
 def test_a_refused_image_send_does_not_wedge_later_text_sends(monkeypatch, tmp_path):
     """RT-37c live finding: an image send refused during a gateway turn left the image staged in the
     legacy session, so every later text-only send was refused as "a rewind or attachment" too."""
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = _store(tmp_path)
     sid, key, turns, _emitted = _legacy(monkeypatch, db)
     try:
-        db.create_session(key, "test")
+        seed_session(db, key, "test")
         epoch = begin_runtime_epoch(db, instance_id="gateway")
         first = admit_session_input(db, epoch=epoch, principal_id="bot", session_id=key, request_id="dm-1",
                                     payload={"text": "a DM"})

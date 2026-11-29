@@ -1,20 +1,24 @@
 """Broad recall must fail explicitly, without losing full-body tool-tail recall."""
 
-import json
 import logging
 import sqlite3
 from contextlib import contextmanager
 
 import pytest
 
-from hermes_state import SessionDB
-from tools.session_search_tool import session_search
+from persistence.sqlite._holder import StoreHolder
+from persistence.sqlite.conversation._store import search as search_store
+from persistence.sqlite.conversation._store import search_runtime as runtime
+from persistence.sqlite.conversation._store.messages import append_message
+from persistence.sqlite.conversation._store.search import search_messages
+from persistence.sqlite.conversation._store.sessions import create_session
+from tests.persistence_sqlite.core._search_seams import intercept_reads, recall
 
 
 @pytest.fixture
 def corpus(tmp_path):
-    db = SessionDB(db_path=tmp_path / "state.db")
-    db.create_session("history", source="cli", model="test")
+    db = StoreHolder(tmp_path / "state.db")
+    create_session(db, "history", source="cli", model="test")
     # Common identifier tokens and sparse matches force more than one progress interval.
     # The writer is autocommit; corpus setup needs one durable commit, not 4000.
     db._conn.execute("BEGIN")
@@ -35,20 +39,18 @@ def corpus(tmp_path):
     ("common", "user,assistant", "adaptive"),
 ])
 def test_broad_query_is_an_error_and_reader_is_reusable(corpus, monkeypatch, query, roles, detail):
-    import hermes_state_search_runtime as runtime
-
     clock = [runtime.time.monotonic()]
     monkeypatch.setattr(runtime.time, "monotonic", lambda: clock[0])
-    original = corpus._read_all
-    statements = []
+    statements, after_interrupt = [], []
 
-    def expire_at_search(sql, params=()):
-        if (" LIKE " in sql and "FROM messages m" in sql) or " MATCH " in sql:
-            statements.append(sql)
-            clock[0] += 31.0
-        return original(sql, params)
+    def expire_at_search(sql):
+        operation = runtime.current_search(corpus)
+        after_interrupt.append(operation is not None and operation.query_budget_expired)
+        statements.append(sql)
+        clock[0] += 31.0
 
-    monkeypatch.setattr(corpus, "_read_all", expire_at_search)
+    intercept_reads(monkeypatch, corpus,
+                    lambda sql: (" LIKE " in sql and "FROM messages m" in sql) or " MATCH " in sql, expire_at_search)
     returned = []
     original_return = corpus._return_read_conn
 
@@ -62,31 +64,35 @@ def test_broad_query_is_an_error_and_reader_is_reusable(corpus, monkeypatch, que
         original_return(conn)
 
     monkeypatch.setattr(corpus, "_return_read_conn", check_return)
-    result = json.loads(session_search(query=query, role_filter=roles, detail=detail, db=corpus))
+    result = recall(corpus, query=query, role_filter=roles, detail=detail)
     assert result["success"] is False, result
     assert "search too broad" in result["error"].lower()
     assert "refine" in result["error"].lower()
     assert "results" not in result
-    assert len(statements) == 1  # No fallback scan or partial success after interruption.
+    # No fallback scan or partial success after interruption.
+    assert statements and not any(after_interrupt)
+    if "user" in roles or roles == "tool":
+        assert len(statements) == 1
+    # With both conversation and tool roles the tool searches the word index first (a phrase lookup that
+    # finishes within one progress interval, then its trigram retry) and the tool rows by substring, where the
+    # budget interrupts; nothing runs after that.
     assert returned
 
 
 def test_nested_searches_share_budget_and_keep_tail_hits(corpus, monkeypatch, caplog):
-    import hermes_state_search as search
-    import hermes_state_search_runtime as runtime
-    from hermes_state_common import FTS_TOOL_CONTENT_PREFIX_CHARS
+    from persistence.sqlite._schema_ddl import FTS_TOOL_CONTENT_PREFIX_CHARS
 
-    corpus.append_message("history", "tool", "x" * FTS_TOOL_CONTENT_PREFIX_CHARS + " tailneedle")
+    append_message(corpus, "history", role="tool", content="x" * FTS_TOOL_CONTENT_PREFIX_CHARS + " tailneedle")
     clock = [runtime.time.monotonic()]
     monkeypatch.setattr(runtime.time, "monotonic", lambda: clock[0])
-    monkeypatch.setattr(search, "_search_slow_ms", lambda: 0)
+    monkeypatch.setattr(search_store, "_search_slow_ms", lambda: 0)
     with caplog.at_level(logging.INFO, logger="hermes_state"):
         with runtime.search_operation(corpus):
             # The queryless outer scope must acquire a budget when a query starts.
-            assert corpus.search_messages("tailneedle", role_filter=["tool"], fields=["id"])
+            assert search_messages(corpus, "tailneedle", role_filter=["tool"], fields=["id"])
             clock[0] += 31.0
             with pytest.raises(sqlite3.OperationalError, match="search too broad"):
-                corpus.search_messages("common", role_filter=["tool"], fields=["id"])
+                search_messages(corpus, "common", role_filter=["tool"], fields=["id"])
     lines = [r.getMessage() for r in caplog.records if "slow session search:" in r.getMessage()]
     assert len(lines) == 1
     assert "path=like_scan" in lines[0]
@@ -119,8 +125,8 @@ def test_browse_and_transcript_shapes_never_install_a_deadline(corpus, monkeypat
         yield
 
     with no_deadline():
-        assert json.loads(session_search(db=corpus))["success"]
-        assert json.loads(session_search(db=corpus, session_id="history", query=ignored_query))["success"]
-        assert json.loads(session_search(
-            db=corpus, session_id="history", around_message_id=1, query=ignored_query,
-        ))["success"]
+        assert recall(corpus)["success"]
+        # A session_id with a query searches inside that session, which is query-bearing recall and takes the
+        # deadline by design; the whole-session read is the queryless shape.
+        assert recall(corpus, session_id="history")["success"]
+        assert recall(corpus, session_id="history", around_message_id=1, query=ignored_query)["success"]

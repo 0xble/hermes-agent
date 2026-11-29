@@ -90,6 +90,34 @@ def _base_fts_triggers(db_path):
     return {row[0] for row in rows}
 
 
+def _search_with_writer_held(db, monkeypatch, query):
+    """``search_messages`` on another thread while this one holds the writer lock, with every writer-side repair
+    (persistent detach, full rebuild) failing the test: a live search over damage must take none of them."""
+    from concurrent.futures import ThreadPoolExecutor
+    from persistence.sqlite import _holder
+
+    def writer_repair(*_args, **_kwargs):
+        raise AssertionError("live search must not repair the FTS index through the writer")
+
+    monkeypatch.setattr(search, "rebuild_fts", writer_repair)
+    monkeypatch.setattr(_schema, "_enter_fts_fail_open", writer_repair)
+    monkeypatch.setattr(_holder, "_enter_fts_fail_open", writer_repair)
+    db._lock.acquire()
+    try:
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            return executor.submit(search_messages, db, query).result(timeout=10)
+    finally:
+        db._lock.release()
+
+
+def _assert_stale_in_memory_only(db, db_path):
+    """The handle answers from stored rows from now on; nothing on disk changed (no breadcrumb, triggers intact)."""
+    assert db._fts_stale is True
+    assert db._fts_enabled is True  # the next write that reaches the damage still detaches it persistently
+    assert _meta_value(db_path, FTS_STALE_KEY) is None
+    assert _base_fts_triggers(db_path)
+
+
 class TestRuntimeFtsRebuild:
     def test_reap_candidates_exclude_uninspectable_holder_suspicions(
         self, tmp_path
@@ -453,10 +481,11 @@ class TestRuntimeFtsRebuild:
         assert any("needle" in (row.get("snippet") or "") for row in results)
         assert db._fts_stale is True
 
-    def test_search_messages_surfaces_corruption_without_writer_repair(
+    def test_search_messages_answers_corruption_without_writer_repair(
         self, db, tmp_path, monkeypatch
     ):
-        """Search reports damage without waiting for the writer to detach indexes."""
+        """Search answers damage from stored rows without the writer: the handle goes stale in memory only,
+        and the persistent repair waits for the next write or housekeeping."""
         if not db._fts_enabled:
             pytest.skip("FTS5 unavailable in this build")
         db_path = tmp_path / "state.db"
@@ -464,23 +493,18 @@ class TestRuntimeFtsRebuild:
         append_message(db, "s1", "user", "a searchable needle here")
 
         _corrupt_fts(db_path)
-        monkeypatch.setattr(
-            search,
-            "rebuild_fts",
-            lambda _holder: pytest.fail("live search must not rebuild the full FTS index"),
-        )
+        rows = _search_with_writer_held(db, monkeypatch, "needle")
 
-        with pytest.raises(sqlite3.DatabaseError, match="corrupt structure"):
-             search_messages(db, "needle")
-
+        assert any("searchable needle" in (row.get("snippet") or "") for row in rows)
+        _assert_stale_in_memory_only(db, db_path)
+        assert retry_deferred_fts_recovery(db) is True  # housekeeping repairs it under the writer
         assert db._fts_stale is False
-        assert _meta_value(db_path, FTS_STALE_KEY) is None
-        assert _base_fts_triggers(db_path)
+        assert search_messages(db, "needle")
 
-    def test_trigram_search_surfaces_corruption_without_writer_repair(
+    def test_trigram_search_answers_corruption_without_writer_repair(
         self, db, tmp_path, monkeypatch
     ):
-        """Trigram readers report damage without mutating shared derived indexes."""
+        """Trigram readers answer damage from stored rows without mutating shared derived indexes."""
         if not db._fts_enabled:
             pytest.skip("FTS5 unavailable in this build")
         if not db._trigram_available:
@@ -490,19 +514,11 @@ class TestRuntimeFtsRebuild:
         append_message(db, "s1", "user", "关于大别山项目的进展报告")
 
         _corrupt_trigram_fts(db_path)
-        monkeypatch.setattr(
-            search,
-            "rebuild_fts",
-            lambda _holder: pytest.fail("live search must not rebuild the full FTS index"),
-        )
-
         # >=3 CJK chars per token → routed to the trigram branch.
-        with pytest.raises(sqlite3.DatabaseError, match="corrupt structure"):
-             search_messages(db, "大别山项目")
+        rows = _search_with_writer_held(db, monkeypatch, "大别山项目")
 
-        assert db._fts_stale is False
-        assert _meta_value(db_path, FTS_STALE_KEY) is None
-        assert _base_fts_triggers(db_path)
+        assert any("大别山项目" in (row.get("snippet") or "") for row in rows)
+        _assert_stale_in_memory_only(db, db_path)
 
     def test_corruption_fails_open_and_rebuilds_on_reopen(self, db, tmp_path):
         if not db._fts_enabled:

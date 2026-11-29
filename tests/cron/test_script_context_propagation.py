@@ -63,18 +63,18 @@ def test_job_script_callers_propagate_cron_context(tmp_path, monkeypatch, mode):
         else:
             from types import SimpleNamespace
             from gateway import session_cron
-            from hermes_state_registry import acquire, release
+            from persistence_assembly import open_persistence, profile_scope
 
             # Exercise the admitted worker using its canonical shared store, not the RPC client.
-            db = acquire(home / "state.db")
+            db = open_persistence(profile_scope(home=home))
             token = session_cron.bind_execution(
-                SimpleNamespace(db=db), "cron_context-probe", job["id"], None)
+                SimpleNamespace(persistence=db), "cron_context-probe", job["id"], None)
             try:
                 success, _doc, _response, error = run_job(job)
                 assert success, error
             finally:
                 session_cron._execution.reset(token)
-                release(db)
+                db.close()
         assert json.loads(observed.read_text(encoding="utf-8")) == {
             "HERMES_SESSION_ID": "cron_context-probe",
             "HERMES_SESSION_PROFILE": "default",

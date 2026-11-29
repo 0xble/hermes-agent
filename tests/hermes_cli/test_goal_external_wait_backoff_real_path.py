@@ -20,6 +20,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from hermes_cli.cli_loops_mixin import CLILoopsMixin, _is_self_injected_turn
+from tests.fixtures.storage_seed import append_message, ensure_session
 
 
 @pytest.fixture()
@@ -62,7 +63,7 @@ def _new_goal():
 
     sid = f"real-s2-{uuid.uuid4().hex}"
     db = goals._get_session_db()
-    db.ensure_session(sid, source="test")
+    ensure_session(db, sid, source="test")
     manager = goals.GoalManager(sid, default_max_turns=20)
     manager.set("wait for external consolidation", max_turns=20)
     return sid, db, manager
@@ -91,7 +92,7 @@ def _record_terminal_turn(
     """Persist the same assistant tool-call + tool-result rows the runtime writes."""
     call_id = f"real-call-{index}"
     timestamp = time.time()
-    db.append_message(
+    append_message(db, 
         sid,
         "assistant",
         "",
@@ -105,7 +106,7 @@ def _record_terminal_turn(
             }
         ],
     )
-    db.append_message(
+    append_message(db, 
         sid,
         "tool",
         json.dumps({"output": output, "exit_code": 0}),
@@ -121,7 +122,7 @@ def _record_tool_result(
     """Persist one real assistant tool-call/result pair for a non-terminal tool."""
     call_id = f"real-{tool_name}-{index}-{uuid.uuid4().hex}"
     timestamp = time.time()
-    db.append_message(
+    append_message(db, 
         sid,
         "assistant",
         "",
@@ -132,7 +133,7 @@ def _record_tool_result(
             "function": {"name": tool_name, "arguments": json.dumps(arguments)},
         }],
     )
-    db.append_message(
+    append_message(db, 
         sid,
         "tool",
         output,
@@ -330,12 +331,12 @@ def test_real_actionable_evidence_and_user_turn_reset_shared_wait_streak(hermes_
 
     call_id = "real-actionable-call"
     stamp = time.time()
-    db.append_message(
+    append_message(db, 
         sid, "assistant", "", timestamp=stamp,
         tool_calls=[{"id": call_id, "type": "function", "function": {
             "name": "apply_patch", "arguments": json.dumps({"patch": "*** Begin patch"})}}],
     )
-    db.append_message(
+    append_message(db, 
         sid, "tool", "patch applied", tool_name="apply_patch", tool_call_id=call_id,
         timestamp=stamp + 0.001,
     )
@@ -660,6 +661,9 @@ def test_real_cli_tui_input_provenance_reaches_goal_evaluator_as_automatic(herme
     tui.handle_bang_shell = lambda _value: False
     tui._print_user_message_preview = lambda _value: None
     tui._turn_summary_begin = lambda: None
+    # CLIChatTurnMixin's program status and resume reporters, not composed here.
+    tui._sync_program_status = lambda: None
+    tui._sync_program_resume = lambda **_kwargs: None
     tui._tui_after_turn = lambda: tui._maybe_continue_goal_after_turn()
     def chat(*_args, **_kwargs):
         tui.conversation_history = [{"role": "assistant", "content": "automatic result"}]

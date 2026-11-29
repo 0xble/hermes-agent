@@ -6,21 +6,21 @@ import pytest
 
 from hermes_cli.config_migrations_alias_routing import apply_routing_migration, plan_routing_migration
 from hermes_cli.config_migrations_model_aliases import migrate_stores
-from hermes_state import SessionDB
+from persistence_assembly import open_persistence, profile_scope
 
 
 ALIASES = {"attended": {"model": "opus", "provider": "custom:claude"}}
 
 
 def _seed(home, key="topic", *, scope="", model="@attended"):
-    db = SessionDB(home / "state.db")
+    store = open_persistence(profile_scope(home=home))
     try:
-        db.save_gateway_routing_entry(key, json.dumps({
+        store.routing.upsert_routing_entry(key, json.dumps({
             "session_id": "original", "model_override": {"model": model, "provider": "stale"},
             "custom_counter": 7,
-        }), scope=scope)
+        }), routing_scope=scope)
     finally:
-        db.close()
+        store.close()
 
 
 def _rows(home):

@@ -76,7 +76,7 @@ def test_unknown_resolution_atomically_revokes_worker_before_unblocking(backend,
     holder = store.holder()
     with pytest.raises(AuthorityRefusal, match='stale_generation'):
         adopt_worker_execution(holder, epoch=epoch, **assignment, adoption_secret='private')
-    with pytest.raises(AuthorityRefusal, match='stale_epoch'):
+    with pytest.raises(AuthorityRefusal, match='stale_generation'):
         append(holder, epoch=epoch, **assignment, sequence=1, content='late')
     assert get_messages(holder, 's') == []
     assert claim_session_input(holder, epoch=epoch, session_id='s')['admission_id'] == follower['admission_id']

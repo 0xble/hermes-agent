@@ -13,8 +13,7 @@ from agent.interrupt_control import InterruptControlMixin
 from gateway import session_finite, session_queued_controls
 from gateway.session_contract import SessionRef
 from persistence_assembly import store_location
-from hermes_state_runtime import claim_session_input, find_session_admission, get_session_admission, recover_session_inputs
-from tests.fakes.runtime_owner import begin_runtime_epoch
+from tests.fixtures.storage_seed import seed_session
 from tests.gateway.test_prompt_queued_controls import Turn, _call, _completions, _connection, _ledger, interactive
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 from tests.gateway.test_session_authority_cancel_settlement import ACTOR, REF, _authority, _submit

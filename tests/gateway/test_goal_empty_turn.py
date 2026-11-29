@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from gateway.run_goals import GatewayGoalsMixin
+from tests.fixtures.storage_seed import ensure_session
 
 
 @pytest.mark.asyncio
@@ -63,7 +64,7 @@ async def test_gateway_turn_evaluates_empty_success_and_releases_loop(hermes_hom
     from hermes_cli.session_controls import loop_wake_metadata
     event.metadata = {**(event.metadata or {}), **loop_wake_metadata(entry.session_id, loop.state)}
     db = goals._get_session_db()
-    db.ensure_session(entry.session_id, source="telegram")
+    ensure_session(db, entry.session_id, source="telegram")
     judged = []
     executed = []
 

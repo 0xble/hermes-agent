@@ -222,7 +222,7 @@ def _run_pending_compaction(db_path: Path) -> dict[str, Any]:
                        "acknowledgement; the request stays pending for the next start")
         return {"status": "deferred_release"}
 
-    from persistence.sqlite._state.holders import foreign_state_db_holders, in_process_state_db_holders
+    from persistence.sqlite._state.holders import foreign_state_db_holders
 
     holders = foreign_state_db_holders(db_path)
     if holders:
@@ -232,12 +232,19 @@ def _run_pending_compaction(db_path: Path) -> dict[str, Any]:
             ", ".join(f"{pid}:{target}" for pid, target in holders[:3]))
         return {"status": "deferred_holders", "holders": len(holders)}
 
-    from hermes_state import SessionDB
+    from persistence.core.admin import AdminUnsupported
+    from persistence_assembly import open_store_admin
 
-    db = SessionDB(db_path=db_path)
-    try:
-        pragmas = db._page_pragmas(("page_count", "freelist_count", "page_size"),
-                                   "state.db compaction: could not read page counts: %s")
+    admin = open_store_admin(db_path, read_only=False)
+    if isinstance(admin, AdminUnsupported):
+        cancel_request(db_path)
+        logger.info("state.db compaction request dropped: the configured store has no physical admin")
+        return {"status": "no_store"}
+    # Hold the registry's writer for the whole run: the page read, the holder re-check and VACUUM share
+    # one generation, and its connection carries the progress handler.
+    with admin._writer("vacuum") as writer:
+        pragmas = admin._page_pragmas(("page_count", "freelist_count", "page_size"),
+                                      "state.db compaction: could not read page counts: %s")
         if pragmas is None:
             raise RuntimeError("could not read page counts")
         page_count, freelist, page_size = pragmas
@@ -249,7 +256,7 @@ def _run_pending_compaction(db_path: Path) -> dict[str, Any]:
             return {"status": "skipped_disk", "detail": shortfall}
         # Re-check right before the rewrite: nothing in this process may hold another generation,
         # and a process that opened the store since the first scan must not be rewritten under.
-        holders = foreign_state_db_holders(db_path) + in_process_state_db_holders(db_path, exclude=db)
+        holders = list(admin.vacuum_blockers())
         if holders:
             logger.warning("state.db compaction deferred: %d holder(s) appeared before the rewrite; "
                            "the request stays pending", len(holders))
@@ -263,11 +270,9 @@ def _run_pending_compaction(db_path: Path) -> dict[str, Any]:
             request.get("requested_at") or "unknown time", before / 2**30,
             100.0 * freelist / page_count if page_count else 0.0)
         started = time.monotonic()
-        with _ProgressLease(db_path, db._conn):
-            optimized = db.vacuum()
+        with _ProgressLease(db_path, writer._conn):
+            optimized = admin.vacuum()
         after = os.path.getsize(db_path)
-    finally:
-        db.close()
     cancel_request(db_path)
     elapsed = time.monotonic() - started
     logger.info(

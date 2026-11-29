@@ -37,7 +37,7 @@ def _claimed_card(tmp_path, monkeypatch, **task_fields):
 
 
 def test_claim_freezes_task_policy_and_rejects_forgery(tmp_path, monkeypatch):
-    from hermes_state_runtime import RuntimeStoreError
+    from persistence.core.errors import AuthorityRefusal
     task, workspace, connection, params = _claimed_card(
         tmp_path, monkeypatch, skills=['owned-skill'], goal_mode=True, goal_max_turns=3,
         model_override='loop-model', provider_override='custom')
@@ -120,7 +120,7 @@ def test_an_alias_pin_that_no_longer_resolves_blocks_the_card(tmp_path, monkeypa
     """The stored ``@`` keeps an alias pin an alias: once the owner's config drops it, dispatch
     blocks the card with the reason instead of sending the name as a model id. A raw id stays raw
     even when an alias of that name is added later."""
-    from hermes_state_runtime import RuntimeStoreError
+    from persistence.core.errors import AuthorityRefusal
     from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_db_connect import connect_closing
     from gateway.session_kanban import build_kanban_policy
@@ -128,7 +128,7 @@ def test_an_alias_pin_that_no_longer_resolves_blocks_the_card(tmp_path, monkeypa
     monkeypatch.setattr('hermes_cli.config.load_config_readonly', lambda *a, **k: aliases)
     task, workspace, connection, params = _claimed_card(tmp_path, monkeypatch, model_override='opus')
     assert task.model_override == '@opus'
-    with pytest.raises(RuntimeStoreError, match='invalid_kanban_claim'):
+    with pytest.raises(AuthorityRefusal, match='invalid_kanban_claim'):
         build_kanban_policy(connection, params, dict(_PROFILE))
     with connect_closing(board='owned') as conn:
         blocked = kb.get_task(conn, task.id)
@@ -250,7 +250,7 @@ def test_card_admission_commits_and_restores_off_the_loop(monkeypatch):
     def stage(authority, actor, params, **kwargs):
         return {'session_id': 'card-session'}
 
-    def commit(db, *, epoch, receipt):
+    def commit(store, *, epoch, receipt):
         threads['commit'] = threading.get_ident()
 
     async def restore(authority, sid, *, admission_gate=True):  # the async restore runs its store work off-loop
@@ -258,10 +258,10 @@ def test_card_admission_commits_and_restores_off_the_loop(monkeypatch):
         return SimpleNamespace(session_id=sid)
 
     monkeypatch.setattr('gateway.session_local.stage_local_session', stage)
-    monkeypatch.setattr('hermes_state_local.commit_local_session', commit)
+    monkeypatch.setattr('gateway.session_local.commit_local_session', commit)
     monkeypatch.setattr('gateway.session_local_recovery.restore_local_session_async', restore)
     monkeypatch.setattr('gateway.session_runtime_workers.persist_work_count', lambda authority: None)
-    authority = SimpleNamespace(db=object(), epoch=1)
+    authority = SimpleNamespace(persistence=object(), epoch=1)
 
     async def admit():
         threads['loop'] = threading.get_ident()

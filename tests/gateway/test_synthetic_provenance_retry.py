@@ -5,11 +5,18 @@ import pytest
 
 from gateway.session_envelope import _adapter_event, _snapshot_native, snapshot_native
 from gateway.session_ingress_media import ingress_fingerprint
-from hermes_state_keys import admission_fingerprint
-from hermes_state_runtime import admit_session_input
+from gateway.session_authority import admission_row
+from persistence.authority.vocabulary import admission_fingerprint
+from persistence.core.errors import AuthorityRefusal
 from tests.fakes.runtime_owner import initialize_session_authority
 from tests.gateway.test_unknown_synthetic_settles import _codec, _producer
 from tests.gateway.test_unknown_automation_settles import _runner
+
+
+def _admit(authority, *, payload, **args):
+    """Admit through the authority's store; the admission row dict an exact retry must return unchanged."""
+    record, _created = authority.persistence.admissions.admit(payload=payload, **args)
+    return admission_row(record)
 
 
 @pytest.mark.parametrize('boundary', ['admission', 'ingress'])
@@ -61,7 +68,7 @@ async def test_exact_legacy_native_retry_ignores_new_absorbed_provenance(tmp_pat
             legacy['native_text_v1'].update(absorbed_synthetic=[None], attended_activity={})
         args = dict(epoch=authority.epoch, principal_id='messaging:test',
                     session_id=entry.session_id, request_id=event.message_id)
-        first = admit_session_input(authority.db, payload=legacy, **args)
+        first = _admit(authority, payload=legacy, **args)
         # Exercise the serializer's pre-provenance retry compatibility branch. Source/auth
         # validation is not under test; reuse the source already validated above.
         def snapshot():
@@ -73,12 +80,11 @@ async def test_exact_legacy_native_retry_ignores_new_absorbed_provenance(tmp_pat
         if persisted_local:
             from gateway.session_unattended_unknown import is_unattended
             assert not is_unattended({'principal_id': 'messaging:test', 'payload': retry})
-        assert admit_session_input(authority.db, payload=retry, **args) == first
+        assert _admit(authority, payload=retry, **args) == first
         event.text += ' changed'
         changed = snapshot()
         assert 'provenance' in changed['native_text_v1'], 'only exact legacy retries omit provenance'
-        from hermes_state_runtime import RuntimeStoreError
-        with pytest.raises(RuntimeStoreError, match='admission_conflict'):
-            admit_session_input(authority.db, payload=changed, **args)
+        with pytest.raises(AuthorityRefusal, match='admission_conflict'):
+            _admit(authority, payload=changed, **args)
     finally:
         store.close_all_db_handles()

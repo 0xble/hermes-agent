@@ -8,7 +8,8 @@ import time
 import pytest
 
 from gateway.session_ingress_media import _media_root, capture_native_media, release_admission_media
-from tests.fixtures.storage_seed import seed_messages, seed_session
+from tests.fixtures.storage_holder import raw_holder
+from tests.fixtures.storage_seed import append_message, ensure_session, seed_messages, seed_session
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 from tests.fakes.runtime_owner import begin_runtime_epoch
 
@@ -62,11 +63,12 @@ def test_the_history_owner_check_reads_only_the_admitting_conversations(tmp_path
     monkeypatch.setattr(media_module, '_last_sweep', {}, raising=False)
     db, row, retained = _settled_native_document(tmp_path, monkeypatch, lambda path: 'page 3?')
     try:
-        db.create_session('child', source='telegram', parent_session_id='s')
-        db.create_session('elsewhere', source='telegram')
-        db.append_message('child', 'user', f'It is saved at: {retained}')
+        ensure_session(db, 'child', source='telegram', parent_session_id='s')
+        ensure_session(db, 'elsewhere', source='telegram')
+        append_message(db, 'child', 'user', f'It is saved at: {retained}')
         statements = []
-        original_read_ctx = db._read_ctx
+        holder = raw_holder(db)
+        original_read_ctx = holder._read_ctx
 
         @contextmanager
         def traced_read_ctx(*args, **kwargs):
@@ -76,8 +78,8 @@ def test_the_history_owner_check_reads_only_the_admitting_conversations(tmp_path
                     yield read
                 finally:
                     read.set_trace_callback(None)
-        monkeypatch.setattr(db, '_read_ctx', traced_read_ctx)
-        release_admission_media(db, row['admission_id'])
+        monkeypatch.setattr(holder, '_read_ctx', traced_read_ctx)
+        release_admission_media(db, row.admission_id)
         assert os.path.exists(retained), 'its own conversation family still names the bytes'
         scans = [sql for sql in statements if 'FROM messages' in sql and 'instr(content' in sql]
         assert scans and all('INDEXED BY idx_messages_session_id' in sql for sql in scans), scans

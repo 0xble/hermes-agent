@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from typing import Any, Callable, Optional, TYPE_CHECKING, cast
-from contextlib import nullcontext, suppress
+from contextlib import suppress
 import asyncio
 import inspect
 import logging
@@ -25,7 +25,7 @@ from gateway.run_turn import (
 from gateway.run_turn_final_reconcile import edit_streamed_message, owns_reconcilable_preview
 from gateway.run_turn_pending import _drain_leftover_steer
 from gateway.run_turn_stream_delivery import stream_confirmed_final_delivery
-from gateway.session_context import bound_turn_origin, scoped_turn_actor, set_turn_origin
+from gateway.session_context import bound_turn_origin, set_turn_origin
 from gateway.warning_notifications import diagnostic_metadata, diagnostic_turn_muted
 from gateway.zero_cut_handover_drain import handover_runs_followups
 from agent.session_activity import format_iteration_progress
@@ -1026,7 +1026,6 @@ class GatewayTurnExecutionMixin:
                     return result
 
             # Each drained follow-up is its own turn: bind its origin, not the chain head's.
-            # Event-less interrupt/steer text continues the turn it follows, so it keeps that origin.
             _head_origin = bound_turn_origin()
             # Event-less follow-ups are human input: the drain discards control interrupts and
             # carries late steers as text. Only a queued event can supply a background origin.
@@ -1048,9 +1047,9 @@ class GatewayTurnExecutionMixin:
             try:
                 bind_agent_start(pending_event)
                 _followup_receipt = current_receipt()
-                actor_scope = (scoped_turn_actor(pending_event, self._session_state(next_session_key).turn)
-                               if pending_event is not None else nullcontext())
-                with actor_scope:
+                # The follow-up runs under its own event, or a carry-over event for event-less
+                # steer/interrupt text: its own sender and producer, never the chain head's.
+                with self._follow_up_turn_scope(next_session_key, source, pending_event, pending or ""):
                     loop_completion_identity = await self._run_in_executor_with_context(
                         loop_completion.capture_loop_identity, session_id)
                     followup_result = await self._run_agent(

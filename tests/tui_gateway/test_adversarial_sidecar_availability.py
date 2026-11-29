@@ -4,7 +4,7 @@ import pytest
 from gateway.runtime_bootstrap import _PURPOSE_CAPABILITIES
 from gateway.session_authority import SessionAuthority
 from gateway.session_controls import AuthorityConnection
-from hermes_state import SessionDB
+from persistence_assembly import open_persistence, profile_scope
 from tests.fakes.runtime_owner import begin_runtime_epoch
 from tui_gateway import server
 from tui_gateway.ws import _dispatch_request
@@ -15,8 +15,9 @@ from tui_gateway.ws import _dispatch_request
 async def test_registered_presentation_sidecar_remains_available_on_canonical_transport(method, params, tmp_path, monkeypatch):
     monkeypatch.setattr(server, '_LONG_HANDLERS', server._LONG_HANDLERS - {method})
     home = str(server._launch_home())
-    with SessionDB(db_path=tmp_path / 'state.db') as db:
-        authority = SessionAuthority(SimpleNamespace(), profile_id=home, instance_id='review', db=db,
+    db = open_persistence(profile_scope(home=tmp_path))
+    try:
+        authority = SessionAuthority(SimpleNamespace(), profile_id=home, instance_id='review', persistence=db,
                                      epoch=begin_runtime_epoch(db, instance_id='review'))
         viewer = AuthorityConnection(authority, None, {'user_id': 'human', 'profile_id': home,
             'capabilities': _PURPOSE_CAPABILITIES['interactive']})
@@ -28,3 +29,5 @@ async def test_registered_presentation_sidecar_remains_available_on_canonical_tr
             assert result is not None and result.get('error', {}).get('code') != -32601
         finally:
             await viewer.close()
+    finally:
+        db.close()

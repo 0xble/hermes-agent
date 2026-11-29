@@ -1468,8 +1468,9 @@ class SessionStore(
         durable = None
         if refresh:
             try:
-                loader = self._routing_db_method("load_gateway_routing_entry")
-                payload = loader(session_key, scope=self._routing_scope()) if loader else None
+                handle = self._routing_persistence
+                payload = (handle.routing.load_routing_entry(session_key, routing_scope=self._routing_scope())
+                           if handle is not None else None)
                 durable = self._routing_entry_from_json(session_key, payload) if payload else None
             except Exception:
                 logger.debug("attended activity refresh failed for %s", session_key, exc_info=True)

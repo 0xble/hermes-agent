@@ -498,18 +498,20 @@ def test_queued_delegation_is_visible_to_action_list_and_routes_to_owner():
 
 def test_queued_delegation_controls_follow_compression_lineage(tmp_path):
     """A rotated parent must still list and cancel queued work before admission."""
-    from hermes_state import SessionDB
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_seed import seed_messages, seed_session
     from tools.delegate_tool_registry import _handle_control_action, _list_payload
 
     release = threading.Event()
     started = threading.Event()
-    db = SessionDB(db_path=tmp_path / "lineage.db")
-    db.create_session(session_id="parent-old", source="tui", model="test")
-    db.append_message(session_id="parent-old", role="user", content="before compression")
-    db.end_session("parent-old", end_reason="compression")
-    db.create_session(session_id="parent-new", source="tui", model="test", parent_session_id="parent-old")
-    db.append_message(session_id="parent-new", role="user", content="after compression")
-    parent = SimpleNamespace(session_id="parent-new", _session_db=db)
+    (tmp_path / "lineage").mkdir()
+    db = open_persistence(profile_scope(home=tmp_path / "lineage"))
+    seed_session(db, "parent-old", "tui", model="test")
+    seed_messages(db, "parent-old", {"role": "user", "content": "before compression"})
+    db.sessions.end("parent-old", "compression")
+    seed_session(db, "parent-new", "tui", model="test", parent_session_id="parent-old")
+    seed_messages(db, "parent-new", {"role": "user", "content": "after compression"})
+    parent = SimpleNamespace(session_id="parent-new", _session_db=db, persistence=db)
     first = ad.dispatch_async_delegation(
         goal="occupy", context=None, toolsets=None, role="leaf", model="m",
         session_key="owner", parent_session_id="parent-old",
@@ -524,7 +526,7 @@ def test_queued_delegation_controls_follow_compression_lineage(tmp_path):
     try:
         assert first["status"] == "dispatched"
         assert queued["status"] == "queued"
-        assert db.resolve_resume_session_id("parent-old") == "parent-new"
+        assert db.lineage.resolve_resume_target("parent-old") == "parent-new"
         payload = _list_payload(parent)
         assert any(item["delegation_id"] == queued["delegation_id"] for item in payload["subagents"])
         stopped = json.loads(_handle_control_action("stop", queued["delegation_id"], None, parent))

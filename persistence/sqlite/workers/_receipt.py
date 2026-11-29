@@ -46,11 +46,12 @@ def _worker_turn(holder, conn, session_id, payload, operation):
     from ..authority.coordination import _claim_lease_row
     from ..conversation._store.compression import _session_turn_lease_key_on_conn
     from process_identity import holder_process_is_dead
-    if set(payload) != {'holder', 'ttl_seconds'}:
+    expires = operation == 'turn.expires'
+    if set(payload) != ({'holder'} if expires else {'holder', 'ttl_seconds'}):
         raise AuthorityRefusal('invalid_params')
     lease_holder = _text(payload['holder'])
     ttl = payload.get('ttl_seconds', 300)
-    if type(ttl) not in (float, int) or not 0.1 <= ttl <= 3600:
+    if not expires and (type(ttl) not in (float, int) or not 0.1 <= ttl <= 3600):
         raise AuthorityRefusal('invalid_params')
     key = _session_turn_lease_key_on_conn(holder, conn, session_id)
     now = time.time()
@@ -58,10 +59,45 @@ def _worker_turn(holder, conn, session_id, payload, operation):
         value = _claim_lease_row(conn, 'session_turn_leases', 'conversation_id', key,
             lease_holder, now, now + ttl,
             lambda h, e: float(e) <= now or holder_process_is_dead(h))[0]
+    elif expires:
+        row = conn.execute('SELECT expires_at FROM session_turn_leases WHERE conversation_id=? AND holder=?',
+                           (key, lease_holder)).fetchone()
+        value = float(row[0]) if row else None
     else:
         value = conn.execute('UPDATE session_turn_leases SET expires_at=? WHERE conversation_id=? AND holder=?',
                              (now + ttl, key, lease_holder)).rowcount > 0
     return {'value': value}
+
+
+_APPEND_ONE_FIELDS = frozenset({
+    'role', 'content', 'tool_name', 'tool_calls', 'tool_call_id', 'token_count',
+    'finish_reason', 'reasoning', 'reasoning_content', 'reasoning_details',
+    'codex_reasoning_items', 'codex_message_items', 'platform_message_id', 'observed',
+    'effect_disposition', '_compressed_summary', 'timestamp', 'api_content',
+    'display_kind', 'display_metadata', 'message_uid',
+})
+_APPEND_ONE_GUARDS = frozenset({'archived', 'compression_lock_holder', 'turn_lease_holder', 'turn_lease_ttl_seconds'})
+
+
+def _worker_append_one(holder, conn, session_id, payload):
+    """One fresh occurrence (``append_message``), optionally archived, on the receipt transaction."""
+    if (set(payload) - (_APPEND_ONE_FIELDS | _APPEND_ONE_GUARDS)
+            or payload.get('role') not in ('user', 'assistant', 'system', 'tool')
+            or type(payload.get('archived', False)) is not bool):
+        raise AuthorityRefusal('invalid_params')
+    for key in ('compression_lock_holder', 'turn_lease_holder'):
+        if payload.get(key) is not None:
+            _text(payload[key])
+    ttl = payload.get('turn_lease_ttl_seconds', 300.0)
+    if type(ttl) not in (int, float) or not 0.1 <= ttl <= 3600:
+        raise AuthorityRefusal('invalid_params')
+    from ..conversation._store.messages import insert_single_message, prepare_single_message
+    message = {key: value for key, value in payload.items() if key in _APPEND_ONE_FIELDS}
+    params, tool_count = prepare_single_message(holder, session_id, message)
+    row_id = insert_single_message(holder, conn, session_id, params, tool_count,
+        archived=payload.get('archived', False), compression_lock_holder=payload.get('compression_lock_holder'),
+        turn_lease_holder=payload.get('turn_lease_holder'), turn_lease_ttl_seconds=ttl)
+    return {'row_id': row_id}
 
 
 def _worker_usage(holder, conn, session_id, payload, *, auxiliary=False):
@@ -137,11 +173,12 @@ def mutate_worker_execution(holder, *, epoch, execution_id, session_id, generati
         'session.tail_role': worker_tail_role,
         'session.row_role': worker_row_role,
         'transcript.append': _worker_append,
+        'transcript.append_one': _worker_append_one,
         'execution.finish': _worker_finish,
         'usage.main': _worker_usage,
         'usage.auxiliary': lambda holder, conn, sid, p: _worker_usage(holder, conn, sid, p, auxiliary=True),
         **{name: (lambda holder, conn, sid, p, op=name: _worker_turn(holder, conn, sid, p, op))
-           for name in ('turn.acquire', 'turn.renew')},
+           for name in ('turn.acquire', 'turn.renew', 'turn.expires')},
     }
     return apply_worker_receipt(holder, epoch=epoch, execution_id=execution_id, session_id=session_id,
                                 generation=generation, sequence=sequence, operation=operation,
@@ -166,10 +203,8 @@ def apply_worker_receipt(holder, *, epoch, execution_id, session_id, generation,
     digest = admission_fingerprint(canonical_target=session_id,
                                   payload={'operation': operation, 'payload': json.loads(encoded)})
     def write(conn):
-        _epoch(conn, epoch)
         row = worker_receipt_assignment(conn, execution_id, session_id, generation, sequence, digest)
-        if row['owner_epoch'] != epoch:
-            raise AuthorityRefusal('stale_epoch')
+        terminal = row['status'] == 'terminal'
         old = conn.execute('SELECT * FROM worker_receipts WHERE execution_id=? AND sequence=?',
                            (execution_id, sequence)).fetchone()
         if old is not None:
@@ -178,7 +213,19 @@ def apply_worker_receipt(holder, *, epoch, execution_id, session_id, generation,
             from ._runtime_workers import retired_receipt
             if retired_receipt(old['result_json']):
                 raise AuthorityRefusal('stale_generation')  # a terminal execution's read copy
-            return json.loads(old['result_json'])
+        elif terminal:
+            # Retirement is final, not an invitation to reconnect to a new epoch.
+            raise AuthorityRefusal('stale_generation')
+        try:
+            _epoch(conn, epoch)
+        except AuthorityRefusal:
+            if terminal:
+                raise AuthorityRefusal('stale_generation') from None
+            raise
+        if row['owner_epoch'] != epoch:
+            raise AuthorityRefusal('stale_generation' if terminal else 'stale_epoch')
+        if old is not None:
+            return json.loads(old['result_json'])  # retain exact mutation acknowledgements
         if row['status'] not in ('registered', 'running'):
             raise AuthorityRefusal('stale_generation')
         if sequence != row['last_sequence'] + 1:
@@ -200,4 +247,7 @@ def apply_worker_receipt(holder, *, epoch, execution_id, session_id, generation,
             from ._runtime_workers import compact_terminal_receipts
             compact_terminal_receipts(conn, execution_id)
         return result
-    return holder._execute_write(write, patience_s=holder._TRANSCRIPT_WRITE_PATIENCE_S)
+    from ..authority.runtime_privacy import execute_owned_write, resolve_worker_owners, worker_owners
+    owners = worker_owners(session_id, operation, payload)
+    return execute_owned_write(holder, write, owners, patience_s=holder._TRANSCRIPT_WRITE_PATIENCE_S,
+        resolve=lambda conn: resolve_worker_owners(conn, owners, operation, payload, execution_id))

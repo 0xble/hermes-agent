@@ -5,8 +5,7 @@ from queue import Queue
 import pytest
 
 from gateway import admission_canary
-from hermes_state_runtime import list_session_admissions
-from tests.gateway.test_automation_upgrade_admission import upgraded_chat as _upgraded_chat_fixture
+from tests.gateway.test_automation_upgrade_admission import list_session_admissions, upgraded_chat as _upgraded_chat_fixture
 upgraded_chat = _upgraded_chat_fixture
 
 
@@ -45,13 +44,13 @@ async def test_restarted_legacy_relay_events_drop_without_canary_retry_spike(
     assert sum('dropping the queued event' in record.message for record in caplog.records) == event_count
     assert admission_canary.snapshot()['refusals'] == []
     assert turns == []
-    assert list_session_admissions(authority.db, session_id=entry.session_id, pending_only=False) == []
+    assert list_session_admissions(authority, session_id=entry.session_id, pending_only=False) == []
 
 
 @pytest.mark.asyncio
 async def test_native_and_unknown_delegation_refusals_still_count(monkeypatch):
     from collections import deque
-    from hermes_state_runtime import RuntimeStoreError
+    from persistence.core.errors import AuthorityRefusal as RuntimeStoreError
     monkeypatch.setattr(admission_canary, '_events', deque(maxlen=4096))
     for source, reason, field in [
         ('native', 'not_found', 'automation_legacy_delegation'),

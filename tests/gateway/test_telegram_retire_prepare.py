@@ -12,19 +12,19 @@ from gateway import telegram_retire as retire
 from gateway.telegram_retire_prepare import closing_note, queue_preparation
 from gateway.telegram_topic_sessions import TopicRequestError
 from gateway.wake import WakeNotAccepted
-from hermes_state import AsyncSessionDB, SessionDB
+from persistence_assembly import open_persistence, profile_scope
 
 
 @pytest.fixture
 def runtime(tmp_path):
-    db = SessionDB(tmp_path / "state.db")
+    db = open_persistence(profile_scope(home=tmp_path))
     source = SessionSource(platform=Platform.TELEGRAM, chat_id="101", thread_id="17", chat_type="dm",
                            message_id="original")
     state = {"generation": "gen", "phase": "pending", "session_id": "old", "session_key": "old-key"}
     async def accept(event):
         event._gateway_accepted = True
     adapter = SimpleNamespace(handle_message=AsyncMock(side_effect=accept), send=AsyncMock())
-    runner = SimpleNamespace(_session_db=AsyncSessionDB(db), _delivery_adapter_for=lambda _: adapter)
+    runner = SimpleNamespace(persistence=db, _session_db=db, _delivery_adapter_for=lambda _: adapter)
     yield SimpleNamespace(db=db, runner=runner, source=source, state=state, adapter=adapter)
     db.close()
 

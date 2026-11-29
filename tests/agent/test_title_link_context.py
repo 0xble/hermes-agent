@@ -308,9 +308,10 @@ def test_end_to_end_real_config_and_real_fetch_path(tmp_path, monkeypatch, dns):
     real_fetch = tlc.fetch_link_metadata
     transport = httpx.MockTransport(lambda r: httpx.Response(200, headers={"content-type": "text/html"}, text=page))
 
-    from hermes_state import SessionDB
-    db = SessionDB(home / "state.db")
-    db.create_session("s1", source="cli")
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_seed import seed_session
+    db = open_persistence(profile_scope(home=home))
+    seed_session(db, "s1", source="cli")
     with patch("agent.title_generator.call_llm", return_value=_title_response("Hermes v2026.9 Release")) as call, \
          patch("agent.title_link_context.fetch_link_metadata", side_effect=lambda url: real_fetch(url, transport=transport)):
         started = time.monotonic()
@@ -318,4 +319,5 @@ def test_end_to_end_real_config_and_real_fetch_path(tmp_path, monkeypatch, dns):
         assert time.monotonic() - started < tlc.LINK_FETCH_BUDGET_SECONDS + 2
     user_input = call.call_args.kwargs["messages"][1]["content"]
     assert "Title: Hermes Agent v2026.9 Release" in user_input
-    assert db.get_session_title("s1") == "Hermes v2026.9 Release"
+    assert db.sessions.get_title("s1") == "Hermes v2026.9 Release"
+    db.close()

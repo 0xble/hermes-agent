@@ -9,7 +9,7 @@ its file-lines ratchet cap and may only go down).
 import pytest
 from tests.fixtures.storage_read import session_row
 from tests.fixtures.storage_seed import seed_messages, seed_session
-from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
+from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle  # noqa: F401
 
 
 class _SessionsCompressionEndpoints:
@@ -83,8 +83,7 @@ class TestDeleteSessionCompressionChain(_SessionsCompressionEndpoints):
         from gateway.session_authority import LiveSession, SessionAuthority
         from hermes_cli.web_server import app
         from hermes_constants import get_hermes_home
-        from hermes_state import SessionDB
-        from tests.fakes.runtime_owner import begin_runtime_epoch
+        from persistence_assembly import open_persistence, profile_scope
 
         db = open_persistence(profile_scope())
         try:

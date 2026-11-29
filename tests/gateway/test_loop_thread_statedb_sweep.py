@@ -154,7 +154,7 @@ async def test_topic_retire_request_reads_binding_off_the_loop():
 
     peek = _Probe(None)
     runner = SimpleNamespace(
-        _session_db=SimpleNamespace(get_meta=AsyncMock(return_value=None)),
+        persistence=SimpleNamespace(aio=SimpleNamespace(state_meta=SimpleNamespace(get=AsyncMock(return_value=None)))),
         session_store=SimpleNamespace(peek_session_id=peek),
         _session_key_for_source=lambda source: "agent:main:telegram:dm:123:9",
     )
@@ -170,7 +170,7 @@ async def test_topic_existence_check_reads_routing_off_the_loop():
 
     peek = _Probe("sess")
     runner = SimpleNamespace(
-        _session_db=None, session_store=SimpleNamespace(peek_session_id=peek),
+        _sync_session_db=lambda: None, session_store=SimpleNamespace(peek_session_id=peek),
         _session_key_for_source=lambda source: "k",
     )
     loop_thread = _arm()
@@ -332,14 +332,14 @@ async def test_hygiene_gate_waits_for_a_cooldown_scheduled_by_an_unwinding_attem
     assert "sid" not in runner._hygiene_pending_cooldowns
 
 
-def test_failure_streak_does_not_resurrect_an_evicted_session(tmp_path):
+def test_failure_streak_does_not_resurrect_an_evicted_session(tmp_path, monkeypatch):
     from gateway.run import _hygiene_cooldown_for_failure
-    from hermes_state import SessionDB
+    from persistence_assembly import open_persistence, profile_scope
 
     runner = object.__new__(GatewayRunner)
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = open_persistence(profile_scope(home=tmp_path))
     try:
-        runner._session_db = db
+        monkeypatch.setattr(GatewayRunner, "persistence", db)
         assert _hygiene_cooldown_for_failure(runner, "agent:main:telegram:dm:9", 300.0) == 300.0
         assert runner._peek_session_state("agent:main:telegram:dm:9") is None
         assert _hygiene_cooldown_for_failure(runner, "agent:main:telegram:dm:9", 300.0) == 900.0

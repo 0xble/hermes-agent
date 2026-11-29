@@ -1,49 +1,55 @@
 import pytest
 
-from hermes_state import SessionDB
+from persistence.conversation.sessions import CANONICAL_BOT_CHAT_TITLE, TitleSource
+from persistence.sqlite.gateway._routes import apply_telegram_topic_migration
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_holder import raw_holder
+from tests.fixtures.storage_seed import seed_session
 
 
 @pytest.fixture
 def db(tmp_path):
-    return SessionDB(tmp_path / "state.db")
+    store = open_persistence(profile_scope(home=tmp_path))
+    yield store
+    store.close()
 
 
 def test_lineage_title_reservation_uses_next_alias_atomically(db):
-    db.create_session("one", source="telegram")
-    db.create_session("two", source="telegram")
-    assert db.set_session_title_in_lineage("one", "Shared topic") == "Shared topic"
-    assert db.set_session_title_in_lineage("two", "Shared topic") == "Shared topic #2"
-    assert db.get_session("one")["title"] == "Shared topic"
-    assert db.get_session("two")["title"] == "Shared topic #2"
+    seed_session(db, "one", "telegram")
+    seed_session(db, "two", "telegram")
+    assert db.sessions.set_title_in_lineage("one", "Shared topic") == "Shared topic"
+    assert db.sessions.set_title_in_lineage("two", "Shared topic") == "Shared topic #2"
+    assert db.sessions.get("one").title == "Shared topic"
+    assert db.sessions.get("two").title == "Shared topic #2"
 
 
 def test_icon_history_is_profile_scoped_and_bounded(db):
-    db.apply_telegram_topic_migration()
+    apply_telegram_topic_migration(raw_holder(db))
     for index in range(14):
-        db.record_telegram_topic_icon_history(
-            "chat", emoji=f"e{index}", custom_emoji_id=str(index), profile_name="profile-a"
+        db.routing.record_topic_icon_history(
+            chat_id="chat", emoji=f"e{index}", custom_emoji_id=str(index), profile_name="profile-a"
         )
-    db.record_telegram_topic_icon_history("chat", emoji="other", profile_name="profile-b")
+    db.routing.record_topic_icon_history(chat_id="chat", emoji="other", profile_name="profile-b")
 
-    assert db.list_recent_telegram_topic_icons("chat", 24, "profile-a") == [
+    assert list(db.routing.recent_topic_icons(chat_id="chat", limit=24, profile_name="profile-a")) == [
         *(f"e{index}" for index in range(13, 1, -1))
     ]
-    assert db.list_recent_telegram_topic_icons("chat", 24, "profile-b") == ["other"]
+    assert list(db.routing.recent_topic_icons(chat_id="chat", limit=24, profile_name="profile-b")) == ["other"]
 
 
 def test_user_typed_numbered_title_is_kept_when_free(db):
-    db.create_session("a", source="telegram")
-    assert db.set_session_title_in_lineage("a", "Sprint #3") == "Sprint #3"
-    assert db.get_session("a")["title"] == "Sprint #3"
-    assert db.get_session_title_source("a") == SessionDB.TITLE_SOURCE_USER
+    seed_session(db, "a", "telegram")
+    assert db.sessions.set_title_in_lineage("a", "Sprint #3") == "Sprint #3"
+    assert db.sessions.get("a").title == "Sprint #3"
+    assert db.sessions.get_title_source("a") is TitleSource.USER
 
 
 def test_lineage_alias_respects_canonical_bot_chat_guard(db):
-    db.create_session("bot", source="cli")
-    db.set_session_title("bot", SessionDB.CANONICAL_BOT_CHAT_TITLE)
-    db._write_sql("UPDATE sessions SET hidden = 1 WHERE id = ?", ("bot",))
+    seed_session(db, "bot", "cli")
+    db.sessions.set_title("bot", CANONICAL_BOT_CHAT_TITLE)
+    raw_holder(db)._write_sql("UPDATE sessions SET hidden = 1 WHERE id = ?", ("bot",))
     with pytest.raises(ValueError, match="canonical Bot Chat"):
-        db.set_session_title_in_lineage("bot", "Renamed")
+        db.sessions.set_title_in_lineage("bot", "Renamed")
 
 
 def test_legacy_archived_fork_icon_tables_are_rebuilt(tmp_path):
@@ -53,10 +59,13 @@ def test_legacy_archived_fork_icon_tables_are_rebuilt(tmp_path):
     import sqlite3
 
     path = tmp_path / "state.db"
-    seed = SessionDB(path)
+    seed = open_persistence(profile_scope(home=tmp_path), eager=True)
     seed.close()
     with sqlite3.connect(path) as conn:
+        # The current schema creates both tables; replace them with the archived fork's shapes.
         conn.executescript("""
+            DROP TABLE IF EXISTS telegram_topic_icon_state;
+            DROP TABLE IF EXISTS telegram_topic_icon_history;
             CREATE TABLE telegram_topic_icon_state (
                 profile_name TEXT NOT NULL DEFAULT 'default', chat_id TEXT NOT NULL, thread_id TEXT NOT NULL,
                 custom_emoji_id TEXT,
@@ -71,12 +80,15 @@ def test_legacy_archived_fork_icon_tables_are_rebuilt(tmp_path):
                 PRIMARY KEY (profile_name, chat_id, custom_emoji_id));
         """)
 
-    db = SessionDB(path)
-    db.apply_telegram_topic_migration()
-    assert db.get_telegram_topic_icon_state("c", "1")["owner"] == "manual"
-    assert db.get_telegram_topic_icon_state("c", "3")["owner"] == "auto"
-    db.record_telegram_topic_icon_history("c", emoji="x")  # custom_emoji_id=None must be accepted
-    db.record_telegram_topic_icon_history("c", emoji="x")  # and duplicates are not a PK conflict
-    assert db.list_recent_telegram_topic_icons("c") == ["x", "x"]
-    db.record_telegram_topic_icon_state("c", "9", emoji="y", owner="auto")
-    assert db.get_telegram_topic_icon_state("c", "9")["emoji"] == "y"
+    db = open_persistence(profile_scope(home=tmp_path))
+    try:
+        apply_telegram_topic_migration(raw_holder(db))
+        assert db.routing.get_topic_icon_state(chat_id="c", thread_id="1").owner == "manual"
+        assert db.routing.get_topic_icon_state(chat_id="c", thread_id="3").owner == "auto"
+        db.routing.record_topic_icon_history(chat_id="c", emoji="x")  # custom_emoji_id=None must be accepted
+        db.routing.record_topic_icon_history(chat_id="c", emoji="x")  # and duplicates are not a PK conflict
+        assert list(db.routing.recent_topic_icons(chat_id="c")) == ["x", "x"]
+        db.routing.record_topic_icon(chat_id="c", thread_id="9", custom_emoji_id=None, emoji="y", owner="auto")
+        assert db.routing.get_topic_icon_state(chat_id="c", thread_id="9").emoji == "y"
+    finally:
+        db.close()

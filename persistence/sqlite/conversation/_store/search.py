@@ -1,25 +1,26 @@
 """Message search over the FTS5 and trigram indexes with the LIKE fallbacks, and the index rebuild."""
 
 
+import functools
 import logging
 import re
 import sqlite3
-import time
 from dataclasses import dataclass
 from typing import Any, Collection, Optional
 from persistence.sqlite._state.common import fts_rebuild_admission
-from persistence.sqlite._state.errors import _DISK_IO_ERROR_MARKER
+from persistence.sqlite._state.errors import _DISK_IO_ERROR_MARKER, is_fts_query_syntax_error
 from persistence.sqlite._state.health import note_storage_error
 from sqlite_support import routed_sessions_setting
 from storage_errors import is_fts_scoped_corruption_error, is_malformed_db_error
 from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite._schema import _enter_fts_fail_open, _mark_fts_detached, _present_fts_tables
+from persistence.sqlite._schema import _db_has_legacy_inline_fts, _mark_fts_detached, _present_fts_tables
 from persistence.sqlite._schema_ddl import (
     FTS_STALE_KEY, FTS_TOOL_CONTENT_PREFIX_CHARS, FTS_TRIGRAM_EXCLUDED_SOURCES, fts_trigram_session_sql,
 )
 from persistence.sqlite.conversation._store.messages import _decode_content, _row_to_message_dict, get_messages_around
 from persistence.sqlite.conversation._store.sessions import list_sessions_rich
 from persistence.sqlite.conversation._store.sql_common import MAX_FTS5_QUERY_CHARS, _in_one_read, escape_like as _escape_like
+from persistence.sqlite.conversation._store.search_runtime import hydration_stage, search_operation, set_search_path
 
 
 logger = logging.getLogger("hermes_state")
@@ -87,8 +88,19 @@ _LIKE_COALESCED_COLUMN_SQL = (
 )
 
 
+# Discovery searches conversation text, not the agent's tool-call JSON: the same predicates with
+# the tool_calls column replaced by an empty literal keep the bind count (``_like_params``) intact.
+_LIKE_ANY_COLUMN_NO_TOOL_CALLS_SQL = _LIKE_ANY_COLUMN_SQL.replace("m.tool_calls", "''")
+_LIKE_COALESCED_NO_TOOL_CALLS_SQL = _LIKE_COALESCED_COLUMN_SQL.replace("COALESCE(m.tool_calls, '')", "''")
+
+
 _FTS_RANK_ORDER_BY = "ORDER BY rank"
-_FTS_ORDER_BY = {"newest": "ORDER BY m.timestamp DESC, rank", "oldest": "ORDER BY m.timestamp ASC, rank"}
+# ``sort`` -> ORDER BY for the FTS routes. Relevance stays primary; temporal order is
+# a stable tie-breaker so a recent weak match cannot displace a strong older match.
+_FTS_ORDER_BY = {
+    "newest": "ORDER BY rank, m.timestamp DESC, m.id DESC",
+    "oldest": "ORDER BY rank, m.timestamp ASC, m.id ASC",
+}
 
 
 _CONTEXT_WINDOW_SQL = """WITH target AS (
@@ -118,19 +130,84 @@ def _is_cjk(cp: int) -> bool:
 
 
 def _non_operator_tokens(raw_query: str) -> list[str]:
-    return [t for t in raw_query.split() if t.upper() not in _FTS_OPERATORS]
+    """Non-operator term bodies; a sanitized ``"quoted phrase"`` stays one term without its quotes."""
+    return [t[1:-1] if len(t) >= 2 and t.startswith('"') and t.endswith('"') else t
+            for t in _LIKE_TOKEN_RE.findall(raw_query) if t.upper() not in _FTS_OPERATORS]
 
 
 def _quote_fts_tokens(raw_query: str) -> str:
-    """Quote each non-operator token (neutralising FTS5 special characters), keeping AND/OR/NOT."""
+    """Quote each non-operator token (neutralising FTS5 special characters), keeping AND/OR/NOT
+    and already-quoted sanitized phrases (``notes "100%完成"`` must not lose one phrase quote)."""
     return " ".join(
-        tok if tok.upper() in _FTS_OPERATORS else '"' + tok.replace('"', '""') + '"' for tok in raw_query.split()
+        tok if tok.upper() in _FTS_OPERATORS or (len(tok) >= 2 and tok.startswith('"') and tok.endswith('"'))
+        else '"' + tok.replace('"', '""') + '"' for tok in _LIKE_TOKEN_RE.findall(raw_query)
     )
 
 
 def _like_params(term: str) -> list[str]:
     """One ``%term%`` bind per column of ``_LIKE_ANY_COLUMN_SQL``."""
     return [f"%{_escape_like(term)}%"] * 3
+
+
+def _phrase_column_sql(columns: tuple[str, ...]) -> str:
+    """Per-column ``LIKE`` prefilter ANDed with the exact separator check (``_phrase_params`` binds)."""
+    return "(" + " OR ".join(
+        f"({col} LIKE ? ESCAPE '\\' AND {_PHRASE_MATCH_FN}({col}, ?))" for col in columns) + ")"
+
+
+_PHRASE_MATCH_FN = "hermes_phrase_match"
+_PHRASE_ANY_COLUMN_SQL = _phrase_column_sql(("m.content", "m.tool_name", "m.tool_calls"))
+_PHRASE_ANY_COLUMN_NO_TOOL_CALLS_SQL = _phrase_column_sql(("m.content", "m.tool_name", "''"))
+_PHRASE_COALESCED_COLUMN_SQL = _phrase_column_sql(
+    ("COALESCE(m.content, '')", "COALESCE(m.tool_name, '')", "COALESCE(m.tool_calls, '')"))
+_PHRASE_COALESCED_NO_TOOL_CALLS_SQL = _phrase_column_sql(
+    ("COALESCE(m.content, '')", "COALESCE(m.tool_name, '')", "''"))
+
+
+@functools.lru_cache(maxsize=256)
+def _phrase_regex(term: str) -> re.Pattern[str]:
+    # unicode61 splits on every non-alphanumeric run (``_`` included), so a sanitized gap is one or
+    # more separator characters: ``don t`` matches ``don't``/``don’t``/``don t`` but not ``donut``.
+    return re.compile(r"[\W_]+".join(re.escape(word) for word in term.split()), re.IGNORECASE)
+
+
+def _phrase_match(value: Any, term: str) -> int:
+    """SQL ``hermes_phrase_match(text, phrase)``: the adjacency check LIKE cannot express."""
+    if value is None:
+        return 0
+    if isinstance(value, bytes):
+        value = value.decode("utf-8", "replace")
+    return 1 if _phrase_regex(term).search(str(value)) else 0
+
+
+def _phrase_params(term: str) -> list[str]:
+    """Binds for ``_PHRASE_*_SQL``: an in-order ``%w1%w2%`` LIKE prefilter plus the phrase per column.
+
+    The sanitizer turns punctuation into the space unicode61 would split on
+    (``don't`` -> ``don t``); the phrase check keeps that adjacency for a quoted phrase.
+    """
+    pattern = "%".join(_escape_like(word) for word in term.split())
+    return [f"%{pattern}%", term] * 3
+
+
+def _like_term_predicate(term: str, *, coalesced: bool, exclude_tool_calls: bool) -> tuple[str, list[str]]:
+    """Column predicate and binds for one LIKE-route term; multi-word (quoted) phrases need adjacency."""
+    if len(term.split()) > 1:
+        if coalesced:
+            sql = _PHRASE_COALESCED_NO_TOOL_CALLS_SQL if exclude_tool_calls else _PHRASE_COALESCED_COLUMN_SQL
+        else:
+            sql = _PHRASE_ANY_COLUMN_NO_TOOL_CALLS_SQL if exclude_tool_calls else _PHRASE_ANY_COLUMN_SQL
+        return sql, _phrase_params(term)
+    if coalesced:
+        sql = _LIKE_COALESCED_NO_TOOL_CALLS_SQL if exclude_tool_calls else _LIKE_COALESCED_COLUMN_SQL
+    else:
+        sql = _LIKE_ANY_COLUMN_NO_TOOL_CALLS_SQL if exclude_tool_calls else _LIKE_ANY_COLUMN_SQL
+    return sql, _like_params(term)
+
+
+def _register_search_functions(conn: sqlite3.Connection) -> None:
+    """Register canonical-table search predicates on every reader and writer connection."""
+    conn.create_function(_PHRASE_MATCH_FN, 2, _phrase_match, deterministic=True)
 
 
 def _strip_cjk_wildcards(raw_query: str) -> str:
@@ -422,7 +499,7 @@ def _or_relaxed_query(query: str) -> Optional[str]:
 def _trigram_eligible_tokens(query: str) -> bool:
     """True when every non-operator token is >=3 chars: a shorter token produces no
     trigrams, and with FTS5's implicit AND one such token empties the whole MATCH."""
-    tokens = _non_operator_tokens(query.strip('"').strip())
+    tokens = _non_operator_tokens(query.strip())
     return bool(tokens) and all(len(t) >= 3 for t in tokens)
 
 
@@ -449,15 +526,40 @@ def _describe_search_path(holder: StoreHolder, query: str) -> str:
             return "empty"
         if not _contains_cjk(sanitized):
             return "fts5"
-        raw = sanitized.strip('"').strip()
+        raw = sanitized.strip()
         return "trigram" if _trigram_route_ok(holder, raw) else "like_scan"
     except Exception:  # health: allow BLE001 -- the route is diagnostic; a failure reads unknown
         return "unknown"
 
 
+def _is_match_syntax_error(exc: BaseException, match_query: str) -> bool:
+    """The MATCH expression itself was rejected: an FTS5 parser diagnostic, or a column filter the sanitizer
+    let through (``-quick`` reads as column ``quick``: "no such column: quick"). Only these may read as a
+    miss; busy, interruption, I/O and a broken schema (whose missing columns are qualified ``m.x`` names,
+    never a word of the query) propagate."""
+    if is_fts_query_syntax_error(exc):
+        return True
+    if not isinstance(exc, sqlite3.OperationalError):
+        return False
+    code = getattr(exc, "sqlite_errorcode", None)
+    if isinstance(code, int) and code & 0xFF != sqlite3.SQLITE_ERROR:
+        return False
+    text = str(exc)
+    prefix = "no such column: "
+    if not text.startswith(prefix):
+        return False
+    column = text[len(prefix):].strip()
+    return bool(column) and "." not in column and re.search(
+        rf"(?<![\w.]){re.escape(column)}(?!\w)", match_query, re.IGNORECASE) is not None
+
+
 def _fts_match_sql(table: str, match_query: str, order_by_sql: str, *, limit: int, offset: int,
                    **filters) -> tuple[str, list]:
     """MATCH query + params against one FTS5 index joined to messages/sessions."""
+    if filters.pop("exclude_tool_calls", False):
+        # Column filter, not a row filter: assistant prose on a row that also made tool
+        # calls stays searchable; only the tool-call JSON column stops matching.
+        match_query = f"{{content}} : ({match_query})"
     where = [f"{table} MATCH ?"]
     params: list = [match_query]
     _search_filter_clauses(where, params, **filters)
@@ -512,6 +614,7 @@ def _fts_match_read(holder: StoreHolder, table: str, match_query: str, order_by_
     before the storage-health latch sees it (see ``_attribute_ranked_corruption``). A probe IOERR that
     outlasts the retry budget is published and raised here as the original, unattributed error."""
     sql, params = _fts_match_sql(table, match_query, order_by_sql, **kwargs)
+    set_search_path(holder, {"messages_fts": "fts5", "messages_fts_trigram": "trigram"}.get(table, table))
 
     def read(conn: sqlite3.Connection) -> list[sqlite3.Row]:
         try:
@@ -537,18 +640,20 @@ def _fts_match_read(holder: StoreHolder, table: str, match_query: str, order_by_
 
 
 def _detach_fts_for_search(holder: StoreHolder, exc: sqlite3.DatabaseError) -> bool:
-    """``_enter_fts_fail_open`` for a search read. A read-only handle cannot write the stale
-    breadcrumb: it stops using the indexes for its own lifetime only. Nothing is persisted, so the
-    damage stays on disk until a writable handle reaches it (a search or a write that hits it detaches
-    the index for repair) or ``optimize-storage`` rebuilds."""
-    if not holder.read_only:
-        return _enter_fts_fail_open(holder, exc)
-    if not holder._fts_enabled or not is_fts_scoped_corruption_error(exc):
+    """A search read's answer to index damage, without the writer lock: recall is reader-only, and the
+    persistent detach (``_enter_fts_fail_open``) takes the writer. This handle answers from canonical
+    rows from now on; nothing is persisted here. A read-only handle stops using the indexes for its own
+    lifetime. A writable handle keeps its index sync flags, so the next write that reaches the damage
+    still detaches it persistently, and the housekeeping retry (``retry_deferred_fts_recovery``) rebuilds
+    it under the writer; ``optimize-storage`` rebuilds offline."""
+    if not holder._fts_enabled or holder._fts_stale or not is_fts_scoped_corruption_error(exc):
         return False
-    logger.warning("FTS search on a read-only handle hit index damage (%s); this handle answers from canonical "
-                   "rows. A writable handle that hits it detaches the index for repair, or run `hermes sessions optimize-storage`.",
-                   exc)
-    _mark_fts_detached(holder)
+    logger.warning("FTS search hit index damage (%s); this handle answers from canonical rows. A writable handle's "
+                   "next write or housekeeping retry repairs it, or run `hermes sessions optimize-storage`.", exc)
+    if holder.read_only:
+        _mark_fts_detached(holder)
+    else:
+        holder._fts_stale = True
     return True
 
 
@@ -560,7 +665,11 @@ def _match_rows(holder: StoreHolder, table: str, match_query: str, order_by_sql:
     search never runs the unbounded rebuild. Other ``DatabaseError``s propagate."""
     try:
         return _fts_match_read(holder, table, match_query, order_by_sql, **kwargs)
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        # Only a rejected MATCH expression permits fallback: busy, interruption and a broken
+        # schema reach the caller instead of reading as a miss.
+        if not _is_match_syntax_error(exc, match_query):
+            raise
         if operational_debug:
             logger.debug(operational_debug, exc_info=True)
         return None
@@ -576,10 +685,11 @@ def _match_rows(holder: StoreHolder, table: str, match_query: str, order_by_sql:
 def _like_rows(holder: StoreHolder, where: list[str], params: list, *, order_by: str, limit_sql: str) -> list[dict[str, Any]]:
     """Canonical-table LIKE scan; ``params[0]`` is the snippet anchor term."""
     sql = _search_select_sql(_LIKE_SNIPPET_SQL, "messages m", where, order_by, limit_sql)
+    set_search_path(holder, "like_scan_fts_stale" if holder._fts_stale else "like_scan")
     return [dict(row) for row in holder._read_all(sql, params)]
 
 
-def _compile_like_boolean_query(query: str) -> tuple[str, list[Any], Optional[str]]:
+def _compile_like_boolean_query(query: str, exclude_tool_calls: bool = False) -> tuple[str, list[Any], Optional[str]]:
     """Compile the supported FTS boolean subset into LIKE predicates: terms within an OR
     group are ANDed (FTS5's implicit conjunction) and ``NOT`` negates the next term."""
     groups: list[list[tuple[str, bool]]] = [[]]
@@ -609,8 +719,9 @@ def _compile_like_boolean_query(query: str) -> tuple[str, list[Any], Optional[st
             continue
         clauses: list[str] = []
         for term, negated in group:
-            clauses.append(f"NOT {_LIKE_COALESCED_COLUMN_SQL}" if negated else _LIKE_COALESCED_COLUMN_SQL)
-            params.extend(_like_params(term))
+            column_sql, term_params = _like_term_predicate(term, coalesced=True, exclude_tool_calls=exclude_tool_calls)
+            clauses.append(f"NOT {column_sql}" if negated else column_sql)
+            params.extend(term_params)
             if snippet_term is None and not negated:
                 snippet_term = term
         compiled_groups.append(f"({' AND '.join(clauses)})")
@@ -620,7 +731,8 @@ def _compile_like_boolean_query(query: str) -> tuple[str, list[Any], Optional[st
 def _search_messages_like_fallback(
     holder: StoreHolder, query: str, *, limit: int, offset: int, sort: Optional[str], **filters) -> list[dict[str, Any]]:
     """Search canonical messages while derived FTS state is stale."""
-    predicate, params, snippet_term = _compile_like_boolean_query(query)
+    predicate, params, snippet_term = _compile_like_boolean_query(
+        query, exclude_tool_calls=filters.pop("exclude_tool_calls", False))
     if not predicate or snippet_term is None:
         return []
     where = [f"({predicate})"]
@@ -634,14 +746,13 @@ def _refresh_fts_stale_state(holder: StoreHolder) -> None:
     """Observe fail-open initiated by another process sharing state.db."""
     if holder._fts_stale or not holder._fts_enabled:
         return
-    try:
-        stale = holder._read_one("SELECT 1 FROM state_meta WHERE key = ? LIMIT 1", (FTS_STALE_KEY,))
-    except sqlite3.Error:
-        return
+    # Do not turn a failed read into an apparently fresh index.
+    stale = holder._read_one("SELECT 1 FROM state_meta WHERE key = ? LIMIT 1", (FTS_STALE_KEY,))
     if stale is not None:
         _mark_fts_detached(holder)
 
 
+@hydration_stage
 def _finalize_search_matches(
     holder: StoreHolder, matches: list[dict[str, Any]], result_fields: Optional[Collection[str]] = None) -> list[dict[str, Any]]:
     """Attach neighboring messages in bounded batches, only when context is requested."""
@@ -651,10 +762,11 @@ def _finalize_search_matches(
             contexts = {match["id"]: [] for match in batch}
             try:
                 sql = _CONTEXT_WINDOW_SQL.format(ids=",".join("?" for _ in contexts))
-                with holder._read_ctx() as conn:
-                    rows = conn.execute(sql, list(contexts)).fetchall()
+                rows = holder._read_all(sql, list(contexts))
                 for row in rows:
                     contexts[row["match_id"]].append(row)
+            except sqlite3.Error:
+                raise  # Never return an apparently complete hit with failed context SQL.
             except Exception:  # health: allow BLE001 -- context is optional; a failed read drops it
                 contexts = {}
             for match in batch:
@@ -677,25 +789,26 @@ def search_messages(
     role_filter: list[str] | None = None, limit: int = 20, offset: int = 0, sort: str | None = None,
     include_inactive: bool = False, fields: Optional[Collection[str]] = None,
     after_ts: Optional[int] = None, before_ts: Optional[int] = None, session_ids: Optional[list[str]] = None,
-    compacted_in_session: Optional[str] = None,
+    compacted_in_session: Optional[str] = None, exclude_tool_calls: bool = False,
 ) -> list[dict[str, Any]]:
-    """:meth:`_search_messages_impl` plus one log line per slow search with the routing
-    path taken. Threshold HERMES_SEARCH_SLOW_MS (default 1000; 0 logs every call)."""
-    started = time.time()
-    rows = None
-    try:
+    """:meth:`_search_messages_impl` inside one reader-only recall scope (``search_operation``: an
+    independent reader, never the writer connection), with one log line per slow search naming the
+    route actually taken and its stage timings. Threshold ``sessions.search_slow_ms`` /
+    HERMES_SEARCH_SLOW_MS (default 1000; 0 logs every call)."""
+    filters = dict(source_filter=source_filter, exclude_sources=exclude_sources,
+                   role_filter=role_filter, include_inactive=include_inactive,
+                   after_ts=after_ts, before_ts=before_ts, session_ids=session_ids,
+                   compacted_in_session=compacted_in_session,
+                   exclude_tool_calls=exclude_tool_calls, fields=fields, limit=limit, offset=offset)
+    with search_operation(holder, query=query, sort=sort, filters=filters) as operation:
+        operation.path = _describe_search_path(holder, query)
         rows = _search_messages_impl(holder,
             query, source_filter=source_filter, exclude_sources=exclude_sources, role_filter=role_filter,
             limit=limit, offset=offset, sort=sort, include_inactive=include_inactive, fields=fields,
             after_ts=after_ts, before_ts=before_ts, session_ids=session_ids,
-            compacted_in_session=compacted_in_session)
+            compacted_in_session=compacted_in_session, exclude_tool_calls=exclude_tool_calls)
+        operation.rows = len(rows)
         return rows
-    finally:
-        elapsed_ms = (time.time() - started) * 1000.0
-        if elapsed_ms >= _search_slow_ms():
-            logger.info("slow session search: path=%s elapsed=%.0fms rows=%s query=%r",
-                        _describe_search_path(holder, query), elapsed_ms, len(rows) if rows is not None else "err",
-                        query[: 200])
 
 
 def _search_messages_stale(holder: StoreHolder, query: str, limit: int, offset: int, sort: Optional[str],
@@ -715,12 +828,13 @@ def _search_messages_impl(
     role_filter: list[str] | None = None, limit: int = 20, offset: int = 0, sort: str | None = None,
     include_inactive: bool = False, fields: Optional[Collection[str]] = None,
     after_ts: Optional[int] = None, before_ts: Optional[int] = None, session_ids: Optional[list[str]] = None,
-    compacted_in_session: Optional[str] = None,
+    compacted_in_session: Optional[str] = None, exclude_tool_calls: bool = False,
 ) -> list[dict[str, Any]]:
     """FTS5 search across session messages (keywords, ``"phrases"``, AND/OR/NOT, ``prefix*``).
     Returns snippet + session metadata + 1-message context per hit; ``fields`` selects a
-    projection. ``sort``: None = BM25 rank; "newest"/"oldest" = timestamp then rank (the
-    CJK LIKE fallback ignores it). Rewound rows (``active=0, compacted=0``) are excluded
+    projection. ``sort``: None = BM25 rank; "newest"/"oldest" = BM25 rank with timestamp/id
+    tie-breakers (the CJK LIKE fallback ignores it). ``exclude_tool_calls`` stops the tool-call
+    JSON column from matching (assistant prose on the same row stays searchable). Rewound rows (``active=0, compacted=0``) are excluded
     by default; compaction-archived rows ARE included; ``include_inactive`` = every row.
     ``after_ts``/``before_ts`` bound ``sessions.started_at`` on every route (FTS5, CJK,
     trigram, LIKE fallback, unindexed-gap supplement); so does ``session_ids`` (search
@@ -734,7 +848,7 @@ def _search_messages_impl(
     filters = dict(include_inactive=include_inactive, source_filter=source_filter,
                    exclude_sources=exclude_sources, role_filter=role_filter,
                    after_ts=after_ts, before_ts=before_ts, session_ids=session_ids,
-                   compacted_in_session=compacted_in_session)
+                   compacted_in_session=compacted_in_session, exclude_tool_calls=exclude_tool_calls)
     # New oversized tool results index only a bounded prefix; an explicit tool-role search is the
     # opt-in full-body path and scans canonical rows via LIKE.
     if role_filter and "tool" in role_filter:
@@ -743,6 +857,11 @@ def _search_messages_impl(
     _refresh_fts_stale_state(holder)
     if holder._fts_stale:
         return _search_messages_stale(holder, query, limit, offset, sort, filters, result_fields)
+    # Pre-v23 inline FTS stores content, tool_name, and tool_calls in one column, so a
+    # column-qualified MATCH cannot exclude only tool_calls there: scan canonical rows.
+    if exclude_tool_calls and holder._fts_enabled and holder._read_retrying_ioerr(_db_has_legacy_inline_fts):
+        matches = _search_messages_like_fallback(holder, query, limit=limit, offset=offset, sort=sort, **filters)
+        return _finalize_search_matches(holder, matches, result_fields=result_fields)
     if not holder._fts_enabled:
         return []
 
@@ -758,15 +877,17 @@ def _search_messages_impl(
     else:
         try:
             matches = _fts_match_read(holder, "messages_fts", query, **route)
-        except sqlite3.OperationalError:
-            return []  # FTS5 syntax error despite sanitization
+        except sqlite3.OperationalError as exc:
+            if not _is_match_syntax_error(exc, query):
+                raise
+            return []  # Only an invalid MATCH expression is a miss.
         except sqlite3.DatabaseError as exc:
             # Corruption parent class: detach the derived indexes and answer from
             # canonical rows; repair paths own the rebuild.
             # A corrupt FTS index raises the malformed / "fts5: corrupt structure record" class on the
             # MATCH read, the same class the write path handles (#66296). OperationalError (query
             # syntax) is a subclass caught above; this arm is the corruption parent. The existing
-            # stale-open/repair paths retain rebuild ownership.
+            # stale-open/repair paths retain rebuild ownership, and the detach takes no writer lock.
             if not _detach_fts_for_search(holder, exc):
                 raise
             return _search_messages_stale(holder, query, limit, offset, sort, filters, result_fields)
@@ -780,14 +901,16 @@ def _search_messages_impl(
             seen_ids = {m["id"] for m in matches}
             matches.extend(m for m in gap_matches if m["id"] not in seen_ids)
         except sqlite3.OperationalError as exc:
-            logger.debug("Unindexed-gap supplement skipped: %s", exc)
+            if not is_fts_query_syntax_error(exc):
+                raise
+            logger.debug("Unindexed-gap supplement skipped for invalid FTS query: %s", exc)
 
     # unicode61 puts no boundary between Latin and adjacent CJK ("修改youer服务端" is
     # one token, so MATCH "youer" misses). On a zero-result Latin miss retry the
     # trigram index (>=3-char tokens). Gated on a miss so hits keep their ranking ("cat"
     # may then match "concatenate"). Skipped for role='tool' (trigram excludes tool rows).
     if not matches and not is_cjk and not (bool(role_filter) and "tool" in role_filter):
-        fb_query = _quote_fts_tokens(query.strip('"').strip())
+        fb_query = _quote_fts_tokens(query.strip())
         if holder._trigram_available and _trigram_eligible_tokens(query):
             matches = _match_rows(holder, "messages_fts_trigram", fb_query, fail_open="Trigram", **route) or matches
 
@@ -796,7 +919,7 @@ def _search_messages_impl(
     # scheduled" vs "Sarah prefers the standup meeting scheduled ... Thursday mornings"). Once
     # the exact query and the substring fallbacks all miss, retry the unicode61 index matching
     # ANY term. The caller's ``sort`` still applies (``route`` carries order_by_sql): rank order
-    # puts rows covering more terms first, newest/oldest keep their timestamp order. Gated on a
+    # puts rows covering more terms first, newest/oldest only break rank ties. Gated on a
     # zero-result miss so hits keep exact-match semantics; explicit OR/NOT, single-term and
     # CJK-routed queries are left alone.
     if not matches and not is_cjk and not holder._fts_stale:
@@ -816,15 +939,27 @@ def _search_cjk(holder: StoreHolder, query: str, wants_unindexed_rows: bool, rou
     missed phrases). Trigram serves >=3 CJK chars per token unless the query wants rows it
     excludes (role='tool', cron/subagent sources); everything else is a LIKE substring scan
     with one clause per non-operator token so "广西 OR 桂林 OR 漓江" matches each term."""
-    raw_query = _strip_cjk_wildcards(query).strip('"').strip()
+    # Strip quotes per token, never off the whole query: ``notes "100%完成"`` would keep a
+    # dangling quote and the literal ``%`` phrase would be lost.
+    raw_query = _strip_cjk_wildcards(query).strip()
     match_query = _quote_fts_tokens(raw_query)
     if _trigram_route_ok(holder, raw_query) and not wants_unindexed_rows:
         matches = _match_rows(holder, "messages_fts_trigram", match_query, fail_open="Trigram", **route)
         if matches is not None:
             return matches
-    non_op_tokens = _non_operator_tokens(raw_query) or [raw_query]
-    like_params: list = [p for tok in non_op_tokens for p in _like_params(tok)]
-    like_where = [f"({' OR '.join([_LIKE_ANY_COLUMN_SQL] * len(non_op_tokens))})"]
+    non_op_tokens = [
+        tok.strip('"').strip("*").strip()
+        for tok in _LIKE_TOKEN_RE.findall(raw_query)
+        if tok.upper() not in _LIKE_SKIP_TOKENS
+    ] or [raw_query]
+    predicates: list[str] = []
+    like_params: list = []
+    for term in non_op_tokens:
+        column_sql, term_params = _like_term_predicate(
+            term, coalesced=False, exclude_tool_calls=route.get("exclude_tool_calls", False))
+        predicates.append(column_sql)
+        like_params.extend(term_params)
+    like_where = [f"({' OR '.join(predicates)})"]
     filters = {k: route[k] for k in ("include_inactive", "source_filter", "exclude_sources", "role_filter",
                                      "after_ts", "before_ts", "session_ids", "compacted_in_session")}
     _search_filter_clauses(like_where, like_params, **filters)
@@ -844,8 +979,15 @@ def _search_unindexed_gap(holder: StoreHolder, fts_query: str, limit: int, **fil
              if tok and tok.upper() not in _LIKE_SKIP_TOKENS]
     if not terms:
         return []
-    where = ["m.id > ? AND m.id <= ?", *([_LIKE_ANY_COLUMN_SQL] * len(terms))]
-    params: list = [status["indexed"], status["total"], *(p for term in terms for p in _like_params(term))]
+    exclude_tool_calls = filters.pop("exclude_tool_calls", False)
+    predicates: list[str] = []
+    term_params: list[str] = []
+    for term in terms:
+        column_sql, params_for_term = _like_term_predicate(term, coalesced=False, exclude_tool_calls=exclude_tool_calls)
+        predicates.append(column_sql)
+        term_params.extend(params_for_term)
+    where = ["m.id > ? AND m.id <= ?", *predicates]
+    params: list = [status["indexed"], status["total"], *term_params]
     _search_filter_clauses(where, params, **filters)
     return _like_rows(holder, where, [terms[0], *params, limit], order_by="ORDER BY m.timestamp DESC",
                            limit_sql="LIMIT ?")

@@ -1239,8 +1239,8 @@ class GatewaySessionCommandsMixin:
             return t("gateway.title.empty_after_clean")
         topic_lane = await asyncio.to_thread(self._is_telegram_topic_lane, source)
         try:
-            if topic_lane and hasattr(store.aio.sessions, "set_session_title_in_lineage"):
-                stored_title = await store.aio.sessions.set_session_title_in_lineage(session_id, sanitized)
+            if topic_lane:
+                stored_title = await store.aio.sessions.set_title_in_lineage(session_id, sanitized)
                 if stored_title != sanitized:
                     logger.info("Telegram topic title %r reserved internal lineage alias %r", sanitized, stored_title)
             elif not await store.aio.sessions.set_title(session_id, sanitized):

@@ -157,7 +157,7 @@ class GatewayNotificationsMixin:
         warned.discard(key)
         evt.pop("_no_transport", None)
         if not adapter_supports_push(adapter):
-            ensure = getattr(adapter, "_ensure_session_db", None)
+            ensure = getattr(adapter, "_ensure_store", None)
             try:
                 if not callable(ensure) or await asyncio.to_thread(ensure) is None:
                     return False

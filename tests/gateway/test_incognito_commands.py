@@ -13,7 +13,7 @@ from gateway.config import GatewayConfig, Platform
 from gateway.session import AsyncSessionStore, SessionSource, SessionStore
 from gateway.platforms.event import MessageEvent, MessageType
 from hermes_cli.model_switch import ModelSwitchResult
-from hermes_state import SessionDB
+from persistence_assembly import open_persistence, profile_scope
 
 
 @pytest.fixture
@@ -23,7 +23,7 @@ def harness(tmp_path, monkeypatch):
     monkeypatch.setattr(run, "_hermes_home", tmp_path)
     config = {"model": {"default": "normal-model", "provider": "openrouter"}}
     monkeypatch.setattr(run, "_load_gateway_config", lambda: config)
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = open_persistence(profile_scope(home=tmp_path))
     store = SessionStore(tmp_path / "sessions", GatewayConfig())
     store._db = db
     runner = object.__new__(GatewayRunner)
@@ -156,7 +156,7 @@ async def test_two_private_tool_turns_off_then_public_persistence(harness, monke
     sid = entry.session_id
     for row in ({"role": "user", "content": "original question"}, {"role": "assistant", "content": "original answer"}):
         store.append_to_transcript(sid, row)
-    assert db.search_messages("original")
+    assert db.search.search_messages("original")
     await runner._handle_incognito_command(event("/incognito on"))
     secret = secrets.token_hex(24)
     async def persist(content, private):
@@ -177,8 +177,8 @@ async def test_two_private_tool_turns_off_then_public_persistence(harness, monke
     await persist(secret + "second", True)
     assert secret + "first" in json.dumps(store.load_transcript(sid))
     assert secret + "second" in json.dumps(store.load_transcript(sid))
-    assert db.search_messages("original")  # recall remains readable in the private interval
-    assert not db.search_messages(secret)
+    assert db.search.search_messages("original")  # recall remains readable in the private interval
+    assert not db.search.search_messages(secret)
     await runner._handle_incognito_command(event("/incognito off"))
     await persist("public after off", False)
     assert entry.session_id == sid
@@ -344,7 +344,7 @@ async def test_private_compression_keeps_identity_and_only_rewrites_ram(harness,
         assert store.load_transcript(effective)[0]["content"] == secret
     await runner._handle_incognito_command(event("/incognito off"))
     assert store.load_transcript(entry.session_id)[0]["content"] == "saved before compression"
-    assert db.get_session("volatile-child") is None
+    assert db.sessions.get("volatile-child") is None
     for path in tmp_path.rglob("*"):
         if path.is_file():
             assert secret.encode() not in path.read_bytes(), path
@@ -363,7 +363,7 @@ async def test_first_command_in_a_fresh_topic_persists_only_its_boundary(harness
     restart._db = db
     restored = restart.lookup_by_session_key(entry.session_key)
     assert restored.incognito and restored.session_id == entry.session_id
-    assert db.get_session(entry.session_id) is not None
+    assert db.sessions.get(entry.session_id) is not None
     store.set_incognito(entry.session_key, False)
 
 
@@ -488,6 +488,8 @@ async def test_new_in_private_topic_binds_titles_and_announces_the_public_sessio
     from gateway.incognito import event_scope, private_topic
     runner, store, entry, _config, event, db = harness
     runner._session_db = db
+    # A pinned store answers no ``persistence``; the /new title write reads the pinned handle through it.
+    monkeypatch.setattr(type(runner), "persistence", property(lambda self: db))
     await runner._handle_incognito_command(event("/incognito on"))
     seen = {}
 

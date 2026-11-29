@@ -10,7 +10,7 @@ import hashlib
 import random
 import sqlite3
 
-from hermes_state_display_fold import _DISPLAY_FOLD_COLUMNS_SQL, fold_rows
+from hermes_state_display_fold import _DISPLAY_FOLD_COLUMNS_SQL, DisplayFoldMixin, fold_rows
 from persistence.sqlite.conversation._store.identity import display_identity
 
 
@@ -76,13 +76,14 @@ def test_display_identity_is_plain_sha256_of_the_key_repr():
 
 def test_in_lock_display_index_is_one_row_step_per_index(tmp_path):
     """The fallback fold's in-lock index enumeration held the writer 5-9 s on 19k-row sessions."""
-    from pathlib import Path
+    from persistence.sqlite.conversation._store.sessions import create_session
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_holder import raw_holder
 
-    from hermes_state import SessionDB
-
-    db = SessionDB(db_path=Path(tmp_path) / "state.db")
+    store = open_persistence(profile_scope(home=tmp_path))
     try:
-        sid = db.create_session("s1", source="cli")
+        db = raw_holder(store)
+        sid = create_session(db, "s1", source="cli")
         with db._lock:
             conn = db._conn
             conn.execute("BEGIN IMMEDIATE")
@@ -95,8 +96,8 @@ def test_in_lock_display_index_is_one_row_step_per_index(tmp_path):
             expected = sorted(tuple(row) for row in conn.execute(
                 "SELECT id, display_identity, display_order FROM messages WHERE session_id = ?", (sid,)))
             counting = _CountingConn(conn)
-            got = db._visible_display_index(counting, sid)
+            got = DisplayFoldMixin._visible_display_index(db, counting, sid)
         assert [tuple(row) for row in got] == expected
         assert counting.rows_stepped == 2
     finally:
-        db.close()
+        store.close()

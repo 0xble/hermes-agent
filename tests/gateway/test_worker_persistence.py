@@ -22,7 +22,7 @@ async def test_worker_adoption_checks_durable_identity_off_the_gateway_loop(tmp_
     from gateway.session_worker import worker_identity_claim, worker_request
     from hermes_cli.process_identity import worker_birth
     from hermes_loop_guard import set_loop_thread
-    from hermes_state_runtime import register_worker_execution
+    from tests.fixtures.storage_holder import raw_holder
     from tests.gateway.test_profile_retire_stops_turns import _Agent, _authority
 
     db, authority, _, _ = _authority(tmp_path, _Agent())
@@ -38,11 +38,11 @@ async def test_worker_adoption_checks_durable_identity_off_the_gateway_loop(tmp_
                           generation=0, pid=worker.pid, birth=worker_birth(psutil.Process(worker.pid)),
                           secret='test-adoption-secret')
             claim = worker_identity_claim(authority, params, actor.subject)
-            register_worker_execution(db, epoch=authority.epoch, session_id=ref.session_id,
-                                      execution_id='test-worker', generation=0, kind='compute',
-                                      adoption_secret=claim)
+            db.worker_executions.register(epoch=authority.epoch, session_id=ref.session_id,
+                                          execution_id='test-worker', generation=0, kind='compute',
+                                          adoption_secret=claim)
             # When the reader cannot be checked out, the read uses the writer lock.
-            monkeypatch.setattr(db, '_checkout_read_conn', lambda: None)
+            monkeypatch.setattr(raw_holder(db), '_checkout_read_conn', lambda **_kw: None)
             set_loop_thread(threading.get_ident())
             result = await worker_request(connection, ref, params, operation='adopt')
             assert result['status'] == 'running'

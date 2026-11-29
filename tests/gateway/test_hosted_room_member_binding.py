@@ -33,7 +33,7 @@ def test_canonical_resolver_binds_the_member_the_driver_names(hosted_owner, monk
     from tui_gateway.hosted_room_driver import HostedRoomBinding, _member_id
     authority, loop, _, _ = hosted_owner
     service = CanonicalHostedRoomService(authority, loop)
-    monkeypatch.setattr(service, 'profile_homes', lambda: {'default': Path(authority.db.db_path).parent})
+    monkeypatch.setattr(service, 'profile_homes', lambda: {'default': Path(authority.persistence.scope.profile_dir)})
     gateway = local_authority_gateway_id()
     service.insert_room(room_id='room', name='Room', owner='alice', members=[
         {'member_id': 'one', 'profile': 'default', 'handle': 'one'},

@@ -449,7 +449,7 @@ class MicroCompactionMixin:
                 message for message in compacted_messages
                 if isinstance(message, dict) and message.get(_cc()._DB_PERSISTED_MARKER)
             ]
-            from agent.conversation_compression_archive import coverage_for_commit, optional_archive_method
+            from agent.conversation_compression_archive import commit_compaction, coverage_for_commit
             store = self._store_interface()
             watermark = None
             covered_ids = unresolved_held = None
@@ -457,8 +457,8 @@ class MicroCompactionMixin:
                 watermark = _cc()._archive_watermark_for(
                     session_db, session_id, held, start_watermark, persistence=store)
                 covered_ids, unresolved_held = coverage_for_commit(session_db, session_id, held, persistence=store)
-            optional_archive_method(session_db)(
-                session_id, compacted_messages, carried_messages=carried_messages,
+            commit_compaction(
+                session_db, store, session_id, compacted_messages, best_effort=True, carried_messages=carried_messages,
                 watermark=watermark, covered_ids=covered_ids, unresolved_held=unresolved_held,
                 held_for_cas=held, **({"held_messages": held} if held is not None else {}))
             # Shared post-commit stamp site with batch commit and proactive prune.

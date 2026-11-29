@@ -12,6 +12,7 @@ from persistence.authority.coordination import (
     OBLIGATION_RECONNECTED_MARKER,
     ClaimedObligation,
     FailedObligationRow,
+    ObligationResume,
     OwnerStamp,
     RecordedOwner,
     RetryCandidate,
@@ -161,3 +162,60 @@ def test_runtime_sweep_claims_due_unchanged_rows_of_this_owner(backend, scope_a,
         OBLIGATION_RECONNECTED_MARKER, True, "send_path_degraded", 1)
     assert claimed["o-flood"].marker == OBLIGATION_FLOOD_MARKER
     assert {row.last_error for row in coord.list_owned_failed_obligations(owner=ME)} == {"boom"}
+
+
+def test_rows_carry_their_resume_owner_and_settle_with_a_note(backend, scope_a, clock):
+    # CONTRACT: the resume owner recorded with a row comes back on its claim and its adoption; a crash-left
+    # boundary notice is owed pending, a part is keyed by its id alone; contents are read one entry per row.
+    coord = backend.open(scope_a).coordination
+    resume = ObligationResume(marker_session_id="s1", marker_token="tok", marker_marked_at="2026-01-02T03:04:05",
+                              turn_id="turn-1", supervisor_checkin=True)
+    coord.record_delivery_obligation(obligation_id="o-res", session_key="sk", platform="telegram", chat_id="42",
+                                     thread_id=None, content="same", owner=OLD, resume=resume)
+    coord.record_crash_left_reply(obligation_id="o-part", session_key="sk", platform="telegram", chat_id="42",
+                                  thread_id=None, content="same", since=NOW - 1, part=True,
+                                  resume=ObligationResume(turn_id="turn-1"))
+    coord.record_crash_left_reply(obligation_id="o-notice", session_key="sk2", platform="telegram", chat_id="42",
+                                  thread_id=None, content="interrupted", since=NOW - 1, boundary=True)
+    assert sorted(coord.list_obligation_contents_since(session_key="sk", since=NOW)) == ["same", "same"]
+    assert coord.list_obligation_contents_since(session_key="sk", since=NOW + 1) == ()
+    claimed = {c.obligation_id: c for c in coord.sweep_recoverable_obligations(owner=ME, dead_owners=DEAD)}
+    assert claimed["o-res"].resume == resume
+    assert claimed["o-part"].resume == ObligationResume(turn_id="turn-1") and claimed["o-part"].needs_marker
+    assert claimed["o-notice"].resume == ObligationResume() and claimed["o-notice"].needs_marker is False
+    coord.mark_obligation_delivered(obligation_id="o-res", error="thread_fallback_root")
+    coord.mark_obligation_abandoned(obligation_id="o-part", error="disarmed")
+    coord.mark_obligation_failed(obligation_id="o-notice", error="flood_control:30")
+    assert coord.list_obligation_owners() == frozenset({RecordedOwner(22, 222)})
+    (adopted,) = coord.sweep_recoverable_obligations(owner=OLD, dead_owners=frozenset({RecordedOwner(22, 222)}))
+    assert (adopted.obligation_id, adopted.adopted, adopted.last_error) == ("o-notice", True, "flood_control:30")
+
+
+def test_ordered_runtime_sweep_holds_a_chat_behind_its_earlier_rows(backend, scope_a, clock):
+    # CONTRACT: with ``hold_attempting_seconds`` rows are walked in recorded order and a chat waits behind an earlier
+    # row in flight or not yet due; a failed row absent from ``due`` never holds; ``abandon`` rows are abandoned.
+    coord = backend.open(scope_a).coordination
+    for oid in ("o-flight", "o-chat1-later", "o-wait", "o-chat2-later", "o-parked", "o-chat3", "o-absurd"):
+        chat = {"o-flight": "1", "o-chat1-later": "1", "o-wait": "2", "o-chat2-later": "2"}.get(oid, "3")
+        coord.record_delivery_obligation(obligation_id=oid, session_key="sk-" + oid, platform="telegram",
+                                         chat_id=chat, thread_id=None, content=oid, owner=ME)
+        clock[0] += 0.001
+    coord.mark_obligation_attempting(obligation_id="o-flight")
+    for oid in ("o-chat1-later", "o-wait", "o-chat2-later", "o-parked", "o-chat3"):
+        coord.mark_obligation_failed(obligation_id=oid, error="boom")
+    coord.mark_obligation_failed(obligation_id="o-absurd", error="flood_control:99999")
+    candidates = {c.obligation_id: c for c in coord.list_runtime_retry_candidates("telegram", owner=ME)}
+    due = [RetryDue(obligation_id=oid, updated_at=c.updated_at, last_error=c.last_error, attempts=c.attempts,
+                    not_before=clock[0] + (600 if oid == "o-wait" else 0))
+           for oid, c in candidates.items() if oid not in ("o-parked", "o-absurd")]
+    claimed = coord.sweep_failed_obligations_for_runtime("telegram", owner=ME, due=due, abandon=[candidates["o-absurd"]],
+                                                         hold_attempting_seconds=120.0)
+    assert [c.obligation_id for c in claimed] == ["o-chat3"]
+    assert {row.last_error for row in coord.list_owned_failed_obligations(owner=ME)} == {"boom"}
+    assert "o-absurd" not in {c.obligation_id for c in coord.list_runtime_retry_candidates("telegram", owner=ME)}
+    # Past the in-flight hold the chat's later row goes while the waiting row still holds its chat; the default walk
+    # ignores holds altogether.
+    clock[0] += 121
+    claimed = coord.sweep_failed_obligations_for_runtime("telegram", owner=ME, due=due, hold_attempting_seconds=120.0)
+    assert [c.obligation_id for c in claimed] == ["o-chat1-later"]
+    assert [c.obligation_id for c in coord.sweep_failed_obligations_for_runtime("telegram", owner=ME, due=due)] == ["o-chat2-later"]

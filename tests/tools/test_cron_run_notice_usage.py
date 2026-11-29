@@ -35,8 +35,7 @@ def owner(tmp_path, monkeypatch):
             for future in futures:
                 future.result(timeout=10)
         finally:
-            ad._reset_for_tests()
-            authority.db.close()
+            ad._reset_for_tests()  # close_storage_handles closes the owner's store handle
 
 
 def _completion(job, run_one_job, *, execution_id=None):

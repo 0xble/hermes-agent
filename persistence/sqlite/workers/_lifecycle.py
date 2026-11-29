@@ -123,7 +123,7 @@ def worker_next_title(holder, conn, session_id, payload):
 
 
 def worker_title_collision(db, conn, session_id, payload):
-    from hermes_state_titles import _auto_title_collides
+    from persistence.sqlite.conversation._store.core import _auto_title_collides
     if (set(payload) != {'title', 'exclude_session_id'} or not isinstance(payload['title'], str)
             or payload['exclude_session_id'] not in (None, session_id)):
         raise RuntimeStoreError('invalid_params')

@@ -27,8 +27,10 @@ __all__ = [
     "AnchoredWindow",
     "BatchAppendProgress",
     "BatchAppendResult",
+    "CallResultMatch",
     "CompactionResult",
     "CompressionCooldown",
+    "ContentMatch",
     "ConversationMessage",
     "ConversationPeer",
     "ConversationRequest",
@@ -55,6 +57,7 @@ __all__ = [
     "ResumeTooLarge",
     "RewindPlan",
     "RewindTargetUnavailable",
+    "RoleRow",
     "RowDisposition",
     "RowOutcome",
     "RowStamp",
@@ -714,6 +717,56 @@ class RewindTargetUnavailable(PersistenceError, ValueError):
 
 
 @dataclass(frozen=True, slots=True)
+class RoleRow:
+    """One row of a role audit read (``messages_by_role``): its id, ``content`` decoded as the store serves it, timestamp, ``display_kind`` and whether it is a compaction summary, the provenance callers use to tell runtime rows from typed input."""
+
+    id: MessageId
+    content: JsonValue
+    timestamp: float
+    display_kind: Optional[str] = None
+    compressed_summary: bool = False
+
+    def as_dict(self) -> dict[str, Any]:
+        """``{id, content, timestamp, display_kind, compressed_summary}`` as a plain dict."""
+        return {"id": int(self.id), "content": self.content, "timestamp": self.timestamp,
+                "display_kind": self.display_kind, "compressed_summary": self.compressed_summary}
+
+
+@dataclass(frozen=True, slots=True)
+class ContentMatch:
+    """One row ``find_messages_containing`` matched: id, tool provenance, ``content`` decoded as the store serves it, timestamp, ``display_kind`` and decoded ``display_metadata``."""
+
+    id: MessageId
+    tool_call_id: Optional[str]
+    tool_name: Optional[str]
+    content: JsonValue
+    timestamp: float
+    display_kind: Optional[str] = None
+    display_metadata: Optional[dict[str, JsonValue]] = None
+
+    def as_dict(self) -> dict[str, Any]:
+        return {"id": int(self.id), "tool_call_id": self.tool_call_id, "tool_name": self.tool_name,
+                "content": self.content, "timestamp": self.timestamp, "display_kind": self.display_kind,
+                "display_metadata": self.display_metadata}
+
+
+@dataclass(frozen=True, slots=True)
+class CallResultMatch:
+    """One tool result ``find_tool_results_for_call`` matched, with the originating call's raw ``arguments`` text."""
+
+    id: MessageId
+    tool_call_id: Optional[str]
+    tool_name: Optional[str]
+    content: JsonValue
+    timestamp: float
+    arguments: str = ""
+
+    def as_dict(self) -> dict[str, Any]:
+        return {"id": int(self.id), "tool_call_id": self.tool_call_id, "tool_name": self.tool_name,
+                "content": self.content, "timestamp": self.timestamp, "arguments": self.arguments}
+
+
+@dataclass(frozen=True, slots=True)
 class AnchoredWindow:
     """Up to ``window`` rows either side of an anchor, ascending, anchor included; ``before`` and ``after`` count the rows strictly around it."""
 
@@ -961,8 +1014,8 @@ class SegmentPage:
 class MessageRepository(Protocol):
     """Transcript operations; scope first, each verb the store's transaction for the operation it names."""
 
-    def append(self, session_id: SessionId, message: NewMessage, *, turn_lease_holder: Optional[str] = None, turn_lease_ttl_seconds: float = 300.0) -> MessageId:
-        """Append one row and bump the session counters in one transaction; returns its id. With ``turn_lease_holder`` the turn lease on the session's conversation must still name that holder (an expired row that still names it is renewed for ``turn_lease_ttl_seconds``), else ``TurnLeaseLost``; ``None`` or an empty holder appends unfenced. A live compression lock never blocks an append. A session ended by compression raises ``CompressionClosed`` and a missing session row ``SessionRowMissing``."""
+    def append(self, session_id: SessionId, message: NewMessage, *, turn_lease_holder: Optional[str] = None, turn_lease_ttl_seconds: float = 300.0, archived: bool = False) -> MessageId:
+        """Append one row and bump the session counters in one transaction; returns its id. ``archived`` stores the row as compaction-archived history (kept for display and search, never replayed to the model) in the same transaction. With ``turn_lease_holder`` the turn lease on the session's conversation must still name that holder (an expired row that still names it is renewed for ``turn_lease_ttl_seconds``), else ``TurnLeaseLost``; ``None`` or an empty holder appends unfenced. A live compression lock never blocks an append. A session ended by compression raises ``CompressionClosed`` and a missing session row ``SessionRowMissing``."""
         ...
 
     def append_batch(self, session_id: SessionId, messages: Sequence[NewMessage], *, turn_lease_holder: Optional[str] = None, chunk_rows: Optional[int] = None, turn_lease_ttl_seconds: float = 300.0) -> BatchAppendResult:
@@ -995,8 +1048,8 @@ class MessageRepository(Protocol):
         """Take a safety-refused turn out of the model context while its user row stays in the display projection. The target is ``boundary_row_id`` when it is an active ``user`` row of the session, else the newest user-originated turn (``False`` when there is none). In one write, under the transcript write guards of ``rewind_user_turn`` and pinned to the active ids read before it (``RewindRefused`` on a change), the target and every later active row are rewound (a composite carrier's handoff scaffold becomes the new head, ``rewind_count`` and the counters move as a rewind's), and the target row is shown again as compacted history with display kind ``CONTENT_REFUSED_DISPLAY_KIND`` and ``{"notice": notice}`` under ``CONTENT_REFUSED_METADATA_KEY`` in its display metadata. Returns True when a turn was retained."""
         ...
 
-    def compact(self, session_id: SessionId, replacement: Sequence[NewMessage], *, watermark: Optional[Watermark] = None, carried_tail_count: int = 0, lock_holder: Optional[str] = None, model_config_patch: Optional[Mapping[str, JsonValue]] = None, carried: Sequence[HeldMessage] = (), coverage: Optional[HeldCoverage] = None, held_for_cas: Optional[Sequence[HeldMessage]] = None) -> CompactionResult:
-        """Archive the active rows and insert ``replacement`` as the live transcript in one transaction, cloning rows newer than ``watermark`` (or outside a ``coverage`` proof that holds) after it and merging ``model_config_patch``. With ``lock_holder`` the compression lock on the session must be live and name that holder (an expired lock is lost, never renewed), else ``CompressionInProgress``; ``None`` compacts unfenced. A rewritten ``held_for_cas`` row raises ``HeldRowRewritten``; both refusals come before any row moves.
+    def compact(self, session_id: SessionId, replacement: Sequence[NewMessage], *, watermark: Optional[Watermark] = None, carried_tail_count: int = 0, lock_holder: Optional[str] = None, model_config_patch: Optional[Mapping[str, JsonValue]] = None, carried: Sequence[HeldMessage] = (), coverage: Optional[HeldCoverage] = None, held_for_cas: Optional[Sequence[HeldMessage]] = None, held_messages: Optional[Sequence[HeldMessage]] = None) -> CompactionResult:
+        """Archive the active rows and insert ``replacement`` as the live transcript in one transaction, cloning rows newer than ``watermark`` (or outside a ``coverage`` proof that holds) after it and merging ``model_config_patch``. With ``lock_holder`` the compression lock on the session must be live and name that holder (an expired lock is lost, never renewed), else ``CompressionInProgress``; ``None`` compacts unfenced. A rewritten ``held_for_cas`` row raises ``HeldRowRewritten``. ``held_messages`` is the history a lease-less caller (proactive prune, micro-compaction) rewrote: an active compaction summary it does not carry means another compaction committed after that history was loaded, and raises ``StaleHeldHistory``. Every refusal comes before any row moves.
 
         A row that would be cloned but that a replacement message already carries is not cloned. The replacement must name the row (``repair_target``, else ``message_uid``, with the row's role, content, tool call id and tool calls) and replay as it (its ``api_content`` and reasoning sidecars); that row is rewound, and the positional rewind of the carried tail's originals takes one row fewer for each of the last ``carried_tail_count`` replacement messages that carries a row. A replacement still unclaimed that names the row (``repair_target`` with the row's uid, else the uid alone, the uid on no other row of the tail and no active row outside it) claims it weakly when the compressor's rewrite explains the difference: image parts replaced by text parts, or, for a copy carrying the row's current ``db_row_snapshot``, the row's text kept as whole lines inside a longer text. A weakly claimed row is archived as compacted history instead of rewound. Each replacement claims at most one row; anything unproven is cloned.
         """
@@ -1086,12 +1139,28 @@ class MessageRepository(Protocol):
         """Both resume projections from one read, each equal to its separate ``read_conversation``."""
         ...
 
+    def read_resident_conversation(self, session_id: SessionId) -> tuple[ConversationMessage, ...]:
+        """``read_conversation`` of the session alone with ``repair_alternation``, for an observer that must neither open nor wait on the store: read only through a store this handle already opened, while no write or incognito privacy boundary holds it. ``StoreContention`` while one does, ``StoreUnavailable`` when the handle has no open store; never opens, reopens or borrows another connection, and writes nothing."""
+        ...
+
     def assert_resume_safe(self, session_id: SessionId, *, max_messages: int, tip_only: bool = False) -> int:
         """Count the rows a resume would load (the lineage display set, or with ``tip_only`` the tip's active rows) up to ``max_messages + 1`` and raise ``ResumeTooLarge`` above the limit. ``max_messages`` 0 returns 0 without counting; a negative limit is a ``ValueError``."""
         ...
 
     def read_around(self, session_id: SessionId, anchor: MessageId, *, window: int = 5) -> AnchoredWindow:
         """Up to ``window`` rows of every visibility either side of ``anchor``; an anchor outside the session reads an empty window."""
+        ...
+
+    def messages_by_role(self, session_id: SessionId, role: str, *, since: float = 0.0, until: float = 0.0, limit: int = 500, current_only: bool = False, before_id: Optional[MessageId] = None) -> tuple[RoleRow, ...]:
+        """Newest-first rows of one ``role`` with ``timestamp >= since`` and, when ``until`` is positive, ``timestamp < until``, every row state included (an audit read, not a display or replay read); at most ``max(limit, 1)`` rows. ``current_only`` keeps active and compaction-archived rows and drops rewound (``/undo``) and superseded ones. ``before_id`` keyset-pages older rows (``id < before_id``), stable under concurrent inserts. A session whose deletion is pending or done reads empty; an empty ``session_id`` reads empty."""
+        ...
+
+    def find_messages_containing(self, session_id: SessionId, needle: str, *, role: str = "tool", since: float = 0.0, limit: int = 1, exclude_tools: Sequence[str] = (), exclude_prefixes: Sequence[str] = ()) -> tuple[ContentMatch, ...]:
+        """Newest-first rows of ``role`` with ``timestamp >= since`` whose stored content contains ``needle`` byte-exactly (no wildcards, no case folding), at most ``max(limit, 1)``. Every row state is scanned: a recorded tool result stays evidence after the transcript that showed it was summarized. Rows whose ``tool_name`` is in ``exclude_tools`` or starts with one of ``exclude_prefixes`` are dropped before ``limit`` (a row without a tool name is kept). An empty ``session_id`` or ``needle``, or a session whose deletion is pending or done, reads empty."""
+        ...
+
+    def find_tool_results_for_call(self, session_id: SessionId, needle: str, *, since: float = 0.0, limit: int = 4, exclude_tools: Sequence[str] = (), exclude_prefixes: Sequence[str] = (), scan_limit: int = 200) -> tuple[CallResultMatch, ...]:
+        """Newest-first tool results whose originating assistant call's ``arguments`` contain ``needle`` byte-exactly, either as stored or in the call's decoded JSON string values (so a command with quotes or backslashes matches), each with that call's ``arguments``; at most ``max(limit, 1)``. Every row state is scanned; calls with ``timestamp >= since`` are read, at most ``max(scan_limit, limit)`` matching assistant rows, newest first, after a prefilter on the needle's longest run of plain ASCII (no quote, backslash or control character; shorter than 4 reads empty). Calls to and results of excluded tools are skipped before ``limit``. Empty for an empty ``session_id`` or ``needle`` or a session whose deletion is pending or done."""
         ...
 
     def read_anchored_view(self, session_id: SessionId, anchor: MessageId, *, window: int = 5, bookend: int = 3, keep_roles: Optional[tuple[str, ...]] = ("user", "assistant")) -> AnchoredView:

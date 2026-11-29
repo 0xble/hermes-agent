@@ -22,27 +22,32 @@ def test_private_worker_discovery_verifies_the_reserved_adoption_claim(tmp_path,
     from persistence.authority.vocabulary import admission_fingerprint
     from gateway.session_authorities import SessionAuthorities
     from hermes_cli.process_identity import worker_birth
-    from hermes_state import SessionDB
-    from hermes_state_runtime import RuntimeStoreError, register_worker_execution, mutate_worker_execution
+    from hermes_state_runtime import RuntimeStoreError
+    from persistence.sqlite.workers._executions import register_worker_execution
+    from persistence.sqlite.workers._receipt import mutate_worker_execution
+    from persistence_assembly import open_persistence, profile_scope
     from tests.fakes.runtime_owner import begin_runtime_epoch
+    from tests.fixtures.storage_holder import raw_holder
+    from tests.fixtures.storage_seed import seed_session
 
     with subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.buffer.read()"],
-                          stdin=subprocess.PIPE) as worker, SessionDB(db_path=tmp_path / "state.db") as db:
-        db.create_session("session", source="cli")
+                          stdin=subprocess.PIPE) as worker, open_persistence(profile_scope(home=tmp_path)) as db:
+        holder = raw_holder(db)
+        seed_session(db, "session", "cli")
         epoch = begin_runtime_epoch(db, instance_id="finite")
         scope = dict(profile_id=str(tmp_path.resolve()), session_id="session", execution_id="worker",
                      generation=0, pid=worker.pid, birth=worker_birth(psutil.Process(worker.pid)),
                      secret="owner-issued-private-secret")
         principal = "uid:" + str(os.getuid())
         claim = admission_fingerprint(canonical_target="session", payload=scope | {"principal": principal})
-        register_worker_execution(db, epoch=epoch, execution_id="worker", session_id="session",
+        register_worker_execution(holder, epoch=epoch, execution_id="worker", session_id="session",
                                   generation=0, kind="compute", adoption_secret=claim)
-        authority = SimpleNamespace(db=db, epoch=epoch, profile_id=scope["profile_id"])
+        authority = SimpleNamespace(persistence=db, epoch=epoch, profile_id=scope["profile_id"])
         registry = SessionAuthorities(tmp_path)
         registry.add(tmp_path, authority)
         handler = worker_discovery_handler(SimpleNamespace(session_authorities=registry), lambda: {"instance_id": "finite"})
         if tamper == "terminal":
-            mutate_worker_execution(db, epoch=epoch, execution_id="worker", session_id="session", generation=0,
+            mutate_worker_execution(holder, epoch=epoch, execution_id="worker", session_id="session", generation=0,
                                     sequence=1, operation="execution.finish", payload={})
         elif tamper == "principal":
             principal += "-other"

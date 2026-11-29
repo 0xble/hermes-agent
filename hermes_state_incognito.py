@@ -59,6 +59,21 @@ def _identifiers(value: Any):
             yield from _identifiers(item)
 
 
+class _Withheld:
+    """The ``skip_result`` of a write a private session withheld, for a caller that must tell it from any result."""
+
+    __slots__ = ()
+
+    def __repr__(self) -> str:
+        return "WITHHELD"
+
+    def __bool__(self) -> bool:
+        return False
+
+
+WITHHELD = _Withheld()
+
+
 @contextmanager
 def write_admission(session_ids: Any = ()):
     """Serialize a committed write with flag changes, including worker callbacks.

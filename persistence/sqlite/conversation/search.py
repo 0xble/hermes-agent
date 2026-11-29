@@ -4,7 +4,8 @@ indexes, through the search store functions and the holder's schema recovery."""
 from __future__ import annotations
 
 import logging
-from typing import Any, Collection, Optional, Sequence
+from contextlib import contextmanager
+from typing import Any, Collection, Iterator, Optional, Sequence
 
 from persistence import MessageId, SessionId
 from persistence.conversation.search import SearchContext, SearchHit, SearchIndexRebuildStatus, SearchSort
@@ -12,6 +13,7 @@ from persistence.conversation.search import SearchContext, SearchHit, SearchInde
 from .._backend import SQLiteStore, register_repository
 from .._schema import retry_deferred_fts_recovery
 from ._store.search import _or_relaxed_query, _sanitize_fts5_query, fts_rebuild_status, rebuild_fts, search_messages
+from ._store.search_runtime import search_operation, search_stage
 from ._errors import refusals
 
 __all__ = ["SQLiteSessionSearch"]
@@ -68,6 +70,7 @@ class SQLiteSessionSearch:
         limit: int = 20, offset: int = 0, sort: SearchSort = SearchSort.RELEVANCE, include_inactive: bool = False,
         fields: Optional[Collection[str]] = None, after_ts: Optional[int] = None, before_ts: Optional[int] = None,
         session_ids: Optional[Sequence[str]] = None, compacted_in_session: Optional[str] = None,
+        exclude_tool_calls: bool = False,
     ) -> tuple[SearchHit, ...]:
         holder = self._store.holder()
         with refusals(holder):
@@ -75,8 +78,23 @@ class SQLiteSessionSearch:
                 query, source_filter=_optional_list(source_filter), exclude_sources=_optional_list(exclude_sources),
                 role_filter=_optional_list(role_filter), limit=limit, offset=offset, sort=_SORT[sort],
                 include_inactive=include_inactive, fields=fields, after_ts=after_ts, before_ts=before_ts,
-                session_ids=_optional_list(session_ids), compacted_in_session=compacted_in_session)
+                session_ids=_optional_list(session_ids), compacted_in_session=compacted_in_session,
+                exclude_tool_calls=exclude_tool_calls)
         return tuple(_hit(match) for match in matches)
+
+    @contextmanager
+    def recall_scope(self, *, caller: str, query: str = "", sort: Any = None,
+                     filters: Optional[dict[str, Any]] = None) -> Iterator[Any]:
+        """One reader-only recall scope over this store (SQLite only, not part of ``SessionSearch``): every read
+        any repository of this handle makes on this thread inside the block runs on one independent read-only
+        connection, never the writer connection or its lock, and session reads skip the token-count drain.
+        Yields the operation (``path`` / ``rows`` name the route and result count in the slow-search log).
+        Admission and reader errors raise ``sqlite3.Error``; time inside the block outside SQL counts as
+        hydration."""
+        holder = self._store.holder()
+        with search_operation(holder, caller=caller, query=query, sort=sort, filters=filters) as operation:
+            with search_stage(holder, "hydration_ms"):
+                yield operation
 
     def any_term_query(self, query: str) -> Optional[str]:
         return _or_relaxed_query(_sanitize_fts5_query(query or ""))

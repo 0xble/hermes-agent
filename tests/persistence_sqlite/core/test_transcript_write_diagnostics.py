@@ -6,10 +6,20 @@ import time
 
 import pytest
 
-import hermes_state
 from agent.message_metadata import CANONICAL_ROW, DB_ROW_SNAPSHOT
-from hermes_state import SessionDB
 from hermes_state_write_metrics import current_write_metrics
+from persistence.sqlite import _holder
+from persistence.sqlite.conversation._store import messages as transcript
+from persistence.sqlite.conversation._store.compression import publish_compression_child
+from persistence.sqlite.conversation._store.sessions import create_session
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_holder import raw_holder
+
+_TRANSCRIPT_WRITES = {
+    "append_messages_batch": transcript.append_messages_batch,
+    "replace_messages": transcript.replace_messages,
+    "archive_and_compact": transcript.archive_and_compact,
+}
 
 
 class _Clock:
@@ -63,11 +73,12 @@ class _Connection:
 
 @pytest.fixture
 def db(tmp_path):
-    store = SessionDB(db_path=tmp_path / "state.db")
-    store.create_session("parent", "test")
-    store.append_messages_batch("parent", [{"role": "user", "content": "original"}])
+    store = open_persistence(profile_scope(home=tmp_path))
+    holder = raw_holder(store)
+    create_session(holder, "parent", "test")
+    transcript.append_messages_batch(holder, "parent", [{"role": "user", "content": "original"}])
     try:
-        yield store
+        yield holder
     finally:
         store.close()
 
@@ -85,20 +96,20 @@ def test_transcript_commit_attribution_and_quiet_fast_writes(db, monkeypatch, ca
     clock = _Clock()
     conn = _Connection(db._conn, clock, acquire=acquire, commit=commit)
     monkeypatch.setattr(db, "_conn", conn)
-    monkeypatch.setattr(hermes_state, "time", clock)
+    monkeypatch.setattr(_holder, "time", clock)
     messages = [{"role": "user", "content": "private transcript payload"}]
     target = "child" if operation == "publish_compression_child" else "parent"
     with caplog.at_level("WARNING", logger="hermes_state"):
         if operation == "publish_compression_child":
-            db.publish_compression_child(parent_session_id="parent", child_session_id=target,
+            publish_compression_child(db, parent_session_id="parent", child_session_id=target,
                 source="test", messages=messages, require_compression_lease=False)
         else:
-            getattr(db, operation)(target, messages)
+            _TRANSCRIPT_WRITES[operation](db, target, messages)
     assert conn.begins == conn.commits == 1
     assert conn.rollbacks == 0
     assert current_write_metrics.get() is None
     assert messages[0]["_row_id"] > 0 and DB_ROW_SNAPSHOT in messages[0]
-    assert db.get_messages(target)[-1]["content"] == messages[0]["content"]
+    assert transcript.get_messages(db, target)[-1]["content"] == messages[0]["content"]
     warnings = _warnings(caplog)
     if max(acquire, commit) < 3.0:
         assert warnings == []
@@ -121,10 +132,10 @@ def test_transcript_callback_rollback_and_retry_keep_row_markers(db, monkeypatch
     clock = _Clock()
     conn = _Connection(db._conn, clock, rollback=2.0, rollback_fails=outcome == "rollback_failure")
     monkeypatch.setattr(db, "_conn", conn)
-    monkeypatch.setattr(hermes_state, "time", clock)
+    monkeypatch.setattr(_holder, "time", clock)
     monkeypatch.setattr(db, "_WRITE_RETRY_MIN_S", 0.001)
     monkeypatch.setattr(db, "_WRITE_RETRY_MAX_S", 0.001)
-    insert = db._insert_message_rows
+    insert = transcript._insert_message_rows
     attempts = []
     messages = [{"role": "user", "content": "private transcript payload", "timestamp": 123.0}]
 
@@ -139,13 +150,13 @@ def test_transcript_callback_rollback_and_retry_keep_row_markers(db, monkeypatch
             raise ValueError("private callback error")
         return result
 
-    monkeypatch.setattr(db, "_insert_message_rows", insert_then_fail)
+    monkeypatch.setattr(transcript, "_insert_message_rows", insert_then_fail)
     with caplog.at_level("WARNING", logger="hermes_state"):
         if outcome == "retry":
-            assert db.append_messages_batch("parent", messages) == 1
+            assert transcript.append_messages_batch(db, "parent", messages) == 1
         else:
             with pytest.raises(ValueError, match="private callback error"):
-                db.append_messages_batch("parent", messages)
+                transcript.append_messages_batch(db, "parent", messages)
     warnings = _warnings(caplog)
     assert len(warnings) == (2 if outcome == "retry" else 1)
     for warning in warnings:
@@ -170,12 +181,12 @@ def test_transcript_callback_rollback_and_retry_keep_row_markers(db, monkeypatch
         assert "_row_id" not in attempts[1] and DB_ROW_SNAPSHOT not in attempts[1]
         assert CANONICAL_ROW not in attempts[1] and attempts[1]["timestamp"] == 123.0
         assert messages[0]["_row_id"] > 0 and DB_ROW_SNAPSHOT in messages[0]
-        assert [row["content"] for row in db.get_messages("parent")] == ["original", "private transcript payload"]
+        assert [row["content"] for row in transcript.get_messages(db, "parent")] == ["original", "private transcript payload"]
     else:
         assert conn.commits == 0
         assert "_row_id" not in messages[0] and DB_ROW_SNAPSHOT not in messages[0]
         assert CANONICAL_ROW not in messages[0] and messages[0]["timestamp"] == 123.0
-        assert [row["content"] for row in db.get_messages("parent")] == ["original"]
+        assert [row["content"] for row in transcript.get_messages(db, "parent")] == ["original"]
     assert "private transcript payload" not in caplog.text
     assert "private callback error" not in caplog.text
     assert "private rollback error" not in caplog.text

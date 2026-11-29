@@ -1,6 +1,7 @@
 """Seed rows through the storage interface: a store handle from ``open_persistence`` (or ``storage_handle``).
 
-``seed_session`` creates a session row with its title, flags and end; ``seed_messages`` appends message dicts;
+``seed_session`` creates a session row with its title, flags and end; ``ensure_session`` creates it only when absent;
+``seed_messages`` appends message dicts and ``append_message`` one message from its fields;
 ``settle_claim`` settles a claimed admission; ``seed_admission`` brings one admission to a status. The other seeding operations are plain calls on the handle:
 ``sessions.reopen``, ``sessions.delete``, ``messages.append_batch``, ``messages.compact``,
 ``messages.replace_transcript``, ``runtime.begin_epoch``, ``admissions.admit``, ``admissions.claim``,
@@ -38,6 +39,21 @@ def seed_messages(store, session_id, *messages):
     keys ``NewMessage.from_live`` reads (``role``, ``content``, ``tool_calls``, ``_compressed_summary``...). Returns the
     row ids."""
     return [store.messages.append(session_id, NewMessage.from_live(message)) for message in messages]
+
+
+def ensure_session(store, session_id, source="unknown", **fields):
+    """Create the session row unless one exists, as ``seed_session`` would; an existing row is left as it is. Returns
+    the session id."""
+    if store.sessions.get(session_id) is None:
+        seed_session(store, session_id, source, **fields)
+    return session_id
+
+
+def append_message(store, session_id, role, content=None, *, archived=False, **fields):
+    """Append one message through ``messages.append``: ``fields`` are the live message keys ``NewMessage.from_live``
+    reads (``tool_calls``, ``tool_name``, ``tool_call_id``, ``display_kind``...). Returns the row id."""
+    return store.messages.append(session_id, NewMessage.from_live({"role": role, "content": content, **fields}),
+                                 archived=archived)
 
 
 def settle_claim(store, claimed, outcome="completed", result=None):

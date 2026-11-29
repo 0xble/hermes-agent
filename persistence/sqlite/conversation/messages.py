@@ -11,11 +11,11 @@ from persistence import (
     CooldownRestoreRefused, PersistenceError, RewindRefused, RowVisibility, SessionRowMissing,
 )
 from persistence.conversation.messages import (
-    AnchoredView, AnchoredWindow, BatchAppendProgress, BatchAppendResult, CompactionResult, CompressionCooldown, ConversationMessage,
+    AnchoredView, AnchoredWindow, BatchAppendProgress, BatchAppendResult, CallResultMatch, CompactionResult, ContentMatch, CompressionCooldown, ConversationMessage,
     ConversationPeer, ConversationRequest, ConversationRevision, CooldownSnapshot, DelegationDelivery,
     HeldCoverage, HeldMessage, MarkerPurgeReport, MessageRecord, MessageStorageState, NewMessage, PagedMessage, PromptPage,
     PrUrlHit, PrunedRowChange, PruneRewriteResult, Reaction, ReadCheck, ReplaceMode, ReplaceResult, ResumeConversations,
-    RewindPlan, RowDisposition, RowOutcome, RowStamp, RowUids, SegmentPage, SessionTimeline, TimelineEntry, TranscriptRead, TranscriptRow,
+    RewindPlan, RoleRow, RowDisposition, RowOutcome, RowStamp, RowUids, SegmentPage, SessionTimeline, TimelineEntry, TranscriptRead, TranscriptRow,
     TranscriptView,
     UnseenReaction, UserTurnRewind, Watermark,
 )
@@ -52,6 +52,7 @@ from ._store.todo import get_latest_todo_result
 from ._store.transcript_repair import _active_logical_message_row, transcript_row_snapshot
 from ._errors import refusals
 from ._store import stored_reads, timeline
+from hermes_state_incognito import WITHHELD
 from hermes_state_prune_budget import check_prune_budget, prune_sql
 
 __all__ = ["SQLiteMessageRepository"]
@@ -250,7 +251,8 @@ def _append_chunk(holder: StoreHolder, session_id: SessionId, messages: list[dic
                 msg.update({"_row_id": int(row["id"]), "timestamp": row["timestamp"], DB_ROW_SNAPSHOT: transcript_row_snapshot(row)})
                 _restore_row_identity(row, msg)
         return inserted
-    return _execute_transcript_write(holder, _do, messages, patience_s=holder._TRANSCRIPT_WRITE_PATIENCE_S)
+    return _execute_transcript_write(holder, _do, messages, session_id=session_id,
+                                     patience_s=holder._TRANSCRIPT_WRITE_PATIENCE_S, skip_result=WITHHELD)
 
 
 def _row_outcomes(rows: Sequence[Mapping[str, Any]], count: int) -> tuple[RowOutcome, ...]:
@@ -283,7 +285,8 @@ class SQLiteMessageRepository:
     # ── writes ──
 
     def append(self, session_id: SessionId, message: NewMessage, *,
-               turn_lease_holder: Optional[str] = None, turn_lease_ttl_seconds: float = 300.0) -> MessageId:
+               turn_lease_holder: Optional[str] = None, turn_lease_ttl_seconds: float = 300.0,
+               archived: bool = False) -> MessageId:
         holder = self._store.holder()
         msg = _message_dict(message)
         with _refusals(holder, session_id):
@@ -298,7 +301,7 @@ class SQLiteMessageRepository:
                 timestamp=message.timestamp, api_content=message.api_content, display_kind=message.display_kind,
                 display_metadata=msg.get("display_metadata"),
                 turn_lease_holder=turn_lease_holder, turn_lease_ttl_seconds=turn_lease_ttl_seconds,
-                message_uid=message.message_uid))
+                message_uid=message.message_uid, archived=archived))
 
     def append_batch(self, session_id: SessionId, messages: Sequence[NewMessage], *,
                      turn_lease_holder: Optional[str] = None,
@@ -318,6 +321,8 @@ class SQLiteMessageRepository:
                     inserted = _append_chunk(holder,
                         session_id, chunk,
                         turn_lease_holder=turn_lease_holder, turn_lease_ttl_seconds=turn_lease_ttl_seconds)
+                    if inserted is WITHHELD:  # a private session: no row was written
+                        break
                     committed.extend(_row_outcomes(chunk, inserted))
         except BaseException as exc:
             exc.batch_progress = BatchAppendProgress(outcomes=tuple(committed), uids=tuple(
@@ -345,10 +350,11 @@ class SQLiteMessageRepository:
         for msg in dicts:  # a replace stamps no ownership version on a row it keeps
             msg.pop(DB_ROW_SNAPSHOT, None)
         with _refusals(holder, session_id):
-            replace_messages(holder,
-                session_id, dicts, active_only=mode is ReplaceMode.PRESERVE_EXISTING_ARCHIVE,
-                archive_dropped=mode is ReplaceMode.ARCHIVE_DROPPED,
-                reject_active_turn_lease=reject_active_turn_lease)
+            if replace_messages(holder,
+                    session_id, dicts, active_only=mode is ReplaceMode.PRESERVE_EXISTING_ARCHIVE,
+                    archive_dropped=mode is ReplaceMode.ARCHIVE_DROPPED,
+                    reject_active_turn_lease=reject_active_turn_lease) is WITHHELD:
+                return ReplaceResult(rows=())
             kept = any(m.get("timestamp") is None or not m.get("message_uid") for m in dicts)
             stored = {int(r["id"]): r for r in get_messages(holder, session_id)} if kept else {}
         return ReplaceResult(rows=tuple(_stamp(m, stored) for m in dicts))
@@ -379,7 +385,8 @@ class SQLiteMessageRepository:
                 watermark: Optional[Watermark] = None, carried_tail_count: int = 0,
                 lock_holder: Optional[str] = None, model_config_patch: Optional[Mapping[str, JsonValue]] = None,
                 carried: Sequence[HeldMessage] = (), coverage: Optional[HeldCoverage] = None,
-                held_for_cas: Optional[Sequence[HeldMessage]] = None) -> CompactionResult:
+                held_for_cas: Optional[Sequence[HeldMessage]] = None,
+                held_messages: Optional[Sequence[HeldMessage]] = None) -> CompactionResult:
         holder = self._store.holder()
         dicts = [_message_dict(m) for m in replacement]
         with _refusals(holder, session_id):
@@ -390,7 +397,10 @@ class SQLiteMessageRepository:
                 carried_messages=[_held_dict(m) for m in carried] or None,
                 covered_ids=None if coverage is None else [int(i) for i in coverage.covered_ids],
                 unresolved_held=None if coverage is None else [_held_dict(m) for m in coverage.unresolved],
-                held_for_cas=None if held_for_cas is None else [_held_dict(m) for m in held_for_cas])
+                held_for_cas=None if held_for_cas is None else [_held_dict(m) for m in held_for_cas],
+                held_messages=None if held_messages is None else [_held_dict(m) for m in held_messages])
+        if active is WITHHELD:  # a private session: nothing was compacted
+            return CompactionResult(active_count=0, rows=())
         return CompactionResult(active_count=active, rows=tuple(_stamp(m, {}) for m in dicts))
 
     def rewrite_pruned_rows(self, session_id: SessionId, changes: Sequence[PrunedRowChange], *,
@@ -541,6 +551,23 @@ class SQLiteMessageRepository:
                 include_row_ids=request.include_row_ids, include_compacted=request.view is TranscriptView.DISPLAY)
         return _conversation(messages)
 
+    def read_resident_conversation(self, session_id: SessionId) -> tuple[ConversationMessage, ...]:
+        from persistence import StoreContention, StoreUnavailable
+        from ._store.messages import live_conversation_on
+        holder = self._store._held  # never acquire: an observer must not open the store
+        if holder is None or holder.read_only:
+            raise StoreUnavailable("no resident store")
+        if not holder._lock.acquire(blocking=False):  # a write or the privacy boundary holds the writer
+            raise StoreContention("resident read unavailable")
+        try:
+            conn = holder._conn
+            if conn is None:
+                raise StoreUnavailable("no resident store")
+            with _refusals(holder, session_id):
+                return _conversation(live_conversation_on(holder, conn, session_id))
+        finally:
+            holder._lock.release()
+
     def read_resume_conversations(self, session_id: SessionId) -> ResumeConversations:
         holder = self._store.holder()
         with _refusals(holder, session_id):
@@ -558,6 +585,34 @@ class SQLiteMessageRepository:
             around = get_messages_around(holder, session_id, anchor, window=window)
         return AnchoredWindow(window=tuple(_message_record(r) for r in around["window"]),
                               before=around["messages_before"], after=around["messages_after"])
+
+    def messages_by_role(self, session_id: SessionId, role: str, *, since: float = 0.0, until: float = 0.0,
+                         limit: int = 500, current_only: bool = False,
+                         before_id: Optional[MessageId] = None) -> tuple[RoleRow, ...]:
+        from ._store.audit_reads import messages_by_role
+        holder = self._store.holder()
+        with _refusals(holder, session_id or None):
+            return messages_by_role(holder, session_id, role, since=since, until=until, limit=limit,
+                                    current_only=current_only, before_id=None if before_id is None else int(before_id))
+
+    def find_messages_containing(self, session_id: SessionId, needle: str, *, role: str = "tool", since: float = 0.0,
+                                 limit: int = 1, exclude_tools: Sequence[str] = (),
+                                 exclude_prefixes: Sequence[str] = ()) -> tuple[ContentMatch, ...]:
+        from ._store.audit_reads import find_messages_containing
+        holder = self._store.holder()
+        with _refusals(holder, session_id or None):
+            return find_messages_containing(holder, session_id, needle, role=role, since=since, limit=limit,
+                                            exclude_tools=exclude_tools, exclude_prefixes=exclude_prefixes)
+
+    def find_tool_results_for_call(self, session_id: SessionId, needle: str, *, since: float = 0.0, limit: int = 4,
+                                   exclude_tools: Sequence[str] = (), exclude_prefixes: Sequence[str] = (),
+                                   scan_limit: int = 200) -> tuple[CallResultMatch, ...]:
+        from ._store.audit_reads import find_tool_results_for_call
+        holder = self._store.holder()
+        with _refusals(holder, session_id or None):
+            return find_tool_results_for_call(holder, session_id, needle, since=since, limit=limit,
+                                              exclude_tools=exclude_tools, exclude_prefixes=exclude_prefixes,
+                                              scan_limit=scan_limit)
 
     def read_anchored_view(self, session_id: SessionId, anchor: MessageId, *, window: int = 5, bookend: int = 3,
                            keep_roles: Optional[tuple[str, ...]] = ("user", "assistant")) -> AnchoredView:

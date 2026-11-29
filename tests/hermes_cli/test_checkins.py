@@ -4,13 +4,14 @@ from types import SimpleNamespace
 import pytest
 
 from hermes_cli.checkins import CheckinConfig, CheckinManager, checkin_prompt, outstanding_work
-from hermes_state import SessionDB
+from persistence.conversation.sessions import NewSession
+from persistence_assembly import open_persistence, profile_scope
 
 
 @pytest.fixture
 def db(tmp_path):
-    store = SessionDB(db_path=tmp_path / "state.db")
-    store.create_session("owner", source="telegram")
+    store = open_persistence(profile_scope(home=tmp_path))
+    store.sessions.create(NewSession(session_id="owner", source="telegram"))
     yield store
     store.close()
 
@@ -40,12 +41,13 @@ def test_delivery_resets_first_then_recurring_cadence_and_stale_tick_cannot_star
 
 
 def test_state_survives_reopen_and_one_overdue_tick_coalesces(tmp_path):
-    path = tmp_path / "restart.db"
-    db = SessionDB(db_path=path)
-    db.create_session("owner", source="telegram")
+    path = tmp_path / "restart"
+    path.mkdir()
+    db = open_persistence(profile_scope(home=path))
+    db.sessions.create(NewSession(session_id="owner", source="telegram"))
     CheckinManager(db, "owner", CheckinConfig()).reconcile([1], now=100)
     db.close()
-    db = SessionDB(db_path=path)
+    db = open_persistence(profile_scope(home=path))
     try:
         manager = CheckinManager(db, "owner", CheckinConfig())
         assert manager.start(1300, [1], now=9000)
@@ -53,7 +55,7 @@ def test_state_survives_reopen_and_one_overdue_tick_coalesces(tmp_path):
         assert manager.state.due_at == 1300
         assert manager.state.next_attempt_at == 10800
         db.close()
-        db = SessionDB(db_path=path)
+        db = open_persistence(profile_scope(home=path))
         manager = CheckinManager(db, "owner", CheckinConfig())
         assert not manager.start(1300, [1], now=10799)
         assert manager.start(1300, [1], now=10800)
@@ -92,13 +94,14 @@ def test_prompt_is_generated_and_successful_quiet_is_permitted():
 
 
 def test_lineage_does_not_share_state_with_reset(db, monkeypatch):
-    original = db.get_compression_lineage
-    monkeypatch.setattr(db, "get_compression_lineage", lambda sid: ["owner", "compressed"]
+    lineage = db.lineage
+    original = lineage.lineage
+    monkeypatch.setattr(lineage, "lineage", lambda sid: ["owner", "compressed"]
                         if sid == "compressed" else original(sid))
     owner = CheckinManager(db, "owner", CheckinConfig())
     owner.reconcile([1], now=100)
     assert CheckinManager(db, "compressed", CheckinConfig()).state.due_at == 1300
-    db.create_session("reset", source="telegram")
+    db.sessions.create(NewSession(session_id="reset", source="telegram"))
     assert CheckinManager(db, "reset", CheckinConfig()).state is None
 
 
@@ -129,7 +132,7 @@ def test_active_goal_only_arms_for_live_work_wait(db, monkeypatch, barrier):
     state = GoalState(goal="ship", created_at=10, last_turn_at=20,
                       **{"session": {"waiting_on_session": "peer"}, "pid": {"waiting_on_pid": 42},
                          "timer": {"waiting_until": 2000}, "user": {"waiting_on_user_message": True}}[barrier])
-    db.set_meta("goal:owner", state.to_json())
+    db.state_meta.set("goal:owner", state.to_json())
     work = outstanding_work(db, "owner")
     assert bool(work) == (barrier in {"session", "pid"})
     if work:
@@ -153,7 +156,7 @@ def test_unknown_process_outcome_retains_wait_until_authoritative_completion(db,
 
     monkeypatch.setattr("tools.async_delegation.supervisor_inventory", lambda _: [])
     monkeypatch.setattr(process_registry, "_running", {})
-    db.set_meta("goal:owner", GoalState(goal="verify the build", created_at=10,
+    db.state_meta.set("goal:owner", GoalState(goal="verify the build", created_at=10,
                                         waiting_on_session="pruned-process").to_json())
     monkeypatch.setattr("hermes_cli.goals._process_outcome", lambda _: None)
     work = outstanding_work(db, "owner")

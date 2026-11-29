@@ -54,9 +54,10 @@ def test_style_specific_generation_guards(monkeypatch, style, title, expected):
 
 
 def test_background_pipeline_carries_style(tmp_path, monkeypatch):
-    from hermes_state import SessionDB
-    db = SessionDB(tmp_path / "titles.db")
-    db.create_session("task-style", source="slack", model="test")
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_seed import seed_session
+    db = open_persistence(profile_scope(home=tmp_path))
+    seed_session(db, "task-style", "slack", model="test")
     observed = []
     def generate(message, **kwargs):
         observed.append(kwargs["title_style"])
@@ -71,7 +72,7 @@ def test_background_pipeline_carries_style(tmp_path, monkeypatch):
     thread.join(timeout=5)
     assert not thread.is_alive()
     assert observed == ["verb_first"]
-    assert db.get_session_title("task-style") == "Review account renewal options"
+    assert db.sessions.get_title("task-style") == "Review account renewal options"
     db.close()
 
 
@@ -79,10 +80,11 @@ def test_background_pipeline_carries_style(tmp_path, monkeypatch):
 def test_turn_start_and_completion_retry_preserve_style(tmp_path, monkeypatch, style):
     from unittest.mock import Mock
     from agent.turn_context import _maybe_title_session_at_turn_start, start_deferred_title_upgrade
-    from hermes_state import SessionDB
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_seed import seed_session
 
-    db = SessionDB(tmp_path / "turn-titles.db")
-    db.create_session("task-turn", source="slack", model="test")
+    db = open_persistence(profile_scope(home=tmp_path))
+    seed_session(db, "task-turn", "slack", model="test")
     history = [{"role": "user", "content": "Review account renewal options"}]
     agent = SimpleNamespace(_session_db=db, session_id="task-turn", _session_db_created=True,
                             platform="slack", _title_style=style)
@@ -102,6 +104,6 @@ def test_turn_start_and_completion_retry_preserve_style(tmp_path, monkeypatch, s
         assert generate.call_count == 2
         assert all(call.kwargs.get("title_style", "noun") == style for call in generate.call_args_list)
         assert generate.call_args.kwargs["reply_excerpt"] == history[-1]["content"]
-        assert db.get_session_title("task-turn") == "Review account renewal options"
+        assert db.sessions.get_title("task-turn") == "Review account renewal options"
     finally:
         db.close()

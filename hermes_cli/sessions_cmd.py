@@ -1117,10 +1117,14 @@ def _cmd_optimize(args, *, persistence=None):
 
 def _cmd_optimize_next_start(args):
     """Record or withdraw the one-shot request without opening the store."""
-    from hermes_state import _default_db_path
     from hermes_state_compaction import cancel_request, read_request, request_compaction
+    from persistence_assembly import profile_scope, store_location
 
-    db_path = _default_db_path()
+    location = store_location(profile_scope())
+    if location is None:
+        print("The configured session store has no database file to optimize.")
+        return 1
+    db_path = Path(location)
     if getattr(args, "cancel_next_start", False):
         print("Withdrew the pending next-start optimization." if cancel_request(db_path)
               else "No next-start optimization was pending.")

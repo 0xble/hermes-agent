@@ -6,7 +6,34 @@ import pytest
 
 from agent.incognito import incognito_scope, register_session
 from agent.runtime_session_store import WorkerPersistenceError
-import hermes_state_runtime as rt
+from persistence.core.errors import AuthorityRefusal
+from persistence.sqlite.authority import _admission_store, _mutation
+from persistence.sqlite.conversation._store.sessions import create_session, end_session
+from persistence.sqlite.conversation._store.titles import get_session_title, get_session_title_source, set_session_title
+from persistence.sqlite.workers import _executions, _receipt
+from persistence_assembly import open_persistence, profile_scope
+
+
+class rt:
+    """The runtime bodies this suite drives, on the store's holder (the record shapes the suite reads)."""
+    RuntimeStoreError = AuthorityRefusal
+    claim_session_input = staticmethod(_admission_store.claim_session_input)
+    settle_session_input = staticmethod(_admission_store.settle_session_input)
+    register_worker_execution = staticmethod(_executions.register_worker_execution)
+    mutate_worker_execution = staticmethod(_receipt.mutate_worker_execution)
+
+    @staticmethod
+    def admit_session_input(db, **kwargs):
+        return _admission_store.admit_session_input(db, **kwargs)[0]
+
+    @staticmethod
+    def mutate_runtime_session(db, **kwargs):
+        return _mutation.mutate_runtime_session(db, **kwargs)[0]
+
+
+def try_acquire_compression_lock(db, session_id, holder):
+    with open_persistence(profile_scope(home=Path(db.db_path).parent)) as handle:
+        return handle.coordination.try_acquire_compression_lock(session_id=session_id, holder=holder)
 
 
 PRIVATE = 'synthetic-private-owner'
@@ -28,13 +55,13 @@ def test_worker_private_work_never_advances_or_replays_and_public_continues(work
     if boundary in {'parent', 'target'}:
         # A real reserved parent/ancestor, rather than an unrelated identity that
         # the worker handler would independently reject as permission_denied.
-        db.create_session(PRIVATE, 'cli')
+        create_session(db, PRIVATE, 'cli')
         db._execute_write(lambda conn: conn.execute(
             'UPDATE sessions SET parent_session_id=? WHERE id=?', (PRIVATE, 'owned')))
         if boundary == 'target':
-            db.end_session(PRIVATE, 'compression')
+            end_session(db, PRIVATE, 'compression')
     elif boundary == 'child':
-        assert db.try_acquire_compression_lock('owned', 'holder')
+        assert try_acquire_compression_lock(db, 'owned', 'holder')
     before = snapshot(db)
     writes, calls, sql = [], [], []
     save, rpc = store._save, store.rpc
@@ -122,7 +149,7 @@ def test_native_content_is_public_but_secondary_owners_refuse_before_writes(work
     db, store = worker
     epoch = store.scope['epoch']
     try:
-        db.create_session('native', 'cli')
+        create_session(db, 'native', 'cli')
         if operation in {'settle', 'lineage'}:
             row = rt.admit_session_input(db, epoch=epoch, principal_id='human', session_id='native',
                                          request_id='input', payload={'text': 'public input'})
@@ -131,7 +158,7 @@ def test_native_content_is_public_but_secondary_owners_refuse_before_writes(work
                 child = PRIVATE if private_owner else 'public-continuation'
                 scope = dict(epoch=epoch, execution_id='native-worker', session_id='native', generation=row['generation'])
                 rt.register_worker_execution(db, **scope, kind='compute', adoption_secret='fixture-secret')
-                assert db.try_acquire_compression_lock('native', 'holder')
+                assert try_acquire_compression_lock(db, 'native', 'holder')
                 rt.mutate_worker_execution(db, **scope, sequence=1, operation='compression.publish', payload={
                     'child_session_id': child, 'source': 'cli',
                     'messages': [{'role': 'user', 'content': 'PUBLIC_prefix_handoff'}], 'model': None,
@@ -181,10 +208,10 @@ def test_native_content_is_public_but_secondary_owners_refuse_before_writes(work
 def test_auto_title_reclaim_projects_every_equivalent_holder(worker, private_holder, held_title):
     """The automatic reclaim clears holders matched by case or ``#N`` alias, so each one is an owner."""
     db, store = worker
-    db.create_session('ghost', 'cli')
-    db.set_session_title('ghost', held_title)
-    db.end_session('ghost', 'abandoned')
-    held = db.get_session_title('ghost'), db.get_session_title_source('ghost')
+    create_session(db, 'ghost', 'cli')
+    set_session_title(db, 'ghost', held_title)
+    end_session(db, 'ghost', 'abandoned')
+    held = get_session_title(db, 'ghost'), get_session_title_source(db, 'ghost')
     payload = {'title': 'ghost', 'source': 'llm', 'reject_collision': True}
     try:
         if private_holder:
@@ -193,12 +220,12 @@ def test_auto_title_reclaim_projects_every_equivalent_holder(worker, private_hol
             with pytest.raises((WorkerPersistenceError, rt.RuntimeStoreError), match='privacy_denied'):
                 store._apply('session.title', payload)
             assert snapshot(db) == before
-            assert (db.get_session_title('ghost'), db.get_session_title_source('ghost')) == held
-            assert db.get_session_title('owned') is None
+            assert (get_session_title(db, 'ghost'), get_session_title_source(db, 'ghost')) == held
+            assert get_session_title(db, 'owned') is None
         else:
             # Positive control: a public reclaimable holder still yields its name.
             assert store._apply('session.title', payload)['value'] is True
-            assert (db.get_session_title('ghost'), db.get_session_title_source('ghost')) == (None, None)
-            assert (db.get_session_title('owned'), db.get_session_title_source('owned')) == ('ghost', 'llm')
+            assert (get_session_title(db, 'ghost'), get_session_title_source(db, 'ghost')) == (None, None)
+            assert (get_session_title(db, 'owned'), get_session_title_source(db, 'owned')) == ('ghost', 'llm')
     finally:
         register_session('ghost', False)

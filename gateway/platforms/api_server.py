@@ -2536,10 +2536,10 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             return _error_response(
                 "controller_id, browser_profile_id, and session_id are required.", 400,
                 code="browser_control_invalid_registration")
-        db = await self._ensure_session_db_async()
+        db = await self._ensure_store_async()
         if db is None:
             return _error_response("Session database unavailable.", 503, code="session_db_unavailable")
-        if not await asyncio.to_thread(db.get_session, session_id):
+        if await db.aio.sessions.get(session_id) is None:
             return _error_response(
                 "Browser control may register only for an existing server session.", 403,
                 err_type="gateway_auth_error", code="browser_control_session_forbidden")
@@ -2748,7 +2748,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         between cache miss and cache fill, so two racing first requests would each build a
         store and the loser's instance — which holds its receipts IN MEMORY — would be evicted,
         making anything uploaded through it permanently undownloadable. Same shape as
-        ``_ensure_session_db_async``.
+        ``_ensure_store_async``.
         """
         profile_key = str(profile or "default")
         store = self._browser_control_artifacts.get(profile_key)

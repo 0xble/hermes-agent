@@ -351,10 +351,13 @@ def test_integrity_check_claims_and_renews_the_startup_lease_as_the_legacy_check
         hermes_startup_watchdog, "report_startup_progress",
         lambda seconds, *, phase: calls.append((seconds, phase)),
     )
-    monkeypatch.setattr(_doctor, "_INTEGRITY_CHECK_LEASE_RENEW_S", 0.0)
-    monkeypatch.setattr(_doctor, "_INTEGRITY_CHECK_PROGRESS_OPS", 1_000)
+    import gateway.lifecycle_ledger as lifecycle_ledger
+    for module in (_doctor, lifecycle_ledger):
+        monkeypatch.setattr(module, "_INTEGRITY_CHECK_LEASE_RENEW_S", 0.0)
+        monkeypatch.setattr(module, "_INTEGRITY_CHECK_PROGRESS_OPS", 1_000)
     legacy, admin = store_pair
-    expected = check_state_db_integrity(home=legacy.parent)
+    # The fork's legacy check renews the startup lease only as the synchronous startup scan.
+    expected = check_state_db_integrity(home=legacy.parent, renew_startup_lease=True)
     legacy_calls, calls[:] = list(calls), []
     assert _admin(admin).integrity_check() == expected == "ok"
     assert calls == legacy_calls

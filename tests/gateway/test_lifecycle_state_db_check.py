@@ -600,10 +600,12 @@ def test_rollback_journal_check_renews_the_startup_lease_while_sqlite_progresses
     """The synchronous scan is startup work: a 37 GB store needs ~4200 s of quick_check and one
     900 s entry lease cannot cover it (#115542), so it renews a phase-owned lease from SQLite's
     progress handler — without converting corruption into success or aborting the PRAGMA."""
+    import gateway.lifecycle_ledger as ledger
+
     handle = _armed_handle(monkeypatch)
     # Renew on every handler tick so the renewal count is deterministic, not clock-bound.
-    monkeypatch.setattr("persistence.sqlite.admin._doctor._INTEGRITY_CHECK_LEASE_RENEW_S", 0.0)
-    monkeypatch.setattr("persistence.sqlite.admin._doctor._INTEGRITY_CHECK_PROGRESS_OPS", 1_000)
+    monkeypatch.setattr(ledger, "_INTEGRITY_CHECK_LEASE_RENEW_S", 0.0)
+    monkeypatch.setattr(ledger, "_INTEGRITY_CHECK_PROGRESS_OPS", 1_000)
     _make_state_db(tmp_path, corrupt=False, journal="delete")
     _write_sentinel(tmp_path)
 

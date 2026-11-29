@@ -980,24 +980,23 @@ def test_defrag_of_a_gateway_loaded_history_commits_on_the_current_generation(tm
     guard matches the active summary row by its loaded content. Defrag rewrites that marker dict in place; a
     held snapshot aliasing the live dicts carried the NEW content, matched nothing, and every defrag of the
     current generation was refused as stale (rolled back, one aux call burned per turn)."""
-    from hermes_state import SessionDB
     import sqlite3
     from agent.context_compressor import ContextCompressor as _CC
 
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = open_persistence(profile_scope(home=tmp_path))
     try:
-        db.create_session("s", source="telegram")
+        seed_session(db, "s", "telegram")
         old_summary = "earlier work " * 1_000  # rehydrated rolling summary far over the defrag threshold
         marker = {"role": "assistant", "content": _CC._render_micro_marker_content(old_summary),
                   COMPRESSED_SUMMARY_METADATA_KEY: True}
-        db.append_messages_batch("s", [{"role": "system", "content": "system prompt"},
-                                       {"role": "user", "content": "question 0"}, marker,
-                                       *_conversation(exchanges=6)[1:]])
-        held = db.get_messages_as_conversation("s", repair_alternation=True)  # gateway load_transcript shape
+        db.messages.append_batch("s", [NewMessage.from_live(m) for m in (
+            {"role": "system", "content": "system prompt"}, {"role": "user", "content": "question 0"}, marker,
+            *_conversation(exchanges=6)[1:])])
+        held = conversation(db, "s", ConversationRequest(repair_alternation=True))  # gateway load_transcript shape
         assert all("_row_id" not in m for m in held)
 
         cc = _compressor(summary="FRESH DEFRAGGED SUMMARY")
-        cc._session_db, cc._session_id = db, "s"
+        cc._session_db, cc._persistence, cc._session_id = db, db, "s"
         telemetry = []
         cc._emit_micro_compaction_telemetry = lambda **kw: telemetry.append(kw["outcome"])
 
@@ -1005,7 +1004,7 @@ def test_defrag_of_a_gateway_loaded_history_commits_on_the_current_generation(tm
 
         assert telemetry == ["defrag"]
         assert cc._micro_compact_rolling_summary == "FRESH DEFRAGGED SUMMARY"
-        conn = sqlite3.connect(db.db_path)
+        conn = sqlite3.connect(tmp_path / "state.db")
         try:
             summaries = conn.execute(
                 "SELECT content FROM messages WHERE session_id = 's' AND active = 1 AND _compressed_summary = 1",
@@ -1013,7 +1012,7 @@ def test_defrag_of_a_gateway_loaded_history_commits_on_the_current_generation(tm
         finally:
             conn.close()
         assert len(summaries) == 1 and "FRESH DEFRAGGED SUMMARY" in summaries[0][0]
-        assert [m["content"] for m in db.get_messages_as_conversation("s")] == [m["content"] for m in result]
+        assert [m["content"] for m in conversation(db, "s")] == [m["content"] for m in result]
     finally:
         db.close()
 

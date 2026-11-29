@@ -54,7 +54,7 @@ def gateway(tmp_path, monkeypatch):
     from gateway.session import SessionStore
     from gateway.session_authority import SessionAuthority
     from hermes_cli import auth, nous_account, nous_billing
-    from hermes_state import SessionDB
+    from persistence_assembly import open_persistence, profile_scope
     from tests.fakes.runtime_owner import begin_runtime_epoch
     from tui_gateway import launch_profile_policy, server
 
@@ -80,13 +80,13 @@ def gateway(tmp_path, monkeypatch):
     runner = SimpleNamespace(_draining=False, config=SimpleNamespace(multiplex_profiles=True))
     runner.session_authorities = SimpleNamespace(for_home=lambda home: by_home.get(Path(home).resolve()))
     for home in (launch, b):
-        db = SessionDB(home / "state.db")
+        db = open_persistence(profile_scope(home=home))
         dbs.append(db)
         store = SessionStore(config=GatewayConfig(), sessions_dir=home / "sessions")
-        store._db = db
+        store._db, store._persistence_beside = db, lambda pinned: pinned
         runner.session_store = store
-        by_home[home.resolve()] = SessionAuthority(runner, profile_id=str(home), instance_id="first", db=db,
-                                                   epoch=begin_runtime_epoch(db, instance_id="first"))
+        by_home[home.resolve()] = SessionAuthority(runner, profile_id=str(home), instance_id="first",
+                                                   epoch=begin_runtime_epoch(db, instance_id="first"), persistence=db)
     runner.session_authority = by_home[launch.resolve()]
 
     portal_hits = []

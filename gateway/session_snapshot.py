@@ -6,6 +6,7 @@ import asyncio
 from copy import deepcopy
 import hashlib
 import json
+from pathlib import Path
 import threading
 from types import SimpleNamespace
 from typing import Any
@@ -219,23 +220,25 @@ def recall_witness(
 
 
 def _resident_db(store, session_key):
+    """The storage handle the store already holds for *session_key*'s profile, never opening one."""
     from gateway.session_persistence import _DB_UNPINNED
 
-    pinned = store._db_pinned
+    pinned = store._pinned_db()
     if pinned is not _DB_UNPINNED:
-        return pinned
+        return store._persistence_beside(pinned)
     profile = store._named_profile_for_key(session_key)
     home = (
         store._routing_home
         if profile in (None, "default")
         else store._profile_home_cache.get(profile)
     )
-    if home is None or not store._db_handles_lock.acquire(blocking=False):
+    cache = store._db_handle_cache
+    if home is None or not cache.lock.acquire(blocking=False):
         raise RuntimeError("Session snapshot unavailable")
     try:
-        return store._db_handles.get(home / "state.db")
+        return cache.handles.get(Path(home))
     finally:
-        store._db_handles_lock.release()
+        cache.lock.release()
 
 
 def _private_store_count(session_key, session_id):
@@ -477,11 +480,12 @@ def make_session_snapshot_handler(runner, main_loop):
             with incognito_scope(True, ""):
                 first = observe(key)
                 saved = (
-                    first["db"].get_messages_as_conversation(
-                        first["session_id"],
-                        repair_alternation=True,
-                        resident_only=True,
-                    )
+                    [
+                        message.as_openai_message()
+                        for message in first["db"].messages.read_resident_conversation(
+                            first["session_id"]
+                        )
+                    ]
                     if first["found"]
                     else []
                 )

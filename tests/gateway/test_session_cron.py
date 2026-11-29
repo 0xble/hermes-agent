@@ -144,16 +144,15 @@ async def test_cron_recover_adopts_session_published_during_restore(tmp_path, mo
     from gateway.session import SessionStore
     from gateway.session_authority import SessionAuthority
     from gateway.session_local_recovery import _LiveSessionChanged, restore_local_session_async
-    from hermes_state import SessionDB
     from tests.fakes.runtime_owner import begin_runtime_epoch
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setattr(jobs, "get_job", lambda jid: {"id": jid, "prompt": "p", "model": "m"})
     monkeypatch.setattr(run, "_load_gateway_config", lambda: {"model": {}, "platform_toolsets": {"cli": []}})
-    db = SessionDB(tmp_path / "state.db")
+    db = storage_handle(tmp_path)
     runner = SimpleNamespace(
         _draining=False, session_store=SessionStore(tmp_path / "sessions", GatewayConfig()), adapters={})
-    authority = SessionAuthority(runner, profile_id=str(tmp_path), instance_id="test", db=db,
+    authority = SessionAuthority(runner, profile_id=str(tmp_path), instance_id="test", persistence=db,
                                  epoch=begin_runtime_epoch(db, instance_id="test"))
     runner.session_authority = authority
     monkeypatch.setattr(authority, "_schedule", lambda ref: None)
@@ -193,16 +192,15 @@ async def test_cron_recover_returns_receipt_during_real_drain(tmp_path, monkeypa
     from gateway.config import GatewayConfig
     from gateway.session import SessionStore
     from gateway.session_authority import SessionAuthority
-    from hermes_state import SessionDB
     from tests.fakes.runtime_owner import begin_runtime_epoch
 
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
     monkeypatch.setattr(jobs, 'get_job', lambda jid: {'id': jid, 'prompt': 'p', 'model': 'm'})
     monkeypatch.setattr(run, '_load_gateway_config', lambda: {'model': {}, 'platform_toolsets': {'cli': []}})
-    db = SessionDB(tmp_path / 'state.db')
+    db = storage_handle(tmp_path)
     runner = SimpleNamespace(_draining=False, session_store=SessionStore(tmp_path / 'sessions', GatewayConfig()),
                              adapters={})
-    authority = SessionAuthority(runner, profile_id=str(tmp_path), instance_id='test', db=db,
+    authority = SessionAuthority(runner, profile_id=str(tmp_path), instance_id='test', persistence=db,
                                  epoch=begin_runtime_epoch(db, instance_id='test'))
     runner.session_authority = authority
     monkeypatch.setattr(authority, '_schedule', lambda ref: None)

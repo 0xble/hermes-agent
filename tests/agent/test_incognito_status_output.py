@@ -6,7 +6,15 @@ import secrets
 
 import pytest
 
-from agent.incognito import incognito_scope
+from agent.incognito import incognito_scope, register_session
+
+
+@pytest.fixture(autouse=True)
+def _unregister_private_agents():
+    """A private agent registers its session process-wide; leave it public for whatever runs next."""
+    yield
+    for session_id in ("private-status", "private-init"):
+        register_session(session_id, False)
 
 
 def build_agent(private, statuses, *, quiet=True):

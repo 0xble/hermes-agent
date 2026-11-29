@@ -274,8 +274,14 @@ _ORPHAN_CONTIGUITY_DONORS_SQL = f"""
 
 # ── Telegram DM topics ────────────────────────────────────────────────────────
 
+#: The topic schema version :func:`apply_telegram_topic_migration` brings a store to: v1 initial; v2 session_id FK
+#: ON DELETE CASCADE (pruning clears bindings); v3 ``profile_name`` on both tables so multiplexed gateways sharing
+#: one state.db isolate topic state per profile; v4 the owner registry for recurring automation topic delivery and
+#: the topic-icon tables.
+TOPIC_SCHEMA_VERSION = 4
+
 # (table, column list, DDL body). profile_name leads the PK: a private chat_id is the
-# user id, identical across bots sharing one state.db.
+# user id, identical across bots sharing one state.db. The owner and icon bodies match SCHEMA_SQL's.
 _TOPIC_TABLES = (
     (
         "telegram_dm_topic_mode",
@@ -312,15 +318,102 @@ _TOPIC_TABLES = (
                     PRIMARY KEY (profile_name, chat_id, thread_id)
                 """,
     ),
+    (
+        "telegram_dm_topic_owners",
+        "profile_name, chat_id, owner_key, thread_id, topic_name, status, canonical_owner_key, created_at, updated_at",
+        """
+                    profile_name TEXT NOT NULL DEFAULT 'default', chat_id TEXT NOT NULL,
+                    owner_key TEXT NOT NULL, thread_id TEXT, topic_name TEXT NOT NULL,
+                    status TEXT NOT NULL CHECK(status IN ('creating','active','unresolved','retired','conflict')),
+                    canonical_owner_key TEXT, created_at REAL NOT NULL, updated_at REAL NOT NULL,
+                    PRIMARY KEY (profile_name, chat_id, owner_key)
+                """,
+    ),
+    (
+        "telegram_topic_icon_state",
+        "profile_name, chat_id, thread_id, custom_emoji_id, emoji, owner, updated_at",
+        """
+                    profile_name TEXT NOT NULL DEFAULT 'default', chat_id TEXT NOT NULL,
+                    thread_id TEXT NOT NULL, custom_emoji_id TEXT, emoji TEXT,
+                    owner TEXT NOT NULL CHECK(owner IN ('auto','manual')), updated_at REAL NOT NULL,
+                    PRIMARY KEY (profile_name, chat_id, thread_id)
+                """,
+    ),
+    (
+        "telegram_topic_icon_history",
+        "profile_name, chat_id, emoji, custom_emoji_id, selected_at",
+        """
+                    profile_name TEXT NOT NULL DEFAULT 'default', chat_id TEXT NOT NULL,
+                    emoji TEXT NOT NULL, custom_emoji_id TEXT, selected_at REAL NOT NULL
+                """,
+    ),
 )
 
 
+def _rebuild_legacy_icon_tables(conn) -> None:
+    """Rebuild icon tables left by the archived fork, whose shapes differ from this one, inside the caller's write.
+
+    Legacy ``telegram_topic_icon_state`` used ``ownership IN ('auto','manual','default')`` and ``observed_at`` with no
+    ``emoji``; legacy ``telegram_topic_icon_history`` had a NOT NULL ``custom_emoji_id`` in its primary key.
+    ``CREATE TABLE IF NOT EXISTS`` would keep those shapes and every write would fail on constraints. Manual ownership
+    is the only state worth carrying forward; ``default`` collapses to ``auto`` and history is rebuilt from scratch."""
+    def _columns(table: str) -> set:
+        return {row[1] for row in conn.execute(f"PRAGMA table_info('{table}')")}
+
+    state_cols = _columns("telegram_topic_icon_state")
+    if state_cols and "owner" not in state_cols:
+        # Statement by statement, never executescript: its implicit COMMIT would end the caller's BEGIN IMMEDIATE
+        # and leave a partial rebuild behind if a later stage fails.
+        conn.execute("""
+            CREATE TABLE telegram_topic_icon_state_new (
+                profile_name TEXT NOT NULL DEFAULT 'default', chat_id TEXT NOT NULL,
+                thread_id TEXT NOT NULL, custom_emoji_id TEXT, emoji TEXT,
+                owner TEXT NOT NULL CHECK(owner IN ('auto','manual')), updated_at REAL NOT NULL,
+                PRIMARY KEY (profile_name, chat_id, thread_id)
+            )
+        """)
+        conn.execute("""
+            INSERT INTO telegram_topic_icon_state_new
+                (profile_name, chat_id, thread_id, custom_emoji_id, emoji, owner, updated_at)
+            SELECT profile_name, chat_id, thread_id, custom_emoji_id, NULL,
+                   CASE WHEN ownership = 'manual' THEN 'manual' ELSE 'auto' END, observed_at
+            FROM telegram_topic_icon_state
+        """)
+        conn.execute("DROP TABLE telegram_topic_icon_state")
+        conn.execute("ALTER TABLE telegram_topic_icon_state_new RENAME TO telegram_topic_icon_state")
+    if _columns("telegram_topic_icon_history"):
+        info = conn.execute("PRAGMA table_info('telegram_topic_icon_history')").fetchall()
+        if any(row[1] == "custom_emoji_id" and row[3] for row in info) or any(row[5] for row in info):
+            conn.execute("DROP TABLE telegram_topic_icon_history")
+
+
+def _topic_schema_settled(conn) -> bool:
+    """Whether the store is already at :data:`TOPIC_SCHEMA_VERSION` or later, by reads alone: the stamp says so and
+    every topic table exists with ``profile_name``. A settled store runs no DDL and its stamp is never lowered."""
+    row = conn.execute("SELECT value FROM state_meta WHERE key = 'telegram_dm_topic_schema_version'").fetchone()
+    try:
+        version = int(row[0]) if row is not None and row[0] is not None else 0
+    except (TypeError, ValueError):
+        return False
+    if version < TOPIC_SCHEMA_VERSION:
+        return False
+    return all("profile_name" in {info[1] for info in conn.execute(f"PRAGMA table_info('{table}')")}
+               for table, _columns, _ddl in _TOPIC_TABLES)
+
+
 def apply_telegram_topic_migration(holder) -> None:
-    """Create Telegram DM topic-mode tables on explicit /topic opt-in, never at startup. Also run by
-    ``_topic_read`` to heal a pre-v3 table an upgrade left behind. Schema versions: v1 initial; v2
-    session_id FK ON DELETE CASCADE (pruning clears bindings); v3 ``profile_name`` on both tables so
-    multiplexed gateways sharing one state.db isolate topic state per profile."""
+    """Bring the Telegram DM topic tables to :data:`TOPIC_SCHEMA_VERSION` on explicit /topic opt-in (and the owner
+    and icon verbs), never at startup. Also run by ``_topic_read`` to heal a pre-v3 table an upgrade left behind.
+    Version-gated: a store already settled at v4 or later (:func:`_topic_schema_settled`) is left untouched with no
+    write at all, and the stamp only ever moves up."""
+    with holder._read_ctx() as conn:
+        if _topic_schema_settled(conn):
+            return
+
     def _do(conn):
+        if _topic_schema_settled(conn):
+            return  # a sibling process finished the migration between the read and this write
+        _rebuild_legacy_icon_tables(conn)
         for table, columns, ddl in _TOPIC_TABLES:
             conn.execute(f"CREATE TABLE IF NOT EXISTS {table} ({ddl})")
             have = {row[1] for row in conn.execute(f"PRAGMA table_info('{table}')")}
@@ -349,8 +442,14 @@ def apply_telegram_topic_migration(holder) -> None:
             "ON telegram_dm_topic_bindings(profile_name, user_id, chat_id)"
         )
         conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_telegram_dm_topic_owners_thread "
+            "ON telegram_dm_topic_owners(profile_name, chat_id, thread_id)"
+        )
+        # Only ever raise the stamp: a newer build's higher version is kept.
+        conn.execute(
             "INSERT INTO state_meta (key, value) VALUES (?, ?) "
-            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            ("telegram_dm_topic_schema_version", "3"),
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value "
+            "WHERE CAST(state_meta.value AS INTEGER) < CAST(excluded.value AS INTEGER)",
+            ("telegram_dm_topic_schema_version", str(TOPIC_SCHEMA_VERSION)),
         )
     holder._execute_write(_do)

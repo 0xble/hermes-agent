@@ -199,8 +199,8 @@ def test_quarantine_during_writability_preflight_is_not_readonly(
     import os
     import threading
 
-    import hermes_state as hs
-    import hermes_state_repair as repair
+    from persistence.sqlite._state import repair
+    from persistence.sqlite.conversation._store.sessions import get_session
 
     home = tmp_path / ".hermes"
     home.mkdir()
@@ -231,12 +231,12 @@ def test_quarantine_during_writability_preflight_is_not_readonly(
         try:
             # Startup serializes quarantine and full preflight under one lock. Test
             # standalone preflight so the peer can quarantine before the probe resumes.
-            hs.preflight_db_writability(db)
-            sdb = hs.SessionDB(db_path=db)
+            repair.preflight_db_writability(db)
+            sdb = StoreHolder(db_path=db)
             try:
                 if next_opener_recreates:
-                    assert sdb.get_session("peer-replacement") is not None
-                sdb.create_session(session_id="after-race", source="test")
+                    assert get_session(sdb, "peer-replacement") is not None
+                create_session(sdb, session_id="after-race", source="test")
             finally:
                 sdb.close()
         except BaseException as exc:
@@ -246,14 +246,14 @@ def test_quarantine_during_writability_preflight_is_not_readonly(
     thread.start()
     try:
         assert checking.wait(timeout=5), "preflight did not inspect the damaged file"
-        backup = hs.quarantine_invalid_state_db(db)
+        backup = dbfile_module.quarantine_invalid_state_db(db)
         assert backup is not None and backup.read_bytes() == bytes(4096)
         quarantined.set()
         assert access_checked.wait(timeout=5), "preflight did not observe the vanished file"
         if next_opener_recreates:
-            replacement = hs.SessionDB(db_path=db)
+            replacement = StoreHolder(db_path=db)
             try:
-                replacement.create_session(session_id="peer-replacement", source="test")
+                create_session(replacement, session_id="peer-replacement", source="test")
             finally:
                 replacement.close()
     finally:

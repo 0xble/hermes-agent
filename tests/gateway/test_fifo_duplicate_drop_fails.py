@@ -4,6 +4,14 @@ import logging
 import pytest
 
 
+def list_session_admissions(authority, *, session_id, pending_only=True):
+    """The session's admissions as row dicts, read through the authority's storage interface handle."""
+    from gateway.session_authority import admission_row
+    from gateway.session_persistence import authority_persistence
+    return [admission_row(row) for row in authority_persistence(authority).admissions.list(
+        session_id=session_id, pending_only=pending_only)]
+
+
 @pytest.mark.asyncio
 async def test_claimed_turn_dropped_as_outbox_duplicate_settles_failed(monkeypatch, caplog):
     from gateway import run_inbound
@@ -13,7 +21,6 @@ async def test_claimed_turn_dropped_as_outbox_duplicate_settles_failed(monkeypat
     from gateway.run import GatewayRunner
     from tests.fakes.runtime_owner import initialize_session_authority
     from gateway.session_ingress import executing_admission
-    from hermes_state_runtime import list_session_admissions
     from plugins.platforms.telegram.adapter import TelegramAdapter
 
     monkeypatch.setenv('TELEGRAM_ALLOWED_USERS', '42')
@@ -58,7 +65,7 @@ async def test_claimed_turn_dropped_as_outbox_duplicate_settles_failed(monkeypat
         await adapter._session_tasks[adapter._event_session_key(event)]
 
     sid = runner.session_store.peek_session_id(key)
-    rows = list_session_admissions(authority.db, session_id=sid, pending_only=False)
+    rows = list_session_admissions(authority, session_id=sid, pending_only=False)
     assert turns == []
     assert sent == []
     assert [(row['status'], row['outcome']) for row in rows] == [('terminal', 'failed')]

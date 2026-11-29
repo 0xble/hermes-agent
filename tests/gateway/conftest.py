@@ -97,15 +97,16 @@ def private_db_probe_cleanup(tmp_path):
     owns the inode cancels its POSIX locks. Opt-in tests must first register normal
     runner/store cleanup and use only databases underneath their private tmp_path.
     """
-    import hermes_state_dbfile as dbfile
+    from tests.fixtures.storage_holder import header_probe_fds
 
-    with dbfile._HEADER_PROBE_LOCK:
-        existing = set(dbfile._HEADER_PROBE_FDS)
+    lock, fds = header_probe_fds()
+    with lock:
+        existing = set(fds)
     yield
-    with dbfile._HEADER_PROBE_LOCK:
-        for key in set(dbfile._HEADER_PROBE_FDS) - existing:
+    with lock:
+        for key in set(fds) - existing:
             if Path(key).is_relative_to(tmp_path):
-                fd, _dev, _ino = dbfile._HEADER_PROBE_FDS.pop(key)
+                fd, _dev, _ino = fds.pop(key)
                 os.close(fd)
 
 
@@ -134,15 +135,6 @@ def _bind_lark_sdk_globals_when_installed():
     except Exception:
         pass  # adapter not importable in this environment — tests will skip
     yield
-
-
-def make_async_session_db(sync_mock=None):
-    """Wrap a sync mock SessionDB in AsyncSessionDB so gateway code that awaits
-    the facade works in tests. Returns (facade, sync_mock); configure return
-    values and assert calls on sync_mock."""
-    from hermes_state import AsyncSessionDB
-    sync_mock = sync_mock if sync_mock is not None else MagicMock()
-    return AsyncSessionDB(sync_mock), sync_mock
 
 
 class _FakeEnumMember(str):
@@ -740,6 +732,27 @@ def owner(tmp_path):
     runner.session_authority = authority
     yield authority
     persistence.close()
+
+
+@pytest.fixture
+def api_store(monkeypatch):
+    """``api_store(db)``: a storage interface handle on the file of ``db`` (a storage interface handle or a store
+    with a ``db_path``), which every API server session lookup in the test answers with (an adapter opens none beside
+    a pinned ``_session_db``)."""
+    from pathlib import Path
+
+    from persistence_assembly import open_persistence, profile_scope
+
+    handles = []
+
+    def pin(db):
+        home = db.scope.profile_dir if hasattr(db, "scope") else Path(db.db_path).parent
+        handles.append(handle := open_persistence(profile_scope(home=home)))
+        monkeypatch.setattr('gateway.platforms.api_server_store.adapter_persistence', lambda *_a, **_kw: handle)
+        return handle
+    yield pin
+    for handle in handles:
+        handle.close()
 
 
 @pytest.fixture

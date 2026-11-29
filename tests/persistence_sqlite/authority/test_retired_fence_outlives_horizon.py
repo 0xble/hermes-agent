@@ -107,32 +107,35 @@ def test_a_permanent_marker_an_earlier_release_wrote_for_a_swept_api_session_sta
         assert create_conflict(conn, "user-42") == ("session_deleted", "Session was deleted; its id cannot be reused")
 
 # Fork cases relocated from tests/hermes_state/test_retired_fence_outlives_horizon.py.
-def _seed_expired_tombstones(db, count):
-    import json
-    from hermes_state_mutation_retirement import RETIRED_PREFIX
-    from hermes_state_terminal import WORKER_PREFIX
+def _seed_expired_tombstones(holder, count):
+    from persistence.sqlite.conversation._store.terminal import WORKER_PREFIX
     old = time.time() - 8 * 86400
-    db._execute_write(lambda conn: conn.executemany(
+    holder._execute_write(lambda conn: conn.executemany(
         "INSERT INTO state_meta(key,value) VALUES(?,?)",
         [(WORKER_PREFIX + str(i), json.dumps({"retired_at": old})) for i in range(count)] +
         [(RETIRED_PREFIX + "sweep-" + str(i), json.dumps({"retired_at": old, "expires": True}))
          for i in range(count)],
     ))
-def _tombstone_counts(db):
-    from hermes_state_mutation_retirement import RETIRED_PREFIX
-    from hermes_state_terminal import WORKER_PREFIX
-    return tuple(db._read_one("SELECT count(*) FROM state_meta WHERE key GLOB ?", (prefix + "*",))[0]
+def _tombstone_counts(holder):
+    from persistence.sqlite.conversation._store.terminal import WORKER_PREFIX
+    return tuple(holder._read_one("SELECT count(*) FROM state_meta WHERE key GLOB ?", (prefix + "*",))[0]
                  for prefix in (WORKER_PREFIX, RETIRED_PREFIX))
+def _open_store(tmp_path):
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_holder import raw_holder
+    handle = open_persistence(profile_scope(home=tmp_path))
+    return handle, raw_holder(handle)
 def test_expired_tombstone_backlog_drains_in_one_unbounded_pass(tmp_path, monkeypatch):
     """A large expired tombstone backlog drains in bounded writer units in one pass."""
-    import hermes_state_mutation_retirement as retirement
-    import hermes_state_prune_budget as budgets
+    import persistence.sqlite.admin.prune_budget as budgets
+    import persistence.sqlite.housekeeping.maintenance as maintenance
 
-    with SessionDB(tmp_path / "state.db") as db:
+    handle, db = _open_store(tmp_path)
+    try:
         _seed_expired_tombstones(db, 3000)
         initial = _tombstone_counts(db)
         limits, held = [], []
-        real_prune = retirement.prune_retired_tombstones
+        real_prune = maintenance.prune_retired_tombstones
         real_check = budgets.check_prune_transaction
 
         def prune(conn, **kwargs):
@@ -143,21 +146,26 @@ def test_expired_tombstone_backlog_drains_in_one_unbounded_pass(tmp_path, monkey
             held.append(seconds)
             return real_check(seconds)
 
-        monkeypatch.setattr(retirement, "prune_retired_tombstones", prune)
+        monkeypatch.setattr(maintenance, "prune_retired_tombstones", prune)
         monkeypatch.setattr(budgets, "check_prune_transaction", check)
-        assert db.prune_sessions(older_than_days=90) == 0
+        assert handle.maintenance.prune_sessions(older_than_days=90, media_root=str(tmp_path)).count == 0
         assert _tombstone_counts(db) == (0, 0)
         assert initial == (3000, 3000)
         assert limits and max(limits) <= 100
         assert held and max(held) <= budgets.PruneBudget.MIN_UNIT_CEILING_SECONDS
+    finally:
+        handle.close()
 def test_expired_tombstone_backlog_respects_short_pass_budget(tmp_path):
     """A deadline leaves a partial backlog that a later pass resumes."""
-    with SessionDB(tmp_path / "state.db") as db:
+    handle, db = _open_store(tmp_path)
+    try:
         _seed_expired_tombstones(db, 3000)
         initial = _tombstone_counts(db)
-        db.prune_sessions(older_than_days=90, max_seconds=0.3)
+        handle.maintenance.prune_sessions(older_than_days=90, max_seconds=0.3, media_root=str(tmp_path))
         partial = _tombstone_counts(db)
         assert partial[0] < initial[0] and partial[1] < initial[1]
         assert partial != (0, 0)
-        db.prune_sessions(older_than_days=90)
+        handle.maintenance.prune_sessions(older_than_days=90, media_root=str(tmp_path))
         assert _tombstone_counts(db) == (0, 0)
+    finally:
+        handle.close()

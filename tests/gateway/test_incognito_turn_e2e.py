@@ -213,7 +213,7 @@ async def test_resolver_built_private_turns_compact_reuse_the_agent_and_classify
     for turn in range(30):
         store.append_to_transcript(sid, {"role": "user", "content": f"Saved question {turn}: " + "detail " * 120})
         store.append_to_transcript(sid, {"role": "assistant", "content": f"Saved answer {turn}: " + "answer " * 120})
-    saved, saved_rows = store.load_transcript(sid), db.get_messages(sid)
+    saved, saved_rows = store.load_transcript(sid), db.messages.read_transcript(sid)
     assert "private-model" in await incognito(runner, event, "/incognito on")
     canary = "canary-" + secrets.token_hex(12)
     source = event("").source
@@ -263,7 +263,7 @@ async def test_resolver_built_private_turns_compact_reuse_the_agent_and_classify
     assert summary in private and canary in private and "Second OK" in private
     hindsight.aretain.assert_not_called()
     hindsight.aretain_batch.assert_not_called()
-    assert db.get_messages(sid) == saved_rows
+    assert db.messages.read_transcript(sid) == saved_rows
     assert canary.encode() not in disk_bytes(tmp_path)
     # A gateway's stdout is a log file, and it bypasses the privacy log filter.
     printed = capsys.readouterr()
@@ -271,7 +271,7 @@ async def test_resolver_built_private_turns_compact_reuse_the_agent_and_classify
 
     assert "OFF" in await incognito(runner, event, "/incognito off")
     assert entry.model_override is None and runner._session_model_override(key) is None
-    assert store.load_transcript(sid) == saved and db.get_messages(sid) == saved_rows
+    assert store.load_transcript(sid) == saved and db.messages.read_transcript(sid) == saved_rows
     assert runner._cached_agent_for(key) is None
     assert canary.encode() not in disk_bytes(tmp_path)
     assert not is_incognito(sid)

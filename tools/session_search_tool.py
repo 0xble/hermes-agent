@@ -79,11 +79,15 @@ _COMPACTION_PREFIXES = ("[CONTEXT COMPACTION", "[CONTEXT SUMMARY]:")
 _FRESH_RESET_END_REASONS = BOUNDARY_END_REASONS
 
 
+# A read the store failed (raw SQLite, or the contract error the store raised for it): never missing data.
+_DB_FAILURES = (sqlite3.Error, *STORE_FAILURES)
+
+
 def _quiet(fn, default, msg, *log_args, with_exc: bool = False):
     """Best-effort ancillary call. Database failures must reach the agent, not become missing data."""
     try:
         return fn()
-    except sqlite3.Error:
+    except _DB_FAILURES:
         raise
     except Exception as e:
         logging.debug(msg, *(log_args + (e,) if with_exc else log_args), exc_info=True)
@@ -95,7 +99,7 @@ def _loud(fn, log_msg, error_prefix, *log_args):
     calls whose failure the model must see."""
     try:
         return fn(), None
-    except sqlite3.Error:
+    except _DB_FAILURES:
         raise
     except Exception as e:
         logging.error(log_msg, *log_args, e, exc_info=True)
@@ -276,17 +280,24 @@ def _is_recall_only_call(call: Any) -> bool:
         for inner in nested)
 
 
-def _is_search_echo(persistence, hit: SearchHit) -> bool:
-    """True for a text-less assistant row whose tool calls are only recall lookups: it holds the
-    query words because an earlier agent *searched* for them, not because it did the work."""
+def _is_search_echo(persistence, hit: SearchHit, query: str = "") -> bool:
+    """True for an assistant row whose tool calls are only recall lookups and whose own text does not match:
+    it holds the query words because an earlier agent *searched* for them, not because it did the work.
+    A text-less row is always an echo; prose beside the lookups counts only when the prose itself matches
+    ``query`` (the lookup's JSON never does). Deferred work (``write_file`` through the bridge) stays history."""
     if hit.role != "assistant" or not hit.session_id or not hit.message_id:
         return False
     view = _quiet(lambda: persistence.messages.read_around(hit.session_id, hit.message_id, window=0), None,
                   "search-echo lookup failed for %s", hit.message_id)
     row = next((m for m in (view.window if view else ()) if m.id == hit.message_id), None)
-    if row is None or _content_text(row.content).strip() or not row.tool_calls:
+    if row is None or not row.tool_calls or not all(_is_recall_only_call(call) for call in row.tool_calls):
         return False
-    return all(_is_recall_only_call(call) for call in row.tool_calls)
+    if not _content_text(row.content).strip() or not query:
+        return not _content_text(row.content).strip()
+    prose_hits = persistence.search.search_messages(
+        query, session_ids=[hit.session_id], role_filter=["assistant"], include_inactive=True,
+        exclude_tool_calls=True, fields=("id",), limit=-1)
+    return all(prose.message_id != hit.message_id for prose in prose_hits)
 
 
 def _is_compacted_state(state: Optional[MessageStorageState]) -> bool:
@@ -509,7 +520,7 @@ def _hydrate_hit(persistence, lineage_root: str, hit: SearchHit, result_detail: 
     hit_sid, msg_id = hit.session_id or lineage_root, hit.message_id
     try:
         view = persistence.messages.read_anchored_view(hit_sid, msg_id, window=5, bookend=3)
-    except sqlite3.Error:
+    except _DB_FAILURES:
         raise
     except Exception as e:
         logging.warning("get_anchored_view failed for %s/%s: %s", hit_sid, msg_id, e, exc_info=True)
@@ -575,7 +586,7 @@ def _discover(persistence, query: str, role_filter: Optional[list[str]], limit: 
             title_result = None
     raw_results, err = _loud(lambda: _search_rows(
         persistence, query, role_filter, _DISCOVER_SCAN_LIMIT, sort, after_ts, before_ts,
-        exclude_sources=list(_HIDDEN_SESSION_SOURCES), exclude_tool_calls=True), "FTS5 search failed: %s", "Search failed")
+        exclude_sources=list(_HIDDEN_SESSION_SOURCES)), "FTS5 search failed: %s", "Search failed")
     if err:
         return err
     # Demote cron rows below interactive ones BEFORE dedup so a high-volume cron corpus
@@ -627,7 +638,7 @@ def _discover(persistence, query: str, role_filter: Optional[list[str]], limit: 
             # current session's own live rows are not counted — they are already in
             # context (the same-session skip below) and hiding them is expected.
             # A predecessor row that only *searched* holds no evidence (same rule as below).
-            if raw_sid != current_session_id and not _is_search_echo(persistence, r):
+            if raw_sid != current_session_id and not _is_search_echo(persistence, r, query):
                 hidden_rows += 1
                 if raw_sid not in hidden_sessions:
                     meta = _get_session_meta(persistence, raw_sid)
@@ -637,7 +648,7 @@ def _discover(persistence, query: str, role_filter: Optional[list[str]], limit: 
             continue
         if current_session_id and raw_sid == current_session_id and not is_compacted_hit:
             continue
-        if resolved_sid not in seen_sessions and _is_search_echo(persistence, r):
+        if resolved_sid not in seen_sessions and _is_search_echo(persistence, r, query):
             continue
         seen_sessions.setdefault(resolved_sid, r)
     # The asking session's own rows (its prompt, the query it just wrote) and earlier recall
@@ -976,10 +987,43 @@ def _scroll(persistence, session_id: str, around_message_id: int, window: int = 
 def _dispatch(query, role_filter, limit, persistence, current_session_id, session_id,
               around_message_id, window, sort, profile, detail,
               after=None, before=None, exclude_session_ids=None) -> str:
-    """Mode dispatch (see module docstring); scroll wins when an anchor is set, and a
-    query with a session_id searches inside that session instead of reading it whole."""
+    """Mode dispatch inside one reader-only recall scope when the store offers one: every read of every
+    shape (search, metadata, lineage, hydration) runs on one independent reader, never behind the writer."""
+    from contextlib import nullcontext
+
     sid = session_id.strip() if isinstance(session_id, str) else ""
     has_query = isinstance(query, str) and bool(query.strip())
+    # Queryless shapes name their own route; a search's SQL runner records the route it took.
+    mode = ("scroll" if around_message_id is not None else "read" if not has_query else None) if sid else (
+        None if has_query else "browse")
+    if mode is None:
+        try:  # An invalid bound is the caller's error, reported before reader admission.
+            _parse_iso_bound(after), _parse_iso_bound(before)
+        except ValueError as e:
+            return tool_error(str(e), success=False)
+    filters = dict(role_filter=role_filter, after=after, before=before,
+                   exclude_session_ids=exclude_session_ids, detail=detail, limit=limit)
+    scope = getattr(getattr(persistence, "search", None), "recall_scope", None)
+    recall_query = query if has_query and mode is None else ""
+    with (scope(caller="session_search tool", query=recall_query, sort=sort, filters=filters)
+          if callable(scope) else nullcontext()) as operation:
+        if operation is not None and mode is not None:
+            operation.path = mode
+        result = _dispatch_shape(query, role_filter, limit, persistence, current_session_id, sid, has_query,
+                                 around_message_id, window, sort, profile, detail,
+                                 after=after, before=before, exclude_session_ids=exclude_session_ids)
+        if operation is not None and mode is not None:
+            payload = json.loads(result) if result else {}
+            if payload.get("success"):
+                operation.rows = payload.get("count", payload.get("message_count", len(payload.get("messages", []))))
+        return result
+
+
+def _dispatch_shape(query, role_filter, limit, persistence, current_session_id, sid, has_query,
+                    around_message_id, window, sort, profile, detail,
+                    after=None, before=None, exclude_session_ids=None) -> str:
+    """Mode dispatch (see module docstring); scroll wins when an anchor is set, and a
+    query with a session_id searches inside that session instead of reading it whole."""
     if sid and around_message_id is not None:
         return _scroll(persistence, sid, around_message_id, window, current_session_id)
     if sid and not has_query:
@@ -1045,18 +1089,25 @@ def session_search(query: str = "", role_filter: str | None = None, limit: int |
                 reader = handles.enter_context(open_persistence_reader(target))
                 reader.ready()
                 return reader
-            persistence = _quiet(_open_own, None, "session store unavailable for session_search")
+            try:
+                persistence = _quiet(_open_own, None, "session store unavailable for session_search")
+            except _DB_FAILURES:
+                persistence = None
             if persistence is None:
                 return tool_error(format_session_db_unavailable(), success=False)
         try:
             result = _dispatch(query, role_filter, limit, persistence, current_session_id, session_id,
                                around_message_id, window, sort, profile, detail,
                                after=after, before=before, exclude_session_ids=exclude_session_ids)
-        except (sqlite3.Error, *STORE_FAILURES) as exc:  # a read the store refused reaches the agent as an error
+        except _DB_FAILURES as exc:  # a read the store refused reaches the agent as an error
             return tool_error(f"Search failed: {exc}", success=False)
         return _shape_session_links(result, platform)
     finally:
-        _quiet(handles.close, None, "Failed to close the session_search store")
+        # Cleanup must not discard a finished result: _quiet re-raises store failures for reads.
+        try:
+            handles.close()
+        except Exception:  # health: allow BLE001 -- a failed close is logged, never the tool's answer
+            logging.debug("Failed to close the session_search store", exc_info=True)
 
 
 def check_session_search_requirements() -> bool:

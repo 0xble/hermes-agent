@@ -284,7 +284,7 @@ def test_source_role_and_session_start_filters(backend, scope_a):
 def test_sort_limit_and_offset(backend, scope_a):
     store_a = backend.open(scope_a)
     rows = seed_rows(backend, scope_a, "order", [("user", f"pagetoken item {i}") for i in range(7)])
-    # CONTRACT: NEWEST and OLDEST order by timestamp.
+    # CONTRACT: NEWEST and OLDEST order equally relevant hits by timestamp.
     assert ids(backend, scope_a, "pagetoken", sort=NEWEST) == rows[::-1]
     assert ids(backend, scope_a, "pagetoken", sort=OLDEST) == rows
     # CONTRACT: limit and offset slice the ordered hits; limit 0 is empty, a negative limit unbounded, a negative offset zero.
@@ -304,8 +304,10 @@ def test_an_offset_past_a_smaller_result_reaches_the_next_retry(backend, scope_a
     rows = seed_rows(backend, scope_a, "edge", [("user", t) for t in [
         "the quick brown fox", "quick bridge", "brown quick", "quick needle", "QUICK", "unrelated words"]])
     # CONTRACT: each retry runs with the caller's offset, so paging past the two exact hits returns any-word hits.
-    assert ids(backend, scope_a, "quick brown", sort=OLDEST) == [rows[0], rows[2]]
-    assert ids(backend, scope_a, "quick brown", sort=OLDEST, offset=2) == [rows[2], rows[3], rows[4]]
+    # OLDEST keeps relevance first (timestamp and id only break ties), so hits of unequal relevance compare as sets:
+    # the any-word retry ranks the two rows holding both words first, and the page past them holds the rest.
+    assert set(ids(backend, scope_a, "quick brown", sort=OLDEST)) == {rows[0], rows[2]}
+    assert set(ids(backend, scope_a, "quick brown", sort=OLDEST, offset=2)) == {rows[1], rows[3], rows[4]}
 
 
 # ── search_messages: the hit ──────────────────────────────────────────────────

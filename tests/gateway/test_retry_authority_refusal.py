@@ -253,10 +253,10 @@ async def test_an_ordinary_message_during_drain_is_still_preserved(served, monke
 def test_a_bound_retry_refuses_only_its_unadmitted_source(taken):
     from types import SimpleNamespace
     from gateway.session_retry_admission import RetryRewrite, bind, unbind, refuse_deferred_retry
-    from hermes_state_runtime import RuntimeStoreError
+    from persistence.core.errors import AuthorityRefusal
 
     own_source = object()
-    rewrite = RetryRewrite(object(), 'sid', own_source, lambda conn: None, lambda: None)
+    rewrite = RetryRewrite(object(), object(), own_source, lambda: None)  # store, transcript rewrite, source, on_commit
     rewrite.taken = taken
     token = bind(rewrite)
     try:
@@ -264,7 +264,7 @@ def test_a_bound_retry_refuses_only_its_unadmitted_source(taken):
         if taken:
             refuse_deferred_retry(SimpleNamespace(source=own_source))
         else:
-            with pytest.raises(RuntimeStoreError, match='runtime_draining'):
+            with pytest.raises(AuthorityRefusal, match='runtime_draining'):
                 refuse_deferred_retry(SimpleNamespace(source=own_source))
     finally:
         unbind(token)

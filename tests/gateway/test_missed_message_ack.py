@@ -1,6 +1,6 @@
 """Messages missed while a platform was disconnected are answered late, exactly once.
 
-Drives ``gateway.missed_inbound_recovery`` through its real boundary: a real ``SessionDB`` for
+Drives ``gateway.missed_inbound_recovery`` through its real boundary: a real profile store for
 the durable watermark and claims, and a recording adapter in place of a platform.
 """
 
@@ -12,7 +12,7 @@ import pytest
 
 from gateway import missed_inbound_recovery as recovery
 from gateway.config import GatewayConfig, Platform
-from hermes_state import AsyncSessionDB, SessionDB
+from persistence_assembly import open_persistence, profile_scope
 
 
 class RecordingAdapter:
@@ -65,18 +65,31 @@ def no_settle_wait(monkeypatch):
     monkeypatch.setattr(recovery, "RECONNECT_SETTLE_SECONDS", 0)
 
 
+class Ledger(recovery._MissedInboundLedger):
+    """Recovery's own ledger over a real profile store; ``persistence`` is the store a runner carries."""
+
+    def __init__(self, persistence):
+        super().__init__(persistence)
+        self.persistence = persistence
+
+    def reset_watermark(self, platform, value):
+        """Write the stored watermark as-is, past the forward-only rule: a process that crashed before saving."""
+        self.persistence.state_meta.set(f"missed_inbound:watermark:{platform}", value)
+
+
 @pytest.fixture
 def db(tmp_path):
-    database = SessionDB(tmp_path / "state.db")
-    yield database
-    database.close()
+    persistence = open_persistence(profile_scope(home=tmp_path))
+    yield Ledger(persistence)
+    persistence.close()
 
 
 def make_runner(db, adapters, *, enabled: Any = True) -> Any:
     """A gateway as recovery sees it; ``tasks`` holds what it spawned."""
     tasks = []
     runner = SimpleNamespace(
-        config=SimpleNamespace(missed_inbound_recovery_enabled=enabled), _session_db=db,
+        config=SimpleNamespace(missed_inbound_recovery_enabled=enabled),
+        persistence=getattr(db, "persistence", db),
         adapters=dict(adapters), tasks=tasks)
     runner._retain_background_task = lambda task: tasks.append(task) or task
     return runner
@@ -115,8 +128,7 @@ async def test_a_second_startup_does_not_dispatch_the_same_message_again(db):
     await recovery.recover_platform(make_runner(db, {Platform.SLACK: first}), Platform.SLACK, until=2000.0)
 
     # A crash loop: the next process sees the same history again, and the watermark may not have moved.
-    db._execute_write(lambda conn: conn.execute(
-        "UPDATE state_meta SET value='1000.0' WHERE key='missed_inbound:watermark:slack'"))
+    db.reset_watermark("slack", "1000.0")
     second = RecordingAdapter([record("D1", "1500.000100")])
     assert await recovery.recover_platform(make_runner(db, {Platform.SLACK: second}), Platform.SLACK, until=2100.0) == 0
 
@@ -169,8 +181,7 @@ async def test_overflow_past_the_cap_gets_one_summary_per_conversation(db):
     assert "1 more message " in adapter.sent[1][1]
 
     # Summarized messages are claimed too: the next startup neither dispatches nor summarizes them.
-    db._execute_write(lambda conn: conn.execute(
-        "UPDATE state_meta SET value='1000.0' WHERE key='missed_inbound:watermark:slack'"))
+    db.reset_watermark("slack", "1000.0")
     again = RecordingAdapter(adapter.records)
     assert await recovery.recover_platform(make_runner(db, {Platform.SLACK: again}), Platform.SLACK, until=2000.0) == 0
     assert again.dispatched == [] and again.sent == []
@@ -232,8 +243,7 @@ async def test_a_message_handled_live_is_never_replayed_late(db):
     await asyncio.gather(*[t for t in runner.tasks if t.get_name() == "missed-inbound-live-claim"])
 
     adapter.records = [record("D1", "1800.000100")]
-    db._execute_write(lambda conn: conn.execute(
-        "UPDATE state_meta SET value='1000.0' WHERE key='missed_inbound:watermark:slack'"))
+    db.reset_watermark("slack", "1000.0")
     assert await recovery.recover_platform(runner, Platform.SLACK, until=2000.0) == 0
     assert adapter.dispatched == []
     # A live claim is not something recovery answered, so it is not reported as recovered.
@@ -387,7 +397,8 @@ async def test_recovery_works_through_the_gateways_async_database_door(db):
     db.advance_missed_inbound_watermark("slack", 1000.0)
     adapter = RecordingAdapter([record("D1", "1500.000100")])
 
-    runner = make_runner(AsyncSessionDB(db), {Platform.SLACK: adapter})
+    # The gateway's door is the runner's storage interface handle.
+    runner = make_runner(db.persistence, {Platform.SLACK: adapter})
     assert await recovery.recover_platform(runner, Platform.SLACK, until=2000.0) == 1
 
 

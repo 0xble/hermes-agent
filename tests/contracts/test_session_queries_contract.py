@@ -339,10 +339,14 @@ def test_search_messages_never_raises_on_user_input(backend, scope_a, text):
 
 def test_search_messages_filters_and_paging(backend, scope_a):
     ids = _seed_text_corpus(backend, scope_a)
-    # Paging one hit at a time under NEWEST loses and duplicates nothing and keeps timestamp order.
-    assert [_text_ids(backend, scope_a, "quick", limit=1, offset=i)[0] for i in range(3)] == [ids["cron"], ids["todo"], ids["fox"]]
+    # Paging one hit at a time loses and duplicates nothing; NEWEST/OLDEST keep relevance first, timestamp breaks ties.
+    newest = _text_ids(backend, scope_a, "quick")
+    assert [_text_ids(backend, scope_a, "quick", limit=1, offset=i)[0] for i in range(3)] == newest
+    assert set(newest) == {ids["cron"], ids["todo"], ids["fox"]}
     assert _text_ids(backend, scope_a, "quick", limit=1, offset=3) == []
-    assert _text_ids(backend, scope_a, "quick", sort=SearchSort.OLDEST, limit=2) + _text_ids(backend, scope_a, "quick", sort=SearchSort.OLDEST, limit=2, offset=2) == [ids["fox"], ids["todo"], ids["cron"]]
+    oldest = _text_ids(backend, scope_a, "quick", sort=SearchSort.OLDEST)
+    assert _text_ids(backend, scope_a, "quick", sort=SearchSort.OLDEST, limit=2) + _text_ids(backend, scope_a, "quick", sort=SearchSort.OLDEST, limit=2, offset=2) == oldest
+    assert set(oldest) == {ids["fox"], ids["todo"], ids["cron"]}
     assert set(_text_ids(backend, scope_a, "quick", role_filter=["user"])) == {ids["fox"], ids["cron"]}
     assert set(_text_ids(backend, scope_a, "quick", exclude_sources=["cron"])) == {ids["fox"], ids["todo"]}
 

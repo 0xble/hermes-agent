@@ -6,6 +6,10 @@ import json
 import pytest
 from datetime import UTC
 
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_holder import raw_holder
+from tests.fixtures.storage_seed import seed_messages, seed_session
+
 
 def _run_cli(capsys, *argv):
     from hermes_cli.subcommands.sessions import build_sessions_parser, cmd_sessions_lazy
@@ -33,21 +37,22 @@ def test_state_cli_matches_tool_json(monkeypatch, tmp_path, capsys, argv, tool_a
     home = tmp_path / "profiles" / "work"
     home.mkdir(parents=True)
     monkeypatch.setenv("HERMES_HOME", str(home))
-    from hermes_state import SessionDB
+    from persistence.sqlite.gateway._routes import apply_telegram_topic_migration
     from tools.session_state_tool import session_state_tool
 
-    db = SessionDB(db_path=home / "state.db")
+    db = open_persistence(profile_scope(home=home))
+    holder = raw_holder(db)
     try:
-        db.create_session("topic-id", "telegram", profile_name="work", session_key="agent:work:1")
-        db._write_sql("UPDATE sessions SET archived = 1 WHERE id = ?", ("topic-id",))
-        db.apply_telegram_topic_migration()
-        db.bind_telegram_topic(
+        seed_session(db, "topic-id", "telegram", profile_name="work", session_key="agent:work:1")
+        holder._write_sql("UPDATE sessions SET archived = 1 WHERE id = ?", ("topic-id",))
+        apply_telegram_topic_migration(holder)
+        db.routing.bind_topic(
             chat_id="42", thread_id="7", user_id="user", session_key="agent:work:1",
             session_id="topic-id", profile_name="work",
         )
         from gateway.delivery_ledger import _initialize_schema
-        db._execute_write(_initialize_schema)
-        db._write_sql(
+        holder._execute_write(_initialize_schema)
+        holder._write_sql(
             "INSERT INTO delivery_obligations "
             "(obligation_id, session_key, platform, chat_id, content, state, attempts, "
             "created_at, updated_at, adapter_profile) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -73,7 +78,7 @@ def test_state_cli_selected_home_owns_profile(monkeypatch, tmp_path, inherited_p
     from pathlib import Path
 
     from gateway.delivery_ledger import _initialize_schema
-    from hermes_state import SessionDB
+    from persistence.sqlite.gateway._routes import apply_telegram_topic_migration
     from tools.environments.local import build_subprocess_env
 
     root = tmp_path / ".hermes"
@@ -81,17 +86,18 @@ def test_state_cli_selected_home_owns_profile(monkeypatch, tmp_path, inherited_p
     home.mkdir(parents=True)
     monkeypatch.setattr(Path, "home", lambda: tmp_path / "user")
     monkeypatch.setenv("HERMES_HOME", str(home))
-    db = SessionDB(db_path=home / "state.db")
+    db = open_persistence(profile_scope(home=home))
+    holder = raw_holder(db)
     try:
-        db.create_session("topic-id", "telegram", profile_name="work", session_key="agent:work:1")
-        db.create_session("foreign-id", "telegram", profile_name="other", session_key="agent:other:1")
-        db.apply_telegram_topic_migration()
-        db.bind_telegram_topic(
+        seed_session(db, "topic-id", "telegram", profile_name="work", session_key="agent:work:1")
+        seed_session(db, "foreign-id", "telegram", profile_name="other", session_key="agent:other:1")
+        apply_telegram_topic_migration(holder)
+        db.routing.bind_topic(
             chat_id="42", thread_id="7", user_id="user", session_key="agent:work:1",
             session_id="topic-id", profile_name="work",
         )
-        db._execute_write(_initialize_schema)
-        db._write_sql(
+        holder._execute_write(_initialize_schema)
+        holder._write_sql(
             "INSERT INTO delivery_obligations "
             "(obligation_id, session_key, platform, chat_id, content, state, attempts, "
             "created_at, updated_at, adapter_profile) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -148,32 +154,30 @@ def test_state_cli_validation_is_nonzero_json(monkeypatch, tmp_path, capsys):
 
 @pytest.mark.parametrize("options", [[], ["--limit", "1"], ["--after", "2026-01-01", "--before", "2026-02-01"]])
 def test_search_cli_reuses_discovery_in_current_profile(monkeypatch, tmp_path, capsys, options):
-    from datetime import datetime, timezone
-    from hermes_state import SessionDB
+    from datetime import datetime
+    from persistence_assembly import open_persistence_reader
     from tools.session_search_tool import session_search
 
     homes = {profile: tmp_path / "profiles" / profile for profile in ("work", "other")}
     for profile, home in homes.items():
         home.mkdir(parents=True)
         monkeypatch.setenv("HERMES_HOME", str(home))
-        db = SessionDB(db_path=home / "state.db")
+        db = open_persistence(profile_scope(home=home))
+        holder = raw_holder(db)
         try:
             for index in range(2):
                 sid = f"{profile}-{index}"
-                db.create_session(sid, "telegram", profile_name=profile)
-                db.append_message(sid, "user", "nebula routing owner")
+                seed_session(db, sid, "telegram", profile_name=profile)
+                seed_messages(db, sid, {"role": "user", "content": "nebula routing owner"})
             stamp = datetime(2026, 1, 15, tzinfo=UTC).timestamp()
-            db._write_sql("UPDATE sessions SET started_at = ?", (stamp,))
-            db._write_sql("UPDATE messages SET timestamp = ?", (stamp,))
+            holder._write_sql("UPDATE sessions SET started_at = ?", (stamp,))
+            holder._write_sql("UPDATE messages SET timestamp = ?", (stamp,))
         finally:
             db.close()
     monkeypatch.setenv("HERMES_HOME", str(homes["work"]))
-    db = SessionDB(db_path=homes["work"] / "state.db", read_only=True)
-    try:
+    with open_persistence_reader(homes["work"] / "state.db") as reader:
         kwargs = dict(zip((option.removeprefix("--") for option in options[::2]), options[1::2]))
-        expected = json.loads(session_search(query="nebula", db=db, **kwargs))
-    finally:
-        db.close()
+        expected = json.loads(session_search(query="nebula", persistence=reader, **kwargs))
     capsys.readouterr()
     code, result = _run_cli(capsys, "search", "nebula", *options)
     assert code == 0, result
@@ -187,13 +191,13 @@ def test_search_cli_reuses_discovery_in_current_profile(monkeypatch, tmp_path, c
 
 def test_search_cli_rejects_invalid_time_without_writes(monkeypatch, tmp_path, capsys):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-    from hermes_state import SessionDB
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = open_persistence(profile_scope(home=tmp_path))
+    holder = raw_holder(db)
     try:
-        before = db._read_one("PRAGMA user_version", ())
+        before = holder._read_one("PRAGMA user_version", ())
         code, result = _run_cli(capsys, "search", "nebula", "--after", "not-a-time")
         assert code != 0 and "error" in result
-        assert db._read_one("PRAGMA user_version", ()) == before
+        assert holder._read_one("PRAGMA user_version", ()) == before
     finally:
         db.close()
 

@@ -14,18 +14,18 @@ import subprocess
 import sys
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+REPO_ROOT = Path(__file__).resolve().parents[3]
 
 _PROBE = r"""
 import json, sys
 sys.path.insert(0, {repo!r})
-import hermes_state_guard
-hermes_state_guard._PYTEST_ANCESTOR = False  # launched from a shell, not from pytest
+from persistence.sqlite._state import guard
+guard._PYTEST_ANCESTOR = False  # launched from a shell, not from pytest
 if {import_tests!r}:
     import tests.gateway  # what `from tests.gateway.<module> import <helper>` runs first
-from hermes_state import SessionDB
+from persistence_assembly import open_persistence, profile_scope
 try:
-    SessionDB().close()
+    open_persistence(profile_scope(), eager=True).close()
     print(json.dumps({{"opened": True}}))
 except RuntimeError as exc:
     print(json.dumps({{"opened": False, "error": str(exc)[:200]}}))

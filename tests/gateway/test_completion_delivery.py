@@ -1566,7 +1566,7 @@ def test_raw_api_session_async_event_routes_to_api_dispatcher(
     event.pop("origin_profile", None)
     isolated.put(event)
 
-    api_adapter = SimpleNamespace(handle_message=AdmittingHandler(), _ensure_session_db=lambda: object())
+    api_adapter = SimpleNamespace(handle_message=AdmittingHandler(), _ensure_store=lambda: object())
     runner = _runner(api_adapter)
     runner.adapters = {Platform.API_SERVER: api_adapter}
     runner._self_post_api_server = AsyncMock(return_value=True)
@@ -1647,7 +1647,8 @@ async def test_terminal_drop_sql_failure_retries_exact_event(monkeypatch, isolat
     adapter = SimpleNamespace(handle_message=AdmittingHandler())
     runner = _runner(adapter)
     if route == "closed-parent":
-        runner._session_db = SimpleNamespace(get_session=AsyncMock(return_value=None))
+        runner.session_store.persistence = SimpleNamespace(
+            aio=SimpleNamespace(sessions=SimpleNamespace(get=AsyncMock(return_value=None))))
     isolated_registry.completion_queue.put(evt)
     _stop_after_sleeps(monkeypatch, runner, count=2, minutes_apart=True)
     await runner._async_delegation_watcher(interval=0)

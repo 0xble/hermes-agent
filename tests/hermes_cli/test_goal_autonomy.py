@@ -11,6 +11,8 @@ import hermes_bootstrap
 
 from hermes_cli import goals, session_controls
 from hermes_cli.goal_command import dispatch_goal_command
+from tests.fixtures.storage_seed import append_message, ensure_session
+from tests.fixtures.storage_holder import raw_holder
 
 
 @pytest.fixture
@@ -21,7 +23,7 @@ def home(tmp_path, monkeypatch):
     (tmp_path / "config.yaml").write_text("goals:\n  autonomy: true\n", encoding="utf-8")
     goals._DB_CACHE.clear()
     db = goals._get_session_db()
-    db.create_session("autonomy", "telegram", profile_name="default", chat_id="autonomy",
+    ensure_session(db, "autonomy", "telegram", profile_name="default", chat_id="autonomy",
                       chat_type="private", session_key="agent:main:telegram:dm:autonomy")
     yield tmp_path, db
     goals._DB_CACHE.clear()
@@ -35,7 +37,7 @@ def manager():
 
 
 def proof(db):
-    db.append_message("autonomy", "tool", "suite: 12 passed; release readback matches abc1234",
+    append_message(db, "autonomy", "tool", "suite: 12 passed; release readback matches abc1234",
                       tool_name="terminal", tool_call_id="proof")
     return {"tests pass": "12 passed", "release readback matches": "release readback matches abc1234"}
 
@@ -78,7 +80,7 @@ def test_completion_preserves_unproven_goal_and_records_each_gap(home):
 def test_completion_refuses_generic_recorded_excerpts(home, excerpt):
     _, db = home
     mgr = manager()
-    db.append_message("autonomy", "tool", excerpt, tool_name="terminal")
+    append_message(db, "autonomy", "tool", excerpt, tool_name="terminal")
     result = mgr.complete(reason="finished", evidence={item: excerpt for item in (
         "tests pass", "release readback matches")})
     assert not result["ok"] and "tests pass" in result["error"]
@@ -99,11 +101,11 @@ def test_autonomy_migration_never_revives_terminal_goals(home, status, barrier):
     else:
         mgr.state.waiting_on_session = "other"
     goals.save_goal("autonomy", mgr.state)
-    expected = db.get_meta("goal:autonomy")
+    expected = db.state_meta.get("goal:autonomy")
     assert goals.load_goal("autonomy").status == status
     assert goals.list_parked_goals() == []
     assert not goals.store_has_parked_goal(db)
-    assert db.get_meta("goal:autonomy") == expected
+    assert db.state_meta.get("goal:autonomy") == expected
 
 
 @pytest.mark.parametrize("action", ["replace", "revise"])
@@ -190,7 +192,7 @@ def test_agent_resumes_only_its_own_goal_pause(home, pause):
         goals.GoalManager("autonomy").pause(reason="user-interrupted (/stop)")
     elif pause == "quoted_resume":
         dispatch_goal_command(mgr, "pause", authorize_gate=lambda: None)
-        db.append_message("autonomy", "user", "Resume the goal.")
+        append_message(db, "autonomy", "user", "Resume the goal.")
     else:
         goals.GoalManager("autonomy").pause(reason="waiting on a deploy", by="agent")
     quote = "Resume the goal." if pause == "quoted_resume" else ""
@@ -217,7 +219,7 @@ def test_model_pause_persists_and_never_wakes(home, monkeypatch, entry, reason, 
     _, db = home
     mgr = manager()
     mgr.add_subgoal("delivery confirmed")
-    db.append_message("autonomy", "user", "Continue the goal.")
+    append_message(db, "autonomy", "user", "Continue the goal.")
     before = goals.load_goal("autonomy")
     control = session_controls.apply_control if entry == "apply" else session_controls.request_control
     kwargs = {"user_quote": user_quote} if entry == "apply" else {}
@@ -243,7 +245,7 @@ def test_user_pause_authority_stays_explicit(home, monkeypatch, entry):
     root, db = home
     mgr = manager()
     quote = "Pause the goal."
-    db.append_message("autonomy", "user", quote)
+    append_message(db, "autonomy", "user", quote)
     if entry == "slash":
         dispatch_goal_command(mgr, "pause", authorize_gate=lambda: None)
     else:
@@ -255,7 +257,7 @@ def test_user_pause_authority_stays_explicit(home, monkeypatch, entry):
             def supersede(sid, text, *, cursor=None):
                 checked = check(sid, text, cursor=cursor)
                 if cursor is None:
-                    db.append_message("autonomy", "user", "Continue the goal.")
+                    append_message(db, "autonomy", "user", "Continue the goal.")
                 return checked
 
             monkeypatch.setattr(session_controls, "check_user_quote", supersede)
@@ -294,7 +296,7 @@ def test_current_removal_quote_authorizes_only_its_named_item(home, action):
     _, db = home
     mgr = manager()
     quote = "Remove 'Never restart the gateway'."
-    db.append_message("autonomy", "user", quote)
+    append_message(db, "autonomy", "user", quote)
     result = getattr(mgr, action)(reason="user changed the limit", goal="Ship by another route",
                                   contract={"constraints": ""}, user_quote=quote)
     assert result["ok"], result
@@ -468,15 +470,15 @@ def test_removal_quote_must_still_be_current_at_commit(home, monkeypatch):
     _, db = home
     mgr = manager()
     quote = "Remove 'Never restart the gateway'."
-    db.append_message("autonomy", "user", quote)
-    execute = db._execute_write
+    append_message(db, "autonomy", "user", quote)
+    execute = raw_holder(db)._execute_write
 
     def interleave(commit, *args, **kwargs):
-        monkeypatch.setattr(db, "_execute_write", execute)
-        db.append_message("autonomy", "user", "Keep that limit after all")
+        monkeypatch.setattr(raw_holder(db), "_execute_write", execute)
+        append_message(db, "autonomy", "user", "Keep that limit after all")
         return execute(commit, *args, **kwargs)
 
-    monkeypatch.setattr(db, "_execute_write", interleave)
+    monkeypatch.setattr(raw_holder(db), "_execute_write", interleave)
     result = mgr.revise(reason="remove limit", contract={"constraints": ""}, user_quote=quote)
     assert result["error_code"] == "state_changed"
     assert goals.load_goal("autonomy").contract.constraints == "Never restart the gateway"
@@ -503,7 +505,7 @@ def test_failed_migration_reports_persistence_failure_without_a_blocked_state(ho
     def unavailable(*args, **kwargs):
         raise OSError("store unavailable")
 
-    monkeypatch.setattr(db, "_execute_write", unavailable)
+    monkeypatch.setattr(raw_holder(db), "_execute_write", unavailable)
     loaded = goals.GoalManager("autonomy")
     assert loaded.state.status == "active"
     monkeypatch.setattr(goals, "judge_goal", lambda *a, **k: ("continue", "retry", False, None, False))
@@ -523,7 +525,7 @@ def test_an_implicit_outcome_cannot_be_replaced_by_an_easy_check(home, action):
         assert mgr.revise(reason="add a check", contract={"verification": "Status checked"})["ok"]
     else:
         mgr.add_subgoal("Status checked")
-    db.append_message("autonomy", "tool", "status is green", tool_name="terminal")
+    append_message(db, "autonomy", "tool", "status is green", tool_name="terminal")
     result = mgr.complete(reason="only the easy check", evidence={"Status checked": "status is green"})
     assert not result["ok"] and "Ship the full repair" in result["error"]
     assert goals.load_goal("autonomy").status == "active"
@@ -532,7 +534,7 @@ def test_an_implicit_outcome_cannot_be_replaced_by_an_easy_check(home, action):
 def test_completion_rejects_negated_recorded_proof(home):
     _, db = home
     mgr = manager()
-    db.append_message("autonomy", "tool", "No 12 passed result was observed", tool_name="terminal")
+    append_message(db, "autonomy", "tool", "No 12 passed result was observed", tool_name="terminal")
     result = mgr.complete(reason="not verified", evidence={
         "tests pass": "12 passed", "release readback matches": "12 passed"})
     assert not result["ok"] and "negated" in result["error"]
@@ -542,7 +544,7 @@ def test_completion_rejects_negated_recorded_proof(home):
 def test_no_prefixed_evidence_keeps_the_default_off_admission_contract(home):
     root, db = home
     mgr = manager()
-    db.append_message("autonomy", "tool", "No 12 passed result was observed", tool_name="terminal")
+    append_message(db, "autonomy", "tool", "No 12 passed result was observed", tool_name="terminal")
     assert mgr._recorded_evidence_error("12 passed", mgr.state)["error_code"] == "evidence_negated"
     root.joinpath("config.yaml").write_text("goals:\n  autonomy: false\n", encoding="utf-8")
     assert mgr._recorded_evidence_error("12 passed", mgr.state) is None
@@ -558,7 +560,7 @@ def test_no_prefixed_evidence_keeps_the_default_off_admission_contract(home):
 def test_quoted_target_data_cannot_supply_removal_authority(home, source):
     _, db = home
     mgr = manager()
-    db.append_message("autonomy", "user", source)
+    append_message(db, "autonomy", "user", source)
     result = mgr.revise(reason="remove a limit", contract={"constraints": ""}, user_quote=source)
     assert result["error_code"] == "constraint_quote_required"
     assert goals.load_goal("autonomy").contract.constraints == "Never restart the gateway"

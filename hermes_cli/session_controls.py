@@ -7,7 +7,7 @@ import logging
 import re
 import time
 import uuid
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any, Optional
 
@@ -236,8 +236,15 @@ def _read_current_user_quote(requester_session_id: str, quote: str, *, cursor=No
         return "user_quote_not_found"
     try:
         # Only what the conversation currently says: a rewound (/undo) instruction never authorizes.
-        rows = db.messages_by_role(requester_session_id, "user", since=0.0, limit=500, cursor=cursor,
-                                   current_only=True)
+        # Inside a control transaction the read runs on its cursor, the snapshot the write commits against.
+        options = {"since": 0.0, "limit": 500, "current_only": True}
+        if cursor is not None:
+            from persistence.sqlite.conversation._store.audit_reads import role_row, role_rows_query
+            sql, params = role_rows_query(requester_session_id, "user", **options)
+            records = [role_row(row) for row in cursor.execute(sql, params).fetchall()]
+        else:
+            records = db.messages.messages_by_role(requester_session_id, "user", **options)
+        rows = [record.as_dict() for record in records]
     except Exception:
         logger.debug("current user quote lookup failed", exc_info=True)
         return "user_quote_not_found"
@@ -337,11 +344,7 @@ def _quote_names_target(quote: str, target_sid: str, *, cursor=None) -> bool:
     sql = "SELECT id, title FROM sessions WHERE id != ? AND title IS NOT NULL AND title != ''"
     params = (target_sid,)
     try:
-        if cursor is not None:
-            rows = cursor.execute(sql, params).fetchall()
-        else:
-            db = _db()
-            rows = db._read_all(sql, params) if db is not None else []
+        rows = _read_rows(lambda conn: conn.execute(sql, params).fetchall(), cursor=cursor)
     except Exception:
         logger.debug("session title disambiguation failed", exc_info=True)
         return False
@@ -646,6 +649,18 @@ def _definition_fingerprint(kind: str, raw: Optional[str]) -> str:
         return ""
 
 
+def _read_rows(read, *, cursor=None):
+    """``read(conn)`` on the caller's control-transaction cursor when it holds one, so the read sees the
+    snapshot that transaction commits against; otherwise in one state-meta transaction of its own, which
+    gives the read a single consistent snapshot (``read`` runs again on a retry, so it only reads)."""
+    if cursor is not None:
+        return read(cursor)
+    db = _db()
+    if db is None:
+        raise LookupError("session store unavailable")
+    return db.state_meta.transaction(read)
+
+
 def _wake_session_matches(stamped_sid: str, session_id: str, *, cursor=None) -> bool:
     """Only compression may carry a queued wake into a different running session.
 
@@ -655,13 +670,14 @@ def _wake_session_matches(stamped_sid: str, session_id: str, *, cursor=None) -> 
     """
     if not session_id or stamped_sid == session_id:
         return True
-    from hermes_state_common import _COMPRESSION_CHILD_SQL, _non_continuation_child_sql
+    from persistence.sqlite._schema_ddl import _COMPRESSION_CHILD_SQL
+    from persistence.sqlite.conversation._store.sql_common import _non_continuation_child_sql
 
-    db = _db() if cursor is None else None
-    if cursor is None and db is None:
+    if cursor is None and _db() is None:
         return False
-    with (db._read_ctx() if cursor is None else nullcontext(cursor)) as conn:
-        row = conn.execute(
+
+    def read(conn):
+        return conn.execute(
             f"""WITH RECURSIVE lineage(id, depth) AS (
                 SELECT ?, 0
                 UNION ALL
@@ -673,7 +689,7 @@ def _wake_session_matches(stamped_sid: str, session_id: str, *, cursor=None) -> 
             ) SELECT 1 FROM lineage WHERE id = ? AND depth > 0 LIMIT 1""",
             (session_id, stamped_sid),
         ).fetchone()
-    return row is not None
+    return _read_rows(read, cursor=cursor) is not None
 
 
 def compression_successor(session_id: str, *, cursor=None) -> Optional[str]:
@@ -684,16 +700,17 @@ def compression_successor(session_id: str, *, cursor=None) -> Optional[str]:
     one candidate child, a cycle, or a lineage deeper than the walk bound fails closed (None)."""
     if not session_id:
         return None
-    from hermes_state_common import _COMPRESSION_CHILD_SQL, _non_continuation_child_sql
+    from persistence.sqlite._schema_ddl import _COMPRESSION_CHILD_SQL
+    from persistence.sqlite.conversation._store.sql_common import _non_continuation_child_sql
 
-    db = _db() if cursor is None else None
-    if cursor is None and db is None:
+    if cursor is None and _db() is None:
         return None
     sql = (f"SELECT c.id FROM sessions c WHERE c.parent_session_id = ?\n"
            f"  AND {_COMPRESSION_CHILD_SQL.format(a='c')}\n"
            f"{_non_continuation_child_sql('c.', 'c.parent_session_id')} LIMIT 2")
-    current, seen = session_id, {session_id}
-    with (db._read_ctx() if cursor is None else nullcontext(cursor)) as conn:
+
+    def walk(conn):
+        current, seen = session_id, {session_id}
         for _ in range(64):
             rows = conn.execute(sql, (current,)).fetchall()
             if not rows:
@@ -702,7 +719,8 @@ def compression_successor(session_id: str, *, cursor=None) -> Optional[str]:
                 return None
             current = rows[0][0]
             seen.add(current)
-    return None
+        return None
+    return _read_rows(walk, cursor=cursor)
 
 
 def migrated_successor(kind: str, session_id: str, stored: Any = ...) -> Optional[str]:

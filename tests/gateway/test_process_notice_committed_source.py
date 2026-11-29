@@ -6,11 +6,19 @@ from gateway import admission_canary
 from gateway.config import Platform, PlatformConfig
 from gateway.platforms.event import MessageEvent
 from gateway.session_identity import replace_source
-from hermes_state_runtime import RuntimeStoreError, list_session_admissions
+from persistence.core.errors import AuthorityRefusal
 from tests.gateway.test_automation_notification_category import _SOURCE, _authority, _native_owner
 
 pytest_plugins = ["tests.gateway.test_admission_canary"]  # the refusal_evidence fixture
 
+
+
+def list_session_admissions(authority, *, session_id, pending_only=True):
+    """The session's admissions as row dicts, read through the authority's storage interface handle."""
+    from gateway.session_authority import admission_row
+    from gateway.session_persistence import authority_persistence
+    return [admission_row(row) for row in authority_persistence(authority).admissions.list(
+        session_id=session_id, pending_only=pending_only)]
 
 @pytest.mark.asyncio
 async def test_process_notice_refuses_stale_origin_on_a_per_user_route(tmp_path, monkeypatch, refusal_evidence):
@@ -34,7 +42,7 @@ async def test_process_notice_refuses_stale_origin_on_a_per_user_route(tmp_path,
         route = runner.session_store._generate_session_key(source)
         sid = runner.session_store.peek_session_id(route)
         runner.session_store._entries[route].origin = replace_source(source, user_id='other-speaker')
-        before = list_session_admissions(authority.db, session_id=authority.logical_owner(sid),
+        before = list_session_admissions(authority, session_id=authority.logical_owner(sid),
                                          pending_only=False)
         evt = {'type': 'completion', 'session_id': 'proc_wrong_user', 'session_key': route,
                'platform': 'discord', 'chat_id': '42', 'chat_type': 'group', 'exit_code': 0,
@@ -42,10 +50,10 @@ async def test_process_notice_refuses_stale_origin_on_a_per_user_route(tmp_path,
         assert await runner._inject_watch_notification('[done]', evt) is False
         assert [clause for _, clause in admission_canary.snapshot()['refusals']] == [
             'automation: admission_conflict']
-        assert list_session_admissions(authority.db, session_id=authority.logical_owner(sid),
+        assert list_session_admissions(authority, session_id=authority.logical_owner(sid),
                                        pending_only=False) == before
     finally:
-        authority.db.close()
+        authority.runner.session_store.close_all_db_handles()
 
 
 @pytest.mark.asyncio
@@ -63,7 +71,7 @@ async def test_process_notice_prevalidation_refusals_reach_canary(
     runner, authority, adapter, source, metadata = await _native_owner(tmp_path, monkeypatch, 'human-1')
     try:
         route, sid = metadata['gateway_session_key'], metadata['gateway_session_id']
-        before = list_session_admissions(authority.db, session_id=authority.logical_owner(sid),
+        before = list_session_admissions(authority, session_id=authority.logical_owner(sid),
                                          pending_only=False)
         if drift == 'missing-route':
             metadata['gateway_session_key'] += '-missing'
@@ -78,11 +86,11 @@ async def test_process_notice_prevalidation_refusals_reach_canary(
         assert admission_canary.snapshot()['refusals'] == []
         clause = f'automation: {reason}' + (f' ({field})' if field else '')
         for _ in range(3):
-            with pytest.raises(RuntimeStoreError) as refused:
+            with pytest.raises(AuthorityRefusal) as refused:
                 await admit_process_notice(runner, authority, adapter, event, evt)
             assert (refused.value.reason, refused.value.field) == (reason, field)
             assert [value for _, value in admission_canary.snapshot()['refusals']] == [clause]
-        assert list_session_admissions(authority.db, session_id=authority.logical_owner(sid),
+        assert list_session_admissions(authority, session_id=authority.logical_owner(sid),
                                        pending_only=False) == before
     finally:
-        authority.db.close()
+        authority.runner.session_store.close_all_db_handles()

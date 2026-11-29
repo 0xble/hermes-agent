@@ -1,10 +1,9 @@
-"""The Telegram topic rename lane runs on the gateway loop, where ``runner._session_db`` is the
-``AsyncSessionDB`` facade. Every DB call in that lane must go through the sync handle inside
-``asyncio.to_thread`` (or be awaited on the facade); wrapping a facade attribute in
-``to_thread`` yields an un-awaited coroutine and the icon path dies silently.
+"""The Telegram topic rename lane runs on the gateway loop. Every store call in that lane must go
+through the store handle's ``aio`` view (or the plain verb inside ``asyncio.to_thread``); wrapping an
+awaitable in ``to_thread`` yields an un-awaited coroutine and the icon path dies silently.
 
-These tests drive the real ``GatewayRunner`` rename lane against a real ``SessionDB`` behind the
-real facade, with only the Telegram transport faked."""
+These tests drive the real ``GatewayRunner`` rename lane against a real store handle, with only the
+Telegram transport faked."""
 
 from __future__ import annotations
 
@@ -17,7 +16,8 @@ import pytest
 from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.run import GatewayRunner
 from gateway.session import SessionSource
-from hermes_state import AsyncSessionDB, SessionDB
+from tests.fixtures.storage_seed import ensure_session
+from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle  # noqa: F401  (closes the handles)
 
 CHAT, THREAD, USER = "208214988", "77", "208214988"
 
@@ -28,12 +28,12 @@ def _source(thread_id: str = THREAD) -> SessionSource:
 
 
 def _runner(tmp_path, *, extra: dict, session_id: str = "sess-1", bind: bool = True):
-    db = SessionDB(tmp_path / "state.db")
-    db.create_session(session_id, source="telegram")
-    db.enable_telegram_topic_mode(chat_id=CHAT, user_id=USER)
+    db = storage_handle(tmp_path)
+    ensure_session(db, session_id, source="telegram")
+    db.routing.enable_topic_mode(chat_id=CHAT, user_id=USER)
     if bind:
-        db.bind_telegram_topic(chat_id=CHAT, thread_id=THREAD, user_id=USER, session_key="k",
-                               session_id=session_id)
+        db.routing.bind_topic(chat_id=CHAT, thread_id=THREAD, user_id=USER, session_key="k",
+                              session_id=session_id)
     runner = object.__new__(GatewayRunner)
     runner.config = GatewayConfig(platforms={Platform.TELEGRAM: PlatformConfig(enabled=True, token="***", extra=extra)})
     adapter = MagicMock()
@@ -47,7 +47,8 @@ def _runner(tmp_path, *, extra: dict, session_id: str = "sess-1", bind: bool = T
     adapter._forum_topic_icon_options = None
     type(adapter).get_manual_topic_icon = None  # not a TelegramAdapter; no manual-icon source
     runner.adapters = {Platform.TELEGRAM: adapter}
-    runner._session_db = AsyncSessionDB(db)  # the facade, exactly as the gateway holds it
+    # The gateway's store handle, borrowed from its session store; the lane reaches it through ``runner.persistence``.
+    runner.session_store = SimpleNamespace(persistence=db)
     return runner, adapter, db
 
 
@@ -64,8 +65,8 @@ async def test_icon_lane_reads_and_writes_through_the_real_async_facade(tmp_path
     assert kwargs["name"] == "Fix auth bug"
     assert kwargs["icon_custom_emoji_id"] == "id-bug", "name and icon must ride one Bot API call"
     # State and history landed only after the confirmed rename, and are readable via the sync DB.
-    assert db.get_telegram_topic_icon_state(CHAT, THREAD)["owner"] == "auto"
-    assert db.list_recent_telegram_topic_icons(CHAT) == ["🔥"]
+    assert db.routing.get_topic_icon_state(chat_id=CHAT, thread_id=THREAD).owner == "auto"
+    assert list(db.routing.recent_topic_icons(chat_id=CHAT)) == ["🔥"]
 
 
 @pytest.mark.anyio
@@ -73,8 +74,8 @@ async def test_failed_rename_records_no_icon_state(tmp_path):
     runner, adapter, db = _runner(tmp_path, extra={"auto_topic_icons": True})
     adapter.rename_dm_topic = AsyncMock(side_effect=RuntimeError("telegram down"))
     await runner._rename_telegram_topic_for_session_title(_source(), "sess-1", "Fix auth bug")
-    assert db.get_telegram_topic_icon_state(CHAT, THREAD) is None
-    assert db.list_recent_telegram_topic_icons(CHAT) == []
+    assert db.routing.get_topic_icon_state(chat_id=CHAT, thread_id=THREAD) is None
+    assert list(db.routing.recent_topic_icons(chat_id=CHAT)) == []
 
 
 @pytest.mark.anyio
@@ -109,13 +110,13 @@ async def test_unmatched_topic_keeps_its_icon_instead_of_getting_an_arbitrary_on
     kwargs = adapter.rename_dm_topic.await_args.kwargs
     assert kwargs["name"] == "Quiet Afternoon"
     assert "icon_custom_emoji_id" not in kwargs
-    assert db.get_telegram_topic_icon_state(CHAT, THREAD) is None
+    assert db.routing.get_topic_icon_state(chat_id=CHAT, thread_id=THREAD) is None
 
 
 @pytest.mark.anyio
 async def test_recently_used_icon_is_still_chosen_when_it_is_the_match(tmp_path):
     runner, adapter, db = _runner(tmp_path, extra={"auto_topic_icons": True})
-    db.record_telegram_topic_icon_history(CHAT, emoji="🔥", custom_emoji_id="id-bug")
+    db.routing.record_topic_icon_history(chat_id=CHAT, emoji="🔥", custom_emoji_id="id-bug")
     await runner._rename_telegram_topic_for_session_title(
         _source(), "sess-1", "Fix auth bug", user_message="debug the crash")
     assert adapter.rename_dm_topic.await_args.kwargs["icon_custom_emoji_id"] == "id-bug"
@@ -138,25 +139,25 @@ async def test_explicit_title_changes_icon_in_the_same_rename(tmp_path, monkeypa
     kwargs = adapter.rename_dm_topic.await_args.kwargs
     assert (kwargs["name"], kwargs["icon_custom_emoji_id"]) == ("Quarterly Revenue", "id-chart")
     assert seen["title"] == "Quarterly Revenue"
-    assert db.get_telegram_topic_icon_state(CHAT, THREAD)["emoji"] == "📈"
+    assert db.routing.get_topic_icon_state(chat_id=CHAT, thread_id=THREAD).emoji == "📈"
 
 
 @pytest.mark.anyio
 async def test_explicit_title_replaces_a_manually_chosen_icon(tmp_path, monkeypatch):
     runner, adapter, db = _runner(tmp_path, extra={"auto_topic_icons": True})
-    db.record_telegram_topic_icon_state(CHAT, THREAD, custom_emoji_id="id-bug", emoji="🔥", owner="manual")
+    db.routing.record_topic_icon(chat_id=CHAT, thread_id=THREAD, custom_emoji_id="id-bug", emoji="🔥", owner="manual")
     type(adapter).get_manual_topic_icon = lambda self, chat, thread: "id-bug"
     monkeypatch.setattr("agent.title_generator.pick_topic_icon", lambda *a, **k: "📈")
     assert await runner._rename_telegram_topic_explicit(_source(), "sess-1", "Quarterly Revenue") is True
     assert adapter.rename_dm_topic.await_args.kwargs["icon_custom_emoji_id"] == "id-chart"
-    state = db.get_telegram_topic_icon_state(CHAT, THREAD)
-    assert (state["emoji"], state["owner"]) == ("📈", "auto")
+    state = db.routing.get_topic_icon_state(chat_id=CHAT, thread_id=THREAD)
+    assert (state.emoji, state.owner) == ("📈", "auto")
 
 
 @pytest.mark.anyio
 async def test_automatic_rename_still_keeps_a_manually_chosen_icon(tmp_path):
     runner, adapter, db = _runner(tmp_path, extra={"auto_topic_icons": True})
-    db.record_telegram_topic_icon_state(CHAT, THREAD, custom_emoji_id="id-bug", emoji="🔥", owner="manual")
+    db.routing.record_topic_icon(chat_id=CHAT, thread_id=THREAD, custom_emoji_id="id-bug", emoji="🔥", owner="manual")
     icon_id, _, _, owner = await runner._select_telegram_topic_icon(
         _source(), adapter, "Quarterly Revenue", model_icon="📈",
         options=await adapter.get_forum_topic_icon_options())
@@ -170,23 +171,23 @@ async def test_explicit_title_still_renames_when_icon_lookup_fails(tmp_path):
     assert await runner._rename_telegram_topic_explicit(_source(), "sess-1", "Quarterly Revenue") is True
     kwargs = adapter.rename_dm_topic.await_args.kwargs
     assert kwargs["name"] == "Quarterly Revenue" and "icon_custom_emoji_id" not in kwargs
-    assert db.get_telegram_topic_icon_state(CHAT, THREAD) is None
+    assert db.routing.get_topic_icon_state(chat_id=CHAT, thread_id=THREAD) is None
 
 
 @pytest.mark.anyio
 async def test_explicit_title_skips_rename_when_topic_is_rebound_during_icon_pick(tmp_path, monkeypatch):
     runner, adapter, db = _runner(tmp_path, extra={"auto_topic_icons": True})
-    db.create_session("replacement", source="telegram")
+    ensure_session(db, "replacement", source="telegram")
 
     def pick_and_rebind(*args, **kwargs):
-        db.bind_telegram_topic(chat_id=CHAT, thread_id=THREAD, user_id=USER, session_key="k",
-                               session_id="replacement")
+        db.routing.bind_topic(chat_id=CHAT, thread_id=THREAD, user_id=USER, session_key="k",
+                              session_id="replacement")
         return "📈"
 
     monkeypatch.setattr("agent.title_generator.pick_topic_icon", pick_and_rebind)
     assert await runner._rename_telegram_topic_explicit(_source(), "sess-1", "Old Title") is False
     adapter.rename_dm_topic.assert_not_awaited()
-    assert db.get_telegram_topic_icon_state(CHAT, THREAD) is None
+    assert db.routing.get_topic_icon_state(chat_id=CHAT, thread_id=THREAD) is None
 
 
 @pytest.mark.anyio
@@ -220,8 +221,8 @@ async def test_explicit_title_binds_and_renames_a_topic_its_first_turn_has_not_b
     assert await runner._rename_telegram_topic_explicit(
         _source(), "sess-1", "Loop Engineering", session_key="k") is True
     assert adapter.rename_dm_topic.await_args.kwargs["name"] == "Loop Engineering"
-    binding = db.get_telegram_topic_binding(chat_id=CHAT, thread_id=THREAD)
-    assert (binding["session_id"], binding["session_key"]) == ("sess-1", "k")
+    binding = db.routing.get_topic_binding(chat_id=CHAT, thread_id=THREAD)
+    assert (binding.session_id, binding.session_key) == ("sess-1", "k")
 
 
 @pytest.mark.anyio
@@ -229,7 +230,7 @@ async def test_explicit_title_without_session_key_still_refuses_an_unbound_topic
     runner, adapter, db = _unbound_runner(tmp_path)
     assert await runner._rename_telegram_topic_explicit(_source(), "sess-1", "Loop Engineering") is False
     adapter.rename_dm_topic.assert_not_awaited()
-    assert db.get_telegram_topic_binding(chat_id=CHAT, thread_id=THREAD) is None
+    assert db.routing.get_topic_binding(chat_id=CHAT, thread_id=THREAD) is None
 
 
 @pytest.mark.anyio
@@ -238,7 +239,7 @@ async def test_explicit_title_does_not_take_a_topic_bound_to_another_session(tmp
     assert await runner._rename_telegram_topic_explicit(
         _source(), "intruder", "Hijack", session_key="other") is False
     adapter.rename_dm_topic.assert_not_awaited()
-    assert db.get_telegram_topic_binding(chat_id=CHAT, thread_id=THREAD)["session_id"] == "owner"
+    assert db.routing.get_topic_binding(chat_id=CHAT, thread_id=THREAD).session_id == "owner"
 
 
 @pytest.mark.anyio
@@ -248,8 +249,8 @@ async def test_explicit_title_does_not_move_a_session_linked_to_another_topic(tm
     assert await runner._rename_telegram_topic_explicit(
         _source("78"), "sess-1", "Elsewhere", session_key="k") is False
     adapter.rename_dm_topic.assert_not_awaited()
-    assert db.get_telegram_topic_binding(chat_id=CHAT, thread_id="78") is None
-    assert db.get_telegram_topic_binding(chat_id=CHAT, thread_id=THREAD)["session_id"] == "sess-1"
+    assert db.routing.get_topic_binding(chat_id=CHAT, thread_id="78") is None
+    assert db.routing.get_topic_binding(chat_id=CHAT, thread_id=THREAD).session_id == "sess-1"
 
 
 @pytest.mark.anyio
@@ -258,15 +259,15 @@ async def test_explicit_title_claim_loses_to_a_binder_that_wins_the_race(tmp_pat
 
     The claim must not overwrite that owner, and the rename must be skipped."""
     runner, adapter, db = _unbound_runner(tmp_path)
-    db.create_session("new-owner", source="telegram")
-    real_bind = db.bind_telegram_topic
+    ensure_session(db, "new-owner", source="telegram")
+    real_bind = db.routing.bind_topic
 
     def bind_after_competitor(**kwargs):
         real_bind(chat_id=CHAT, thread_id=THREAD, user_id=USER, session_key="k2", session_id="new-owner")
         return real_bind(**kwargs)
 
-    db.bind_telegram_topic = bind_after_competitor
+    db.routing.bind_topic = bind_after_competitor  # the repository the lane's awaitable view calls too
     assert await runner._rename_telegram_topic_explicit(
         _source(), "sess-1", "Loop Engineering", session_key="k") is False
     adapter.rename_dm_topic.assert_not_awaited()
-    assert db.get_telegram_topic_binding(chat_id=CHAT, thread_id=THREAD)["session_id"] == "new-owner"
+    assert db.routing.get_topic_binding(chat_id=CHAT, thread_id=THREAD).session_id == "new-owner"

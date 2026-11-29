@@ -5,7 +5,6 @@ families instead declare identity fields and resolve durable ownership on the
 writer connection before their handler may mutate anything.
 """
 import json
-import re
 
 
 # Adding a receipt verb requires declaring its ownership here as well as its handler.
@@ -67,7 +66,10 @@ def worker_owners(session_id, operation, payload):
     if operation in {'session.create', 'compression.publish'} and payload.get('model_config') is not None:
         owners += _optional_owners(payload['model_config'], _PROVENANCE_FIELDS)
     if operation == 'delegation.complete':
-        owners += _optional_owners(payload.get('event'), _ROUTE_FIELDS)
+        # A malformed event is the handler's to refuse, after the receipt fences; only its string routes own it.
+        event = payload.get('event')
+        if isinstance(event, dict):
+            owners += tuple(event[field] for field in _ROUTE_FIELDS if isinstance(event.get(field), str) and event[field])
     return owners
 
 
@@ -108,10 +110,13 @@ def resolve_worker_owners(conn, owners, operation, payload, execution_id):
     if parent and parent[0]:
         owners += (_identity(parent[0]),)
     if operation.startswith('delegation.') and operation != 'delegation.dispatch':
-        record = payload['event'] if operation == 'delegation.complete' else payload
-        delegation_id = _identity(record.get('delegation_id'))
+        record = payload.get('event') if operation == 'delegation.complete' else payload
+        delegation_id = record.get('delegation_id') if isinstance(record, dict) else None
+        # A malformed record names no delegation row to own; the receipt's fences and the handler refuse it in
+        # their own order, after this projection.
         row = conn.execute('SELECT parent_session_id,origin_session,origin_ui_session_id,origin_session_id '
-                           'FROM async_delegations WHERE delegation_id=?', (delegation_id,)).fetchone()
+                           'FROM async_delegations WHERE delegation_id=?', (delegation_id,)).fetchone() \
+            if isinstance(delegation_id, str) and delegation_id else None
         if row:
             owners += tuple(value for value in row if value)
     if operation == 'session.title' and payload.get('title'):
@@ -134,28 +139,11 @@ def _title_owners(conn, session_id, title, *, automatic=False):
         return ()
     if not title:
         return ()
+    from persistence.sqlite.conversation._store.core import auto_title_holders
     # The reclaim's own predicate, which also matches the exact holder.
     rows = (auto_title_holders(conn, title, session_id) if automatic else
             conn.execute('SELECT id FROM sessions WHERE title=? AND id!=?', (title, session_id)))
     return tuple(row[0] for row in rows)
-
-
-_NUMBERED_TITLE_RE = re.compile(r'^(.*?) #(\d+)$')
-
-
-def _auto_title_matches(stored, candidate):
-    """Only a stored alias can lose its suffix, never the requested subject's number."""
-    return stored.casefold() == candidate or _NUMBERED_TITLE_RE.sub(r'\1', stored).casefold() == candidate
-
-
-def auto_title_holders(conn, title, exclude_session_id, columns='id'):
-    """Every other session holding *title* under the automatic-title equivalence rule (case, ``#N`` alias)."""
-    # SQLite's lower()/NOCASE do not implement Unicode casefolding.
-    conn.create_function('auto_title_matches', 2, _auto_title_matches, deterministic=True)
-    return conn.execute(
-        f'SELECT {columns} FROM sessions WHERE id != ? AND title IS NOT NULL AND auto_title_matches(title, ?)',
-        (exclude_session_id or '', title.casefold()),
-    )
 
 
 def _lineage_root_to_tip(conn, session_id):
@@ -188,7 +176,10 @@ def execute_owned_write(db, write, owners, *, resolve=None, **kwargs):
     """
     owners = tuple(owners)
     require_public(owners)
-    if resolve is not None:
+    from agent.incognito import any_incognito_sessions
+    # With no private session registered, only the turn scope (checked above) can make an owner private,
+    # so the preflight read would find nothing: the write stays one transaction.
+    if resolve is not None and any_incognito_sessions():
         with db._read_ctx() as conn:
             owners = tuple(dict.fromkeys((*owners, *_require_resolved_public(resolve, conn))))
 
@@ -267,7 +258,8 @@ def mutation_owners(db, session_id, operation, payload, prepared=None):
         # Projection is not import validation. Even an empty/invalid import must
         # reach exact retry conflict detection before the handler validates it.
         # Valid members still carry their owners when another member is invalid.
-        normalized, _errors = db._validate_import_payload(payload['sessions'])
+        from persistence.sqlite.housekeeping._portability import _validate_import_payload
+        normalized, _errors = _validate_import_payload(list(payload['sessions']))
         for item in normalized:
             record = item['session']
             owners += (_identity(record['id']), *_optional_owners(record, ('parent_session_id', 'session_key')))
@@ -283,3 +275,35 @@ def resolve_mutation_owners(conn, owners, operation, payload):
     if operation in {'rename', 'sidebar'} and payload.get('title'):
         owners += _title_owners(conn, owners[0], payload['title'])
     return session_owners(conn, owners)
+
+
+def enter_privacy(holder, session_id, publish):
+    """``SessionRuntimeRepository.enter_privacy`` on the writer connection: the boundary's checks and ``publish`` run
+    under the writer lock, then the exclusive privacy transition, the order every admitted write takes them in
+    (writer lock, then the shared admission held through COMMIT). Only reads run on the held connection, without
+    reacquiring any store lock. ``publish`` takes the prefix as ``get_messages_as_conversation`` projects the tip with
+    ``repair_alternation``: the message dicts the live replay read loads."""
+    from agent.incognito import privacy_transition
+    from persistence.sqlite.conversation._store.compression import _compression_tip_on
+    from persistence.sqlite.conversation._store.messages import live_conversation_on
+    from persistence.sqlite.workers._runtime_workers import runtime_lineage, worker_states
+    _identity(session_id)
+
+    def require_open():
+        # A closed handle cannot prove the absence of durable work; never reopen it under the boundary.
+        if holder.read_only or holder._conn is None:
+            _refuse('storage_unavailable')
+
+    require_open()
+    with holder._lock, privacy_transition():
+        require_open()
+        holder._raise_if_db_replaced()
+        conn = holder._conn
+        if worker_states(conn, session_id):
+            _refuse('session_busy')
+        targets = runtime_lineage(conn, session_id)
+        if conn.execute("SELECT 1 FROM session_admissions WHERE target_session_id IN (SELECT value FROM json_each(?)) "
+                        "AND status IN ('queued','started','unknown') LIMIT 1",
+                        (json.dumps(sorted(targets)),)).fetchone():
+            _refuse('session_busy')
+        return publish(live_conversation_on(holder, conn, _compression_tip_on(holder, conn, session_id)))

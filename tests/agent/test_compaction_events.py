@@ -20,6 +20,8 @@ from agent.context_compressor import ContextCompressor
 from agent.conversation_compression import CompressionCommitFence, compress_context
 from agent.conversation_compression_checkpoint import CompressionCheckpointUnavailable
 from agent.transports.codex_app_server_session import TurnResult
+from tests.fixtures.storage_holder import raw_holder
+from tests.fixtures.storage_read import transcript_rows
 from tests.fixtures.storage_seed import seed_session
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 
@@ -81,6 +83,17 @@ class _Agent:
 
     def commit_memory_session(self, _messages):
         pass
+
+
+def _bind_store(agent, home):
+    """Bind *agent* to a storage interface handle on *home*'s state.db, with its session row; returns the handle
+    and its publication verbs: the in-place archive (``messages.compact``) and the rotation's child publish
+    (``lineage.publish_compression_child``)."""
+    db = storage_handle(home)
+    agent._session_db = agent.persistence = db
+    seed_session(db, agent.session_id, "cli")
+    return db, {"archive_and_compact": (db.messages, "compact"),
+                "publish_compression_child": (db.lineage, "publish_compression_child")}
 
 
 def _compressor(**kwargs):
@@ -506,32 +519,31 @@ def test_an_in_place_engine_whose_split_fails_after_the_archive_is_still_a_compa
 @pytest.mark.parametrize("in_place", [True, False])
 def test_publication_busy_retries_the_same_generated_summary(published, tmp_path, in_place):
     import sqlite3
-    from hermes_state import SessionDB
 
     agent = _Agent(_compressor())
     agent.compression_in_place = in_place
     agent._session_init_model_config = {}
-    db = SessionDB(tmp_path / "publish.db")
-    agent._session_db = db
-    db.create_session(agent.session_id, "cli")
+    db, verbs = _bind_store(agent, tmp_path)
     method = "archive_and_compact" if in_place else "publish_compression_child"
-    publish = getattr(db, method)
+    owner, verb = verbs[method]
+    publish = getattr(owner, verb)
     candidates = []
 
     def flaky(*args, **kwargs):
-        candidates.append(args[1] if in_place else kwargs["messages"])
+        # compact(session_id, replacement, ...); publish_compression_child(parent, child, messages, ...)
+        candidates.append(args[1] if in_place else args[2])
         if len(candidates) < 3:
             raise sqlite3.OperationalError("database is locked")
         return publish(*args, **kwargs)
 
     try:
-        with patch.object(db, method, side_effect=flaky), \
+        with patch.object(owner, verb, side_effect=flaky), \
                 patch.object(agent.context_compressor, "_generate_summary", return_value="SANITIZED SUMMARY") as generate:
             compressed, _ = compress_context(agent, _messages(), "system prompt", approx_tokens=80_000)
         assert len(compressed) < len(_messages())
         assert generate.call_count == 1
         assert len(candidates) == 3 and all(candidate is candidates[0] for candidate in candidates)
-        assert any("SANITIZED SUMMARY" in str(m.get("content")) for m in db.get_messages(agent.session_id))
+        assert any("SANITIZED SUMMARY" in str(m.get("content")) for m in transcript_rows(db, agent.session_id))
         [(_sid, name, payload)] = published
         assert name == "compaction" and payload["outcome"] == "committed"
     finally:
@@ -542,15 +554,12 @@ def test_publication_busy_retries_the_same_generated_summary(published, tmp_path
 def test_publication_context_excludes_memory_and_rotation_flush(published, tmp_path, in_place):
     import threading
     from agent.memory_provider import spawn_context_thread
-    from hermes_state import SessionDB
     from hermes_state_publication import _metrics, record_publication_write
 
     agent = _Agent(_compressor())
     agent.compression_in_place = in_place
     agent._session_init_model_config = {}
-    db = SessionDB(tmp_path / "context.db")
-    agent._session_db = db
-    db.create_session(agent.session_id, "cli")
+    db, verbs = _bind_store(agent, tmp_path)
     contexts, workers, publication = [], [], []
     resume = threading.Event()
 
@@ -562,8 +571,8 @@ def test_publication_context_excludes_memory_and_rotation_flush(published, tmp_p
         assert resume.wait(10)
         unrelated_write()
         # Exercise the degraded reader after the publishing context has closed.
-        db._wal_active = False
-        db.get_session_title(agent.session_id)
+        raw_holder(db)._wal_active = False
+        db.sessions.get_title(agent.session_id)
 
     def commit_memory(_messages):
         unrelated_write()
@@ -571,8 +580,8 @@ def test_publication_context_excludes_memory_and_rotation_flush(published, tmp_p
         workers.append(thread)
         thread.start()
 
-    method = "archive_and_compact" if in_place else "publish_compression_child"
-    publish = getattr(db, method)
+    owner, verb = verbs["archive_and_compact" if in_place else "publish_compression_child"]
+    publish = getattr(owner, verb)
 
     def observed_publish(*args, **kwargs):
         publication.append(_metrics.get())
@@ -581,7 +590,7 @@ def test_publication_context_excludes_memory_and_rotation_flush(published, tmp_p
     try:
         with patch.object(agent, "commit_memory_session", side_effect=commit_memory), \
                 patch.object(agent, "_flush_messages_to_session_db", side_effect=unrelated_write, create=True), \
-                patch.object(db, method, side_effect=observed_publish), \
+                patch.object(owner, verb, side_effect=observed_publish), \
                 patch.object(agent.context_compressor, "_generate_summary", return_value="SANITIZED SUMMARY"):
             compressed, _ = compress_context(agent, _messages(), "system prompt", approx_tokens=80_000)
         assert len(compressed) < len(_messages())
@@ -606,14 +615,12 @@ def test_publication_context_excludes_memory_and_rotation_flush(published, tmp_p
 def test_publication_failure_does_not_select_another_summary_model(published, tmp_path, at_deadline):
     import sqlite3
     import time
-    from hermes_state import SessionDB
     from agent.conversation_compression import run_compress_context_with_progress_timeout
 
     agent = _Agent(_compressor())
     agent.compression_in_place = True
-    db = SessionDB(tmp_path / "exhausted.db")
-    agent._session_db = db
-    db.create_session(agent.session_id, "cli")
+    db, verbs = _bind_store(agent, tmp_path)
+    owner, verb = verbs["archive_and_compact"]
     messages = _messages()
 
     def worker(fence):
@@ -624,7 +631,7 @@ def test_publication_failure_does_not_select_another_summary_model(published, tm
                 fence._deadline = time.monotonic() - 1
             raise sqlite3.OperationalError("database is locked")
 
-        with patch.object(db, "archive_and_compact", side_effect=busy) as publish:
+        with patch.object(owner, verb, side_effect=busy) as publish:
             result = compress_context(agent, messages, "system prompt", approx_tokens=80_000, commit_fence=fence)
         assert fence.publication_failed and publish.call_count == 3
         return result
@@ -639,6 +646,6 @@ def test_publication_failure_does_not_select_another_summary_model(published, tm
         assert compressed == _messages()
         assert generate.call_count == 1
         fallback.assert_not_called()
-        assert db.get_messages(agent.session_id) == []
+        assert transcript_rows(db, agent.session_id) == []
     finally:
         db.close()

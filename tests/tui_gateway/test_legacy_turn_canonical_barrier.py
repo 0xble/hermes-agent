@@ -1,13 +1,16 @@
 """Standalone ``serve`` (no session authority) must not run a legacy turn past the gateway's
 durable ledger: an ``unknown`` admission is never replayed, queued input runs in FIFO order."""
 
+import contextlib
+import types
+
 from tests.tui_gateway._thread_fixtures import patch_server_threads
 import pytest
 
-from hermes_state import SessionDB
-from hermes_state_runtime import admit_session_input, claim_session_input, list_session_admissions, recover_session_inputs, resolve_unknown_session_input
-from tests.fakes.runtime_owner import begin_runtime_epoch
-from tui_gateway import server
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_read import conversation
+from tests.fixtures.storage_seed import seed_session
+from tui_gateway import owner_forward, server
 
 pytestmark = pytest.mark.usefixtures("without_write_stall_sampler")
 
@@ -31,6 +34,12 @@ def test_legacy_submit_refuses_while_canonical_ledger_holds_work(monkeypatch, tm
     turns = []
     monkeypatch.setattr(server, "_run_after_agent_ready", lambda *a, **kw: turns.append(a[1]))
     patch_server_threads(monkeypatch, server, _InlineThread)
+
+    def no_owner(_home):
+        # Standalone serve: no gateway runs for this home, so a forwardable refusal finds no owner.
+        raise owner_forward.OwnerNotRunning("the gateway that owns it is stopped")
+
+    monkeypatch.setattr(owner_forward, "discover_owner", no_owner)
     created = server.handle_request({"id": "c", "method": "session.create", "params": {"source": "desktop"}})
     sid, key = created["result"]["session_id"], created["result"]["stored_session_id"]
     seed_session(db, key, "cli")

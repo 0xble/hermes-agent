@@ -7,15 +7,26 @@ from unittest.mock import Mock
 
 import pytest
 
-from hermes_state import SessionDB
+from persistence.sqlite.conversation._store.messages import (
+    append_message,
+    append_messages_batch,
+    archive_and_compact,
+    get_active_message_watermark,
+    get_messages,
+    get_messages_as_conversation,
+)
+from persistence.sqlite.conversation._store.sessions import create_session
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_holder import raw_holder
 
 
 @pytest.mark.parametrize("named_coverage", [False, True])
 def test_compaction_reports_phase_times_and_existing_row_amplification(tmp_path, monkeypatch, caplog, named_coverage):
-    db = SessionDB(tmp_path / "state.db")
+    store = open_persistence(profile_scope(home=tmp_path))
+    db = raw_holder(store)
     try:
-        db.create_session("topic", source="test")
-        db.append_messages_batch("topic", [
+        create_session(db, "topic", source="test")
+        append_messages_batch(db, "topic", [
             {"role": "user", "content": f"amplification historical {i}"} for i in range(4)])
         historical_ids = [row[0] for row in db._read_all("SELECT id FROM messages ORDER BY id")]
         db._write_sql("UPDATE messages SET active = 0, compacted = 1 WHERE session_id = ?", ("topic",))
@@ -38,12 +49,12 @@ def test_compaction_reports_phase_times_and_existing_row_amplification(tmp_path,
         # enumeration and its fixed work bound are exercised by the closure suite.
         monkeypatch.setattr(db, "_begin_display_fold", lambda conn, plan: plan)
         for i in range(12):
-            db.append_message("topic", "user" if i % 2 == 0 else "assistant", f"amplification original {i}")
-        history = db.get_messages_as_conversation("topic", include_row_ids=True)
+            append_message(db, "topic", "user" if i % 2 == 0 else "assistant", f"amplification original {i}")
+        history = get_messages_as_conversation(db, "topic", include_row_ids=True)
         carried = history[-8:]
-        watermark = db.get_active_message_watermark("topic")
+        watermark = get_active_message_watermark(db, "topic")
         for i in range(2):
-            db.append_message("topic", "user" if i % 2 == 0 else "assistant", f"amplification concurrent {i}")
+            append_message(db, "topic", "user" if i % 2 == 0 else "assistant", f"amplification concurrent {i}")
         summary = {"role": "user", "content": "amplification summary", "_compressed_summary": True}
         before = db._read_one("SELECT COUNT(*) FROM messages")[0]
         # MATCH reads the actual inverted indexes. COUNT(*) without MATCH on an external-content
@@ -52,8 +63,7 @@ def test_compaction_reports_phase_times_and_existing_row_amplification(tmp_path,
                       for table in ("messages_fts", "messages_fts_trigram")]
         caplog.clear()
         monkeypatch.setattr(db, "_WRITE_LOCK_WARN_S", 0.0)
-        count = db.archive_and_compact(
-            "topic", [summary, *carried], watermark=watermark, tail_count=len(carried),
+        count = archive_and_compact(db, "topic", [summary, *carried], watermark=watermark, tail_count=len(carried),
             covered_ids=[msg["_row_id"] for msg in history] if named_coverage else None,
             held_messages=history, model_config_patch={"diagnostic_fixture": True})
         written = db._read_one("SELECT COUNT(*) FROM messages")[0] - before
@@ -89,23 +99,24 @@ def test_compaction_reports_phase_times_and_existing_row_amplification(tmp_path,
         for count in ("archived=4", "rewound=10"):
             assert count in warning
         assert "fts=inline" in warning
-        assert [msg["content"] for msg in db.get_messages("topic")] == [
+        assert [msg["content"] for msg in get_messages(db, "topic")] == [
             summary["content"], *[msg["content"] for msg in carried],
             "amplification concurrent 0", "amplification concurrent 1"]
     finally:
-        db.close()
+        store.close()
 
 
 @pytest.mark.parametrize("failure", [False, True])
 def test_write_metrics_obey_threshold_and_do_not_leak_across_attempts(tmp_path, monkeypatch, caplog, failure):
     from hermes_state_write_metrics import current_write_metrics
 
-    db = SessionDB(tmp_path / "state.db")
+    store = open_persistence(profile_scope(home=tmp_path))
+    db = raw_holder(store)
     try:
-        db.create_session("topic", source="test")
+        create_session(db, "topic", source="test")
         monkeypatch.setattr(db, "_WRITE_LOCK_WARN_S", float("inf"))
         caplog.clear()
-        db.append_messages_batch("topic", [{"role": "user", "content": "quiet"}])
+        append_messages_batch(db, "topic", [{"role": "user", "content": "quiet"}])
         assert not any("held the write lock" in record.message for record in caplog.records)
         monkeypatch.setattr(db, "_WRITE_LOCK_WARN_S", 0.0)
         import hermes_state_write_metrics as metrics_module
@@ -129,7 +140,7 @@ def test_write_metrics_obey_threshold_and_do_not_leak_across_attempts(tmp_path, 
         assert "enumeration=5.000s" in warning and "enumeration_cpu=1.000s" in warning
         assert "measured=1" in warning
         assert f"outcome={'rolled_back' if failure else 'committed'}" in warning
-        assert [msg["content"] for msg in db.get_messages("topic")] == ["quiet" if failure else "measured"]
+        assert [msg["content"] for msg in get_messages(db, "topic")] == ["quiet" if failure else "measured"]
         assert current_write_metrics.get() is None
         with metrics_module.write_phase("no_context", thread_cpu=True):
             pass
@@ -140,7 +151,7 @@ def test_write_metrics_obey_threshold_and_do_not_leak_across_attempts(tmp_path, 
         assert "rows[none]" in warning and "commit=" in warning and "enumeration" not in warning
         assert current_write_metrics.get() is None
     finally:
-        db.close()
+        store.close()
 
 
 @pytest.mark.parametrize("named_coverage", [False, True])
@@ -148,15 +159,16 @@ def test_write_metrics_obey_threshold_and_do_not_leak_across_attempts(tmp_path, 
 def test_compaction_failure_phases_rollback_and_remain_attempt_local(
     tmp_path, monkeypatch, caplog, named_coverage, failure_phase,
 ):
-    from hermes_state_errors import CompressionLeaseLostError
+    from persistence.sqlite._state.errors import CompressionLeaseLostError
     from hermes_state_write_metrics import current_write_metrics
 
-    db = SessionDB(tmp_path / "state.db")
+    store = open_persistence(profile_scope(home=tmp_path))
+    db = raw_holder(store)
     try:
-        db.create_session("topic", source="test")
-        db.append_messages_batch("topic", [
+        create_session(db, "topic", source="test")
+        append_messages_batch(db, "topic", [
             {"role": "user", "content": "original"}, {"role": "assistant", "content": "reply"}])
-        history = db.get_messages_as_conversation("topic", include_row_ids=True)
+        history = get_messages_as_conversation(db, "topic", include_row_ids=True)
         before = [tuple(row) for row in db._read_all("SELECT * FROM messages ORDER BY id")]
         counters = db._read_one("SELECT message_count, tool_call_count FROM sessions WHERE id = 'topic'")
         assert counters is not None
@@ -168,8 +180,7 @@ def test_compaction_failure_phases_rollback_and_remain_attempt_local(
         caplog.clear()
         summary = {"role": "user", "content": "private rollback summary", "_compressed_summary": True}
         with pytest.raises(CompressionLeaseLostError if failure_phase == "compaction_prepare" else sqlite3.IntegrityError):
-            db.archive_and_compact(
-                "topic", [summary], watermark=history[-1]["_row_id"],
+            archive_and_compact(db, "topic", [summary], watermark=history[-1]["_row_id"],
                 lock_holder="missing-holder" if failure_phase == "compaction_prepare" else None,
                 covered_ids=[msg["_row_id"] for msg in history] if named_coverage else None)
         warning = next(record.message for record in caplog.records if "held the write lock" in record.message)
@@ -189,4 +200,4 @@ def test_compaction_failure_phases_rollback_and_remain_attempt_local(
         assert "rows[none]" in warning and failure_phase not in warning
         assert current_write_metrics.get() is None
     finally:
-        db.close()
+        store.close()

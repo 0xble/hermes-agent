@@ -102,7 +102,10 @@ def mutate_runtime_session(holder, *, epoch: int, principal_id: str, session_id:
         conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?)',
                      (key, _json({'digest': digest, 'result': result})))
         return result, gone, False
-    return holder._execute_write(write)
+    from .runtime_privacy import execute_owned_write, mutation_owners, resolve_mutation_owners
+    owners = mutation_owners(holder, session_id, operation, payload, prepared)
+    return execute_owned_write(holder, write, owners,
+                               resolve=lambda conn: resolve_mutation_owners(conn, owners, operation, payload))
 
 
 def apply_action(holder, conn, session_id, operation, payload, *, prepared=None, media_root=None, owner=None):

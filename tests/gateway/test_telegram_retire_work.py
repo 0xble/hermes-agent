@@ -12,18 +12,18 @@ from gateway.session import SessionSource
 from gateway.platforms.base import SendResult
 from gateway import telegram_retire as retire
 from gateway import telegram_retire_work as work
-from hermes_state import AsyncSessionDB, SessionDB
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_seed import seed_session
 
 
 @pytest.fixture
 def runtime(tmp_path, monkeypatch):
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = open_persistence(profile_scope(home=tmp_path))
     source = SessionSource(platform=Platform.TELEGRAM, chat_id="101", thread_id="17", chat_type="dm", user_id="101")
-    db.create_session("old", source="telegram")
-    meta = AsyncSessionDB(db)
+    seed_session(db, "old", "telegram")
     adapter = SimpleNamespace(send=AsyncMock(return_value=SendResult(success=True, message_id="19",
                                                                     raw_response={"requested_thread_id": "17"})))
-    runner = SimpleNamespace(_session_db=meta, _session_key_for_source=lambda s: "old-key" if s.thread_id == "17" else "next-key",
+    runner = SimpleNamespace(persistence=db, _session_db=db, _session_key_for_source=lambda s: "old-key" if s.thread_id == "17" else "next-key",
                              _delivery_adapter_for=lambda _: adapter,
                              session_store=SimpleNamespace(peek_session_id=lambda key: "old" if key == "old-key" else "next"))
     state = {"generation": "gen", "phase": "pending", "session_id": "old", "session_key": "old-key",
@@ -45,8 +45,8 @@ async def test_inventory_exact_routes_all_native_stores(runtime, monkeypatch):
     from cron import jobs
     import tools.async_delegation as delegation
     from tools.process_registry import process_registry
-    r.db.set_meta("goal:old", json.dumps({"status": "active", "goal": "Maintain Service"}))
-    r.db.set_meta("loop:old", json.dumps({"status": "paused", "prompt": "Watch Service"}))
+    r.db.state_meta.set("goal:old", json.dumps({"status": "active", "goal": "Maintain Service"}))
+    r.db.state_meta.set("loop:old", json.dumps({"status": "paused", "prompt": "Watch Service"}))
     monkeypatch.setattr(jobs, "list_jobs", lambda **_: [
         {"id": "owned", "enabled": True, "deliver": "telegram:101:17"},
         {"id": "list", "enabled": False, "deliver": ["telegram:101:17", "telegram:101:19"]},
@@ -102,7 +102,7 @@ async def test_cli_parses_raw_subprocess_json(runtime, monkeypatch, tmp_path, ra
 
 @pytest.mark.asyncio
 async def test_done_goal_not_open_work(runtime):
-    runtime.db.set_meta("goal:old", json.dumps({"status": "done", "goal": "Finished"}))
+    runtime.db.state_meta.set("goal:old", json.dumps({"status": "done", "goal": "Finished"}))
     assert await work.inventory(runtime.runner, runtime.source, runtime.state) == []
 
 
@@ -335,11 +335,11 @@ async def test_active_claims_are_quiet_and_a_busy_destination_gets_the_control_a
     r.adapter.send.assert_not_awaited()
     from hermes_cli import goals
     monkeypatch.setattr(goals, "_get_session_db", lambda: r.db)
-    r.db.create_session("next", source="telegram")
+    seed_session(r.db, "next", "telegram")
     goals.save_goal("old", goals.GoalState(goal="Maintain Service"))
-    record = json.loads(r.db.get_meta("goal:old"))
+    record = json.loads(r.db.state_meta.get("goal:old"))
     destination_goal = json.dumps({"goal": "Its own goal", "status": "active"})
-    r.db.set_meta("goal:next", destination_goal)
+    r.db.state_meta.set("goal:next", destination_goal)
     r.state["owners"] = {"goal": "Service Operations"}
     item = {"id": "goal", "kind": "goal", "title": "Maintain Service", "record": record}
     monkeypatch.setattr(work, "inventory", AsyncMock(side_effect=[[item], []]))
@@ -352,8 +352,8 @@ async def test_active_claims_are_quiet_and_a_busy_destination_gets_the_control_a
     assert await work.prepare(r.runner, r.source, r.state)
     assert r.adapter.handle_message.await_count == handled
     sent.assert_awaited_once()
-    assert r.db.get_meta("goal:next") == destination_goal  # its own goal is never overwritten
-    assert json.loads(r.db.get_meta("goal:old"))["status"] == "cleared"
+    assert r.db.state_meta.get("goal:next") == destination_goal  # its own goal is never overwritten
+    assert json.loads(r.db.state_meta.get("goal:old"))["status"] == "cleared"
     assert r.state["handoffs"]["goal"]["task_only"] and r.state["handoffs"]["goal"]["control_receipt"]["task_only"]
     r.adapter.send.assert_not_awaited()
 
@@ -378,7 +378,7 @@ async def test_preparation_records_owners_but_cannot_rearm_a_cancelled_generatio
 async def test_goal_and_loop_use_actual_persisted_migration(runtime, monkeypatch):
     from hermes_cli import goals, loops
     r = runtime
-    r.db.create_session("next", source="telegram")
+    seed_session(r.db, "next", "telegram")
     monkeypatch.setattr(goals, "_get_session_db", lambda: r.db)
     monkeypatch.setattr(loops, "_get_session_db", lambda: r.db)
     goals.save_goal("old", goals.GoalState(goal="Maintain Service", subgoals=["Preserve history"], max_turns=7))
@@ -387,7 +387,7 @@ async def test_goal_and_loop_use_actual_persisted_migration(runtime, monkeypatch
     items = await work.inventory(r.runner, r.source, r.state)
     for item in items:
         await work.transfer(r.runner, r.source, r.state, item, {"session_id": "next", "thread_id": "18"})
-        moved = json.loads(r.db.get_meta(f"{item['kind']}:next"))
+        moved = json.loads(r.db.state_meta.get(f"{item['kind']}:next"))
         assert {k: v for k, v in moved.items() if k not in {"mutation_id", "control_generation", "route"}} == {
             k: v for k, v in item["record"].items() if k not in {"mutation_id", "control_generation", "route"}}
         if item["kind"] == "loop":
@@ -396,7 +396,7 @@ async def test_goal_and_loop_use_actual_persisted_migration(runtime, monkeypatch
         recovered = await retire.load(r.runner, r.source)
         assert not recovered["handoffs"][item["id"]]["moved"]
         await work.transfer(r.runner, r.source, recovered, item, {"session_id": "next", "thread_id": "18"})
-        assert json.loads(r.db.get_meta(f"{item['kind']}:next")) == moved
+        assert json.loads(r.db.state_meta.get(f"{item['kind']}:next")) == moved
     assert goals.load_goal("old").status == "cleared"
     assert goals.load_goal("next").goal == "Maintain Service"
     assert loops.load_loop("old").status == "cleared"
@@ -408,7 +408,7 @@ async def test_transferred_loop_wakes_in_successor_topic_after_restart(runtime, 
     from hermes_cli import loops
     r = runtime
     monkeypatch.setattr(loops, "_get_session_db", lambda: r.db)
-    r.db.create_session("next", source="telegram")
+    seed_session(r.db, "next", "telegram")
     route = {"platform": "telegram", "chat_id": "101", "chat_type": "dm", "thread_id": "17", "user_id": "101"}
     loops.save_loop("old", loops.LoopState(prompt="Watch Service", route=route))
     item = (await work.inventory(r.runner, r.source, r.state))[0]
@@ -430,12 +430,12 @@ async def test_terminal_destination_controls_allow_preparation_and_atomic_transf
     r = runtime
     monkeypatch.setattr(goals, "_get_session_db", lambda: r.db)
     monkeypatch.setattr(loops, "_get_session_db", lambda: r.db)
-    r.db.create_session("next", source="telegram")
+    seed_session(r.db, "next", "telegram")
     current = {"status": "active", "goal" if kind == "goal" else "prompt": "Preserve original work"}
     item = {"id": kind, "kind": kind, "record": current}
     dest = {"session_id": "next", "session_key": "next-key", "thread_id": "18", "title": "Successor"}
-    r.db.set_meta(f"{kind}:old", json.dumps(current))
-    r.db.set_meta(f"{kind}:next", json.dumps({"status": status}))
+    r.db.state_meta.set(f"{kind}:old", json.dumps(current))
+    r.db.state_meta.set(f"{kind}:next", json.dumps({"status": status}))
     r.state["owners"] = {kind: "Successor"}
     monkeypatch.setattr(work, "inventory", AsyncMock(side_effect=[[item], []]))
     monkeypatch.setattr(work, "destination", AsyncMock(return_value=dest))
@@ -444,8 +444,8 @@ async def test_terminal_destination_controls_allow_preparation_and_atomic_transf
     monkeypatch.setattr("gateway.telegram_retire_prepare.queue_preparation", AsyncMock(return_value=False))
     assert await work.prepare(r.runner, r.source, r.state)
     receipt.assert_awaited_once()
-    assert json.loads(r.db.get_meta(f"{kind}:old"))["status"] == "cleared"
-    moved = json.loads(r.db.get_meta(f"{kind}:next"))
+    assert json.loads(r.db.state_meta.get(f"{kind}:old"))["status"] == "cleared"
+    moved = json.loads(r.db.state_meta.get(f"{kind}:next"))
     assert moved["status"] == "active"
     assert moved["goal" if kind == "goal" else "prompt"] == "Preserve original work"
     assert r.state["handoffs"][kind]["control_receipt"]
@@ -459,7 +459,7 @@ async def test_control_transfer_refuses_conflicts_and_rolls_back_without_proof(r
     r = runtime
     monkeypatch.setattr(goals, "_get_session_db", lambda: r.db)
     monkeypatch.setattr(loops, "_get_session_db", lambda: r.db)
-    r.db.create_session("next", source="telegram")
+    seed_session(r.db, "next", "telegram")
     if kind == "goal":
         goals.save_goal("old", goals.GoalState(goal="Maintain Service", subgoals=["Do not lose work"]))
     else:
@@ -467,30 +467,42 @@ async def test_control_transfer_refuses_conflicts_and_rolls_back_without_proof(r
     item = (await work.inventory(r.runner, r.source, r.state))[0]
     if failure == "destination":
         # Identical text is not evidence that an unrelated goal was moved.
-        r.db.set_meta(f"{kind}:next", r.db.get_meta(f"{kind}:old"))
+        r.db.state_meta.set(f"{kind}:next", r.db.state_meta.get(f"{kind}:old"))
     elif failure == "source":
         # A changed definition is different work. A pause alone is not (it moves paused).
         changed = {**item["record"], ("goal" if kind == "goal" else "prompt"): "Different work"}
-        r.db.set_meta(f"{kind}:old", json.dumps(changed))
-    before = (r.db.get_meta(f"{kind}:old"), r.db.get_meta(f"{kind}:next"))
+        r.db.state_meta.set(f"{kind}:old", json.dumps(changed))
+    before = (r.db.state_meta.get(f"{kind}:old"), r.db.state_meta.get(f"{kind}:next"))
     if failure == "receipt_write":
-        original = r.db.set_meta
-        def fail(key, value, **kwargs):
-            if key == retire.state_key(r.source):
-                raise RuntimeError("proof write failed")
-            return original(key, value, **kwargs)
-        monkeypatch.setattr(r.db, "set_meta", fail)
+        # The proof is written through the transaction's cursor, beside the control rows it settles.
+        original = r.db.state_meta.transaction
+
+        class _FailingProofCursor:
+            def __init__(self, conn):
+                self._conn = conn
+
+            def __getattr__(self, name):
+                return getattr(self._conn, name)
+
+            def set(self, key, value, **kwargs):
+                if key == retire.state_key(r.source):
+                    raise RuntimeError("proof write failed")
+                return self._conn.set(key, value, **kwargs)
+
+        def fail(fn):
+            return original(lambda conn: fn(_FailingProofCursor(conn)))
+        monkeypatch.setattr(r.db.state_meta, "transaction", fail)
     if failure == "destination":
         # An occupied destination is never overwritten: the control arrives there as its handoff task.
         await work.transfer(r.runner, r.source, r.state, item, {"session_id": "next", "thread_id": "18"})
-        assert r.db.get_meta(f"{kind}:next") == before[1]
-        assert json.loads(r.db.get_meta(f"{kind}:old"))["status"] == "cleared"
+        assert r.db.state_meta.get(f"{kind}:next") == before[1]
+        assert json.loads(r.db.state_meta.get(f"{kind}:old"))["status"] == "cleared"
         assert r.state["handoffs"][item["id"]]["control_receipt"]["task_only"] is True
         return
     with pytest.raises(RuntimeError, match="Cannot transfer|proof write failed"):
         await work.transfer(r.runner, r.source, r.state, item, {"session_id": "next", "thread_id": "18"})
-    assert (r.db.get_meta(f"{kind}:old"), r.db.get_meta(f"{kind}:next")) == before
-    assert r.db.get_meta(retire.state_key(r.source)) is None
+    assert (r.db.state_meta.get(f"{kind}:old"), r.db.state_meta.get(f"{kind}:next")) == before
+    assert r.db.state_meta.get(retire.state_key(r.source)) is None
 
 
 @pytest.mark.asyncio
@@ -758,10 +770,10 @@ def accepted_handoff(runtime, monkeypatch):
     from hermes_cli import loops
     r = runtime
     monkeypatch.setattr(loops, "_get_session_db", lambda: r.db)
-    r.db.create_session("next", source="telegram")
+    seed_session(r.db, "next", "telegram")
     loops.save_loop("old", loops.LoopState(prompt="Mine ideas", interval_seconds=60, times=12))
     r.item = {"id": "loop", "kind": "loop", "title": "Mine ideas",
-              "record": json.loads(r.db.get_meta("loop:old"))}
+              "record": json.loads(r.db.state_meta.get("loop:old"))}
     r.dest = {"session_id": "next", "session_key": "next-key", "thread_id": "18"}
     r.original = ("Own the transferred work. Preserve its original limits and report to this topic.\n"
                   + json.dumps(r.item, ensure_ascii=False))
@@ -819,14 +831,14 @@ async def test_accepted_loop_handoff_keeps_successor_and_retires_source(accepted
     r = accepted_handoff
     r.task["context"] += "\nAccepted. Using a 6h successor-loop."
     loops.save_loop("next", loops.LoopState(prompt="Mine successor ideas", interval_seconds=21600, times=8))
-    successor = r.db.get_meta("loop:next")
+    successor = r.db.state_meta.get("loop:next")
     if stored_receipt:
         r.state["handoffs"]["loop"].update(receipt_id="delivered-proof", address="hermes:default/next")
         monkeypatch.setattr(work, "confirm_receipt", AsyncMock(return_value={"receipt_id": "delivered-proof"}))
     assert await work.prepare(r.runner, r.source, r.state)
     retired = loops.load_loop("old")
     assert retired is not None and retired.status == "cleared"
-    assert r.db.get_meta("loop:next") == successor
+    assert r.db.state_meta.get("loop:next") == successor
     assert r.state["handoffs"]["loop"]["moved"]
     # Recovery after movement must not compare the successor's live progress or
     # arm another loop, even if retirement's in-memory moved acknowledgement was lost.
@@ -835,19 +847,19 @@ async def test_accepted_loop_handoff_keeps_successor_and_retires_source(accepted
     recovered["handoffs"]["loop"]["moved"] = False
     loops.save_loop("next", loops.LoopState(prompt="Mine successor ideas", interval_seconds=21600, times=8,
                                             ticks_fired=1))
-    progressed = r.db.get_meta("loop:next")
+    progressed = r.db.state_meta.get("loop:next")
     assert await work.prepare(r.runner, r.source, recovered)
-    assert r.db.get_meta("loop:next") == progressed
+    assert r.db.state_meta.get("loop:next") == progressed
     assert all(args[2] in {"query", "show", "assignments", "log"} for args in r.commands)
 
 
 @pytest.mark.asyncio
 async def test_accepted_loop_task_does_not_arm_a_missing_successor(accepted_handoff):
     r = accepted_handoff
-    assert r.db.get_meta("loop:next") is None
+    assert r.db.state_meta.get("loop:next") is None
     assert await work.prepare(r.runner, r.source, r.state)
-    assert r.db.get_meta("loop:next") is None
-    assert json.loads(r.db.get_meta("loop:old"))["status"] == "cleared"
+    assert r.db.state_meta.get("loop:next") is None
+    assert json.loads(r.db.state_meta.get("loop:old"))["status"] == "cleared"
 
 
 @pytest.mark.asyncio
@@ -1030,7 +1042,7 @@ async def test_control_that_ticked_after_its_handoff_still_transfers(runtime, mo
     r = runtime
     monkeypatch.setattr(goals, "_get_session_db", lambda: r.db)
     monkeypatch.setattr(loops, "_get_session_db", lambda: r.db)
-    r.db.create_session("next", source="telegram")
+    seed_session(r.db, "next", "telegram")
     if kind == "goal":
         goals.save_goal("old", goals.GoalState(goal="Maintain Service"))
     else:
@@ -1041,10 +1053,10 @@ async def test_control_that_ticked_after_its_handoff_still_transfers(runtime, mo
     if kind == "goal":
         ticked["gates"] = [{"name": "tests pass", "attempts": 4}]
         item["record"] = {**item["record"], "gates": [{"name": "tests pass", "attempts": 1}]}
-    r.db.set_meta(f"{kind}:old", json.dumps(ticked))
+    r.db.state_meta.set(f"{kind}:old", json.dumps(ticked))
     await work.transfer(r.runner, r.source, r.state, item, {"session_id": "next", "thread_id": "18"})
-    assert json.loads(r.db.get_meta(f"{kind}:old"))["status"] == "cleared"
-    assert json.loads(r.db.get_meta(f"{kind}:next"))["status"] == "paused"  # moved as the judge left it
+    assert json.loads(r.db.state_meta.get(f"{kind}:old"))["status"] == "cleared"
+    assert json.loads(r.db.state_meta.get(f"{kind}:next"))["status"] == "paused"  # moved as the judge left it
 
 
 @pytest.mark.asyncio
@@ -1055,20 +1067,20 @@ async def test_control_that_ended_after_its_handoff_settles_without_moving(runti
     r = runtime
     monkeypatch.setattr(goals, "_get_session_db", lambda: r.db)
     monkeypatch.setattr(loops, "_get_session_db", lambda: r.db)
-    r.db.create_session("next", source="telegram")
+    seed_session(r.db, "next", "telegram")
     if kind == "goal":
         goals.save_goal("old", goals.GoalState(goal="Maintain Service"))
     else:
         loops.save_loop("old", loops.LoopState(prompt="Watch Service", interval_seconds=60))
     item = (await work.inventory(r.runner, r.source, r.state))[0]
     finished = json.dumps({**item["record"], "status": ended, "ticks_fired": 9})
-    r.db.set_meta(f"{kind}:old", finished)
+    r.db.state_meta.set(f"{kind}:old", finished)
     destination = json.dumps({"status": "active", "prompt": "Its own work", "goal": "Its own work"})
-    r.db.set_meta(f"{kind}:next", destination)
+    r.db.state_meta.set(f"{kind}:next", destination)
     dest = {"session_id": "next", "thread_id": "18"}
     await work.transfer(r.runner, r.source, r.state, item, dest)
     await work.transfer(r.runner, r.source, r.state, item, dest)  # recovery replays the same proof
-    assert r.db.get_meta(f"{kind}:old") == finished and r.db.get_meta(f"{kind}:next") == destination
+    assert r.db.state_meta.get(f"{kind}:old") == finished and r.db.state_meta.get(f"{kind}:next") == destination
     assert r.state["handoffs"][item["id"]]["control_receipt"]["ended"] is True
 
 

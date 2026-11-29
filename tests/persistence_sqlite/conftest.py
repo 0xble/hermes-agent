@@ -53,31 +53,38 @@ def _empty_registry():
     _registry.close_all()
 
 # Fork cases relocated from tests/hermes_state/conftest.py.
+@pytest.fixture
 def _open_auto_maintenance_window(monkeypatch):
-    """Keep state.db auto-maintenance tests deterministic regardless of the wall clock."""
+    """Keep state.db auto-maintenance tests deterministic regardless of the wall clock (requested by name)."""
     import hermes_cli.maintenance_window
 
     monkeypatch.setattr(hermes_cli.maintenance_window, "deletion_window_open", lambda: True)
     # Match the admission stub in the SQL deadline calculation too. Deadline tests
     # install their own real window and clock rather than depending on the host hour.
     monkeypatch.setattr(hermes_cli.maintenance_window, "deletion_window_spec", lambda: None)
-def worker(tmp_path):
-    """A registered compute worker execution on session ``owned``: ``(db, RuntimeSessionStore)``."""
-    # Imported here, not at module level: this conftest loads for every hermes_state test file.
-    from agent.runtime_session_store import RuntimeSessionStore
-    from hermes_state import SessionDB
-    from hermes_state_runtime import mutate_worker_execution, register_worker_execution
-    from tests.fakes.runtime_owner import begin_runtime_epoch
 
-    db = SessionDB(tmp_path / 'state.db')
-    db.create_session('owned', 'cli', system_prompt='prefix')
-    db.create_session('foreign', 'cli', system_prompt='secret')
-    epoch = begin_runtime_epoch(db, instance_id='fixture')
+
+@pytest.fixture
+def worker(tmp_path):
+    """A registered compute worker execution on session ``owned`` of the store under ``tmp_path``:
+    ``(holder, RuntimeSessionStore)``, the holder being that store's raw holder."""
+    from persistence.sqlite.authority._runtime_ends import begin_runtime_epoch
+    from persistence.sqlite.conversation._store.sessions import create_session
+    from persistence.sqlite.workers._executions import register_worker_execution
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_holder import raw_holder
+    from tests.persistence_sqlite.workers._runtime_worker import worker_store
+
+    handle = open_persistence(profile_scope(home=tmp_path))
+    holder = raw_holder(handle)
+    create_session(holder, 'owned', 'cli', system_prompt='prefix')
+    create_session(holder, 'foreign', 'cli', system_prompt='secret')
+    epoch = begin_runtime_epoch(holder, instance_id='fixture')
     scope = dict(epoch=epoch, execution_id='worker', session_id='owned', generation=0)
-    register_worker_execution(db, **scope, kind='compute', adoption_secret='secret')
-    store = RuntimeSessionStore(lambda method, **p: mutate_worker_execution(db, **p), scope, tmp_path / 'outbox')
-    yield db, store
+    register_worker_execution(holder, **scope, kind='compute', adoption_secret='secret')
+    store = worker_store(holder, scope, tmp_path / 'outbox')
+    yield holder, store
     store.failure = None
     store.journal['pending'] = []
     store.close()
-    db.close()
+    handle.close()

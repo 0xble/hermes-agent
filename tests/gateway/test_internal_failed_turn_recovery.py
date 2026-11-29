@@ -89,13 +89,14 @@ def test_unknown_provenance_internal_failed_turn_has_empty_durable_boundary(tmp_
     from gateway.platforms.event import MessageEvent
     from gateway.response_filters import display_kind_for_event
     from gateway.session import SessionSource
-    from hermes_state import SessionDB
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_seed import seed_messages, seed_session
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-    db = SessionDB(tmp_path / "state.db")
+    db = open_persistence(profile_scope(home=tmp_path))
     sid = "unknown-internal"
-    db.create_session(session_id=sid, source="telegram", model="m")
-    db.append_message(sid, "user", "background wake")
+    seed_session(db, sid, "telegram", model="m")
+    seed_messages(db, sid, {"role": "user", "content": "background wake"})
     messages = [{"role": "user", "content": "background wake"}]
     wake = MessageEvent(
         text="background wake", source=SessionSource(platform=Platform.TELEGRAM, chat_id="chat"),
@@ -104,8 +105,8 @@ def test_unknown_provenance_internal_failed_turn_has_empty_durable_boundary(tmp_
     assert display_kind_for_event(wake) == "internal_notification"
     agent = SimpleNamespace(
         _session_db=db, session_id=sid, _turn_provenance="unknown", _turn_display_kind="internal_notification",
-        _flush_messages_to_session_db=lambda rows: db.append_message(
-            sid, rows[-1]["role"], rows[-1]["content"]),
+        _flush_messages_to_session_db=lambda rows: seed_messages(
+            db, sid, {"role": rows[-1]["role"], "content": rows[-1]["content"]}),
     )
 
     _close_durable_failed_turn(agent, {
@@ -114,7 +115,7 @@ def test_unknown_provenance_internal_failed_turn_has_empty_durable_boundary(tmp_
     })
 
     assert messages[-1]["content"] == ""
-    assert db.get_messages(sid)[-1]["content"] == ""
+    assert db.messages.read_transcript(sid)[-1].content == ""
     db.close()
 
 

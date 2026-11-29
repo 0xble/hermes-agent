@@ -46,16 +46,17 @@ def _source() -> SessionSource:
 async def test_stale_topic_binding_prune_runs_off_the_loop(tmp_path):
     from telegram.error import BadRequest
 
-    from hermes_state import SessionDB
+    from persistence_assembly import open_persistence, profile_scope
     from plugins.platforms.telegram.adapter import TelegramAdapter
+    from tests.fixtures.storage_seed import seed_session
 
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = open_persistence(profile_scope(home=tmp_path))
     try:
-        db.create_session(session_id="sess", source="telegram", user_id="2027045491")
-        db.bind_telegram_topic(chat_id="2027045491", thread_id="150565", user_id="2027045491",
-                               session_key="agent:main:telegram:dm:2027045491:150565", session_id="sess")
+        seed_session(db, "sess", "telegram", user_id="2027045491")
+        db.routing.bind_topic(chat_id="2027045491", thread_id="150565", user_id="2027045491",
+                              session_key="agent:main:telegram:dm:2027045491:150565", session_id="sess")
         adapter = TelegramAdapter(PlatformConfig(enabled=True, token="test-token"))
-        adapter._session_store = SimpleNamespace(_db=db)
+        adapter._session_store = SimpleNamespace(persistence=db)
         adapter._bot = SimpleNamespace(send_message=AsyncMock(side_effect=[
             BadRequest("Message thread not found"), BadRequest("Message thread not found"),
             SimpleNamespace(message_id=120)]))
@@ -69,7 +70,7 @@ async def test_stale_topic_binding_prune_runs_off_the_loop(tmp_path):
         assert result.success is True
         assert adapter._bot.send_message.await_count == 3
         # On the loop the guarded delete raised inside the best-effort prune and the row survived.
-        assert db.get_telegram_topic_binding(chat_id="2027045491", thread_id="150565") is None
+        assert db.routing.get_topic_binding(chat_id="2027045491", thread_id="150565") is None
     finally:
         hermes_loop_guard.set_loop_thread(None)
         db.close()
@@ -278,7 +279,12 @@ async def test_gateway_start_arms_the_guard_and_stop_disarms_it(monkeypatch, tmp
     """Stops a gateway that never registers its loop thread at startup, which would leave every
     loop-thread state.db wait unreported on the live gateway."""
     from hermes_loop_guard import LoopThreadBlockingError
-    from hermes_state import SessionDB
+    from persistence_assembly import open_persistence, profile_scope
+
+    def open_probe_store():
+        """Open (and release) the store of a profile no other handle holds, so its open builds the store."""
+        with open_persistence(profile_scope(home=tmp_path / "probe"), eager=True):
+            pass
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     for name in ("GATEWAY_ALLOW_ALL_USERS", "WEIXIN_ALLOW_ALL_USERS"):
@@ -295,14 +301,12 @@ async def test_gateway_start_arms_the_guard_and_stop_disarms_it(monkeypatch, tmp
         assert runner.should_exit_cleanly is True
 
         with pytest.raises(LoopThreadBlockingError, match="SessionDB open"):
-            SessionDB(db_path=tmp_path / "probe.db")
-        worker_db = await asyncio.to_thread(SessionDB, db_path=tmp_path / "probe.db")
-        await asyncio.to_thread(worker_db.close)
+            open_probe_store()
+        await asyncio.to_thread(open_probe_store)
     finally:
         await runner.stop()
 
-    loop_db = SessionDB(db_path=tmp_path / "probe.db")  # disarmed: shutdown drains on the loop
-    loop_db.close()
+    open_probe_store()  # disarmed: shutdown drains on the loop
 
 
 @pytest.mark.asyncio
@@ -360,7 +364,7 @@ def test_cron_rpc_restore_and_admission_reads_run_off_the_loop(tmp_path, monkeyp
     from gateway import run, session_cron, session_local_recovery
     from gateway.session import SessionStore
     from gateway.session_authority import SessionAuthority
-    from hermes_state import SessionDB
+    from persistence_assembly import open_persistence, profile_scope
     from tests.fakes.runtime_owner import begin_runtime_epoch
 
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
@@ -377,13 +381,13 @@ def test_cron_rpc_restore_and_admission_reads_run_off_the_loop(tmp_path, monkeyp
     # The route restore takes the session-store lock; the admission reads can fall back to the writer.
     monkeypatch.setattr(session_local_recovery, '_restore_local_entry',
                         _probe('restore', session_local_recovery._restore_local_entry))
-    monkeypatch.setattr(session_cron, 'get_session_admission', _probe('admission', session_cron.get_session_admission))
+    monkeypatch.setattr(session_cron, '_read_admission', _probe('admission', session_cron._read_admission))
     with jobs.use_cron_store(tmp_path / 'cron'):
         job = jobs.create_job(prompt='original', schedule='every 1h', deliver='telegram:123')
-        db = SessionDB(tmp_path / 'state.db')
+        db = open_persistence(profile_scope(home=tmp_path))
         runner = SimpleNamespace(_draining=False, session_store=SessionStore(tmp_path / 'sessions', GatewayConfig()),
                                  adapters={})
-        authority = SessionAuthority(runner, profile_id=str(tmp_path), instance_id='test', db=db,
+        authority = SessionAuthority(runner, profile_id=str(tmp_path), instance_id='test', persistence=db,
                                      epoch=begin_runtime_epoch(db, instance_id='test'))
         monkeypatch.setattr(authority, '_schedule', lambda ref: None)
         runner.session_authority = authority
@@ -399,6 +403,7 @@ def test_cron_rpc_restore_and_admission_reads_run_off_the_loop(tmp_path, monkeyp
         try:
             loop_thread = asyncio.run(probe())
         finally:
+            runner.session_store.close_all_db_handles()
             db.close()
     assert set(threads) == {'restore', 'admission'}
     assert all(loop_thread not in idents for idents in threads.values()), threads

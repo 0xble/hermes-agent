@@ -12,6 +12,7 @@ from hermes_cli import sessions_cmd
 from hermes_cli.sessions_cmd import _cmd_repair_prompts
 from persistence_assembly import open_persistence, profile_scope
 from tests.fixtures.storage_read import session_row
+from tests.fixtures.storage_holder import raw_holder
 from tests.fixtures.storage_seed import seed_session
 
 HEALTHY = (
@@ -62,31 +63,32 @@ def _apply_json(db, monkeypatch, capsys):
 
 
 def test_unpinned_row_is_unverifiable_and_apply_json_clears_only_verified(db, monkeypatch, capsys):
-    unverifiable = db.create_session("old-unpinned", "telegram", system_prompt=DEGRADED)
-    verified = db.create_session("verified", "telegram", system_prompt=DEGRADED)
-    db.update_session_tool_names(verified, _pin("skills_list", "skill_manage"))
-    healthy = db.create_session("healthy-1", "telegram", system_prompt=HEALTHY)
-    db.update_session_tool_names(healthy, _pin("skills_list", "skill_manage"))
-    malformed = db.create_session("malformed", "telegram", system_prompt=DEGRADED)
-    db._write_sql("UPDATE sessions SET tool_names = ? WHERE id = ?", ("{broken", malformed))
-    before = {sid: db.get_session(sid) for sid in (unverifiable, verified, healthy, malformed)}
-    assert _cmd_repair_prompts(db, _args(json_out=True)) == 0
+    unverifiable = seed_session(db, "old-unpinned", "telegram", system_prompt=DEGRADED)
+    verified = seed_session(db, "verified", "telegram", system_prompt=DEGRADED)
+    db.sessions.update_tool_pin(verified, _pin("skills_list", "skill_manage"))
+    healthy = seed_session(db, "healthy-1", "telegram", system_prompt=HEALTHY)
+    db.sessions.update_tool_pin(healthy, _pin("skills_list", "skill_manage"))
+    malformed = seed_session(db, "malformed", "telegram", system_prompt=DEGRADED)
+    raw_holder(db)._execute_write(lambda conn: conn.execute(
+        "UPDATE sessions SET tool_names = ? WHERE id = ?", ("{broken", malformed)))
+    before = {sid: session_row(db, sid) for sid in (unverifiable, verified, healthy, malformed)}
+    assert _repair_prompts(db, _args(json_out=True)) == 0
     report = json.loads(capsys.readouterr().out)
     assert report["apply"] is False
     assert report["cleared"] == []
     assert [row["id"] for row in report["findings"]] == [verified]
-    assert {sid: db.get_session(sid) for sid in before} == before
+    assert {sid: session_row(db, sid) for sid in before} == before
 
     payload = _apply_json(db, monkeypatch, capsys)
 
     assert payload["apply"] is True
     assert payload["cleared"] == ["verified"]
     assert {row["id"] for row in payload["unverifiable"]} == {"old-unpinned", "malformed"}
-    assert db.get_session(unverifiable)["system_prompt"] == DEGRADED
-    assert not (db.get_session(verified)["system_prompt"] or "")
-    assert db.get_session(verified)["tool_names"]  # the skill_manage pin survives the clear
-    assert db.get_session(healthy)["system_prompt"] == HEALTHY
-    assert db.get_session(malformed) == before[malformed]
+    assert session_row(db, unverifiable)["system_prompt"] == DEGRADED
+    assert not (session_row(db, verified)["system_prompt"] or "")
+    assert session_row(db, verified)["tool_names"]  # the skill_manage pin survives the clear
+    assert session_row(db, healthy)["system_prompt"] == HEALTHY
+    assert session_row(db, malformed) == before[malformed]
 
 
 def test_scan_leaves_reduced_memory_only_zero_skills_rows_and_session_id_overrides(db, monkeypatch, capsys):

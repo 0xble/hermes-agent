@@ -431,13 +431,14 @@ def check_state_db_integrity(
 
 def _state_db_journal_mode(path: Path) -> Optional[str]:
     """On-disk journal mode of ``path`` via one ``PRAGMA journal_mode`` read on a short-lived
-    connection (no lock outlives it); ``None`` when undeterminable.  Never raises."""
+    connection (no lock outlives it); ``None`` when undeterminable or on a backend without the
+    admin capability.  Never raises."""
     try:
-        from hermes_cli.sqlite_safe_read import connect_tracked
-        from hermes_state_wal import _on_disk_journal_mode
+        from persistence.core.admin import AdminUnsupported
+        from persistence_assembly import open_store_admin
 
-        with closing(connect_tracked(str(path), timeout=1.0, tracking_path=path)) as conn:
-            return _on_disk_journal_mode(conn) or None
+        admin = open_store_admin(path)
+        return None if isinstance(admin, AdminUnsupported) else admin.journal_mode()
     except Exception:
         logger.debug("Could not read state.db journal mode", exc_info=True)
         return None

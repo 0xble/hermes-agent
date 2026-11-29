@@ -4,6 +4,8 @@ counters, through the compression and message store functions."""
 from __future__ import annotations
 
 import sqlite3
+
+from hermes_state_incognito import WITHHELD
 from typing import Mapping, Optional, Sequence
 
 from persistence import CompressionPublishRefused, Conflict, MessageId, SessionId
@@ -50,7 +52,7 @@ class SQLiteLineageRepository:
         messages = [_message_dict(message) for message in handoff]
         with refusals(holder, parent_session_id):
             try:
-                publish_compression_child(holder,
+                published = publish_compression_child(holder,
                     parent_session_id=parent_session_id, child_session_id=child.session_id, source=child.source,
                     messages=messages, model=child.model,
                     model_config=dict(child.model_config) if child.model_config is not None else None,
@@ -69,6 +71,8 @@ class SQLiteLineageRepository:
                 if type(exc) is not RuntimeError:
                     raise
                 raise CompressionPublishRefused(parent_session_id, str(exc)) from exc
+        if published is WITHHELD:  # a private session: nothing was published
+            return ()
         return tuple(_stamp(message, {}) for message in messages)
 
     def reopen_orphaned_compression(self, session_id: SessionId) -> bool:

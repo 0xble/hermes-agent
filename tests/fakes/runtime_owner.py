@@ -13,8 +13,19 @@ from hermes_state import _ensure_test_isolation
 from hermes_state_runtime import begin_runtime_epoch as _begin
 
 
+def _handle(db):
+    """*db* itself, or the storage interface handle of an object that carries one (a persistence-backed authority or
+    session store, which has no ``db``)."""
+    if getattr(db, 'scope', None) is None and getattr(db, 'persistence', None) is not None:
+        return db.persistence
+    return db
+
+
 def _home(db):
     """The profile home of *db*: a storage interface handle (its store's folder) or a legacy store object."""
+    db = _handle(db)
+    if db is None:
+        raise TypeError("no store: pass a storage interface handle (a session store's ``persistence``), not its ``_db``")
     scope = getattr(db, 'scope', None)
     if scope is not None:
         from persistence_assembly import store_location
@@ -35,6 +46,7 @@ def _begin_epoch(db, instance_id):
 
 
 def begin_runtime_epoch(db, *, instance_id):
+    db = _handle(db)
     if not os.environ.get('HERMES_TEST_ISOLATION'):
         return _begin_epoch(db, instance_id)
     home = _home(db)
@@ -46,7 +58,7 @@ def begin_runtime_epoch(db, *, instance_id):
 
 async def initialize_session_authority(runner, *, profile_id, instance_id, persistence=None, db=None, register=True,
                                        claim=True):
-    selected = persistence if persistence is not None else db
+    selected = _handle(persistence if persistence is not None else db)
     if selected is None:
         selected = runner.session_store._scoped_persistence()
     home = _home(selected) if os.environ.get('HERMES_TEST_ISOLATION') and selected is not None else None

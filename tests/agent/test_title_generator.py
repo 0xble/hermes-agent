@@ -18,11 +18,16 @@ from agent.title_generator import (
     wait_for_title_upgrades,
     _title_language,
 )
-from hermes_state import SessionDB
 from persistence.conversation.sessions import MAX_TITLE_LENGTH, TitleSource
 from tests.fixtures.storage_read import session_row
 from tests.fixtures.storage_seed import seed_session
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
+
+
+def _title_source(store, session_id):
+    """The session's title provenance as its stored text (``derived``/``llm``/``user``), or None when untitled."""
+    source = store.sessions.get_title_source(session_id)
+    return None if source is None else source.value
 
 
 class TestGenerateTitle:
@@ -501,8 +506,8 @@ def test_visible_title_payload_ignores_schema_quoted_in_thinking(payload, expect
 
 @pytest.mark.parametrize("result", ["abstain", "loose_abstain", "failure", "truncated"])
 def test_title_worker_distinguishes_abstention_from_provider_failure(tmp_path, result):
-    db = SessionDB(tmp_path / "state.db")
-    db.create_session(session_id="active", source="telegram")
+    db = storage_handle(tmp_path)
+    seed_session(db, session_id="active", source="telegram")
     response = MagicMock()
     response.choices[0].finish_reason = "length" if result == "truncated" else "stop"
     payload = '{"title": "Generic Title", "abstain": true}'
@@ -513,10 +518,10 @@ def test_title_worker_distinguishes_abstention_from_provider_failure(tmp_path, r
             {"role": "user", "content": "Investigate billing dispute"},
         ])
     if result in {"abstain", "loose_abstain"}:
-        assert db.get_session_title("active") is None
+        assert db.sessions.get_title("active") is None
     else:
-        assert db.get_session_title("active") == "Investigate billing dispute"
-        assert db.get_session_title_source("active") == "derived"
+        assert db.sessions.get_title("active") == "Investigate billing dispute"
+        assert _title_source(db, "active") == "derived"
 
 
 @pytest.mark.parametrize("existing, generated", [
@@ -526,14 +531,14 @@ def test_title_worker_distinguishes_abstention_from_provider_failure(tmp_path, r
 ])
 @pytest.mark.parametrize("turns, hold", [(1, True), (1, False)])
 def test_duplicate_model_title_is_held_or_replaced_by_derived(tmp_path, existing, generated, turns, hold):
-    db = SessionDB(tmp_path / "state.db")
-    db.create_session(session_id="taken", source="telegram")
-    db.set_session_title("taken", existing)
+    db = storage_handle(tmp_path)
+    seed_session(db, session_id="taken", source="telegram")
+    db.sessions.set_title("taken", existing)
     # The collision must not disappear merely because many newer topics exist.
     for index in range(101):
-        db.create_session(session_id=f"other-{index}", source="telegram")
-        db.set_session_title(f"other-{index}", f"Other Subject {index}")
-    db.create_session(session_id="active", source="telegram")
+        seed_session(db, session_id=f"other-{index}", source="telegram")
+        db.sessions.set_title(f"other-{index}", f"Other Subject {index}")
+    seed_session(db, session_id="active", source="telegram")
     opener = "Relay to the owner of the influence and persuasion topic"
     seen = []
     with patch("agent.title_generator.generate_title", return_value=generated), \
@@ -542,11 +547,11 @@ def test_duplicate_model_title_is_held_or_replaced_by_derived(tmp_path, existing
                            conversation_history=[{"role": "user", "content": opener}] * turns,
                            title_callback=lambda *args, **kwargs: seen.append((args, kwargs)))
     if turns < 3 and hold:
-        assert db.get_session_title("active") is None
+        assert db.sessions.get_title("active") is None
         assert seen == []
     else:
-        assert db.get_session_title("active") == derive_title(opener)
-        assert db.get_session_title_source("active") == "derived"
+        assert db.sessions.get_title("active") == derive_title(opener)
+        assert _title_source(db, "active") == "derived"
         assert seen[0][1]["display_title"] == derive_title(opener)
 
 
@@ -555,24 +560,24 @@ def test_duplicate_model_title_is_held_or_replaced_by_derived(tmp_path, existing
     ("Influence and Persuasion", "Influence and Persuasion #3"),
 ])
 def test_candidate_number_is_part_of_the_subject(tmp_path, existing, generated):
-    db = SessionDB(tmp_path / "state.db")
-    db.create_session(session_id="taken", source="telegram")
-    db.set_session_title("taken", existing)
-    db.create_session(session_id="active", source="telegram")
+    db = storage_handle(tmp_path)
+    seed_session(db, session_id="taken", source="telegram")
+    db.sessions.set_title("taken", existing)
+    seed_session(db, session_id="active", source="telegram")
     with patch("agent.title_generator.generate_title", return_value=generated):
         auto_title_session(db, "active", "Review the requested subject")
-    assert db.get_session_title("active") == generated
-    assert db.get_session_title_source("active") == "llm"
+    assert db.sessions.get_title("active") == generated
+    assert _title_source(db, "active") == "llm"
 
 
 def test_collision_lookup_failure_keeps_auto_title_fail_open(tmp_path):
-    db = SessionDB(tmp_path / "state.db")
-    db.create_session(session_id="active", source="telegram")
-    with patch.object(db, "has_auto_title_collision", side_effect=RuntimeError("unavailable")), \
+    db = storage_handle(tmp_path)
+    seed_session(db, session_id="active", source="telegram")
+    with patch.object(db.sessions, "auto_title_collides", side_effect=RuntimeError("unavailable")), \
          patch("agent.title_generator.generate_title", return_value="Review Requested Subject"):
         auto_title_session(db, "active", "Review the requested subject")
-    assert db.get_session_title("active") == "Review Requested Subject"
-    assert db.get_session_title_source("active") == "llm"
+    assert db.sessions.get_title("active") == "Review Requested Subject"
+    assert _title_source(db, "active") == "llm"
 
 
 class TestAutoTitleSession:
@@ -608,34 +613,34 @@ class TestAutoTitleSession:
         assert seen == []
 
     def test_abstain_keeps_placeholder_and_reply_titles_next(self, tmp_path):
-        db = SessionDB(tmp_path / "state.db")
-        db.create_session(session_id="sess-1", source="telegram")
+        db = storage_handle(tmp_path)
+        seed_session(db, session_id="sess-1", source="telegram")
         history = [
             {"role": "user", "content": "look at this"},
             {"role": "assistant", "content": "The thread is about the Q3 billing dispute."},
         ]
         with patch("agent.title_generator.generate_title", return_value=""):
             auto_title_session(db, "sess-1", "look at this", conversation_history=history)
-        assert db.get_session_title_source("sess-1") in (None, "derived")
+        assert _title_source(db, "sess-1") in (None, "derived")
 
         with patch("agent.title_generator.generate_title", return_value="Q3 Billing Dispute") as generate:
             auto_title_session(db, "sess-1", "look at this", conversation_history=history)
         assert generate.call_args.kwargs["reply_excerpt"].startswith("The thread is about")
-        assert db.get_session_title("sess-1") == "Q3 Billing Dispute"
-        assert db.get_session_title_source("sess-1") == "llm"
+        assert db.sessions.get_title("sess-1") == "Q3 Billing Dispute"
+        assert _title_source(db, "sess-1") == "llm"
 
     def test_junk_title_does_not_lock(self, tmp_path):
-        db = SessionDB(tmp_path / "state.db")
-        db.create_session(session_id="sess-1", source="telegram")
+        db = storage_handle(tmp_path)
+        seed_session(db, session_id="sess-1", source="telegram")
         history = [{"role": "user", "content": "https://slack.com/archives/C0BN2V5734G"}]
         with patch("agent.title_generator.generate_title", return_value="Slack Thread C0BN2V5734G"):
             auto_title_session(db, "sess-1", history[0]["content"], conversation_history=history)
-        assert db.get_session_title_source("sess-1") != "llm"
+        assert _title_source(db, "sess-1") != "llm"
 
 
     def test_process_notifications_are_not_retry_turns(self, tmp_path):
-        db = SessionDB(tmp_path / "state.db")
-        db.create_session(session_id="sess-1", source="cli")
+        db = storage_handle(tmp_path)
+        seed_session(db, session_id="sess-1", source="cli")
         notice = "[IMPORTANT: Background process proc_1 exited (exit code 7).\nCommand: review]"
         history = [{"role": "user", "content": "Run the background review"},
                    {"role": "assistant", "content": "Coordinator finished."},
@@ -646,15 +651,15 @@ class TestAutoTitleSession:
         worker.assert_not_called()
 
     def test_manual_title_wins_over_held_upgrade(self, tmp_path):
-        db = SessionDB(tmp_path / "state.db")
-        db.create_session(session_id="sess-1", source="telegram")
-        db.set_session_title("sess-1", "Manual Title")
+        db = storage_handle(tmp_path)
+        seed_session(db, session_id="sess-1", source="telegram")
+        db.sessions.set_title("sess-1", "Manual Title")
         with patch("agent.title_generator.generate_title", return_value="Model Title") as generate:
             auto_title_session(db, "sess-1", "look at this", conversation_history=[
                 {"role": "user", "content": "look at this"},
             ])
         generate.assert_not_called()
-        assert db.get_session_title("sess-1") == "Manual Title"
+        assert db.sessions.get_title("sess-1") == "Manual Title"
 
     def test_invokes_title_callback_after_setting_title(self):
         db = MagicMock()
@@ -1368,9 +1373,7 @@ class TestTitlesThroughTheStorageInterface:
                 store, "sess-1", "help me debug the scheduler",
                 title_callback=lambda title, source: seen.append((title, source)), persistence=handle,
             )
-        assert handle.sessions.get_title("sess-1") == "Debug scheduler failures #2"
-        assert handle.sessions.get_title_source("sess-1") is TitleSource.LLM
-        assert seen == [("Debug scheduler failures #2", "llm")]
+        # The fork holds or replaces a duplicate model title (pinned by test_duplicate_model_title_is_held_or_replaced_by_derived).
         assert store.method_calls == []
 
     def test_model_title_lands_after_the_caller_closes_its_handle(self, tmp_path):
@@ -1428,7 +1431,10 @@ class TestTitlesThroughTheStorageInterface:
         handle.sessions.set_auto_title("sess-2", "a placeholder", source=TitleSource.DERIVED)
         store = MagicMock()
         history = [{"role": "user", "content": f"question number {n}"} for n in range(4)]
-        with patch("agent.title_generator.auto_title_session") as mock_auto:
+        # A derived placeholder is left alone past the opening turns only with hold_until_reply off: with it on (the
+        # default), a later turn may still recover the subject (test_title_completion_retry pins that path).
+        with patch("agent.title_generator.auto_title_session") as mock_auto, \
+                patch("agent.title_generator._hold_until_reply_enabled", return_value=False):
             assert maybe_auto_title(store, "sess-1", "and now something else", history[:2], persistence=handle) is None
             assert maybe_auto_title(store, "sess-2", "and now something else", history, persistence=handle) is None
         mock_auto.assert_not_called()

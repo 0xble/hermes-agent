@@ -18,6 +18,7 @@ from persistence.authority.coordination import (
     OBLIGATION_STALE_AFTER_SECONDS,
     ClaimedObligation,
     FailedObligationRow,
+    ObligationResume,
     OwnerStamp,
     RecordedOwner,
     RetryCandidate,
@@ -51,7 +52,7 @@ def _claimed_row(row: dict[str, Any], profile: str, *, needs_marker: bool, runti
         obligation_id=row["obligation_id"], session_key=row["session_key"], platform=row["platform"], chat_id=row["chat_id"],
         thread_id=row["thread_id"], content=row["content"], profile=profile, attempts=row["attempts"] + 1,
         needs_marker=needs_marker, marker=marker if needs_marker and marker else None, runtime_recovery=runtime,
-        last_error=last_error or None)
+        last_error=last_error or None, resume=row["resume"])
 
 
 class ObligationLedger:
@@ -63,14 +64,14 @@ class ObligationLedger:
     def _obligations(self) -> dict[str, dict[str, Any]]:
         return self._table("delivery_obligations")
 
-    def record_delivery_obligation(self, *, obligation_id: str, session_key: str, platform: str, chat_id: str, thread_id: Optional[str], content: str, adapter_profile: Optional[str] = None, owner: OwnerStamp) -> None:
+    def record_delivery_obligation(self, *, obligation_id: str, session_key: str, platform: str, chat_id: str, thread_id: Optional[str], content: str, adapter_profile: Optional[str] = None, owner: OwnerStamp, resume: ObligationResume = ObligationResume()) -> None:
         now = time.time()
         rows = self._obligations()
         rows[obligation_id] = {
             "obligation_id": obligation_id, "session_key": session_key, "platform": platform, "chat_id": str(chat_id),
             "thread_id": str(thread_id) if thread_id else None, "content": content, "state": "pending", "attempts": 0,
             "created_at": now, "updated_at": now, "owner_pid": owner.pid, "owner_started_at": owner.started_at,
-            "last_error": None, "adapter_profile": _profile(adapter_profile)}
+            "last_error": None, "adapter_profile": _profile(adapter_profile), "resume": resume}
         for key in [key for key, row in rows.items() if row["state"] in ("delivered", "abandoned") and row["updated_at"] < now - OBLIGATION_RETENTION_SECONDS]:
             del rows[key]
         if len(rows) > OBLIGATION_MAX_ROWS:
@@ -78,16 +79,17 @@ class ObligationLedger:
             for row in ordered[:len(rows) - OBLIGATION_MAX_ROWS]:
                 del rows[row["obligation_id"]]
 
-    def record_crash_left_reply(self, *, obligation_id: str, session_key: str, platform: str, chat_id: str, thread_id: Optional[str], content: str, since: float, adapter_profile: Optional[str] = None) -> None:
+    def record_crash_left_reply(self, *, obligation_id: str, session_key: str, platform: str, chat_id: str, thread_id: Optional[str], content: str, since: float, adapter_profile: Optional[str] = None, resume: ObligationResume = ObligationResume(), part: bool = False, boundary: bool = False) -> None:
         now = time.time()
         rows = self._obligations()
-        if obligation_id in rows or any(row["session_key"] == session_key and row["content"] == content and row["created_at"] >= since for row in rows.values()):
+        if obligation_id in rows or (not part and any(row["session_key"] == session_key and row["content"] == content and row["created_at"] >= since for row in rows.values())):
             return
         rows[obligation_id] = {
             "obligation_id": obligation_id, "session_key": session_key, "platform": platform, "chat_id": str(chat_id),
-            "thread_id": str(thread_id) if thread_id else None, "content": content, "state": "attempting", "attempts": 0,
+            "thread_id": str(thread_id) if thread_id else None, "content": content,
+            "state": "pending" if boundary else "attempting", "attempts": 0,
             "created_at": now, "updated_at": now, "owner_pid": None, "owner_started_at": None,
-            "last_error": None, "adapter_profile": _profile(adapter_profile)}
+            "last_error": None, "adapter_profile": _profile(adapter_profile), "resume": resume}
 
     def _update_state(self, obligation_id: str, state: str, error: str = "") -> None:
         row = self._obligations().get(obligation_id)
@@ -97,8 +99,11 @@ class ObligationLedger:
     def mark_obligation_attempting(self, *, obligation_id: str) -> None:
         self._update_state(obligation_id, "attempting")
 
-    def mark_obligation_delivered(self, *, obligation_id: str) -> None:
-        self._update_state(obligation_id, "delivered")
+    def mark_obligation_delivered(self, *, obligation_id: str, error: str = '') -> None:
+        self._update_state(obligation_id, "delivered", error)
+
+    def mark_obligation_abandoned(self, *, obligation_id: str, error: str = '') -> None:
+        self._update_state(obligation_id, "abandoned", error)
 
     def mark_obligation_failed(self, *, obligation_id: str, error: str = '') -> None:
         self._update_state(obligation_id, "failed", error)
@@ -115,7 +120,9 @@ class ObligationLedger:
     def sweep_recoverable_obligations(self, *, now: Optional[float] = None, deliverable_platforms: Optional[frozenset[str]] = None, deliverable_targets: Optional[frozenset[tuple[str, str]]] = None, owner: OwnerStamp, dead_owners: frozenset[RecordedOwner]) -> tuple[ClaimedObligation, ...]:
         now = now if now is not None else time.time()
         claimed: list[ClaimedObligation] = []
-        for row in [row for row in self._obligations().values() if row["state"] in ("pending", "attempting", "failed")]:
+        # Rows are kept in insertion order and ``created_at`` never moves, so this is the recorded order.
+        for row in sorted((row for row in self._obligations().values() if row["state"] in ("pending", "attempting", "failed")),
+                          key=lambda row: row["created_at"]):
             if RecordedOwner(row["owner_pid"], row["owner_started_at"]) not in dead_owners:
                 continue
             if _exhausted(row, now):
@@ -136,30 +143,57 @@ class ObligationLedger:
             row.update(owner_pid=owner.pid, owner_started_at=owner.started_at, adapter_profile=profile)
             return ClaimedObligation(
                 obligation_id=row["obligation_id"], session_key=row["session_key"], platform=row["platform"], chat_id=row["chat_id"],
-                thread_id=row["thread_id"], content=row["content"], profile=profile, attempts=row["attempts"], adopted=True,
-                not_before=flood_not_before(row["updated_at"], row["last_error"]))
+                thread_id=row["thread_id"], content=row["content"], profile=profile, attempts=row["attempts"],
+                last_error=row["last_error"] or None, adopted=True,
+                not_before=flood_not_before(row["updated_at"], row["last_error"]), resume=row["resume"])
         claimed = _claimed_row(row, profile, needs_marker=row["state"] != "pending" or row["attempts"] > 0, flood=flood_row)
         row.update(owner_pid=owner.pid, owner_started_at=owner.started_at, attempts=row["attempts"] + 1, updated_at=now,
                    adapter_profile=profile, state="attempting", last_error=None if flood_row else row["last_error"])
         return claimed
 
-    def sweep_failed_obligations_for_runtime(self, platform: str, *, now: Optional[float] = None, profile: Optional[str] = None, owner: OwnerStamp, due: Sequence[RetryDue]) -> tuple[ClaimedObligation, ...]:
+    def sweep_failed_obligations_for_runtime(self, platform: str, *, now: Optional[float] = None, profile: Optional[str] = None, owner: OwnerStamp, due: Sequence[RetryDue], abandon: Sequence[RetryCandidate] = (), hold_attempting_seconds: Optional[float] = None) -> tuple[ClaimedObligation, ...]:
         now = now if now is not None else time.time()
         if owner.started_at is None:
             return ()
         expected_profile = "default" if not profile or profile == "default" else str(profile)
         rows = self._obligations()
-        claimed: list[ClaimedObligation] = []
-        for item in due:
+
+        def mine(row: Optional[dict[str, Any]]) -> bool:
+            return bool(row is not None and row["platform"] == platform and row["adapter_profile"] == expected_profile and _stamped(row, owner))
+
+        def unchanged(row: dict[str, Any], item: RetryCandidate | RetryDue) -> bool:
+            return bool(row["state"] == "failed" and (row["updated_at"], row["last_error"], row["attempts"]) == (item.updated_at, item.last_error, item.attempts))
+
+        for item in abandon:
             row = rows.get(item.obligation_id)
-            if (row is None or row["state"] != "failed" or row["platform"] != platform or row["adapter_profile"] != expected_profile
-                    or not _stamped(row, owner) or row["updated_at"] != item.updated_at or row["last_error"] != item.last_error
-                    or row["attempts"] != item.attempts):
+            if row is not None and mine(row) and unchanged(row, item):
+                row.update(state="abandoned", updated_at=now)
+        due_by_id = {item.obligation_id: item for item in due}
+        if hold_attempting_seconds is None:
+            walk = [(rows.get(item.obligation_id), item) for item in due]
+        else:
+            walk = [(row, due_by_id.get(row["obligation_id"])) for row in sorted(rows.values(), key=lambda row: row["created_at"])]
+        claimed: list[ClaimedObligation] = []
+        held: set[tuple[Any, Any]] = set()
+        for row, item in walk:
+            if row is None or not mine(row):
+                continue
+            chat = (row["chat_id"], row["thread_id"])
+            if chat in held:
+                continue
+            if row["state"] != "failed":
+                if (hold_attempting_seconds is not None and row["state"] == "attempting"
+                        and now - (row["updated_at"] or 0) < hold_attempting_seconds):
+                    held.add(chat)
+                continue
+            if item is None or not unchanged(row, item):
                 continue
             if _exhausted(row, now):
                 row.update(state="abandoned", updated_at=now)
                 continue
             if now < item.not_before:
+                if hold_attempting_seconds is not None:
+                    held.add(chat)
                 continue
             last_error = row["last_error"]
             claimed.append(_claimed_row(row, row["adapter_profile"], needs_marker=True, runtime=True, flood=is_flood_error(last_error), last_error=last_error))
@@ -174,6 +208,9 @@ class ObligationLedger:
         return tuple(FailedObligationRow(platform=row["platform"], adapter_profile=row["adapter_profile"], updated_at=row["updated_at"],
                                          last_error=row["last_error"], attempts=row["attempts"], created_at=row["created_at"])
                      for row in self._obligations().values() if row["state"] == "failed" and _stamped(row, owner))
+
+    def list_obligation_contents_since(self, *, session_key: str, since: float) -> tuple[str, ...]:
+        return tuple(row["content"] for row in self._obligations().values() if row["session_key"] == session_key and row["created_at"] >= since)
 
     def list_obligation_owners(self) -> frozenset[RecordedOwner]:
         return frozenset(RecordedOwner(row["owner_pid"], row["owner_started_at"]) for row in self._obligations().values()

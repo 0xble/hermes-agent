@@ -13,14 +13,28 @@ from gateway.run import GatewayRunner
 from gateway.session import SessionSource, SessionStore
 from gateway.session_results import execution_result, prepare_result
 from hermes_cli.checkins import CheckinConfig, CheckinManager, outstanding_work
+from persistence.conversation.messages import NewMessage
+from persistence_assembly import open_persistence, profile_scope
+
+
+def _pinned_store(tmp_path):
+    """A gateway session store pinned to the profile's storage interface handle on *tmp_path*."""
+    store = SessionStore(tmp_path / "sessions", GatewayConfig())
+    db = open_persistence(profile_scope(home=tmp_path))
+    store._db = db
+    return store, db
+
+
+def _rows(db, session_id):
+    """The session's active transcript rows as row dicts."""
+    return [row.as_wire_row() for row in db.messages.read_transcript(session_id)]
 
 
 @pytest.fixture
 def supervisor_turn(tmp_path, monkeypatch, request):
-    store = SessionStore(tmp_path / "sessions", GatewayConfig())
+    store, db = _pinned_store(tmp_path)
     source = SessionSource(platform=getattr(request, "param", Platform.TELEGRAM), chat_id="42", user_id="7", thread_id="3")
     entry = store.get_or_create_session(source)
-    db = store._db_for_session_id(entry.session_id)
     work = [{"kind": "delegation", "id": "last-child", "name": "tests", "status": "running"}]
     monkeypatch.setattr(run_checkins, "outstanding_work", lambda *_: list(work))
     monkeypatch.setattr(CheckinConfig, "load", classmethod(lambda cls: CheckinConfig()))
@@ -30,8 +44,7 @@ def supervisor_turn(tmp_path, monkeypatch, request):
     manager = CheckinManager(db, entry.session_id, CheckinConfig())
     manager.reconcile(work, now=100)
     monkeypatch.setattr("gateway.session_authorities.active_authority", lambda _: SimpleNamespace(
-        db=db, logical_owner=lambda sid: sid))
-    monkeypatch.setattr("hermes_state_runtime.list_session_admissions", lambda *a, **k: [])
+        persistence=db, logical_owner=lambda sid: sid))
     monkeypatch.setattr("gateway.run_heartbeat_acceptance.heartbeat_owner_is_current", lambda *_: True)
     monkeypatch.setattr("gateway.run._load_gateway_config", dict)
     monkeypatch.setattr("gateway.run._resolve_gateway_model", lambda: "test-model")
@@ -65,7 +78,7 @@ def supervisor_turn(tmp_path, monkeypatch, request):
     runner._should_send_voice_reply = lambda *a, **k: False
     runner._clear_session_env = lambda _: None
     f = SimpleNamespace(store=store, source=source, entry=entry, db=db, work=work,
-                        manager=manager, runner=runner, clock=clock)
+                        manager=manager, runner=runner, clock=clock, home=tmp_path)
     yield f
     f.db.close()
 
@@ -111,7 +124,7 @@ async def test_supervisor_normalized_outcome_closes_and_persists_turn(supervisor
         saved = captured["result"]
         hooks = [args.args[1]["response"] for args in runner.hooks.emit.await_args_list
                  if args.args[0] == "agent:end"]
-        rows = [row for row in db.get_messages(entry.session_id) if row["role"] != "session_meta"]
+        rows = [row for row in _rows(db, entry.session_id) if row["role"] != "session_meta"]
         assert [row["role"] for row in rows] == ["user", "assistant"]
         assert event._agent_turn_succeeded is (not outcome.startswith("failed"))
         if event._agent_turn_succeeded:
@@ -156,7 +169,6 @@ async def test_quiet_peer_inspections_retain_work_and_bound_attempts_after_reloa
     """Drive the real gateway handler, peer registry, cadence and durable result boundary."""
     from gateway.session_context import scoped_current_session_id
     from hermes_cli import goals
-    from hermes_state import SessionDB
 
     f = supervisor_turn
     monkeypatch.setattr(goals, "_get_session_db", lambda: f.db)
@@ -168,7 +180,7 @@ async def test_quiet_peer_inspections_retain_work_and_bound_attempts_after_reloa
     with scoped_current_session_id(f.entry.session_id):
         assert goal.wait_on_peer("hermes:default/maintenance", "cutover", "cutover at a known future window",
                                  expected_instance=goal.state.created_at)["ok"]
-    original_goal = f.db.get_meta("goal:" + f.entry.session_id)
+    original_goal = f.db.state_meta.get("goal:" + f.entry.session_id)
     f.manager.reconcile([], now=100)
     before = f.manager.reconcile(outstanding_work(f.db, f.entry.session_id), now=100)
     captured, calls = {}, []
@@ -186,7 +198,7 @@ async def test_quiet_peer_inspections_retain_work_and_bound_attempts_after_reloa
     f.runner._restored_source = lambda entry: entry.origin
     f.runner._async_profile_scope_for_source = lambda _: nullcontext()
     f.runner._is_session_running = lambda _: False
-    authority = SimpleNamespace(db=f.db, logical_owner=lambda sid: sid, admit_automation=AsyncMock())
+    authority = SimpleNamespace(persistence=f.db, logical_owner=lambda sid: sid, admit_automation=AsyncMock())
     monkeypatch.setattr("gateway.session_authorities.active_authority", lambda _: authority)
     token = execution_result.set(captured)
     try:
@@ -204,16 +216,15 @@ async def test_quiet_peer_inspections_retain_work_and_bound_attempts_after_reloa
             assert outcome == "completed" and durable["result"]["final_response"] == ""
             assert durable["result"]["intentional_silence"] is True
             await run_checkins.record_local_settlement(f.runner, f.source, {"outcome": outcome}, response, captured)
-            assert f.db.get_meta("goal:" + f.entry.session_id) == original_goal
+            assert f.db.state_meta.get("goal:" + f.entry.session_id) == original_goal
             state = f.manager.state
             assert state.last_visible_at == before.last_visible_at and state.due_at == before.due_at
             assert state.next_attempt_at == now + 1800 and state.fired
             assert not await run_checkins.prepare_checkin(f.runner, event, f.entry, start=True)
             # Reopen persistence and discard runner watches, as after a restart.
-            path = f.db.db_path
             f.db.close()
-            f.db = SessionDB(db_path=path)
-            authority.db = f.db
+            f.db = open_persistence(profile_scope(home=f.home))
+            authority.persistence = f.db
             f.store._db = f.db
             f.manager = CheckinManager(f.db, f.entry.session_id, CheckinConfig())
             f.runner._checkin_watch, f.runner._checkin_seen = {}, set()
@@ -226,7 +237,7 @@ async def test_quiet_peer_inspections_retain_work_and_bound_attempts_after_reloa
         hooks = [call.args[1]["response"] for call in f.runner.hooks.emit.await_args_list
                  if call.args[0] == "agent:end"]
         assert hooks == ["", ""]
-        rows = [row for row in f.db.get_messages(f.entry.session_id) if row["role"] != "session_meta"]
+        rows = [row for row in _rows(f.db, f.entry.session_id) if row["role"] != "session_meta"]
         assert [row["role"] for row in rows] == ["user", "assistant", "user", "assistant"]
         assert [row["content"] for row in rows if row["role"] == "assistant"] == [marker, marker]
     finally:
@@ -243,12 +254,12 @@ async def test_supervisor_status_replaces_the_agent_persisted_failed_boundary(tm
     from agent.conversation_loop import _close_durable_failed_turn
     from agent.turn_failure_copy import FAILED_TURN_NOTICE
     from run_agent import AIAgent
-    store = SessionStore(tmp_path / "sessions", GatewayConfig())
+    store, db = _pinned_store(tmp_path)
     source = SessionSource(platform=Platform.TELEGRAM, chat_id="42", user_id="7", thread_id="3")
     entry = store.get_or_create_session(source)
-    db = store._db_for_session_id(entry.session_id)
-    db.append_message(entry.session_id, "user", "earlier request")
-    db.append_message(entry.session_id, "assistant", FAILED_TURN_NOTICE, display_kind="failed_turn")
+    db.messages.append(entry.session_id, NewMessage(role="user", content="earlier request"))
+    db.messages.append(entry.session_id, NewMessage(role="assistant", content=FAILED_TURN_NOTICE,
+                                                    display_kind="failed_turn"))
     work = [{"kind": "delegation", "id": "last-child", "name": "tests", "status": "running"}]
     monkeypatch.setattr(run_checkins, "outstanding_work", lambda *_: list(work))
     monkeypatch.setattr(CheckinConfig, "load", classmethod(lambda cls: CheckinConfig()))
@@ -256,8 +267,7 @@ async def test_supervisor_status_replaces_the_agent_persisted_failed_boundary(tm
     manager = CheckinManager(db, entry.session_id, CheckinConfig())
     manager.reconcile(work, now=100)
     monkeypatch.setattr("gateway.session_authorities.active_authority", lambda _: SimpleNamespace(
-        db=db, logical_owner=lambda sid: sid))
-    monkeypatch.setattr("hermes_state_runtime.list_session_admissions", lambda *a, **k: [])
+        persistence=db, logical_owner=lambda sid: sid))
     monkeypatch.setattr("gateway.run_heartbeat_acceptance.heartbeat_owner_is_current", lambda *_: True)
     monkeypatch.setattr("gateway.run._load_gateway_config", dict)
     monkeypatch.setattr("gateway.run._resolve_gateway_model", lambda: "test-model")
@@ -298,7 +308,7 @@ async def test_supervisor_status_replaces_the_agent_persisted_failed_boundary(tm
     captured = {}
 
     def agent_turn(message):
-        agent = AIAgent(session_db=db, session_id=entry.session_id, model="test-model", provider="openai-compat",
+        agent = AIAgent(session_db=db, persistence=db, session_id=entry.session_id, model="test-model", provider="openai-compat",
                         api_key="test", base_url="http://127.0.0.1:1/v1", quiet_mode=True,
                         skip_context_files=True, skip_memory=True)
         # The agent starts from the durable history it was handed (already persisted, so the flush
@@ -324,7 +334,7 @@ async def test_supervisor_status_replaces_the_agent_persisted_failed_boundary(tm
         saved = captured["result"]
         hooks = [args.args[1]["response"] for args in runner.hooks.emit.await_args_list
                  if args.args[0] == "agent:end"]
-        rows = [row for row in db.get_messages(entry.session_id) if row["role"] != "session_meta"]
+        rows = [row for row in _rows(db, entry.session_id) if row["role"] != "session_meta"]
         assert "Still outstanding: tests" in response
         assert hooks == [response]
         assert saved["final_response"] == response

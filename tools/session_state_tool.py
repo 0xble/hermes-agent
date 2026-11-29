@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import re
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
 from gateway.session_context import bound_session_env, get_session_env
 from hermes_constants import get_hermes_home, get_process_hermes_home, profile_name_for_home
-from hermes_state import SessionDB
 from tools.registry import registry, tool_error
 
 _MAX_ROWS = 50
@@ -101,24 +102,53 @@ def _bounded(value: Any) -> Any:
     return {"ok": False, "error": "result exceeds fixed byte cap", "truncated": True}
 
 
-def _table_columns(db: SessionDB) -> set[str]:
+class _StateReader:
+    """One read-only store handle: the storage interface's repositories, plus the SQLite holder's raw reads for the
+    schema probes and the delivery ledger's optional columns, which no interface verb exposes. The reader never
+    creates, migrates or repairs the store."""
+
+    def __init__(self, reader: Any) -> None:
+        self._reader = reader
+
+    def _holder(self) -> Any:
+        return self._reader._bound_store().holder()
+
+    def read_all(self, sql: str, params: Any = ()) -> list[Any]:
+        return self._holder()._read_all(sql, params)
+
+    def get_session(self, session_id: str) -> dict[str, Any] | None:
+        """The stored row as read (only the columns this store has), or None."""
+        from persistence.sqlite.conversation._store.sessions import get_session
+        return get_session(self._holder(), session_id)
+
+    def store_owner(self) -> str:
+        """The profile owning this store, from where it lives."""
+        return self._reader.sessions.store_owner() or "default"
+
+    def topic_binding(self, *, chat_id: str, thread_id: str, profile_name: str) -> dict[str, Any] | None:
+        binding = self._reader.routing.get_topic_binding(chat_id=chat_id, thread_id=thread_id,
+                                                         profile_name=profile_name)
+        return dataclasses.asdict(binding) if binding is not None else None
+
+
+def _table_columns(db: _StateReader) -> set[str]:
     """Read the delivery table shape without invoking any schema repair."""
-    rows = db._read_all("PRAGMA table_info(delivery_obligations)", ())
+    rows = db.read_all("PRAGMA table_info(delivery_obligations)", ())
     return {str(row[1]) for row in rows}
 
 
-def _session_for_profile(db: SessionDB, session_id: str, profile: str) -> dict[str, Any] | None:
+def _session_for_profile(db: _StateReader, session_id: str, profile: str) -> dict[str, Any] | None:
     row = db.get_session(session_id)
     if not row:
         return None
     row_profile = str(row.get("profile_name") or "").strip()
     if not row_profile:
         # Legacy rows belong to their store, not the caller's bound profile.
-        row_profile = profile_name_for_home(Path(db.db_path).parent) or "default"
+        row_profile = db.store_owner()
     return row if row_profile == profile else None
 
 
-def _inspect_session(db: SessionDB, session_id: str, profile: str) -> dict[str, Any]:
+def _inspect_session(db: _StateReader, session_id: str, profile: str) -> dict[str, Any]:
     row = _session_for_profile(db, session_id, profile)
     if not row:
         return _empty("inspect_session", "session_not_found")
@@ -134,14 +164,14 @@ def _inspect_session(db: SessionDB, session_id: str, profile: str) -> dict[str, 
     return {"ok": True, "action": "inspect_session", "found": True, "session": session}
 
 
-def _inspect_session_action(db: SessionDB, args: dict[str, Any], profile: str) -> dict[str, Any]:
+def _inspect_session_action(db: _StateReader, args: dict[str, Any], profile: str) -> dict[str, Any]:
     session_id = _selector(args.get("session_id"))
     if not session_id:
         raise ValueError("session_id is required for inspect_session")
     return _inspect_session(db, session_id, profile)
 
 
-def _delivery_selector(db: SessionDB, args: dict[str, Any], profile: str) -> tuple[str, str] | None:
+def _delivery_selector(db: _StateReader, args: dict[str, Any], profile: str) -> tuple[str, str] | None:
     selectors = [
         ("obligation_id", _selector(args.get("obligation_id"))),
         ("session_key", _selector(args.get("session_key"))),
@@ -165,7 +195,7 @@ def _delivery_selector(db: SessionDB, args: dict[str, Any], profile: str) -> tup
 
 
 def _inspect_delivery(
-    profile_db: SessionDB, delivery_db: SessionDB, args: dict[str, Any], profile: str
+    profile_db: _StateReader, delivery_db: _StateReader, args: dict[str, Any], profile: str
 ) -> dict[str, Any]:
     """Resolve session selectors in the served profile, then read the process-home ledger."""
     columns = _table_columns(delivery_db)
@@ -191,7 +221,7 @@ def _inspect_delivery(
     # The ledger's legacy NULL owner is the default adapter, as is a blank stamp.
     profile_clause = " AND COALESCE(NULLIF(TRIM(adapter_profile), ''), 'default') = ?"
     params: list[Any] = [selector_value, profile, _MAX_ROWS]
-    rows = delivery_db._read_all(
+    rows = delivery_db.read_all(
         "SELECT " + ", ".join(selected) + " FROM delivery_obligations WHERE " + selector_name + " = ?"
         + profile_clause + " ORDER BY updated_at DESC, obligation_id DESC LIMIT ?",
         params,
@@ -206,7 +236,7 @@ def _inspect_delivery(
     return {"ok": True, "action": "inspect_delivery", "found": True, "rows": safe_rows}
 
 
-def _resolve_topic(db: SessionDB, args: dict[str, Any], profile: str) -> dict[str, Any]:
+def _resolve_topic(db: _StateReader, args: dict[str, Any], profile: str) -> dict[str, Any]:
     topic_columns = _table_columns_for_topic(db)
     if not topic_columns:
         return _empty("resolve_topic", "optional_table_absent")
@@ -216,7 +246,7 @@ def _resolve_topic(db: SessionDB, args: dict[str, Any], profile: str) -> dict[st
     thread_id = _selector(args.get("thread_id") or get_session_env("HERMES_SESSION_THREAD_ID"))
     if not chat_id or not thread_id:
         raise ValueError("chat_id and thread_id are required for resolve_topic")
-    binding = db.get_telegram_topic_binding(chat_id=chat_id, thread_id=thread_id, profile_name=profile)
+    binding = db.topic_binding(chat_id=chat_id, thread_id=thread_id, profile_name=profile)
     if not binding:
         return _empty("resolve_topic", "topic_not_found")
     fields = ("profile_name", "chat_id", "thread_id", "session_key", "session_id", "managed_mode", "linked_at", "updated_at")
@@ -228,9 +258,9 @@ def _resolve_topic(db: SessionDB, args: dict[str, Any], profile: str) -> dict[st
     }
 
 
-def _table_columns_for_topic(db: SessionDB) -> set[str]:
+def _table_columns_for_topic(db: _StateReader) -> set[str]:
     """Probe topic bindings without calling their migration-on-read compatibility path."""
-    rows = db._read_all("PRAGMA table_info(telegram_dm_topic_bindings)", ())
+    rows = db.read_all("PRAGMA table_info(telegram_dm_topic_bindings)", ())
     return {str(row[1]) for row in rows}
 
 
@@ -262,31 +292,27 @@ def session_state_tool(args: dict, *, profile: str | None = None, **_kwargs: Any
     delivery_path = _delivery_db_path() if action == "inspect_delivery" else profile_path
     if not delivery_path.is_file():
         return json.dumps(_empty(action), separators=(",", ":"))
-    opened: list[SessionDB] = []
+    from persistence_assembly import open_persistence_reader
+
     try:
-        delivery_db = SessionDB(db_path=delivery_path, read_only=True)
-        opened.append(delivery_db)
-        if action != "inspect_delivery":
-            result = _ACTION_HANDLERS[action](delivery_db, args, profile)
-        elif profile_path.resolve() == delivery_path.resolve():
-            result = _inspect_delivery(delivery_db, delivery_db, args, profile)
-        elif str(args.get("session_id") or "").strip() and not profile_path.is_file():
-            result = _empty(action, "session_not_found")
-        else:
-            profile_db = delivery_db
-            if str(args.get("session_id") or "").strip():
-                profile_db = SessionDB(db_path=profile_path, read_only=True)
-                opened.append(profile_db)
-            result = _inspect_delivery(profile_db, delivery_db, args, profile)
-        return json.dumps(_bounded(result), ensure_ascii=False, separators=(",", ":"))
+        with ExitStack() as opened:
+            delivery_db = _StateReader(opened.enter_context(open_persistence_reader(delivery_path)))
+            if action != "inspect_delivery":
+                result = _ACTION_HANDLERS[action](delivery_db, args, profile)
+            elif profile_path.resolve() == delivery_path.resolve():
+                result = _inspect_delivery(delivery_db, delivery_db, args, profile)
+            elif str(args.get("session_id") or "").strip() and not profile_path.is_file():
+                result = _empty(action, "session_not_found")
+            else:
+                profile_db = delivery_db
+                if str(args.get("session_id") or "").strip():
+                    profile_db = _StateReader(opened.enter_context(open_persistence_reader(profile_path)))
+                result = _inspect_delivery(profile_db, delivery_db, args, profile)
+            return json.dumps(_bounded(result), ensure_ascii=False, separators=(",", ":"))
     except ValueError as exc:
         return tool_error(str(exc))
     except Exception as exc:
         return json.dumps({"ok": False, "action": action, "error": f"state read failed: {type(exc).__name__}"})
-    finally:
-        for db in opened:
-            db.close()
-
 
 registry.register(
     name="session_state", toolset="session_state", schema=SESSION_STATE_SCHEMA,

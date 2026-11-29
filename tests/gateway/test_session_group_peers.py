@@ -21,8 +21,8 @@ from gateway.platforms.api_server_run_idempotency import RunIdempotencyStore
 from gateway.session_controls import AuthorityConnection
 from gateway.session_group_peers import room_link
 from gateway.session_hosted_service import CanonicalHostedRoomService
-from hermes_state import SessionDB
-from tests.fakes.runtime_owner import begin_runtime_epoch
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_holder import raw_holder
 from tui_gateway.contracts import groups_bot_relay as contract
 from tui_gateway.contracts.registry import CANONICAL_METHODS
 

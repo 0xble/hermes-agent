@@ -8,6 +8,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
 from persistence_assembly import store_location
+from tests.fixtures.storage_holder import raw_holder
 
 KEY = 'off-loop-admission-key-long-enough'
 AUTH = {'Authorization': 'Bearer ' + KEY}
@@ -44,8 +45,9 @@ async def test_admission_waits_for_the_writer_off_the_owner_loop(api, owner, mon
     contended = asyncio.Event()
     write_threads = []
     restore_threads = []
-    execute_write = owner.db._execute_write
-    retry_write = owner.db._sleep_before_write_retry
+    holder_store = raw_holder(owner.persistence)
+    execute_write = holder_store._execute_write
+    retry_write = holder_store._sleep_before_write_retry
 
     def off_loop_write(*args, **kwargs):
         thread = threading.get_ident()
@@ -59,8 +61,8 @@ async def test_admission_waits_for_the_writer_off_the_owner_loop(api, owner, mon
         loop.call_soon_threadsafe(contended.set)
         return retry_write(*args, **kwargs)
 
-    monkeypatch.setattr(owner.db, '_execute_write', off_loop_write)
-    monkeypatch.setattr(owner.db, '_sleep_before_write_retry', observed_retry)
+    monkeypatch.setattr(holder_store, '_execute_write', off_loop_write)
+    monkeypatch.setattr(holder_store, '_sleep_before_write_retry', observed_retry)
     original_restore = session_api.restore_api_session
 
     def off_loop_restore(*args, **kwargs):

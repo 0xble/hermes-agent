@@ -94,14 +94,17 @@ def held_message(message: dict[str, Any]) -> HeldMessage:
 
 
 def commit_compaction(
-    session_db: Any, persistence: Any, session_id: str, compacted_messages: list[dict[str, Any]], **kwargs: Any,
+    session_db: Any, persistence: Any, session_id: str, compacted_messages: list[dict[str, Any]], *,
+    best_effort: bool = False, **kwargs: Any,
 ) -> None:
     """``archive_and_compact(session_id, compacted_messages, **kwargs)``: ``MessageRepository.compact`` on the
     storage interface handle *persistence*, which stamps each dict with the row state the commit gave it as
     the store's own writer does, else the method of *session_db*, a client of the file's owner. Held dicts
-    become held records; a ``None`` ``covered_ids`` keeps the watermark path."""
+    become held records; a ``None`` ``covered_ids`` keeps the watermark path. ``best_effort``: an optional
+    rewrite (proactive prune, micro-compaction), which a client store admits non-stickily."""
     if persistence is None:
-        session_db.archive_and_compact(session_id, compacted_messages, **kwargs)
+        (optional_archive_method(session_db) if best_effort else session_db.archive_and_compact)(
+            session_id, compacted_messages, **kwargs)
         return
 
     def held(key: str) -> Optional[tuple[HeldMessage, ...]]:
@@ -116,7 +119,7 @@ def commit_compaction(
         model_config_patch=kwargs.get("model_config_patch"), carried=held("carried_messages") or (),
         coverage=None if covered_ids is None else HeldCoverage(
             covered_ids=tuple(MessageId(int(i)) for i in covered_ids), unresolved=held("unresolved_held") or ()),
-        held_for_cas=held("held_for_cas"))
+        held_for_cas=held("held_for_cas"), held_messages=held("held_messages"))
     stamp_live(compacted_messages, result)
 
 

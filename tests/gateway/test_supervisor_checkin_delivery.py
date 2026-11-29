@@ -299,12 +299,13 @@ async def test_non_resumable_supervisor_does_not_hold_later_reply(fixture, caplo
     assert redelivered == 1
     assert [call.kwargs["content"] for call in f.adapter.send.await_args_list] == ["later reply"]
     assert any("no resume_turn_id" in record.getMessage() for record in caplog.records)
-    with delivery_ledger._connect() as conn:
+    from tests.fixtures.storage_holder import raw_holder
+    with delivery_ledger._store() as ledger_store, raw_holder(ledger_store)._read_ctx() as conn:
         states = {
-            obligation_id: conn.execute(
+            obligation_id: tuple(conn.execute(
                 "SELECT state, last_error FROM delivery_obligations WHERE obligation_id=?",
                 (obligation_id,),
-            ).fetchone()
+            ).fetchone())
             for obligation_id in ("supervisor", "later")
         }
     assert states["supervisor"] == ("abandoned", "supervisor_checkin_missing_resume_turn_id")

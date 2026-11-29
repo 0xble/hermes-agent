@@ -2,14 +2,19 @@
 
 import pytest
 
-from hermes_state import SessionDB
 from hermes_state_publication import publication_metrics
+from persistence.sqlite.conversation._store.sessions import create_session
+from persistence.sqlite.conversation._store.titles import get_session_title
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_holder import raw_holder
 
 
 @pytest.mark.parametrize("abort", [False, True])
 def test_publication_counts_statement_rows_without_trigger_writes(tmp_path, abort):
-    with SessionDB(tmp_path / "state.db") as db:
-        db.create_session("s", source="cli")
+    store = open_persistence(profile_scope(home=tmp_path))
+    try:
+        db = raw_holder(store)
+        create_session(db, "s", source="cli")
 
         def publish(conn):
             conn.execute("UPDATE sessions SET title = 'published' WHERE id = 's'")
@@ -30,4 +35,6 @@ def test_publication_counts_statement_rows_without_trigger_writes(tmp_path, abor
                 db._execute_write(publish)
         assert metrics["publish_rows_written"] == 5
         assert db._conn.publication_cursors is None
-        assert db.get_session_title("s") == (None if abort else "published")
+        assert get_session_title(db, "s") == (None if abort else "published")
+    finally:
+        store.close()

@@ -10,6 +10,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from agent.conversation_compression_manual import compress_now, parse_compress_args
+from persistence.conversation.messages import ConversationRequest
 from tests.fixtures.storage_holder import raw_holder
 from tests.fixtures.storage_read import conversation
 from tests.fixtures.storage_seed import seed_messages, seed_session
@@ -142,7 +143,7 @@ def _stored_agent(db, history, *, create=True):
     with patch.dict(os.environ, {"OPENROUTER_API_KEY": "test-key"}):
         from run_agent import AIAgent
         agent = AIAgent(api_key="test-key", base_url="https://openrouter.ai/api/v1", model="test/model",
-                        quiet_mode=True, persistence=db, session_id="sid", skip_context_files=True, skip_memory=True)
+                        quiet_mode=True, session_db=db, persistence=db, session_id="sid", skip_context_files=True, skip_memory=True)
     agent._compression_feasibility_checked = True
     return agent, conversation(db, "sid")
 
@@ -220,11 +221,11 @@ def test_here_n_preserves_a_rewritten_tail_original_in_display(session_db, row_i
     history = [{"role": role, "content": f"{role} {i}: " + ("reply " * 2000 if role == "assistant" else "question").rstrip()}
                for i in range(6) for role in ("user", "assistant")]
     agent, _ = _stored_agent(session_db, history)
-    loaded = session_db.get_messages_as_conversation("sid", include_row_ids=row_ids)
+    loaded = conversation(session_db, "sid", ConversationRequest(include_row_ids=row_ids))
     try:
         result = _compress_here(agent, loaded, 1)
         assert result.status == "compressed"
-        model, display = session_db.get_resume_conversations("sid")
+        model, display = _resume(session_db, "sid")
         assert _live(model) == _live(result.after_messages)
         for original in history:
             assert _live(display).count((original["role"], original["content"])) == 1
@@ -357,10 +358,11 @@ def test_higher_levels_keep_less_and_summarize_shorter(tmp_path):
     """``/compress --level 2`` and ``--level 3`` (the ``/cc`` and ``/ccc`` aliases) must each leave strictly less
     verbatim context and target a shorter summary than the level below, and put the compressor back afterwards
     so automatic compaction keeps its configured policy."""
-    from hermes_state import SessionDB
+    from persistence_assembly import open_persistence, profile_scope
     kept, caps = [], []
     for level in (1, 2, 3):
-        db = SessionDB(db_path=tmp_path / f"level{level}.db")
+        (tmp_path / f"level{level}").mkdir()
+        db = open_persistence(profile_scope(home=tmp_path / f"level{level}"))
         agent, loaded = _stored_agent(db, _long_exchanges(120))
         compressor = agent.context_compressor
         policy = (compressor.tail_token_budget, compressor.max_summary_tokens, compressor.protect_last_n,
@@ -405,10 +407,11 @@ def test_level_survives_the_first_attempt_feasibility_recalibration(tmp_path, ra
         _lower_threshold_to_aux_context(agent, aux_model="small-aux", aux_context=agent.context_compressor.threshold_tokens,
                                         aux_provider="test", aux_base_url="")
 
-    from hermes_state import SessionDB
+    from persistence_assembly import open_persistence, profile_scope
     kept = []
     for probe_pending in (False, True):
-        db = SessionDB(db_path=tmp_path / f"probe_pending_{probe_pending}.db")
+        (tmp_path / f"probe_pending_{probe_pending}").mkdir()
+        db = open_persistence(profile_scope(home=tmp_path / f"probe_pending_{probe_pending}"))
         agent, loaded = _stored_agent(db, _long_exchanges(120))
         agent._compression_feasibility_checked = not probe_pending
         with patch.object(conversation_compression, "check_compression_model_feasibility", _clamping_probe):

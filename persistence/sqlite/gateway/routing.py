@@ -96,6 +96,31 @@ class SQLiteRoutingRepository:
 
     # ── writes ──────────────────────────────────────────────────────────────
 
+    def clear_routing_active_turn(self, session_key: str, token: str, *, routing_scope: str = "") -> bool:
+        def _do(conn):
+            row = conn.execute("SELECT entry_json FROM gateway_routing WHERE scope = ? AND session_key = ? LIMIT 1",
+                               (routing_scope, session_key)).fetchone()
+            if row is None:
+                return False
+            try:
+                payload = json.loads(row[0])
+            except (TypeError, ValueError):
+                return False
+            if not isinstance(payload, dict) or payload.get("active_turn_token") != token:
+                return False
+            from hermes_state_incognito import private_write
+            if private_write(payload):
+                return False
+            payload["active_turn_token"] = None
+            payload["active_turn_started_at"] = None
+            payload.pop("active_turn_owner_pid", None)
+            payload.pop("active_turn_owner_slot", None)
+            conn.execute("UPDATE gateway_routing SET entry_json = ?, updated_at = ? WHERE scope = ? AND session_key = ?",
+                         (json.dumps(payload), time.time(), routing_scope, session_key))
+            return True
+        with translated():
+            return bool(self._store.holder()._execute_write(_do, skip_result=False))
+
     def upsert_routing_entry(self, session_key: str, entry_json: str, *, routing_scope: str = "") -> None:
         if not session_key or not entry_json:
             return
@@ -112,23 +137,48 @@ class SQLiteRoutingRepository:
             )
 
     def replace_routing_entries(self, entries: Mapping[str, str], *, routing_scope: str = "") -> set[str]:
+        """Replace *routing_scope* writing only its diff inside SQLite (a per-row diff in Python held the writer
+        lock for seconds on a large index); return the retired route keys skipped. During a private interval a
+        stored private row stays byte-exact and a private entry is never written."""
+        from persistence.gateway.routing import route_namespace
         now = time.time()
-        rows = [{'scope': routing_scope, 'key': k, **route_retired_params(k, v, now)}
-                for k, v in entries.items() if k and v]
+        # Unpaired surrogates stay a bind-time UnicodeEncodeError, so the caller falls back to sessions.json.
+        payload = json.dumps({k: {"entry": v, "ns": route_namespace(k)} for k, v in entries.items() if k and v},
+                             ensure_ascii=False)
+        params = {**route_retired_params("", "", now), "scope": routing_scope, "payload": payload}
+        wanted = ("WITH wanted AS (SELECT key, json_extract(value, '$.entry') AS entry, "
+                  "json_extract(value, '$.ns') AS ns FROM json_each(:payload)) ")
+        retired = ROUTE_RETIRED_SQL.replace(":entry", "wanted.entry").replace(":ns", "wanted.ns")
 
         def _do(conn):
-            conn.execute("DELETE FROM gateway_routing WHERE scope = ?", (routing_scope,))
-            if rows:
-                conn.executemany(
-                    "INSERT INTO gateway_routing (scope, session_key, entry_json, updated_at) "
-                    "SELECT :scope, :key, :entry, :now WHERE NOT " + ROUTE_RETIRED_SQL,
-                    rows)
-            kept = {r[0] for r in conn.execute(
-                "SELECT session_key FROM gateway_routing WHERE scope = ?", (routing_scope,))}
-            return {row['key'] for row in rows} - kept
+            from agent.incognito import any_incognito_sessions
+            from hermes_state_incognito import private_write
+            write_params = params
+            if any_incognito_sessions():
+                # The all-public path stays SQL-only.
+                protected = {row[0]: row[1] for row in conn.execute(
+                    "SELECT session_key, entry_json FROM gateway_routing WHERE scope = ?", (routing_scope,))
+                    if private_write((row[0], row[1]))}
+                public = {key: value for key, value in entries.items()
+                          if key and value and key not in protected and not private_write((key, value))}
+                public.update(protected)
+                write_params = {**params, "payload": json.dumps(
+                    {key: {"entry": value, "ns": route_namespace(key)} for key, value in public.items()},
+                    ensure_ascii=False)}
+            conn.execute("DELETE FROM gateway_routing WHERE scope = :scope "
+                         "AND session_key NOT IN (SELECT key FROM json_each(:payload))", write_params)
+            conn.execute(
+                wanted + "INSERT INTO gateway_routing (scope, session_key, entry_json, updated_at) "
+                "SELECT :scope, key, entry, :now FROM wanted WHERE NOT " + retired +
+                " ON CONFLICT(scope, session_key) DO UPDATE SET "
+                "entry_json=excluded.entry_json, updated_at=excluded.updated_at "
+                "WHERE gateway_routing.entry_json IS NOT excluded.entry_json", write_params)
+            return {row[0] for row in conn.execute(
+                wanted + "SELECT key FROM wanted WHERE NOT EXISTS ("
+                "SELECT 1 FROM gateway_routing WHERE scope = :scope AND session_key = wanted.key)", write_params)}
         with translated():
             holder = self._store.holder()
-            return holder._execute_write(_do)
+            return holder._execute_write(_do, skip_result=set())
 
     def apply_routing_delta(self, upserts: Mapping[str, str], removed: Iterable[str], *, routing_scope: str = "",
                             held: Optional[set[str]] = None) -> Optional[set[str]]:
@@ -506,6 +556,17 @@ class SQLiteRoutingRepository:
         with translated():
             return self._store.holder()._execute_write(_do)
 
+    def set_topic_binding_managed_mode(self, *, chat_id: str, thread_id: str, managed_mode: str,
+                                       profile_name: str = "default") -> int:
+        if managed_mode not in {"auto", "automation", "manual", "restored"}:
+            raise ValueError("invalid Telegram topic managed mode")
+        self.prepare_topic_storage()
+        params = (managed_mode, time.time(), normalize_topic_profile_name(profile_name), str(chat_id), str(thread_id))
+        with translated():
+            return int(self._store.holder()._execute_write(lambda conn: conn.execute(
+                """UPDATE telegram_dm_topic_bindings SET managed_mode = ?, updated_at = ?
+                    WHERE profile_name = ? AND chat_id = ? AND thread_id = ?""", params).rowcount, skip_result=0) or 0)
+
     def activate_topic_owner(self, *, chat_id: str, owner_key: str, thread_id: str, topic_name: str,
                              profile_name: str = "default") -> TopicOwner | None:
         profile_name = normalize_topic_profile_name(profile_name)
@@ -561,6 +622,7 @@ class SQLiteRoutingRepository:
                           owner: str = "auto", profile_name: str = "default") -> None:
         if owner not in {"auto", "manual"}:
             raise ValueError("owner must be auto or manual")
+        self.prepare_topic_storage()  # the icon tables are created on first write, as the topic owners are
         with translated():
             self._store.holder()._write_sql("""
                 INSERT INTO telegram_topic_icon_state(profile_name,chat_id,thread_id,custom_emoji_id,emoji,owner,updated_at)
@@ -573,6 +635,7 @@ class SQLiteRoutingRepository:
     def record_topic_icon_history(self, *, chat_id: str, emoji: str, custom_emoji_id: str | None = None,
                                   profile_name: str = "default") -> None:
         profile_name, chat_id = normalize_topic_profile_name(profile_name), str(chat_id)
+        self.prepare_topic_storage()  # the icon tables are created on first write, as the topic owners are
 
         def _do(conn):
             conn.execute("INSERT INTO telegram_topic_icon_history(profile_name,chat_id,emoji,custom_emoji_id,selected_at) "
@@ -604,6 +667,14 @@ class SQLiteRoutingRepository:
             rows = holder._read_all(
                 "SELECT session_key, entry_json FROM gateway_routing WHERE scope = ?", (routing_scope,))
         return {r["session_key"]: r["entry_json"] for r in rows}
+
+    def load_routing_entry(self, session_key: str, *, routing_scope: str = "") -> Optional[str]:
+        with translated():
+            holder = self._store.holder()
+            rows = holder._read_all(
+                "SELECT entry_json FROM gateway_routing WHERE scope = ? AND session_key = ? LIMIT 1",
+                (routing_scope, session_key))
+        return rows[0]["entry_json"] if rows else None
 
     def routing_entry_for_session(self, session_id: str) -> Mapping[str, JsonValue] | None:
         with translated():
@@ -831,6 +902,18 @@ class SQLiteRoutingRepository:
         fields = TopicBinding.__dataclass_fields__
         return tuple(TopicTitleCandidate(binding=TopicBinding(**{key: row[key] for key in fields}),
                                          title=row["session_title"]) for row in rows)
+
+    def topic_title_bindings(self, *, chat_id: str, topic_name: str,
+                             profile_name: str = "default") -> tuple[TopicBinding, ...]:
+        with translated():
+            rows = self._topic_read_all(
+                """SELECT b.* FROM telegram_dm_topic_bindings b
+                     JOIN sessions s ON s.id = b.session_id
+                    WHERE b.profile_name = ? AND b.chat_id = ? AND s.title = ?
+                    ORDER BY b.updated_at DESC""",
+                (normalize_topic_profile_name(profile_name), str(chat_id), str(topic_name)),
+            )
+        return tuple(TopicBinding(**dict(row)) for row in rows)
 
     def get_topic_owner(self, *, chat_id: str, owner_key: str, profile_name: str = "default") -> TopicOwner | None:
         with translated():

@@ -1504,7 +1504,9 @@ def _defer_title_completion_retry(
             if is_incognito():
                 return
             upgrade.join()
-            if is_incognito() or _has_upgraded_title(session_db, session_id) or not _latest_assistant_excerpt(history):
+            persistence = _persistence_of(session_db, title_kwargs.get("persistence"))
+            if (is_incognito() or _has_upgraded_title(session_db, session_id, persistence=persistence)
+                    or not _latest_assistant_excerpt(history)):
                 return
             logger.info("Retrying opening title after reply: session=%s", session_id)
             auto_title_session(session_db, session_id, user_message, **title_kwargs)

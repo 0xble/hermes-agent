@@ -16,7 +16,23 @@ from gateway.run import _profile_runtime_scope
 from gateway.run_startup import GatewayStartupMixin
 from gateway.session import SessionSource
 from hermes_cli.checkins import CheckinConfig
-from hermes_state import SessionDB
+from persistence.conversation.messages import NewMessage
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_seed import seed_session
+
+
+class _Unreadable:
+    """A repository whose every read fails like a transient SQLite provenance read."""
+
+    def __getattr__(self, name):
+        def unreadable(*args, **kwargs):
+            raise sqlite3.OperationalError("transient provenance read failure")
+        return unreadable
+
+
+def _make_unreadable(monkeypatch, db):
+    for repository in ("lineage", "messages"):
+        monkeypatch.setattr(db, repository, _Unreadable())
 
 
 @pytest.fixture
@@ -25,7 +41,7 @@ def recovery_batch(tmp_path, monkeypatch):
     dbs = {}
     for name, home in homes.items():
         home.mkdir()
-        dbs[name] = SessionDB(db_path=home / "state.db")
+        dbs[name] = open_persistence(profile_scope(home=home))
     monkeypatch.setattr(delivery_ledger, "_db_path", lambda: tmp_path / "ledger.db")
     monkeypatch.setattr(CheckinConfig, "load", classmethod(lambda cls: CheckinConfig(enabled=False)))
     started = (datetime.now(UTC) - timedelta(seconds=10)).timestamp()
@@ -35,22 +51,23 @@ def recovery_batch(tmp_path, monkeypatch):
         source = SessionSource(platform=Platform.TELEGRAM, chat_id=kind, profile=profile)
         route, token = f"agent:{profile}:telegram:dm:{kind}", f"turn-{kind}"
         db = dbs[profile]
-        db.create_session(kind, source="telegram", session_key=route)
+        seed_session(db, kind, "telegram", session_key=route)
         metadata = {"checkin_turn_id": token, "checkin_root": kind,
                     "checkin_pending_root": kind if kind == "pending" else None}
         supervisor = kind in {"human", "complete", "pending"}
-        db.append_message(kind, role="user", content="inspect" if supervisor else "question",
-                          timestamp=started, display_kind="supervisor_checkin" if supervisor else None,
-                          display_metadata=metadata if supervisor else None)
-        db.append_message(kind, role="assistant", content=f"answer-{kind}", timestamp=started + 1)
+        db.messages.append(kind, NewMessage(role="user", content="inspect" if supervisor else "question",
+                                            timestamp=started,
+                                            display_kind="supervisor_checkin" if supervisor else None,
+                                            display_metadata=metadata if supervisor else None))
+        db.messages.append(kind, NewMessage(role="assistant", content=f"answer-{kind}", timestamp=started + 1))
         entries[route] = SimpleNamespace(session_id=kind, origin=source)
-        histories[kind] = db.get_messages(kind)
+        histories[kind] = [row.as_wire_row() for row in db.messages.read_transcript(kind)]
         rows.append({"obligation_id": f"owed-{kind}", "session_key": route, "platform": "telegram",
                      "profile": profile, "chat_id": kind, "thread_id": None, "content": f"answer-{kind}",
                      "resume_turn_id": token, "attempts": 1})
     runner = object.__new__(GatewayStartupMixin)
     runner.session_store = SimpleNamespace(
-        _db_for_key=lambda route: dbs[entries[route].origin.profile],
+        _persistence_for_key=lambda route: dbs[entries[route].origin.profile],
         lookup_by_session_key=entries.get)
     runner._run_in_executor_with_context = asyncio.to_thread
     runner._restored_source = lambda entry: entry.origin
@@ -91,7 +108,10 @@ def recovery_batch(tmp_path, monkeypatch):
 
 
 def _ledger_rows():
-    with delivery_ledger._connect() as conn:
+    from contextlib import closing
+    from pathlib import Path
+    # The ledger lives in its launch home's store.
+    with closing(sqlite3.connect(Path(delivery_ledger._scope().profile_dir) / "state.db")) as conn:
         return {row[0]: (row[1], row[2]) for row in conn.execute(
             "SELECT session_key, state, content FROM delivery_obligations")}
 
@@ -102,14 +122,12 @@ def _ledger_rows():
 async def test_unavailable_provenance_does_not_abort_following_profile(recovery_batch, monkeypatch, lane, fault):
     f = recovery_batch
     first = f.rows[0]
-    original_lookup = f.runner.session_store._db_for_key
-    original_read = f.dbs["alpha"]._read_all
+    original_lookup = f.runner.session_store._persistence_for_key
+    original_reads = {name: getattr(f.dbs["alpha"], name) for name in ("lineage", "messages")}
     if fault == "missing-db":
-        f.runner.session_store._db_for_key = lambda route: None if route == first["session_key"] else original_lookup(route)
+        f.runner.session_store._persistence_for_key = lambda route: None if route == first["session_key"] else original_lookup(route)
     else:
-        def unreadable(*args, **kwargs):
-            raise sqlite3.OperationalError("transient provenance read failure")
-        monkeypatch.setattr(f.dbs["alpha"], "_read_all", unreadable)
+        _make_unreadable(monkeypatch, f.dbs["alpha"])
 
     if lane == "ledger":
         for row in f.rows:
@@ -154,8 +172,9 @@ async def test_unavailable_provenance_does_not_abort_following_profile(recovery_
             assert first["content"] in sent
         else:
             assert states[first["session_key"]][1] == first["content"]
-    f.runner.session_store._db_for_key = original_lookup
-    monkeypatch.setattr(f.dbs["alpha"], "_read_all", original_read)
+    f.runner.session_store._persistence_for_key = original_lookup
+    for name, repository in original_reads.items():
+        monkeypatch.setattr(f.dbs["alpha"], name, repository)
     if lane == "ledger":
         if states[first["session_key"]][0] != "delivered":
             await f.runner._redeliver_claimed_obligations([first])
@@ -172,10 +191,7 @@ async def test_startup_recovery_ledgers_saved_reply_before_resume_sweep(recovery
     f = recovery_batch
     first = f.rows[0]
 
-    def unreadable(*args, **kwargs):
-        raise sqlite3.OperationalError("transient provenance read failure")
-
-    monkeypatch.setattr(f.dbs["alpha"], "_read_all", unreadable)
+    _make_unreadable(monkeypatch, f.dbs["alpha"])
     resumed, ledgered = await f.runner._recover_unclean_sessions()
 
     assert resumed == 0 and ledgered == 4

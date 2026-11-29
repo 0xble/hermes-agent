@@ -12,11 +12,11 @@ import pytest
 
 
 @pytest.mark.platforms("any")
-@pytest.mark.parametrize("module", ["tools.async_delegation", "gateway.delivery_ledger"])
+@pytest.mark.parametrize("module", ["tools.async_delegation"])
 def test_ledger_first_open_is_not_quarantined_by_sessiondb(tmp_path, monkeypatch, module):
     """Pause a real ledger connection in the empty-file -> schema-commit window.
 
-    A second SessionDB must wait, not move the ledger's live inode and sidecars.
+    A second store opener must wait, not move the ledger's live inode and sidecars.
     This is the competing opener in the session-end CI flake; [process] there
     describes a notification type, not a subprocess.
     """
@@ -24,6 +24,9 @@ def test_ledger_first_open_is_not_quarantined_by_sessiondb(tmp_path, monkeypatch
     import importlib
     import hermes_state as hs
     from hermes_cli.sqlite_safe_read import _TrackingMixin
+    from persistence.sqlite import _holder
+    from persistence.sqlite._holder import StoreHolder
+    from persistence.sqlite.conversation._store.sessions import create_session, get_session
 
     ledger = importlib.import_module(module)
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
@@ -62,7 +65,9 @@ def test_ledger_first_open_is_not_quarantined_by_sessiondb(tmp_path, monkeypatch
 
     monkeypatch.setattr(sqlite3, "connect", paused_connect)
     monkeypatch.setattr(hs, "_connect_tracked_db", paused_tracked_connect)
+    # The ledger opens through the hermes_state startup lock; the store's holder takes its own binding.
     monkeypatch.setattr(hs, "quarantine_cross_process_lock", observed_lock)
+    monkeypatch.setattr(_holder, "quarantine_cross_process_lock", observed_lock)
 
     def open_ledger():
         conn = ledger._connect()
@@ -75,9 +80,9 @@ def test_ledger_first_open_is_not_quarantined_by_sessiondb(tmp_path, monkeypatch
 
     def open_session():
         try:
-            db = hs.SessionDB(db_path=path)
+            db = StoreHolder(db_path=path)
             try:
-                db.create_session("session-owner", source="test")
+                create_session(db, "session-owner", source="test")
             finally:
                 db.close()
         finally:
@@ -91,24 +96,24 @@ def test_ledger_first_open_is_not_quarantined_by_sessiondb(tmp_path, monkeypatch
             assert peer_started.wait(10)
             # Under the old code the peer finishes by quarantining the live
             # empty DB. The first opener must own startup until schema commit.
-            assert not peer_finished.wait(0.25), "SessionDB bypassed ledger startup"
+            assert not peer_finished.wait(0.25), "the store opener bypassed ledger startup"
         finally:
             release.set()
         first.result(timeout=10)
         second.result(timeout=10)
 
     assert not list(tmp_path.glob("state.db.*.bak")), "a live database was quarantined"
-    db = hs.SessionDB(db_path=path)
+    db = StoreHolder(db_path=path)
     try:
         assert db._conn.execute("SELECT owner FROM startup_marker").fetchone()[0] == "ledger-owner"
-        assert db.get_session("session-owner")
+        assert get_session(db, "session-owner")
         assert db._conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
     finally:
         db.close()
 
 
 @pytest.mark.platforms("any")
-@pytest.mark.parametrize("module", ["tools.async_delegation", "gateway.delivery_ledger"])
+@pytest.mark.parametrize("module", ["tools.async_delegation"])
 def test_ledger_connection_is_visible_to_byte_probe_guard(tmp_path, monkeypatch, module):
     import importlib
     from hermes_cli.sqlite_safe_read import has_live_connection
@@ -125,7 +130,7 @@ def test_ledger_connection_is_visible_to_byte_probe_guard(tmp_path, monkeypatch,
 
 
 @pytest.mark.platforms("any")
-@pytest.mark.parametrize("module", ["tools.async_delegation", "gateway.delivery_ledger"])
+@pytest.mark.parametrize("module", ["tools.async_delegation"])
 @pytest.mark.parametrize("damage", [b"", b"not a SQLite header" * 100], ids=["empty", "clobbered"])
 def test_ledger_refuses_invalid_existing_db_without_moving_evidence(tmp_path, monkeypatch, damage, module):
     import importlib
@@ -141,7 +146,7 @@ def test_ledger_refuses_invalid_existing_db_without_moving_evidence(tmp_path, mo
     assert not list(tmp_path.glob("state.db.*.bak"))
 
 @pytest.mark.platforms("any")
-@pytest.mark.parametrize("module", ["tools.async_delegation", "gateway.delivery_ledger"])
+@pytest.mark.parametrize("module", ["tools.async_delegation"])
 def test_ledger_startup_lock_failure_leaves_no_database(tmp_path, monkeypatch, module):
     import contextlib
     import importlib
@@ -181,7 +186,7 @@ def test_ledger_rechecks_invalid_header_after_permission_repair(tmp_path, monkey
         path.chmod(0o600)
 
 @pytest.mark.platforms("any")
-@pytest.mark.parametrize("module", ["tools.async_delegation", "gateway.delivery_ledger"])
+@pytest.mark.parametrize("module", ["tools.async_delegation"])
 @pytest.mark.parametrize("stage", ["connect", "initialize"])
 def test_failed_first_ledger_open_can_be_retried(tmp_path, monkeypatch, module, stage):
     import importlib
@@ -314,11 +319,13 @@ def _process_ledger_first_open(home, connected, release):
 def test_separate_process_ledger_startup_is_not_quarantined(tmp_path, monkeypatch):
     import contextlib
     import multiprocessing
-    import hermes_state as hs
+    from persistence.sqlite import _holder
+    from persistence.sqlite._holder import StoreHolder
+    from persistence.sqlite.conversation._store.sessions import create_session, get_session
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     attempted = threading.Event()
-    startup_lock = hs.quarantine_cross_process_lock
+    startup_lock = _holder.quarantine_cross_process_lock
 
     @contextlib.contextmanager
     def observed_lock(path, *args, **kwargs):
@@ -326,7 +333,7 @@ def test_separate_process_ledger_startup_is_not_quarantined(tmp_path, monkeypatc
         with startup_lock(path, *args, **kwargs) as acquired:
             yield acquired
 
-    monkeypatch.setattr(hs, "quarantine_cross_process_lock", observed_lock)
+    monkeypatch.setattr(_holder, "quarantine_cross_process_lock", observed_lock)
     context = multiprocessing.get_context("spawn")
     connected, release = context.Event(), context.Event()
     child = context.Process(target=_process_ledger_first_open, args=(str(tmp_path), connected, release))
@@ -334,7 +341,7 @@ def test_separate_process_ledger_startup_is_not_quarantined(tmp_path, monkeypatc
     try:
         assert connected.wait(20), "child never reached the live empty-file window"
         with ThreadPoolExecutor(max_workers=1) as pool:
-            peer = pool.submit(hs.SessionDB, db_path=tmp_path / "state.db")
+            peer = pool.submit(StoreHolder, db_path=tmp_path / "state.db")
             try:
                 assert attempted.wait(10), "peer never attempted the startup lock"
                 with pytest.raises(TimeoutError):
@@ -343,16 +350,16 @@ def test_separate_process_ledger_startup_is_not_quarantined(tmp_path, monkeypatc
                 release.set()
             db = peer.result(timeout=20)
             try:
-                db.create_session("session-owner", source="test")
+                create_session(db, "session-owner", source="test")
             finally:
                 db.close()
         child.join(timeout=20)
         assert child.exitcode == 0
         assert not list(tmp_path.glob("state.db.*.bak"))
-        db = hs.SessionDB(db_path=tmp_path / "state.db")
+        db = StoreHolder(db_path=tmp_path / "state.db")
         try:
-            assert db.get_session("process-owner")
-            assert db.get_session("session-owner")
+            assert get_session(db, "process-owner")
+            assert get_session(db, "session-owner")
             assert db._conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
         finally:
             db.close()

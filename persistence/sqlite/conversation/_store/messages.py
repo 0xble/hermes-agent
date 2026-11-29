@@ -12,6 +12,7 @@ from session_rules.turns import (
     mint_uid, coalesce_tool_call_id,
 )
 from persistence.sqlite._state.common import _ended_by_compression, _json_or
+from hermes_state_incognito import WITHHELD
 from persistence.sqlite._holder import StoreHolder
 from persistence.sqlite._schema_ddl import (
     _MERGE_DISPLAY_META, _RESET_END_REASONS, _RESET_END_REASONS_SQL, _legacy_reset_child_sql, _sql_json_extract,
@@ -313,6 +314,34 @@ def _bump_session_counters(conn, session_id: str, inserted: int, tool_calls: int
             f"UPDATE sessions SET message_count = message_count + {inc} WHERE id = ?", (*params, session_id))
 
 
+def prepare_single_message(holder: StoreHolder, session_id: str, msg: dict[str, Any]) -> tuple[tuple, int]:
+    """Bind values and tool-call count for one fresh message dict, encoded outside the write transaction
+    (display metadata first: log-order parity); stamps its durable uid and tool-call uids."""
+    msg["display_metadata"] = _encode_display_metadata(msg.get("display_metadata"))
+    tool_calls = _parse_tool_calls(msg.get("tool_calls"))
+    message_timestamp = _coerce_timestamp(msg.get("timestamp"), time.time())
+    stamp_message_uid(msg)  # a fresh occurrence: mint its durable id
+    _stamp_tool_call_uids(msg, tool_calls, {})
+    params = _message_row_params(holder,
+        session_id, msg["role"], msg, tool_calls, message_timestamp, keep_reasoning=True)
+    return params, _tool_calls_count(tool_calls)
+
+
+def insert_single_message(holder: StoreHolder, conn, session_id: str, params: tuple, tool_count: int, *,
+                          archived: bool = False, compression_lock_holder: Optional[str] = None,
+                          turn_lease_holder: Optional[str] = None, turn_lease_ttl_seconds: float = 300.0) -> int:
+    """Insertion, archival and counters of one prepared message on the caller's write transaction."""
+    _check_transcript_write_guards(holder, conn, session_id, compression_lock_holder,
+        turn_lease_holder=turn_lease_holder, turn_lease_ttl_seconds=turn_lease_ttl_seconds)
+    from persistence.sqlite._schema import _disable_fts_automerge_for_writer
+    _disable_fts_automerge_for_writer(holder, conn.cursor())
+    msg_id = conn.execute(_INSERT_MESSAGE_SQL, params).lastrowid
+    if archived:
+        conn.execute('UPDATE messages SET active=0, compacted=1 WHERE id=?', (msg_id,))
+    _bump_session_counters(conn, session_id, 1, tool_count, unit=True)
+    return msg_id
+
+
 def append_message(
     holder: StoreHolder, session_id: str, role: str, content: str | None = None, tool_name: str | None = None, tool_calls: Any = None,
     tool_call_id: str | None = None, token_count: int | None = None, finish_reason: str | None = None, reasoning: str | None = None,
@@ -322,32 +351,23 @@ def append_message(
     api_content: Optional[str] = None, display_kind: Optional[str] = None,
     display_metadata: Optional[dict[str, Any]] = None, compression_lock_holder: Optional[str] = None,
     turn_lease_holder: Optional[str] = None, turn_lease_ttl_seconds: float = 300.0,
-    message_uid: Optional[str] = None) -> int:
+    message_uid: Optional[str] = None, archived: bool = False) -> int:
     """Append one message; returns the row id and bumps the session counters. ``platform_message_id``:
     the platform's own id. ``api_content``: byte-fidelity sidecar, the exact string sent to the API when
     it differed from ``content``, stored as sent except lone surrogates. ``message_uid``: the id a caller
     that keeps the message as a live dict already stamped on it (``stamp_message_uid``); minted when
-    absent, but then only the row carries it."""
+    absent, but then only the row carries it. ``archived`` retains display/search history without
+    adding the row to model replay, atomically under the same transcript write guards."""
     msg = dict(locals())  # every keyword above is a message-dict field of the same name
-    # Encode outside the write txn (display metadata first: log-order parity).
-    msg["display_metadata"] = _encode_display_metadata(display_metadata)
-    tool_calls = _parse_tool_calls(tool_calls)
-    message_timestamp = _coerce_timestamp(timestamp, time.time())
-    stamp_message_uid(msg)  # a fresh occurrence: mint its durable id
-    _stamp_tool_call_uids(msg, tool_calls, {})
-    params = _message_row_params(holder,
-        session_id, role, msg, tool_calls, message_timestamp, keep_reasoning=True)
+    params, tool_count = prepare_single_message(holder, session_id, msg)
     def _do(conn):
-        _check_transcript_write_guards(holder, conn, session_id, compression_lock_holder,
-            turn_lease_holder=turn_lease_holder, turn_lease_ttl_seconds=turn_lease_ttl_seconds)
-        from persistence.sqlite._schema import _disable_fts_automerge_for_writer
-        _disable_fts_automerge_for_writer(holder, conn.cursor())
-        msg_id = conn.execute(_INSERT_MESSAGE_SQL, params).lastrowid
-        _bump_session_counters(conn, session_id, 1, _tool_calls_count(tool_calls), unit=True)
-        return msg_id
+        return insert_single_message(holder, conn, session_id, params, tool_count, archived=archived,
+            compression_lock_holder=compression_lock_holder, turn_lease_holder=turn_lease_holder,
+            turn_lease_ttl_seconds=turn_lease_ttl_seconds)
     # THE critical write (failure aborts the turn): long patience so a sibling legitimately
     # holding the lock for seconds (VACUUM, checkpoint) can't kill it.
-    return holder._execute_write(_do, patience_s=holder._TRANSCRIPT_WRITE_PATIENCE_S)
+    return holder._execute_write(_do, patience_s=holder._TRANSCRIPT_WRITE_PATIENCE_S, session_ids=(session_id,),
+                                 skip_result=0)
 
 
 def append_messages_batch(
@@ -369,7 +389,7 @@ def append_messages_batch(
     return _execute_transcript_write(holder, lambda conn: _append_messages_in_transaction(holder,
         conn, session_id, messages, compression_lock_holder=compression_lock_holder,
         turn_lease_holder=turn_lease_holder, turn_lease_ttl_seconds=turn_lease_ttl_seconds),
-        messages, patience_s=holder._TRANSCRIPT_WRITE_PATIENCE_S)
+        messages, session_id=session_id, patience_s=holder._TRANSCRIPT_WRITE_PATIENCE_S, skip_result=0)
 
 
 def _append_messages_in_transaction(holder: StoreHolder, conn, session_id, messages, *,
@@ -440,7 +460,7 @@ def set_latest_matching_message_display_kind(holder: StoreHolder, session_id: st
         conn.execute("UPDATE messages SET display_kind = ?, display_metadata = ? WHERE id = ?",
             (_scrub_surrogates(display_kind), _encode_display_metadata(display_metadata), row[0]))
         return True
-    return holder._execute_write(_do)
+    return holder._execute_write(_do, session_ids=(session_id,), skip_result=False)
 
 
 def _reaction_list(holder: StoreHolder, meta: Optional[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -473,7 +493,7 @@ def set_message_reaction(holder: StoreHolder, session_id: str, message_row_id: i
             meta.pop(REACTIONS_METADATA_KEY, None)
         conn.execute(_SET_DISPLAY_META_SQL, (_encode_display_metadata(meta) if meta else None, message_row_id))
         return reactions
-    return holder._execute_write(_do)
+    return holder._execute_write(_do, session_ids=(session_id,), skip_result=[])
 
 
 def _reaction_row_query(holder: StoreHolder, session_id: str, message_row_id: int) -> tuple[str, tuple]:
@@ -517,7 +537,7 @@ def take_unseen_reactions(holder: StoreHolder, session_id: str, *, author: str =
             if changed:
                 conn.execute(_SET_DISPLAY_META_SQL, (_encode_display_metadata(meta), row["id"]))
         return pending
-    return holder._execute_write(_do)
+    return holder._execute_write(_do, session_ids=(session_id,), skip_result=[])
 
 
 def latest_message_row_id(holder: StoreHolder, session_id: str, *, role: str = "user", offset: int = 0,
@@ -676,7 +696,7 @@ def replace_messages(holder: StoreHolder, session_id: str, messages: list[dict[s
         replace_messages_in_transaction(holder,
             conn, session_id, messages, active_only=active_only, archive_dropped=archive_dropped,
             reject_active_turn_lease=reject_active_turn_lease)
-    _execute_transcript_write(holder, _do, messages)
+    return _execute_transcript_write(holder, _do, messages, session_id=session_id, skip_result=WITHHELD)
 
 
 def clear_messages(holder: StoreHolder, session_id: str) -> None:
@@ -684,7 +704,7 @@ def clear_messages(holder: StoreHolder, session_id: str) -> None:
     def _do(conn):
         conn.execute("DELETE FROM messages WHERE session_id = ?", (session_id,))
         conn.execute(_RESET_COUNTERS_SQL, (session_id,))
-    holder._execute_write(_do)
+    holder._execute_write(_do, session_ids=(session_id,))
 
 
 def replace_messages_in_transaction(holder: StoreHolder, conn, session_id: str, messages: list[dict[str, Any]], *,
@@ -893,12 +913,15 @@ def archive_and_compact(holder: StoreHolder, session_id: str, compacted_messages
     above the watermark or left unnamed) is not cloned: the carried copy is its one live row and the
     original takes rewind flags (#137197).
     """
-    return _execute_transcript_write(holder, lambda conn: _archive_and_compact_on_conn(holder,
-        conn, session_id, compacted_messages, model_config_patch=model_config_patch,
-        watermark=watermark, lock_holder=lock_holder, tail_count=tail_count,
-        carried_messages=carried_messages, covered_ids=covered_ids,
-        unresolved_held=unresolved_held, held_for_cas=held_for_cas, held_messages=held_messages),
-        compacted_messages)
+    from persistence.sqlite.conversation._store.compaction_prepare import execute_prepared_compaction
+    proof_options = {'covered_ids': covered_ids, 'unresolved_held': unresolved_held, 'watermark': watermark,
+                     'held_messages': held_messages, 'held_for_cas': held_for_cas}
+    return execute_prepared_compaction(holder, lambda prepared: _execute_transcript_write(
+        holder, lambda conn: _archive_and_compact_on_conn(holder,
+            conn, session_id, compacted_messages, model_config_patch=model_config_patch,
+            lock_holder=lock_holder, tail_count=tail_count, carried_messages=carried_messages,
+            prepared=prepared, **proof_options),
+        compacted_messages, session_id=session_id, skip_result=WITHHELD), session_id, proof_options)
 
 
 def _archive_and_compact_on_conn(
@@ -909,18 +932,19 @@ def _archive_and_compact_on_conn(
         covered_ids: Optional[list[int]] = None,
         unresolved_held: Optional[list[dict[str, Any]]] = None,
         held_for_cas: Optional[list[dict[str, Any]]] = None,
-        held_messages: Optional[list[dict[str, Any]]] = None) -> int:
+        held_messages: Optional[list[dict[str, Any]]] = None, prepared=None) -> int:
     """:meth:`archive_and_compact` on the caller's write transaction (never commits). The owner
     and the worker/canonical-mutation verbs share this one body so they cannot drift.
 
     *held_messages*: the history a LEASE-LESS caller (proactive prune, micro-compaction) rewrote. An
     active summary row it does not hold means another compaction committed after it loaded that
-    history; raises ``StaleHeldHistory`` before any row moves."""
+    history; raises ``StaleHeldHistory`` before any row moves. *prepared*: the proof a snapshot reader
+    computed before this transaction (``compaction_prepare``), used once its freshness token still holds."""
     from persistence.sqlite._state.errors import SessionCompressionInProgressError
+    from persistence.sqlite.conversation._store.compaction_prepare import compaction_proof
     from persistence.sqlite.conversation._store.coverage import (
-        _carried_tail_ids, _carried_tail_slots, _proved_coverage, _resolve_carried_row_ids, _uncounted_merged_rows,
+        _carried_tail_ids, _carried_tail_slots, _resolve_carried_row_ids, _uncounted_merged_rows,
     )
-    from persistence.sqlite.conversation._store.prune_rewrite import held_row_mismatches
     from persistence.sqlite.conversation._store.sessions import _merge_model_config_json
     if lock_holder is not None:
         lock_row = conn.execute(_COMPRESSION_LOCK_ROW_SQL, (session_id,)).fetchone()
@@ -931,20 +955,10 @@ def _archive_and_compact_on_conn(
     # on_missing="raise": never commit against a vanished session row (caller keeps the original).
     patched_model_config = _merge_model_config_json(holder,
         conn, session_id, model_config_patch, on_missing="raise") if patch else None
-    if held_messages is not None:
-        from persistence.sqlite.conversation._store.coverage import _raise_if_unheld_summary
-        _raise_if_unheld_summary(holder, conn, session_id, held_messages)
-    # The in-transaction half of the lease-less staleness gate (#124102): the caller's
-    # rewritten_held_row_ids precheck runs outside the write lock, so a concurrent in-place
-    # rewrite landing between precheck and BEGIN IMMEDIATE was archived and its stale held
-    # body republished. Re-verify on the connection this commit holds, before any row moves.
-    if held_for_cas:
-        mismatches = partial(held_row_mismatches, holder)
-        if callable(mismatches) and mismatches(conn, session_id, held_for_cas):
-            from persistence.sqlite._state.errors import HeldRowRewrittenError
-            raise HeldRowRewrittenError(
-                f"a held row of session {session_id} was rewritten in place before the commit")
-    proved = _proved_coverage(holder, conn, session_id, covered_ids, unresolved_held, watermark)
+    # Held-history and CAS gates, then the coverage proof (#124102): prepared on a snapshot reader
+    # and revalidated here, or computed on this connection, before any row moves.
+    proved = compaction_proof(holder, conn, session_id, prepared, covered_ids, unresolved_held, watermark,
+                              held_messages, held_for_cas)
     if proved is not None:
         return _archive_named_rows(holder,
             conn, session_id, compacted_messages, proved[0], tail_count=tail_count,
@@ -1233,7 +1247,7 @@ def _ensure_display_order(holder: StoreHolder, session_id: str) -> bool:
         _reconcile_display_orders(holder, conn, session_id)
         return True
 
-    return bool(holder._execute_write(_do))
+    return bool(holder._execute_write(_do, session_ids=(session_id,), skip_result=False))
 
 
 def _legacy_display_page(holder: StoreHolder, session_id: str, *, active_clause: str, limit: Optional[int], offset: int,
@@ -1541,6 +1555,15 @@ def get_messages_as_conversation(holder: StoreHolder, session_id: str, include_a
     return _rows_to_conversation(holder, rows, session_id=session_id, include_ancestors=include_ancestors,
         repair_alternation=repair_alternation, include_row_ids=include_row_ids,
         include_summary_markers=repair_alternation)
+
+
+def live_conversation_on(holder: StoreHolder, conn, session_id: str) -> list[dict[str, Any]]:
+    """``get_messages_as_conversation(session_id, repair_alternation=True)`` read on the caller's own connection
+    (*conn*, already held), taking no store lock and no pooled reader."""
+    rows = conn.execute(f"SELECT {_CONVERSATION_ROW_COLUMNS} FROM messages WHERE session_id = ?"
+                        f"{_active_clause(False, False)} ORDER BY id", (session_id,)).fetchall()
+    return _rows_to_conversation(holder, rows, session_id=session_id, include_ancestors=False,
+                                 repair_alternation=True, include_row_ids=False, include_summary_markers=True)
 
 
 def conversation_revision(holder: StoreHolder, session_id: str, include_ancestors: bool = False) -> tuple:
@@ -1880,7 +1903,10 @@ def rewind_to_message(holder: StoreHolder, session_id: str, target_message_id: i
         replacement_uid = replacement_id and conn.execute(
             "SELECT message_uid FROM messages WHERE id = ?", (replacement_id,)).fetchone()[0]
         return target_row, ids, head_id, replacement_id, replacement_uid
-    target_row, rewound, new_head_id, replacement_message_id, replacement_message_uid = holder._execute_write(_do)
+    written = holder._execute_write(_do, session_ids=(session_id,))
+    if written is None:
+        return {}
+    target_row, rewound, new_head_id, replacement_message_id, replacement_message_uid = written
     # Decode for the prompt-buffer prefill without a second fallible DB operation.
     target_row["content"] = _decode_content(target_row.get("content"))
     return {"rewound_count": len(rewound), "target_message": target_row, "new_head_id": new_head_id,

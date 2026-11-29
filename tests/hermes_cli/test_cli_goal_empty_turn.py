@@ -4,6 +4,7 @@ import pytest
 
 from hermes_cli import goals
 from tests.hermes_cli.test_cli_goal_interrupt import _make_cli_with_goal
+from tests.fixtures.storage_seed import ensure_session
 
 pytest_plugins = ["tests.hermes_cli.test_cli_goal_interrupt"]
 
@@ -35,7 +36,7 @@ def test_cli_settlement_uses_raw_result_not_rendered_failure_notice(hermes_home,
 
     cli, manager = _make_cli_with_goal("cli-settle-empty")
     db = goals._get_session_db()
-    db.ensure_session(cli.session_id, source="cli")
+    ensure_session(db, cli.session_id, source="cli")
     loop = loops.LoopManager(cli.session_id)
     loop.set("Check the deployment", interval_seconds=300, until="deployment healthy")
     assert loop.fire_tick()

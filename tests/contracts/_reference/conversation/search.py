@@ -418,13 +418,18 @@ def _page(rows: list[Any], limit: int, offset: int) -> list[Any]:
     return rows[start:] if limit < 0 else rows[start : start + limit]
 
 
-def _ranked(rows: list[_Row], sort: SearchSort) -> list[_Row]:
-    """Word and substring route order: timestamp for NEWEST / OLDEST, equal rank (id order) otherwise and within a timestamp."""
+def _ranked(rows: list[_Row], sort: SearchSort, phrases: dict[int, list[Any]]) -> list[_Row]:
+    """Word and substring route order: relevance first (the reference's relevance is how many query phrases a row
+    matched, so rows covering more terms lead), then for NEWEST / OLDEST timestamp and id in that direction as
+    tie-breakers; id order within equal relevance otherwise."""
+    def relevance(row: _Row) -> int:
+        return -len(phrases.get(row.id) or ())
+
     if sort is SearchSort.NEWEST:
-        return sorted(rows, key=lambda r: (-r.timestamp, r.id))
+        return sorted(rows, key=lambda r: (relevance(r), -r.timestamp, -r.id))
     if sort is SearchSort.OLDEST:
-        return sorted(rows, key=lambda r: (r.timestamp, r.id))
-    return sorted(rows, key=lambda r: r.id)
+        return sorted(rows, key=lambda r: (relevance(r), r.timestamp, r.id))
+    return sorted(rows, key=lambda r: (relevance(r), r.id))
 
 
 def _scanned(rows: list[_Row], sort: SearchSort) -> list[_Row]:
@@ -605,13 +610,13 @@ def _eligible(row: _Row, *, include_inactive: bool, source_filter: Optional[Sequ
 def _word_route(pool: list[_Row], tree: Any, sort: SearchSort, limit: int, offset: int) -> list[tuple[_Row, str]]:
     phrases = {row.id: matched_phrases(tree, row.word_columns(), _word_hits) for row in pool}
     matched = [row for row in pool if phrases[row.id]]
-    return [(row, word_snippet(row.word_columns(), phrases[row.id])) for row in _page(_ranked(matched, sort), limit, offset)]
+    return [(row, word_snippet(row.word_columns(), phrases[row.id])) for row in _page(_ranked(matched, sort, phrases), limit, offset)]
 
 
 def _substring_route(pool: list[_Row], tree: Any, sort: SearchSort, limit: int, offset: int) -> list[tuple[_Row, str]]:
     phrases = {row.id: matched_phrases(tree, row.substring_columns(), _substring_hits) for row in pool if row.substring_indexed()}
     matched = [row for row in pool if phrases.get(row.id)]
-    return [(row, substring_snippet(row.substring_columns(), phrases[row.id])) for row in _page(_ranked(matched, sort), limit, offset)]
+    return [(row, substring_snippet(row.substring_columns(), phrases[row.id])) for row in _page(_ranked(matched, sort, phrases), limit, offset)]
 
 
 def _substring_retry(pool: list[_Row], text: str, sort: SearchSort, limit: int, offset: int) -> list[tuple[_Row, str]]:

@@ -22,6 +22,8 @@ from tools import delegate_tool, process_registry as processes
 from tools.process_registry_wait import completion_reaches_session
 from tools.registry import registry as tools
 from tools.terminal_tool import terminal_tool  # imported to register the real terminal handler
+from tests.fixtures.storage_read import session_row
+from tests.fixtures.storage_seed import seed_session
 
 
 def _call(name, args, owner):
@@ -201,8 +203,8 @@ async def test_gateway_watcher_follows_handoff_without_child_pin_or_duplicate(
     runner.adapters[Platform.TELEGRAM] = adapter
     source = SessionSource(platform=Platform.TELEGRAM, chat_id="123", thread_id="42", chat_type="group", user_id="u")
     entry = runner.session_store.get_or_create_session(source)
-    db = runner.session_store._db_for_key(entry.session_key)
-    db.create_session("child-durable-session", source="subagent", parent_session_id=entry.session_id)
+    db = runner.session_store._persistence_for_key(entry.session_key)
+    seed_session(db, "child-durable-session", "subagent", parent_session_id=entry.session_id)
     parent = _Parent(entry.session_id)
     gate, command = _command(tmp_path)
     first_poll = threading.Event()
@@ -248,7 +250,7 @@ async def test_gateway_watcher_follows_handoff_without_child_pin_or_duplicate(
             assert event.metadata["gateway_session_key"] == entry.session_key
             assert "HANDOFF_RESULT" in event.text and "collect worker result" in event.text
             assert runner.session_store.lookup_by_session_key(entry.session_key).session_id == parent.session_id
-        assert db.get_session(child.session_id)["source"] == "subagent"
+        assert session_row(db, child.session_id)["source"] == "subagent"
         adapter.send.assert_not_awaited()
         if mode == "off" and not new_session:
             assert child.proc is not None
@@ -263,4 +265,4 @@ async def test_gateway_watcher_follows_handoff_without_child_pin_or_duplicate(
             if not watcher.done():
                 watcher.cancel()
         await asyncio.gather(*watchers, return_exceptions=True)
-        db.close()
+        runner.session_store.close_all_db_handles()  # the store's cached handle, db included

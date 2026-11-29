@@ -1,6 +1,6 @@
 """Active replay stays bounded by the live context, not archived generations.
 
-Exercise SessionDB's public replay API on real SQLite stores. VM-step ratios
+Exercise the store's replay API on real SQLite stores. VM-step ratios
 avoid flaky wall-clock budgets while complete projection comparisons guard
 prompt bytes, id order, tool pairing, display reads, and repaired history.
 """
@@ -9,16 +9,27 @@ import copy
 
 import pytest
 
-from hermes_state import SessionDB
+from persistence.sqlite._holder import StoreHolder
+from persistence.sqlite.conversation._store.messages import (
+    _rows_to_conversation,
+    append_message,
+    append_messages_batch,
+    archive_and_compact,
+    get_messages_as_conversation,
+    get_resume_conversations,
+)
+from persistence.sqlite.conversation._store.sessions import create_session, end_session
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_holder import raw_holder
 
 
 @pytest.fixture()
 def db(tmp_path):
-    handle = SessionDB(tmp_path / "state.db")
+    store = open_persistence(profile_scope(home=tmp_path))
     try:
-        yield handle
+        yield raw_holder(store)
     finally:
-        handle.close()
+        store.close()
 
 
 def _archive(db, sid, count):
@@ -45,7 +56,7 @@ def _live(db, sid, label):
         {"role": "assistant", "content": f"{label} answer", "timestamp": 100.0,
          "api_content": "  exact provider answer\n", "finish_reason": "stop"},
     ]
-    db.append_messages_batch(sid, messages)
+    append_messages_batch(db, sid, messages)
     return messages
 
 
@@ -59,7 +70,7 @@ def _measured_replay(reader, sid, **kwargs):
 
     reader._conn.set_progress_handler(progress, 100)
     try:
-        result = reader.get_messages_as_conversation(sid, **kwargs)
+        result = get_messages_as_conversation(reader, sid, **kwargs)
     finally:
         reader._conn.set_progress_handler(None, 0)
     return result, callbacks
@@ -69,15 +80,15 @@ def _measured_replay(reader, sid, **kwargs):
 def test_active_replay_work_does_not_scale_with_archive(db, include_ancestors):
     for label, count in (("small", 2_000), ("large", 20_000)):
         root, tip = f"{label}-root", f"{label}-tip"
-        db.create_session(root, source="cli")
+        create_session(db, root, source="cli")
         _archive(db, root, count)
         _live(db, root, f"{label} root")
-        db.end_session(root, end_reason="compression")
-        db.create_session(tip, source="cli", parent_session_id=root)
+        end_session(db, root, end_reason="compression")
+        create_session(db, tip, source="cli", parent_session_id=root)
         _archive(db, tip, count)
         _live(db, tip, f"{label} tip")
 
-    reader = SessionDB(db.db_path, read_only=True)
+    reader = StoreHolder(db.db_path, read_only=True)
     try:
         small, small_steps = _measured_replay(reader, "small-tip", include_ancestors=include_ancestors)
         large, large_steps = _measured_replay(reader, "large-tip", include_ancestors=include_ancestors)
@@ -98,25 +109,25 @@ def test_active_replay_work_does_not_scale_with_archive(db, include_ancestors):
 
 @pytest.mark.parametrize("read_only", [False, True])
 def test_replay_preserves_complete_projection_and_display_scope(db, read_only):
-    db.create_session("root", source="cli")
+    create_session(db, "root", source="cli")
     _archive(db, "root", 20)
     _live(db, "root", "root")
-    db.end_session("root", end_reason="compression")
-    db.create_session("tip", source="cli", parent_session_id="root")
+    end_session(db, "root", end_reason="compression")
+    create_session(db, "tip", source="cli", parent_session_id="root")
     _archive(db, "tip", 30)
     _live(db, "tip", "tip")
     # A rewound row is audit-visible, never model- or compaction-display-visible.
-    row_id = db.append_message("tip", "assistant", "rewound", timestamp=50.0)
+    row_id = append_message(db, "tip", "assistant", "rewound", timestamp=50.0)
     db._write_sql("UPDATE messages SET active=0 WHERE id=?", (row_id,))
 
-    reader = SessionDB(db.db_path, read_only=True) if read_only else db
+    reader = StoreHolder(db.db_path, read_only=True) if read_only else db
     try:
         traced = []
         # Read-only uses its own connection; WAL uses the ordinary pooled reader.
         with reader._read_ctx() as conn:
             conn.set_trace_callback(traced.append)
         try:
-            active = reader.get_messages_as_conversation("tip", include_row_ids=True)
+            active = get_messages_as_conversation(reader, "tip", include_row_ids=True)
         finally:
             with reader._read_ctx() as conn:
                 conn.set_trace_callback(None)
@@ -128,39 +139,39 @@ def test_replay_preserves_complete_projection_and_display_scope(db, read_only):
             original_rows = conn.execute(original_sql).fetchall()
         assert [tuple(r) for r in current_rows] == [tuple(r) for r in original_rows]
         assert [m["_row_id"] for m in active] == [r["id"] for r in original_rows]
-        assert active == reader._rows_to_conversation(
+        assert active == _rows_to_conversation(reader, 
             original_rows, session_id="tip", include_ancestors=False,
             repair_alternation=False, include_row_ids=True)
         # The same boundary without physical ids includes CAS snapshots and alternation repair.
-        assert reader.get_messages_as_conversation("tip", repair_alternation=True) == reader._rows_to_conversation(
+        assert get_messages_as_conversation(reader, "tip", repair_alternation=True) == _rows_to_conversation(reader, 
             original_rows, session_id="tip", include_ancestors=False, repair_alternation=True)
-        lineage = reader.get_messages_as_conversation("tip", include_ancestors=True, include_row_ids=True)
+        lineage = get_messages_as_conversation(reader, "tip", include_ancestors=True, include_row_ids=True)
         assert len(lineage) == 8
         assert [m["_row_id"] for m in lineage] == sorted(m["_row_id"] for m in lineage)
-        audit = reader.get_messages_as_conversation("tip", include_inactive=True, include_row_ids=True)
-        display = reader.get_messages_as_conversation("tip", include_compacted=True, include_row_ids=True)
+        audit = get_messages_as_conversation(reader, "tip", include_inactive=True, include_row_ids=True)
+        display = get_messages_as_conversation(reader, "tip", include_compacted=True, include_row_ids=True)
         assert len(audit) == 35
         assert len(display) == 34
         assert any(m["content"] == "rewound" for m in audit)
         assert all(m["content"] != "rewound" for m in active + display)
-        model_resume, display_resume = reader.get_resume_conversations("tip")
-        assert model_resume == reader.get_messages_as_conversation(
+        model_resume, display_resume = get_resume_conversations(reader, "tip")
+        assert model_resume == get_messages_as_conversation(reader, 
             "tip", repair_alternation=True, include_row_ids=True)
-        assert display_resume == reader.get_messages_as_conversation(
+        assert display_resume == get_messages_as_conversation(reader, 
             "tip", include_ancestors=True, include_compacted=True, include_row_ids=True)
 
         # A second real writer appends after a compressor's snapshot watermark.
         watermark = active[-1]["_row_id"]
-        writer = SessionDB(db.db_path)
+        writer = StoreHolder(db.db_path)
         try:
             _live(writer, "tip", "late")
         finally:
             writer.close()
-        late = reader.get_messages_as_conversation("tip", include_row_ids=True)[len(active):]
+        late = get_messages_as_conversation(reader, "tip", include_row_ids=True)[len(active):]
         compacted = [{"role": "user", "content": "[CONTEXT COMPACTION] summary", "timestamp": 400.0}]
         compacted.extend(copy.copy(m) for m in active[1:])
-        db.archive_and_compact("tip", compacted, watermark=watermark)
-        restored = reader.get_messages_as_conversation("tip", repair_alternation=True)
+        archive_and_compact(db, "tip", compacted, watermark=watermark)
+        restored = get_messages_as_conversation(reader, "tip", repair_alternation=True)
         assert [m["content"] for m in restored] == [m["content"] for m in compacted + late]
         assert [m["message_uid"] for m in restored[-len(late):]] == [m["message_uid"] for m in late]
         assert [m["timestamp"] for m in restored[-len(late):]] == [300.0, 200.0, 100.0, 100.0]

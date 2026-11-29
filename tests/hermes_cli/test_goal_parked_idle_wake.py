@@ -300,10 +300,10 @@ def test_legacy_session_wait_without_liveness_uses_automatic_floor(hermes_home, 
 
     db = goals._get_session_db()
     assert db is not None
-    raw = db.get_meta(goals._meta_key("s-legacy-floor"))
+    raw = db.state_meta.get(goals._meta_key("s-legacy-floor"))
     payload = json.loads(raw)
     payload.pop("waiting_on_session_live_at_park", None)
-    db.set_meta(goals._meta_key("s-legacy-floor"), json.dumps(payload))
+    db.state_meta.set(goals._meta_key("s-legacy-floor"), json.dumps(payload))
     reloaded = goals.GoalManager("s-legacy-floor")
 
     assert reloaded.state is not None and reloaded.state.waiting_on_session_live_at_park is None
@@ -379,19 +379,20 @@ def test_competing_writer_cannot_land_inside_the_clear(hermes_home, monkeypatch)
 
 def test_clear_is_one_write_transaction(hermes_home):
     mgr = _park_on_session("s-txn", "proc_txn00000000")
-    db = goals._get_session_db()
+    from tests.fixtures.storage_holder import raw_holder
+    holder = raw_holder(goals._get_session_db())
     calls = []
-    real = db._execute_write
+    real = holder._execute_write
 
     def spy(fn, *a, **k):
         calls.append(fn)
         return real(fn, *a, **k)
 
-    db._execute_write = spy
+    holder._execute_write = spy
     try:
         assert mgr.clear_lifted_wait(mgr.state.waiting_since) is True
     finally:
-        db._execute_write = real
+        del holder._execute_write
     assert len(calls) == 1
     assert goals.load_goal("s-txn").waiting_on_session is None
 

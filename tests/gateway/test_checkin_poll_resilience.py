@@ -97,7 +97,7 @@ async def test_transient_config_failure_pauses_without_resetting_armed_attempt(f
     due = f.manager.state.due_at
     f.clock.now = due
     assert f.manager.start(due, f.work)
-    armed = f.db.get_meta("checkin:owner")
+    armed = f.db.state_meta.get("checkin:owner")
     attempt_at = f.manager.state.next_attempt_at
     seen, watches = dict(f.runner._checkin_seen), dict(f.runner._checkin_watch)
     f.clock.now = due + 100
@@ -106,7 +106,7 @@ async def test_transient_config_failure_pauses_without_resetting_armed_attempt(f
     event._checkin_pending_root = "owner"
     assert not await permits_metadata(f.runner, delivery_metadata(event, {}))
     await run_checkins.poll_checkins(f.runner)
-    assert f.db.get_meta("checkin:owner") == armed
+    assert f.db.state_meta.get("checkin:owner") == armed
     assert f.runner._checkin_seen == seen
     assert f.runner._checkin_watch == watches
     f.authority.admit_automation.assert_not_awaited()
@@ -114,7 +114,7 @@ async def test_transient_config_failure_pauses_without_resetting_armed_attempt(f
     failing = False
     f.clock.now = attempt_at - 1
     await run_checkins.poll_checkins(f.runner)
-    assert f.db.get_meta("checkin:owner") == armed
+    assert f.db.state_meta.get("checkin:owner") == armed
     f.authority.admit_automation.assert_not_awaited()
     f.clock.now = attempt_at
     await run_checkins.poll_checkins(f.runner)

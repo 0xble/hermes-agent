@@ -8,15 +8,20 @@ Owner checks arrive as data: ``live_guard`` is the gateway's runtime-coordinatio
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, ClassVar, Literal, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol, TypeVar, runtime_checkable
 
 from ..core.canonical import canonical_json
 from ..core.errors import AuthorityRefusal
 from ..core.identity import SessionId
 from .admissions import GateRefusal
 from .vocabulary import OwnerRule, admission_fingerprint
+
+if TYPE_CHECKING:
+    from ..conversation.messages import ConversationMessage
+
+_T = TypeVar("_T")
 
 __all__ = [
     "COMPACTED_TARGET_DETAIL",
@@ -583,6 +588,10 @@ class SessionRuntimeRepository(Protocol):
 
     def end_after_settlement(self, epoch: int, *, session_id: str, admission_id: str, generation: int, admission_epoch: int, reason: str) -> bool:
         """One conditional end: the epoch is current, ``runtime_generation`` is ``generation``, the admission is terminal on this session at ``(generation, admission_epoch)``, nothing on the session is pending, the row is open. Every miss is False."""
+        ...
+
+    def enter_privacy(self, session_id: str, publish: Callable[[tuple[ConversationMessage, ...]], _T]) -> _T:
+        """Run ``publish(prefix)`` once, while no durable write can begin, and return what it returns: the privacy boundary of an incognito interval. ``prefix`` is the session's saved conversation, as ``MessageRepository.read_conversation`` reads its compression tip with ``repair_alternation``. Before ``publish``, in the same exclusion: ``storage_unavailable`` on a read-only or closed store (never reopened under the boundary), then ``session_busy`` while the session's runtime lineage (the id, its local conversation's segments, its compression chain in both directions) has a worker execution registered, running or unknown, or an admission queued, started or unknown. ``publish`` runs with the store's writer exclusion and the process's privacy transition held, so a write admitted before the boundary has committed and one after it sees what ``publish`` registered; it must not call the store. A refusal or a raise from ``publish`` writes nothing. Writes nothing itself."""
         ...
 
     # Reads

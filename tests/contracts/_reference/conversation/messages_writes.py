@@ -146,13 +146,17 @@ class MessageWritesMixin(MessageBase):
     """Appends, detached results, replace, row edits, reactions and the cooldown."""
 
     def append(self, session_id: SessionId, message: NewMessage, *,
-               turn_lease_holder: Optional[str] = None, turn_lease_ttl_seconds: float = 300.0) -> MessageId:
+               turn_lease_holder: Optional[str] = None, turn_lease_ttl_seconds: float = 300.0,
+               archived: bool = False) -> MessageId:
         scope = self._backend.scope
         # Only the fields ``append_message`` takes are stored: given tool-call uids, absorbed uids and ``data_use`` are dropped.
         message = replace(message, tool_call_uids=None, tool_call_uid=None, absorbed_message_uids=(), data_use=())
         with self._write_transaction(scope):
             self._write_guards(scope, session_id, turn_lease_holder=turn_lease_holder, ttl=turn_lease_ttl_seconds)
-            return MessageId(insert_rows(self._ns(scope), self._created(scope, session_id), [message], keep_reasoning=True)[0].id)
+            row = insert_rows(self._ns(scope), self._created(scope, session_id), [message], keep_reasoning=True)[0]
+            if archived:
+                row.visibility = RowVisibility.COMPACTION_ARCHIVED
+            return MessageId(row.id)
 
     def append_batch(self, session_id: SessionId, messages: Sequence[NewMessage], *,
                      turn_lease_holder: Optional[str] = None, chunk_rows: Optional[int] = None,

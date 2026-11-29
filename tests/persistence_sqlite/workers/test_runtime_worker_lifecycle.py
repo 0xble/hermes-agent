@@ -72,14 +72,3 @@ def test_late_finalizers_cannot_mutate_successor_or_foreign_rows(backend, scope_
         assert get_session(holder, 'foreign')['ended_at'] is None
     finally:
         store.close()
-
-# Fork cases relocated from tests/hermes_state/test_runtime_worker_lifecycle.py.
-def setup_store(tmp_path):
-    db = SessionDB(tmp_path / 'state.db')
-    db.create_session('owned', 'cli', cwd='/reserved', profile_name='fixture')
-    db.create_session('foreign', 'cli', system_prompt='private')
-    epoch = begin_runtime_epoch(db, instance_id='fixture')
-    scope = dict(epoch=epoch, execution_id='worker', session_id='owned', generation=0)
-    register_worker_execution(db, **scope, kind='compute', adoption_secret='private')
-    store = RuntimeSessionStore(lambda method, **p: mutate_worker_execution(db, **p), scope, tmp_path / 'outbox')
-    return db, store, scope

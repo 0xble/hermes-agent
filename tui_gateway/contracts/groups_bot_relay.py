@@ -1,5 +1,5 @@
-"""Hosted Group Chat rooms (``groups.*``), cross-connection bot relay (``bot_relay.*``),
-and the authenticated dashboard browser controller (``browser.controller.*``).
+"""Hosted Group Chat rooms (``groups.*``), cross-connection bot relay (``bot_relay.*``), teammate
+deliveries (``bot_delivery.*``) and the authenticated dashboard browser controller (``browser.controller.*``).
 
 Handlers: ``tui_gateway/methods_groups.py``, ``tui_gateway/methods_bot_relay.py``. Room / event / page shapes are produced by
 ``gateway/hosted_rooms.py`` (``_room_from_row`` / ``_event_from_row`` / ``read_events``) and
@@ -692,6 +692,46 @@ class BotRelayReplyParams(ProfileParams):
 
 method("bot_relay.reply", params=BotRelayReplyParams, result=OkResult,
        doc="Write a relayed reply and/or typed error for an envelope so the sender-side waiter resolves.")
+
+
+# ── teammate deliveries a bot is waiting on ───────────────────────────────────────────────────
+
+
+class BotDeliveryListParams(ProfileParams):
+    """``profile`` is the SENDER bot; it routes the call to that profile's connection."""
+
+
+class BotDeliveryState(WireEnum):
+    queued = "queued"
+    claimed = "claimed"
+    working = "working"
+    waiting_on_you = "waiting_on_you"
+    failed = "failed"
+
+
+class BotDeliveryRow(Result):
+    """``tools/bot_delivery_status.py::list_sender_deliveries``. ``since`` is the receipt's last
+    write (epoch seconds); ``waiting_on`` is set for ``waiting_on_you``, ``reason`` (+ ``error``)
+    for ``failed`` — ``unknown_outcome`` means the target may have acted: never resend it."""
+
+    delivery_id: str
+    target: str
+    target_handle: str
+    state: BotDeliveryState
+    since: float
+    preview: str
+    waiting_on: str | None = None
+    reason: str | None = None
+    error: str | None = None
+
+
+class BotDeliveryListResult(Result):
+    sender: str
+    deliveries: list[BotDeliveryRow]
+
+
+method("bot_delivery.list", params=BotDeliveryListParams, result=BotDeliveryListResult,
+       doc="Read-only: this bot's unsettled message_agent deliveries to local teammates, newest first.")
 
 
 # ── browser controller ────────────────────────────────────────────────────────────────────────

@@ -7,7 +7,7 @@ What each group of verbs does:
 3. Hygiene streak: an atomic ``+1`` returning the new value; reset deletes the row; an empty key answers 1 (or does nothing) without a write.
 4. Handoffs (the ``handoff_*`` columns of the session row): request arms from no state, ``completed`` or ``failed``, and with ``require_settled`` refuses first, in the same write, while durable work owns the session (:class:`persistence.core.errors.HandoffUnsettled`); the watcher re-checks that condition before it repoints; claim moves ``pending`` to ``running`` once; fail stores the error cut to 500 characters, optionally only from ``only_states``; the stale-running reclaim fails every ``running`` row in one write and never raises.
 5. Delegation ledger (``async_delegations``): dispatch is an insert-or-replace of a ``running`` row with a ``pending`` delivery; the delivery claim admits one consumer, spends one attempt, and is settled by complete, release (dropped once the budget is spent), defer (refunds the attempt) or drop; a claim on an id with no row is True with no write. The sweeps take the caller's owner probe and the copies it lost as data (``dead_owners``, ``lost_ids``) and offer nothing themselves: the helpers in tools/async_delegation.py offer the returned rows after the commit. The ledger also keeps the durable subagent records (``resumable_subagents``, :mod:`persistence.authority.subagents`); the boot recovery writes both in one transaction.
-6. Delivery obligations (``delivery_obligations``): record is an insert-or-replace of a ``pending`` row followed by the retention prune in the same write; the sweeps take the owner probe as data and claim each row guarded on its previous owner stamp.
+6. Delivery obligations (``delivery_obligations``): record is an insert-or-replace of a ``pending`` row followed by the retention prune in the same write; the sweeps take the owner probe as data and claim each row guarded on its previous owner stamp. A row carries the resume owner of the turn it answers (:class:`ObligationResume`) back out of every claim, so recovery can tell a supervisor check-in from an ordinary reply; with ``hold_attempting_seconds`` the runtime sweep sends one chat's rows in the order they were recorded.
 """
 
 from __future__ import annotations
@@ -60,6 +60,7 @@ __all__ = [
     "HandoffState",
     "HandoffStatus",
     "InflightDelegation",
+    "ObligationResume",
     "OrphanCompletion",
     "OwnerStamp",
     "PendingCompletion",
@@ -120,9 +121,9 @@ OBLIGATION_STALE_AFTER_SECONDS = 24 * 60 * 60
 OBLIGATION_RETENTION_SECONDS = 7 * 24 * 60 * 60
 #: Rows the obligation prune keeps.
 OBLIGATION_MAX_ROWS = 500
-#: The marker a claimed reconnect replay carries.
-OBLIGATION_RECONNECTED_MARKER = ("♻️ Recovered reply — the messaging platform reconnected after the original "
-                                 "delivery failed, so this may be a duplicate:\n\n")
+#: The marker a claimed reconnect replay carries. Deliberately neutral: it keeps the one fact the reader needs (the
+#: reply may already have arrived) without exposing transport lifecycle, and a boot-recovered crash uses the same text.
+OBLIGATION_RECONNECTED_MARKER = "♻️ Recovered reply — this may be a duplicate:\n\n"
 #: The marker a claimed flood-refused row carries.
 OBLIGATION_FLOOD_MARKER = ("♻️ Recovered reply — the messaging platform's rate limit refused the original, so part of "
                            "it may already have arrived above:\n\n")
@@ -401,8 +402,19 @@ class FinishedDelegationRow:
 
 
 @dataclass(frozen=True, slots=True)
+class ObligationResume:
+    """The resume owner of the turn an obligation answers, stored on the row as written: the session's resume marker (session id, token, ``marked_at`` as ISO text), the turn id, and whether the turn was a supervisor check-in. A legacy row reads as the empty value."""
+
+    marker_session_id: Optional[str] = None
+    marker_token: Optional[str] = None
+    marker_marked_at: Optional[str] = None
+    turn_id: Optional[str] = None
+    supervisor_checkin: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class ClaimedObligation:
-    """An obligation a sweep claimed or adopted. Fields a row leaves unset (``marker``, ``runtime_recovery``, ``last_error``, ``adopted``, ``not_before``, and ``needs_marker`` on an adopted row) are ``None``/``False``. ``attempts`` is the count after the claim (unchanged on adoption)."""
+    """An obligation a sweep claimed or adopted. Fields a row leaves unset (``marker``, ``runtime_recovery``, ``last_error``, ``adopted``, ``not_before``, and ``needs_marker`` on an adopted row) are ``None``/``False``; an adopted row keeps its ``last_error``. ``attempts`` is the count after the claim (unchanged on adoption). ``resume`` is the row's stored resume owner."""
 
     obligation_id: str
     session_key: str
@@ -418,6 +430,7 @@ class ClaimedObligation:
     last_error: Optional[str] = None
     adopted: bool = False
     not_before: Optional[float] = None
+    resume: ObligationResume = ObligationResume()
 
 
 @dataclass(frozen=True, slots=True)
@@ -585,20 +598,24 @@ class CoordinationRepository(SubagentLedger, Protocol):
 
     # ── delivery obligations (gateway/delivery_ledger.py) ──
 
-    def record_delivery_obligation(self, *, obligation_id: str, session_key: str, platform: str, chat_id: str, thread_id: Optional[str], content: str, adapter_profile: Optional[str] = None, owner: OwnerStamp) -> None:
-        """Insert or replace a ``pending`` row with 0 attempts, stamped to ``owner`` (``adapter_profile`` stripped, ``'default'`` when unset), then the retention prune in the same write."""
+    def record_delivery_obligation(self, *, obligation_id: str, session_key: str, platform: str, chat_id: str, thread_id: Optional[str], content: str, adapter_profile: Optional[str] = None, owner: OwnerStamp, resume: ObligationResume = ObligationResume()) -> None:
+        """Insert or replace a ``pending`` row with 0 attempts, stamped to ``owner`` (``adapter_profile`` stripped, ``'default'`` when unset) and carrying ``resume``, then the retention prune in the same write."""
         ...
 
-    def record_crash_left_reply(self, *, obligation_id: str, session_key: str, platform: str, chat_id: str, thread_id: Optional[str], content: str, since: float, adapter_profile: Optional[str] = None) -> None:
-        """Insert-or-ignore an unowned ``attempting`` row unless a row with this session key and content was created at or after ``since``."""
+    def record_crash_left_reply(self, *, obligation_id: str, session_key: str, platform: str, chat_id: str, thread_id: Optional[str], content: str, since: float, adapter_profile: Optional[str] = None, resume: ObligationResume = ObligationResume(), part: bool = False, boundary: bool = False) -> None:
+        """Insert-or-ignore an unowned row with 0 attempts carrying ``resume``: ``attempting`` (a streamed reply may be on screen), or ``pending`` for a ``boundary`` notice that is never streamed. Unless ``part`` (a copy part whose per-part id is its only identity), nothing is inserted when a row with this session key and content was created at or after ``since``."""
         ...
 
     def mark_obligation_attempting(self, *, obligation_id: str) -> None:
         """State ``attempting``, ``updated_at`` now, error cleared."""
         ...
 
-    def mark_obligation_delivered(self, *, obligation_id: str) -> None:
-        """State ``delivered``, ``updated_at`` now, error cleared."""
+    def mark_obligation_delivered(self, *, obligation_id: str, error: str = '') -> None:
+        """State ``delivered``, ``updated_at`` now, ``last_error`` ``error[:500]`` or NULL (a delivery note, such as a thread fallback)."""
+        ...
+
+    def mark_obligation_abandoned(self, *, obligation_id: str, error: str = '') -> None:
+        """State ``abandoned``, ``updated_at`` now, ``last_error`` ``error[:500]`` or NULL, whatever the owner."""
         ...
 
     def mark_obligation_failed(self, *, obligation_id: str, error: str = '') -> None:
@@ -613,8 +630,8 @@ class CoordinationRepository(SubagentLedger, Protocol):
         """One write: the sweep loop, with ``dead_owners`` as the owner probe (a stamp not in the set counts as live); exhausted rows abandoned, a flood row inside its wait adopted, else a claim guarded on the previous owner."""
         ...
 
-    def sweep_failed_obligations_for_runtime(self, platform: str, *, now: Optional[float] = None, profile: Optional[str] = None, owner: OwnerStamp, due: Sequence[RetryDue]) -> tuple[ClaimedObligation, ...]:
-        """``owner.started_at`` None returns () without store access; one write over ``due`` in order, each row re-checked unchanged (state, platform, profile, exact owner, ``updated_at``, ``last_error``, ``attempts``), exhausted abandoned, not yet due skipped, else claimed with the reconnect (or flood) marker."""
+    def sweep_failed_obligations_for_runtime(self, platform: str, *, now: Optional[float] = None, profile: Optional[str] = None, owner: OwnerStamp, due: Sequence[RetryDue], abandon: Sequence[RetryCandidate] = (), hold_attempting_seconds: Optional[float] = None) -> tuple[ClaimedObligation, ...]:
+        """``owner.started_at`` None returns () without store access; one write. Each ``abandon`` row still unchanged is abandoned first. Then over ``due`` in order, each row re-checked unchanged (state, platform, profile, exact owner, ``updated_at``, ``last_error``, ``attempts``), exhausted abandoned, not yet due skipped, else claimed with the reconnect (or flood) marker. With ``hold_attempting_seconds`` the rows are walked in recorded order (``created_at``, then insertion) instead, and a chat (``chat_id``, ``thread_id``) is held for the rest of the sweep by an earlier row of this owner that is ``attempting`` and was updated less than that many seconds ago, or that is due but not yet; a failed row absent from ``due`` never holds."""
         ...
 
     # ── reads ──
@@ -649,6 +666,10 @@ class CoordinationRepository(SubagentLedger, Protocol):
 
     def list_owned_failed_obligations(self, *, owner: OwnerStamp) -> tuple[FailedObligationRow, ...]:
         """``failed`` rows stamped exactly to ``owner``; ``owner.started_at`` None returns () without a read."""
+        ...
+
+    def list_obligation_contents_since(self, *, session_key: str, since: float) -> tuple[str, ...]:
+        """One read: the content of every obligation of ``session_key`` created at or after ``since``, in any state, one entry per row."""
         ...
 
     def list_inflight_delegations(self) -> tuple[InflightDelegation, ...]:

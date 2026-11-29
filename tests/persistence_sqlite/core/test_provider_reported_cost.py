@@ -11,28 +11,29 @@ import pytest
 
 from agent.insights import InsightsEngine
 from agent.usage_pricing import normalize_usage
-from hermes_state import SessionDB
+from persistence.sqlite.conversation._store.sessions import create_session
+from persistence.sqlite.conversation._store.usage import update_token_counts, usage_totals
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_holder import raw_holder
 
 
 @pytest.fixture()
 def db(tmp_path):
-    session_db = SessionDB(db_path=tmp_path / "state.db")
+    session_db = open_persistence(profile_scope(home=tmp_path))
     yield session_db
     session_db.close()
 
 
 def _billed(db, session_id, amount, **extra):
     """The main-turn write the agent queues for a provider-billed call (agent/turn_usage.py)."""
-    db.update_token_counts(
-        session_id, input_tokens=10, output_tokens=5, model="m", billing_provider="openrouter",
+    update_token_counts(raw_holder(db), session_id, input_tokens=10, output_tokens=5, model="m", billing_provider="openrouter",
         estimated_cost_usd=amount, cost_status="actual", cost_source="provider_cost_api",
         api_call_count=1, **extra,
     )
 
 
 def _estimated(db, session_id, amount):
-    db.update_token_counts(
-        session_id, input_tokens=10, output_tokens=5, model="m", billing_provider="openrouter",
+    update_token_counts(raw_holder(db), session_id, input_tokens=10, output_tokens=5, model="m", billing_provider="openrouter",
         estimated_cost_usd=amount, cost_status="estimated", cost_source="official_docs_snapshot",
         api_call_count=1,
     )
@@ -41,16 +42,16 @@ def _estimated(db, session_id, amount):
 def _displayed(db, session_id):
     """Every shipped reader of a session's spend: the store total, the session-filter SQL,
     the Desktop/project fallback, and Insights' overview and per-model totals."""
-    db.flush_token_counts()
-    row = dict(db._conn.execute(
+    raw_holder(db).flush_token_counts()
+    row = dict(raw_holder(db)._conn.execute(
         "SELECT estimated_cost_usd, actual_cost_usd, cost_status,"
         " COALESCE(actual_cost_usd, estimated_cost_usd, 0) AS shown FROM sessions WHERE id = ?",
         (session_id,),
     ).fetchone())
-    report = InsightsEngine(db).generate(days=30)
+    report = InsightsEngine(db, persistence=db).generate(days=30)
     return {
         **row,
-        "usage_totals": db.usage_totals(min_message_count=0)["cost_usd"],
+        "usage_totals": usage_totals(raw_holder(db), min_message_count=0)["cost_usd"],
         "or_fallback": float(row["actual_cost_usd"] or row["estimated_cost_usd"] or 0),
         "insights_models": sum(m["cost"] for m in report["models"]),
         "insights_model_actual": sum(m["actual_cost"] for m in report["models"]),
@@ -58,14 +59,14 @@ def _displayed(db, session_id):
 
 
 def _model_row(db, session_id):
-    return dict(db._conn.execute(
+    return dict(raw_holder(db)._conn.execute(
         "SELECT estimated_cost_usd, actual_cost_usd, cost_status, cost_source"
         " FROM session_model_usage WHERE session_id = ? AND task = ''", (session_id,),
     ).fetchone())
 
 
 def test_billed_call_persists_amount_once_and_marks_it_actual(db):
-    db.create_session(session_id="s", source="cli", model="m")
+    create_session(raw_holder(db), session_id="s", source="cli", model="m")
     _billed(db, "s", 0.03)
     _billed(db, "s", 0.02)
 
@@ -86,7 +87,7 @@ def test_billed_call_persists_amount_once_and_marks_it_actual(db):
 
 
 def test_billed_then_estimated_call_is_not_double_counted(db):
-    db.create_session(session_id="s", source="cli", model="m")
+    create_session(raw_holder(db), session_id="s", source="cli", model="m")
     _billed(db, "s", 0.03)
     _estimated(db, "s", 0.50)
 
@@ -98,9 +99,8 @@ def test_billed_then_estimated_call_is_not_double_counted(db):
 def test_legacy_dual_written_actual_row_then_estimated_call_shows_3_50(db):
     """Opposite-class case from the fourth P1: est=3, actual=3, status actual (displayed $3), then a
     genuinely estimated $0.50 call. Base behaviour is preserved: $3.00 is shown, never $6.50."""
-    db.create_session(session_id="legacy", source="cli", model="m")
-    db.update_token_counts(
-        "legacy", input_tokens=10, model="m", billing_provider="openrouter",
+    create_session(raw_holder(db), session_id="legacy", source="cli", model="m")
+    update_token_counts(raw_holder(db), "legacy", input_tokens=10, model="m", billing_provider="openrouter",
         estimated_cost_usd=3.0, actual_cost_usd=3.0, cost_status="actual", cost_source="provider_cost_api",
         api_call_count=1,
     )
@@ -116,9 +116,8 @@ def test_legacy_dual_written_actual_row_then_estimated_call_shows_3_50(db):
 
 
 def test_legacy_dual_written_actual_row_then_billed_call_adds_the_billed_amount_once(db):
-    db.create_session(session_id="legacy", source="cli", model="m")
-    db.update_token_counts(
-        "legacy", input_tokens=10, model="m", billing_provider="openrouter",
+    create_session(raw_holder(db), session_id="legacy", source="cli", model="m")
+    update_token_counts(raw_holder(db), "legacy", input_tokens=10, model="m", billing_provider="openrouter",
         estimated_cost_usd=3.0, actual_cost_usd=3.0, cost_status="actual", cost_source="provider_cost_api",
         api_call_count=1,
     )
@@ -130,22 +129,22 @@ def test_legacy_dual_written_actual_row_then_billed_call_adds_the_billed_amount_
 
 
 def test_rows_without_a_provider_amount_keep_base_columns(db):
-    db.create_session(session_id="e", source="cli", model="m")
+    create_session(raw_holder(db), session_id="e", source="cli", model="m")
     _estimated(db, "e", 0.50)
-    db.update_token_counts("e", input_tokens=10, model="m", estimated_cost_usd=1.25, actual_cost_usd=1.0,
+    update_token_counts(raw_holder(db), "e", input_tokens=10, model="m", estimated_cost_usd=1.25, actual_cost_usd=1.0,
                            cost_status="estimated", cost_source="provider", api_call_count=1)
 
-    db.flush_token_counts()
-    row = dict(db._conn.execute(
+    raw_holder(db).flush_token_counts()
+    row = dict(raw_holder(db)._conn.execute(
         "SELECT estimated_cost_usd, actual_cost_usd, cost_status FROM sessions WHERE id = 'e'").fetchone())
     assert row == {"estimated_cost_usd": pytest.approx(1.75), "actual_cost_usd": pytest.approx(1.0),
                    "cost_status": "estimated"}
 
 
 def test_queued_billed_deltas_coalesce_to_the_same_totals(db):
-    db.create_session(session_id="q", source="cli", model="m")
+    create_session(raw_holder(db), session_id="q", source="cli", model="m")
     for amount in (0.01, 0.02, 0.03):
-        db.queue_token_counts("q", input_tokens=10, model="m", billing_provider="openrouter",
+        raw_holder(db).queue_token_counts("q", input_tokens=10, model="m", billing_provider="openrouter",
                               estimated_cost_usd=amount, cost_status="actual",
                               cost_source="provider_cost_api", api_call_count=1)
     shown = _displayed(db, "q")
@@ -154,8 +153,8 @@ def test_queued_billed_deltas_coalesce_to_the_same_totals(db):
 
 
 def _cost_state(db, session_id):
-    db.flush_token_counts()
-    session = dict(db._conn.execute(
+    raw_holder(db).flush_token_counts()
+    session = dict(raw_holder(db)._conn.execute(
         "SELECT estimated_cost_usd, actual_cost_usd, cost_status FROM sessions WHERE id = ?",
         (session_id,),
     ).fetchone())
@@ -165,14 +164,14 @@ def _cost_state(db, session_id):
 
 def _apply_sequential(db, session_id, deltas):
     for delta in deltas:
-        db.update_token_counts(session_id, **delta)
+        update_token_counts(raw_holder(db), session_id, **delta)
     return _cost_state(db, session_id)
 
 
 def _apply_coalesced(db, session_id, deltas):
     # Exercise the same batch seam used by the queue writer, while keeping the
     # comparison deterministic instead of depending on writer-thread timing.
-    db._apply_token_batch([(session_id, dict(delta)) for delta in deltas])
+    raw_holder(db)._apply_token_batch([(session_id, dict(delta)) for delta in deltas])
     return _cost_state(db, session_id)
 
 
@@ -240,8 +239,8 @@ def _apply_coalesced(db, session_id, deltas):
 def test_coalesced_cost_write_shapes_match_sequential_sessiondb(db, deltas, expected_session_actual,
                                                                   expected_model_actual):
     """Batch coalescing must preserve SessionDB cost semantics for every write shape."""
-    db.create_session(session_id="sequential", source="cli", model="m")
-    db.create_session(session_id="coalesced", source="cli", model="m")
+    create_session(raw_holder(db), session_id="sequential", source="cli", model="m")
+    create_session(raw_holder(db), session_id="coalesced", source="cli", model="m")
     route = {"model": "m", "billing_provider": "openrouter", "cost_source": "provider_cost_api",
              "cost_status": "actual", "api_call_count": 1}
     sequential_deltas = [{**route, **delta} for delta in deltas]
@@ -268,10 +267,12 @@ def test_main_turn_persists_provider_reported_cost(tmp_path, monkeypatch):
     from agent import turn_usage
     from run_agent import AIAgent
 
-    session_db = SessionDB(db_path=tmp_path / "turn.db")
+    turn_home = tmp_path / "turn"
+    turn_home.mkdir()
+    session_db = open_persistence(profile_scope(home=turn_home))
     agent = AIAgent(api_key="k", base_url="https://openrouter.ai/api/v1", provider="openrouter",
                     api_mode="chat_completions", model="openai/gpt-5.4-mini", session_id="t", platform="cli",
-                    session_db=session_db, quiet_mode=True, skip_context_files=True, skip_memory=True,
+                    session_db=session_db, persistence=session_db, quiet_mode=True, skip_context_files=True, skip_memory=True,
                     save_trajectories=False, enabled_toolsets=["file"])
     try:
         usage = SimpleNamespace(prompt_tokens=1000, completion_tokens=50, total_tokens=1050, cost=0.0123,

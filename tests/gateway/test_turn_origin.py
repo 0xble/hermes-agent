@@ -426,10 +426,10 @@ class _Receiver:
     def __init__(self, accept=True):
         self.accept = accept
 
-    def steer(self, text):
+    def steer(self, text, *, human=True):
         return self.accept
 
-    def redirect(self, text):
+    def redirect(self, text, *, human=True):
         return self.accept
 
 
@@ -525,7 +525,7 @@ async def test_session_steer_and_redirect_clear_the_origin_only_once_accepted(ve
     authority.runner._peek_session_state = {'route': SimpleNamespace(turn=turn)}.get
     monkeypatch.setattr(authority, 'check_approval_generation', lambda *a: None)
     agent = None if outcome == 'no_agent' else _Receiver(accept=outcome != 'refused')
-    monkeypatch.setattr(authority, 'steer_agent', lambda *a: (None, True) if outcome == 'latched' else (agent, False))
+    monkeypatch.setattr(authority, 'steer_agent', lambda *a, human=True: (None, True) if outcome == 'latched' else (agent, False))
     reply = await correct(SimpleNamespace(authority=authority, actor=ACTOR), REF,
                           {'session_id': 's', 'text': 'use the staging db', 'execution_generation': 1}, verb=verb)
     assert (reply['status'] != 'rejected') is clears

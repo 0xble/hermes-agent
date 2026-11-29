@@ -14,7 +14,8 @@ def test_shared_bot_named_topic_is_persisted_in_the_bot_owners_config(tmp_path, 
     from cron.scheduler_preflight import SharedRouteAdapters
     from gateway.profile_routing import ProfileRoute
     from hermes_constants import reset_hermes_home_override, set_hermes_home_override
-    from hermes_state_registry import acquire, release_or_close
+    from persistence.conversation.sessions import NewSession
+    from persistence_assembly import open_persistence, profile_scope
     from tests.gateway.conftest import _ensure_telegram_mock
 
     _ensure_telegram_mock()
@@ -26,12 +27,12 @@ def test_shared_bot_named_topic_is_persisted_in_the_bot_owners_config(tmp_path, 
         (home / "config.yaml").write_text("platforms: {}\n")
     monkeypatch.setenv("HERMES_HOME", str(owner))  # the primary bot is built in its own profile
     adapter = TelegramAdapter(PlatformConfig(enabled=True, token="fake", extra={}))
-    db = acquire(owner / "state.db")
-    adapter._session_store = SimpleNamespace(_db=db)
+    db = open_persistence(profile_scope(home=owner))
+    adapter._session_store = SimpleNamespace(persistence=db)
 
     async def create_topic(chat_id, name, **_):
-        db.create_session("brief", source="telegram", profile_name="default")
-        db.bind_telegram_topic(chat_id=str(chat_id), thread_id="4242", user_id=str(chat_id),
+        db.sessions.create(NewSession(session_id="brief", source="telegram", profile_name="default"))
+        db.routing.bind_topic(chat_id=str(chat_id), thread_id="4242", user_id=str(chat_id),
                               session_key=f"agent:main:telegram:dm:{chat_id}:4242", session_id="brief",
                               managed_mode="automation")
         return 4242
@@ -69,7 +70,7 @@ def test_shared_bot_named_topic_is_persisted_in_the_bot_owners_config(tmp_path, 
             error = _deliver_result(job, "daily brief", adapters=shared, loop=loop)
     finally:
         reset_hermes_home_override(token)
-        release_or_close(db)
+        db.close()
 
     assert error is None and sent == ["4242"]
     owner_cfg = yaml.safe_load((owner / "config.yaml").read_text())

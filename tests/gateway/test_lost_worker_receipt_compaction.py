@@ -13,11 +13,10 @@ from gateway.session_authority import admission_row
 from hermes_cli.process_identity import worker_birth
 from persistence.authority.runtime import Reset
 from persistence.conversation.messages import NewMessage
-from hermes_state_runtime import admit_session_input, claim_session_input, mutate_worker_execution, recover_session_inputs, register_worker_execution
+from persistence_assembly import open_persistence, profile_scope, store_location
 from tests.fixtures.storage_holder import raw_holder
 from tests.fixtures.storage_seed import seed_session
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
-from tests.fakes.runtime_owner import begin_runtime_epoch
 
 READ = dict(target='s', include_ancestors=False, include_inactive=False, repair_alternation=False,
             include_row_ids=False, include_compacted=False)

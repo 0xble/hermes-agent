@@ -12,10 +12,12 @@ import sys
 
 import pytest
 
-from gateway.runtime_ownership import OwnershipConflict, exclusive_maintenance, process_ownership
-from hermes_state import SessionDB
-from hermes_state_runtime import begin_runtime_epoch
+from gateway.runtime_ownership import exclusive_maintenance, process_ownership
+from persistence.core.errors import AuthorityRefusal
+from persistence.sqlite.authority._runtime_ends import begin_runtime_epoch
+from persistence_assembly import open_persistence, profile_scope
 from tests.fakes.runtime_owner import begin_runtime_epoch as begin_fixture_epoch
+from tests.fixtures.storage_holder import raw_holder
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="POSIX flock stand-in for the live owner")
 
@@ -32,10 +34,11 @@ sys.stdin.read()
 def store(tmp_path):
     home = tmp_path / "home"
     home.mkdir()
-    db = SessionDB(db_path=home / "state.db")
-    live_epoch = begin_fixture_epoch(db, instance_id="live-gateway")
+    handle = open_persistence(profile_scope(home=home))
+    db = raw_holder(handle)
+    live_epoch = begin_fixture_epoch(handle, instance_id="live-gateway")
     yield home, db, live_epoch
-    db.close()
+    handle.close()
 
 
 @pytest.fixture(params=["gateway.lock", "gateway.b.lock"], ids=["slot-a", "slot-b"])
@@ -60,8 +63,9 @@ def _store_epoch(db):
 
 def test_foreign_begin_is_refused_and_leaves_the_live_epoch(store, live_owner):
     _home, db, live_epoch = store
-    with pytest.raises(OwnershipConflict, match="another process owns"):
+    with pytest.raises(AuthorityRefusal, match="ownership_conflict") as refused:
         begin_runtime_epoch(db, instance_id="owner")
+    assert "another process owns" in refused.value.detail
     assert _store_epoch(db) == (live_epoch, "live-gateway")
 
 
@@ -95,7 +99,7 @@ def test_an_unopenable_lock_counts_as_held(store):
     lock.touch()
     lock.chmod(0)
     try:
-        with pytest.raises(OwnershipConflict):
+        with pytest.raises(AuthorityRefusal, match="ownership_conflict"):
             begin_runtime_epoch(db, instance_id="owner")
     finally:
         lock.chmod(0o600)
@@ -128,7 +132,7 @@ def test_a_slot_b_reservation_cannot_begin_over_a_serving_slot_a(store, monkeypa
         _sibling_answers(monkeypatch, answer)
         owner = _reserve_as(monkeypatch, home, "b")
         try:
-            with pytest.raises(OwnershipConflict):
+            with pytest.raises(AuthorityRefusal, match="ownership_conflict"):
                 begin_runtime_epoch(db, instance_id="slot-b")
             assert _store_epoch(db) == (live_epoch, "live-gateway")
             # Only a zero-cut promotion passes the successor allowance.
@@ -161,6 +165,6 @@ def test_an_active_slot_may_begin_beside_an_unpromoted_standby(store, monkeypatc
 def test_the_successor_allowance_needs_a_reservation(store, live_owner):
     """A lock-less probe gains nothing by claiming to be a successor."""
     _home, db, live_epoch = store
-    with pytest.raises(OwnershipConflict):
+    with pytest.raises(AuthorityRefusal, match="ownership_conflict"):
         begin_runtime_epoch(db, instance_id="owner", successor=True)
     assert _store_epoch(db) == (live_epoch, "live-gateway")

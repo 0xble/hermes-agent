@@ -2,7 +2,7 @@
 
 The compaction commit re-folds display generations (#122167) by recomputing the display key of
 every display-visible row: every row the session ever compacted. On 2026-10-11 10:57 one such
-commit held ``SessionDB._lock`` while 21 turns and 55 threads queued behind it. The history
+commit held the store writer lock (``StoreHolder._lock``) while 21 turns and 55 threads queued behind it. The history
 read now happens on a pooled reader before the lock; under the lock only rows the snapshot did
 not see, or that changed since, are recomputed. The fold result must stay identical.
 """
@@ -12,7 +12,10 @@ import threading
 
 import pytest
 
-from agent.context_compressor import (
+from persistence.sqlite.conversation._store import messages as transcript
+from persistence.sqlite.conversation._store.sessions import create_session
+from persistence_assembly import open_persistence, profile_scope
+from session_rules.turns import (
     HISTORICAL_TASK_HEADING,
     SUMMARY_PREFIX,
     _MERGED_PRIOR_CONTEXT_HEADER,
@@ -20,7 +23,7 @@ from agent.context_compressor import (
     _SUMMARY_END_MARKER,
     split_user_originated_turn,
 )
-from hermes_state import SessionDB
+from tests.fixtures.storage_holder import raw_holder
 
 
 def _fold_state(db, sid):
@@ -30,22 +33,22 @@ def _fold_state(db, sid):
 
 
 def _session_with_history(db, sid, turns=30):
-    db.create_session(sid, source="telegram")
+    create_session(db, sid, source="telegram")
     for i in range(turns):
-        db.append_message(sid, "user", f"question {i}", timestamp=1727000000.0 + 2 * i)
-        db.append_message(sid, "assistant", f"answer {i}", timestamp=1727000001.0 + 2 * i)
-    live = db.get_messages_as_conversation(sid)
-    db.archive_and_compact(sid, [{"role": "user", "content": "[summary]"}] + live[-2:], tail_count=2)
+        transcript.append_message(db, sid, "user", f"question {i}", timestamp=1727000000.0 + 2 * i)
+        transcript.append_message(db, sid, "assistant", f"answer {i}", timestamp=1727000001.0 + 2 * i)
+    live = transcript.get_messages_as_conversation(db, sid)
+    transcript.archive_and_compact(db, sid, [{"role": "user", "content": "[summary]"}] + live[-2:], tail_count=2)
     for i in range(turns, turns + 3):
-        db.append_message(sid, "user", f"question {i}", timestamp=1727000000.0 + 2 * i)
-        db.append_message(sid, "assistant", f"answer {i}", timestamp=1727000001.0 + 2 * i)
+        transcript.append_message(db, sid, "user", f"question {i}", timestamp=1727000000.0 + 2 * i)
+        transcript.append_message(db, sid, "assistant", f"answer {i}", timestamp=1727000001.0 + 2 * i)
     return db._read_one("SELECT MAX(id) FROM messages WHERE session_id = ?", (sid,))[0]
 
 
 @pytest.fixture()
 def db(tmp_path):
-    store = SessionDB(tmp_path / "state.db")
-    yield store
+    store = open_persistence(profile_scope(home=tmp_path))
+    yield raw_holder(store)
     store.close()
 
 
@@ -54,9 +57,9 @@ def test_writers_proceed_while_compaction_rereads_history(db, monkeypatch):
     history_max = _session_with_history(db, sid)
     assert db._wal_active
     entered, release = threading.Event(), threading.Event()
-    real_key = SessionDB._display_dedupe_key
+    real_key = transcript._display_dedupe_key
 
-    def slow_key(self, row):
+    def slow_key(holder, row):
         # The first historical row the compactor decodes stalls, as a cold page read does on a
         # saturated disk. Wherever that read runs, it must not be under the writer lock.
         row_id = row["id"] if "id" in row.keys() else None  # inserts key a plain dict
@@ -64,15 +67,16 @@ def test_writers_proceed_while_compaction_rereads_history(db, monkeypatch):
                 and row_id <= history_max and not entered.is_set()):
             entered.set()
             assert release.wait(10), "history read never released"
-        return real_key(self, row)
+        return real_key(holder, row)
 
-    monkeypatch.setattr(SessionDB, "_display_dedupe_key", slow_key)
-    live = db.get_messages_as_conversation(sid)
+    monkeypatch.setattr(transcript, "_display_dedupe_key", slow_key)
+    live = transcript.get_messages_as_conversation(db, sid)
     errors = []
 
     def compact():
         try:
-            db.archive_and_compact(sid, [{"role": "user", "content": "[summary 2]"}] + live[-2:], tail_count=2)
+            transcript.archive_and_compact(db, sid, [{"role": "user", "content": "[summary 2]"}] + live[-2:],
+                                           tail_count=2)
         except BaseException as exc:  # surfaced below
             errors.append(exc)
 
@@ -91,7 +95,7 @@ def test_writers_proceed_while_compaction_rereads_history(db, monkeypatch):
     assert not errors
     assert db.get_meta("probe") == "1"
     before = _fold_state(db, sid)
-    db._execute_write(lambda conn: db._reconcile_display_orders(conn, sid))
+    db._execute_write(lambda conn: transcript._reconcile_display_orders(db, conn, sid))
     assert _fold_state(db, sid) == before, "the planned fold differs from a full re-fold"
 
 
@@ -103,7 +107,7 @@ def test_writers_proceed_while_compaction_rereads_history(db, monkeypatch):
 def test_rows_changed_after_the_snapshot_are_recomputed_under_the_lock(db, column, value, monkeypatch, caplog):
     sid = "topic"
     _session_with_history(db, sid)
-    plan = db._display_fold_plan(sid)
+    plan = transcript._display_fold_plan(db, sid)
     assert plan
     # After the snapshot: a historical row's identity drifts, and a live user row is rewritten
     # (the identity trigger nulls its stored identity). Neither may reuse the planned value.
@@ -116,16 +120,16 @@ def test_rows_changed_after_the_snapshot_are_recomputed_under_the_lock(db, colum
     db._execute_write(lambda conn: conn.execute(
         f"UPDATE messages SET {column} = ? WHERE id = ?", (value, rewritten)))
     assert db._read_one("SELECT display_identity FROM messages WHERE id = ?", (rewritten,))[0] is None
-    unseen = db.append_message(sid, "user", "arrived after the snapshot", timestamp=999.0)
+    unseen = transcript.append_message(db, sid, "user", "arrived after the snapshot", timestamp=999.0)
     assert unseen not in plan
     monkeypatch.setattr(db, "_WRITE_LOCK_WARN_S", 0.0)
     caplog.clear()
 
-    db._execute_write(lambda conn: db._reconcile_display_orders(conn, sid, plan))
+    db._execute_write(lambda conn: transcript._reconcile_display_orders(db, conn, sid, plan))
     planned = _fold_state(db, sid)
     warning = next(record.message for record in caplog.records if "held the write lock" in record.message)
     assert "display_updates=" in warning
-    db._execute_write(lambda conn: db._reconcile_display_orders(conn, sid))
+    db._execute_write(lambda conn: transcript._reconcile_display_orders(db, conn, sid))
     assert _fold_state(db, sid) == planned
     assert all(identity is not None and identity != bytes(32) for _id, _order, identity in planned)
 
@@ -149,27 +153,27 @@ def test_metadata_edits_preserve_keys_without_historical_payload_reads(db, shape
         "multimodal": [{"type": "text", "text": "live ask"},
                        {"type": "image_url", "image_url": {"url": "https://example.com/image.png"}}],
     }[shape]
-    row_id = db.append_message(sid, "user", content, timestamp=100.0,
-                               display_kind="hidden" if shape == "hidden" else None)
+    row_id = transcript.append_message(db, sid, "user", content, timestamp=100.0,
+                                       display_kind="hidden" if shape == "hidden" else None)
     # Exercise an archived row, including visibility in both directions after the plan.
     db._execute_write(lambda conn: conn.execute(
         "UPDATE messages SET active = 0, compacted = 1, display_metadata = ? WHERE id = ?",
         (json.dumps({"model_only": not metadata.get("model_only", False)}), row_id)))
-    plan = db._display_fold_plan(sid)
+    plan = transcript._display_fold_plan(db, sid)
     before = db._read_one("SELECT * FROM messages WHERE id = ?", (row_id,))
     db._execute_write(lambda conn: conn.execute(
         "UPDATE messages SET display_metadata = ? WHERE id = ?", (json.dumps(metadata), row_id)))
     after = db._read_one("SELECT * FROM messages WHERE id = ?", (row_id,))
-    key = db._display_dedupe_key(before)
+    key = transcript._display_dedupe_key(db, before)
     assert key[0] == "user"
     handoff, live = split_user_originated_turn({"role": "user", "content": content})
     if shape == "composite":
         assert handoff is not None and live is not None
         assert live["content"] == "live ask"
-        assert key[1] == db._encode_content("live ask")
+        assert key[1] == transcript._encode_content("live ask")
     elif shape == "summary":
         assert handoff is not None and live is None
-    assert key == db._display_dedupe_key(after)
+    assert key == transcript._display_dedupe_key(db, after)
     assert before["display_identity"] == after["display_identity"]
 
     statements = []
@@ -177,16 +181,16 @@ def test_metadata_edits_preserve_keys_without_historical_payload_reads(db, shape
     def fold(conn):
         conn.set_trace_callback(statements.append)
         try:
-            db._reconcile_display_orders(conn, sid, plan)
+            transcript._reconcile_display_orders(db, conn, sid, plan)
         finally:
             conn.set_trace_callback(None)
 
     db._execute_write(fold)
     planned = _fold_state(db, sid)
-    projection = db.get_messages(sid, include_compacted=True)
-    db._execute_write(lambda conn: db._reconcile_display_orders(conn, sid))
+    projection = transcript.get_messages(db, sid, include_compacted=True)
+    db._execute_write(lambda conn: transcript._reconcile_display_orders(db, conn, sid))
     assert _fold_state(db, sid) == planned
-    assert db.get_messages(sid, include_compacted=True) == projection
+    assert transcript.get_messages(db, sid, include_compacted=True) == projection
     presented = [message for message in projection if message["id"] == row_id]
     assert bool(presented) == (not metadata.get("model_only", False))
     if presented:
@@ -204,19 +208,19 @@ def test_fold_failure_rolls_back_archive_rows_and_display_state(db, monkeypatch,
     _session_with_history(db, sid)
     before = [tuple(row) for row in db._read_all("SELECT * FROM messages ORDER BY id")]
     session = tuple(db._read_one("SELECT * FROM sessions WHERE id = ?", (sid,)))
-    real_reconcile = db._reconcile_display_orders
+    real_reconcile = transcript._reconcile_display_orders
     if not wal_plan:
-        monkeypatch.setattr(db, "_display_fold_plan", lambda _sid: None)
+        monkeypatch.setattr(transcript, "_display_fold_plan", lambda _holder, _sid: None, raising=False)
 
-    def fail_after_fold(conn, session_id, plan=None):
-        real_reconcile(conn, session_id, plan)
+    def fail_after_fold(holder, conn, session_id, *plan):
+        real_reconcile(holder, conn, session_id, *plan)
         raise RuntimeError("fold failed")
 
-    monkeypatch.setattr(db, "_reconcile_display_orders", fail_after_fold)
-    live = db.get_messages_as_conversation(sid)
+    monkeypatch.setattr(transcript, "_reconcile_display_orders", fail_after_fold)
+    live = transcript.get_messages_as_conversation(db, sid)
     with pytest.raises(RuntimeError, match="fold failed"):
-        db.archive_and_compact(sid, [{"role": "user", "content": "replacement summary"}, *live[-2:]],
-                               tail_count=2)
+        transcript.archive_and_compact(db, sid, [{"role": "user", "content": "replacement summary"}, *live[-2:]],
+                                       tail_count=2)
     assert [tuple(row) for row in db._read_all("SELECT * FROM messages ORDER BY id")] == before
     assert tuple(db._read_one("SELECT * FROM sessions WHERE id = ?", (sid,))) == session
 
@@ -225,10 +229,10 @@ def test_no_plan_without_a_wal_reader(db, monkeypatch, caplog):
     _session_with_history(db, "topic")
     before = _fold_state(db, "topic")
     monkeypatch.setattr(db, "_wal_active", False)
-    assert db._display_fold_plan("topic") is None
+    assert transcript._display_fold_plan(db, "topic") is None
     monkeypatch.setattr(db, "_WRITE_LOCK_WARN_S", 0.0)
     caplog.clear()
-    db._execute_write(lambda conn: db._reconcile_display_orders(conn, "topic"))
+    db._execute_write(lambda conn: transcript._reconcile_display_orders(db, conn, "topic"))
     assert _fold_state(db, "topic") == before
     warning = next(record.message for record in caplog.records if "held the write lock" in record.message)
     assert "display_full_fold=" in warning

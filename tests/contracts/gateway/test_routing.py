@@ -745,9 +745,9 @@ def test_prepare_topic_storage_is_idempotent_and_sets_the_schema_version(backend
     store_b = backend.open(scope_b)
     assert store_a.state_meta.get(TOPIC_SCHEMA_META_KEY) is None
     store_a.routing.prepare_topic_storage()
-    assert store_a.state_meta.get(TOPIC_SCHEMA_META_KEY) == "3"
+    assert store_a.state_meta.get(TOPIC_SCHEMA_META_KEY) == "4"
     store_a.routing.prepare_topic_storage()
-    assert store_a.state_meta.get(TOPIC_SCHEMA_META_KEY) == "3"
+    assert store_a.state_meta.get(TOPIC_SCHEMA_META_KEY) == "4"
     assert store_b.state_meta.get(TOPIC_SCHEMA_META_KEY) is None
     # The topic surface works after preparation; an implicit preparation by bind_topic sets the same version.
     store_a.sessions.create(_new("gr-topic"))
@@ -755,7 +755,7 @@ def test_prepare_topic_storage_is_idempotent_and_sets_the_schema_version(backend
     assert store_a.routing.get_topic_binding(chat_id="c1", thread_id="t1").session_id == "gr-topic"
     store_b.sessions.create(_new("gr-topic"))
     store_b.routing.bind_topic(chat_id="c1", thread_id="t1", user_id="u", session_key="tg:c1:t1", session_id="gr-topic")
-    assert store_b.state_meta.get(TOPIC_SCHEMA_META_KEY) == "3"
+    assert store_b.state_meta.get(TOPIC_SCHEMA_META_KEY) == "4"
 
 
 # ── gateway_runtime (pure projection) ────────────────────────────────────────

@@ -15,6 +15,7 @@ from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.platforms.base import BasePlatformAdapter, EphemeralReply, SendResult, as_command_reply
 from gateway.platforms.event import MessageEvent
 from gateway.session import SessionSource, SessionStore, build_session_key
+from tests.fixtures.storage_seed import append_message, ensure_session
 
 
 @pytest.fixture
@@ -26,14 +27,13 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setattr(gateway_run, "_hermes_home", tmp_path)
     token = set_hermes_home_override(tmp_path)
     goals._DB_CACHE.clear()
-    from hermes_state_registry import acquire
-    goals._DB_CACHE[str(tmp_path)] = acquire(tmp_path / "state.db")
+    from persistence_assembly import open_persistence, profile_scope
+    goals._DB_CACHE[str(tmp_path)] = open_persistence(profile_scope(home=tmp_path))
     # Pin the starting progress mode: /verbose cycles from it, and tier defaults differ by platform.
     (tmp_path / "config.yaml").write_text('display:\n  tool_progress_command: true\n  tool_progress: "off"\n')
     yield tmp_path
-    from hermes_state_registry import release_or_close
     for db in goals._DB_CACHE.values():
-        release_or_close(db)
+        db.close()
     goals._DB_CACHE.clear()
     reset_hermes_home_override(token)
 
@@ -378,8 +378,8 @@ async def test_applied_control_outbox_to_adapter(home, kind, action, platform):
     source = _event("", platform).source
     try:
         db = __import__("hermes_cli.goals", fromlist=["_get_session_db"])._get_session_db()
-        db.create_session("requester", platform.value, profile_name="default", chat_id="R1")
-        db.create_session("target", platform.value, profile_name="default", chat_id="C1")
+        ensure_session(db, "requester", platform.value, profile_name="default", chat_id="R1")
+        ensure_session(db, "target", platform.value, profile_name="default", chat_id="C1")
         manager = GoalManager("target") if kind == "goal" else LoopManager("target")
         if kind == "goal":
             manager.set("watch the build")
@@ -390,7 +390,7 @@ async def test_applied_control_outbox_to_adapter(home, kind, action, platform):
         quote = f"Please {action} the target {kind} now"
         if action == "replace":
             quote = "Please replace the target goal with watch the deployment"
-        db.append_message("requester", "user", quote)
+        append_message(db, "requester", "user", quote)
         applied = session_controls.apply_control(kind, action, "target", requester_sid="requester", user_quote=quote,
             payload={"goal": "watch the deployment"} if action == "replace" else None)
         assert applied.get("status") == "applied", applied
@@ -423,9 +423,9 @@ async def test_autonomous_control_replay_uses_native_routing_and_outbox(home, ac
             manager.pause("waiting", by="agent")  # the agent's own pause: an autonomous resume never lifts a user one
         db = _get_session_db()
         # A routed session can precede its first model turn. Seed that turn's normal state row.
-        if db.get_session(entry.session_id) is None:
-            db.create_session(entry.session_id, "slack", profile_name="default", chat_id="C1")
-        db.create_session("requester", "slack", profile_name="default", chat_id="R1")
+        if db.sessions.get(entry.session_id) is None:
+            ensure_session(db, entry.session_id, "slack", profile_name="default", chat_id="C1")
+        ensure_session(db, "requester", "slack", profile_name="default", chat_id="R1")
         result = session_controls.apply_control("goal", action, entry.session_id, requester_sid="requester",
             payload={"goal": "watch the deployment"} if action == "replace" else None)
         assert result.get("status") == "applied", result
@@ -450,8 +450,8 @@ async def test_control_failure_outcomes_remain_full(home, status):
     runner, adapter = _runner(home), _adapter(Platform.SLACK)
     try:
         db = _get_session_db()
-        db.create_session("requester", "telegram", profile_name="default", chat_id="R1")
-        db.create_session("target", "telegram", profile_name="default", chat_id="C1")
+        ensure_session(db, "requester", "telegram", profile_name="default", chat_id="R1")
+        ensure_session(db, "target", "telegram", profile_name="default", chat_id="C1")
         GoalManager("target").set("watch the build")
         request = session_controls.request_control("goal", "resume", "target", requester_sid="requester")
         assert "id" in request, request
@@ -460,7 +460,7 @@ async def test_control_failure_outcomes_remain_full(home, status):
         elif status == "expired":
             pending = session_controls._load_record(request["id"])
             pending["expires_at"] = 0
-            session_controls._save_record(pending)
+            db.state_meta.transaction(lambda cursor: session_controls._save_record(pending, cursor=cursor))
             record = session_controls.expire_request(request["id"])
         else:
             record = session_controls.fail_request(request["id"], "cannot apply")

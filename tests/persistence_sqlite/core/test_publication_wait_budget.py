@@ -9,14 +9,25 @@ from unittest.mock import patch
 
 import pytest
 
-from hermes_state import SessionDB
+from persistence.sqlite.conversation._store.messages import _insert_message_rows, append_message, archive_and_compact, get_messages
+from persistence.sqlite.conversation._store.sessions import create_session
+from persistence.sqlite.conversation._store.titles import get_session_title, set_session_title
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_holder import raw_holder
+
+
+def _open(home):
+    """A writable store in its own profile folder *home*."""
+    home.mkdir(parents=True, exist_ok=True)
+    return open_persistence(profile_scope(home=home))
 
 
 @pytest.mark.parametrize("operation", ["write", "degraded_read"])
 def test_publication_mutex_timeout_attributes_holders(tmp_path, operation, caplog):
     from hermes_state_publication import LocalStateLockTimeout, publication_metrics
 
-    db = SessionDB(tmp_path / "wait.db")
+    store = _open(tmp_path / "wait")
+    db = raw_holder(store)
     held = threading.Event()
     release = threading.Event()
 
@@ -32,7 +43,7 @@ def test_publication_mutex_timeout_attributes_holders(tmp_path, operation, caplo
     try:
         db._wal_active = False
         clock = SimpleNamespace(monotonic=lambda: observed_at + 5.0)
-        with publication_metrics(0), patch("hermes_state_lockowners.log_write_lock_holders") as holders, \
+        with publication_metrics(0), patch("persistence.sqlite._state.lockowners.log_write_lock_holders") as holders, \
                 patch("hermes_state_publication.time", clock):
             with pytest.raises(LocalStateLockTimeout, match="local SessionDB connection mutex"):
                 if operation == "write":
@@ -56,7 +67,7 @@ def test_publication_mutex_timeout_attributes_holders(tmp_path, operation, caplo
         release.set()
         thread.join(10)
         assert not thread.is_alive()
-        db.close()
+        store.close()
 
 
 def test_publication_mutex_timeout_names_a_writer_holder_past_lock_plumbing(tmp_path, caplog):
@@ -64,7 +75,8 @@ def test_publication_mutex_timeout_names_a_writer_holder_past_lock_plumbing(tmp_
     its own operation, not by the loop-guard/state_lock/contextlib frames it acquired through."""
     from hermes_state_publication import LocalStateLockTimeout, publication_metrics
 
-    db = SessionDB(tmp_path / "writer.db")
+    store = _open(tmp_path / "writer")
+    db = raw_holder(store)
     held = threading.Event()
     release = threading.Event()
 
@@ -79,7 +91,7 @@ def test_publication_mutex_timeout_names_a_writer_holder_past_lock_plumbing(tmp_
     thread.start()
     assert held.wait(10)
     try:
-        with publication_metrics(0), patch("hermes_state_lockowners.log_write_lock_holders"):
+        with publication_metrics(0), patch("persistence.sqlite._state.lockowners.log_write_lock_holders"):
             with pytest.raises(LocalStateLockTimeout, match="local SessionDB connection mutex"):
                 db._execute_write(lambda conn: conn.execute("SELECT 1"), patience_s=0)
         warnings = [record.getMessage() for record in caplog.records
@@ -91,18 +103,19 @@ def test_publication_mutex_timeout_names_a_writer_holder_past_lock_plumbing(tmp_
         callsite = warning.split("owner_callsite=", 1)[1]
         for wrapper in ("hermes_loop_guard.py", "hermes_state_publication.py", "contextlib.py"):
             assert wrapper not in callsite, callsite
-        assert "hermes_state.py:" in callsite and "_execute_write" in callsite, callsite
+        assert "_holder.py:" in callsite and "_execute_write" in callsite, callsite
     finally:
         release.set()
         thread.join(10)
         assert not thread.is_alive()
-        db.close()
+        store.close()
 
 
 @pytest.mark.parametrize("operation", ["append_message", "set_session_title"])
 def test_ordinary_writer_waits_for_mutex_without_dropping_data(tmp_path, operation):
-    db = SessionDB(tmp_path / "ordinary.db")
-    db.create_session("s", "test")
+    store = _open(tmp_path / "ordinary")
+    db = raw_holder(store)
+    create_session(db, "s", "test")
     lock = db._lock
     waiting = threading.Event()
     waits, errors = [], []
@@ -126,9 +139,9 @@ def test_ordinary_writer_waits_for_mutex_without_dropping_data(tmp_path, operati
     def write():
         try:
             if operation == "append_message":
-                db.append_message("s", "user", "must survive mutex contention")
+                append_message(db, "s", "user", "must survive mutex contention")
             else:
-                db.set_session_title("s", "must survive mutex contention")
+                set_session_title(db, "s", "must survive mutex contention")
         except Exception as exc:
             errors.append(exc)
 
@@ -146,21 +159,22 @@ def test_ordinary_writer_waits_for_mutex_without_dropping_data(tmp_path, operati
         assert errors == []
         assert waits and all(timeout == -1 for timeout in waits)
         if operation == "append_message":
-            assert [row["content"] for row in db.get_messages("s")] == ["must survive mutex contention"]
+            assert [row["content"] for row in get_messages(db, "s")] == ["must survive mutex contention"]
         else:
-            assert db.get_session_title("s") == "must survive mutex contention"
+            assert get_session_title(db, "s") == "must survive mutex contention"
     finally:
         thread.join(10)
-        db.close()
+        store.close()
 
 
 @pytest.mark.parametrize("operation", ["acquire", "refresh"])
 def test_lease_ttl_starts_after_writer_wait(tmp_path, operation):
-    db = SessionDB(tmp_path / "lease.db")
+    store = _open(tmp_path / "lease")
+    db = raw_holder(store)
     try:
-        db.create_session("s", "test")
+        create_session(db, "s", "test")
         if operation == "refresh":
-            assert db.try_acquire_compression_lock("s", "holder", ttl_seconds=10)
+            assert store.coordination.try_acquire_compression_lock(session_id="s", holder="holder", ttl_seconds=10)
         execute = db._execute_write
         clock = [100.0]
 
@@ -168,30 +182,33 @@ def test_lease_ttl_starts_after_writer_wait(tmp_path, operation):
             clock[0] += 100
             return execute(fn, **kwargs)
 
-        with patch("hermes_state_compression.time.time", side_effect=lambda: clock[0]), \
+        with patch("persistence.sqlite.authority.coordination.time.time", side_effect=lambda: clock[0]), \
                 patch.object(db, "_execute_write", side_effect=delayed_write):
-            operation_fn = db.refresh_compression_lock if operation == "refresh" else db.try_acquire_compression_lock
-            assert operation_fn("s", "holder", ttl_seconds=10)
+            coordination = store.coordination
+            operation_fn = (coordination.refresh_compression_lock if operation == "refresh"
+                            else coordination.try_acquire_compression_lock)
+            assert operation_fn(session_id="s", holder="holder", ttl_seconds=10)
         row = db._read_one("SELECT expires_at FROM compression_locks WHERE session_id='s'")
         assert row[0] == 210.0
     finally:
-        db.close()
+        store.close()
 
 
 def test_lost_compaction_lease_is_not_retried(tmp_path):
-    from hermes_state_errors import SessionCompressionInProgressError
+    from persistence.sqlite._state.errors import SessionCompressionInProgressError
 
-    db = SessionDB(tmp_path / "lost.db")
+    store = _open(tmp_path / "lost")
+    db = raw_holder(store)
     try:
-        db.create_session("s", "test")
-        with patch.object(db, "_WRITE_PATIENCE_S", 0.02), patch("hermes_state.time.sleep") as sleep:
+        create_session(db, "s", "test")
+        with patch.object(db, "_WRITE_PATIENCE_S", 0.02), patch("persistence.sqlite._holder.time.sleep") as sleep:
             with pytest.raises(SessionCompressionInProgressError):
-                db.archive_and_compact("s", [{"role": "user", "content": "summary"}],
+                archive_and_compact(db, "s", [{"role": "user", "content": "summary"}],
                                        lock_holder="lost")
         sleep.assert_not_called()
-        assert db.get_messages("s") == []
+        assert get_messages(db, "s") == []
     finally:
-        db.close()
+        store.close()
 
 
 @pytest.mark.parametrize("abort_final_attempt", [False, True])
@@ -203,16 +220,17 @@ def test_publication_and_attempt_metrics_keep_separate_retry_scopes(
     from hermes_state_publication import publication_metrics, record_publication_write
     from hermes_state_write_metrics import WriteMetrics, current_write_metrics
 
-    db = SessionDB(tmp_path / "metrics.db")
+    store = _open(tmp_path / "metrics")
+    db = raw_holder(store)
     outer = WriteMetrics()
     token = current_write_metrics.set(outer)
     try:
-        db.create_session("s", "test")
+        create_session(db, "s", "test")
         attempts = []
 
         def publish(conn):
             attempts.append(current_write_metrics.get())
-            db._insert_message_rows(conn, "s", [{"role": "user", "content": "summary"}])
+            _insert_message_rows(db, conn, "s", [{"role": "user", "content": "summary"}])
             if len(attempts) == 1:
                 raise sqlite3.OperationalError("database is locked")
             if abort_final_attempt:
@@ -244,7 +262,7 @@ def test_publication_and_attempt_metrics_keep_separate_retry_scopes(
         counted_rows = publication["publish_rows_written"]
         record_publication_write(rows_written=999)
         assert publication["publish_rows_written"] == counted_rows
-        assert len(db.get_messages("s")) == (0 if abort_final_attempt else 1)
+        assert len(get_messages(db, "s")) == (0 if abort_final_attempt else 1)
     finally:
         current_write_metrics.reset(token)
-        db.close()
+        store.close()

@@ -37,6 +37,7 @@ from plugins.platforms.telegram.private_ingress import (
     private_application_class, private_telegram_ingress,
 )
 from plugins.platforms.telegram.flood_guard import FloodRefusal, call_with_flood_guard
+from plugins.platforms.telegram.telegram_topic_owners import topic_owner_registry
 from plugins.platforms.telegram import flood_state
 from plugins.platforms.telegram.thread_fallback import record_root_fallback, reports_thread_fallback
 from plugins.platforms.telegram.progress import TelegramProgressMixin
@@ -2931,7 +2932,7 @@ class TelegramAdapter(TelegramDailyQuotaMixin, TelegramProgressMixin, TelegramCo
             # same-name cache/config entry. Its returned thread is intentionally
             # ephemeral unless the caller supplies its own separate owner key.
             force_create = True
-        db = getattr(getattr(self, "_session_store", None), "_db", None)
+        db = topic_owner_registry(self)
 
         if allow_parallel and not owner_key:
             raise RuntimeError("explicit parallel Telegram topic requires a distinct owner key")
@@ -3118,7 +3119,7 @@ class TelegramAdapter(TelegramDailyQuotaMixin, TelegramProgressMixin, TelegramCo
         self, chat_id: str, thread_id: str, owner_key: str,
     ) -> None:
         """Claim/validate a numeric Telegram topic for recurring automation delivery."""
-        db = getattr(getattr(self, "_session_store", None), "_db", None)
+        db = topic_owner_registry(self)
         if db is None or not hasattr(db, "get_telegram_topic_owner"):
             raise RuntimeError("Telegram automation topic owner registry unavailable")
         profile_name = str(getattr(self, "_owner_profile", None) or "default")
@@ -3245,7 +3246,7 @@ class TelegramAdapter(TelegramDailyQuotaMixin, TelegramProgressMixin, TelegramCo
         self, chat_id: str, owner_key: str, *, reason: str = "remote_topic_unavailable",
     ) -> None:
         """Fail closed after Telegram rejects an owner thread as unavailable."""
-        db = getattr(getattr(self, "_session_store", None), "_db", None)
+        db = topic_owner_registry(self)
         if db is None or not hasattr(db, "set_telegram_topic_owner_state"):
             return
         profile_name = str(getattr(self, "_owner_profile", None) or "default")

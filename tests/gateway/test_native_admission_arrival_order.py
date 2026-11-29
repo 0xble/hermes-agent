@@ -219,7 +219,7 @@ async def test_stop_owner_session_probe_runs_off_gateway_loop(tmp_path, monkeypa
         await runner._hm_stop_owner_turn(route(X))
         assert probed_on and loop_thread not in probed_on
     finally:
-        authority.db.close()
+        close_stores_under(authority.persistence.scope.profile_dir)
 
 
 @pytest.mark.asyncio
@@ -251,17 +251,17 @@ async def test_stop_reprobes_after_fence_when_first_owner_commits_during_probe(t
         release_probe.set()
         await stop
         assert authority.route_epoch(route(X)) == before + 1
-        rows = list_session_admissions(authority.db, session_id=runner.session_store.peek_session_id(route(X)),
-                                       pending_only=False)
+        rows = authority.persistence.admissions.list(session_id=runner.session_store.peek_session_id(route(X)),
+                                                     pending_only=False)
         assert calls == 2
-        assert [(row['request_id'], row['status'], row['outcome']) for row in rows] == [
+        assert [(row.request_id, row.status, row.outcome) for row in rows] == [
             ('x0-text', 'terminal', 'cancelled')]
     finally:
         release_probe.set()
         if stop is not None:
             stop.cancel()
             await asyncio.gather(stop, return_exceptions=True)
-        authority.db.close()
+        close_stores_under(authority.persistence.scope.profile_dir)
 
 
 @pytest.mark.asyncio

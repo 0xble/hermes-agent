@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import copy
 import json
+import re
 from typing import Any, Iterator, Optional, Sequence
 
 from persistence import ProfileScope, RowVisibility
@@ -11,7 +13,9 @@ from persistence.conversation.messages import (
     CONTENT_JSON_PREFIX,
     AnchoredView,
     AnchoredWindow,
+    CallResultMatch,
     CompressionCooldown,
+    ContentMatch,
     ConversationMessage,
     ConversationPeer,
     ConversationRequest,
@@ -23,6 +27,7 @@ from persistence.conversation.messages import (
     PrUrlHit,
     ResumeConversations,
     ResumeTooLarge,
+    RoleRow,
     SessionTimeline,
     TimelineEntry,
     TranscriptRead,
@@ -134,6 +139,10 @@ class MessageReadsMixin(MessageBase):
         return _messages(conversation_dicts(rows, include_lineage=request.include_lineage, repair_alternation=request.repair_alternation,
                                             include_row_ids=request.include_row_ids, include_summary_markers=request.repair_alternation))
 
+    def read_resident_conversation(self, session_id: SessionId) -> tuple[ConversationMessage, ...]:
+        # An in-memory store is always resident, and every verb runs under the backend lock.
+        return self.read_conversation(session_id, ConversationRequest(repair_alternation=True))
+
     def read_resume_conversations(self, session_id: SessionId) -> ResumeConversations:
         scope = self._backend.scope
         pairs = self._pairs(scope, resume_lineage(self._backend, scope, str(session_id)))
@@ -169,6 +178,63 @@ class MessageReadsMixin(MessageBase):
         before_rows = [r for r in rows if r.id <= int(anchor)][-(window + 1):]
         after_rows = [r for r in rows if r.id > int(anchor)][:window]
         return AnchoredWindow(window=tuple(r.as_record() for r in (*before_rows, *after_rows)), before=len(before_rows) - 1, after=len(after_rows))
+
+    def messages_by_role(self, session_id: SessionId, role: str, *, since: float = 0.0, until: float = 0.0, limit: int = 500,
+                         current_only: bool = False, before_id: Optional[MessageId] = None) -> tuple[RoleRow, ...]:
+        transcript = self._transcript(self._backend.scope, session_id) if session_id else None
+        if transcript is None:
+            return ()
+        upper, before = float(until or 0.0), int(before_id or 0)
+        rows = [row for row in reversed(transcript.rows)
+                if row.message.role == role and row.epoch >= float(since or 0.0)
+                and (upper <= 0 or row.epoch < upper) and (before <= 0 or row.id < before)
+                and (not current_only or row.visibility is not RowVisibility.REWOUND)]
+        return tuple(RoleRow(id=MessageId(row.id), content=copy.deepcopy(row.message.content), timestamp=row.epoch,
+                             display_kind=row.message.display_kind, compressed_summary=bool(row.message.compressed_summary))
+                     for row in rows[:max(int(limit), 1)])
+
+    def find_messages_containing(self, session_id: SessionId, needle: str, *, role: str = "tool", since: float = 0.0,
+                                 limit: int = 1, exclude_tools: Sequence[str] = (),
+                                 exclude_prefixes: Sequence[str] = ()) -> tuple[ContentMatch, ...]:
+        transcript = self._transcript(self._backend.scope, session_id) if session_id and needle else None
+        if transcript is None:
+            return ()
+        rows = [row for row in reversed(transcript.rows)
+                if row.message.role == role and row.epoch >= float(since or 0.0)
+                and needle in _stored_text(row.message.content) and _tool_kept(row.message.tool_name, exclude_tools, exclude_prefixes)]
+        return tuple(ContentMatch(id=MessageId(row.id), tool_call_id=row.message.tool_call_id, tool_name=row.message.tool_name,
+                                  content=copy.deepcopy(row.message.content), timestamp=row.epoch,
+                                  display_kind=row.message.display_kind,
+                                  display_metadata=copy.deepcopy(dict(row.message.display_metadata)) if row.message.display_metadata else None)
+                     for row in rows[:max(int(limit), 1)])
+
+    def find_tool_results_for_call(self, session_id: SessionId, needle: str, *, since: float = 0.0, limit: int = 4,
+                                   exclude_tools: Sequence[str] = (), exclude_prefixes: Sequence[str] = (),
+                                   scan_limit: int = 200) -> tuple[CallResultMatch, ...]:
+        transcript = self._transcript(self._backend.scope, session_id) if session_id and needle else None
+        limit = max(int(limit), 1)
+        probe = max(re.split(r'["\\\x00-\x1f\x7f-\U0010ffff]', needle or ""), key=len)
+        if transcript is None or len(probe) < 4:
+            return ()
+        calls = [row for row in reversed(transcript.rows) if row.message.role == "assistant"
+                 and row.epoch >= float(since or 0.0) and probe in json.dumps(list(row.message.tool_calls))]
+        wanted: dict[str, str] = {}
+        for row in calls[:max(int(scan_limit), limit)]:
+            if len(wanted) >= limit:
+                break
+            for call in row.message.tool_calls:
+                fn = (call or {}).get("function") or {}
+                if not _tool_kept(str(fn.get("name") or ""), exclude_tools, exclude_prefixes):
+                    continue
+                args = str(fn.get("arguments") or "")
+                if call.get("id") and (needle in args or needle in _decoded_argument_text(args)):
+                    wanted[str(call["id"])] = args
+        results = [row for row in reversed(transcript.rows) if row.message.role == "tool"
+                   and row.message.tool_call_id in wanted and _tool_kept(row.message.tool_name, exclude_tools, exclude_prefixes)]
+        return tuple(CallResultMatch(id=MessageId(row.id), tool_call_id=row.message.tool_call_id, tool_name=row.message.tool_name,
+                                     content=copy.deepcopy(row.message.content), timestamp=row.epoch,
+                                     arguments=wanted.get(str(row.message.tool_call_id), "")) for row in results[:limit])
+
 
     def read_anchored_view(self, session_id: SessionId, anchor: MessageId, *, window: int = 5, bookend: int = 3,
                            keep_roles: Optional[tuple[str, ...]] = ("user", "assistant")) -> AnchoredView:
@@ -433,3 +499,33 @@ def _todo_content(rows: Sequence[_StoredRow], index: int, max_chars: int) -> Opt
     except (ValueError, TypeError):
         return None
     return content
+
+
+def _stored_text(content: Any) -> str:
+    """The text the store's byte-exact content match runs over: a string as written, structured content as its JSON."""
+    return content if isinstance(content, str) else CONTENT_JSON_PREFIX + json.dumps(content, ensure_ascii=False)
+
+
+def _tool_kept(name: Optional[str], exclude_tools: Sequence[str], exclude_prefixes: Sequence[str]) -> bool:
+    name = name or ""
+    return name not in exclude_tools and not any(name.startswith(prefix) for prefix in exclude_prefixes)
+
+
+def _decoded_argument_text(arguments: str) -> str:
+    try:
+        parsed = json.loads(arguments)
+    except (TypeError, ValueError):
+        return ""
+    out: list[str] = []
+
+    def walk(value: Any) -> None:
+        if isinstance(value, str):
+            out.append(value)
+        elif isinstance(value, dict):
+            for item in value.values():
+                walk(item)
+        elif isinstance(value, list):
+            for item in value:
+                walk(item)
+    walk(parsed)
+    return "\n".join(out)

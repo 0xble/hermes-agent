@@ -1,6 +1,10 @@
 """Tests for hermes_state.py — SessionDB SQLite CRUD, FTS5 search, export."""
 
 import contextlib
+import dataclasses
+import importlib
+import inspect
+import pkgutil
 import re
 import sqlite3
 import time
@@ -8,19 +12,256 @@ import json
 import os
 import stat
 import threading
+from functools import partial
 from pathlib import Path
 from unittest import mock
 
 import pytest
 
-import hermes_state
 import sqlite_support as hermes_state_wal
-import hermes_state_common
+import storage_limits
+import persistence.sqlite.conversation._store as _conversation_store
+from persistence.sqlite import _holder as holder_module
+from persistence.sqlite.authority import coordination as coordination_module
 from persistence.sqlite import _schema as hermes_state_schema
+from persistence import ExportTooLarge
+from persistence.sqlite.conversation._store.core import SessionResumeTooLargeError
+from persistence.sqlite import _schema_ddl as schema_ddl
+from persistence.sqlite._holder import StoreHolder
+from persistence.sqlite.admin._maintenance import MaintenanceAdmin, _FtsStorageOptimizer
+from persistence.sqlite.housekeeping.maintenance import SQLiteSessionMaintenance
 from agent.session_activity import ActivityProvenance, build_activity_snapshot
-from persistence.sqlite import SQLiteBackend as SessionDB
-from hermes_state_common import FTS_SQL, FTS_STORAGE_VERSION, SCHEMA_SQL, SCHEMA_VERSION
+from hermes_cli.session_export import to_legacy_export_dict
+from persistence.conversation.sessions import CANONICAL_BOT_CHAT_TITLE
+from persistence.housekeeping.maintenance import IMPORT_MAX_MESSAGES_PER_SESSION, IMPORT_MAX_SESSION_BYTES, PruneCriteria, PruneResult
+from persistence.sqlite import SQLiteBackend
+from persistence.sqlite.conversation._store import search as _search, titles as _titles
+from persistence_assembly import profile_scope
+from session_retention import after_sessions_removed, run_auto_prune_and_vacuum
+from persistence.sqlite._schema_ddl import FTS_SQL, FTS_STORAGE_VERSION, SCHEMA_SQL, SCHEMA_VERSION
 
+
+def _holder_first_verbs():
+    """``{name: function}`` for the backend's module functions that take the store holder first (the old store's
+    methods, moved out of the class)."""
+    modules = [f"{_conversation_store.__name__}.{info.name}" for info in pkgutil.iter_modules(_conversation_store.__path__)]
+    modules += ["persistence.sqlite._schema", "persistence.sqlite.gateway._routes"]
+    verbs = {}
+    for name in modules:
+        module = importlib.import_module(name)
+        for attr, fn in vars(module).items():
+            if inspect.isfunction(fn) and fn.__module__ == name:
+                params = list(inspect.signature(fn).parameters)
+                if params and params[0] == "holder":
+                    verbs.setdefault(attr, fn)
+    return verbs
+
+
+_VERBS = _holder_first_verbs()
+
+
+def _media_root():
+    from gateway.session_ingress_media import native_inputs_root
+
+    return str(native_inputs_root())
+
+
+class _HolderStore:
+    """A store whose holder is one given holder, for the backend's verb classes built over a store."""
+
+    def __init__(self, holder):
+        self._holder = holder
+
+    def holder(self, *args, **kwargs):
+        return self._holder
+
+
+class _HolderAdmin(MaintenanceAdmin):
+    """The physical admin over one given holder instead of the registry's writer for its file."""
+
+    def __init__(self, holder):
+        super().__init__(holder.db_path, read_only=holder.read_only)
+        self._holder = holder
+
+    @contextlib.contextmanager
+    def _writer(self, operation):
+        self._require_writable(operation)
+        yield self._holder
+
+    @contextlib.contextmanager
+    def _reader(self):
+        yield self._holder
+
+
+class _OldNameAdmin(_HolderAdmin):
+    """The physical admin whose VACUUM and freelist probe are the holder's ``vacuum`` and ``_freelist_ratio``, so a
+    test that stubs those names on the holder steers the auto-maintenance pass."""
+
+    def freelist_ratio(self):
+        return self._holder._freelist_ratio()
+
+    def vacuum(self):
+        return self._holder.vacuum()
+
+
+class SessionDB(StoreHolder):
+    """The backend's store holder on one database file, answering the old store's call names: its own members, then
+    the backend's holder-first functions, the FTS storage optimizer, the maintenance verbs and the physical admin,
+    each bound to this holder. ``store`` is a store handle over this holder, for the repository verbs; the prune,
+    delete, export and auto-maintenance names compose those verbs as their production callers do."""
+
+    sanitize_title = staticmethod(_titles.sanitize_title)
+    _sanitize_fts5_query = staticmethod(_search._sanitize_fts5_query)
+    _contains_cjk = staticmethod(_search._contains_cjk)
+    CANONICAL_BOT_CHAT_TITLE = CANONICAL_BOT_CHAT_TITLE
+
+    def __getattr__(self, name):
+        if name.startswith("__") or "read_only" not in vars(self):
+            raise AttributeError(name)
+        if name in _VERBS:
+            return partial(_VERBS[name], self)
+        for owner in (_FtsStorageOptimizer(self), SQLiteSessionMaintenance(_HolderStore(self)), _HolderAdmin(self)):
+            member = getattr(type(owner), name, None)
+            if callable(member):
+                return getattr(owner, name)
+        raise AttributeError(f"{type(self).__name__!s} has no attribute {name!r}")
+
+    @property
+    def store(self):
+        """A store handle whose repositories read and write through this holder."""
+        store = vars(self).get("_test_store")
+        if store is None:
+            scope = profile_scope(home=Path(self.db_path).parent)
+            backend = SQLiteBackend({scope.hermes_home_key: Path(self.db_path)}, read_only=self.read_only)
+            store = backend.open(scope)
+            store.holder = lambda **_: self
+            self._test_store = store
+        return store
+
+    def _removed(self, removed, *, reason, primary=None, sessions_dir=None):
+        after_sessions_removed(self.store, Path(self.db_path).parent, removed, reason=reason, primary=primary,
+                               sessions_dir=sessions_dir)
+
+    def delete_session(self, session_id, sessions_dir=None, expected_delete_ids=None, expected_display_messages=None,
+                       exclude_active_write_guards=False, include_compression_chain=False):
+        removed = self.store.sessions.delete(
+            session_id, expected_ids=expected_delete_ids, expected_display=expected_display_messages,
+            refuse_guarded=exclude_active_write_guards, include_compression_chain=include_compression_chain,
+            media_root=_media_root())
+        self._removed(removed, reason="delete", primary=session_id, sessions_dir=sessions_dir)
+        return bool(removed)
+
+    def delete_sessions(self, session_ids, sessions_dir=None, exclude_active_write_guards=False, skipped_ids=None,
+                        include_compression_chain=False):
+        count, removed = _VERBS["delete_sessions"](
+            self, session_ids, None, exclude_active_write_guards, skipped_ids, include_compression_chain,
+            media_root=_media_root())
+        self._removed(removed, reason="delete", sessions_dir=sessions_dir)
+        return count
+
+    def delete_empty_sessions(self, sessions_dir=None):
+        removed = _VERBS["delete_empty_sessions"](self, None, media_root=_media_root())
+        self._removed(removed, reason="delete_empty", sessions_dir=sessions_dir)
+        return len(removed)
+
+    def prune_sessions(self, older_than_days=90, source=None, sessions_dir=None, exclude_active_write_guards=False,
+                       deleted_ids=None, **filters):
+        outcome = self.store.maintenance.prune_sessions(
+            older_than_days, source, criteria=PruneCriteria(**filters),
+            exclude_active_write_guards=exclude_active_write_guards, media_root=_media_root())
+        self._removed(outcome.deleted_ids, reason="prune", sessions_dir=sessions_dir)
+        if deleted_ids is not None:
+            deleted_ids.extend(outcome.deleted_ids)
+        return outcome.count
+
+    def list_prune_candidates(self, older_than_days=None, source=None, *, whole_lineages=False, **filters):
+        rows = self.store.maintenance.list_prune_candidates(
+            older_than_days, source, criteria=PruneCriteria(**filters), whole_lineages=whole_lineages)
+        return [{"id": row.session_id, **{key: value for key, value in dataclasses.asdict(row).items()
+                                          if key != "session_id"}} for row in rows]
+
+    def count_prune_matches(self, older_than_days=None, source=None, *, pinned_only=False, **filters):
+        return self.store.maintenance.count_prune_matches(
+            older_than_days, source, criteria=PruneCriteria(**filters), pinned_only=pinned_only)
+
+    def count_open_prune_matches(self, older_than_days=None, source=None, **filters):
+        return self.store.maintenance.count_open_prune_matches(
+            older_than_days, source, criteria=PruneCriteria(**filters))
+
+    def maybe_auto_prune_and_vacuum(self, retention_days=90, min_interval_hours=24, vacuum=True, sessions_dir=None,
+                                    **kwargs):
+        return run_auto_prune_and_vacuum(
+            self.store, None if self.read_only else _OldNameAdmin(self), store_home=Path(self.db_path).parent,
+            media_root=_media_root(), retention_days=retention_days, min_interval_hours=min_interval_hours,
+            vacuum=vacuum, sessions_dir=sessions_dir, **kwargs)
+
+    def _freelist_ratio(self):
+        return _HolderAdmin(self).freelist_ratio()
+
+    def export_session(self, session_id, include_compacted=False, include_inactive=False):
+        export = self.store.maintenance.export_session(session_id, include_compacted, include_inactive)
+        return None if export is None else to_legacy_export_dict(export)
+
+    def get_resume_message_count(self, session_id, *, tip_only=False):
+        """The rows a resume loads: the resume guard's own count under a limit it never reaches."""
+        return _VERBS["assert_resume_safe"](self, session_id, 2 ** 62, tip_only=tip_only)
+
+    def ensure_session(self, session_id, source="unknown", model=None, **kwargs):
+        return _VERBS["create_session"](self, session_id, source, model=model, **kwargs)
+
+    def try_acquire_compression_lock(self, session_id, holder, ttl_seconds=300.0):
+        return self.store.coordination.try_acquire_compression_lock(
+            session_id=session_id, holder=holder, ttl_seconds=ttl_seconds)
+
+    def refresh_compression_lock(self, session_id, holder, ttl_seconds=300.0):
+        return self.store.coordination.refresh_compression_lock(
+            session_id=session_id, holder=holder, ttl_seconds=ttl_seconds)
+
+    def try_acquire_session_turn_lease(self, session_id, holder, ttl_seconds=300.0):
+        return self.store.coordination.try_acquire_turn_lease(
+            session_id=session_id, holder=holder, ttl_seconds=ttl_seconds)
+
+    def record_gateway_session_peer(self, session_id, **kwargs):
+        return self.store.routing.record_session_peer(session_id, **kwargs)
+
+    def find_latest_gateway_session_for_peer(self, **kwargs):
+        recovered = self.store.routing.latest_session_for_peer(**kwargs)
+        return None if recovered is None else recovered.session.as_session_row()
+
+    def find_orphaned_gateway_sessions(self, **kwargs):
+        return [dataclasses.asdict(row) for row in self.store.routing.orphaned_sessions(**kwargs)]
+
+    def find_session_by_origin(self, **kwargs):
+        return self.store.routing.session_for_origin(**kwargs)
+
+    def save_gateway_routing_entry(self, session_key, entry_json, *, scope=""):
+        self.store.routing.upsert_routing_entry(session_key, entry_json, routing_scope=scope)
+
+    def load_gateway_routing_entries(self, *, scope=""):
+        return self.store.routing.load_routing_entries(routing_scope=scope)
+
+    def get_telegram_topic_binding(self, **kwargs):
+        binding = self.store.routing.get_topic_binding(**kwargs)
+        return None if binding is None else dataclasses.asdict(binding)
+
+    def bind_telegram_topic(self, **kwargs):
+        return self.store.routing.bind_topic(**kwargs)
+
+    def list_never_active_keyed_sessions(self, *, older_than_days):
+        return [dataclasses.asdict(row) for row in
+                self.store.routing.never_active_keyed_sessions(older_than_days=older_than_days)]
+
+    def prune_never_active_keyed_sessions(self, *, older_than_days, sessions_dir=None):
+        outcome = self.store.routing.prune_never_active(older_than_days=older_than_days, media_root=_media_root())
+        return outcome
+
+    def archive_stale_sessions(self, idle_days, *, exclude_pinned=True):
+        """The auto-archive sweep's own steps (``session_retention.run_auto_archive``) without its throttle."""
+        maintenance = self.store.maintenance
+        ids = maintenance.list_idle_archive_candidates(idle_days, exclude_pinned=exclude_pinned)
+        for session_id in ids:
+            maintenance.auto_archive_lineage(session_id)
+        return len(ids)
 
 def _activity_snapshot(db, session_id):
     """Durable activity snapshot for *session_id* (what gateway/delegate readers build from the row)."""
@@ -87,6 +328,11 @@ class _NoTrigramCursor(sqlite3.Cursor):
 class _NoTrigramConnection(sqlite3.Connection):
     def cursor(self, factory=None):
         return super().cursor(factory or _NoTrigramCursor)
+
+
+@pytest.fixture(autouse=True)
+def _deletion_window_open(_open_auto_maintenance_window):
+    """Every maintenance test here runs inside an open deletion window unless it closes the window itself."""
 
 
 @pytest.fixture()
@@ -161,7 +407,7 @@ class TestConnectionLifecycle:
         import subprocess
         import sys
 
-        from hermes_state_dbfile import iter_deleted_sqlite_sidecar_holders
+        from persistence.sqlite._state.dbfile import iter_deleted_sqlite_sidecar_holders
 
         db_path = tmp_path / "state.db"
         first = SessionDB(db_path=db_path)
@@ -191,16 +437,16 @@ class TestConnectionLifecycle:
 
         db_path = tmp_path / "state.db"
         opened = []
-        real_connect = hermes_state._connect_tracked_db
+        real_connect = holder_module._connect_tracked_db
 
         def capture_connect(*args, **kwargs):
             conn = real_connect(*args, **kwargs)
             opened.append(conn)
             return conn
 
-        monkeypatch.setattr(hermes_state, "_connect_tracked_db", capture_connect)
+        monkeypatch.setattr(holder_module, "_connect_tracked_db", capture_connect)
         monkeypatch.setattr(
-            SessionDB,
+            holder_module,
             "_init_schema",
             mock.Mock(side_effect=RuntimeError("schema init failed")),
         )
@@ -225,8 +471,8 @@ class TestConnectionLifecycle:
         db_path = tmp_path / "state.db"
         db = SessionDB(db_path=db_path)
         opened = []
-        real_connect = hermes_state._connect_tracked_db
-        real_pragmas = hermes_state.apply_database_pragmas
+        real_connect = holder_module._connect_tracked_db
+        real_pragmas = holder_module.apply_database_pragmas
 
         def capture_connect(*args, **kwargs):
             conn = real_connect(*args, **kwargs)
@@ -236,8 +482,8 @@ class TestConnectionLifecycle:
         def fail_pragmas(*args, **kwargs):
             raise RuntimeError("read setup failed")
 
-        monkeypatch.setattr(hermes_state, "_connect_tracked_db", capture_connect)
-        monkeypatch.setattr(hermes_state, "apply_database_pragmas", fail_pragmas)
+        monkeypatch.setattr(holder_module, "_connect_tracked_db", capture_connect)
+        monkeypatch.setattr(holder_module, "apply_database_pragmas", fail_pragmas)
         before = dict(sqlite_safe_read._live_connections)
         db._wal_active = True
 
@@ -247,7 +493,7 @@ class TestConnectionLifecycle:
             assert sqlite_safe_read._live_connections == before
         finally:
             monkeypatch.setattr(
-                hermes_state, "apply_database_pragmas", real_pragmas
+                holder_module, "apply_database_pragmas", real_pragmas
             )
             for conn in opened:
                 try:
@@ -293,14 +539,14 @@ class TestConnectionLifecycle:
         """A settled generation stamp must not checkpoint a large state.db on every open."""
         db_path = tmp_path / "state.db"
         statements = []
-        real_connect = hermes_state._connect_tracked_db
+        real_connect = holder_module._connect_tracked_db
 
         def tracing_connect(*args, **kwargs):
             conn = real_connect(*args, **kwargs)
             conn.set_trace_callback(statements.append)
             return conn
 
-        monkeypatch.setattr(hermes_state, "_connect_tracked_db", tracing_connect)
+        monkeypatch.setattr(holder_module, "_connect_tracked_db", tracing_connect)
 
         first = SessionDB(db_path=db_path)
         first.close()
@@ -359,7 +605,7 @@ class TestConnectionLifecycle:
         # This contract exercises leaked connection tracking and a real forensic
         # backup. Model an adequately provisioned disk so unrelated host fullness
         # does not refuse that backup before the connection check can be proved.
-        monkeypatch.setattr("hermes_state_repair.shutil.disk_usage",
+        monkeypatch.setattr("persistence.sqlite._state.repair.shutil.disk_usage",
                             lambda path: SimpleNamespace(total=1024 ** 4, used=0, free=1024 ** 4))
 
         from hermes_cli.sqlite_safe_read import has_live_connection
@@ -418,7 +664,7 @@ class TestConnectionLifecycle:
         writable.create_session("wal-race", source="cli")
         writable.close()
 
-        real_connect = hermes_state._connect_tracked_db
+        real_connect = holder_module._connect_tracked_db
         attempts = []
 
         def flaky_connect(*args, **kwargs):
@@ -428,10 +674,10 @@ class TestConnectionLifecycle:
                 raise sqlite3.OperationalError("disk I/O error")
             return real_connect(*args, **kwargs)
 
-        monkeypatch.setattr(hermes_state, "_connect_tracked_db", flaky_connect)
+        monkeypatch.setattr(holder_module, "_connect_tracked_db", flaky_connect)
         # Keep the test fast: one backoff tick is enough; the retry budget
         # itself is exercised by the attempt count below.
-        monkeypatch.setattr(hermes_state, "_READ_ONLY_IOERR_RETRY_BACKOFF_S", 0.0)
+        monkeypatch.setattr(holder_module, "_READ_ONLY_IOERR_RETRY_BACKOFF_S", 0.0)
 
         read_only = SessionDB(db_path=db_path, read_only=True)
         try:
@@ -465,9 +711,9 @@ class TestConnectionLifecycle:
             attempts.append(1)
             raise sqlite3.OperationalError("disk I/O error")
 
-        monkeypatch.setattr(hermes_state, "_connect_tracked_db", bad_connect)
-        monkeypatch.setattr(hermes_state, "_READ_ONLY_IOERR_RETRY_BACKOFF_S", 0.0)
-        budget = hermes_state._READ_ONLY_IOERR_RETRY_ATTEMPTS
+        monkeypatch.setattr(holder_module, "_connect_tracked_db", bad_connect)
+        monkeypatch.setattr(holder_module, "_READ_ONLY_IOERR_RETRY_BACKOFF_S", 0.0)
+        budget = holder_module._READ_ONLY_IOERR_RETRY_ATTEMPTS
 
         with pytest.raises(sqlite3.OperationalError, match="disk I/O error"):
             SessionDB(db_path=db_path, read_only=True)
@@ -688,7 +934,7 @@ class TestSessionLifecycle:
             kwargs["factory"] = _NoTrigramConnection
             return real_connect(*args, **kwargs)
 
-        monkeypatch.setattr("hermes_state.sqlite3.connect", connect_without_trigram)
+        monkeypatch.setattr("persistence.sqlite._state.dbfile.sqlite3.connect", connect_without_trigram)
         db = SessionDB(db_path=db_path)
         try:
             db.create_session(session_id="s1", source="cli")
@@ -1104,7 +1350,6 @@ class TestFTS5Search:
 
     def test_sanitize_fts5_query_strips_dangerous_chars(self):
         """Unit test for _sanitize_fts5_query static method."""
-        from persistence.sqlite import SQLiteBackend as SessionDB
         s = SessionDB._sanitize_fts5_query
         assert s('hello world') == 'hello world'
         assert '+' not in s('C++')
@@ -1156,7 +1401,6 @@ class TestCJKSearchFallback:
     """
 
     def test_cjk_detection_covers_all_ranges(self):
-        from persistence.sqlite import SQLiteBackend as SessionDB
         f = SessionDB._contains_cjk
         # Chinese (CJK Unified Ideographs)
         assert f("记忆断裂") is True
@@ -1313,29 +1557,29 @@ class TestDeleteAndExport:
 
 
     def test_import_sessions_rejects_oversized_payloads_atomically(self, db):
-        oversized = "x" * (SessionDB._IMPORT_MAX_SESSION_BYTES + 1)
-        result = db.import_sessions(
+        oversized = "x" * (IMPORT_MAX_SESSION_BYTES + 1)
+        result = db.store.maintenance.import_sessions(
             [{"id": "oversized", "messages": [{"role": "user", "content": oversized}]}]
         )
 
-        assert result["ok"] is False
-        assert result["errors"][0]["error"] == "session exceeds the import size limit"
+        assert result.ok is False
+        assert result.errors[0]["error"] == "session exceeds the import size limit"
         assert db.get_session("oversized") is None
 
-        result = db.import_sessions(
+        result = db.store.maintenance.import_sessions(
             [
                 {
                     "id": "too-many-messages",
                     "messages": [
                         {"role": "user", "content": "x"}
                     ]
-                    * (SessionDB._IMPORT_MAX_MESSAGES_PER_SESSION + 1),
+                    * (IMPORT_MAX_MESSAGES_PER_SESSION + 1),
                 }
             ]
         )
 
-        assert result["ok"] is False
-        assert result["errors"][0]["error"] == "messages exceeds the per-session import limit"
+        assert result.ok is False
+        assert result.errors[0]["error"] == "messages exceeds the per-session import limit"
         assert db.get_session("too-many-messages") is None
 
 
@@ -1367,7 +1611,7 @@ class TestPruneSessions:
 
 
     def test_prune_batches_write_transactions_and_yields(self, db, monkeypatch):
-        import hermes_state_maintenance
+        from persistence.sqlite.admin import prune_pacing
 
         old = time.time() - 200 * 86400
         for index in range(51):
@@ -1378,7 +1622,7 @@ class TestPruneSessions:
         db._conn.commit()
 
         pauses = []
-        monkeypatch.setattr(hermes_state_maintenance.time, "sleep", pauses.append)
+        monkeypatch.setattr(prune_pacing.time, "sleep", pauses.append)
         assert db.prune_sessions(older_than_days=90) == 51
         assert db._read_one("SELECT COUNT(*) FROM sessions WHERE id LIKE 'old-%'")[0] == 0
         # 51 quick victims => 25 + 25 + 1, with a writer-fairness pause between each transaction.
@@ -2167,9 +2411,9 @@ class TestSchemaInit:
         This is the architectural invariant: SCHEMA_SQL declares the
         desired schema, _reconcile_columns ensures it matches reality.
         """
-        from hermes_state_common import SCHEMA_SQL
+        from persistence.sqlite._schema_ddl import SCHEMA_SQL
 
-        expected = SessionDB._parse_schema_columns(SCHEMA_SQL)
+        expected = hermes_state_schema._parse_schema_columns(SCHEMA_SQL, Path(db.db_path).parent)
         for table_name, declared_cols in expected.items():
             live_cols = {
                 r[1]
@@ -2207,7 +2451,7 @@ class TestAsyncDelegationsSchemaAgreement:
     def _canonical_shape(self):
         ref = __import__("sqlite3").connect(":memory:")
         try:
-            from hermes_state_common import SCHEMA_SQL
+            from persistence.sqlite._schema_ddl import SCHEMA_SQL
 
             ref.executescript(SCHEMA_SQL)
             return self._table_info(ref), {
@@ -2226,7 +2470,7 @@ class TestAsyncDelegationsSchemaAgreement:
         import re
         import sqlite3
 
-        from hermes_state_common import SCHEMA_SQL
+        from persistence.sqlite._schema_ddl import SCHEMA_SQL
 
         # Drop every column added after the legacy shape, then re-close the
         # column list on whatever column now comes last. Matching by name
@@ -2384,14 +2628,12 @@ class TestReconcileColumnsErrorHandling:
         db_path = self._db_missing_column(tmp_path)
         conn = sqlite3.connect(str(db_path))
         try:
-            stale = SessionDB.__new__(SessionDB)
-            stale._conn = conn
             cursor = self._FailingAlterCursor(
                 conn.cursor(),
                 sqlite3.OperationalError("database is locked"),
             )
             with pytest.raises(sqlite3.OperationalError, match="locked"):
-                stale._reconcile_columns(cursor)
+                hermes_state_schema._reconcile_columns(cursor, tmp_path)
         finally:
             conn.close()
 
@@ -2402,8 +2644,6 @@ class TestReconcileColumnsErrorHandling:
         db_path = self._db_missing_column(tmp_path)
         conn = sqlite3.connect(str(db_path))
         try:
-            stale = SessionDB.__new__(SessionDB)
-            stale._conn = conn
             cursor = self._FailingAlterCursor(
                 conn.cursor(),
                 sqlite3.OperationalError(
@@ -2411,7 +2651,7 @@ class TestReconcileColumnsErrorHandling:
                 ),
             )
             with caplog.at_level(logging.WARNING, logger="hermes_state"):
-                stale._reconcile_columns(cursor)
+                hermes_state_schema._reconcile_columns(cursor, tmp_path)
         finally:
             conn.close()
         assert not [
@@ -2425,8 +2665,6 @@ class TestReconcileColumnsErrorHandling:
         db_path = self._db_missing_column(tmp_path)
         conn = sqlite3.connect(str(db_path))
         try:
-            stale = SessionDB.__new__(SessionDB)
-            stale._conn = conn
             cursor = self._FailingAlterCursor(
                 conn.cursor(),
                 sqlite3.OperationalError(
@@ -2434,7 +2672,7 @@ class TestReconcileColumnsErrorHandling:
                 ),
             )
             with caplog.at_level(logging.WARNING, logger="hermes_state"):
-                stale._reconcile_columns(cursor)
+                hermes_state_schema._reconcile_columns(cursor, tmp_path)
         finally:
             conn.close()
         warnings = [
@@ -2455,16 +2693,16 @@ class TestReconcileColumnsErrorHandling:
         """
         db_path = self._db_missing_column(tmp_path)
 
-        original = SessionDB._reconcile_columns
+        original = hermes_state_schema._reconcile_columns
         calls = {"n": 0}
 
-        def flaky_reconcile(self, cursor):
+        def flaky_reconcile(cursor, home):
             calls["n"] += 1
             if calls["n"] == 1:
                 raise sqlite3.OperationalError("database is locked")
-            return original(self, cursor)
+            return original(cursor, home)
 
-        monkeypatch.setattr(SessionDB, "_reconcile_columns", flaky_reconcile)
+        monkeypatch.setattr(hermes_state_schema, "_reconcile_columns", flaky_reconcile)
         # Keep the retry fast — patience budget is 20s by default.
         monkeypatch.setattr(SessionDB, "_WRITE_RETRY_SLOW_MIN_S", 0.001)
         monkeypatch.setattr(SessionDB, "_WRITE_RETRY_SLOW_MAX_S", 0.005)
@@ -2518,7 +2756,7 @@ class TestFtsRebuildLoopWithoutTrigram:
             conn.set_trace_callback(statements.append)
             return conn
 
-        monkeypatch.setattr("hermes_state.sqlite3.connect", connect)
+        monkeypatch.setattr("persistence.sqlite._state.dbfile.sqlite3.connect", connect)
 
     @staticmethod
     def _rebuilds(statements):
@@ -2607,14 +2845,14 @@ class TestFtsRebuildLoopWithoutTrigram:
         that always works. Renaming a trigger without updating its DDL would
         otherwise silently reintroduce an unsatisfiable check.
         """
-        from hermes_state_common import (
+        from persistence.sqlite._schema_ddl import (
             FTS_SQL,
             FTS_TRIGRAM_SQL,
             LEGACY_FTS_SQL,
             LEGACY_FTS_TRIGRAM_SQL,
             _FTS_TRIGGERS,
         )
-        from hermes_state_schema import _FTS_BASE_TRIGGERS, _FTS_TRIGRAM_TRIGGERS
+        from persistence.sqlite._schema import _FTS_BASE_TRIGGERS, _FTS_TRIGRAM_TRIGGERS
 
         # Exhaustive and disjoint: nothing may fall out of the classification.
         assert set(_FTS_BASE_TRIGGERS) | set(_FTS_TRIGRAM_TRIGGERS) == set(_FTS_TRIGGERS)
@@ -2675,7 +2913,7 @@ class TestFtsRebuildLoopWithoutTrigram:
             statements.clear()
             db = SessionDB(db_path=db_path)
             try:
-                assert db._db_has_legacy_inline_fts(db._conn.cursor()) is True
+                assert hermes_state_schema._db_has_legacy_inline_fts(db._conn.cursor()) is True
                 assert db._trigram_available is False
                 assert self._legacy_wipes(statements) == []
                 assert len(db.search_messages("zebra")) == 5
@@ -3109,7 +3347,7 @@ class TestListSessionsRich:
         ],
     )
     def test_rich_list_keeps_legacy_reset_children_visible(self, db, end_reason):
-        from hermes_state_common import _ephemeral_child_sql
+        from persistence.sqlite._schema_ddl import _ephemeral_child_sql
 
         lane_key = "agent:main:telegram:dm:lane"
         parent_id = f"parent_{end_reason}"
@@ -3528,7 +3766,7 @@ class TestCompressionChainProjection:
         ``_COMPRESSION_LINEAGE_CTE``. Resuming a reset fork of a compression-ended parent must
         re-key only the fork: the CTE has to stop at the reset child exactly like
         ``get_compression_lineage`` does, or the real lineage's ancestors land on the fork's peer."""
-        import hermes_state_gateway as gateway_mod
+        from persistence.sqlite.gateway import _routes as gateway_mod
 
         t0 = time.time() - 3600
         db.create_session("root", "cli")
@@ -3708,21 +3946,23 @@ class TestCompressionChainProjection:
         db.append_message("tip2", "user", "second continuation")
         db._conn.commit()
 
+        from persistence.sqlite.conversation._store import portability, session_list
+
         batch_calls = []
         single_calls = []
-        original_batch = db._get_session_rich_rows_batch
-        original_single = db._get_session_rich_row
+        original_batch = session_list._get_session_rich_rows_batch
+        original_single = portability._get_session_rich_row
 
-        def counting_batch(session_ids, **kwargs):
+        def counting_batch(holder, session_ids, **kwargs):
             batch_calls.append(list(session_ids))
-            return original_batch(session_ids, **kwargs)
+            return original_batch(holder, session_ids, **kwargs)
 
-        def counting_single(session_id, **kwargs):
+        def counting_single(holder, session_id, **kwargs):
             single_calls.append(session_id)
-            return original_single(session_id, **kwargs)
+            return original_single(holder, session_id, **kwargs)
 
-        monkeypatch.setattr(db, "_get_session_rich_rows_batch", counting_batch)
-        monkeypatch.setattr(db, "_get_session_rich_row", counting_single)
+        monkeypatch.setattr(session_list, "_get_session_rich_rows_batch", counting_batch)
+        monkeypatch.setattr(portability, "_get_session_rich_row", counting_single)
 
         sessions = db.list_sessions_rich(source="cli", limit=20)
         assert len(sessions) >= 2  # sanity: both chains actually surfaced
@@ -3843,7 +4083,7 @@ class TestStateMeta:
 class TestVacuum:
 
     def test_auto_maintenance_records_successful_vacuum(self, db, monkeypatch):
-        monkeypatch.setattr(db, "prune_sessions", lambda **_kwargs: 3)
+        monkeypatch.setattr(SQLiteSessionMaintenance, "prune_sessions", lambda *_args, **_kwargs: PruneResult(3))
         monkeypatch.setattr(db, "_freelist_ratio", lambda: 0.5)  # ratio gate open
         vacuum_calls = []
         monkeypatch.setattr(db, "vacuum", lambda: vacuum_calls.append(True))
@@ -3855,7 +4095,7 @@ class TestVacuum:
         assert db.get_meta("last_vacuum") is not None
 
     def test_auto_maintenance_skips_recent_vacuum(self, db, monkeypatch):
-        monkeypatch.setattr(db, "prune_sessions", lambda **_kwargs: 3)
+        monkeypatch.setattr(SQLiteSessionMaintenance, "prune_sessions", lambda *_args, **_kwargs: PruneResult(3))
         monkeypatch.setattr(db, "_freelist_ratio", lambda: 0.5)  # ratio gate open
         db.set_meta("last_vacuum", str(time.time()))
         vacuum_calls = []
@@ -3870,7 +4110,7 @@ class TestVacuum:
         assert vacuum_calls == []
 
     def test_auto_maintenance_retries_after_vacuum_interval(self, db, monkeypatch):
-        monkeypatch.setattr(db, "prune_sessions", lambda **_kwargs: 3)
+        monkeypatch.setattr(SQLiteSessionMaintenance, "prune_sessions", lambda *_args, **_kwargs: PruneResult(3))
         monkeypatch.setattr(db, "_freelist_ratio", lambda: 0.5)  # ratio gate open
         db.set_meta("last_vacuum", str(time.time() - 31 * 86400))
         vacuum_calls = []
@@ -3885,7 +4125,7 @@ class TestVacuum:
         assert vacuum_calls == [True]
 
     def test_auto_maintenance_retries_after_failed_vacuum(self, db, monkeypatch):
-        monkeypatch.setattr(db, "prune_sessions", lambda **_kwargs: 3)
+        monkeypatch.setattr(SQLiteSessionMaintenance, "prune_sessions", lambda *_args, **_kwargs: PruneResult(3))
         monkeypatch.setattr(db, "_freelist_ratio", lambda: 0.5)  # ratio gate open
         vacuum_calls = []
 
@@ -3910,7 +4150,7 @@ class TestVacuum:
     # ── freelist-ratio gate (#54189) ─────────────────────────────────────
     def test_auto_maintenance_skips_vacuum_below_freelist_ratio(self, db, monkeypatch):
         """A prune that frees few pages on a dense DB must NOT trigger VACUUM."""
-        monkeypatch.setattr(db, "prune_sessions", lambda **_kwargs: 1)
+        monkeypatch.setattr(SQLiteSessionMaintenance, "prune_sessions", lambda *_args, **_kwargs: PruneResult(1))
         monkeypatch.setattr(db, "_freelist_ratio", lambda: 0.05)
         vacuum_calls = []
         monkeypatch.setattr(db, "vacuum", lambda: vacuum_calls.append(True))
@@ -3926,7 +4166,7 @@ class TestVacuum:
         assert db.get_meta("last_auto_prune") is not None
 
     def test_auto_maintenance_vacuums_above_freelist_ratio(self, db, monkeypatch):
-        monkeypatch.setattr(db, "prune_sessions", lambda **_kwargs: 1)
+        monkeypatch.setattr(SQLiteSessionMaintenance, "prune_sessions", lambda *_args, **_kwargs: PruneResult(1))
         monkeypatch.setattr(db, "_freelist_ratio", lambda: 0.40)
         vacuum_calls = []
         monkeypatch.setattr(db, "vacuum", lambda: vacuum_calls.append(True))
@@ -3939,9 +4179,9 @@ class TestVacuum:
 
     def test_auto_maintenance_freelist_ratio_exactly_at_threshold_skips(self, db, monkeypatch):
         """Gate is strictly greater-than: 25.0% reclaimable does not VACUUM."""
-        from hermes_state_common import AUTO_VACUUM_MIN_FREELIST_RATIO
+        from session_retention import AUTO_VACUUM_MIN_FREELIST_RATIO
 
-        monkeypatch.setattr(db, "prune_sessions", lambda **_kwargs: 1)
+        monkeypatch.setattr(SQLiteSessionMaintenance, "prune_sessions", lambda *_args, **_kwargs: PruneResult(1))
         monkeypatch.setattr(db, "_freelist_ratio", lambda: AUTO_VACUUM_MIN_FREELIST_RATIO)
         vacuum_calls = []
         monkeypatch.setattr(db, "vacuum", lambda: vacuum_calls.append(True))
@@ -3953,7 +4193,7 @@ class TestVacuum:
 
     def test_auto_maintenance_unknown_freelist_ratio_falls_back_to_time_throttle(self, db, monkeypatch):
         """If the pragmas cannot be read, don't silently disable VACUUM forever."""
-        monkeypatch.setattr(db, "prune_sessions", lambda **_kwargs: 1)
+        monkeypatch.setattr(SQLiteSessionMaintenance, "prune_sessions", lambda *_args, **_kwargs: PruneResult(1))
         monkeypatch.setattr(db, "_freelist_ratio", lambda: None)
         vacuum_calls = []
         monkeypatch.setattr(db, "vacuum", lambda: vacuum_calls.append(True))
@@ -3965,7 +4205,7 @@ class TestVacuum:
         assert vacuum_calls == [True]
 
     def test_auto_maintenance_ratio_gate_threshold_is_overridable(self, db, monkeypatch):
-        monkeypatch.setattr(db, "prune_sessions", lambda **_kwargs: 1)
+        monkeypatch.setattr(SQLiteSessionMaintenance, "prune_sessions", lambda *_args, **_kwargs: PruneResult(1))
         monkeypatch.setattr(db, "_freelist_ratio", lambda: 0.10)
         vacuum_calls = []
         monkeypatch.setattr(db, "vacuum", lambda: vacuum_calls.append(True))
@@ -3979,7 +4219,7 @@ class TestVacuum:
 
     def test_freelist_ratio_reads_real_pragmas(self, db):
         """Real-DB check: freeing most of the file pushes the ratio past the gate."""
-        from hermes_state_common import AUTO_VACUUM_MIN_FREELIST_RATIO
+        from session_retention import AUTO_VACUUM_MIN_FREELIST_RATIO
 
         db.create_session(session_id="keep", source="cli")
         db.append_message(session_id="keep", role="user", content="hi")
@@ -4059,7 +4299,7 @@ class TestOptimizeFts:
 
         # At least one merge command per present FTS index, and never more
         # than the per-pass command cap per index.
-        present = [t for t in db._FTS_TABLES if db._fts_table_exists(t)]
+        present = [t for t in hermes_state_schema._FTS_TABLES if db._fts_table_exists(t)]
         assert len(present) >= 2  # messages_fts + trigram on a fresh DB
         merge_sql = [sql for sql in statements if "VALUES('merge', 37)" in sql]
         assert len(merge_sql) == executed
@@ -4079,15 +4319,15 @@ class TestOptimizeFts:
         db._FTS_MERGE_EVERY_N_WRITES = 5
         calls = []
 
-        def _counting_merge(*, max_pages):
+        def _counting_merge(holder, *, max_pages):
             calls.append(max_pages)
             return 0
 
-        def _unexpected_optimize():
+        def _unexpected_optimize(holder):
             raise AssertionError("routine cadence must not call optimize")
 
-        monkeypatch.setattr(db, "_merge_fts_incrementally", _counting_merge)
-        monkeypatch.setattr(db, "optimize_fts", _unexpected_optimize)
+        monkeypatch.setattr(hermes_state_schema, "_merge_fts_incrementally", _counting_merge)
+        monkeypatch.setattr("persistence.sqlite.admin._maintenance._optimize_fts", _unexpected_optimize)
         db.create_session(session_id="s1", source="cli")
         for i in range(3):
             db.append_message(session_id="s1", role="user", content=f"needle {i}")
@@ -4106,19 +4346,20 @@ class TestOptimizeFts:
 class TestAutoMaintenance:
     def test_auto_maintenance_outside_window_leaves_throttle_unspent(self, db, monkeypatch):
         import hermes_cli.maintenance_window
-        import hermes_state_repair
+        from persistence.sqlite.admin import _maintenance as admin_maintenance
 
         prune_calls = []
         acquire_calls = []
         set_meta_calls = []
         monkeypatch.setattr(hermes_cli.maintenance_window, "deletion_window_open", lambda: False)
-        monkeypatch.setattr(db, "prune_sessions", lambda **_kwargs: prune_calls.append(True))
+        monkeypatch.setattr(SQLiteSessionMaintenance, "prune_sessions",
+                            lambda *_args, **_kwargs: prune_calls.append(True))
         monkeypatch.setattr(
-            hermes_state_repair,
+            admin_maintenance,
             "_try_acquire_auto_maintenance_lock",
             lambda _db_path: acquire_calls.append(True),
         )
-        monkeypatch.setattr(db, "set_meta", lambda *args: set_meta_calls.append(args))
+        monkeypatch.setattr(db.store.state_meta, "set", lambda *args: set_meta_calls.append(args))
 
         result = db.maybe_auto_prune_and_vacuum(min_interval_hours=0)
 
@@ -4478,7 +4719,7 @@ class TestFTSExternalContentMigration:
 
     @pytest.mark.parametrize("with_message", [False, True])
     def test_v23_rebuild_from_trigram_tool_calls_projection(
-        self, tmp_path, with_message
+        self, tmp_path, with_message, monkeypatch
     ):
         """v23 installs built with historical trigram projection should be
         repaired via optimize-storage: trigram must drop tool_calls while
@@ -4582,16 +4823,19 @@ class TestFTSExternalContentMigration:
             assert db.fts_optimize_available() is True
             assert db.get_meta("fts_storage_version") == "1"
 
-            original_ensure = db._ensure_fts_schema
+            from persistence.sqlite.admin import _maintenance as admin_maintenance
 
-            def interrupt_after_demote(cursor, table_name, ddl):
+            original_ensure = admin_maintenance._ensure_fts_schema
+
+            def interrupt_after_demote(holder, cursor, table_name, ddl):
                 if table_name == "messages_fts_trigram":
                     raise RuntimeError("injected trigram rebuild interruption")
-                return original_ensure(cursor, table_name, ddl)
+                return original_ensure(holder, cursor, table_name, ddl)
 
-            db._ensure_fts_schema = interrupt_after_demote
-            with pytest.raises(RuntimeError, match="injected trigram"):
-                db.optimize_fts_storage(vacuum=False)
+            with monkeypatch.context() as patched:
+                patched.setattr(admin_maintenance, "_ensure_fts_schema", interrupt_after_demote)
+                with pytest.raises(RuntimeError, match="injected trigram"):
+                    db.optimize_fts_storage(vacuum=False)
 
             db.close()
             db = SessionDB(db_path=db_path)
@@ -4642,10 +4886,10 @@ class TestFTSExternalContentMigration:
         Mirrors what happened when ``_ensure_fts_schema`` ran inside
         ``_execute_write`` and the process died before the marker writes.
         """
-        from hermes_state_common import FTS_SQL, FTS_TRIGRAM_SQL
+        from persistence.sqlite._schema_ddl import FTS_SQL, FTS_TRIGRAM_SQL
 
         conn = db._conn
-        db._drop_fts_triggers(conn)
+        hermes_state_schema._drop_fts_triggers(conn)
         conn.execute("DROP VIEW IF EXISTS messages_fts_trigram_src")
         had = bool(conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' "
@@ -4707,7 +4951,7 @@ class TestFTSExternalContentMigration:
             assert db.fts_rebuild_status() is None
             assert db.fts_optimize_available() is False
             assert db.get_meta("fts_storage_version") == str(
-                hermes_state_common.FTS_STORAGE_VERSION
+                schema_ddl.FTS_STORAGE_VERSION
             )
             assert db._conn.execute(
                 "SELECT name FROM sqlite_master WHERE name LIKE '%_v22_trash%'"
@@ -4749,7 +4993,7 @@ class TestFTSExternalContentMigration:
                 "INSERT INTO state_meta (key, value) VALUES "
                 "('fts_storage_version', ?) "
                 "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                (str(hermes_state_common.FTS_STORAGE_VERSION),),
+                (str(schema_ddl.FTS_STORAGE_VERSION),),
             )
             db._conn.commit()
 
@@ -4764,7 +5008,7 @@ class TestFTSExternalContentMigration:
             assert result["ok"] is True
             assert len(db.search_messages("deployment")) == 1
             assert db.get_meta("fts_storage_version") == str(
-                hermes_state_common.FTS_STORAGE_VERSION
+                schema_ddl.FTS_STORAGE_VERSION
             )
             assert db.fts_optimize_available() is False
         finally:
@@ -4873,7 +5117,7 @@ class TestFTSExternalContentMigration:
         finally:
             db.close()
 
-    def test_demote_writes_markers_before_empty_schema(self, tmp_path):
+    def test_demote_writes_markers_before_empty_schema(self, tmp_path, monkeypatch):
         """Demote must commit rebuild markers before createscript builds the
         empty v23 tables — so a crash between stage and ensure still leaves
         a resumable claim rather than an unmarked empty index."""
@@ -4883,10 +5127,12 @@ class TestFTSExternalContentMigration:
         try:
             # Patch ensure to fail *after* the staged write commits, simulating
             # death mid schema-create. Markers must already be durable.
-            orig_ensure = db._ensure_fts_schema
+            from persistence.sqlite.admin import _maintenance as admin_maintenance
+
+            orig_ensure = admin_maintenance._ensure_fts_schema
             calls = {"n": 0}
 
-            def boom(cursor, table_name, ddl):
+            def boom(holder, cursor, table_name, ddl):
                 calls["n"] += 1
                 if table_name == "messages_fts":
                     # Markers must already be on disk from the staged write.
@@ -4903,9 +5149,9 @@ class TestFTSExternalContentMigration:
                     ).fetchone()
                     assert progress is not None and progress[0] == "0"
                     raise sqlite3.OperationalError("simulated crash mid-ensure")
-                return orig_ensure(cursor, table_name, ddl)
+                return orig_ensure(holder, cursor, table_name, ddl)
 
-            db._ensure_fts_schema = boom  # type: ignore[method-assign]
+            monkeypatch.setattr(admin_maintenance, "_ensure_fts_schema", boom)
             try:
                 db._demote_legacy_fts_to_trash()
                 raise AssertionError("demote should have raised")
@@ -4919,7 +5165,7 @@ class TestFTSExternalContentMigration:
             assert db.get_meta("fts_storage_version") is None
 
             # Restore ensure and resume — full optimize completes.
-            db._ensure_fts_schema = orig_ensure  # type: ignore[method-assign]
+            monkeypatch.setattr(admin_maintenance, "_ensure_fts_schema", orig_ensure)
             result = db.optimize_fts_storage(vacuum=False)
             assert result["ok"] is True
             assert len(db.search_messages("deployment")) == 1
@@ -5186,9 +5432,9 @@ class TestSessionArchive:
 
     def test_set_session_archived_roundtrip(self, db):
         self._seed(db, "s1")
-        assert db.set_session_archived("s1", True) is True
+        assert db.set_session_archived("s1", True)[0] is True
         assert db.get_session("s1")["archived"] == 1
-        assert db.set_session_archived("s1", False) is True
+        assert db.set_session_archived("s1", False)[0] is True
         assert db.get_session("s1")["archived"] == 0
 
 
@@ -5459,12 +5705,9 @@ def test_peer_fallback_never_adopts_a_sibling_profiles_row(tmp_path, monkeypatch
     before the per-profile partition — must lose to the older own row, and
     with no own row recovery must return nothing rather than the sibling's.
     """
-    import hermes_state
-
     root = tmp_path / "hermes"
     root.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(root))
-    monkeypatch.setattr(hermes_state, "DEFAULT_DB_PATH", hermes_state._IMPORT_DEFAULT_DB_PATH)
     store = SessionDB(db_path=root / "state.db")  # owner: default
     try:
         peer = {"user_id": "42", "chat_id": "42", "chat_type": "dm"}
@@ -5496,12 +5739,9 @@ def test_peer_fallback_reset_boundary_is_profile_fenced(tmp_path, monkeypatch):
     newer session_reset row used to suppress THIS profile's recoverable session.
     The profile's own reset must still fence.
     """
-    import hermes_state
-
     root = tmp_path / "hermes"
     root.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(root))
-    monkeypatch.setattr(hermes_state, "DEFAULT_DB_PATH", hermes_state._IMPORT_DEFAULT_DB_PATH)
     store = SessionDB(db_path=root / "state.db")  # owner: default
     try:
         peer = {"user_id": "42", "chat_id": "42", "chat_type": "dm"}
@@ -5618,7 +5858,7 @@ def test_find_session_by_origin_matching_rules(db):
 def test_refresh_compression_lock_requires_holder_and_preserves_reclaimability(db, monkeypatch):
     db.create_session("s1", "cli")
 
-    monkeypatch.setattr(hermes_state.time, "time", lambda: 1000.0)
+    monkeypatch.setattr(coordination_module.time, "time", lambda: 1000.0)
     assert db.try_acquire_compression_lock("s1", "holder-a", ttl_seconds=10.0) is True
 
     original_expires = db._conn.execute(
@@ -5626,7 +5866,7 @@ def test_refresh_compression_lock_requires_holder_and_preserves_reclaimability(d
         ("s1",),
     ).fetchone()[0]
 
-    monkeypatch.setattr(hermes_state.time, "time", lambda: 1005.0)
+    monkeypatch.setattr(coordination_module.time, "time", lambda: 1005.0)
     assert db.refresh_compression_lock("s1", "holder-a", ttl_seconds=10.0) is True
     refreshed_expires = db._conn.execute(
         "SELECT expires_at FROM compression_locks WHERE session_id = ?",
@@ -5636,7 +5876,7 @@ def test_refresh_compression_lock_requires_holder_and_preserves_reclaimability(d
 
     assert db.refresh_compression_lock("s1", "holder-b", ttl_seconds=10.0) is False
 
-    monkeypatch.setattr(hermes_state.time, "time", lambda: 1016.0)
+    monkeypatch.setattr(coordination_module.time, "time", lambda: 1016.0)
     assert db.try_acquire_compression_lock("s1", "holder-b", ttl_seconds=10.0) is True
 
 
@@ -5650,11 +5890,11 @@ def test_refresh_cannot_resurrect_a_lock_already_reclaimed(db, monkeypatch):
     """
     db.create_session("s1", "cli")
 
-    monkeypatch.setattr(hermes_state.time, "time", lambda: 1000.0)
+    monkeypatch.setattr(coordination_module.time, "time", lambda: 1000.0)
     assert db.try_acquire_compression_lock("s1", "holder-a", ttl_seconds=10.0) is True
 
     # holder-a's lease lapses and holder-b legitimately reclaims it.
-    monkeypatch.setattr(hermes_state.time, "time", lambda: 1020.0)
+    monkeypatch.setattr(coordination_module.time, "time", lambda: 1020.0)
     assert db.try_acquire_compression_lock("s1", "holder-b", ttl_seconds=10.0) is True
 
     # holder-a coming back late must NOT steal it back.
@@ -5857,7 +6097,7 @@ class TestGetMessagesPagination:
         )
 
         assert db.get_resume_message_count("tip") == 5
-        with pytest.raises(hermes_state.SessionResumeTooLargeError) as exc_info:
+        with pytest.raises(SessionResumeTooLargeError) as exc_info:
             db.assert_resume_safe("tip", max_messages=4)
         assert exc_info.value.message_count == 5
         assert exc_info.value.limit == 4
@@ -5886,11 +6126,11 @@ class TestGetMessagesPagination:
 
         assert db.get_resume_message_count("seg-5") == 24
         assert db.get_resume_message_count("seg-5", tip_only=True) == 4
-        with pytest.raises(hermes_state.SessionResumeTooLargeError) as full:
+        with pytest.raises(SessionResumeTooLargeError) as full:
             db.assert_resume_safe("seg-5", max_messages=10)
         assert full.value.scope == "across its lineage"
         assert db.assert_resume_safe("seg-5", max_messages=10, tip_only=True) == 4
-        with pytest.raises(hermes_state.SessionResumeTooLargeError) as tip:
+        with pytest.raises(SessionResumeTooLargeError) as tip:
             db.assert_resume_safe("seg-5", max_messages=3, tip_only=True)
         assert tip.value.message_count == 4
         assert tip.value.scope == "in its tip segment"
@@ -5939,7 +6179,7 @@ class TestGetMessagesPagination:
         )
 
         assert db.assert_export_safe("tip", max_messages=2) == 2
-        with pytest.raises(hermes_state.SessionExportTooLargeError) as exc_info:
+        with pytest.raises(ExportTooLarge) as exc_info:
             db.assert_export_safe("root", max_messages=2)
         assert exc_info.value.session_id == "root"
         assert exc_info.value.message_count == 3
@@ -5954,18 +6194,18 @@ class TestGetMessagesPagination:
         )
 
         # A small explicit limit rejects...
-        with pytest.raises(hermes_state.SessionResumeTooLargeError):
+        with pytest.raises(SessionResumeTooLargeError):
             db.assert_resume_safe("big", max_messages=2)
-        with pytest.raises(hermes_state.SessionExportTooLargeError):
+        with pytest.raises(ExportTooLarge):
             db.assert_export_safe("big", max_messages=2)
 
         # ...but a config-resolved limit of 0 disables both guards: no raise,
         # and no counting work at all (returns 0 — callers use the raise side
         # effect only).
-        monkeypatch.setattr(hermes_state, "resolved_max_resume_messages", lambda: 0)
-        monkeypatch.setattr(hermes_state, "resolved_max_export_messages", lambda: 0)
-        assert db.assert_resume_safe("big") == 0
-        assert db.assert_export_safe("big") == 0
+        monkeypatch.setattr(storage_limits, "resolved_max_resume_messages", lambda: 0)
+        monkeypatch.setattr(storage_limits, "resolved_max_export_messages", lambda: 0)
+        assert db.assert_resume_safe("big", max_messages=storage_limits.resolved_max_resume_messages()) == 0
+        assert db.assert_export_safe("big", max_messages=storage_limits.resolved_max_export_messages()) == 0
         # An explicit 0 disables too, independent of config.
         assert db.assert_resume_safe("big", max_messages=0) == 0
         assert db.assert_export_safe("big", max_messages=0) == 0
@@ -5977,13 +6217,13 @@ class TestGetMessagesPagination:
             [{"role": "user", "content": f"msg-{i}"} for i in range(4)],
         )
 
-        monkeypatch.setattr(hermes_state, "resolved_max_resume_messages", lambda: 3)
-        monkeypatch.setattr(hermes_state, "resolved_max_export_messages", lambda: 3)
-        with pytest.raises(hermes_state.SessionResumeTooLargeError) as resume_exc:
-            db.assert_resume_safe("cfg")
+        monkeypatch.setattr(storage_limits, "resolved_max_resume_messages", lambda: 3)
+        monkeypatch.setattr(storage_limits, "resolved_max_export_messages", lambda: 3)
+        with pytest.raises(SessionResumeTooLargeError) as resume_exc:
+            db.assert_resume_safe("cfg", max_messages=storage_limits.resolved_max_resume_messages())
         assert resume_exc.value.limit == 3
-        with pytest.raises(hermes_state.SessionExportTooLargeError) as export_exc:
-            db.assert_export_safe("cfg")
+        with pytest.raises(ExportTooLarge) as export_exc:
+            db.assert_export_safe("cfg", max_messages=storage_limits.resolved_max_export_messages())
         assert export_exc.value.limit == 3
 
 
@@ -6148,7 +6388,7 @@ class TestUnknownBlobColumnSurvivesRead:
     Every reader here does ``SELECT *``, so a BLOB column reaches the dict unfiltered. FastAPI's
     response encoder calls ``.decode()`` on any raw ``bytes`` value and dies with
     ``UnicodeDecodeError`` the moment the bytes are not valid utf-8 — this already happened for
-    the ``display_identity BLOB`` column (hermes_state_common.py) before it got an explicit pop;
+    the ``display_identity BLOB`` column (schema_ddl.py) before it got an explicit pop;
     the next binary column would repeat it with no reader-side defense. See #116510.
     """
 
@@ -6267,7 +6507,7 @@ class TestApplyDatabasePragmas:
 
     def test_honors_wal_autocheckpoint_from_config(self, tmp_path, monkeypatch):
         import sqlite3
-        from hermes_state import apply_database_pragmas
+        from sqlite_support import apply_database_pragmas
 
         conn = sqlite3.connect(str(tmp_path / "pragmas.db"))
         try:
@@ -6280,7 +6520,7 @@ class TestApplyDatabasePragmas:
 
     def test_honors_journal_size_limit_from_config(self, tmp_path, monkeypatch):
         import sqlite3
-        from hermes_state import apply_database_pragmas
+        from sqlite_support import apply_database_pragmas
 
         conn = sqlite3.connect(str(tmp_path / "pragmas.db"))
         try:
@@ -6297,7 +6537,7 @@ class TestApplyDatabasePragmas:
 
     def test_noop_when_database_section_missing(self, tmp_path, monkeypatch):
         import sqlite3
-        from hermes_state import apply_database_pragmas
+        from sqlite_support import apply_database_pragmas
 
         conn = sqlite3.connect(str(tmp_path / "pragmas.db"))
         try:
@@ -6312,7 +6552,7 @@ class TestApplyDatabasePragmas:
         """journal_mode is owned by apply_wal_with_fallback — a database:
         journal_mode entry must NOT cause a second, unguarded mode switch."""
         import sqlite3
-        from hermes_state import apply_database_pragmas
+        from sqlite_support import apply_database_pragmas
 
         conn = sqlite3.connect(str(tmp_path / "pragmas.db"))
         try:
@@ -6325,7 +6565,7 @@ class TestApplyDatabasePragmas:
 
     def test_ignores_non_integer_values(self, tmp_path, monkeypatch):
         import sqlite3
-        from hermes_state import apply_database_pragmas
+        from sqlite_support import apply_database_pragmas
 
         conn = sqlite3.connect(str(tmp_path / "pragmas.db"))
         try:
@@ -6342,7 +6582,7 @@ class TestApplyDatabasePragmas:
     def test_ignores_non_integer_performance_values(self, tmp_path, monkeypatch):
         """Garbage cache_size/mmap_size/temp_store values must be rejected."""
         import sqlite3
-        from hermes_state import apply_database_pragmas
+        from sqlite_support import apply_database_pragmas
 
         conn = sqlite3.connect(str(tmp_path / "pragmas.db"))
         try:
@@ -6458,7 +6698,7 @@ class TestFtsRebuildFinishWithoutTrigram:
             return real_connect(*args, **kwargs)
 
         monkeypatch.setattr(
-            "hermes_state.sqlite3.connect", connect_without_trigram
+            "persistence.sqlite._state.dbfile.sqlite3.connect", connect_without_trigram
         )
         db = SessionDB(db_path=db_path)
         try:
@@ -6506,7 +6746,7 @@ class TestFtsRebuildFinishWithoutTrigram:
             return real_connect(*args, **kwargs)
 
         monkeypatch.setattr(
-            "hermes_state.sqlite3.connect", connect_without_trigram
+            "persistence.sqlite._state.dbfile.sqlite3.connect", connect_without_trigram
         )
         db = SessionDB(db_path=db_path)
         try:
@@ -6588,8 +6828,6 @@ class TestPerformancePragmasEndToEnd:
     def test_configured_pragmas_reach_all_connection_types(
         self, tmp_path, monkeypatch
     ):
-        from persistence.sqlite import SQLiteBackend as SessionDB
-
         home = self._fresh_home(
             tmp_path,
             monkeypatch,
@@ -6619,8 +6857,6 @@ class TestPerformancePragmasEndToEnd:
 
     def test_defaults_unchanged_without_config(self, tmp_path, monkeypatch):
         """No database: keys in config.yaml → SQLite defaults untouched."""
-        from persistence.sqlite import SQLiteBackend as SessionDB
-
         defaults = self._sqlite_defaults(tmp_path)
         home = self._fresh_home(tmp_path, monkeypatch, config_text=None)
         db_path = home / "state.db"
@@ -6662,9 +6898,7 @@ class TestFts5SanitizerCharacterClass:
 
     @staticmethod
     def _sanitize(query):
-        from hermes_state_search import SessionSearchMixin
-
-        return SessionSearchMixin._sanitize_fts5_query(query)
+        return _search._sanitize_fts5_query(query)
 
     @pytest.mark.parametrize(
         "query",

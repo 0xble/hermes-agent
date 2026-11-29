@@ -392,18 +392,19 @@ async def test_unconfirmed_owner_while_admission_ack_is_pending_offers_the_compl
             entry = store.get_or_create_session(SessionSource(
                 platform=Platform.TELEGRAM, chat_id="ownership-ack-race", chat_type="dm",
             ))
-            db = cast(Any, store._db)
+            db = store.persistence
             owner = entry.session_id
-            db.create_session("worker", source="subagent", model_config={"_delegate_from": owner})
-            get_session = runner._session_db.get_session
+            seed_session(db, "worker", "subagent", model_config={"_delegate_from": owner})
+            sessions = runner.persistence.sessions
+            get_session = sessions.get
             owner_read_fails = False
 
-            async def lookup_session(sid):
+            def lookup_session(sid):
                 if owner_read_fails and sid == owner:
                     raise RuntimeError("transient read failure")
-                return await get_session(sid)
+                return get_session(sid)
 
-            monkeypatch.setattr(runner._session_db, "get_session", lookup_session)
+            monkeypatch.setattr(sessions, "get", lookup_session)
             admitted, turns, resolutions = [], [], []
 
             async def admitted_turn(event):
@@ -416,8 +417,8 @@ async def test_unconfirmed_owner_while_admission_ack_is_pending_offers_the_compl
                     assert await asyncio.to_thread(ack_entered.wait, 10)
                     row = ad.get_durable_delegation("ack-race")
                     assert row is not None and row["delivery_state"] == "pending"
-                    db.create_session("owner-tip", source="telegram", parent_session_id=owner)
-                    db.end_session(owner, end_reason="compression")
+                    seed_session(db, "owner-tip", "telegram", parent_session_id=owner)
+                    db.sessions.end(owner, "compression")
                     assert store.advance_compression_session(entry.session_key, owner, "owner-tip") is not None
                     owner_read_fails = True
                     resolutions.append(await runner._hmwa_resolve_session(event, event.source))
@@ -500,18 +501,19 @@ async def test_cancelled_delivery_keeps_admission_claim_until_its_ack_finishes(
             entry = store.get_or_create_session(SessionSource(
                 platform=Platform.TELEGRAM, chat_id="ownership-ack-cancel", chat_type="dm",
             ))
-            db = cast(Any, store._db)
+            db = store.persistence
             owner = entry.session_id
-            db.create_session("worker", source="subagent", model_config={"_delegate_from": owner})
-            get_session = runner._session_db.get_session
+            seed_session(db, "worker", "subagent", model_config={"_delegate_from": owner})
+            sessions = runner.persistence.sessions
+            get_session = sessions.get
             owner_read_fails = False
 
-            async def lookup_session(sid):
+            def lookup_session(sid):
                 if owner_read_fails and sid == owner:
                     raise RuntimeError("transient read failure")
-                return await get_session(sid)
+                return get_session(sid)
 
-            monkeypatch.setattr(runner._session_db, "get_session", lookup_session)
+            monkeypatch.setattr(sessions, "get", lookup_session)
             admitted = []
 
             async def accept(event):
@@ -536,8 +538,8 @@ async def test_cancelled_delivery_keeps_admission_claim_until_its_ack_finishes(
                 assert "ack-cancel" in runner._pending_completion_acks(), "claim forgotten before its ack ran"
 
             # The admitted turn now cannot confirm its owner (compression plus a transient read error).
-            db.create_session("owner-tip", source="telegram", parent_session_id=owner)
-            db.end_session(owner, end_reason="compression")
+            seed_session(db, "owner-tip", "telegram", parent_session_id=owner)
+            db.sessions.end(owner, "compression")
             assert store.advance_compression_session(entry.session_key, owner, "owner-tip") is not None
             owner_read_fails = True
             assert await runner._hmwa_resolve_session(admitted[0], admitted[0].source) is None

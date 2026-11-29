@@ -323,7 +323,12 @@ def test_runtime_notice_replays_unstamped_after_compaction_and_keeps_steer_prove
     from agent.plugin_live_notes import append_continuation_notice, queue_plugin_notice
     from agent.synthetic_prompt import human_prompt_text
     from gateway.run import _build_gateway_agent_history
-    from hermes_state import SessionDB
+    from persistence.conversation.messages import NewMessage
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_seed import seed_session
+
+    def conversation(db):
+        return [m.as_openai_message() for m in db.messages.read_conversation("room")]
 
     call = {"id": "probe", "type": "function", "function": {"name": "terminal", "arguments": "{}"}}
     for steer in (None, "Use the other branch"):
@@ -335,13 +340,13 @@ def test_runtime_notice_replays_unstamped_after_compaction_and_keeps_steer_prove
         append_continuation_notice(agent, messages, steer)
         sent = messages[-1]
         messages.append({"role": "assistant", "content": "done"})
-        db = SessionDB(tmp_path / ("steer.db" if steer else "notice.db"))
+        db = open_persistence(profile_scope(home=tmp_path / ("steer" if steer else "notice")))
         try:
-            db.create_session("room", source="test")
-            db.archive_and_compact("room", messages)
-            first, _ = _build_gateway_agent_history(db.get_messages_as_conversation("room"), inject_timestamps=True)
-            db.archive_and_compact("room", first)
-            replay, _ = _build_gateway_agent_history(db.get_messages_as_conversation("room"), inject_timestamps=True)
+            seed_session(db, "room", "test")
+            db.messages.compact("room", [NewMessage.from_live(m) for m in messages])
+            first, _ = _build_gateway_agent_history(conversation(db), inject_timestamps=True)
+            db.messages.compact("room", [NewMessage.from_live(m) for m in first])
+            replay, _ = _build_gateway_agent_history(conversation(db), inject_timestamps=True)
         finally:
             db.close()
         for rows in (first, replay):

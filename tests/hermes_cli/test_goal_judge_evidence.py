@@ -16,6 +16,7 @@ import pytest
 
 from hermes_cli import goals
 from hermes_cli.goals import GoalContract, GoalManager, load_goal
+from tests.fixtures.storage_seed import append_message, ensure_session
 
 
 @pytest.fixture
@@ -32,16 +33,16 @@ def hermes_home(tmp_path, monkeypatch):
 
 
 def _record_tool_call(db, session_id, name, arguments, output, *, call_id):
-    db.append_message(session_id, "assistant", "", tool_calls=[{
+    append_message(db, session_id, "assistant", "", tool_calls=[{
         "id": call_id, "type": "function", "function": {"name": name, "arguments": json.dumps(arguments)},
     }])
-    db.append_message(session_id, "tool", output, tool_name=name, tool_call_id=call_id)
+    append_message(db, session_id, "tool", output, tool_name=name, tool_call_id=call_id)
 
 
 def _session_db(session_id):
     db = goals._get_session_db()
     assert db is not None
-    db.ensure_session(session_id, source="telegram")
+    ensure_session(db, session_id, source="telegram")
     return db
 
 
@@ -177,7 +178,7 @@ def test_silent_recheck_passes_newest_visible_report_with_older_citations(hermes
     report += " Evidence: `gh pr checks 197 -R 0xble/Workspace`."
     _record_tool_call(db, sid, "terminal", {"command": "gh pr checks 197 -R 0xble/Workspace"},
                       PR_CHECK_OUTPUT, call_id="report-proof")
-    db.append_message(sid, "assistant", report)
+    append_message(db, sid, "assistant", report)
     with patch.object(goals, "judge_goal", return_value=PLAIN_CONTINUE):
         mgr.evaluate_after_turn(report)
     for i in range(goals._EVIDENCE_MAX_ENTRIES + 2):
@@ -220,21 +221,21 @@ def test_silent_recheck_newer_failed_report_replaces_done_and_its_citations(herm
     db = _session_db(sid)
     mgr = GoalManager(sid)
     state = mgr.set("Publish the wiki", max_turns=0)
-    db.append_message(sid, "assistant", "Done. Previous goal: `old-proof-111111`.", timestamp=state.created_at - 1)
+    append_message(db, sid, "assistant", "Done. Previous goal: `old-proof-111111`.", timestamp=state.created_at - 1)
     _record_tool_call(db, sid, "terminal", {"command": "wiki-check"},
                       "proof-222222: wiki-check pass", call_id="old-proof")
     old = "Done. Evidence: `proof-222222`."
-    db.append_message(sid, "assistant", old)
+    append_message(db, sid, "assistant", old)
     latest = "The verification failed; I need to fix it. Evidence: `failure-333333`."
     _record_tool_call(db, sid, "terminal", {"command": "wiki-check"},
                       "failure-333333: wiki-check failed", call_id="failed-proof")
-    db.append_message(sid, "assistant", latest)
-    db.append_message(sid, "assistant", "Done. Hidden row: `proof-444444`.", display_kind="hidden")
-    db.append_message(sid, "assistant", "Done. Compression summary: `proof-555555`.", _compressed_summary=True)
-    db.append_message(sid, "assistant", "Done. Tool-call commentary.", tool_calls=[{
+    append_message(db, sid, "assistant", latest)
+    append_message(db, sid, "assistant", "Done. Hidden row: `proof-444444`.", display_kind="hidden")
+    append_message(db, sid, "assistant", "Done. Compression summary: `proof-555555`.", _compressed_summary=True)
+    append_message(db, sid, "assistant", "Done. Tool-call commentary.", tool_calls=[{
         "id": "commentary", "function": {"name": "terminal", "arguments": "{}"},
     }])
-    db.append_message(sid, "assistant", goals.SILENCE_MARKER)
+    append_message(db, sid, "assistant", goals.SILENCE_MARKER)
     for i in range(goals._EVIDENCE_MAX_ENTRIES + 2):
         _record_tool_call(db, sid, "read_file", {"path": f"notes-{i}"}, f"note {i}", call_id=f"note-{i}")
     prompts = _capture_prompts(monkeypatch, ['{"verdict":"continue","reason":"verification failed"}'])
@@ -251,9 +252,9 @@ def test_silent_recheck_without_visible_report_keeps_original_judge_input(hermes
     db = _session_db(sid)
     mgr = GoalManager(sid)
     state = mgr.set("Publish the wiki", max_turns=0)
-    db.append_message(sid, "assistant", "Done. Old goal: `old-proof-123456`.", timestamp=state.created_at - 1)
-    db.append_message(sid, "assistant", "Done. Hidden report.", display_kind="hidden")
-    db.append_message(sid, "assistant", goals.SILENCE_MARKER)
+    append_message(db, sid, "assistant", "Done. Old goal: `old-proof-123456`.", timestamp=state.created_at - 1)
+    append_message(db, sid, "assistant", "Done. Hidden report.", display_kind="hidden")
+    append_message(db, sid, "assistant", goals.SILENCE_MARKER)
     prompts = _capture_prompts(monkeypatch, ['{"verdict":"continue","reason":"r"}'] * 2)
     monkeypatch.setattr(goals, "safe_strftime", lambda *_args: "fixed current time")
     goals.judge_goal(state.goal, goals.SILENCE_MARKER)
@@ -273,7 +274,7 @@ def test_silent_recheck_bounds_report_without_losing_cited_proof(hermes_home, mo
     report = "## ✅ Done\n" + "x" * head + f" Evidence: `{citation}`. " + "y" * tail + "\nWiki published."
     _record_tool_call(db, sid, "terminal", {"command": "wiki-check"},
                       f"{citation}: wiki-check pass", call_id="bounded-proof")
-    db.append_message(sid, "assistant", report)
+    append_message(db, sid, "assistant", report)
     for i in range(goals._EVIDENCE_MAX_ENTRIES + 2):
         _record_tool_call(db, sid, "read_file", {"path": f"notes-{i}"}, f"note {i}", call_id=f"note-{i}")
     prompts = _capture_prompts(monkeypatch, ['{"verdict":"done","reason":"recorded proof"}'])

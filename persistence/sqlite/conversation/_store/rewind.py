@@ -88,7 +88,7 @@ def retain_refused_turn_for_display(
             (CONTENT_REFUSED_DISPLAY_KIND, _encode_display_metadata(meta), target_row_id, session_id))
         return True
 
-    return bool(holder._execute_write(_do))
+    return bool(holder._execute_write(_do, session_ids=(session_id,), skip_result=False))
 
 
 def _plan_refused_retention(holder: StoreHolder, session_id: str, boundary_row_id: Optional[int]):
@@ -142,6 +142,8 @@ def rewind_user_turn(
             expected_active_ids=plan.expected_active_ids, expected_target_content=plan.expected_target_content)
     except ValueError as exc:  # target vanished / changed role under us: same class of failure as out-of-range
         raise RewindTargetUnavailableError(str(exc)) from exc
+    if not result:  # a private session withheld the write: nothing was rewound
+        raise RewindTargetUnavailableError("rewind withheld for a private session")
     if scaffold is not None:
         replacement_id = result.get("replacement_message_id")
         if not isinstance(replacement_id, int) or not durable_prefix:

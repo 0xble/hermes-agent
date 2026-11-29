@@ -27,6 +27,23 @@ def _set_profile(monkeypatch, profile):
     set_session_vars(profile=profile)
 
 
+def _open(home):
+    """``(store, holder)``: the profile store whose ``state.db`` is in *home*, and its raw holder for rows no
+    storage verb writes (the delivery ledger, legacy columns)."""
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_holder import raw_holder
+
+    home.mkdir(parents=True, exist_ok=True)
+    store = open_persistence(profile_scope(home=home))
+    return store, raw_holder(store)
+
+
+def _create_session(db, session_id, source, **fields):
+    from persistence.sqlite.conversation._store.sessions import create_session
+
+    create_session(db, session_id, source, **fields)
+
+
 def _seed_delivery(
     db, *, obligation_id="ob-1", session_key="agent:alpha:1", content="payload", adapter_profile="alpha"
 ):
@@ -57,15 +74,15 @@ def test_session_state_is_telegram_bundle_only():
 def test_session_state_dispatch_reads_real_temp_db(monkeypatch, tmp_path):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     _set_profile(monkeypatch, "alpha")
-    from hermes_state import SessionDB
+    from tests.fixtures.storage_seed import seed_messages
 
-    db = SessionDB(db_path=tmp_path / "state.db")
+    store, db = _open(tmp_path)
     try:
-        db.create_session("same-id", "telegram", profile_name="alpha", session_key="agent:alpha:1")
+        _create_session(db, "same-id", "telegram", profile_name="alpha", session_key="agent:alpha:1")
         db._write_sql("UPDATE sessions SET title = ? WHERE id = ?", ("Alpha", "same-id"))
-        db.append_message("same-id", "user", "secret transcript body")
+        seed_messages(store, "same-id", {"role": "user", "content": "secret transcript body"})
     finally:
-        db.close()
+        store.close()
 
     from tools.registry import discover_builtin_tools, registry
 
@@ -83,17 +100,16 @@ def test_session_state_dispatch_reads_real_temp_db(monkeypatch, tmp_path):
 
 
 def test_session_state_two_profiles_can_read_same_id_without_cross_profile_fallback(monkeypatch, tmp_path):
-    from hermes_state import SessionDB
     from tools.registry import discover_builtin_tools, registry
 
     homes = {profile: tmp_path / profile for profile in ("alpha", "beta")}
     for profile, home in homes.items():
-        db = SessionDB(db_path=home / "state.db")
+        store, db = _open(home)
         try:
-            db.create_session("same-id", "telegram", profile_name=profile)
+            _create_session(db, "same-id", "telegram", profile_name=profile)
             db._write_sql("UPDATE sessions SET title = ? WHERE id = ?", (profile.title(), "same-id"))
         finally:
-            db.close()
+            store.close()
 
     discover_builtin_tools()
     for profile, home in homes.items():
@@ -108,14 +124,13 @@ def test_session_state_named_profile_uses_home_identity_without_bound_profile(mo
     profile_home.mkdir(parents=True)
     monkeypatch.setenv("HERMES_HOME", str(profile_home))
     monkeypatch.delenv("HERMES_SESSION_PROFILE", raising=False)
-    from hermes_state import SessionDB
     from tools.registry import discover_builtin_tools, registry
 
-    db = SessionDB(db_path=profile_home / "state.db")
+    store, db = _open(profile_home)
     try:
-        db.create_session("work-id", "telegram", profile_name="work")
+        _create_session(db, "work-id", "telegram", profile_name="work")
     finally:
-        db.close()
+        store.close()
 
     discover_builtin_tools()
     result = _dispatch(registry, {"action": "inspect_session", "session_id": "work-id"})
@@ -130,13 +145,12 @@ def test_session_state_multiplex_delivery_reads_process_home_ledger(monkeypatch,
     monkeypatch.setenv("HERMES_HOME", str(root))
     _set_profile(monkeypatch, "secondary")
     from hermes_constants import reset_hermes_home_override, set_hermes_home_override
-    from hermes_state import SessionDB
     from tools.registry import discover_builtin_tools, registry
 
-    profile_db = SessionDB(db_path=secondary_home / "state.db")
-    process_db = SessionDB(db_path=root / "state.db")
+    profile_store, profile_db = _open(secondary_home)
+    process_store, process_db = _open(root)
     try:
-        profile_db.create_session(
+        _create_session(profile_db, 
             "secondary-id", "telegram", profile_name="secondary", session_key="agent:secondary:1"
         )
         _seed_delivery(
@@ -149,8 +163,8 @@ def test_session_state_multiplex_delivery_reads_process_home_ledger(monkeypatch,
             process_db, obligation_id="other-profile", session_key="agent:secondary:1", adapter_profile="default"
         )
     finally:
-        profile_db.close()
-        process_db.close()
+        profile_store.close()
+        process_store.close()
 
     discover_builtin_tools()
     token = set_hermes_home_override(str(secondary_home))
@@ -178,14 +192,12 @@ def test_session_state_absent_db_does_not_create_one(monkeypatch, tmp_path):
 def test_session_state_resolves_topic_and_delivery_through_real_dispatch(monkeypatch, tmp_path):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     _set_profile(monkeypatch, "alpha")
-    from hermes_state import SessionDB
     from tools.registry import discover_builtin_tools, registry
 
-    db = SessionDB(db_path=tmp_path / "state.db")
+    store, db = _open(tmp_path)
     try:
-        db.create_session("same-id", "telegram", profile_name="alpha", session_key="agent:alpha:1")
-        db.apply_telegram_topic_migration()
-        db.bind_telegram_topic(
+        _create_session(db, "same-id", "telegram", profile_name="alpha", session_key="agent:alpha:1")
+        store.routing.bind_topic(
             chat_id="chat-1", thread_id="thread-1", user_id="user-1", session_key="agent:alpha:1",
             session_id="same-id", profile_name="alpha",
         )
@@ -218,7 +230,7 @@ def test_session_state_resolves_topic_and_delivery_through_real_dispatch(monkeyp
         assert after == before
         assert after_user_version == before_user_version
     finally:
-        db.close()
+        store.close()
 
 
 def test_session_state_rejects_sql_shaped_args(monkeypatch, tmp_path):
@@ -232,25 +244,23 @@ def test_session_state_rejects_sql_shaped_args(monkeypatch, tmp_path):
 def test_session_state_optional_tables_are_structured_empty(monkeypatch, tmp_path):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     _set_profile(monkeypatch, "alpha")
-    from hermes_state import SessionDB
     from tools.session_state_tool import session_state_tool
 
-    db = SessionDB(db_path=tmp_path / "state.db")
+    store, db = _open(tmp_path)
     try:
         result = _json_result(session_state_tool({"action": "resolve_topic", "chat_id": "1", "thread_id": "2"}))
         assert result["found"] is False
         assert result["reason"] == "optional_table_absent"
     finally:
-        db.close()
+        store.close()
 
 
 def test_session_state_legacy_optional_table_is_not_migrated(monkeypatch, tmp_path):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     _set_profile(monkeypatch, "alpha")
-    from hermes_state import SessionDB
     from tools.session_state_tool import session_state_tool
 
-    db = SessionDB(db_path=tmp_path / "state.db")
+    store, db = _open(tmp_path)
     try:
         db._execute_write(
             lambda conn: conn.execute(
@@ -267,7 +277,7 @@ def test_session_state_legacy_optional_table_is_not_migrated(monkeypatch, tmp_pa
         after_row = db._read_one("PRAGMA user_version", ())
         assert after_row is not None and after_row[0] == version
     finally:
-        db.close()
+        store.close()
 
 
 @pytest.mark.parametrize("archived,auto_archived", [(0, 0), (1, 0), (1, 1)])
@@ -277,12 +287,11 @@ def test_session_state_exposes_archive_provenance(
 ):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     _set_profile(monkeypatch, "default")
-    from hermes_state import SessionDB
     from tools.registry import discover_builtin_tools, registry
 
-    db = SessionDB(db_path=tmp_path / "state.db")
+    store, db = _open(tmp_path)
     try:
-        db.create_session("archive-id", "telegram", profile_name="default")
+        _create_session(db, "archive-id", "telegram", profile_name="default")
         db._write_sql(
             "UPDATE sessions SET archived = ?, auto_archived = ? WHERE id = ?",
             (archived, auto_archived, "archive-id"),
@@ -299,7 +308,7 @@ def test_session_state_exposes_archive_provenance(
             columns = {row[1] for row in db._read_all("PRAGMA table_info(sessions)", ())}
             assert "auto_archived" not in columns
     finally:
-        db.close()
+        store.close()
 
 
 @pytest.mark.parametrize("legacy_profile", [None, "", "   "])
@@ -311,12 +320,11 @@ def test_session_state_legacy_session_owner_is_its_store(
     home.mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv("HERMES_HOME", str(home))
     _set_profile(monkeypatch, store_profile)
-    from hermes_state import SessionDB
     from tools.registry import discover_builtin_tools, registry
 
-    db = SessionDB(db_path=home / "state.db")
+    store, db = _open(home)
     try:
-        db.create_session("legacy-id", "telegram", profile_name=store_profile, session_key="agent:legacy:1")
+        _create_session(db, "legacy-id", "telegram", profile_name=store_profile, session_key="agent:legacy:1")
         db._write_sql("UPDATE sessions SET profile_name = ? WHERE id = ?", (legacy_profile, "legacy-id"))
         _seed_delivery(db, session_key="agent:legacy:1", adapter_profile=store_profile)
         discover_builtin_tools()
@@ -331,20 +339,19 @@ def test_session_state_legacy_session_owner_is_its_store(
         assert hidden["found"] is False
         hidden_delivery = _dispatch(registry, {"action": "inspect_delivery", "session_id": "legacy-id"})
         assert hidden_delivery["found"] is False
-        stored = db.get_session("legacy-id")
+        stored = db._read_one("SELECT profile_name FROM sessions WHERE id = ?", ("legacy-id",))
         assert stored is not None and stored["profile_name"] == legacy_profile
     finally:
-        db.close()
+        store.close()
 
 
 @pytest.mark.parametrize("legacy_profile", [None, "", "   "])
 def test_session_state_legacy_delivery_is_default_only(monkeypatch, tmp_path, legacy_profile):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     _set_profile(monkeypatch, "default")
-    from hermes_state import SessionDB
     from tools.registry import discover_builtin_tools, registry
 
-    db = SessionDB(db_path=tmp_path / "state.db")
+    store, db = _open(tmp_path)
     try:
         _seed_delivery(db, adapter_profile=legacy_profile)
         discover_builtin_tools()
@@ -359,16 +366,15 @@ def test_session_state_legacy_delivery_is_default_only(monkeypatch, tmp_path, le
         stored = db._read_one("SELECT adapter_profile FROM delivery_obligations WHERE obligation_id = ?", ("ob-1",))
         assert stored is not None and stored[0] == legacy_profile
     finally:
-        db.close()
+        store.close()
 
 
 def test_session_state_delivery_clips_all_text_fields(monkeypatch, tmp_path):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     _set_profile(monkeypatch, "alpha")
-    from hermes_state import SessionDB
     from tools.registry import discover_builtin_tools, registry
 
-    db = SessionDB(db_path=tmp_path / "state.db")
+    store, db = _open(tmp_path)
     try:
         _seed_delivery(db, content="文" * 10000)
         fields = (
@@ -392,16 +398,15 @@ def test_session_state_delivery_clips_all_text_fields(monkeypatch, tmp_path):
         assert row["attempts"] == 2
         assert row["owner_pid"] is None
     finally:
-        db.close()
+        store.close()
 
 
 def test_session_state_large_delivery_keeps_rows_under_byte_cap(monkeypatch, tmp_path):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     _set_profile(monkeypatch, "alpha")
-    from hermes_state import SessionDB
     from tools.registry import discover_builtin_tools, registry
 
-    db = SessionDB(db_path=tmp_path / "state.db")
+    store, db = _open(tmp_path)
     try:
         for index in range(12):
             _seed_delivery(db, obligation_id=f"ob-{index:02d}", content="文" * 10000)
@@ -417,16 +422,15 @@ def test_session_state_large_delivery_keeps_rows_under_byte_cap(monkeypatch, tmp
         assert result["rows"][0]["obligation_id"] == "ob-11"
         assert len(raw.encode("utf-8")) <= 64 * 1024
     finally:
-        db.close()
+        store.close()
 
 
 def test_session_state_errors_are_bounded(monkeypatch, tmp_path):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-    from hermes_state import SessionDB
     from tools.session_state_tool import session_state_tool
 
-    db = SessionDB(db_path=tmp_path / "state.db")
-    db.close()
+    store, db = _open(tmp_path)
+    store.close()
     result = session_state_tool({"action": "inspect_delivery", "obligation_id": "a", "session_key": "b"})
     assert "exactly one" in result
     assert len(result.encode()) < 4096

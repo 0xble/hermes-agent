@@ -28,7 +28,7 @@ def _queued_member_turn(hosted_owner, monkeypatch, task_id, prompt):
     service = getattr(authority, 'hosted_room_service', None)
     if service is None:
         service = authority.hosted_room_service = CanonicalHostedRoomService(authority, loop)
-        monkeypatch.setattr(service, 'profile_homes', lambda: {'default': Path(authority.db.db_path).parent})
+        monkeypatch.setattr(service, 'profile_homes', lambda: {'default': Path(authority.persistence.scope.profile_dir)})
         service.insert_room(room_id='room', name='Room', owner='alice',
                             members=[{'member_id': 'one', 'profile': 'default', 'handle': 'one'}])
     gateway = local_authority_gateway_id()

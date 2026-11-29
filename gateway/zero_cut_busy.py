@@ -29,11 +29,10 @@ def _raw_store(store: Any) -> Any:
 def _marker(store: Any, session_key: str) -> Optional[dict[str, Any]]:
     """Read one marker row directly from state.db; never consult SessionStore._entries."""
     store = _raw_store(store)
-    db = getattr(store, "_routing_db", None)
-    loader = getattr(db, "load_gateway_routing_entry", None)
-    if not callable(loader):
+    handle = getattr(store, "_routing_persistence", None)
+    if handle is None:
         return None
-    raw = loader(session_key, scope=store._routing_scope())
+    raw = handle.routing.load_routing_entry(session_key, routing_scope=store._routing_scope())
     if not raw:
         return None
     if not isinstance(raw, str):
@@ -59,10 +58,10 @@ def read_active_turn_marker(store: Any, session_key: str) -> Optional[dict[str, 
 
 def clear_stale_active_turn_marker(store: Any, session_key: str, token: str) -> bool:
     store = _raw_store(store)
-    clear = getattr(getattr(store, "_routing_db", None), "clear_gateway_routing_active_turn", None)
-    if not callable(clear):
+    handle = getattr(store, "_routing_persistence", None)
+    if handle is None:
         return False
-    return bool(clear(session_key, token, scope=store._routing_scope()))
+    return bool(handle.routing.clear_routing_active_turn(session_key, token, routing_scope=store._routing_scope()))
 
 
 def _owner_live(pid: int) -> bool:
@@ -150,14 +149,8 @@ async def watch_foreign_queues(runner: Any) -> None:
             marker = await asyncio.to_thread(_marker, runner.async_session_store, session_key)
             stale_cleared = False
             if marker is not None and marker["pid"] != os.getpid() and not _owner_live(marker["pid"]):
-                raw_store = _raw_store(runner.async_session_store)
-                clear = getattr(getattr(raw_store, "_routing_db", None),
-                                "clear_gateway_routing_active_turn", None)
-                if callable(clear):
-                    stale_cleared = await asyncio.to_thread(
-                        clear, session_key, marker["token"],
-                        scope=raw_store._routing_scope(),
-                    )
+                stale_cleared = await asyncio.to_thread(
+                    clear_stale_active_turn_marker, runner.async_session_store, session_key, marker["token"])
                 if stale_cleared:
                     _log_route(session_key=session_key, event=pending, marker=marker, action="stale_cleared")
                 marker = await asyncio.to_thread(_marker, runner.async_session_store, session_key)

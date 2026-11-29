@@ -1447,7 +1447,17 @@ def build_turn_context(
         # The rejected ask must remain recoverable, but must not grow the over-window model
         # history on every retry (#7100). Archive only this turn's original input, atomically
         # under the normal compression/turn lease guards. The failure envelope stays unchanged.
-        if agent._session_db is not None and agent.session_id:
+        from agent.agent_init_session import agent_store
+        if (store := agent_store(agent)) is not None and agent.session_id:
+            from persistence.conversation.messages import NewMessage
+            store.messages.append(agent.session_id, NewMessage(
+                role="user", content=original_user_message, timestamp=persist_user_timestamp,
+                platform_message_id=persist_user_platform_id, display_kind=persist_user_display_kind,
+                display_metadata=persist_user_display_metadata, message_uid=user_msg.get("message_uid")),
+                turn_lease_holder=getattr(agent, "_active_session_turn_lease_holder", None),
+                turn_lease_ttl_seconds=getattr(agent, "_active_session_turn_lease_ttl_seconds", 300.0) or 300.0,
+                archived=True)
+        elif agent._session_db is not None and agent.session_id:
             agent._session_db.append_message(
                 session_id=agent.session_id, role="user", content=original_user_message,
                 timestamp=persist_user_timestamp, platform_message_id=persist_user_platform_id,

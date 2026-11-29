@@ -13,15 +13,13 @@ from pathlib import Path
 
 import pytest
 
-import hermes_state_dbfile as dbfile
-
-import hermes_state_repair as repair
-
-from persistence.sqlite._state import repair as repair_module
-
 from persistence.sqlite import _holder
-
 from persistence.sqlite._holder import StoreHolder
+from persistence.sqlite._state import dbfile
+from persistence.sqlite._state import repair as repair_module
+from persistence.sqlite.conversation._store.sessions import create_session
+
+repair = repair_module
 
 
 def test_preflight_cannot_observe_db_mid_quarantine(tmp_path, monkeypatch):
@@ -100,9 +98,9 @@ def test_preflight_settles_absent_then_recreated_replacement(tmp_path, monkeypat
     missing_observed = threading.Event()
     recreated = threading.Event()
     real_access = os.access
-    real_lock = hs.quarantine_cross_process_lock
-    real_quarantine = hs.quarantine_invalid_state_db
-    real_connect = hs.SessionDB._connect_and_init_with_lock_patience
+    real_lock = _holder.quarantine_cross_process_lock
+    real_quarantine = _holder.quarantine_invalid_state_db
+    real_connect = StoreHolder._connect_and_init_with_lock_patience
     errors: list[BaseException | None] = [None, None]
     observations = []
 
@@ -129,9 +127,9 @@ def test_preflight_settles_absent_then_recreated_replacement(tmp_path, monkeypat
 
     def worker(idx):
         try:
-            sdb = hs.SessionDB(db_path=db)
+            sdb = StoreHolder(db_path=db)
             try:
-                sdb.create_session(session_id=f"opener-{idx}", source="test")
+                create_session(sdb, session_id=f"opener-{idx}", source="test")
             finally:
                 sdb.close()
         except BaseException as exc:
@@ -158,9 +156,9 @@ def test_preflight_settles_absent_then_recreated_replacement(tmp_path, monkeypat
         return result
 
     monkeypatch.setattr(repair.os, "access", gated_access)
-    monkeypatch.setattr(hs, "quarantine_cross_process_lock", signalling_lock)
-    monkeypatch.setattr(hs, "quarantine_invalid_state_db", quarantine_then_release)
-    monkeypatch.setattr(hs.SessionDB, "_connect_and_init_with_lock_patience", connect_then_release)
+    monkeypatch.setattr(_holder, "quarantine_cross_process_lock", signalling_lock)
+    monkeypatch.setattr(_holder, "quarantine_invalid_state_db", quarantine_then_release)
+    monkeypatch.setattr(StoreHolder, "_connect_and_init_with_lock_patience", connect_then_release)
 
     first = threading.Thread(target=worker, args=(0,), name="first-opener")
     first.start()
@@ -196,8 +194,8 @@ def test_permission_repair_keeps_concurrent_sessions_in_canonical_db(tmp_path, m
     replacement_created = threading.Event()
     stale_probe = threading.Event()
     first_finished = threading.Event()
-    real_secure = hs._secure_state_db_files
-    real_lock = hs.quarantine_cross_process_lock
+    real_secure = _holder._secure_state_db_files
+    real_lock = _holder.quarantine_cross_process_lock
     real_invalid = dbfile.has_invalid_sqlite_header_preopen
     errors: list[BaseException | None] = [None, None]
 
@@ -226,9 +224,9 @@ def test_permission_repair_keeps_concurrent_sessions_in_canonical_db(tmp_path, m
 
     def worker(idx):
         try:
-            sdb = hs.SessionDB(db_path=db)
+            sdb = StoreHolder(db_path=db)
             try:
-                sdb.create_session(session_id=f"permission-opener-{idx}", source="test")
+                create_session(sdb, session_id=f"permission-opener-{idx}", source="test")
             finally:
                 sdb.close()
         except BaseException as exc:
@@ -238,7 +236,9 @@ def test_permission_repair_keeps_concurrent_sessions_in_canonical_db(tmp_path, m
                 first_finished.set()
 
     late = threading.Thread(target=worker, args=(1,), name="permission-late-opener")
-    monkeypatch.setattr(hs, "_secure_state_db_files", secure_then_schedule)
+    monkeypatch.setattr(_holder, "_secure_state_db_files", secure_then_schedule)
+    # The holder imports the header probe into its own namespace; the quarantine reads dbfile's.
+    monkeypatch.setattr(_holder, "has_invalid_sqlite_header_preopen", probe_then_allow_first_commit)
     monkeypatch.setattr(dbfile, "has_invalid_sqlite_header_preopen", probe_then_allow_first_commit)
 
     first = threading.Thread(target=worker, args=(0,), name="permission-first-opener")

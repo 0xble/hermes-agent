@@ -14,7 +14,7 @@ def private_store(tmp_path):
     # The private registry is process-wide, so leave the topic public for whatever runs next.
     if store.incognito_enabled(entry.session_key):
         store.set_incognito(entry.session_key, False)
-    store._db.close()
+    store.close_all_db_handles()
 
 
 def _runner(store):
@@ -38,7 +38,7 @@ def test_restored_private_sidecar_gets_restart_notice_once(private_store):
         "Incognito is still on.\nreply after restart"
     )
     assert second == "second reply"
-    restored._db.close()
+    restored.close_all_db_handles()
 
 
 def test_private_toggle_does_not_get_restart_notice(private_store):
@@ -77,4 +77,4 @@ def test_restart_notice_clears_when_incognito_turns_off(private_store):
 
     assert public_reply == "public after off"
     assert "still on" not in public_reply
-    restored._db.close()
+    restored.close_all_db_handles()

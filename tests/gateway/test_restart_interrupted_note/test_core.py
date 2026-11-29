@@ -1402,11 +1402,12 @@ async def test_startup_claims_ledger_answer_before_resume_snapshot(tmp_path, mon
         chat_id="chat", thread_id="thread", content="answer",
     )
     ledger.mark_attempting(obligation_id)
-    with ledger._connect() as conn:
-        conn.execute(
+    from tests.fixtures.storage_holder import raw_holder
+    with ledger._store() as ledger_store:
+        raw_holder(ledger_store)._execute_write(lambda conn: conn.execute(
             "UPDATE delivery_obligations SET owner_pid=?, owner_started_at=? WHERE obligation_id=?",
             (999999999, 1, obligation_id),
-        )
+        ))
 
     store = _store(tmp_path / "sessions")
     source = _source("startup-order")

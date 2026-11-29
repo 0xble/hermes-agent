@@ -69,6 +69,13 @@ def admit_session_input(holder, *, epoch: int, principal_id: str, session_id: st
         _text(value)
     if intent not in ('queue', 'steer', 'redirect'):
         raise AuthorityRefusal('invalid_params')
+    # A private owner is refused before any SQL; only a private turn's own runtime receipt crosses
+    # its scope (``runtime_internal_write``).
+    from agent.incognito import is_incognito
+    from .runtime_privacy import execute_owned_write, input_owners, require_public, session_owners
+    owners = input_owners(session_id, payload)
+    if not is_incognito():
+        require_public(owners)
     encoded = _json(payload)
     retired = retry_terminal_admission(holder, epoch=epoch, principal_id=principal_id, session_id=session_id,
         request_id=request_id, payload=payload, intent=intent)
@@ -103,7 +110,11 @@ def admit_session_input(holder, *, epoch: int, principal_id: str, session_id: st
             VALUES(?,?,?,?,?,?,?,?,'queued',?)''',
             (admission_id, request_id, principal_id, session_id, json.dumps([session_id]), encoded, digest, intent, epoch))
         return _row(_admission(conn, admission_id)), True
-    return holder._execute_write(write)
+    if is_incognito():
+        from hermes_state_incognito import runtime_internal_write
+        with runtime_internal_write():
+            return holder._execute_write(write, session_ids=(session_id, payload), skip_result=({}, False))
+    return execute_owned_write(holder, write, owners, resolve=lambda conn: session_owners(conn, owners))
 
 
 def get_session_admission(holder, *, admission_id: str) -> dict | None:
@@ -196,7 +207,7 @@ def claim_session_input(holder, *, epoch: int, session_id: str, gate=None, head=
         claimed['transcript_mark'] = conn.execute('SELECT COALESCE(MAX(id), 0) FROM messages').fetchone()[0]
         claimed['queued_owner_epoch'] = row['owner_epoch']
         return claimed
-    return holder._execute_write(write)
+    return holder._execute_write(write, session_ids=(session_id,), skip_result=None)
 
 
 def return_session_claim(holder, *, epoch: int, admission_id: str, generation: int, queued_owner_epoch) -> dict:
@@ -257,7 +268,24 @@ def settle_session_input(holder, *, epoch: int, admission_id: str, generation: i
         settle_steer_transfers(conn, epoch=epoch, generation=generation, transfers=_transfers, outcome=outcome)
         conn.execute('UPDATE sessions SET runtime_revision=runtime_revision+1 WHERE id=?', (row['target_session_id'],))
         return _row(_admission(conn, admission_id))
-    return holder._execute_write(write)
+    from agent.incognito import is_incognito
+    from .runtime_privacy import admission_owners, execute_owned_write
+    if is_incognito():
+        from hermes_state_incognito import runtime_internal_write
+        with runtime_internal_write():
+            return holder._execute_write(write, session_ids=(_incognito_admission_ids(holder, admission_id), result),
+                                         skip_result={})
+    return execute_owned_write(holder, write, (), resolve=lambda conn: admission_owners(conn, admission_id, _transfers))
+
+
+def _incognito_admission_ids(holder, admission_id):
+    """Resolve durable input identities before admitting a delayed result transaction."""
+    from agent.incognito import any_incognito_sessions, is_incognito
+    if is_incognito() or not any_incognito_sessions():
+        return ()  # no registered private session can own it: the write stays one transaction
+    from .runtime_privacy import admission_owners
+    with holder._read_ctx() as conn:
+        return admission_owners(conn, admission_id)
 
 
 def cancel_session_input(holder, *, epoch: int, admission_id: str) -> dict:
@@ -272,7 +300,7 @@ def cancel_session_input(holder, *, epoch: int, admission_id: str) -> dict:
         if row['status'] == 'queued':
             conn.execute(_CANCEL_QUEUED, (admission_id,))
         return _row(_admission(conn, admission_id))
-    return holder._execute_write(write)
+    return holder._execute_write(write, session_ids=(_incognito_admission_ids(holder, admission_id),), skip_result={})
 
 
 def steer_replayed(row) -> bool:
@@ -300,7 +328,7 @@ def steer_session_input(holder, *, epoch: int, admission_id: str, generation: in
         conn.execute("UPDATE session_admissions SET status='terminal',outcome=?,owner_epoch=?,generation=? "
                      "WHERE admission_id=?", (STEERING, epoch, generation, admission_id))
         return _row(_admission(conn, admission_id)), True
-    return holder._execute_write(write)
+    return holder._execute_write(write, session_ids=(_incognito_admission_ids(holder, admission_id),), skip_result=({}, False))
 
 
 def revert_steer_input(holder, *, epoch: int, admission_id: str, generation: int) -> bool:
@@ -309,7 +337,7 @@ def revert_steer_input(holder, *, epoch: int, admission_id: str, generation: int
     def write(conn):
         _epoch(conn, epoch)
         return _requeue_transfer(conn, admission_id=admission_id, epoch=epoch, generation=generation)
-    return holder._execute_write(write)
+    return holder._execute_write(write, session_ids=(_incognito_admission_ids(holder, admission_id),), skip_result=False)
 
 
 def rehome_queued_inputs(holder, *, epoch: int, old_session_id: str, new_session_id: str,
@@ -340,7 +368,7 @@ def rehome_queued_inputs(holder, *, epoch: int, old_session_id: str, new_session
             for sid in (old_session_id, new_session_id):
                 conn.execute('UPDATE sessions SET runtime_revision=runtime_revision+1 WHERE id=?', (sid,))
         return [row['admission_id'] for row in rows]
-    return holder._execute_write(write)
+    return holder._execute_write(write, session_ids=(old_session_id, new_session_id), skip_result=[])
 
 
 def retarget_local_automation(holder, *, epoch: int, session_id: str, principal_id: str,
@@ -378,7 +406,7 @@ def retarget_local_automation(holder, *, epoch: int, session_id: str, principal_
         if moved:
             conn.execute('UPDATE sessions SET runtime_revision=runtime_revision+1 WHERE id=?', (session_id,))
         return moved
-    return holder._execute_write(write)
+    return holder._execute_write(write, session_ids=(session_id, old_targets, new_target), skip_result=0)
 
 
 def recover_session_inputs(holder, *, epoch: int) -> int:
@@ -444,7 +472,7 @@ def requeue_unstarted_claim(holder, *, epoch: int, admission_id: str, generation
             _archive_unstarted_turn(conn, row['target_session_id'], transcript_mark)
         conn.execute('UPDATE sessions SET runtime_revision=runtime_revision+1 WHERE id=?', (row['target_session_id'],))
         return True
-    return holder._execute_write(write)
+    return holder._execute_write(write, session_ids=(_incognito_admission_ids(holder, admission_id),), skip_result=False)
 
 
 def _archive_unstarted_turn(conn, session_id: str, mark: int) -> None:
@@ -516,4 +544,4 @@ def resolve_unknown_session_input(holder, *, epoch: int, admission_id: str, gene
                      (outcome, admission_id))
         conn.execute('UPDATE sessions SET runtime_revision=runtime_revision+1 WHERE id=?', (row['target_session_id'],))
         return _row(_admission(conn, admission_id))
-    return holder._execute_write(write)
+    return holder._execute_write(write, session_ids=(_incognito_admission_ids(holder, admission_id),), skip_result={})

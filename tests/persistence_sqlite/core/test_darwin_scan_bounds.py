@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
-import hermes_state_dbfile as dbfile
+from persistence.sqlite._state import dbfile
 
 
 @pytest.mark.platforms("macos")
@@ -107,7 +107,9 @@ def test_retired_self_sidecar_is_detected_while_foreign_scan_is_stalled(tmp_path
 @pytest.mark.platforms("macos")
 @pytest.mark.parametrize("scan_error", [OSError, AssertionError], ids=["os-error", "guard-error"])
 def test_scan_failure_does_not_retain_callers(tmp_path, monkeypatch, scan_error):
-    from hermes_state import SessionDB
+    from persistence.sqlite.conversation._store.sessions import create_session, get_session
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_holder import raw_holder
 
     scan_failures = []
 
@@ -125,13 +127,17 @@ def test_scan_failure_does_not_retain_callers(tmp_path, monkeypatch, scan_error)
 
     def open_handle():
         context = Context()
-        return SessionDB(tmp_path / "state.db"), weakref.ref(context)
+        store = open_persistence(profile_scope(home=tmp_path))
+        raw_holder(store)  # the open runs the holder checks
+        return store, weakref.ref(context)
 
     handle, context_ref = open_handle()
     try:
         assert scan_failures
-        handle.create_session("after-scan-error", source="fixture", model="m")
-        assert handle.get_session("after-scan-error") is not None
+        holder = raw_holder(handle)
+        create_session(holder, "after-scan-error", source="fixture", model="m")
+        assert get_session(holder, "after-scan-error") is not None
+        del holder
         gc.collect()
         assert context_ref() is None
     finally:

@@ -11,13 +11,20 @@ def test_append_survives_mid_identify_close_and_adopts_successor(tmp_path, monke
     from websockets.sync.server import serve
     from agent import runtime_session_store as worker
     from hermes_cli import gateway_client, gateway_runtime, gateway_runtime_discovery as discovery
-    from hermes_state import SessionDB
-    from hermes_state_runtime import RuntimeStoreError, adopt_worker_execution, mutate_worker_execution, register_worker_execution
+    from persistence.core.errors import AuthorityRefusal as RuntimeStoreError
+    from persistence.sqlite.conversation._store.sessions import create_session
+    from persistence.sqlite.workers._executions import adopt_worker_execution, register_worker_execution
+    from persistence.sqlite.workers._receipt import mutate_worker_execution
+    from persistence_assembly import open_persistence, profile_scope
     from tests.fakes.runtime_owner import begin_runtime_epoch
+    from tests.fixtures.storage_holder import raw_holder
+    from tests.fixtures.storage_read import transcript_rows
 
-    db = SessionDB(tmp_path / 'owner.db')
-    db.create_session('s', 'cli')
-    epoch = begin_runtime_epoch(db, instance_id='first')
+    (tmp_path / 'owner').mkdir()
+    handle = open_persistence(profile_scope(home=tmp_path / 'owner'))
+    db = raw_holder(handle)
+    create_session(db, 's', 'cli')
+    epoch = begin_runtime_epoch(handle, instance_id='first')
     scope = dict(epoch=epoch, execution_id='worker', session_id='s', generation=0)
     register_worker_execution(db, **scope, kind='compute', adoption_secret='private')
     state = SimpleNamespace(interrupt=False, identifies=0, discoveries=[], tickets=[], requests=[],
@@ -86,14 +93,14 @@ def test_append_survives_mid_identify_close_and_adopts_successor(tmp_path, monke
             monkeypatch.setattr(worker, 'OWNER_RESTART_TIMEOUT', 5.0, raising=False)
             assert store.append_messages_batch('s', [{'role': 'user', 'content': 'before restart'}]) == 1
             rpc.close()  # the old owner's idle link has closed before the next write
-            epoch = begin_runtime_epoch(db, instance_id='successor')
+            epoch = begin_runtime_epoch(handle, instance_id='successor')
             endpoint = SimpleNamespace(**{**vars(endpoint), 'instance_id': 'successor'})
             state.interrupt = True
             try:
                 rows = [{'role': 'assistant', 'content': 'after restart'}]
                 assert store.append_messages_batch('s', rows) == 1
                 assert rows[0]['_row_id'] > 0
-                assert [row['content'] for row in db.get_messages('s')] == ['before restart', 'after restart']
+                assert [row['content'] for row in transcript_rows(handle, 's')] == ['before restart', 'after restart']
                 assert state.identifies == 3
                 assert state.discoveries == ['first', 'successor', 'successor']
                 assert state.tickets == ['first', 'successor']
@@ -115,7 +122,7 @@ def test_append_survives_mid_identify_close_and_adopts_successor(tmp_path, monke
         listener.close()
         controller.join(5)
         assert not controller.is_alive()
-        db.close()
+        handle.close()
 
 
 @pytest.mark.parametrize('failure', [

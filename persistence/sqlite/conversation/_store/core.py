@@ -125,12 +125,27 @@ def _delete_unreferenced_system_prompts(conn) -> None:
     )
 
 
+def _auto_title_matches(stored: str, candidate: str) -> bool:
+    """Only a stored alias can lose its suffix, never the requested subject's number."""
+    from persistence.sqlite._schema import _NUMBERED_TITLE_RE
+    return stored.casefold() == candidate or _NUMBERED_TITLE_RE.sub(r'\1', stored).casefold() == candidate
+
+
+def auto_title_holders(conn, title: str, exclude_session_id: str, columns: str = "id"):
+    """Cursor over every other session holding *title* under the automatic-title equivalence rule (case-folded, a
+    stored ``#N`` alias matching its base). The one predicate for the collision check, the reclaim write that clears
+    those holders, and the privacy projection that must see each holder the reclaim may clear."""
+    # SQLite's lower()/NOCASE do not implement Unicode casefolding.
+    conn.create_function("auto_title_matches", 2, _auto_title_matches, deterministic=True)
+    return conn.execute(
+        f"SELECT {columns} FROM sessions WHERE id != ? AND title IS NOT NULL AND auto_title_matches(title, ?)",
+        (exclude_session_id or "", title.casefold()),
+    )
+
+
 def _auto_title_collides(conn, title: str, exclude_session_id: str) -> bool:
-    row = conn.execute(
-        "SELECT 1 FROM sessions WHERE id != ? AND title IS NOT NULL AND lower(title) = lower(?) LIMIT 1",
-        (exclude_session_id or "", title),
-    ).fetchone()
-    return row is not None
+    """True when another session holds *title* under the automatic-title equivalence rule."""
+    return auto_title_holders(conn, title, exclude_session_id, "1").fetchone() is not None
 
 
 def _delete_prompt_if_unreferenced(conn, prompt_hash: str) -> None:

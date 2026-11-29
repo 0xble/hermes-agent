@@ -197,8 +197,9 @@ async def test_delivery_obligation_preserves_root_fallback(settlement, fallback,
     from gateway import delivery_ledger as ledger
     from gateway.run import GatewayRunner
 
-    # Never open the user's state.db, even if the test's home isolation changes.
-    path = tmp_path / "obligations.sqlite"
+    # Never open the user's state.db, even if the test's home isolation changes: the ledger's store is the
+    # state.db of the home its path names.
+    path = tmp_path / "state.db"
     monkeypatch.setattr(ledger, "_db_path", lambda: path)
     ledger.record_obligation(obligation_id="test", session_key="test", platform="telegram", chat_id="123", thread_id="20197", content="reply")
     adapter = _make_adapter()

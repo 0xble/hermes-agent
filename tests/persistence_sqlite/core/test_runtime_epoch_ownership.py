@@ -10,10 +10,49 @@ from pathlib import Path
 
 import pytest
 
-from gateway.runtime_ownership import OwnershipConflict
-from persistence.sqlite import SQLiteBackend as SessionDB
-from tests.fakes.runtime_owner import begin_runtime_epoch as _seed_epoch
-from hermes_state_runtime import RuntimeStoreError, begin_runtime_epoch
+from persistence.core.errors import AuthorityRefusal as RuntimeStoreError
+from persistence.sqlite._holder import StoreHolder
+from persistence.sqlite.authority._runtime_ends import begin_runtime_epoch
+from persistence.sqlite.conversation._store.sessions import create_session, get_session
+from persistence_assembly import open_persistence, profile_scope
+from tests.fakes.runtime_owner import begin_runtime_epoch as _seed_handle_epoch
+from tests.fixtures.storage_holder import raw_holder
+
+# The store's refusal of a bump while another process owns the profile (``RuntimeRepository.begin_epoch``).
+OWNERSHIP_CONFLICT = dict(expected_exception=RuntimeStoreError, match='ownership_conflict')
+
+
+class StoreAt:
+    """The store at *db_path* (default: the current home's) as its holder, which the epoch writer takes; ``close``
+    (or leaving the ``with`` block) releases the store handle."""
+
+    def __init__(self, db_path=None):
+        home = Path(db_path).parent if db_path is not None else None
+        if home is not None:
+            home.mkdir(parents=True, exist_ok=True)
+        self._store = open_persistence(profile_scope(home=home))
+        self._holder = raw_holder(self._store)
+
+    def __getattr__(self, name):
+        return getattr(self._holder, name)
+
+    def close(self):
+        self._store.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+
+def _seed_epoch(db, *, instance_id):
+    """Begin an epoch on the store whose holder is *db* through the ownership-reserving fake (it takes a handle)."""
+    store = open_persistence(profile_scope(home=Path(db.db_path).parent))
+    try:
+        return _seed_handle_epoch(store, instance_id=instance_id)
+    finally:
+        store.close()
 
 
 @pytest.mark.parametrize('existing', [False, True])
@@ -21,7 +60,7 @@ def test_unreserved_custom_home_cannot_advance_epoch(tmp_path, monkeypatch, exis
     home = tmp_path / 'custom-home'
     home.mkdir()
     monkeypatch.setenv('HERMES_HOME', str(home))
-    with SessionDB(home / 'state.db') as db:
+    with StoreAt(home / 'state.db') as db:
         if existing:
             db._execute_write(lambda conn: conn.execute(
                 "INSERT INTO runtime_epoch(singleton,epoch,instance_id) VALUES(1,35,'gateway')"))
@@ -45,7 +84,7 @@ async def test_gateway_ownership_authorizes_epoch_in_worker_thread(tmp_path):
     from gateway.runtime_ownership import process_ownership
 
     process_ownership.reserve([tmp_path])
-    with SessionDB(tmp_path / 'state.db') as db:
+    with StoreAt(tmp_path / 'state.db') as db:
         try:
             assert await asyncio.to_thread(begin_runtime_epoch, db, instance_id='gateway') == 1
             assert await asyncio.to_thread(begin_runtime_epoch, db, instance_id='gateway') == 2
@@ -62,7 +101,7 @@ def test_maintenance_ownership_is_exact_home_and_current_thread(tmp_path):
     from gateway.runtime_ownership import exclusive_maintenance
 
     home, other = tmp_path / 'reserved', tmp_path / 'other'
-    with SessionDB(home / 'state.db') as db, SessionDB(other / 'state.db') as other_db:
+    with StoreAt(home / 'state.db') as db, StoreAt(other / 'state.db') as other_db:
         with exclusive_maintenance([home]):
             assert begin_runtime_epoch(db, instance_id='maintenance') == 1
             with pytest.raises(RuntimeStoreError, match='not_owner'):
@@ -82,22 +121,17 @@ def test_dashboard_offline_maintenance_initializes_epoch(tmp_path, monkeypatch):
     from types import SimpleNamespace
     from hermes_cli.web_server_sessions import _mutate_offline_store
 
-    import hermes_state
-
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
-    # The autouse isolation fixture also pins DEFAULT_DB_PATH; keep the offline
-    # route and the session fixture on the same disposable store.
-    monkeypatch.setattr(hermes_state, 'DEFAULT_DB_PATH', tmp_path / 'state.db')
-    with SessionDB() as db:
-        db.create_session('offline', 'cli')
-        assert db.get_session('offline') is not None
+    with StoreAt() as db:
+        create_session(db, 'offline', 'cli')
+        assert get_session(db, 'offline') is not None
         with db._read_ctx() as conn:
             assert conn.execute('SELECT COUNT(*) FROM runtime_epoch').fetchone()[0] == 0
     _mutate_offline_store(None, SimpleNamespace(subject='dashboard'), {
         'session_id': 'offline', 'request_id': 'rename', 'expected_revision': 0,
         'operation': 'rename', 'payload': {'title': 'Offline Edit'},
     })
-    with SessionDB(tmp_path / 'state.db', read_only=True) as db:
+    with StoreHolder(tmp_path / 'state.db', read_only=True) as db:
         with db._read_ctx() as conn:
             assert tuple(conn.execute('SELECT epoch,instance_id FROM runtime_epoch').fetchone()) == (1, 'dashboard-offline')
             assert conn.execute("SELECT title FROM sessions WHERE id='offline'").fetchone()[0] == 'Offline Edit'
@@ -120,7 +154,7 @@ def test_backup_restore_stages_epoch_floor_without_advancing_it(tmp_path):
     assert {path: path.read_bytes() for path in (source, destination)} == before
 
 
-_REPO_ROOT = Path(__file__).resolve().parents[2]
+_REPO_ROOT = Path(__file__).resolve().parents[3]
 
 _HOLDER = """
 import sys
@@ -159,15 +193,13 @@ def _epoch_of(db) -> int | None:
 
 def test_a_stranger_cannot_bump_the_epoch_of_a_live_owners_store(tmp_path, hold_profile):
     """The reported failure: a process that does not own the profile must not fence the owner out."""
-    from persistence.authority import runtime as rt
-
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = StoreAt(db_path=tmp_path / "state.db")
     try:
         epoch = _seed_epoch(db, instance_id="owner")
         hold_profile(tmp_path)
 
-        with pytest.raises(OwnershipConflict):
-            rt.begin_runtime_epoch(db, instance_id="stranger")
+        with pytest.raises(**OWNERSHIP_CONFLICT):
+            begin_runtime_epoch(db, instance_id="stranger")
 
         # The owner's fence must still stand: the bump did not move.
         assert _epoch_of(db) == epoch
@@ -177,16 +209,14 @@ def test_a_stranger_cannot_bump_the_epoch_of_a_live_owners_store(tmp_path, hold_
 
 def test_an_unpublished_holder_still_fences_the_bump(tmp_path, hold_profile):
     """The flock decides, not the record: a holder whose record is torn/unreadable still owns it."""
-    from persistence.authority import runtime as rt
-
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = StoreAt(db_path=tmp_path / "state.db")
     try:
         epoch = _seed_epoch(db, instance_id="owner")
         hold_profile(tmp_path)
         (tmp_path / "gateway.lock").write_text("", encoding="utf-8")  # same inode, record gone
 
-        with pytest.raises(OwnershipConflict):
-            rt.begin_runtime_epoch(db, instance_id="stranger")
+        with pytest.raises(**OWNERSHIP_CONFLICT):
+            begin_runtime_epoch(db, instance_id="stranger")
         assert _epoch_of(db) == epoch
     finally:
         db.close()
@@ -194,18 +224,17 @@ def test_an_unpublished_holder_still_fences_the_bump(tmp_path, hold_profile):
 
 def test_a_record_naming_this_pid_in_another_pid_namespace_is_not_ours(tmp_path, hold_profile):
     """Same pid number, other PID namespace (a containerised holder): the flock decides, not the pid."""
-    from persistence.authority import runtime as rt
     from gateway.status import _build_pid_record
 
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = StoreAt(db_path=tmp_path / "state.db")
     try:
         epoch = _seed_epoch(db, instance_id="owner")
         hold_profile(tmp_path)
         record = {**_build_pid_record(), "pidns": "another-namespace"}
         (tmp_path / "gateway.lock").write_text(json.dumps(record), encoding="utf-8")
 
-        with pytest.raises(OwnershipConflict):
-            rt.begin_runtime_epoch(db, instance_id="stranger")
+        with pytest.raises(**OWNERSHIP_CONFLICT):
+            begin_runtime_epoch(db, instance_id="stranger")
         assert _epoch_of(db) == epoch
     finally:
         db.close()
@@ -214,10 +243,9 @@ def test_a_record_naming_this_pid_in_another_pid_namespace_is_not_ours(tmp_path,
 def test_our_released_reservations_record_does_not_grant_the_bump(tmp_path, hold_profile):
     """A record naming this process outlives our release: a foreign holder that took the flock
     since but has not rewritten it yet must still fence the bump."""
-    from persistence.authority import runtime as rt
     from gateway.runtime_ownership import ProfileOwnership
 
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = StoreAt(db_path=tmp_path / "state.db")
     ownership = ProfileOwnership()
     try:
         epoch = _seed_epoch(db, instance_id="owner")
@@ -227,8 +255,8 @@ def test_our_released_reservations_record_does_not_grant_the_bump(tmp_path, hold
         hold_profile(tmp_path)
         (tmp_path / "gateway.lock").write_text(ours, encoding="utf-8")  # the holder has not published
 
-        with pytest.raises(OwnershipConflict):
-            rt.begin_runtime_epoch(db, instance_id="stranger")
+        with pytest.raises(**OWNERSHIP_CONFLICT):
+            begin_runtime_epoch(db, instance_id="stranger")
         assert _epoch_of(db) == epoch
     finally:
         ownership.close()
@@ -238,12 +266,11 @@ def test_our_released_reservations_record_does_not_grant_the_bump(tmp_path, hold
 @pytest.mark.platforms("any")
 def test_the_owner_itself_may_bump_the_epoch(tmp_path):
     """The holder of the profile lock is the one taking the store over - it must be allowed."""
-    from persistence.authority import runtime as rt
     from gateway.runtime_ownership import exclusive_maintenance
 
-    with SessionDB(db_path=tmp_path / "state.db") as db, exclusive_maintenance([tmp_path]):
-        first = rt.begin_runtime_epoch(db, instance_id="owner")
-        second = rt.begin_runtime_epoch(db, instance_id="owner-again")
+    with StoreAt(db_path=tmp_path / "state.db") as db, exclusive_maintenance([tmp_path]):
+        first = begin_runtime_epoch(db, instance_id="owner")
+        second = begin_runtime_epoch(db, instance_id="owner-again")
         assert second > first
 
 
@@ -252,19 +279,17 @@ def test_the_verdict_is_per_profile(tmp_path, hold_profile):
 
     The epoch row is a singleton of ITS store, so the refusal is about the profile that was
     asked - a second profile's own store is still free to be taken over."""
-    from persistence.authority import runtime as rt
-
     owned = tmp_path / "owned"
     free = tmp_path / "free"
     owned.mkdir()
     free.mkdir()
     hold_profile(owned)
 
-    db_owned = SessionDB(db_path=owned / "state.db")
-    db_free = SessionDB(db_path=free / "state.db")
+    db_owned = StoreAt(db_path=owned / "state.db")
+    db_free = StoreAt(db_path=free / "state.db")
     try:
-        with pytest.raises(OwnershipConflict):
-            rt.begin_runtime_epoch(db_owned, instance_id="stranger")
+        with pytest.raises(**OWNERSHIP_CONFLICT):
+            begin_runtime_epoch(db_owned, instance_id="stranger")
         assert _epoch_of(db_owned) is None, "the refused bump must not have created the row"
 
         # The other profile's store is a different store: free to be taken over.
@@ -276,7 +301,7 @@ def test_the_verdict_is_per_profile(tmp_path, hold_profile):
 
 def test_an_unowned_store_can_be_taken_over(tmp_path):
     """No live owner: the bump IS the takeover (the gateway's own boot, and every test store)."""
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = StoreAt(db_path=tmp_path / "state.db")
     try:
         epoch = _seed_epoch(db, instance_id="first-owner")
         assert epoch == 1
@@ -290,7 +315,7 @@ def test_a_dead_owners_record_does_not_fence_the_bump(tmp_path):
     """A stale lock record (the gateway died, the flock went with it): the store can be taken over."""
     from gateway.status import _build_pid_record
 
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = StoreAt(db_path=tmp_path / "state.db")
     try:
         first = _seed_epoch(db, instance_id="owner")
         record = {**_build_pid_record(), "pid": 999_999_999, "start_time": None}

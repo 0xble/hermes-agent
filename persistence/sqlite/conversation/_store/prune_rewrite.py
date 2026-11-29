@@ -267,4 +267,4 @@ def rewrite_pruned_rows(holder: StoreHolder, session_id: str, changes: list[tupl
     # _execute_transcript_write restores each dict's row state (id/digest/timestamp) on rollback, so a
     # failed or retried commit never leaves the replacements stamped with an uncommitted digest.
     return _execute_transcript_write(holder,
-        _do, [replacement for _, replacement in changes])
+        _do, [replacement for _, replacement in changes], session_id=session_id, skip_result=0)

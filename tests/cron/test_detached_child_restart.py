@@ -1,14 +1,17 @@
 """A surviving detached cron must not reconnect a retired child as its root execution."""
 import threading
-from functools import partial
 from types import SimpleNamespace
 
 import pytest
 
+from dataclasses import asdict
+
 from agent.runtime_session_store import WorkerPersistenceError
-from hermes_state import SessionDB
-import hermes_state_runtime as rt
+from persistence.core.errors import AuthorityRefusal
+from persistence.workers.delegations import WorkerDelegationPayload
+from persistence_assembly import open_persistence, profile_scope
 from tests.fakes.runtime_owner import begin_runtime_epoch
+from tests.fixtures.storage_seed import seed_session
 
 
 @pytest.mark.parametrize('fault', ['retired', 'lost_reply', 'parent_closed'])
@@ -17,7 +20,6 @@ def test_detached_child_restart_returns_failed_delegation(tmp_path, monkeypatch,
     from agent.runtime_session_child import reserve_child_store
     from cron import detached_authority, scheduler
     from gateway import session_cron
-    from persistence.sqlite.workers._gateway import reserve_child_execution
     from tests.tools.test_delegate_output_schema import _StubChild, _StubParent
     from tools import delegate_tool
 
@@ -29,8 +31,8 @@ def test_detached_child_restart_returns_failed_delegation(tmp_path, monkeypatch,
         conn.execute("UPDATE executions SET id='inert' WHERE id=?", (row['id'],))
     assert executions.mark_execution_handoff_pending('inert')
     assert executions.adopt_claimed_execution('inert')
-    db = SessionDB(tmp_path / 'owner.db')
-    db.create_session('parent', 'cron')
+    db = open_persistence(profile_scope(home=tmp_path))
+    seed_session(db, 'parent', 'cron')
     state = SimpleNamespace(epoch=begin_runtime_epoch(db, instance_id='first'),
                             stores=[], adoptions=[], injected=False, verdicts=[], result=None, error=None)
     done, abort = threading.Event(), threading.Event()
@@ -59,30 +61,33 @@ def test_detached_child_restart_returns_failed_delegation(tmp_path, monkeypatch,
             assignment = {k: params[k] for k in ('execution_id', 'session_id', 'generation')}
             try:
                 if method == 'worker.register':
-                    return rt.register_worker_execution(db, epoch=state.epoch, **assignment,
-                        kind='cron', adoption_secret=params['secret'])
+                    return asdict(db.worker_executions.register(epoch=state.epoch, **assignment,
+                        kind='cron', adoption_secret=params['secret']))
                 if method == 'worker.adopt':
                     state.adoptions.append(assignment['execution_id'])
-                    return rt.adopt_worker_execution(db, epoch=state.epoch, **assignment,
-                                                     adoption_secret=params['secret'])
+                    return asdict(db.worker_executions.adopt(epoch=state.epoch, **assignment,
+                                                             adoption_secret=params['secret']))
                 if params['operation'] == 'child.reserve':
-                    handler = partial(reserve_child_execution, epoch=state.epoch,
-                        execution_id=params['execution_id'], principal='local', limits=(2, 1), refused=None,
-                        identity={k: params[k] for k in ('profile_id', 'pid', 'birth')})
-                    return rt.apply_worker_receipt(db, **assignment,
-                        **{k: params[k] for k in ('epoch', 'sequence', 'operation', 'payload')},
-                        handlers={'child.reserve': handler})
+                    reservation = db.worker_executions.reserve_child(**assignment,
+                        **{k: params[k] for k in ('epoch', 'sequence', 'profile_id', 'pid', 'birth')},
+                        secret=WorkerDelegationPayload(params['payload']), principal='local',
+                        max_concurrent_children=2, max_spawn_depth=1, refused=None)
+                    child = reservation.child
+                    if child is None:
+                        return {'refused': reservation.refused}
+                    return {'child': {'session_id': child.session_id, 'execution_id': child.execution_id,
+                                      'generation': child.generation}}
                 if fault != 'retired' and not state.injected and '/child:' in params['execution_id']:
                     state.injected = True
                     if fault == 'parent_closed':
                         state.stores[0].close()
                     raise TimeoutError('worker_receipt_timeout')
-                return rt.mutate_worker_execution(db, **assignment,
+                return db.worker_executions.persist_operation(**assignment,
                     **{k: params[k] for k in ('epoch', 'sequence', 'operation', 'payload')})
-            except rt.RuntimeStoreError as exc:
+            except AuthorityRefusal as exc:
                 if len(state.verdicts) < 10:
-                    state.verdicts.append(str(exc))
-                raise WorkerPersistenceError(str(exc)) from exc
+                    state.verdicts.append(exc.reason)
+                raise WorkerPersistenceError(exc.reason) from exc
 
     monkeypatch.setattr(worker, 'WorkerRPC', OwnerRPC)
 
@@ -96,7 +101,7 @@ def test_detached_child_restart_returns_failed_delegation(tmp_path, monkeypatch,
         def conversation(**kwargs):
             # Active child crossed a gateway restart, while the detached root survived.
             state.epoch = begin_runtime_epoch(db, instance_id='successor')
-            rt.recover_session_inputs(db, epoch=state.epoch)
+            db.admissions.recover(epoch=state.epoch)
             child_store.append_messages_batch(child.session_id, [{'role': 'assistant', 'content': 'late'}])
             return {'completed': True, 'final_response': 'must not succeed'}
 
@@ -128,7 +133,7 @@ def test_detached_child_restart_returns_failed_delegation(tmp_path, monkeypatch,
         assert 'outbox_closed' not in str(result)
         child_store = state.stores[1]
         assert child_store.failure == result['error']
-        assert db.get_messages(child_store.reserved_session_id) == []
+        assert list(db.messages.read_conversation(child_store.reserved_session_id)) == []
         # No root adoption on the child's behalf, nor cross-execution journal mutation.
         root = state.stores[0]
         assert state.adoptions == [root.scope['execution_id']] + (

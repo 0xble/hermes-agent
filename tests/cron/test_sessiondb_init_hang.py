@@ -41,14 +41,19 @@ _RUNTIME = {
 }
 
 
-def _run_owned_job(job, home, db, *, execution_id=None, **kwargs):
-    """Exercise run_job under the production owner-execution binding, not its RPC client."""
+def _run_owned_job(job, home, db, *, execution_id=None, persistence=None, **kwargs):
+    """Exercise run_job under the production owner-execution binding, not its RPC client.
+
+    ``persistence`` is the owner's own storage handle (the canonical store cron's borrow must
+    serve); by default a stand-in on ``home`` that serves the same store as every borrow."""
     from types import SimpleNamespace
     from gateway import session_cron
+    from persistence_assembly import profile_scope
 
-    db.db_path = home / "state.db"
+    if persistence is None:
+        persistence = MagicMock(scope=profile_scope(home=home))
     token = session_cron.bind_execution(
-        SimpleNamespace(db=db), "canonical-cron-session", job["id"], execution_id)
+        SimpleNamespace(db=db, persistence=persistence), "canonical-cron-session", job["id"], execution_id)
     try:
         return run_job(job, execution_id=execution_id, **kwargs)
     finally:
@@ -107,7 +112,9 @@ class TestSessionDbInitTimeout:
         observed_homes = []
         fake_db = MagicMock()
 
-        def make_session_db(*args, **kwargs):
+        fake_db.lineage.tip.return_value = None
+
+        def make_session_db(_scope, *, eager=False):
             observed_homes.append(get_hermes_home())
             return fake_db
 
@@ -118,7 +125,7 @@ class TestSessionDbInitTimeout:
                  patch("cron.scheduler_delivery._resolve_origin", return_value=None), \
                  patch("hermes_cli.env_loader.load_hermes_dotenv"), \
                  patch("hermes_cli.env_loader.reset_secret_source_cache"), \
-                 patch("hermes_state_registry.acquire", side_effect=make_session_db), \
+                 patch("persistence_assembly.open_persistence", side_effect=make_session_db), \
                  patch(
                      "hermes_cli.runtime_provider.resolve_runtime_provider",
                      return_value=_RUNTIME,
@@ -147,7 +154,7 @@ class TestSessionDbInitTimeout:
              patch("cron.scheduler_delivery._resolve_origin", return_value=None), \
              patch("hermes_cli.env_loader.load_hermes_dotenv"), \
              patch("hermes_cli.env_loader.reset_secret_source_cache"), \
-             patch("hermes_state_registry.acquire") as acquire_store, \
+             patch("persistence_assembly.open_persistence") as acquire_store, \
              patch(
                  "hermes_cli.runtime_provider.resolve_runtime_provider",
                  return_value=_RUNTIME,
@@ -189,7 +196,7 @@ class TestSessionDbInitTimeout:
              patch("cron.scheduler_delivery._resolve_origin", return_value=None), \
              patch("hermes_cli.env_loader.load_hermes_dotenv"), \
              patch("hermes_cli.env_loader.reset_secret_source_cache"), \
-             patch("hermes_state_registry.acquire") as acquire_store, \
+             patch("persistence_assembly.open_persistence") as acquire_store, \
              patch(
                  "hermes_cli.runtime_provider.resolve_runtime_provider",
                  return_value=_RUNTIME,
@@ -242,7 +249,7 @@ class TestDispatchGuardReleasedAfterHang:
                  patch("cron.scheduler_delivery._resolve_origin", return_value=None), \
                  patch("hermes_cli.env_loader.load_hermes_dotenv"), \
                  patch("hermes_cli.env_loader.reset_secret_source_cache"), \
-                 patch("hermes_state_registry.acquire", return_value=owner_db), \
+                 patch("persistence_assembly.open_persistence", return_value=owner_db), \
                  patch("cron.scheduler_authority.run_canonical_job", side_effect=admitted), \
                  patch("cron.scheduler_authority.reconcile_pending"), \
                  patch(
@@ -292,20 +299,32 @@ class TestLateSessionDbClosedAfterTimeout:
 
     def test_late_session_db_result_is_closed(self, tmp_path, monkeypatch):
         """Each timed-out borrow is returned, without closing the owner's live store."""
-        import hermes_state_registry as registry
+        import persistence_assembly
+        from persistence_assembly import open_persistence, profile_scope
+        from tests.fixtures.storage_seed import seed_session
 
         monkeypatch.setenv("HERMES_CRON_SESSION_DB_TIMEOUT", "0.02")
         monkeypatch.setenv("HERMES_HOME", str(tmp_path))
         release = threading.Event()
         late_db_holder = []
-        owner_db = registry.acquire(tmp_path / "state.db")
-        real_acquire = registry.acquire
-        refs_before = registry.stats()["total_refcounts"]
+        same_store = []
+        returned = []
+        owner_db = open_persistence(profile_scope(home=tmp_path), eager=True)
+        key = owner_db.scope.hermes_home_key
+        refs_before = persistence_assembly._shared[key][1]
 
-        def hanging_borrow(path):
+        def hanging_borrow(scope, *, eager=False):
             assert release.wait(timeout=10)
-            db = real_acquire(path)
+            db = open_persistence(scope, eager=eager)
             late_db_holder.append(db)
+            same_store.append(db.serves_same_store(owner_db))
+            close = db.close
+
+            def tracked_close():
+                returned.append(db)
+                close()
+
+            db.close = tracked_close
             return db
 
         job = {"id": "late-close-test", "name": "test", "prompt": "hello"}
@@ -314,10 +333,9 @@ class TestLateSessionDbClosedAfterTimeout:
                  patch("cron.scheduler_delivery._resolve_origin", return_value=None), \
                  patch("hermes_cli.env_loader.load_hermes_dotenv"), \
                  patch("hermes_cli.env_loader.reset_secret_source_cache"), \
-                 patch("hermes_state_registry.acquire", side_effect=hanging_borrow), \
-                 patch("hermes_state_registry.release_or_close", wraps=registry.release_or_close) as returned, \
+                 patch("persistence_assembly.open_persistence", side_effect=hanging_borrow), \
                  patch("run_agent.AIAgent") as agent_cls:
-                success, _, response, error = _run_owned_job(job, tmp_path, owner_db)
+                success, _, response, error = _run_owned_job(job, tmp_path, owner_db, persistence=owner_db)
                 assert not success and response == ""
                 assert "session store unavailable; run not started" in error
                 agent_cls.assert_not_called()
@@ -325,19 +343,19 @@ class TestLateSessionDbClosedAfterTimeout:
                 release.set()
                 from tests.waiting import wait_until
                 wait_until(
-                    lambda: returned.call_count == 3 and registry.stats()["total_refcounts"] == refs_before,
+                    lambda: len(returned) == 3 and persistence_assembly._shared[key][1] == refs_before,
                     timeout=5, what="timed-out store borrows to return",
                 )
                 assert len(late_db_holder) == 3
-                assert all(db is owner_db for db in late_db_holder)
-                assert returned.call_count == 3
-                assert all(call.args == (owner_db,) for call in returned.call_args_list)
-                assert registry.stats()["total_refcounts"] == refs_before
-                owner_db.create_session("owner-still-open", source="cron")
-                assert owner_db.get_session("owner-still-open") is not None
+                assert all(same_store), "each late borrow is a reference on the owner's store"
+                assert len(returned) == 3
+                assert all(db is not owner_db for db in returned)
+                assert persistence_assembly._shared[key][1] == refs_before
+                seed_session(owner_db, "owner-still-open", "cron")
+                assert owner_db.sessions.get("owner-still-open") is not None
         finally:
             release.set()
-            registry.release(owner_db)
+            owner_db.close()
 
 
 # ===========================================================================
@@ -360,7 +378,7 @@ class TestSessionDbEarlyReturnCleanup:
              patch("cron.scheduler_delivery._resolve_origin", return_value=None), \
              patch("hermes_cli.env_loader.load_hermes_dotenv"), \
              patch("hermes_cli.env_loader.reset_secret_source_cache"), \
-             patch("hermes_state_registry.acquire") as mock_db_cls, \
+             patch("persistence_assembly.open_persistence") as mock_db_cls, \
              patch(
                  "cron.scheduler._run_job_script_with_claim_heartbeat",
                  return_value=(True, '{"wakeAgent": false}'),
@@ -378,22 +396,27 @@ class TestSessionDbEarlyReturnCleanup:
 @pytest.mark.parametrize("wrong_store", [False, True], ids=["unavailable", "noncanonical"])
 def test_owner_store_failure_never_runs_unpersisted_agent(tmp_path, monkeypatch, wrong_store):
     """An acquisition failure stops before constructing an unpersisted agent."""
+    from persistence_assembly import profile_scope
+
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     owner_db = MagicMock()
+    # The owner's canonical handle: a borrow serving another store generation is refused.
+    owner_persistence = MagicMock(scope=profile_scope(home=tmp_path))
+    owner_persistence.serves_same_store.return_value = False
     other_db = MagicMock()
     job = {"id": "owner-db", "name": "test", "prompt": "hello"}
     with patch("cron.scheduler._hermes_home", tmp_path), \
          patch("cron.scheduler_delivery._resolve_origin", return_value=None), \
          patch("hermes_cli.env_loader.load_hermes_dotenv"), \
          patch("hermes_cli.env_loader.reset_secret_source_cache"), \
-         patch("hermes_state_registry.acquire", return_value=other_db,
+         patch("persistence_assembly.open_persistence", return_value=other_db,
                side_effect=None if wrong_store else OSError("store unavailable")) as acquire_store, \
          patch(
              "hermes_cli.runtime_provider.resolve_runtime_provider",
              return_value=_RUNTIME,
          ), \
          patch("run_agent.AIAgent") as mock_agent_cls:
-        success, _output, response, error = _run_owned_job(job, tmp_path, owner_db)
+        success, _output, response, error = _run_owned_job(job, tmp_path, owner_db, persistence=owner_persistence)
 
     assert success is False
     assert response == ""
@@ -401,4 +424,5 @@ def test_owner_store_failure_never_runs_unpersisted_agent(tmp_path, monkeypatch,
     mock_agent_cls.assert_not_called()
     assert acquire_store.call_count == 3
     owner_db.close.assert_not_called()
+    owner_persistence.close.assert_not_called()
     assert other_db.close.call_count == (3 if wrong_store else 0)

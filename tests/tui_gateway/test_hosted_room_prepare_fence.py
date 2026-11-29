@@ -7,8 +7,8 @@ import pytest
 
 from gateway import hosted_room_driver as driver, hosted_rooms
 from gateway.session_hosted_service import CanonicalHostedRoomService
-from hermes_state import SessionDB
-from tests.fakes.runtime_owner import begin_runtime_epoch
+from persistence.gateway.hosted_rooms import InvalidTaskTransitionError, StaleTaskError
+from persistence_assembly import open_persistence, profile_scope
 from tests.tui_gateway.test_hosted_room_peer_recovery import _peer_service
 from tests.tui_gateway.test_hosted_room_service import _FakePeerClient, _FakeRPC
 from tests.tui_gateway.test_hosted_room_approval_lifetime import (

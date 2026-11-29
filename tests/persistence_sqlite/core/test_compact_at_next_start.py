@@ -35,21 +35,28 @@ _HOLDER = (
 @pytest.fixture
 def bloated_db():
     """A WAL state.db in the test's isolated HERMES_HOME with most of its pages on the freelist."""
+    from gateway.session_ingress_media import native_inputs_root
     from hermes_constants import get_hermes_home
-    from hermes_state import SessionDB
+    from persistence.sqlite.conversation._store.messages import append_message
+    from persistence.sqlite.conversation._store.sessions import create_session, end_session
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_holder import raw_holder
 
     db_path = get_hermes_home() / "state.db"
-    db = SessionDB(db_path=db_path)
-    payload = "x" * 60_000
-    for index in range(10):
-        sid = f"s{index}"
-        db.create_session(sid, "cli")
-        for _ in range(4):
-            db.append_message(sid, "user", payload)
-        db.end_session(sid, "done")
-    for index in range(8):
-        db.delete_session(f"s{index}")
-    db.close()
+    store = open_persistence(profile_scope(home=db_path.parent))
+    try:
+        db = raw_holder(store)
+        payload = "x" * 60_000
+        for index in range(10):
+            sid = f"s{index}"
+            create_session(db, sid, "cli")
+            for _ in range(4):
+                append_message(db, sid, "user", payload)
+            end_session(db, sid, "done")
+        for index in range(8):
+            store.sessions.delete(f"s{index}", media_root=str(native_inputs_root()))
+    finally:
+        store.close()
     return db_path
 
 
@@ -137,10 +144,10 @@ def test_pending_release_acknowledgement_defers(bloated_db):
 
 
 def test_failures_never_raise_and_are_bounded(bloated_db, monkeypatch):
-    from hermes_state import SessionDB
+    from persistence.sqlite.admin._maintenance import MaintenanceAdmin
 
     compaction.request_compaction(bloated_db)
-    monkeypatch.setattr(SessionDB, "vacuum", lambda self: (_ for _ in ()).throw(RuntimeError("boom")))
+    monkeypatch.setattr(MaintenanceAdmin, "vacuum", lambda self: (_ for _ in ()).throw(RuntimeError("boom")))
     for attempt in range(1, compaction.MAX_ATTEMPTS + 1):
         result = compaction.run_pending_compaction(bloated_db)
         assert result["status"] == "error"

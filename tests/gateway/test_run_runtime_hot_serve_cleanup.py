@@ -3,15 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import contextmanager
 from pathlib import Path
 from threading import Event, get_ident
 from types import SimpleNamespace
 import pytest
 from gateway import run_runtime
 from gateway.session_authority import LiveSession
-from hermes_state_runtime import admit_session_input
-from tests.fakes.runtime_owner import begin_runtime_epoch
 import sys
 from tools.bot_live_delivery import _locked, _write
 from tests.fixtures.storage_seed import seed_session
@@ -173,16 +170,15 @@ async def test_acp_shutdown_cleanup_respects_the_settle_budget(monkeypatch):
     entered, release = asyncio.Event(), Event()
     worker_threads, session_closes = [], []
 
-    @contextmanager
-    def read():
+    def local_session_ids():
+        # The sweep's store read: it holds the worker thread until the test releases it.
         worker_threads.append(get_ident())
         loop.call_soon_threadsafe(entered.set)
         assert release.wait(3)
-        cursor = SimpleNamespace(execute=lambda *_: [(session_acp_lifecycle.POLICY_PREFIX + 'idle',)])
-        yield cursor
+        return ('idle',)
 
-    db = SimpleNamespace(_read_ctx=read)
-    authority = SimpleNamespace(sessions={}, db=db)
+    persistence = SimpleNamespace(bindings=SimpleNamespace(local_session_ids=local_session_ids))
+    authority = SimpleNamespace(sessions={}, persistence=persistence)
     runner = authority.runner = SimpleNamespace(session_authority=authority)
     monkeypatch.setattr(session_acp_lifecycle, 'end_idle_acp_session',
                         lambda _authority, sid: session_closes.append(sid))

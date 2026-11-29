@@ -32,23 +32,12 @@ def _track_connections(monkeypatch, tmp_path):
     def tracking_connect(*args, **kwargs):
         target = args[0] if args else kwargs.get("database")
         if str(tmp_path) not in str(target):
-            factory = kwargs.pop("factory", sqlite3.Connection)
-            kwargs["factory"] = type("ObservedConnection", (_TrackingConnection, factory), {})
-            conn = real_connect(*args, **kwargs)
-            conn._closed_ids = closed
-            opened.append(id(conn))
-            return conn
-        factory = kwargs.pop("factory", sqlite3.Connection)
+            return real_connect(*args, **kwargs)
+        base = kwargs.pop("factory", sqlite3.Connection)
 
         class _Tracking(base):
-            """Close instrumentation mixed into the requested real connection factory.
-
-            Keep sqlite_safe_read's tracked factory/close semantics intact; a delegating
-            proxy is not itself a SQLite connection and cannot safely track its lifetime.
-            """
-
             def close(self):
-                self._closed_ids.append(id(self))
+                closed.append(id(self))
                 super().close()
 
         conn = real_connect(*args, factory=_Tracking, **kwargs)

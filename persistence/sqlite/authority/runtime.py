@@ -9,8 +9,8 @@ Each verb converts its typed parameters to its body's arguments, runs one body (
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping, Sequence
-from typing import Any
+from collections.abc import Callable, Mapping, Sequence
+from typing import Any, TypeVar
 
 from persistence.authority.admissions import GateRefusal
 from persistence.authority.bindings import api_generation_id, generation_request_id, local_session_id, room_session_id
@@ -33,13 +33,16 @@ from persistence.authority.runtime import (
     StoredDeferredPick,
 )
 from persistence.authority.vocabulary import OwnerRule
+from persistence.conversation.messages import ConversationMessage
 from persistence.core.identity import SessionId
 
 from .._backend import SQLiteStore, register_repository
-from . import _mutation, _runtime_ends, _runtime_guards, _runtime_picks, _runtime_retirement
+from . import _mutation, _runtime_ends, _runtime_guards, _runtime_picks, _runtime_retirement, runtime_privacy
 from ._runtime import refused
 
 __all__ = ["SQLiteSessionRuntimeRepository"]
+
+_T = TypeVar("_T")
 
 
 def _derive(chain: GenerationChain):
@@ -157,6 +160,12 @@ class SQLiteSessionRuntimeRepository:
             return _runtime_ends.finalize_webhook(self._store.holder(), epoch=epoch, session_id=session_id,
                                                   admission_id=admission_id, generation=generation,
                                                   admission_epoch=admission_epoch, reason=reason)
+
+    def enter_privacy(self, session_id: str, publish: Callable[[tuple[ConversationMessage, ...]], _T]) -> _T:
+        from ..conversation.messages import _conversation
+        holder = self._store.holder()
+        with refused(holder, session_id):
+            return runtime_privacy.enter_privacy(holder, session_id, lambda prefix: publish(_conversation(prefix)))
 
     # Reads
 

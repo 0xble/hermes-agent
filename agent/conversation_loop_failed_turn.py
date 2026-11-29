@@ -5,6 +5,14 @@ import logging
 
 logger = logging.getLogger("agent.conversation_loop")
 
+def _durable_tail_role(agent, db, session_id: str):
+    """The role of the session's newest conversation row, read through the agent's storage interface handle;
+    a client store (a managed worker's) answers on its own receipt channel."""
+    from agent.agent_init_session import agent_store
+    store = agent_store(agent)
+    return (store.messages if store is not None else db).latest_conversation_role(session_id)
+
+
 def _close_durable_failed_turn(agent, result: Any) -> None:
     """Append a Hermes-authored assistant boundary when a failed turn left its durable tail open
     (``OPEN_TURN_TAIL_ROLES``: the accepted ``user`` row, or a ``tool`` row when a call ran before
@@ -26,7 +34,7 @@ def _close_durable_failed_turn(agent, result: Any) -> None:
     turn (tool rounds included) is deliberate: the user keeps SEEING the message in the chat, but the
     model is never re-sent the content that tripped the filter, so the chat is not locked. A closing
     boundary would only be written to be rewound. Idempotence
-    is keyed on the DURABLE tail (``SessionDB.latest_conversation_role``), so a redelivery or a tail
+    is keyed on the DURABLE tail (``messages.latest_conversation_role``), so a redelivery or a tail
     already closed by another writer is a no-op, and the gateway's own closer then no-ops in turn.
     """
     from agent.conversation_loop import (FAILED_TURN_DISPLAY_KIND, OPEN_TURN_TAIL_ROLES, _failed_turn_display_metadata, append_message, failed_turn_notice)
@@ -42,7 +50,7 @@ def _close_durable_failed_turn(agent, result: Any) -> None:
         db, session_id = getattr(agent, "_session_db", None), getattr(agent, "session_id", None)
         if not isinstance(messages, list) or not messages or db is None or not session_id:
             return
-        if getattr(agent, "_persist_disabled", False) or db.latest_conversation_role(session_id) not in OPEN_TURN_TAIL_ROLES:
+        if getattr(agent, "_persist_disabled", False) or _durable_tail_role(agent, db, session_id) not in OPEN_TURN_TAIL_ROLES:
             return
         # Scope the "did a tool run" scan to this turn when its boundary is proven; otherwise
         # hedge over the whole list rather than under-report a possible side effect.

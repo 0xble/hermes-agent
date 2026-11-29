@@ -6,6 +6,7 @@ import pytest
 import hermes_bootstrap
 
 from tests.gateway.test_session_viewer_automation import owner
+from tests.fixtures.storage_seed import append_message
 
 
 @pytest.mark.asyncio
@@ -27,12 +28,12 @@ async def test_native_goal_peer_rpc_uses_authorized_parent_snapshot_and_arms(own
     assert reply["value"]["ok"], reply
     assert len(reconciled) == 1
     assert outstanding_work(owner.db, owner.target)[0]["kind"] == "peer"
-    before = owner.db.get_meta("goal:" + owner.target)
+    before = owner.db.state_meta.get("goal:" + owner.target)
     rejected = await owner.call("goal", "mark_done", "peer says done")
     assert rejected["error"]["type"] == "ValueError"
-    assert owner.db.get_meta("goal:" + owner.target) == before
+    assert owner.db.state_meta.get("goal:" + owner.target) == before
     proof = "pytest peer_artifact.py: 1 passed, artifact readback verified"
-    owner.db.append_message(owner.target, "tool", proof, tool_name="terminal")
+    append_message(owner.db, owner.target, "tool", proof, tool_name="terminal")
     reply = await owner.call("goal", "resolve_peer", "hermes:default/peer", "existing-work",
                              proof, expected_instance=instance)
     assert reply["value"]["ok"], reply
@@ -54,10 +55,10 @@ async def test_native_goal_commands_reconcile_changed_snapshots_not_argument_pre
     reply = await owner.call("goal", "command", f'PEER\twait {instance} hermes:other/peer existing-work "artifact readback"')
     assert not reply["value"]["error"], reply
     assert len(reconciled) == 2
-    before = owner.db.get_meta("goal:" + owner.target)
+    before = owner.db.state_meta.get("goal:" + owner.target)
     rejected = await owner.call("goal", "command", 'peer wait invalid hermes:other/peer existing-work "artifact readback"')
     assert rejected["value"]["error"]
-    assert owner.db.get_meta("goal:" + owner.target) == before
+    assert owner.db.state_meta.get("goal:" + owner.target) == before
     assert len(reconciled) == 2
     await owner.call("goal", "pause", "user-paused")
     assert len(reconciled) == 3

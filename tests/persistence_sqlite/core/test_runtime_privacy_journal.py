@@ -8,7 +8,8 @@ import pytest
 
 from agent.incognito import incognito_scope, register_session
 from agent.runtime_session_store import WorkerPersistenceError
-from hermes_state_runtime import RuntimeStoreError
+from persistence.core.errors import AuthorityRefusal as RuntimeStoreError
+from persistence.sqlite.conversation._store.messages import get_messages
 
 
 def _capture_saves(store, monkeypatch):
@@ -90,7 +91,7 @@ def test_private_producer_never_journals_even_after_boundary_exits(worker, monke
         assert not calls
         followup = [{'role': 'assistant', 'content': 'PUBLIC_after_private_callback'}]
         assert store.append_messages_batch('owned', followup) == 1
-        assert followup[0]['_row_id'] == db.get_messages('owned')[-1]['id']
+        assert followup[0]['_row_id'] == get_messages(db, 'owned')[-1]['id']
         assert store.journal['next_sequence'] == 3
         assert store.journal['pending'] == []
         assert db._read_one('SELECT last_sequence FROM worker_executions')[0] == 2
@@ -139,7 +140,7 @@ def test_owner_refusal_of_public_producer_is_non_ack_and_next_public_replay_work
     monkeypatch.setattr(store, 'rpc', rpc)
     public = [{'role': 'assistant', 'content': 'PUBLIC_after_owner_refusal'}]
     assert store.append_messages_batch('owned', public) == 1
-    assert public[0]['_row_id'] == db.get_messages('owned')[-1]['id']
+    assert public[0]['_row_id'] == get_messages(db, 'owned')[-1]['id']
     # Replay exactly the committed public payload, without the caller's row annotations.
     receipt = calls[0] | {'payload': {
         'messages': [{'role': 'assistant', 'content': public[0]['content']}], 'turn_lease_holder': None,
@@ -148,7 +149,7 @@ def test_owner_refusal_of_public_producer_is_non_ack_and_next_public_replay_work
     assert result['count'] == 1
     assert len(result['annotations']) == 1
     assert result['annotations'][0]['_row_id'] == public[0]['_row_id']
-    assert [message['content'] for message in db.get_messages('owned')] == [prefix, public[0]['content']]
+    assert [message['content'] for message in get_messages(db, 'owned')] == [prefix, public[0]['content']]
     assert [row[0] for row in db._read_all('SELECT sequence FROM worker_receipts ORDER BY sequence')] == [1, 2]
     assert db._read_one('SELECT last_sequence FROM worker_executions')[0] == 2
     assert store.journal['next_sequence'] == 3

@@ -36,7 +36,8 @@ def register_worker_execution(holder, *, epoch: int, execution_id: str, session_
         conn.execute("""INSERT INTO worker_executions(execution_id,session_id,kind,owner_epoch,generation,status,adoption_digest)
             VALUES(?,?,?,?,?,'registered',?)""", (execution_id, session_id, kind, epoch, generation, digest))
         return _worker_public(_worker_assignment(conn, execution_id, session_id, generation))
-    return holder._execute_write(write)
+    from ..authority.runtime_privacy import execute_owned_write, session_owners
+    return execute_owned_write(holder, write, (session_id,), resolve=lambda conn: session_owners(conn, (session_id,)))
 
 
 def adopt_worker_execution(holder, *, epoch: int, execution_id: str, session_id: str,
@@ -72,4 +73,5 @@ def adopt_worker_execution(holder, *, epoch: int, execution_id: str, session_id:
         if changed.rowcount != 1:
             raise AuthorityRefusal('stale_generation')
         return _worker_public(_worker_assignment(conn, execution_id, session_id, generation))
-    return holder._execute_write(write)
+    from ..authority.runtime_privacy import execute_owned_write, session_owners
+    return execute_owned_write(holder, write, (session_id,), resolve=lambda conn: session_owners(conn, (session_id,)))

@@ -10,7 +10,7 @@ from persistence.sqlite.conversation._store.messages import (
     set_user_message_content,
 )
 from persistence.sqlite.conversation._store.sessions import create_session, get_session
-from persistence.sqlite.conversation._store.titles import get_next_title_in_lineage
+from persistence.sqlite.conversation._store.titles import get_next_title_in_lineage, set_session_title
 from persistence.sqlite.workers._receipt import mutate_worker_execution
 from tests.persistence_sqlite.workers._runtime_worker import setup_store
 from tests.persistence_sqlite.workers._runtime_worker import worker as worker  # noqa: PLC0414 -- the self-alias is load-bearing: it suppresses F811 for the pytest fixture parameter shadowing this import
@@ -51,23 +51,23 @@ def test_worker_labels_keep_rank_and_reject_late_generations(backend, scope_a, t
         store.close()
 
 
-def test_worker_auto_title_rejects_equivalent_collision_in_the_owner_write(tmp_path):
+def test_worker_auto_title_rejects_equivalent_collision_in_the_owner_write(backend, scope_a, tmp_path):
     """The worker store must carry ``reject_collision`` to the owner's write transaction."""
-    db, store, scope = setup_store(tmp_path)
+    holder, store, scope = setup_store(backend.open(scope_a), tmp_path)
     try:
-        db.set_session_title('foreign', 'Straße Plans #2')
+        set_session_title(holder, 'foreign', 'Straße Plans #2')
         assert not store.set_auto_title('owned', 'STRASSE PLANS', source='llm', reject_collision=True)
-        assert db.get_session('owned')['title'] is None
+        assert get_session(holder, 'owned')['title'] is None
         assert store.set_auto_title('owned', 'Distinct Subject', source='llm', reject_collision=True)
-        assert db.get_session('owned')['title'] == 'Distinct Subject'
+        assert get_session(holder, 'owned')['title'] == 'Distinct Subject'
         for payload in [{'title': 'x', 'source': 'llm', 'reject_collision': False},
                         {'title': 'x', 'source': 'user', 'reject_collision': True}]:
-            with pytest.raises(RuntimeStoreError, match='invalid_params'):
-                mutate_worker_execution(db, **scope, sequence=store.journal['next_sequence'],
+            with pytest.raises(AuthorityRefusal, match='invalid_params'):
+                mutate_worker_execution(holder, **scope, sequence=store.journal['next_sequence'],
                                         operation='session.title', payload=payload)
     finally:
         store.close()
-        db.close()
+
 
 def test_worker_route_and_api_content_preserve_exact_usage_and_target_fences(backend, scope_a, tmp_path):
     holder, store, scope = setup_store(backend.open(scope_a), tmp_path)

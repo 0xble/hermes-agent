@@ -9,31 +9,40 @@ import time
 
 import pytest
 
-from hermes_state import SessionDB
+from persistence.sqlite._holder import StoreHolder
+from persistence.sqlite._state.readpool import _READ_POOL_MAX
+from persistence.sqlite.conversation._store import search as search_store
+from persistence.sqlite.conversation._store import search_runtime as runtime
+from persistence.sqlite.conversation._store.messages import append_message, get_messages
+from persistence.sqlite.conversation._store.search import search_messages
+from persistence.sqlite.conversation._store.sessions import create_session, end_session, get_session
+from persistence.sqlite.conversation._store.titles import set_session_title
+from tests.persistence_sqlite.core._lent_store import lent_store
+from tests.persistence_sqlite.core._search_seams import intercept_reads, raising, recall
 from tools.session_search_tool import session_search
 
 
 @pytest.fixture
 def db(tmp_path):
-    store = SessionDB(db_path=tmp_path / "state.db")
-    store.create_session("root", source="cli", model="test")
-    store.append_message("root", "user", "old needle")
+    store = StoreHolder(tmp_path / "state.db")
+    create_session(store, "root", source="cli", model="test")
+    append_message(store, "root", role="user", content="old needle")
     parent = "root"
     for sid in ("middle", "tip"):
-        store.end_session(parent, "compression")
-        store.create_session(sid, source="cli", model="test", parent_session_id=parent)
+        end_session(store, parent, "compression")
+        create_session(store, sid, source="cli", model="test", parent_session_id=parent)
         parent = sid
-    store.set_session_title("root", "remembered title")
-    store.append_message("tip", "user", "needle remembered")
+    set_session_title(store, "root", "remembered title")
+    append_message(store, "tip", role="user", content="needle remembered")
     yield store
     store.close()
 
 
 def test_all_tool_shapes_bypass_busy_token_writer(db):
     from tools.session_search_tool import _resolve_to_parent
-    from hermes_state_search_runtime import search_operation
+    from persistence.sqlite.conversation._store.search_runtime import search_operation
 
-    anchor = db.get_messages("tip")[0]["id"]
+    anchor = get_messages(db, "tip")[0]["id"]
     calls = [
         ("discover", dict(query="needle", detail="full", current_session_id="tip")),
         ("title", dict(query="remembered title", detail="full")),
@@ -43,11 +52,11 @@ def test_all_tool_shapes_bypass_busy_token_writer(db):
         ("excluded lineage", dict(query="needle", exclude_session_ids=["tip"])),
     ]
 
-    def recall():
+    def run_every_shape():
         timings = {}
         for shape, args in calls:
             started = time.monotonic()
-            payload = json.loads(session_search(db=db, **args))
+            payload = recall(db, **args)
             timings[shape] = time.monotonic() - started
             assert payload["success"], payload
             if shape in {"discover", "title"}:
@@ -58,7 +67,7 @@ def test_all_tool_shapes_bypass_busy_token_writer(db):
                 assert payload["messages"]
         started = time.monotonic()
         with search_operation(db):
-            assert _resolve_to_parent(db, "tip") == ("root", True)
+            assert _resolve_to_parent(lent_store(db), "tip") == ("root", True)
         timings["3-ancestor lineage"] = time.monotonic() - started
         print("busy token writer timings (seconds):", json.dumps(timings, sort_keys=True))
         assert max(timings.values()) < 1
@@ -70,7 +79,7 @@ def test_all_tool_shapes_bypass_busy_token_writer(db):
             db._token_writer_busy = True
             db._token_queue.append(("tip", {"input_tokens": 1}))
         try:
-            timings = executor.submit(recall).result(timeout=2)
+            timings = executor.submit(run_every_shape).result(timeout=2)
             assert len(timings) == len(calls) + 1
         finally:
             with db._token_queue_cond:
@@ -87,10 +96,7 @@ def test_tool_stage_log_accounts_for_every_read(db, monkeypatch, caplog, mode):
     from functools import partial
     from types import SimpleNamespace
 
-    import hermes_state_search
-    import hermes_state_search_runtime as runtime
-
-    anchor = db.get_messages("tip")[0]["id"]
+    anchor = get_messages(db, "tip")[0]["id"]
     calls = {
         "browse": {},
         "read": {"session_id": "tip"},
@@ -115,9 +121,9 @@ def test_tool_stage_log_accounts_for_every_read(db, monkeypatch, caplog, mode):
     monkeypatch.setattr(db, "_checkout_read_conn", traced_checkout)
     monkeypatch.setattr(runtime, "time", SimpleNamespace(monotonic=lambda: clock[0]))
     monkeypatch.setattr(runtime, "SearchOperation", partial(runtime.SearchOperation, started=clock[0]))
-    monkeypatch.setattr(hermes_state_search, "_search_slow_ms", lambda: 0)
+    monkeypatch.setattr(search_store, "_search_slow_ms", lambda: 0)
     with caplog.at_level(logging.INFO, logger="hermes_state"):
-        payload = json.loads(session_search(db=db, **calls[mode]))
+        payload = recall(db, **calls[mode])
     assert payload["success"], payload
     lines = [r.getMessage() for r in caplog.records if "slow session search:" in r.getMessage()]
     assert len(lines) == 1
@@ -135,20 +141,19 @@ def test_tool_stage_log_accounts_for_every_read(db, monkeypatch, caplog, mode):
 
 
 def test_get_session_keeps_exact_totals_outside_search(db, monkeypatch):
-    from hermes_state_search_runtime import search_operation
+    from persistence.sqlite.conversation._store.search_runtime import search_operation
 
     flushes = []
     monkeypatch.setattr(db, "flush_token_counts", lambda: flushes.append(True))
     with search_operation(db):
-        assert db.get_session("tip")["id"] == "tip"
+        assert get_session(db, "tip")["id"] == "tip"
     assert flushes == []
-    assert db.get_session("tip")["id"] == "tip"
+    assert get_session(db, "tip")["id"] == "tip"
     assert flushes == [True]
 
 
 def test_priority_rechecks_after_slow_checkout(db, monkeypatch):
-    from hermes_state import _READ_POOL_MAX
-    from hermes_state_search_runtime import _ReaderQueue
+    from persistence.sqlite.conversation._store.search_runtime import _ReaderQueue
     from tests.waiting import wait_until
 
     held = [db._checkout_read_conn() for _ in range(_READ_POOL_MAX - 1)]
@@ -195,7 +200,7 @@ def test_priority_rechecks_after_slow_checkout(db, monkeypatch):
 @pytest.mark.parametrize("engaged", [False, True])
 def test_priority_uses_only_bound_source(monkeypatch, engaged):
     import gateway.session_context as context
-    from hermes_state_search_runtime import _priority
+    from persistence.sqlite.conversation._store.search_runtime import _priority
 
     for name, value in {
         "HERMES_SESSION_SOURCE": "cron",
@@ -227,7 +232,7 @@ def test_priority_uses_only_bound_source(monkeypatch, engaged):
 ])
 def test_priority_recognizes_bound_background_identity(identity):
     import gateway.session_context as context
-    from hermes_state_search_runtime import _priority
+    from persistence.sqlite.conversation._store.search_runtime import _priority
 
     def bound():
         tokens = context.set_session_vars(source="telegram", **identity)
@@ -241,7 +246,7 @@ def test_priority_recognizes_bound_background_identity(identity):
 
 def test_priority_recognizes_production_cron_environment(monkeypatch):
     from cron import scheduler
-    from hermes_state_search_runtime import _priority
+    from persistence.sqlite.conversation._store.search_runtime import _priority
 
     monkeypatch.setattr(scheduler, "_resolve_job_workdir", lambda *_args: None)
 
@@ -259,7 +264,7 @@ def test_priority_recognizes_production_cron_environment(monkeypatch):
 def test_priority_recognizes_delegated_child_with_parent_source():
     import gateway.session_context as context
     from agent.delegation_context import delegated_child_context
-    from hermes_state_search_runtime import _priority
+    from persistence.sqlite.conversation._store.search_runtime import _priority
 
     def run():
         tokens = context.set_session_vars(source="telegram", platform="telegram", turn_origin="user")
@@ -276,27 +281,27 @@ def test_priority_recognizes_delegated_child_with_parent_source():
 
 @pytest.mark.parametrize("message", ["database is locked", "interrupted", "disk I/O error"])
 def test_gap_failure_never_returns_partial_success(db, monkeypatch, message):
-    monkeypatch.setattr(db, "fts_rebuild_status", lambda: {"percent": 50, "total": 2, "indexed": 1})
+    monkeypatch.setattr(search_store, "fts_rebuild_status", lambda holder: {"percent": 50, "total": 2, "indexed": 1})
 
     def fail(*args, **kwargs):
         raise sqlite3.OperationalError(message)
 
-    monkeypatch.setattr(db, "_search_unindexed_gap", fail)
+    monkeypatch.setattr(search_store, "_search_unindexed_gap", fail)
     with pytest.raises(sqlite3.OperationalError, match=message):
-        db.search_messages("needle", limit=10)
-    payload = json.loads(session_search(db=db, query="needle", detail="full"))
+        search_messages(db, "needle", limit=10)
+    payload = recall(db, query="needle", detail="full")
     assert payload["success"] is False
     assert message in payload["error"]
 
 
 def test_gap_syntax_error_can_keep_valid_fts_matches(db, monkeypatch):
-    monkeypatch.setattr(db, "fts_rebuild_status", lambda: {"percent": 50, "total": 2, "indexed": 1})
+    monkeypatch.setattr(search_store, "fts_rebuild_status", lambda holder: {"percent": 50, "total": 2, "indexed": 1})
 
     def fail(*args, **kwargs):
         raise sqlite3.OperationalError('fts5: syntax error near "*"')
 
-    monkeypatch.setattr(db, "_search_unindexed_gap", fail)
-    assert db.search_messages("needle", limit=10)
+    monkeypatch.setattr(search_store, "_search_unindexed_gap", fail)
+    assert search_messages(db, "needle", limit=10)
 
 
 def test_tool_browse_has_no_admitted_sql_deadline(db, monkeypatch):
@@ -311,39 +316,39 @@ def test_tool_browse_has_no_admitted_sql_deadline(db, monkeypatch):
         def execute(self, *args, **kwargs):
             return self.conn.execute(*args, **kwargs)
 
+        def __getattr__(self, name):
+            return getattr(self.conn, name)
+
         def set_progress_handler(self, handler, steps):
             assert handler is None, "admitted recall must not install a SQL timeout"
 
     @contextmanager
-    def read():
-        with original() as conn:
-            yield Reader(conn)
+    def read(**kwargs):
+        with original(**kwargs) as conn:
+            yield Reader(conn) if conn is not None else None
 
     monkeypatch.setattr(db, "_read_ctx", read)
-    payload = json.loads(session_search(db=db))
+    payload = recall(db)
     assert payload["success"], payload
     assert payload["count"] == 1
 
 
 def test_open_failure_uses_database_unavailable_message(monkeypatch):
-    from hermes_state import format_session_db_unavailable
-    import hermes_state_registry
+    from storage_user_copy import format_session_db_unavailable
+    import persistence_assembly
 
-    def fail():
+    def fail(*args, **kwargs):
         raise sqlite3.OperationalError("unable to open database file")
 
-    monkeypatch.setattr(hermes_state_registry, "acquire", fail)
+    monkeypatch.setattr(persistence_assembly, "open_persistence_reader", fail)
     payload = json.loads(session_search(query="needle"))
     assert payload["success"] is False
     assert payload["error"] == format_session_db_unavailable()
 
 
 def test_read_sql_error_is_not_rewritten_as_a_missing_session(db, monkeypatch):
-    def fail(*args, **kwargs):
-        raise sqlite3.OperationalError("interrupted")
-
-    monkeypatch.setattr(db, "get_messages", fail)
-    payload = json.loads(session_search(db=db, session_id="tip"))
+    intercept_reads(monkeypatch, db, lambda sql: "FROM messages" in sql, raising(sqlite3.OperationalError, "interrupted"))
+    payload = recall(db, session_id="tip")
     assert payload["success"] is False
     assert "interrupted" in payload["error"]
     assert "not found" not in payload["error"]

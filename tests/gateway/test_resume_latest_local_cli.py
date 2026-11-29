@@ -6,7 +6,6 @@ latest``, ``chat -c --output-format stream-json`` and ``chat -c --safe-mode`` (a
 through ``gateway_chat._resume_latest``) reported "No previous CLI session" for every session
 the gateway had created.
 """
-from tests.fakes.runtime_owner import begin_runtime_epoch as _begin_owned_runtime_epoch
 import json
 from types import SimpleNamespace
 
@@ -42,7 +41,7 @@ def _owner(home, monkeypatch):
     runner._adapter_for_source = lambda source: runner.adapters.get(source.platform)
     persistence = storage_handle(home)
     authority = SessionAuthority(runner, profile_id='owned', instance_id='owner', persistence=persistence,
-                                 epoch=_begin_owned_runtime_epoch(db, instance_id='owner'))
+                                 epoch=persistence.runtime.begin_epoch(instance_id='owner'))
     runner.session_authority = authority
     return store, authority, AuthorityConnection(authority, object(), {'user_id': 'human'})
 

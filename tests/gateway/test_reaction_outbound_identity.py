@@ -14,7 +14,10 @@ from gateway.platforms.base import BasePlatformAdapter, SendResult
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.run_turn import GatewayTurnMixin
 from gateway.session import SessionSource
-from hermes_state import SessionDB
+from persistence.conversation.messages import NewMessage
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_holder import raw_holder
+from tests.fixtures.storage_seed import seed_session
 
 
 class _Adapter(BasePlatformAdapter):
@@ -42,17 +45,30 @@ class _Store:
         self._outbound_stamp_tasks = set()
 
     def record_outbound_platform_message(self, session_key, platform_message_id, content, message_uid=None):
-        return self.db.record_outbound_platform_message(
+        return self.db.messages.record_outbound_platform_message(
             self.session_id, platform_message_id, content, message_uid=message_uid)
 
 
 def _ids(db, session_id):
-    rows = db._conn.execute(
+    rows = raw_holder(db)._read_all(
         "SELECT message_uid, platform_message_id, active FROM messages "
         "WHERE session_id = ? AND role = 'assistant' ORDER BY id",
         (session_id,),
-    ).fetchall()
+    )
     return [tuple(row) for row in rows]
+
+
+def _append(db, session_id, messages):
+    """Append the live message dicts in one batch and stamp each with the uid its row was given."""
+    result = db.messages.append_batch(session_id, [NewMessage.from_live(message) for message in messages])
+    for message, outcome in zip(messages, result.outcomes):
+        message["message_uid"] = outcome.message_uid
+
+
+def _messages(db, session_id):
+    """The session's transcript rows as dicts, oldest first."""
+    return [{name: getattr(row, name) for name in row.__dataclass_fields__}
+            for row in db.messages.read_transcript(session_id)]
 
 
 async def _drain_stamps(store):
@@ -64,12 +80,12 @@ async def _drain_stamps(store):
 @pytest.mark.asyncio
 async def test_nonstreamed_turn_stamps_the_reply_not_a_copy_block(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = open_persistence(profile_scope(home=tmp_path))
     try:
-        db.create_session("sid", "telegram")
+        seed_session(db, "sid", "telegram")
         older = {"role": "assistant", "content": "stored answer"}
         current = {"role": "assistant", "content": "stored answer"}
-        db.append_messages_batch("sid", [older, current])
+        _append(db, "sid", [older, current])
         store = _Store(db, "sid")
         adapter = _Adapter(PlatformConfig(enabled=True), Platform.TELEGRAM)
         adapter.sent = []
@@ -107,12 +123,12 @@ async def test_nonstreamed_turn_stamps_the_reply_not_a_copy_block(tmp_path, monk
 
 @pytest.mark.asyncio
 async def test_streamed_turn_stamps_the_surviving_reply_id(tmp_path):
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = open_persistence(profile_scope(home=tmp_path))
     try:
-        db.create_session("sid", "slack")
+        seed_session(db, "sid", "slack")
         older = {"role": "assistant", "content": "stored answer"}
         current = {"role": "assistant", "content": "stored answer"}
-        db.append_messages_batch("sid", [older, current])
+        _append(db, "sid", [older, current])
         store = _Store(db, "sid")
         adapter = _Adapter(PlatformConfig(enabled=True), Platform.SLACK)
         adapter.sent = []
@@ -172,11 +188,11 @@ async def test_streamed_turn_stamps_the_surviving_reply_id(tmp_path):
 
 
 def _real_store(tmp_path, monkeypatch):
-    import hermes_state
     from gateway.config import GatewayConfig
     from gateway.session import AsyncSessionStore, SessionStore
 
-    monkeypatch.setattr(hermes_state, "DEFAULT_DB_PATH", tmp_path / "state.db")
+    # The store resolves the active profile's state.db: this home's.
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     return AsyncSessionStore(SessionStore(sessions_dir=tmp_path, config=GatewayConfig()))
 
 
@@ -208,7 +224,7 @@ async def test_gateway_written_assistant_row_keeps_the_uid_delivery_stamps(tmp_p
         is_context_overflow_failure=False,
     )
     stamped = await store.record_outbound_platform_message(entry.session_key, "reply-db", "", event._transcript_message_uid)
-    rows = store._store._db.get_messages(entry.session_id)
+    rows = _messages(store._store.persistence, entry.session_id)
     assistant = [row for row in rows if row["role"] == "assistant"]
     assert stamped is True
     assert len(assistant) == 1
@@ -247,7 +263,7 @@ async def test_proxy_turn_writes_the_uid_delivery_already_named(tmp_path, monkey
     )
     named = event._transcript_message_uid
     stamped = await store.record_outbound_platform_message(entry.session_key, "reply-proxy", "", named)
-    rows = [row for row in store._store._db.get_messages(entry.session_id) if row["role"] == "assistant"]
+    rows = [row for row in _messages(store._store.persistence, entry.session_id) if row["role"] == "assistant"]
     assert stamped is True
     assert rows[0]["message_uid"] == named == event._transcript_message_uid
     assert rows[0]["platform_message_id"] == "reply-proxy"
@@ -298,7 +314,7 @@ async def test_multi_assistant_gateway_turn_stamps_the_visible_final_row(tmp_pat
     )
     named = reply_uid_for_final(event, {})
     stamped = await store.record_outbound_platform_message(entry.session_key, "reply-final", "", named)
-    rows = [row for row in store._store._db.get_messages(entry.session_id) if row["role"] == "assistant"]
+    rows = [row for row in _messages(store._store.persistence, entry.session_id) if row["role"] == "assistant"]
     assert stamped is True
     assert named == getattr(event, "_transcript_message_uid", None) == rows[1]["message_uid"]
     assert named != "uid-tool-call"
@@ -317,7 +333,7 @@ async def test_queued_delivery_before_gateway_persistence_keeps_exact_identity(t
     from gateway.run import GatewayRunner
 
     store = _real_store(tmp_path, monkeypatch)
-    monkeypatch.setattr(dl, "_db_path", lambda: tmp_path / "ledger.db")
+    monkeypatch.setattr(dl, "_scope", lambda: profile_scope(home=tmp_path))  # the ledger lives in this state.db
     monkeypatch.setattr(dl, "ledger_enabled", lambda config=None: True)
     source = SessionSource(platform=Platform.TELEGRAM, chat_id="chat", chat_type="dm")
     entry = await store.get_or_create_session(source)
@@ -352,10 +368,9 @@ async def test_queued_delivery_before_gateway_persistence_keeps_exact_identity(t
     tasks = list(getattr(store._store, "_outbound_stamp_tasks", ()))
     if tasks:
         await asyncio.gather(*tasks)  # The absent-row write has completed, not raced the append.
-    with dl._connect() as conn:
-        assert conn.execute("SELECT state FROM delivery_obligations").fetchone()[0] == "delivered"
+    assert raw_holder(store._store.persistence)._read_one("SELECT state FROM delivery_obligations")[0] == "delivered"
     assert adapter.sent == [("same answer", {"thread_id": "7", "notify": True})]
-    assert not any(uid == named for uid, _platform_id, _active in _ids(store._store._db, entry.session_id))
+    assert not any(uid == named for uid, _platform_id, _active in _ids(store._store.persistence, entry.session_id))
     prepared = SimpleNamespace(
         history=[{"role": "user", "content": "prior"}], persist_user_message="hello",
         persist_user_timestamp=None, persist_user_display_kind=None, persistence_owner=None,
@@ -364,7 +379,7 @@ async def test_queued_delivery_before_gateway_persistence_keeps_exact_identity(t
         event=event, source=source, session_entry=entry, session_key=entry.session_key,
         agent_result=result, agent_messages=messages, prepared=prepared, response="same answer",
         agent_failed_early=False, hidden_reasoning_incomplete=False, is_context_overflow_failure=False)
-    rows = _ids(store._store._db, entry.session_id)
+    rows = _ids(store._store.persistence, entry.session_id)
     assert rows[-1] == (named, "reply-1", 1)
     assert named == getattr(event, "_transcript_message_uid", None)
     assert all(platform_id is None for _uid, platform_id, _active in rows[:-1])
@@ -379,12 +394,12 @@ async def test_pending_stamp_is_session_and_assistant_scoped(tmp_path, monkeypat
     await store.append_to_transcript(other.session_id, {"role": "assistant", "content": "same", "message_uid": "exact-uid"})
     await store.append_to_transcript(first.session_id, {"role": "user", "content": "same", "message_uid": "exact-uid"})
     await store.append_to_transcript(first.session_id, {"role": "assistant", "content": "same", "message_uid": "exact-uid"})
-    assert _ids(store._store._db, first.session_id) == [("exact-uid", "visible", 1)]
-    assert _ids(store._store._db, other.session_id) == [("exact-uid", None, 1)]
+    assert _ids(store._store.persistence, first.session_id) == [("exact-uid", "visible", 1)]
+    assert _ids(store._store.persistence, other.session_id) == [("exact-uid", None, 1)]
     assert getattr(store._store, "_pending_outbound_platform_messages", {}) == {}
     assert store._store.record_outbound_platform_message(first.session_key, "auxiliary", "", "exact-uid") is True
     assert getattr(store._store, "_pending_outbound_platform_messages", {}) == {}
-    assert _ids(store._store._db, first.session_id) == [("exact-uid", "visible", 1)]
+    assert _ids(store._store.persistence, first.session_id) == [("exact-uid", "visible", 1)]
 
 
 @pytest.mark.asyncio
@@ -394,7 +409,7 @@ async def test_queued_ledger_settles_while_identity_stamp_is_blocked(tmp_path, m
     from gateway.run import GatewayRunner
 
     store = _real_store(tmp_path, monkeypatch)
-    monkeypatch.setattr(dl, "_db_path", lambda: tmp_path / "ledger.db")
+    monkeypatch.setattr(dl, "_scope", lambda: profile_scope(home=tmp_path))  # the ledger lives in this state.db
     monkeypatch.setattr(dl, "ledger_enabled", lambda config=None: True)
     source = SessionSource(platform=Platform.TELEGRAM, chat_id="blocked", chat_type="dm")
     entry = await store.get_or_create_session(source)
@@ -418,14 +433,14 @@ async def test_queued_ledger_settles_while_identity_stamp_is_blocked(tmp_path, m
             "reply", source, adapter, transcript_message_uid="blocked-uid",
             session_key=entry.session_key, inbound_message_id="blocked-in"), timeout=2)
         assert await asyncio.to_thread(started.wait, 2)
-        with dl._connect() as conn:
-            assert conn.execute("SELECT state FROM delivery_obligations").fetchone()[0] == "delivered"
+        assert raw_holder(store._store.persistence)._read_one(
+            "SELECT state FROM delivery_obligations")[0] == "delivered"
         await store.append_to_transcript(entry.session_id, {
             "role": "assistant", "content": "reply", "message_uid": "blocked-uid"})
     finally:
         release.set()
         await asyncio.gather(*list(getattr(store._store, "_outbound_stamp_tasks", ())))
-    assert _ids(store._store._db, entry.session_id) == [("blocked-uid", "reply-1", 1)]
+    assert _ids(store._store.persistence, entry.session_id) == [("blocked-uid", "reply-1", 1)]
 
 
 @pytest.mark.asyncio
@@ -473,7 +488,7 @@ async def test_queued_media_keeps_uid_out_of_adapter_metadata(tmp_path, monkeypa
     if tasks:
         await asyncio.wait(tasks, timeout=2)
 
-    rows = [row for row in store._store._db.get_messages(entry.session_id) if row["role"] == "assistant"]
+    rows = [row for row in _messages(store._store.persistence, entry.session_id) if row["role"] == "assistant"]
     assert delivered is True
     assert adapter.sent[0][1] == {"thread_id": "discord-thread", "notify": True}
     assert adapter.image_batches == [{

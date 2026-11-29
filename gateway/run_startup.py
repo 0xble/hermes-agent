@@ -1444,7 +1444,10 @@ class GatewayStartupMixin(GatewayStartupHandoffMixin, GatewayStartupSecretsMixin
             if platform is Platform.TELEGRAM and zcs.defer_platform(self, platform, platform_config):
                 continue
             enabled_platform_count += 1
-            adapter = self._create_adapter(platform, platform_config)
+            # Creates and wires the adapter; a platform with none is flagged unavailable and, when it can
+            # heal on its own, queued for the reconnect watcher.
+            build_print = await asyncio.to_thread(self._primary_build_print, platform, platform_config)
+            adapter = await self._prepare_primary_adapter(platform, platform_config, build_print)
             if adapter:
                 _pending_connects.append((platform, platform_config, adapter))
         return False, enabled_platform_count, _multiplex_skipped_platforms, _pending_connects

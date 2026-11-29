@@ -358,7 +358,8 @@ async def test_proxy_silence_keeps_fallback_without_retry(harness, monkeypatch, 
 
     h = harness
     api = APIServerAdapter(PlatformConfig(enabled=True, extra={}))
-    monkeypatch.setattr(api, "_ensure_session_db", lambda: None)
+    monkeypatch.setattr(api, "_ensure_store", lambda: None)
+    monkeypatch.setattr(api, "_ensure_store_async", AsyncMock(return_value=None))
     remote_run = AsyncMock(return_value=({"final_response": marker, "completed": True}, {}))
     monkeypatch.setattr(api, "_run_agent", remote_run)
     app = web.Application()
@@ -521,7 +522,10 @@ async def test_retry_guidance_is_api_only_and_real_compaction_keeps_typed_ask(ha
     from agent.conversation_compression import compress_context
     from agent.synthetic_prompt import human_prompt_text
     from gateway.run_turn import _GATEWAY_SILENCE_RETRY_NOTE
-    from hermes_state import SessionDB
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_holder import raw_holder
+    from tests.fixtures.storage_read import conversation
+    from tests.fixtures.storage_seed import seed_session
 
     h = harness
     result = await _run(h, ["NO_REPLY", ANSWER])
@@ -547,12 +551,13 @@ async def test_retry_guidance_is_api_only_and_real_compaction_keeps_typed_ask(ha
     assert TYPED_TEXT in human_prompt_text(messages[idx]["content"], display_kind=messages[idx].get("display_kind"))
     assert not ContextCompressor._is_real_user_turn(
         next(row for row in messages if row.get("display_kind") == "internal_notification"))
-    with SessionDB(db_path=tmp_path / "silence-state.db") as db:
-        db.create_session("silence-test", source="telegram", model="test/model")
+    with open_persistence(profile_scope(home=tmp_path / "silence")) as db:
+        seed_session(db, "silence-test", "telegram", model="test/model")
         h.agent._session_db = db
+        h.agent.persistence = db
         # Use the real durability and in-place compaction transaction boundaries.
         h.agent._flush_messages_to_session_db(messages)
-        archived_before = db.get_messages_as_conversation("silence-test")
+        archived_before = conversation(db, "silence-test")
         assert TYPED_TEXT in str(archived_before)
         for ephemeral in (_GATEWAY_SILENCE_RETRY_NOTE, wire_cue):
             assert ephemeral not in str(archived_before)
@@ -578,11 +583,12 @@ async def test_retry_guidance_is_api_only_and_real_compaction_keeps_typed_ask(ha
         assert retained_idx >= 0
         assert TYPED_TEXT in str(compacted[retained_idx]["content"])
         assert _GATEWAY_SILENCE_RETRY_NOTE not in str(compacted)
-        archived_after = db.get_messages_as_conversation("silence-test")
+        archived_after = conversation(db, "silence-test")
         assert TYPED_TEXT in str(archived_after)
         assert _GATEWAY_SILENCE_RETRY_NOTE not in str(archived_after)
         # Sidecars, archived rows, and live messages must not hide the note either.
-        rows = db._conn.execute("SELECT content, api_content FROM messages").fetchall()
+        with raw_holder(db)._read_ctx() as conn:
+            rows = conn.execute("SELECT content, api_content FROM messages").fetchall()
         for ephemeral in (_GATEWAY_SILENCE_RETRY_NOTE, wire_cue):
             assert ephemeral not in str(compacted)
             assert ephemeral not in str(archived_after)

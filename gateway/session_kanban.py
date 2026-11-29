@@ -399,19 +399,18 @@ def record_worker_loss(policy, reason, *, pid=None, bound=False, restart=False):
         logging.getLogger(__name__).exception('kanban worker_lost record failed')
 
 
-def record_card_restart(db, session_id):
+def record_card_restart(store, session_id):
     """Boot recovery settled a card attempt this owner lost by restarting (its turn was still in
-    flight): mark the run so the dispatcher re-queues it without charging the card."""
+    flight): mark the run so the dispatcher re-queues it without charging the card. *store* is the
+    profile's storage interface handle."""
     try:
-        from hermes_state_local import local_receipt
         from gateway.session_policy import restore_policy
-        saved = local_receipt(db, session_id)
+        policy = store.bindings.receipt(session_id).policy
     except Exception:
         import logging
         logging.getLogger(__name__).exception('kanban restart record failed')
         return
-    if saved:
-        record_worker_loss(restore_policy(saved['policy']), 'owner restarted', restart=True)
+    record_worker_loss(restore_policy(dict(policy)), 'owner restarted', restart=True)
 
 
 def _bound_worker_matches(conn, context):

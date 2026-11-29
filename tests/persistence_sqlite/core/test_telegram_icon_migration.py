@@ -4,11 +4,16 @@ import sqlite3
 
 import pytest
 
-from hermes_state import SessionDB
+from persistence.sqlite.gateway._routes import apply_telegram_topic_migration
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_holder import raw_holder
 
 
 def _legacy_icons(conn):
+    # The store's schema creates the current icon tables at open; a legacy store has the old shapes instead.
     conn.executescript("""
+        DROP TABLE IF EXISTS telegram_topic_icon_state;
+        DROP TABLE IF EXISTS telegram_topic_icon_history;
         CREATE TABLE telegram_topic_icon_state (
             profile_name TEXT NOT NULL, chat_id TEXT NOT NULL, thread_id TEXT NOT NULL,
             custom_emoji_id TEXT, ownership TEXT NOT NULL, observed_at REAL NOT NULL,
@@ -44,8 +49,9 @@ def _topic_snapshot(conn):
     (False, sqlite3.SQLITE_CREATE_INDEX, "idx_telegram_dm_topic_bindings_user"),
 ])
 def test_topic_migration_failure_preserves_schema_rows_and_retries(tmp_path, legacy, action, target):
-    db = SessionDB(tmp_path / "state.db")
+    store = open_persistence(profile_scope(home=tmp_path))
     try:
+        db = raw_holder(store)
         if legacy:
             _legacy_icons(db._conn)
         before = _topic_snapshot(db._conn)
@@ -60,7 +66,7 @@ def test_topic_migration_failure_preserves_schema_rows_and_retries(tmp_path, leg
         db._conn.set_authorizer(deny_stage)
         try:
             with pytest.raises(sqlite3.DatabaseError, match="not authorized"):
-                db.apply_telegram_topic_migration()
+                apply_telegram_topic_migration(db)
         finally:
             db._conn.set_authorizer(None)
         assert _topic_snapshot(db._conn) == before
@@ -68,17 +74,18 @@ def test_topic_migration_failure_preserves_schema_rows_and_retries(tmp_path, leg
         assert transactions and all(transactions)
         assert not db._conn.in_transaction
 
-        db.apply_telegram_topic_migration()
-        db.apply_telegram_topic_migration()
+        apply_telegram_topic_migration(db)
+        apply_telegram_topic_migration(db)
         assert db.get_meta("telegram_dm_topic_schema_version") == "4"
         if legacy:
-            manual = db.get_telegram_topic_icon_state("chat", "1")
-            assert (manual["owner"], manual["custom_emoji_id"], manual["updated_at"]) == ("manual", "manual-icon", 1.0)
-            assert db.get_telegram_topic_icon_state("chat", "2", profile_name="other")["owner"] == "auto"
-            assert db.get_telegram_topic_icon_state("chat", "2") is None
-            assert db.get_telegram_topic_icon_state("chat", "3")["owner"] == "auto"
-        assert db.list_recent_telegram_topic_icons("chat") == []
-        db.record_telegram_topic_icon_history("chat", emoji="new")
-        assert db.list_recent_telegram_topic_icons("chat") == ["new"]
+            routing = store.routing
+            manual = routing.get_topic_icon_state(chat_id="chat", thread_id="1")
+            assert (manual.owner, manual.custom_emoji_id, manual.updated_at) == ("manual", "manual-icon", 1.0)
+            assert routing.get_topic_icon_state(chat_id="chat", thread_id="2", profile_name="other").owner == "auto"
+            assert routing.get_topic_icon_state(chat_id="chat", thread_id="2") is None
+            assert routing.get_topic_icon_state(chat_id="chat", thread_id="3").owner == "auto"
+        assert list(store.routing.recent_topic_icons(chat_id="chat")) == []
+        store.routing.record_topic_icon_history(chat_id="chat", emoji="new")
+        assert list(store.routing.recent_topic_icons(chat_id="chat")) == ["new"]
     finally:
-        db.close()
+        store.close()

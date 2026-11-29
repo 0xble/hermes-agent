@@ -59,7 +59,7 @@ async def _deliver(adapter, event):
 
 def _rows(authority, session_id):
     from gateway.session_authority import admission_row
-    return list_session_admissions(authority.db, session_id=session_id, pending_only=False)
+    return [admission_row(row) for row in authority.persistence.admissions.list(session_id=session_id, pending_only=False)]
 
 
 @pytest.mark.asyncio

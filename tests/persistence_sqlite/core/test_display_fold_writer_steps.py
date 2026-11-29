@@ -4,11 +4,24 @@ The whole-index path already batches SQLite results. Repair/backfill and no-plan
 paths must do so too, while producing the same fold and keeping payload pages small.
 """
 
-from contextlib import closing
-
 import pytest
 
-from hermes_state import SessionDB
+from persistence.sqlite.conversation._store.messages import (
+    _insert_message_rows,
+    _reconcile_display_orders,
+    append_messages_batch,
+    archive_and_compact,
+    get_messages_as_conversation,
+)
+from persistence.sqlite.conversation._store.sessions import create_session
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_holder import raw_holder
+
+
+def _open(home):
+    """A writable store in its own profile folder *home*."""
+    home.mkdir(parents=True, exist_ok=True)
+    return open_persistence(profile_scope(home=home))
 
 
 class _Cursor:
@@ -49,9 +62,10 @@ class _Connection:
 
 @pytest.mark.parametrize("planned", [False, True])
 def test_writer_backlog_uses_bounded_steps_and_matches_full_fold(tmp_path, planned):
-    with closing(SessionDB(tmp_path / "fold.sqlite")) as db:
-        db.create_session("s", source="test")
-        db.append_messages_batch("s", [
+    with _open(tmp_path / "fold") as store:
+        db = raw_holder(store)
+        create_session(db, "s", source="test")
+        append_messages_batch(db, "s", [
             {"role": "assistant", "content": f"group {i % 30}", "timestamp": 1.7e9 + i % 30}
             for i in range(601)])
         # An old writer or payload invalidation can leave a large NULL backlog.
@@ -65,14 +79,14 @@ def test_writer_backlog_uses_bounded_steps_and_matches_full_fold(tmp_path, plann
         try:
             selection = db._begin_display_fold(db._conn, plan)
             counting = _Connection(db._conn)
-            db._reconcile_display_orders(counting, "s", selection)
+            _reconcile_display_orders(db, counting, "s", selection)
             result = rows()
             steps = counting.steps
             assert sum(counting.update_pages) == 601
             assert max(counting.update_pages) <= 200
             # Full payload recomputation is the correctness oracle, not cached identities.
             db._conn.execute("UPDATE messages SET display_identity=NULL, display_order=NULL")
-            db._reconcile_display_orders(db._conn, "s")
+            _reconcile_display_orders(db, db._conn, "s")
             assert rows() == result
             assert all(identity is not None and order <= row_id for row_id, identity, order in result)
             # Page-level SQLite round trips, independent of individual cursor rows.
@@ -84,9 +98,10 @@ def test_writer_backlog_uses_bounded_steps_and_matches_full_fold(tmp_path, plann
 def test_new_rows_keep_inserted_display_identity_without_writer_decode(tmp_path, monkeypatch):
     import hermes_state_display_fold as folding
 
-    with closing(SessionDB(tmp_path / "new-row.sqlite")) as db:
-        db.create_session("s", source="test")
-        db.append_messages_batch("s", [
+    with _open(tmp_path / "new-row") as store:
+        db = raw_holder(store)
+        create_session(db, "s", source="test")
+        append_messages_batch(db, "s", [
             {"role": "assistant", "content": f"old {i}", "timestamp": 1.7e9 + i}
             for i in range(8)])
         plan = db._display_fold_plan("s")
@@ -102,10 +117,10 @@ def test_new_rows_keep_inserted_display_identity_without_writer_decode(tmp_path,
         db._conn.execute("BEGIN IMMEDIATE")
         try:
             selection = db._begin_display_fold(db._conn, plan)
-            db._insert_message_rows(db._conn, "s", [
+            _insert_message_rows(db, db._conn, "s", [
                 {"role": "assistant", "content": "new", "timestamp": 1.8e9}])
             new_id = db._conn.execute("SELECT MAX(id) FROM messages WHERE session_id = 's'").fetchone()[0]
-            db._reconcile_display_orders(db._conn, "s", selection)
+            _reconcile_display_orders(db, db._conn, "s", selection)
             assert new_id not in decoded
             row = db._conn.execute(
                 "SELECT display_identity, display_order FROM messages WHERE id = ?", (new_id,)).fetchone()
@@ -118,13 +133,14 @@ def test_new_rows_keep_inserted_display_identity_without_writer_decode(tmp_path,
 def test_archive_payload_repair_pages_stay_bounded(tmp_path, monkeypatch, named):
     import hermes_state_display_fold as folding
 
-    with closing(SessionDB(tmp_path / "archive.sqlite")) as db:
-        db.create_session("s", source="test")
-        db.append_messages_batch("s", [
+    with _open(tmp_path / "archive") as store:
+        db = raw_holder(store)
+        create_session(db, "s", source="test")
+        append_messages_batch(db, "s", [
             {"role": "assistant", "content": f"message {i}", "timestamp": 1.7e9 + i}
             for i in range(421)])
         db._write_sql("UPDATE messages SET active=0, compacted=1 WHERE id <= 401")
-        live = db.get_messages_as_conversation("s", include_row_ids=True)
+        live = get_messages_as_conversation(db, "s", include_row_ids=True)
         db._write_sql("UPDATE messages SET display_identity=NULL, display_order=NULL WHERE session_id='s'")
         original = folding.fold_rows
         pages = []
@@ -136,7 +152,7 @@ def test_archive_payload_repair_pages_stay_bounded(tmp_path, monkeypatch, named)
             return result
 
         monkeypatch.setattr(folding, "fold_rows", bounded)
-        count = db.archive_and_compact("s", [
+        count = archive_and_compact(db, "s", [
             {"role": "assistant", "content": "summary", "timestamp": 1.8e9, "_compressed_summary": True},
             *live[-2:]], watermark=421, tail_count=2,
             covered_ids=[row["_row_id"] for row in live] if named else None)
@@ -144,7 +160,7 @@ def test_archive_payload_repair_pages_stay_bounded(tmp_path, monkeypatch, named)
         assert pages and max(pages) == 200
         result = [tuple(r) for r in db._conn.execute(
             "SELECT id, display_identity, display_order FROM messages ORDER BY id")]
-        db._execute_write(lambda conn: db._reconcile_display_orders(conn, "s"))
+        db._execute_write(lambda conn: _reconcile_display_orders(db, conn, "s"))
         assert [tuple(r) for r in db._conn.execute(
             "SELECT id, display_identity, display_order FROM messages ORDER BY id")] == result
 
@@ -153,9 +169,10 @@ def test_payload_budget_makes_progress_with_oversized_and_sparse_rows(tmp_path):
     from hermes_state_display_fold import _payload_page, _stale_payload_rows, _PAYLOAD_PAGE_BYTES
 
     contents = ["small", "\x00" * 1_200_000, "b" * 400_000, "c" * 400_000, "d" * 400_000]
-    with closing(SessionDB(tmp_path / "payload.sqlite")) as db:
-        db.create_session("s", source="test")
-        db.append_messages_batch("s", [
+    with _open(tmp_path / "payload") as store:
+        db = raw_holder(store)
+        create_session(db, "s", source="test")
+        append_messages_batch(db, "s", [
             {"role": "assistant", "content": content, "timestamp": 1.7e9 + i}
             for i, content in enumerate(contents)])
         conn = db._conn

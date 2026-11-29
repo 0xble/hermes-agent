@@ -11,27 +11,30 @@ from gateway import telegram_retire as retire
 from gateway import telegram_retire_work as work
 from gateway.config import GatewayConfig, Platform
 from gateway.session import SessionSource, SessionStore
-from hermes_state import AsyncSessionDB, SessionDB
+from persistence.conversation.messages import NewMessage
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_holder import raw_holder
+from tests.fixtures.storage_seed import seed_session
 
 
 @pytest.fixture
 def runtime(tmp_path, monkeypatch, request):
     thread_id = getattr(request, "param", "17")
-    db = SessionDB(tmp_path / "state.db")
+    db = open_persistence(profile_scope(home=tmp_path))
     store = SessionStore(tmp_path / "sessions", GatewayConfig())
     store._db = db
     source = SessionSource(platform=Platform.TELEGRAM, chat_id="101", thread_id=thread_id, chat_type="dm", user_id="101")
     entry = store.get_or_create_session(source)
-    db.bind_telegram_topic(chat_id="101", thread_id=thread_id, user_id="101",
+    db.routing.bind_topic(chat_id="101", thread_id=thread_id, user_id="101",
                            session_key=entry.session_key, session_id=entry.session_id)
-    db.append_message(entry.session_id, "user", "Keep this transcript.")
+    db.messages.append(entry.session_id, NewMessage.from_live({"role": "user", "content": "Keep this transcript."}))
     bot = SimpleNamespace(get_me=AsyncMock(return_value=SimpleNamespace(username="bot")),
                           send_message=AsyncMock(), delete_forum_topic=AsyncMock())
     adapter = SimpleNamespace(_bot=bot, send=AsyncMock(), _dm_topics={"101:Retired": "17"})
     async def admit(event):
         event._gateway_accepted = True
     adapter.handle_message = AsyncMock(side_effect=admit)
-    runner = SimpleNamespace(_session_db=AsyncSessionDB(db), session_store=store,
+    runner = SimpleNamespace(persistence=db, _session_db=db, session_store=store,
                              _session_key_for_source=store._generate_session_key,
                              _delivery_adapter_for=lambda _: adapter,
                              _is_session_running=lambda _: False,
@@ -60,25 +63,25 @@ def runtime(tmp_path, monkeypatch, request):
 async def test_restart_finalizes_absent_topic_with_partial_bindings(runtime, partial):
     r = runtime
     if partial != "bound":
-        r.db.delete_telegram_topic_binding(chat_id="101", thread_id="17")
+        r.db.routing.delete_topic_binding(chat_id="101", thread_id="17")
     if partial == "route_removed":
         assert r.runner.session_store.unbind_session(r.entry.session_key, r.entry.session_id)
     await retire.save(r.runner, r.source, r.state)
-    before = r.db.get_messages(r.entry.session_id)
+    before = r.db.messages.read_transcript(r.entry.session_id)
     await retire.resume_all(r.runner)
     state = await retire.load(r.runner, r.source)
     assert state is not None and state["phase"] == "done"
-    assert r.db.get_telegram_topic_binding(chat_id="101", thread_id="17") is None
+    assert r.db.routing.get_topic_binding(chat_id="101", thread_id="17") is None
     assert r.runner.session_store.peek_session_id(r.entry.session_key) is None
-    assert not r.db._read_all("SELECT * FROM gateway_routing WHERE session_key = ?", (r.entry.session_key,))
-    assert r.db.get_session(r.entry.session_id)["session_key"] is None
-    assert r.db.get_messages(r.entry.session_id) == before
+    assert not raw_holder(r.db)._read_all("SELECT * FROM gateway_routing WHERE session_key = ?", (r.entry.session_key,))
+    assert r.db.sessions.get(r.entry.session_id).session_key is None
+    assert r.db.messages.read_transcript(r.entry.session_id) == before
     r.bot.send_message.assert_not_awaited()
     r.bot.delete_forum_topic.assert_not_awaited()
     r.adapter.send.assert_not_awaited()
     await retire.resume_all(r.runner)
     assert await retire.load(r.runner, r.source) == state
-    assert r.db.get_messages(r.entry.session_id) == before
+    assert r.db.messages.read_transcript(r.entry.session_id) == before
 
 
 @pytest.mark.asyncio
@@ -97,9 +100,9 @@ async def test_absent_recovery_preserves_ambiguous_or_unsettled_topics(runtime, 
         from hermes_cli import loops
         monkeypatch.setattr(loops, "_get_session_db", lambda: r.db)
         source_loop = {"status": "active", "prompt": "Continue source work"}
-        r.db.set_meta(f"loop:{r.entry.session_id}", json.dumps(source_loop))
-        r.db.create_session("next", source="telegram")
-        r.db.set_meta("loop:next", json.dumps({"status": "active", "prompt": "Independent successor work"}))
+        r.db.state_meta.set(f"loop:{r.entry.session_id}", json.dumps(source_loop))
+        seed_session(r.db, "next", "telegram")
+        r.db.state_meta.set("loop:next", json.dumps({"status": "active", "prompt": "Independent successor work"}))
         r.state["handoffs"] = {"loop": {"receipt_id": "accepted", "item": {"id": "loop", "kind": "loop", "record": source_loop},
                                         "destination": {"session_id": "next", "thread_id": "18"}}}
     elif block == "rebound":
@@ -110,18 +113,18 @@ async def test_absent_recovery_preserves_ambiguous_or_unsettled_topics(runtime, 
         # The delivered handoff task carries the loop to its busy destination, whose own loop is
         # never overwritten, so the absent topic now finalizes.
         assert (await retire.load(r.runner, r.source))["phase"] == "done"
-        assert json.loads(r.db.get_meta("loop:next"))["prompt"] == "Independent successor work"
-        assert json.loads(r.db.get_meta(f"loop:{r.entry.session_id}"))["status"] == "cleared"
+        assert json.loads(r.db.state_meta.get("loop:next"))["prompt"] == "Independent successor work"
+        assert json.loads(r.db.state_meta.get(f"loop:{r.entry.session_id}"))["status"] == "cleared"
         return
     assert (await retire.load(r.runner, r.source))["phase"] == "failed"
-    assert r.db.get_telegram_topic_binding(chat_id="101", thread_id="17") is not None
-    assert r.db.get_session(r.entry.session_id)["session_key"] == r.entry.session_key
+    assert r.db.routing.get_topic_binding(chat_id="101", thread_id="17") is not None
+    assert r.db.sessions.get(r.entry.session_id).session_key == r.entry.session_key
     r.bot.send_message.assert_not_awaited()
     r.bot.delete_forum_topic.assert_not_awaited()
     r.adapter.send.assert_not_awaited()
     if block == "active_successor":
-        assert json.loads(r.db.get_meta("loop:next"))["prompt"] == "Independent successor work"
-        assert json.loads(r.db.get_meta(f"loop:{r.entry.session_id}"))["status"] == "active"
+        assert json.loads(r.db.state_meta.get("loop:next"))["prompt"] == "Independent successor work"
+        assert json.loads(r.db.state_meta.get(f"loop:{r.entry.session_id}"))["status"] == "active"
 
 @pytest.mark.asyncio
 async def test_absent_merge_waits_for_existing_receipt_without_replaying_send(runtime, monkeypatch):
@@ -144,13 +147,13 @@ async def test_absent_merge_waits_for_existing_receipt_without_replaying_send(ru
     await retire.save(r.runner, r.source, r.state)
     await retire.resume_all(r.runner)
     assert (await retire.load(r.runner, r.source))["phase"] == "failed"
-    assert r.db.get_telegram_topic_binding(chat_id="101", thread_id="17") is not None
+    assert r.db.routing.get_topic_binding(chat_id="101", thread_id="17") is not None
     delivered = True
     await retire.resume_all(r.runner)
     final = await retire.load(r.runner, r.source)
     assert final is not None and final["phase"] == "done"
     assert final["handoffs"][item["id"]]["moved"] is True
-    assert r.db.get_session(r.entry.session_id)["session_key"] is None
+    assert r.db.sessions.get(r.entry.session_id).session_key is None
     assert [call.args[4] for call in command.await_args_list if call.args[2] == "relay"] == ["status", "status"]
     r.adapter.send.assert_not_awaited()
     r.bot.delete_forum_topic.assert_not_awaited()
@@ -184,7 +187,7 @@ async def test_waiting_absent_topic_finalizes_without_closing(runtime, monkeypat
     prepare = AsyncMock(return_value=False)
     monkeypatch.setattr(work, "prepare", prepare)
     await retire.save(r.runner, r.source, r.state)
-    before = r.db.get_messages(r.entry.session_id)
+    before = r.db.messages.read_transcript(r.entry.session_id)
 
     await retire.advance(r.runner, r.source)
 
@@ -197,10 +200,10 @@ async def test_waiting_absent_topic_finalizes_without_closing(runtime, monkeypat
     assert final["disposition"]["thread_id"] == r.source.thread_id
     assert final["disposition"]["observed_at"] > 0
     assert not final.get("closing_attempt") and not final.get("closing_receipt")
-    assert r.db.get_telegram_topic_binding(chat_id="101", thread_id="17") is None
+    assert r.db.routing.get_topic_binding(chat_id="101", thread_id="17") is None
     assert r.runner.session_store.peek_session_id(r.entry.session_key) is None
-    assert r.db.get_session(r.entry.session_id)["session_key"] is None
-    assert r.db.get_messages(r.entry.session_id) == before
+    assert r.db.sessions.get(r.entry.session_id).session_key is None
+    assert r.db.messages.read_transcript(r.entry.session_id) == before
     prepare.assert_not_awaited()
     r.adapter.send.assert_not_awaited()
     r.bot.send_message.assert_not_awaited()
@@ -211,7 +214,7 @@ async def test_waiting_absent_topic_finalizes_without_closing(runtime, monkeypat
 async def test_pool_exhaustion_defers_cancelled_goal_before_absent_finalization(runtime, monkeypatch, caplog):
     r = runtime
     r.state["phase"] = "pending"
-    r.db.set_meta(f"goal:{r.entry.session_id}", json.dumps({"status": "cancelled", "goal": "Cancelled goal"}))
+    r.db.state_meta.set(f"goal:{r.entry.session_id}", json.dumps({"status": "cancelled", "goal": "Cancelled goal"}))
     monkeypatch.setattr(work, "locate_command", lambda _: SimpleNamespace(command=("tasks",)))
     failed = False
 
@@ -234,16 +237,16 @@ async def test_pool_exhaustion_defers_cancelled_goal_before_absent_finalization(
     assert pending["phase"] == "pending" and pending["transient_retries"] == 1
     assert retries == [30]
     assert "transient error" in caplog.text
-    assert r.db.get_telegram_topic_binding(chat_id="101", thread_id="17") is not None
+    assert r.db.routing.get_topic_binding(chat_id="101", thread_id="17") is not None
     assert r.runner.session_store.peek_session_id(r.entry.session_key) == r.entry.session_id
 
     await retire.advance(r.runner, r.source)
     final = await retire.load(r.runner, r.source)
     assert final["phase"] == "done"
     assert failed
-    assert r.db.get_telegram_topic_binding(chat_id="101", thread_id="17") is None
+    assert r.db.routing.get_topic_binding(chat_id="101", thread_id="17") is None
     assert r.runner.session_store.peek_session_id(r.entry.session_key) is None
-    assert json.loads(r.db.get_meta(f"goal:{r.entry.session_id}"))["status"] == "cancelled"
+    assert json.loads(r.db.state_meta.get(f"goal:{r.entry.session_id}"))["status"] == "cancelled"
 
     await retire.advance(r.runner, r.source)
     assert await retire.load(r.runner, r.source) == final
@@ -286,9 +289,9 @@ async def test_real_inventory_cancels_active_control_on_topic_retirement(runtime
     else:
         from hermes_cli import loops
         loops.save_loop(r.entry.session_id, loops.LoopState(prompt="Retire this loop", status="active"))
-    r.db.create_session("unrelated", source="telegram")
+    seed_session(r.db, "unrelated", "telegram")
     unrelated = {"goal": "Keep working elsewhere", "status": "active"}
-    r.db.set_meta("goal:unrelated", json.dumps(unrelated))
+    r.db.state_meta.set("goal:unrelated", json.dumps(unrelated))
     await retire.save(r.runner, r.source, r.state)
 
     with caplog.at_level("INFO", logger=work.__name__):
@@ -298,7 +301,7 @@ async def test_real_inventory_cancels_active_control_on_topic_retirement(runtime
             assert prepared is not None
             assert prepared["phase"] == "waiting"
             assert [item["id"] for item in prepared["preparation"]["items"]] == [kind]
-            assert json.loads(r.db.get_meta(f"{kind}:{r.entry.session_id}"))["status"] == "active"
+            assert json.loads(r.db.state_meta.get(f"{kind}:{r.entry.session_id}"))["status"] == "active"
             assert not cleared
             event = r.adapter.handle_message.await_args.args[0]
             assert kind in event.text and "Choosing delete clears unowned source goals and loops" in event.text
@@ -314,14 +317,14 @@ async def test_real_inventory_cancels_active_control_on_topic_retirement(runtime
     if present:
         assert final["closing_receipt"]["message_id"] == "19"
         r.bot.delete_forum_topic.assert_awaited_once()
-    record = json.loads(r.db.get_meta(f"{kind}:{r.entry.session_id}"))
+    record = json.loads(r.db.state_meta.get(f"{kind}:{r.entry.session_id}"))
     assert record["status"] == "cleared"
     assert len(cleared) == 1
     cancellation, = final["cancelled_controls"].values()
     assert cancellation["kind"] == kind and cancellation["action"] == "clear"
     assert f"{kind}:{cancellation['control_id']}" in final["cancelled_controls"]
     assert f"cleared {kind}" in caplog.text
-    assert json.loads(r.db.get_meta("goal:unrelated")) == unrelated
+    assert json.loads(r.db.state_meta.get("goal:unrelated")) == unrelated
     assert await work.inventory(r.runner, r.source, final) == []
 
 
@@ -333,14 +336,14 @@ async def test_preparation_owner_choice_preserves_active_control_without_cancell
     manager = goals.GoalManager if kind == "goal" else loops.LoopManager
     monkeypatch.setattr(manager, "clear", lambda _: pytest.fail("Owner choice must transfer, not cancel"))
     record = {"status": "active", "goal" if kind == "goal" else "prompt": "Keep the standing commitment"}
-    r.db.set_meta(f"{kind}:{r.entry.session_id}", json.dumps(record))
+    r.db.state_meta.set(f"{kind}:{r.entry.session_id}", json.dumps(record))
     r.state.update(phase="pending", reason="The topic is finished.")
     await retire.save(r.runner, r.source, r.state)
     assert not await work.prepare(r.runner, r.source, r.state)
     assert [item["id"] for item in r.state["preparation"]["items"]] == [kind]
-    assert json.loads(r.db.get_meta(f"{kind}:{r.entry.session_id}")) == record
+    assert json.loads(r.db.state_meta.get(f"{kind}:{r.entry.session_id}")) == record
 
-    r.db.create_session("next", source="telegram")
+    seed_session(r.db, "next", "telegram")
     dest = {"session_id": "next", "session_key": "next-key", "thread_id": "18", "title": "Service Operations"}
     monkeypatch.setattr(work, "destination", AsyncMock(return_value=dest))
     monkeypatch.setattr(work, "receipt", AsyncMock(return_value={"receipt_id": "accepted"}))
@@ -348,7 +351,7 @@ async def test_preparation_owner_choice_preserves_active_control_without_cancell
     decided = await retire.load(r.runner, r.source)
     assert decided is not None
     assert await work.prepare(r.runner, r.source, decided)
-    successor = json.loads(r.db.get_meta(f"{kind}:next"))
+    successor = json.loads(r.db.state_meta.get(f"{kind}:next"))
     assert successor["status"] == "active"
     assert successor["goal" if kind == "goal" else "prompt"] == "Keep the standing commitment"
     assert decided["handoffs"][kind]["moved"]
@@ -361,7 +364,7 @@ async def test_preparation_owner_choice_preserves_active_control_without_cancell
 async def test_absent_finalization_fences_before_clearing_real_control(runtime, monkeypatch, kind, fence):
     r = runtime
     record = {"status": "active", "goal" if kind == "goal" else "prompt": "Must survive a declined pass"}
-    r.db.set_meta(f"{kind}:{r.entry.session_id}", json.dumps(record))
+    r.db.state_meta.set(f"{kind}:{r.entry.session_id}", json.dumps(record))
     r.state.update(phase="pending", reason="Topic deletion selected.")
     await retire.save(r.runner, r.source, r.state)
 
@@ -378,10 +381,10 @@ async def test_absent_finalization_fences_before_clearing_real_control(runtime, 
 
     monkeypatch.setattr(work, "cli", AsyncMock(side_effect=probe))
     assert await retire._finalize_absent(r.runner, r.source, r.state, r.bot)
-    assert json.loads(r.db.get_meta(f"{kind}:{r.entry.session_id}")) == record
+    assert json.loads(r.db.state_meta.get(f"{kind}:{r.entry.session_id}")) == record
     final = await retire.load(r.runner, r.source)
     assert final is not None and not final.get("cancelled_controls")
-    assert r.db.get_telegram_topic_binding(chat_id="101", thread_id="17") is not None
+    assert r.db.routing.get_topic_binding(chat_id="101", thread_id="17") is not None
     r.bot.delete_forum_topic.assert_not_awaited()
     r.adapter.send.assert_not_awaited()
 
@@ -399,7 +402,7 @@ async def test_control_replacement_preserves_each_cancellation_receipt(runtime, 
             goals.save_goal(r.entry.session_id, goals.GoalState(goal=title))
         else:
             loops.save_loop(r.entry.session_id, loops.LoopState(prompt=title))
-        before = r.db.get_meta(f"{kind}:{r.entry.session_id}")
+        before = r.db.state_meta.get(f"{kind}:{r.entry.session_id}")
         control_id = json.loads(before)["mutation_id"]
         items = await work.inventory(r.runner, r.source, r.state)
         assert not await work.reconcile_controls(r.runner, r.source, r.state, items, confirmed_absent=True)
@@ -421,16 +424,16 @@ async def test_new_control_blocks_all_clears_in_the_same_transaction(runtime, mo
         monkeypatch.setattr(manager, "clear", lambda _: pytest.fail("All blockers must be checked before clearing"))
     kind = "loop" if new_kind == "goal" else "goal"
     record = {"status": "active", "goal" if kind == "goal" else "prompt": "Original control"}
-    r.db.set_meta(f"{kind}:{r.entry.session_id}", json.dumps(record))
+    r.db.state_meta.set(f"{kind}:{r.entry.session_id}", json.dumps(record))
     r.state.update(phase="pending", reason="Topic deletion selected.")
     await retire.save(r.runner, r.source, r.state)
     items = await work.inventory(r.runner, r.source, r.state)
     new_record = {"status": "active", "goal" if new_kind == "goal" else "prompt": "New undecided control"}
-    r.db.set_meta(f"{new_kind}:{r.entry.session_id}", json.dumps(new_record))
+    r.db.state_meta.set(f"{new_kind}:{r.entry.session_id}", json.dumps(new_record))
     with pytest.raises(work.WorkInProgress, match="new source control"):
         await work.reconcile_controls(r.runner, r.source, r.state, items, confirmed_absent=True)
-    assert json.loads(r.db.get_meta(f"{kind}:{r.entry.session_id}")) == record
-    assert json.loads(r.db.get_meta(f"{new_kind}:{r.entry.session_id}")) == new_record
+    assert json.loads(r.db.state_meta.get(f"{kind}:{r.entry.session_id}")) == record
+    assert json.loads(r.db.state_meta.get(f"{new_kind}:{r.entry.session_id}")) == new_record
     stored = await retire.load(r.runner, r.source)
     assert stored is not None and not stored.get("cancelled_controls")
 
@@ -438,7 +441,7 @@ async def test_new_control_blocks_all_clears_in_the_same_transaction(runtime, mo
 @pytest.mark.asyncio
 async def test_real_inventory_treats_cancelled_goal_as_terminal(runtime):
     r = runtime
-    r.db.set_meta(f"goal:{r.entry.session_id}", json.dumps({"status": "cancelled", "goal": "Already stopped"}))
+    r.db.state_meta.set(f"goal:{r.entry.session_id}", json.dumps({"status": "cancelled", "goal": "Already stopped"}))
     assert await work.inventory(r.runner, r.source, r.state) == []
 
 
@@ -448,7 +451,7 @@ async def test_real_inventory_treats_cancelled_goal_as_terminal(runtime):
 async def test_real_inbox_blocks_control_clear_until_work_settles(runtime, monkeypatch, kind, path):
     r = runtime
     record = {"status": "active", "goal" if kind == "goal" else "prompt": "Keep working until safe to retire"}
-    r.db.set_meta(f"{kind}:{r.entry.session_id}", json.dumps(record))
+    r.db.state_meta.set(f"{kind}:{r.entry.session_id}", json.dumps(record))
     r.state.update(phase="pending", reason="Topic deletion selected.", prepared_controls={kind: record})
     await retire.save(r.runner, r.source, r.state)
     monkeypatch.setattr(work, "locate_command", lambda _: SimpleNamespace(command=("tasks",)))
@@ -472,8 +475,8 @@ async def test_real_inbox_blocks_control_clear_until_work_settles(runtime, monke
             await work.prepare(r.runner, r.source, r.state)
     pending = await retire.load(r.runner, r.source)
     assert pending is not None and pending["phase"] == "pending" and not pending.get("cancelled_controls")
-    assert json.loads(r.db.get_meta(f"{kind}:{r.entry.session_id}")) == record
-    assert r.db.get_telegram_topic_binding(chat_id="101", thread_id="17") is not None
+    assert json.loads(r.db.state_meta.get(f"{kind}:{r.entry.session_id}")) == record
+    assert r.db.routing.get_topic_binding(chat_id="101", thread_id="17") is not None
     assert r.runner.session_store.peek_session_id(r.entry.session_key) == r.entry.session_id
     r.adapter.send.assert_not_awaited()
     r.bot.delete_forum_topic.assert_not_awaited()
@@ -484,8 +487,8 @@ async def test_real_inbox_blocks_control_clear_until_work_settles(runtime, monke
     await retire.advance(r.runner, r.source)
     final = await retire.load(r.runner, r.source)
     assert final is not None and final["phase"] == "done" and final["cancelled_controls"]
-    assert json.loads(r.db.get_meta(f"{kind}:{r.entry.session_id}"))["status"] == "cleared"
-    assert r.db.get_telegram_topic_binding(chat_id="101", thread_id="17") is None
+    assert json.loads(r.db.state_meta.get(f"{kind}:{r.entry.session_id}"))["status"] == "cleared"
+    assert r.db.routing.get_topic_binding(chat_id="101", thread_id="17") is None
     assert r.runner.session_store.peek_session_id(r.entry.session_key) is None
 
 
@@ -502,7 +505,7 @@ async def test_real_inventory_keeps_running_process_as_blocking_work(runtime, mo
     await retire.save(r.runner, r.source, r.state)
     await retire.advance(r.runner, r.source)
     assert (await retire.load(r.runner, r.source))["phase"] != "done"
-    assert r.db.get_telegram_topic_binding(chat_id="101", thread_id="17") is not None
+    assert r.db.routing.get_topic_binding(chat_id="101", thread_id="17") is not None
     r.bot.delete_forum_topic.assert_not_awaited()
 
 
@@ -522,7 +525,7 @@ async def test_real_definition_change_rewakes_preparation_without_title_change(r
 
     async def prepare():
         if kind != "cron":
-            r.db.set_meta(f"{kind}:{r.entry.session_id}", json.dumps(record))
+            r.db.state_meta.set(f"{kind}:{r.entry.session_id}", json.dumps(record))
         state = await retire.load(r.runner, r.source)
         assert not await work.prepare(r.runner, r.source, state)
         return await retire.load(r.runner, r.source)
@@ -562,8 +565,8 @@ async def test_real_inventory_claim_blocks_cancellation_and_finalization(runtime
         await work.inventory(r.runner, r.source, r.state)
     await retire.advance(r.runner, r.source)
     assert (await retire.load(r.runner, r.source))["phase"] == "pending"
-    assert json.loads(r.db.get_meta(f"goal:{r.entry.session_id}"))["status"] == "active"
-    assert r.db.get_telegram_topic_binding(chat_id="101", thread_id="17") is not None
+    assert json.loads(r.db.state_meta.get(f"goal:{r.entry.session_id}"))["status"] == "active"
+    assert r.db.routing.get_topic_binding(chat_id="101", thread_id="17") is not None
 
 
 @pytest.mark.asyncio
@@ -577,7 +580,7 @@ async def test_control_cancellation_does_not_discard_inflight_loop_tick(runtime)
     items = await work.inventory(r.runner, r.source, r.state)
     with pytest.raises(work.WorkInProgress):
         await work.reconcile_controls(r.runner, r.source, r.state, items, confirmed_absent=True)
-    record = json.loads(r.db.get_meta(f"loop:{r.entry.session_id}"))
+    record = json.loads(r.db.state_meta.get(f"loop:{r.entry.session_id}"))
     assert record["status"] == "active" and record["awaiting_response"]
     assert "cancelled_controls" not in (await retire.load(r.runner, r.source))
 
@@ -600,7 +603,7 @@ async def test_waiting_absent_topic_keeps_unsettled_work(runtime, monkeypatch, b
     await retire.advance(r.runner, r.source)
 
     assert await retire.load(r.runner, r.source) == r.state
-    assert r.db.get_telegram_topic_binding(chat_id="101", thread_id="17") is not None
+    assert r.db.routing.get_topic_binding(chat_id="101", thread_id="17") is not None
     assert r.runner.session_store.peek_session_id(r.entry.session_key) == r.entry.session_id
     prepare.assert_not_awaited()
     r.adapter.send.assert_not_awaited()
@@ -650,12 +653,12 @@ async def test_waiting_closing_evidence_skips_passive_finalization(runtime, monk
 
 def test_partial_unbind_refuses_rebound_persistent_route(runtime):
     r = runtime
-    r.db.create_session("new-owner", source="telegram")
-    r.db.save_gateway_routing_entry(r.entry.session_key, json.dumps({"session_id": "new-owner"}), scope="other-scope")
-    assert not r.db.unbind_gateway_session_peer(r.entry.session_key, r.entry.session_id)
-    assert r.db.get_session(r.entry.session_id)["session_key"] == r.entry.session_key
-    assert r.db.load_gateway_routing_entry(r.entry.session_key, scope="other-scope") is not None
-    assert r.db.get_messages(r.entry.session_id)
+    seed_session(r.db, "new-owner", "telegram")
+    r.db.routing.upsert_routing_entry(r.entry.session_key, json.dumps({"session_id": "new-owner"}), routing_scope="other-scope")
+    assert not r.db.routing.unbind_session_peer(r.entry.session_key, r.entry.session_id)
+    assert r.db.sessions.get(r.entry.session_id).session_key == r.entry.session_key
+    assert r.db.routing.load_routing_entries(routing_scope="other-scope").get(r.entry.session_key) is not None
+    assert r.db.messages.read_transcript(r.entry.session_id)
 
 
 @pytest.mark.asyncio

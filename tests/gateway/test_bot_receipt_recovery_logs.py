@@ -7,8 +7,8 @@ again). A pending receipt whose session row is gone with no deletion marker is s
 import asyncio
 from types import SimpleNamespace
 
-from hermes_state import SessionDB
-from tests.fakes.runtime_owner import begin_runtime_epoch
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_seed import seed_session
 from tools.bot_live_delivery import _locked, _read, _write
 
 

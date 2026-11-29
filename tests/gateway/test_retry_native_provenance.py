@@ -114,7 +114,7 @@ async def test_retry_redispatch_admits_natively_under_session_authority(
         assert seen[0][2] is True, 'capture_provenance returned None inside rebind'
     finally:
         for authority in list(getattr(runner, 'session_authorities', []) or []):
-            authority.db.close()
+            close_stores_under(authority.persistence.scope.profile_dir)
         for _, home in homes:
             process_ownership.release(home)
 
@@ -152,7 +152,7 @@ async def test_authenticated_callback_rebinds_dead_transport_reference(
         assert runner._transport_owner(source) == (adapter, None)
     finally:
         for authority in list(getattr(runner, 'session_authorities', []) or []):
-            authority.db.close()
+            close_stores_under(authority.persistence.scope.profile_dir)
         for _, home in homes:
             process_ownership.release(home)
 
@@ -193,7 +193,7 @@ async def test_legacy_primary_native_source_restores_after_default_profile_repai
         assert runner._adapter_for_source(restored) is adapter
     finally:
         for authority in list(getattr(runner, 'session_authorities', []) or []):
-            authority.db.close()
+            close_stores_under(authority.persistence.scope.profile_dir)
         for _, home in homes:
             process_ownership.release(home)
 
@@ -218,11 +218,11 @@ async def test_authenticated_callback_rejects_missing_transport_reference(
         event = MessageEvent(text='probe', source=source, message_id='probe-msg')
 
         with native_callback(runner, event, root, None):
-            with pytest.raises(RuntimeStoreError, match='not_found'):
+            with pytest.raises(AuthorityRefusal, match='not_found'):
                 capture_provenance(runner, event)
     finally:
         for authority in list(getattr(runner, 'session_authorities', []) or []):
-            authority.db.close()
+            close_stores_under(authority.persistence.scope.profile_dir)
         for _, home in homes:
             process_ownership.release(home)
 
@@ -248,7 +248,7 @@ async def test_authenticated_callback_rejects_live_foreign_transport_reference(
         event = MessageEvent(text='probe', source=source, message_id='probe-msg')
 
         with native_callback(runner, event, root, None):
-            with pytest.raises(RuntimeStoreError, match='not_found'):
+            with pytest.raises(AuthorityRefusal, match='not_found'):
                 capture_provenance(runner, event)
     finally:
         for authority in list(getattr(runner, 'session_authorities', []) or []):

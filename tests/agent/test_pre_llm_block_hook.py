@@ -57,13 +57,23 @@ def provider_url():
 
 
 def _agent(provider_url, db):
+    from persistence_assembly import Persistence
     from run_agent import AIAgent
 
     return AIAgent(
         api_key="test-key", base_url=provider_url, provider="openai-compat", model="test-model",
         max_iterations=4, enabled_toolsets=[], quiet_mode=True, skip_context_files=True,
         skip_memory=True, save_trajectories=False, platform="cli", session_db=db, session_id="s-block",
+        **({"persistence": db} if isinstance(db, Persistence) else {}),
     )
+
+
+def _store(home):
+    """The profile store whose ``state.db`` is in *home*."""
+    from persistence_assembly import open_persistence, profile_scope
+
+    home.mkdir(parents=True, exist_ok=True)
+    return open_persistence(profile_scope(home=home))
 
 
 def _blocked_session(provider_url, db):
@@ -116,11 +126,12 @@ def test_compaction_of_a_blocked_turn_never_sends_the_prompt(provider_url, tmp_p
         f"auxiliary:\n  compression: {{provider: custom, base_url: '{provider_url}', api_key: k, model: m}}\n")
     monkeypatch.setenv("HERMES_HOME", str(home))
     from agent.conversation_compression import compress_context
+    from tests.fixtures.storage_read import conversation
 
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = _store(tmp_path)
     try:
         _blocked_session(provider_url, db)
-        blocked_pair = db.get_messages_as_conversation("s-block")
+        blocked_pair = conversation(db, "s-block")
         filler = [{"role": role, "content": f"{role} {i} " + "x" * 400}
                   for i in range(8) for role in ("user", "assistant")]
         agent = _agent(provider_url, db)
@@ -137,24 +148,27 @@ def test_retry_and_undo_after_a_block_resubmit_the_typed_text(provider_url, tmp_
     """/retry (CLI, TUI, gateway, ACP, Desktop) and /undo read a rewind's live view or receipt: both carry
     what the user typed, so the hook re-decides on it (0 model calls, blocked again), never the placeholder."""
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
-    import hermes_state_runtime as rt
+    from persistence.sqlite.authority._mutation import mutate_runtime_session
     from tests.fakes.runtime_owner import begin_runtime_epoch
+    from tests.fixtures.storage_holder import raw_holder
+    from tests.fixtures.storage_read import conversation, transcript_rows
 
     typed = f"look up {SECRET}"
     for name in ("receipt", "rewind"):
-        db = SessionDB(db_path=tmp_path / f"{name}.db")
+        db = _store(tmp_path / name)
         try:
             _blocked_session(provider_url, db)
             if name == "receipt":
                 epoch = begin_runtime_epoch(db, instance_id="owner")
-                receipt = rt.mutate_runtime_session(
-                    db, epoch=epoch, principal_id="human", session_id="s-block", request_id="r", expected_revision=0,
-                    expected_generation=0, operation="rewind", payload={"target_message_id": db.get_messages("s-block")[0]["id"]})
+                receipt, _gone, _replayed = mutate_runtime_session(
+                    raw_holder(db), epoch=epoch, principal_id="human", session_id="s-block", request_id="r",
+                    expected_revision=0, expected_generation=0, operation="rewind",
+                    payload={"target_message_id": transcript_rows(db, "s-block")[0]["id"]})
                 assert receipt["target_message"]["content"] == typed
                 continue
-            history = db.get_messages_as_conversation("s-block")
-            outcome = db.rewind_user_turn("s-block", -1, warm_history=history, require_retryable=True)
-            assert outcome.live_text == typed and outcome.prefix == []
+            history = conversation(db, "s-block")
+            outcome = db.messages.rewind_user_turn("s-block", -1, warm_history=history, require_retryable=True)
+            assert outcome.live_text == typed and list(outcome.prefix) == []
             dlp = lambda hook, **kw: ([{"action": "block", "message": BLOCK_MSG}] if hook == "pre_llm_call"
                                       and SECRET in kw["user_message"] else [])
             with patch("hermes_cli.plugins.invoke_hook", side_effect=dlp):

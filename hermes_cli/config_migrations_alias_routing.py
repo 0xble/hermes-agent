@@ -30,8 +30,8 @@ def apply_routing_migration(home: Path, pending: list[tuple]) -> None:
     """Use the native writer guard and one transaction, refusing a concurrent route edit."""
     if not pending:
         return
-    from hermes_state import SessionDB
-    db = SessionDB(home / "state.db")
+    from persistence_assembly import open_persistence, profile_scope
+    store = open_persistence(profile_scope(home=home))
     try:
         def apply(conn):
             for scope, key, original, updated in pending:
@@ -42,6 +42,7 @@ def apply_routing_migration(home: Path, pending: list[tuple]) -> None:
                 )
                 if cursor.rowcount != 1:
                     raise ValueError(f"Topic route {key!r} changed during migration; retry from its current state")
-        db._execute_write(apply)
+        # No routing verb compares-and-swaps several entries in one write; the store's own writer runs this one.
+        store._bound_store().holder()._execute_write(apply)
     finally:
-        db.close()
+        store.close()

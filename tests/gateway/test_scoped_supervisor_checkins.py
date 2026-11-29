@@ -12,6 +12,8 @@ from gateway.session_results import execution_result
 from hermes_cli.checkins import CheckinConfig, CheckinManager
 from hermes_cli.config import atomic_config_replace
 from hermes_constants import get_hermes_home
+from persistence.conversation.messages import NewMessage
+from tests.fixtures.storage_seed import seed_session
 from tests.gateway import test_supervisor_checkins as supervisor_fixtures
 
 fixture = supervisor_fixtures.fixture
@@ -82,8 +84,8 @@ async def test_scope_admission_execution_and_hot_idle_rearm(fixture, tmp_path, m
     f.authority.admit_automation.reset_mock()
 
     # Real compression and a reopened DB preserve the root, never the physical child id.
-    f.db.end_session("owner", "compression")
-    f.db.create_session("compressed", source="telegram", parent_session_id="owner")
+    f.db.sessions.end("owner", "compression")
+    seed_session(f.db, "compressed", "telegram", parent_session_id="owner")
     f.entry.session_id = "compressed"
     await run_checkins.poll_checkins(f.runner)
     configure(monkeypatch, enabled=False, only_roots=["owner"])
@@ -97,13 +99,11 @@ async def test_scope_admission_execution_and_hot_idle_rearm(fixture, tmp_path, m
     event = f.authority.admit_automation.await_args.args[1]
     assert event.metadata["checkin"] == ["owner", due]
     assert event.source.thread_id == "3"
-    from hermes_state import SessionDB
-    reopened = SessionDB(db_path=f.db.db_path)
-    try:
+    from pathlib import Path
+    from persistence_assembly import open_persistence_reader
+    with open_persistence_reader(Path(f.db.scope.profile_dir) / "state.db") as reopened:
         assert CheckinManager(reopened, "compressed", CheckinConfig.load()).root == "owner"
         assert CheckinManager(reopened, "compressed", CheckinConfig.load()).state.due_at == due
-    finally:
-        reopened.close()
     configure(monkeypatch, only_roots=["compressed"])
     assert not await run_checkins.prepare_checkin(f.runner, event, f.entry, start=True)
     if scope is None:
@@ -126,10 +126,10 @@ async def test_inflight_disarm_fences_pending_delivery_and_replay(fixture, monke
     from gateway.response_filters import display_metadata_for_event
     metadata = display_metadata_for_event(event)
     assert metadata["checkin_turn_id"] != event._gateway_active_turn_token
-    f.db.append_message("owner", role="user", content=event.text, timestamp=1300,
-                        display_kind="supervisor_checkin", display_metadata=metadata)
-    f.db.end_session("owner", "compression")
-    f.db.create_session("compressed", source="telegram", parent_session_id="owner")
+    f.db.messages.append("owner", NewMessage(role="user", content=event.text, timestamp=1300,
+                                             display_kind="supervisor_checkin", display_metadata=metadata))
+    f.db.sessions.end("owner", "compression")
+    seed_session(f.db, "compressed", "telegram", parent_session_id="owner")
     f.entry.session_id = "compressed"
     result = {"completed": True, "final_response": "The work is still pending.", "messages": []}
     result.update({"human": {"queued_terminal_display_kind": None, "final_response": "Here is the answer you requested."},
@@ -156,7 +156,7 @@ async def test_inflight_disarm_fences_pending_delivery_and_replay(fixture, monke
         if lane == "normalization":
             assert bool(captured["result"]["final_response"]) is keep
             return
-        f.db.append_message(f.entry.session_id, role="assistant", content=text, timestamp=1301)
+        f.db.messages.append(f.entry.session_id, NewMessage(role="assistant", content=text, timestamp=1301))
         sends = AsyncMock(return_value=SendResult(success=True, message_id="ack"))
         async def send(chat_id, content, reply_to=None, metadata=None):
             return await sends(chat_id, content, metadata=metadata)
@@ -225,8 +225,12 @@ async def test_inflight_disarm_fences_pending_delivery_and_replay(fixture, monke
                 "profile": "default", "chat_id": "42", "thread_id": "3", "content": text,
                 "resume_turn_id": "exact-turn", "attempts": 1}])
             if not keep:
+                import sqlite3
+                from contextlib import closing
+                from pathlib import Path
                 from gateway import delivery_ledger
-                with delivery_ledger._connect() as conn:
+                # The ledger lives in its launch home's store.
+                with closing(sqlite3.connect(Path(delivery_ledger._scope().profile_dir) / "state.db")) as conn:
                     assert conn.execute("SELECT state FROM delivery_obligations WHERE obligation_id='owed'").fetchone()[0] == "abandoned"
         else:
             from datetime import UTC, datetime
@@ -234,7 +238,9 @@ async def test_inflight_disarm_fences_pending_delivery_and_replay(fixture, monke
             f.runner._snapshot_active_turns_for_recovery = lambda: [(
                 f.entry.session_key, f.entry.session_id, "exact-turn", datetime.fromtimestamp(1300, UTC), f.source, "default")]
             f.runner.async_session_store = SimpleNamespace(
-                load_transcript=AsyncMock(return_value=f.db.get_messages(f.entry.session_id)), clear_turn_active=AsyncMock(return_value=True),
+                load_transcript=AsyncMock(return_value=[
+                    row.as_wire_row() for row in f.db.messages.read_transcript(f.entry.session_id)]),
+                clear_turn_active=AsyncMock(return_value=True),
                 # Fork per-room silence (33cf2037) reads the room decision before judging the reply.
                 get_session_metadata=AsyncMock(return_value={}))
             f.runner._crash_left_reply = lambda *_, **__: text

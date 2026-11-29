@@ -3,7 +3,7 @@ import pytest
 from persistence.core.errors import AuthorityRefusal
 from persistence.sqlite.authority._runtime_ends import begin_runtime_epoch
 from persistence.sqlite.conversation._store.sessions import create_session, get_session
-from persistence.sqlite.conversation._store.usage import auxiliary_usage_by_task
+from persistence.sqlite.conversation._store.usage import auxiliary_usage_by_task, update_token_counts
 from persistence.sqlite.workers._executions import register_worker_execution
 from persistence.sqlite.workers._receipt import mutate_worker_execution
 
@@ -53,16 +53,18 @@ def test_worker_voice_turn_usage_counts_but_never_rewrites_the_session_route(bac
     assert (row['input_tokens'], row['model']) == (10, 'main-model')
     assert auxiliary_usage_by_task(holder, 's')['voice_chat']['input_tokens'] == 10
 
+
 # Fork cases relocated from tests/hermes_state/test_runtime_worker_usage.py.
+@pytest.mark.parametrize('actual,absolute', [(None, False), (0.0, False), (None, True)])
 def test_worker_billed_usage_matches_direct_cost_buckets(worker, actual, absolute):
     db, store = worker
-    db.create_session('direct', 'cli')
+    create_session(db, 'direct', 'cli')
     usage = dict(input_tokens=13, output_tokens=7, api_call_count=1,
                  model='model-a', billing_provider='provider', estimated_cost_usd=0.25,
                  actual_cost_usd=actual, cost_status='actual', cost_source='provider_cost_api',
                  absolute=absolute)
     for _ in range(2):
-        db.update_token_counts('direct', **usage)
+        update_token_counts(db, 'direct', **usage)
         store.queue_token_counts('owned', **usage)
     fields = 'input_tokens, output_tokens, api_call_count, estimated_cost_usd, actual_cost_usd, cost_status'
     direct = dict(db._read_one(f'SELECT {fields} FROM sessions WHERE id=?', ('direct',)))

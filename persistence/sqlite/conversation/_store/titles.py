@@ -12,7 +12,7 @@ from persistence.sqlite._holder import StoreHolder
 from persistence.sqlite._schema_ddl import _COMPRESSION_CHILD_SQL
 from persistence.sqlite.conversation._store.compression import _compression_tip_on, get_compression_tip
 from persistence.sqlite.conversation._store.core import (
-    CANONICAL_BOT_CHAT_TITLE, MAX_TITLE_LENGTH, _auto_title_collides, _session_row_dict,
+    CANONICAL_BOT_CHAT_TITLE, MAX_TITLE_LENGTH, _auto_title_collides, _session_row_dict, auto_title_holders,
 )
 from persistence.sqlite.conversation._store.rules import _sanitize_surrogates
 from persistence.sqlite.conversation._store.sessions import _EMPTY_SESSION_WHERE, _LINEAGE_CTE_SQL, get_session
@@ -80,8 +80,8 @@ def _set_session_title(holder: StoreHolder, session_id: str, title: str, *, sour
     transaction, so a manual ``/title`` racing an in-flight generation is not clobbered."""
     return bool(holder._execute_write(
         lambda conn: _set_session_title_in_transaction(
-            holder, conn, session_id, title, source=source, reject_auto_collision=reject_auto_collision)
-    ))
+            holder, conn, session_id, title, source=source, reject_auto_collision=reject_auto_collision),
+        session_ids=(session_id,), skip_result=False))
 
 
 def _set_session_title_in_transaction(holder: StoreHolder, conn, session_id: str, title: str, *, source: str,
@@ -110,9 +110,19 @@ def _set_session_title_in_transaction(holder: StoreHolder, conn, session_id: str
         return []
     if not is_user and current["title"] is not None and _title_rank(current["title_source"]) >= new_rank:
         return []
-    if reject_auto_collision and not is_user and title:
-        if _auto_title_collides(conn, title, session_id):
-            raise ValueError(f"Title '{title}' is already in use")
+    if reject_auto_collision and not is_user and title and _auto_title_collides(conn, title, session_id):
+        conflicts = auto_title_holders(
+            conn, title, session_id, f"id, title, archived, auto_archived, hidden, {_EMPTY_SESSION_WHERE} AS ghost",
+        ).fetchall()
+        # A legitimately held equivalent title leaves the row untouched (False to the caller, which then tries a
+        # fallback). Reclaimable holders are not collisions: classify every holder before clearing any, so a later
+        # legitimate holder cannot leave a partial reclaim behind in this transaction.
+        if any(_title_conflict_kind(holder, conn, session_id, conflict) == "legitimate" for conflict in conflicts):
+            return []
+        for conflict in conflicts:
+            cleared = _resolve_title_conflict(holder, conn, session_id, conflict["title"])
+            if cleared:
+                affected.append(cleared)
     if title:
         cleared = _resolve_title_conflict(holder, conn, session_id, title)
         if cleared:
@@ -124,6 +134,21 @@ def _set_session_title_in_transaction(holder: StoreHolder, conn, session_id: str
         (title, source if title else None, session_id, current["title"], current["title_source"]),
     ).rowcount
     return [*affected, session_id] if changed else affected
+
+
+def _title_conflict_kind(holder: StoreHolder, conn, session_id: str, conflict, title: Optional[str] = None) -> str:
+    """Classify a title holder for the shared reclaim contract: ``compression_ancestor`` (transfer onto the tip),
+    ``reclaimable`` (a retired Bot Chat or an abandoned visible ghost) or ``legitimate``."""
+    conflict_id = conflict["id"]
+    if _is_compression_ancestor(holder, conn, ancestor_id=conflict_id, descendant_id=session_id):
+        return "compression_ancestor"
+    retired = (title or conflict["title"]) == CANONICAL_BOT_CHAT_TITLE and bot_chat_title_released(
+        conflict["archived"], conflict["auto_archived"], conn.execute(
+            "SELECT end_reason FROM sessions WHERE id = ?",
+            (_compression_tip_on(holder, conn, conflict_id),)).fetchone()[0])
+    if retired or (conflict["ghost"] and not conflict["hidden"]):
+        return "reclaimable"
+    return "legitimate"
 
 
 def _resolve_title_conflict(holder: StoreHolder, conn, session_id: str, title: str) -> Optional[str]:
@@ -138,9 +163,10 @@ def _resolve_title_conflict(holder: StoreHolder, conn, session_id: str, title: s
     if not conflict:
         return None
     conflict_id = conflict["id"]
+    kind = _title_conflict_kind(holder, conn, session_id, conflict, title)
     # A hidden compressed ancestor holding the title cannot be freed by the
     # user, so transfer it onto the tip (uniqueness + lineage kept).
-    if _is_compression_ancestor(holder, conn, ancestor_id=conflict_id, descendant_id=session_id):
+    if kind == "compression_ancestor":
         conn.execute("UPDATE sessions SET title = NULL WHERE id = ?", (conflict_id,))
         return conflict_id
     # A deliberately archived Bot Chat is a retired registry entry, not a live identity
@@ -151,11 +177,7 @@ def _resolve_title_conflict(holder: StoreHolder, conn, session_id: str, title: s
     # out, so the user cannot find it to free the name) yields too (#81888).
     # The full index stays: a ``message_count > 0`` partial index would make
     # the ghost's first append_message fail with IntegrityError.
-    retired = title == CANONICAL_BOT_CHAT_TITLE and bot_chat_title_released(
-        conflict["archived"], conflict["auto_archived"], conn.execute(
-            "SELECT end_reason FROM sessions WHERE id = ?",
-            (_compression_tip_on(holder, conn, conflict_id),)).fetchone()[0])
-    if retired or (conflict["ghost"] and not conflict["hidden"]):
+    if kind == "reclaimable":
         conn.execute(
             "UPDATE sessions SET title = NULL, title_source = NULL WHERE id = ?",
             (conflict_id,),
@@ -207,7 +229,8 @@ def set_session_title_in_lineage(holder: StoreHolder, session_id: str, title: st
 
 def set_auto_title(holder: StoreHolder, session_id: str, title: str, *, source: str,
                    reject_collision: bool = False) -> bool:
-    """Set an automatic title; False (untouched) when a higher-authority title holds the row."""
+    """Set an automatic title; False (untouched) when a higher-authority title holds the row, or, with
+    ``reject_collision``, when another session legitimately holds an equivalent title."""
     if source not in (TITLE_SOURCE_DERIVED, TITLE_SOURCE_LLM):
         raise ValueError(f"invalid automatic title source: {source!r}")
     return _set_session_title(holder, session_id, title, source=source,

@@ -11,6 +11,7 @@ import pytest
 from gateway.config import GatewayConfig, Platform
 from gateway.run import GatewayRunner
 from gateway.session import SessionSource, SessionStore
+from tests.fixtures.storage_seed import seed_session
 from tools import process_registry as processes
 
 
@@ -33,9 +34,9 @@ async def test_recovered_bare_session_key_delivers_to_stored_origin(runner, monk
     source = SessionSource(platform=Platform.TELEGRAM, chat_id="123", chat_type="dm", thread_id="42")
     entry = runner.session_store.get_or_create_session(source)
     if legacy_child_pin:
-        db = runner.session_store._db_for_key(entry.session_key)
-        db.create_session("legacy-child", source="subagent", parent_session_id=entry.session_id,
-                          model_config={"_delegate_from": entry.session_id})
+        db = runner.session_store._persistence_for_key(entry.session_key)
+        seed_session(db, "legacy-child", "subagent", parent_session_id=entry.session_id,
+                     model_config={"_delegate_from": entry.session_id})
     runner.session_store = SessionStore(runner.config.sessions_dir, runner.config)
     processes._checkpoint_path().write_text(json.dumps([{
         "session_id": "proc_legacy", "pid": os.getpid(), "session_key": entry.session_id,
@@ -137,7 +138,7 @@ async def test_api_bound_completion_stays_on_raw_api_route(runner, owner, platfo
     session_id = "api-bound-session"
     bind_api_session(owner, session_id)
     runner.adapters[Platform.API_SERVER] = SimpleNamespace(
-        supports_async_delivery=False, _ensure_session_db=lambda: owner.db)
+        supports_async_delivery=False, _ensure_store=lambda: owner.persistence)
     entry = runner.session_store.lookup_by_session_id(session_id)
     assert entry.origin.platform == Platform.API_SERVER
 

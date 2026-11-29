@@ -491,7 +491,10 @@ class SQLiteSessionRepository:
             return dict(conn.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()), None
 
         with refusals(holder, session_id):
-            row, conflict = holder._execute_write(_atomic)
+            row, conflict = holder._execute_write(_atomic, session_ids=(session_id,),
+                                                  skip_result=(None, ("privacy_denied", "")))
+            if conflict is not None and conflict[0] == "privacy_denied":  # a private session mints no row
+                raise AuthorityRefusal("privacy_denied")
             if conflict is None:
                 return session_record(row)
             code, message = conflict
@@ -542,7 +545,7 @@ class SQLiteSessionRepository:
             return conn.execute("UPDATE sessions SET title=?, title_source=?, hidden=0 WHERE id=? AND title='Bot Chat'",
                                 (title, TITLE_SOURCE_USER, session_id)).rowcount
         with refusals(holder, session_id):
-            return bool(holder._execute_write(write))
+            return bool(holder._execute_write(write, session_ids=(session_id,), skip_result=False))
 
     def replace_session_config(self, session_id: SessionId, command: ReplaceSessionConfig) -> None:
         holder = self._store.holder()

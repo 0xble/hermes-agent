@@ -5,6 +5,7 @@ delayed Telegram delivery and surfaced as spurious connect timeouts.
 """
 from __future__ import annotations
 
+import asyncio
 from contextlib import closing
 import shutil
 import sqlite3
@@ -14,40 +15,47 @@ import time
 import pytest
 
 import hermes_loop_guard
-from hermes_state import SessionDB
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_holder import raw_holder
 from tools import async_delegation
 
 
 def _as_loop_thread(fn):
+    """Run ``fn`` as the gateway loop thread runs code: registered with the loop guard, inside a running loop."""
+    async def on_loop():
+        return fn()
+
     hermes_loop_guard.set_loop_thread(threading.get_ident())
     try:
-        return fn()
+        return asyncio.run(on_loop())
     finally:
         hermes_loop_guard.set_loop_thread(None)
 
 
 def test_get_session_does_not_drain_a_busy_token_writer_on_the_loop_thread(tmp_path):
-    db = SessionDB(tmp_path / "state.db")
+    db = open_persistence(profile_scope(home=tmp_path))
+    holder = raw_holder(db)
     try:
-        db._token_writer_busy = True  # a live writer mid-commit behind the state.db write lock
+        holder._token_writer_busy = True  # a live writer mid-commit behind the state.db write lock
         started = time.monotonic()
-        _as_loop_thread(lambda: db.get_session("absent"))
+        _as_loop_thread(lambda: db.sessions.get("absent"))
         assert time.monotonic() - started < 1.0
     finally:
-        db._token_writer_busy = False
+        holder._token_writer_busy = False
         db.close()
 
 
 def test_token_flush_keeps_its_ordering_wait_everywhere(tmp_path):
     # Writers use the flush as an ordering barrier, so it must still wait even on the loop thread.
-    db = SessionDB(tmp_path / "state.db")
+    db = open_persistence(profile_scope(home=tmp_path))
+    holder = raw_holder(db)
     try:
-        db._token_writer_busy = True
+        holder._token_writer_busy = True
         started = time.monotonic()
-        assert _as_loop_thread(lambda: db.flush_token_counts(timeout=0.3)) is False
+        assert _as_loop_thread(lambda: db.usage.flush_usage(timeout=0.3)) is False
         assert time.monotonic() - started >= 0.25
     finally:
-        db._token_writer_busy = False
+        holder._token_writer_busy = False
         db.close()
 
 
@@ -72,12 +80,13 @@ def test_active_count_does_not_queue_behind_a_records_lock_holder():
 
 
 def test_delegation_ledger_reconciles_schema_once_per_database_file(tmp_path, monkeypatch):
-    import hermes_state_schema
+    from persistence.sqlite import _schema
     from tools import async_delegation_ledger
 
     calls = []
-    real = hermes_state_schema.reconcile_state_schema
-    monkeypatch.setattr(hermes_state_schema, "reconcile_state_schema", lambda conn: (calls.append(1), real(conn)))
+    real = _schema.reconcile_state_schema
+    monkeypatch.setattr(_schema, "reconcile_state_schema",
+                        lambda conn, *args, **kwargs: (calls.append(1), real(conn, *args, **kwargs)))
     monkeypatch.setattr(async_delegation, "_db_path", lambda: tmp_path / "state.db")
     monkeypatch.setattr(async_delegation_ledger, "_SCHEMA_READY", {})
     for _ in range(3):
@@ -94,11 +103,12 @@ def test_delegation_ledger_reconciles_schema_once_per_database_file(tmp_path, mo
 
 @pytest.mark.parametrize("reuse_inode", [False, True], ids=["new-file", "same-inode"])
 def test_delegation_ledger_reconciles_same_cookie_older_replacement(tmp_path, monkeypatch, reuse_inode):
-    import hermes_state_schema
+    from persistence.sqlite import _schema
 
     calls = []
-    real = hermes_state_schema.reconcile_state_schema
-    monkeypatch.setattr(hermes_state_schema, "reconcile_state_schema", lambda conn: (calls.append(1), real(conn)))
+    real = _schema.reconcile_state_schema
+    monkeypatch.setattr(_schema, "reconcile_state_schema",
+                        lambda conn, *args, **kwargs: (calls.append(1), real(conn, *args, **kwargs)))
     db_path = tmp_path / "state.db"
     monkeypatch.setattr(async_delegation, "_db_path", lambda: db_path)
     from tools import async_delegation_ledger

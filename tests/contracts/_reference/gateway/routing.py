@@ -221,6 +221,22 @@ class InMemoryRoutingRepository:
     def load_routing_entries(self, *, routing_scope: str = "") -> dict[str, str]:
         return {key: _entry_text(key, route) for key, route in self._index().get(routing_scope, {}).items()}
 
+    def load_routing_entry(self, session_key: str, *, routing_scope: str = "") -> Optional[str]:
+        route = self._index().get(routing_scope, {}).get(session_key)
+        return None if route is None else _entry_text(session_key, route)
+
+    def clear_routing_active_turn(self, session_key: str, token: str, *, routing_scope: str = "") -> bool:
+        route = self._index().get(routing_scope, {}).get(session_key)
+        payload = None if route is None else _parse(_entry_text(session_key, route))
+        if not isinstance(payload, dict) or payload.get("active_turn_token") != token:
+            return False
+        payload["active_turn_token"] = None
+        payload["active_turn_started_at"] = None
+        payload.pop("active_turn_owner_pid", None)
+        payload.pop("active_turn_owner_slot", None)
+        self._index()[routing_scope][session_key] = StoredRoute.of(session_key, json.dumps(payload))
+        return True
+
     def routing_entry_for_session(self, session_id: str) -> Mapping[str, JsonValue] | None:
         for entries in self._index().values():
             for key, route in entries.items():
@@ -604,7 +620,7 @@ class InMemoryRoutingRepository:
         store["topic_tables"] = True
         store.setdefault("topic_mode", {})
         store.setdefault("topic_bindings", {})
-        state_meta_table(self._backend, self._backend.scope)[TOPIC_SCHEMA_META_KEY] = "3"
+        state_meta_table(self._backend, self._backend.scope)[TOPIC_SCHEMA_META_KEY] = "4"
 
     def enable_topic_mode(
         self,
@@ -734,6 +750,22 @@ class InMemoryRoutingRepository:
                     and row.get("ended_at") is None and not row.get("archived") and not row.get("hidden")):
                 found.append(TopicTitleCandidate(binding=binding, title=topic_name))
         return tuple(found)
+
+    def topic_title_bindings(self, *, chat_id: str, topic_name: str, profile_name: str = "default") -> tuple[TopicBinding, ...]:
+        return tuple(binding for binding in self.list_topic_bindings_for_chat(chat_id=chat_id, profile_name=profile_name)
+                     if (self._sessions().get(binding.session_id) or {}).get("title") == topic_name)
+
+    def set_topic_binding_managed_mode(self, *, chat_id: str, thread_id: str, managed_mode: str,
+                                       profile_name: str = "default") -> int:
+        if managed_mode not in {"auto", "automation", "manual", "restored"}:
+            raise ValueError("invalid Telegram topic managed mode")
+        self.prepare_topic_storage()
+        _modes, bindings = self._topic_tables()  # type: ignore[misc]
+        key = (normalize_topic_profile_name(profile_name), str(chat_id), str(thread_id))
+        if (current := bindings.get(key)) is None:
+            return 0
+        bindings[key] = dataclasses.replace(current, managed_mode=managed_mode, updated_at=time.time())
+        return 1
 
     # Owners and icons are fork-only topic tables; this reference keeps them as plain dicts in the scope store.
 

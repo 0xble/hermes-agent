@@ -25,7 +25,7 @@ import pytest
 from persistence.conversation.messages import ConversationRequest, TranscriptView
 from persistence_assembly import open_persistence, profile_scope
 from tests.fixtures.storage_read import conversation, transcript_rows
-from tests.fixtures.storage_seed import seed_messages, seed_session
+from tests.fixtures.storage_seed import append_message, ensure_session, seed_messages, seed_session
 
 _MODEL = "fixture-model"
 
@@ -368,13 +368,13 @@ def test_failed_turn_boundary_is_idempotent_on_the_durable_tail_and_skips_contex
     assert db.messages.latest_conversation_role(sid) == "assistant"
 
     sid2 = "s2"
-    db.create_session(session_id=sid2, source="cli", model="m")
-    db.append_message(sid2, "user", "continue the build")
+    ensure_session(db, session_id=sid2, source="cli", model="m")
+    append_message(db, sid2, "user", "continue the build")
     automatic_messages = [{"role": "user", "content": "continue the build"}]
     automatic_agent = SimpleNamespace(
         _session_db=db, session_id=sid2, _turn_provenance="goal_loop",
-        _flush_messages_to_session_db=lambda rows: db.append_message(
-            sid2, rows[-1]["role"], rows[-1]["content"]),
+        _flush_messages_to_session_db=lambda rows: append_message(
+            db, sid2, rows[-1]["role"], rows[-1]["content"]),
     )
     _close_durable_failed_turn(automatic_agent, {
         "completed": False, "failed": True, "failure_reason": "server_error",

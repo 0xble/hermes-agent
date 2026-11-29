@@ -17,6 +17,8 @@ import logging
 import time
 from typing import Any, Optional
 
+from plugins.platforms.telegram.telegram_topic_owners import topic_owner_registry
+
 logger = logging.getLogger("plugins.platforms.telegram.adapter")
 
 
@@ -37,7 +39,7 @@ class TelegramTopicRoutingMixin:
 
     def validate_existing_telegram_topic(self, chat_id: str, thread_id: str) -> dict[str, Any]:
         """Validate a configured destination without claiming its session's topic."""
-        db = getattr(getattr(self, "_session_store", None), "_db", None)
+        db = topic_owner_registry(self)
         if db is None:
             raise RuntimeError("Telegram automation topic owner registry unavailable")
         profile_name = str(getattr(self, "_owner_profile", None) or "default")

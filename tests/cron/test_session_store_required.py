@@ -11,7 +11,7 @@ from cron import jobs, scheduler
 @pytest.fixture
 def agent_runtime(monkeypatch):
     import run_agent
-    import hermes_state_registry
+    import persistence_assembly
     import hermes_cli.env_loader
     import hermes_cli.runtime_provider
 
@@ -37,8 +37,9 @@ def agent_runtime(monkeypatch):
         "final_response": "report"
     }
     monkeypatch.setattr(run_agent, "AIAgent", agent_class)
+    # The run's own store reference: ``_open_cron_session_db`` opens it through ``open_persistence``.
     acquire = MagicMock()
-    monkeypatch.setattr(hermes_state_registry, "acquire", acquire)
+    monkeypatch.setattr(persistence_assembly, "open_persistence", acquire)
     return agent_class, acquire
 
 
@@ -47,11 +48,11 @@ def owner_db(monkeypatch, tmp_path):
     """Run agent jobs inside the owner's cron execution, as the gateway admission does.
 
     Only the client transport (``run_canonical_job``) is replaced. The owner's store is the
-    one handle ``_open_cron_session_db`` accepts, so tests hand it back from ``acquire``.
+    one store ``_open_cron_session_db`` accepts, so tests hand its handle back from ``acquire``.
     """
     from gateway import session_cron
 
-    owner = SimpleNamespace(db=MagicMock(db_path=tmp_path / "state.db"))
+    owner = SimpleNamespace(persistence=MagicMock(name="owner-store"))
 
     def run(job, *, extra_prompt=None, cancel_event=None, execution_id=None):
         token = session_cron._execution.set((owner, "owner-session", job["id"], execution_id))
@@ -62,7 +63,7 @@ def owner_db(monkeypatch, tmp_path):
             session_cron._execution.reset(token)
 
     monkeypatch.setattr("cron.scheduler_authority.run_canonical_job", run)
-    return owner.db
+    return owner.persistence
 
 
 @pytest.mark.parametrize("recover", [False, True])

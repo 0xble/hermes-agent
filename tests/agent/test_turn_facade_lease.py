@@ -188,8 +188,8 @@ def test_message_less_system_interrupt_keeps_its_source():
     assert result["interrupt_source"] == "gateway_user_turn_preemption"
 
 
-def _active_lease(db):
-    agent = _agent(db)
+def _active_lease(db, kind="client"):
+    agent = _wired(db, kind)
     calls = []
     agent.interrupt = lambda msg, **kw: calls.append(msg)
     lease = DurableTurnLease(agent, agent._session_db, "s1", "h", persistence=getattr(agent, "persistence", None))
@@ -311,7 +311,7 @@ def test_lock_tolerance_never_outlives_the_committed_row_expiry(tmp_path, monkey
 
     # A real takeover past expiry stops the turn: a successor claims the expired row, and the
     # next locked tick's ownership read sees it.
-    assert db.try_acquire_session_turn_lease("s1", "successor")
+    assert coordination.try_acquire_turn_lease(session_id="s1", holder="successor")
     blocker = write_lock()
     try:
         assert lease.refresh_tick() is False
@@ -319,37 +319,41 @@ def test_lock_tolerance_never_outlives_the_committed_row_expiry(tmp_path, monkey
         blocker.rollback()
         blocker.close()
     assert [msg for _, msg in events] == ["Session turn lease lost; stopping to protect the transcript."]
-    db.close()
+    handle.close()
 
 
 def test_delayed_renewal_after_expiry_keeps_an_unclaimed_row_and_fences_a_claimed_one(tmp_path, monkeypatch):
     """The renewal that finally lands past expiry is holder-qualified: it extends a row nobody
     claimed, and a row a successor claimed in the meantime fails it and stops the turn."""
-    import hermes_state
-    import hermes_state_compression
     from agent import turn_facade_lease
+    from persistence.sqlite.authority import coordination as sqlite_coordination
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_seed import seed_session
 
     clock = _MovingClock(1000.0)
     fake_time = SimpleNamespace(time=clock.time, monotonic=time.monotonic, sleep=time.sleep)
     monkeypatch.setattr(turn_facade_lease, "time", fake_time)
-    monkeypatch.setattr(hermes_state_compression, "time", fake_time)
-    db = hermes_state.SessionDB(tmp_path / "state.db")
-    db.create_session("s1", source="test")
-    assert db.try_acquire_session_turn_lease("s1", "h")
+    monkeypatch.setattr(sqlite_coordination, "time", fake_time)
+    handle = open_persistence(profile_scope(home=tmp_path))
+    seed_session(handle, "s1", "test")
+    coordination = handle.coordination
+    assert coordination.try_acquire_turn_lease(session_id="s1", holder="h")
     events = []
     agent = SimpleNamespace(session_id="s1", interrupt=lambda msg, **kw: events.append(msg))
-    lease = DurableTurnLease(agent, db, "s1", "h", expires_at=db.session_turn_lease_expires_at("s1", "h"))
+    lease = DurableTurnLease(agent, _Unused(), "s1", "h",
+                             expires_at=coordination.turn_lease_expires_at(session_id="s1", holder="h"),
+                             persistence=handle)
     lease.turn_active = True
 
     clock.set(lease._authority_deadline + 30.0)
     assert lease.refresh_tick() is None and events == []
-    assert db.session_turn_lease_expires_at("s1", "h") > clock.time()
+    assert coordination.turn_lease_expires_at(session_id="s1", holder="h") > clock.time()
 
     clock.set(lease._authority_deadline + 30.0)
-    assert db.try_acquire_session_turn_lease("s1", "successor")
+    assert coordination.try_acquire_turn_lease(session_id="s1", holder="successor")
     assert lease.refresh_tick() is False
     assert events == ["Session turn lease lost; stopping to protect the transcript."]
-    db.close()
+    handle.close()
 
 
 def test_interrupt_turn_only_while_active():

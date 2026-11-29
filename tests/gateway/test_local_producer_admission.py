@@ -45,6 +45,8 @@ class _Gateway:
                 'api_key': 'loopback-only'}}))
         monkeypatch.setattr(Path, 'home', lambda: tmp_path)
         monkeypatch.setenv('HERMES_HOME', str(root))
+        # gateway.run resolves its home at import; keep its counter files in this test's home.
+        monkeypatch.setattr('gateway.run._hermes_home', root)
         self.turns, self.gate = [], None
         self.runner, self.connections = None, []
 
@@ -219,6 +221,7 @@ async def messaging(tmp_path, monkeypatch):
     from gateway.session_ingress_context import native_callback, register_transport_home
     from plugins.platforms.discord.adapter import DiscordAdapter
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    monkeypatch.setattr('gateway.run._hermes_home', tmp_path)
     monkeypatch.setenv('DISCORD_ALLOWED_USERS', '42')
     monkeypatch.setattr(SessionAuthority, '_schedule', lambda self, ref: None)
     runner = GatewayRunner(GatewayConfig(sessions_dir=tmp_path / 'sessions'))

@@ -7,13 +7,16 @@ from gateway.platforms.event import MessageEvent
 from gateway.run_notifications import _watch_notification_metadata
 from gateway.session_automation import admit_process_notice, producer_identity
 from gateway.session_envelope import restore_native
-from hermes_state_runtime import RuntimeStoreError, list_session_admissions
+from gateway.session_authority import admission_row
+from gateway.session_persistence import authority_persistence
+from persistence.core.errors import AuthorityRefusal
 from tests.gateway.test_automation_notification_category import _native_owner
 from tests.gateway.test_delegation_retry_delivery import _failed_row
 
 
 def _rows(authority, sid):
-    return list_session_admissions(authority.db, session_id=sid, pending_only=False)
+    return [admission_row(row) for row in
+            authority_persistence(authority).admissions.list(session_id=sid, pending_only=False)]
 
 
 @pytest.mark.asyncio
@@ -61,7 +64,7 @@ async def test_registry_producers_cross_real_admission(tmp_path, monkeypatch, ki
         assert admitted['request_id'] == producer_identity(runner, evt)
         assert restore_native(admitted['payload'], runner).internal
     finally:
-        authority.db.close()
+        authority.runner.session_store.close_all_db_handles()
 
 
 @pytest.mark.asyncio
@@ -90,7 +93,7 @@ async def test_retry_producer_commits_claim_and_cancel_fence_survives_restore(tm
         assert dr.cancel_pending_retries(delegation_id='deleg-retry') == {'deleg-retry'}
         assert not internal_wake_is_current(restored)
     finally:
-        authority.db.close()
+        authority.runner.session_store.close_all_db_handles()
 
 
 @pytest.mark.asyncio
@@ -112,7 +115,7 @@ async def test_boot_notice_producer_has_its_own_replay_identity(tmp_path, monkey
         assert len(admitted) == 2  # human seed and one boot notice
         assert admitted[-1]['request_id'] != producer_identity(runner, {**evt, 'type': 'async_delegation'})
     finally:
-        authority.db.close()
+        authority.runner.session_store.close_all_db_handles()
 
 
 @pytest.mark.asyncio
@@ -124,11 +127,11 @@ async def test_retry_stamp_is_closed_and_validated(tmp_path, monkeypatch, stamp)
     event = MessageEvent(text='retry', source=source, internal=True,
                          metadata={**metadata, 'delegation_retry_notice': stamp})
     try:
-        with pytest.raises(RuntimeStoreError, match='invalid_params'):
+        with pytest.raises(AuthorityRefusal, match='invalid_params'):
             await authority.admit_automation(adapter, event, 'retry')
         assert len(_rows(authority, metadata['gateway_session_id'])) == 1
     finally:
-        authority.db.close()
+        authority.runner.session_store.close_all_db_handles()
 
 
 @pytest.mark.asyncio
@@ -139,11 +142,11 @@ async def test_real_process_metadata_still_rejects_unknown_key(tmp_path, monkeyp
     event = MessageEvent(text='result', source=source, internal=True,
                          metadata={**_watch_notification_metadata(evt, source), 'foreign': True})
     try:
-        with pytest.raises(RuntimeStoreError, match='invalid_params'):
+        with pytest.raises(AuthorityRefusal, match='invalid_params'):
             await admit_process_notice(runner, authority, adapter, event, evt)
         assert len(_rows(authority, metadata['gateway_session_id'])) == 1
     finally:
-        authority.db.close()
+        authority.runner.session_store.close_all_db_handles()
 
 
 @pytest.mark.asyncio
@@ -156,6 +159,8 @@ async def test_valid_retry_stamp_crosses_snapshot_and_restore(tmp_path, monkeypa
     from gateway.session_local_title import title_new_session
     stamp = {'delegation_id': 'deleg-retry', 'claim': 'retry:fixture'}
     if local:
+        # gateway.run fixes its home at import; a local session reads the profile .env from it.
+        monkeypatch.setattr('gateway.run._hermes_home', tmp_path)
         runner, authority = await _authority(tmp_path, monkeypatch)
         actor = SessionActor('owner', 'default', frozenset({'session:create', 'session:submit', 'session:read'}), 'fixture')
         ref = create_local_session(authority, actor, dict(request_id='local', source='gui', model='fixture', toolsets=[]))
@@ -174,7 +179,7 @@ async def test_valid_retry_stamp_crosses_snapshot_and_restore(tmp_path, monkeypa
         restored = restore_local_automation(authority, ref, row) if local else restore_native(row['payload'], runner)
         assert restored.metadata['delegation_retry_notice'] == stamp
     finally:
-        authority.db.close()
+        authority.runner.session_store.close_all_db_handles()
 
 
 def test_notice_identity_is_fail_closed_and_claim_scoped():
@@ -185,6 +190,6 @@ def test_notice_identity_is_fail_closed_and_claim_scoped():
     assert producer_identity(runner, first) != producer_identity(runner, second)
     for evt in ({'type': 'delegation_retry', 'delegation_id': 'deleg'},
                 {'type': 'delegation_auto_resume'}, {'type': 'foreign'}):
-        with pytest.raises(RuntimeStoreError, match='invalid_params') as refused:
+        with pytest.raises(AuthorityRefusal, match='invalid_params') as refused:
             producer_identity(runner, evt)
         assert refused.value.field == 'producer_identity'

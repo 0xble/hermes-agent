@@ -95,7 +95,7 @@ def update_session_billing_route(
                    billing_base_url = ?,
                    billing_mode = COALESCE(?, billing_mode)
                    WHERE id = ?""", (provider, base_url, billing_mode, session_id))
-    holder._execute_write(_do)
+    holder._execute_write(_do, session_ids=(session_id,))
 
 
 def update_token_counts(
@@ -123,7 +123,8 @@ def update_token_counts(
     # proof the create already happened, so the creator never returns to repair an anonymous
     # ``unknown`` placeholder and the session stays a phantom for life (#111999).
     _insert_session_row(holder, session_id, source or "unknown", model=model)
-    holder._execute_write(lambda conn: _update_token_counts_in_transaction(holder, conn, session_id, **values))
+    holder._execute_write(lambda conn: _update_token_counts_in_transaction(holder, conn, session_id, **values),
+                          session_ids=(session_id,))
 
 
 def _update_token_counts_in_transaction(
@@ -268,7 +269,7 @@ def record_auxiliary_usage(
                 "UPDATE sessions SET profile_name=? WHERE id=? AND profile_name IS NULL",
                 (own_profile, session_id))
         _record_model_usage(holder, conn, session_id, task=task, **usage)
-    holder._execute_write(_write, patience_s=holder._TRANSCRIPT_WRITE_PATIENCE_S)
+    holder._execute_write(_write, patience_s=holder._TRANSCRIPT_WRITE_PATIENCE_S, session_ids=(session_id,))
 
 
 def auxiliary_usage_by_task(holder: StoreHolder, session_id: str) -> dict[str, dict[str, float]]:

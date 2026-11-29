@@ -295,6 +295,10 @@ class RoutingRepository(Protocol):
 
     # ── writes ──────────────────────────────────────────────────────────────
 
+    def clear_routing_active_turn(self, session_key: str, token: str, *, routing_scope: str = "") -> bool:
+        """Compare-and-swap clear the active-turn marker (``active_turn_token``, ``active_turn_started_at``, owner pid and slot) of one stored entry in ``routing_scope``, in one write; False when the row is missing or malformed, a newer turn owns it, or the entry is private."""
+        ...
+
     def upsert_routing_entry(self, session_key: str, entry_json: str, *, routing_scope: str = "") -> None:
         """Insert or replace the entry under ``session_key`` in ``routing_scope``. An empty key or entry is a silent no-op; a retired route (``route_retired``) is silently skipped inside the same write."""
         ...
@@ -344,7 +348,7 @@ class RoutingRepository(Protocol):
         ...
 
     def prepare_topic_storage(self) -> None:
-        """Create the topic-mode and topic-binding tables with their indexes and set :data:`TOPIC_SCHEMA_META_KEY` to ``"3"``, in one write; idempotent. Run on explicit ``/topic`` opt-in, never at startup."""
+        """Create the topic-mode and topic-binding tables with their indexes and raise :data:`TOPIC_SCHEMA_META_KEY` to ``"4"``, in one write; a store already at ``"4"`` or later is left untouched with no write. Run on explicit ``/topic`` opt-in, never at startup."""
         ...
 
     def enable_topic_mode(
@@ -400,6 +404,10 @@ class RoutingRepository(Protocol):
         """Make a ``creating``, ``conflict`` or ``retired`` owner an active alias of ``canonical_owner_key`` (no thread of its own); returns the row as stored afterwards, ``None`` when absent."""
         ...
 
+    def set_topic_binding_managed_mode(self, *, chat_id: str, thread_id: str, managed_mode: str, profile_name: str = "default") -> int:
+        """Mark the (profile, chat, thread) binding's provenance (``auto``, ``automation``, ``manual`` or ``restored``; another value raises ``ValueError``) without replacing its session, refreshing ``updated_at``; returns the rows changed (0 when unbound). Runs ``prepare_topic_storage`` first."""
+        ...
+
     def set_topic_owner_state(self, *, chat_id: str, owner_key: str, status: str, canonical_owner_key: str | None = None, profile_name: str = "default") -> TopicOwner | None:
         """Record ``status`` (``unresolved``, ``retired``, ``conflict`` or ``active``; another value raises ``ValueError``) and ``canonical_owner_key`` on the owner; returns the row afterwards, ``None`` when absent."""
         ...
@@ -420,6 +428,10 @@ class RoutingRepository(Protocol):
 
     def load_routing_entries(self, *, routing_scope: str = "") -> dict[str, str]:
         """``routing_scope``'s index as ``{session_key: entry_json}``, the text as stored."""
+        ...
+
+    def load_routing_entry(self, session_key: str, *, routing_scope: str = "") -> Optional[str]:
+        """One stored entry's text in ``routing_scope``, or ``None``; read straight from the store, never a gateway cache."""
         ...
 
     def routing_entry_for_session(self, session_id: str) -> Mapping[str, JsonValue] | None:
@@ -481,6 +493,10 @@ class RoutingRepository(Protocol):
 
     def live_topic_title_candidates(self, *, chat_id: str, topic_name: str, profile_name: str = "default") -> tuple[TopicTitleCandidate, ...]:
         """The chat's bindings whose session's title is exactly ``topic_name`` and which are live, visible, unarchived and owned by the binding's profile, newest binding first."""
+        ...
+
+    def topic_title_bindings(self, *, chat_id: str, topic_name: str, profile_name: str = "default") -> tuple[TopicBinding, ...]:
+        """Every binding of the (profile, chat) whose session's title is exactly ``topic_name``, including ended, hidden, archived and other-profile sessions, newest binding first; empty without the tables."""
         ...
 
     def get_topic_owner(self, *, chat_id: str, owner_key: str, profile_name: str = "default") -> TopicOwner | None:

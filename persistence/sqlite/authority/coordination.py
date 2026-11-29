@@ -206,7 +206,8 @@ class SQLiteCoordinationRepository(DeliveryObligationVerbs, SubagentLedgerVerbs)
 
         try:
             with translated():
-                acquired, reclaimed_holder = self._store.holder()._execute_write(_do)
+                acquired, reclaimed_holder = self._store.holder()._execute_write(
+                    _do, session_ids=(session_id,), skip_result=(True, None))
         except StoreReplaced:
             raise
         except _LOCK_FAILURES as exc:
@@ -273,7 +274,7 @@ class SQLiteCoordinationRepository(DeliveryObligationVerbs, SubagentLedgerVerbs)
                 lambda h, e: float(e) <= now or holder_process_is_dead(h),
             )[0]
         with translated():
-            return bool(store._execute_write(_do, patience_s=patience_s))
+            return bool(store._execute_write(_do, patience_s=patience_s, session_ids=(session_id,), skip_result=True))
 
     def refresh_turn_lease(self, *, session_id: SessionId, holder: str, ttl_seconds: float = 300.0,
                            patience_s: Optional[float] = None) -> bool:
@@ -290,7 +291,7 @@ class SQLiteCoordinationRepository(DeliveryObligationVerbs, SubagentLedgerVerbs)
                 "WHERE conversation_id = ? AND holder = ?", (expires_at, conversation_id, holder),
             ).rowcount > 0
         with translated():
-            return bool(store._execute_write(_do, patience_s=patience_s))
+            return bool(store._execute_write(_do, patience_s=patience_s, session_ids=(session_id,), skip_result=True))
 
     def release_turn_lease(self, *, session_id: SessionId, holder: str) -> None:
         if not session_id or not holder:
@@ -302,7 +303,7 @@ class SQLiteCoordinationRepository(DeliveryObligationVerbs, SubagentLedgerVerbs)
                 "DELETE FROM session_turn_leases WHERE conversation_id = ? AND holder = ?",
                 (conversation_id, holder))
         with translated():
-            store._execute_write(_do)
+            store._execute_write(_do, session_ids=(session_id,))
 
     def turn_lease_expires_at(self, *, session_id: SessionId, holder: str) -> Optional[float]:
         if not session_id or not holder:
@@ -353,7 +354,7 @@ class SQLiteCoordinationRepository(DeliveryObligationVerbs, SubagentLedgerVerbs)
                 "WHERE id = ? AND (handoff_state IS NULL OR handoff_state IN ('completed', 'failed'))",
                 (platform, session_id)).rowcount
         with translated():
-            return holder._execute_write(_do) > 0
+            return holder._execute_write(_do, session_ids=(session_id, platform), skip_result=0) > 0
 
     def check_handoff_settled(self, *, session_id: SessionId) -> None:
         holder = self._store.holder()

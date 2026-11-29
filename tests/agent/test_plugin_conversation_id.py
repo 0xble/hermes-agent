@@ -8,9 +8,7 @@ import pytest
 
 from agent.prompt_cache_scope import conversation_id
 from agent.runtime_session_store import RuntimeSessionStore
-from hermes_state import SessionDB
-from hermes_state_runtime import mutate_worker_execution, register_worker_execution
-from tests.fakes.runtime_owner import begin_runtime_epoch
+from persistence_assembly import open_persistence, profile_scope
 from run_agent import AIAgent
 from tests.fixtures.storage_seed import seed_session
 

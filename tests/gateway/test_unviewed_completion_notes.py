@@ -18,7 +18,9 @@ from tests.fixtures.storage_seed import seed_session
 
 
 @pytest.fixture(autouse=True)
-def _no_delegations():
+def _no_delegations(tmp_path, monkeypatch):
+    # gateway.run fixes its home at import; local sessions read the profile .env from it.
+    monkeypatch.setattr('gateway.run._hermes_home', tmp_path)
     delegation._reset_for_tests()
     yield
     delegation._reset_for_tests()
@@ -160,7 +162,7 @@ async def _restart(tmp_path, monkeypatch, old):
     """A real owner restart over the same state.db: new runner, new epoch, local sessions recovered."""
     from gateway.config import GatewayConfig
     from gateway.run import GatewayRunner
-    from tests.fakes.runtime_owner import initialize_session_authority
+    from gateway.session_authority import initialize_session_authority
     from persistence_assembly import open_persistence, profile_scope
     home = old.persistence.scope.profile_dir
     close_stores_under(home)

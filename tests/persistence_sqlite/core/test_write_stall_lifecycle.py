@@ -7,7 +7,8 @@ import threading
 import pytest
 
 import hermes_state_write_stalls as stalls
-from hermes_state import SessionDB
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_holder import raw_holder
 
 
 @pytest.fixture
@@ -15,7 +16,8 @@ def watched_db(tmp_path, monkeypatch):
     # Exercise real slot publication without starting a sampler for these short writes.
     monkeypatch.setattr(stalls, "_watchdog", None)
     monkeypatch.setattr(stalls.WriteStallWatchdog, "start", lambda self: None)
-    with SessionDB(db_path=tmp_path / "store.sqlite") as db:
+    with open_persistence(profile_scope(home=tmp_path)) as store:
+        db = raw_holder(store)
         db._execute_write(lambda conn: conn.execute("CREATE TABLE proof (value TEXT)"))
         watcher = stalls._get_watchdog()
         try:
@@ -50,7 +52,8 @@ def test_write_after_watchdog_close_commits(watched_db, monkeypatch, failure):
 
 
 @pytest.mark.platforms("macos")
-@pytest.mark.parametrize("failure", ["close", "phase", "end", "flush", "finish"])
+# "flush" and "finish" cut: upstream retired the stall sampler, so its observation has no such steps (lead decision).
+@pytest.mark.parametrize("failure", ["close", "phase", "end"])
 def test_watchdog_close_during_write_does_not_roll_back(watched_db, monkeypatch, failure):
     db, watcher = watched_db
 

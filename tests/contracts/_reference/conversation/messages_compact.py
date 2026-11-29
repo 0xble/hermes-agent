@@ -379,13 +379,17 @@ class MessageCompactMixin(MessageBase):
     def compact(self, session_id: SessionId, replacement: Sequence[NewMessage], *, watermark: Optional[Watermark] = None,
                 carried_tail_count: int = 0, lock_holder: Optional[str] = None, model_config_patch: Optional[Mapping[str, JsonValue]] = None,
                 carried: Sequence[HeldMessage] = (), coverage: Optional[HeldCoverage] = None,
-                held_for_cas: Optional[Sequence[HeldMessage]] = None) -> CompactionResult:
+                held_for_cas: Optional[Sequence[HeldMessage]] = None,
+                held_messages: Optional[Sequence[HeldMessage]] = None) -> CompactionResult:
         scope = self._backend.scope
         verify_lease(self._backend, scope, session_id, lock_holder)
         if model_config_patch is not None and str(session_id) not in self._sessions(scope):
             raise ValueError(f"Session not found: {session_id}")
         with self._write_transaction(scope):
             transcript = self._created(scope, session_id)
+            if held_messages is not None and _unheld_summary(transcript.active(), held_messages):
+                from agent.context_compressor import StaleHeldHistory
+                raise StaleHeldHistory(f"session {session_id} has a compaction summary the held history does not carry")
             if held_for_cas and held_mismatches(transcript, held_for_cas):
                 raise HeldRowRewritten(session_id)
             if replacement:
@@ -450,3 +454,22 @@ class MessageCompactMixin(MessageBase):
 
         pairs = [("", r) for r in transcript.rows]
         return next((slot for slot, (_sid, chosen) in display_slots(pairs) if chosen is row), row.id)
+
+
+def _unheld_summary(active: Sequence[_StoredRow], held: Sequence[HeldMessage]) -> bool:
+    """Whether an active compaction summary is missing from the history a lease-less caller rewrote: named by row
+    id, by uid and row snapshot when the held rows carry them, else by role and loaded-view text."""
+    held_ids = {int(m.row_id) for m in held if m.row_id is not None}
+    held_durable = {(m.role, m.message_uid, m.db_row_snapshot) for m in held if m.message_uid and m.db_row_snapshot}
+    held_text = {(m.role, policy.loaded_view(m.role, m.content)) for m in held if isinstance(m.content, str)}
+    for row in active:
+        m = row.message
+        if not m.compressed_summary or row.id in held_ids:
+            continue
+        if m.message_uid and held_durable:
+            if (m.role, m.message_uid, _row_snapshot(m)) in held_durable:
+                continue
+            return True
+        if (m.role, policy.loaded_view(m.role, m.content)) not in held_text:
+            return True
+    return False

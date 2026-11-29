@@ -8,7 +8,10 @@ from gateway.session_context import scoped_current_session_id
 from hermes_cli import goals
 from hermes_cli.checkins import CheckinConfig, CheckinManager, outstanding_work
 from hermes_cli.goal_command import dispatch_goal_command
-from hermes_state import SessionDB
+from persistence.conversation.sessions import NewSession
+from persistence.sqlite.conversation._store.messages import append_message
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_holder import raw_holder
 
 PEER = "hermes:default/peer"
 PROOF = "pytest peer_artifact.py: 1 passed, artifact readback verified"
@@ -18,8 +21,8 @@ PROOF = "pytest peer_artifact.py: 1 passed, artifact readback verified"
 def parent(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     (tmp_path / "config.yaml").write_text("goals:\n  autonomy: true\n")
-    db = SessionDB(db_path=tmp_path / "state.db")
-    db.create_session("parent", source="telegram")
+    db = open_persistence(profile_scope(home=tmp_path))
+    db.sessions.create(NewSession(session_id="parent", source="telegram"))
     monkeypatch.setattr(goals, "_get_session_db", lambda: db)
     monkeypatch.setattr("tools.async_delegation.supervisor_inventory", lambda _: [])
     mgr = goals.GoalManager("parent")
@@ -48,12 +51,12 @@ def test_peer_only_handoff_survives_idle_and_unverified_result(parent):
     checkin = CheckinManager(db, "parent", CheckinConfig())
     assert checkin.reconcile(work, now=100).due_at == 1300
     # Neither idle nor a peer's prose is parent tool proof.
-    db.create_session("peer", source="telegram")
-    db.append_message("peer", "assistant", "artifact readback verified")
-    before = db.get_meta("goal:parent")
+    db.sessions.create(NewSession(session_id="peer", source="telegram"))
+    append_message(raw_holder(db), "peer", "assistant", "artifact readback verified")
+    before = db.state_meta.get("goal:parent")
     rejected = command(mgr, f'peer resolve {instance} hermes:default/peer existing-work "artifact readback verified"')
     assert rejected.error
-    assert db.get_meta("goal:parent") == before
+    assert db.state_meta.get("goal:parent") == before
     assert outstanding_work(db, "parent")[0]["status"] == "awaiting parent verification"
 
 
@@ -61,7 +64,7 @@ def test_resolve_only_exact_ref_with_recorded_parent_proof(parent):
     mgr, db = parent
     register(mgr)
     register(mgr, "hermes:other/second", "second-work")
-    db.append_message("parent", "tool", PROOF, tool_name="terminal")
+    append_message(raw_holder(db), "parent", "tool", PROOF, tool_name="terminal")
     instance = mgr.state.created_at
     result = command(mgr, f'peer resolve {instance} {PEER} existing-work "{PROOF}"')
     assert not result.error, result.output
@@ -71,14 +74,14 @@ def test_resolve_only_exact_ref_with_recorded_parent_proof(parent):
     assert (record["kind"], record["peer"], record["ref"], record["evidence"]) == (
         "peer_resolved", PEER, "existing-work", PROOF)
     assert "second-work" in command(mgr, "peer list").output
-    assert not db.list_meta_prefix("loop:")
+    assert not db.state_meta.list_prefix("loop:")
 
 
 def test_peer_resolution_refuses_native_cas_conflict_without_losing_concurrent_peer(parent, monkeypatch):
     from hermes_cli import goals_evaluation
     mgr, db = parent
     register(mgr)
-    db.append_message("parent", "tool", PROOF, tool_name="terminal")
+    append_message(raw_holder(db), "parent", "tool", PROOF, tool_name="terminal")
     commit = goals_evaluation.commit_goal_snapshot
     raced = False
 
@@ -121,7 +124,7 @@ def test_rejected_resolution_does_not_mutate(parent, monkeypatch, case):
         peer = "hermes:default/reassigned"
     if case == "peer-only":
         sid = "peer"
-        db.create_session(sid, source="telegram")
+        db.sessions.create(NewSession(session_id=sid, source="telegram"))
     if case == "assistant":
         role = "assistant"
     if case == "old-proof":
@@ -132,24 +135,24 @@ def test_rejected_resolution_does_not_mutate(parent, monkeypatch, case):
         proof = "all checks passed"
     if case != "missing":
         content = "not " + proof if case == "negated" else proof
-        db.append_message(sid, role, content, tool_name=tool, timestamp=timestamp)
-    before = db.get_meta("goal:parent")
+        append_message(raw_holder(db), sid, role, content, tool_name=tool, timestamp=timestamp)
+    before = db.state_meta.get("goal:parent")
     from gateway.session_context import preserved_session_context, _SESSION_PROFILE
     with preserved_session_context(), scoped_current_session_id(caller):
         if case == "profile":
             _SESSION_PROFILE.set("foreign")
         result = mgr.resolve_peer(peer, ref, proof, expected_instance=instance)
     assert not result["ok"], case
-    assert db.get_meta("goal:parent") == before
+    assert db.state_meta.get("goal:parent") == before
 
 
 @pytest.mark.parametrize("peer", ["peer", "hermes:default", "hermes:default/peer/more", "hermes:default/peer "])
 def test_registration_rejects_nonliteral_address(parent, peer):
     mgr, db = parent
-    before = db.get_meta("goal:parent")
+    before = db.state_meta.get("goal:parent")
     with pytest.raises(ValueError, match="exact"):
         register(mgr, peer)
-    assert db.get_meta("goal:parent") == before
+    assert db.state_meta.get("goal:parent") == before
 
 
 def test_multiple_peers_survive_wait_reset_repark_resume_and_restart(parent):
@@ -168,9 +171,9 @@ def test_multiple_peers_survive_wait_reset_repark_resume_and_restart(parent):
     assert goals.load_goal("parent").pending_peers == expected
     with pytest.raises(ValueError, match="pending peer"):
         mgr.set("An unrelated replacement")
-    before = db.get_meta("goal:parent")
+    before = db.state_meta.get("goal:parent")
     register(mgr)  # idempotent handoff, not a cadence reset or duplicate row
-    assert db.get_meta("goal:parent") == before
+    assert db.state_meta.get("goal:parent") == before
 
 
 def test_compression_migrates_dependencies_but_not_fork_authority(parent):
@@ -178,12 +181,12 @@ def test_compression_migrates_dependencies_but_not_fork_authority(parent):
     register(mgr)
     register(mgr, "hermes:other/second", "second-work")
     instance = mgr.state.created_at
-    db.end_session("parent", "compression")
-    db.create_session("tip", source="telegram", parent_session_id="parent")
+    db.sessions.end("parent", "compression")
+    db.sessions.create(NewSession(session_id="tip", source="telegram", parent_session_id="parent"))
     assert goals.migrate_goal_to_session("parent", "tip", reason="compression")
     assert {row["id"] for row in outstanding_work(db, "tip")} == {"existing-work", "second-work"}
     tip = goals.GoalManager("tip")
-    db.append_message("tip", "tool", PROOF, tool_name="terminal")
+    append_message(raw_holder(db), "tip", "tool", PROOF, tool_name="terminal")
     with scoped_current_session_id("tip"):
         assert tip.resolve_peer(PEER, "existing-work", PROOF, expected_instance=instance)["ok"]
         assert len(goals.load_goal("tip").pending_peers) == 1
@@ -191,7 +194,7 @@ def test_compression_migrates_dependencies_but_not_fork_authority(parent):
     assert goals.load_goal("tip").pending_peers == []
     assert not outstanding_work(db, "tip")
     assert not mgr.resolve_peer(PEER, "existing-work", PROOF, expected_instance=instance)["ok"]
-    db.create_session("fork", source="telegram", parent_session_id="tip")
+    db.sessions.create(NewSession(session_id="fork", source="telegram", parent_session_id="tip"))
     assert goals.load_goal("fork") is None
 
 
@@ -199,7 +202,7 @@ def test_compression_migrates_dependencies_but_not_fork_authority(parent):
 def test_pending_work_blocks_all_completion_routes(parent, monkeypatch, route):
     mgr, db = parent
     register(mgr)
-    before = db.get_meta("goal:parent")
+    before = db.state_meta.get("goal:parent")
     if route == "manager":
         with pytest.raises(ValueError, match="pending peer"):
             mgr.mark_done("peer said done")
@@ -218,7 +221,7 @@ def test_pending_work_blocks_all_completion_routes(parent, monkeypatch, route):
         assert goals.load_goal("parent").pending_peers
         assert goals.load_goal("parent").status == "active"
         return
-    assert db.get_meta("goal:parent") == before
+    assert db.state_meta.get("goal:parent") == before
 
 
 def test_final_resolution_allows_completion_and_disarms(parent):
@@ -226,7 +229,7 @@ def test_final_resolution_allows_completion_and_disarms(parent):
     register(mgr)
     checkin = CheckinManager(db, "parent", CheckinConfig())
     checkin.reconcile(outstanding_work(db, "parent"), now=100)
-    db.append_message("parent", "tool", PROOF, tool_name="terminal")
+    append_message(raw_holder(db), "parent", "tool", PROOF, tool_name="terminal")
     assert mgr.resolve_peer(PEER, "existing-work", PROOF, expected_instance=mgr.state.created_at)["ok"]
     mgr.mark_done("verified by parent")
     assert goals.load_goal("parent").status == "done"
@@ -258,7 +261,7 @@ def test_explicit_user_clear_retains_existing_semantics(parent):
     assert outstanding_work(db, "parent")
     mgr.clear()
     assert not outstanding_work(db, "parent")
-    assert json.loads(db.get_meta("goal:parent"))["status"] == "cleared"
+    assert json.loads(db.state_meta.get("goal:parent"))["status"] == "cleared"
 
 
 @pytest.mark.parametrize("arg", [
@@ -272,7 +275,7 @@ def test_malformed_peer_input_returns_usage_without_mutation(parent, arg):
     from hermes_cli.goal_peer_command import USAGE
 
     mgr, db = parent
-    before = db.get_meta("goal:parent")
+    before = db.state_meta.get("goal:parent")
     result = command(mgr, "peer " + arg)
     assert result.error and result.output == USAGE
-    assert db.get_meta("goal:parent") == before
+    assert db.state_meta.get("goal:parent") == before

@@ -181,8 +181,7 @@ def test_recovery_output_exemption_excludes_canonical_activation(tmp_path):
     from gateway.runtime_ownership import process_ownership
     from hermes_cli.session_recovery import recover_session_database, SessionRecoverySafetyError
     from persistence_assembly import open_persistence, profile_scope
-    from hermes_state_runtime import admit_session_input
-    from tests.fakes.runtime_owner import begin_runtime_epoch
+    from tests.fixtures.storage_seed import seed_messages, seed_session
 
     source_home, target_home = tmp_path / 'source', tmp_path / 'target'
     source_home.mkdir()

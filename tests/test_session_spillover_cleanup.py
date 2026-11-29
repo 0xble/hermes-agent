@@ -4,10 +4,9 @@ stays available exactly as long as that session does.
 Two halves under test:
 - the age sweep (``cleanup_spillover_cache``) never deletes a referenced archive, and fails
   closed (keeps files) when the reference set is unreadable;
-- ``delete_session`` / ``delete_sessions`` / ``prune_sessions`` capture the doomed messages'
-  pointers inside the delete transaction and unlink the archives afterwards — but only once no
-  SURVIVING session references them (branch/compression siblings may share the pointer)."""
-from tests.fakes.runtime_owner import begin_runtime_epoch as _begin_owned_runtime_epoch
+- ``sessions.delete`` / ``sessions.delete_many`` / ``maintenance.prune_sessions`` capture the doomed
+  messages' pointers inside the delete transaction and the post-commit collection unlinks the archives,
+  but only once no SURVIVING session references them (branch/compression siblings may share the pointer)."""
 
 import os
 import time
@@ -183,9 +182,9 @@ def test_canonical_delete_retires_the_spill_for_collection(_home):
     try:
         _aged_session(db, "s_web", "web.txt")
         spill = _spill(_home, "web.txt")
-        epoch = _begin_owned_runtime_epoch(db, instance_id="owner")
-        rt.mutate_runtime_session(db, epoch=epoch, principal_id="human", session_id="s_web", request_id="del",
-                                  expected_revision=0, expected_generation=0, operation="delete", payload={})
+        epoch = db.runtime.begin_epoch(instance_id="owner")
+        db.runtime.mutate(epoch, principal_id="human", session_id="s_web", request_id="del",
+                          expected_revision=0, expected_generation=0, command=parse_mutation("delete", {}), owner=None)
         assert spill.exists()  # the transaction only records the candidate
         collect_retired_media(db, _home)  # gateway/session_mutations.py runs this after every delete
         assert not spill.exists()

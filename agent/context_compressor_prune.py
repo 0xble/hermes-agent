@@ -224,11 +224,11 @@ class ProactivePruneMixin:
                 rewritten = self._rewrite_pruned_rows_in_place(
                     session_db, session_id, messages, pruned_msgs, model_config_patch, persistence=store)
                 if rewritten is None:
-                    from agent.conversation_compression_archive import commit_compaction, coverage_for_commit, optional_archive_method
+                    from agent.conversation_compression_archive import commit_compaction, coverage_for_commit
                     covered_ids, unresolved_held = coverage_for_commit(
                         session_db, session_id, messages, persistence=store)
-                    optional_archive_method(session_db)(
-                        session_id, pruned_msgs,
+                    commit_compaction(
+                        session_db, store, session_id, pruned_msgs, best_effort=True,
                         model_config_patch=model_config_patch,
                         watermark=watermark,
                         covered_ids=covered_ids, unresolved_held=unresolved_held,
