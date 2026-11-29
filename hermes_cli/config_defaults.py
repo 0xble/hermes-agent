@@ -1950,12 +1950,9 @@ DEFAULT_CONFIG = {
     # promotes dependency-satisfied todos to ready, and fires `hermes -p <assignee> chat -q ...` per
     # claimable task. Run ONE dispatcher per profile; two on the same kanban.db race for claims.
     "kanban": {
-        # Auto-subscribe the originating gateway/TUI session to completion + block events when
-        # kanban_create is called from a session with a persistent delivery channel. Disable for
-        # profiles that prefer explicit kanban_notify-subscribe calls per task.
+        # Auto-subscribe kanban_create's gateway/TUI session to completion + block events (disable
+        # for explicit kanban_notify-subscribe); mode "wake" wakes it without posting a status line.
         "auto_subscribe_on_create": True,
-        # Delivery mode of that auto-subscription: "notify+wake" posts the status line and wakes
-        # the topic; "wake" only wakes it, so the topic decides what the user sees.
         "auto_subscribe_delivery_mode": "notify+wake",
         # Poll and deliver Kanban subscriptions from this gateway. Disable on profiles that do
         # not own notification subscriptions to avoid an idle five-second board probe.

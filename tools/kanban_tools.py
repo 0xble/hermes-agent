@@ -1252,7 +1252,8 @@ def _auto_subscribe_delivery_mode() -> str:
     from hermes_cli import kanban_db_notify as _kbn
     try:
         mode = cfg_get(load_config(), "kanban", "auto_subscribe_delivery_mode", default="notify+wake")
-    except Exception:
+    except Exception:  # health: allow BLE001 -- an unreadable config must not cost the subscription
+        logger.warning("kanban: cannot read auto_subscribe_delivery_mode; using notify+wake", exc_info=True)
         mode = "notify+wake"
     return mode if mode in _kbn._NOTIFY_DELIVERY_MODES else "notify+wake"
 
