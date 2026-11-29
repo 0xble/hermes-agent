@@ -212,8 +212,9 @@ OWNER_RESTART_LIMIT = 3
 
 # ``worker_lost`` reasons (``gateway.session_managed_worker``) that mean the managed-worker channel
 # died under the card, not that the card's own code crashed: the worker's ``managed_worker_failed``
-# error frame (e.g. a persist acknowledgement that timed out while the gateway's loop was blocked)
-# and the owner's read of a closed pipe (``EOFError``). Matched on the recorded reason, never on text.
+# error frame (reserved by the managed worker for persistence/channel failures, e.g. a persist
+# acknowledgement that timed out while the gateway's loop was blocked) and the owner's read of a
+# closed pipe (``EOFError``). Matched on the recorded reason, never on text.
 MANAGED_CHANNEL_LOSS_REASONS = frozenset({"managed_worker_failed", "EOFError"})
 
 

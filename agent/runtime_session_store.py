@@ -51,6 +51,10 @@ class WorkerPersistenceError(RuntimeError):
     pass
 
 
+class WorkerAnswerTimeout(TimeoutError):
+    """The owner did not acknowledge a worker RPC within its receipt budget (a blocked gateway loop)."""
+
+
 class GatewayHandshakeTimeout(TimeoutError):
     """A timeout during the pre-send gateway handshake, with its phase typed."""
 
@@ -312,10 +316,14 @@ class WorkerRPC:
                 except TimeoutError as exc:
                     identity = ' '.join(f'{key}={params[key]}' for key in
                                         ('execution_id', 'session_id', 'generation') if key in params)
-                    raise TimeoutError(f'{method} phase=answer timeout=20s {identity}: {exc}') from exc
-            except BaseException:
+                    raise WorkerAnswerTimeout(f'{method} phase=answer timeout=20s {identity}: {exc}') from exc
+            except BaseException as exc:
                 # Outcome unknown once sent: surface the error and never resend; the next call redials.
                 self._drop()
+                if isinstance(exc, OSError) and not isinstance(exc, TimeoutError):
+                    # A raw socket error on the owner link is the channel's loss, typed so the worker
+                    # reports it as such and a card's own OSError is never mistaken for it.
+                    raise WorkerPersistenceError(f'owner_link_lost: {type(exc).__name__}') from exc
                 raise
             if 'error' in response:
                 raise WorkerPersistenceError(response['error'].get('message', 'persistence_failed'))

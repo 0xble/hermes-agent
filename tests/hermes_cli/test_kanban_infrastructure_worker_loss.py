@@ -61,6 +61,40 @@ def test_one_card_lost_to_eoferror_is_retried_and_its_failure_count_is_unchanged
     assert kbd.check_respawn_guard(board.conn, "t_eof") is None
 
 
+def test_card_side_worker_exception_is_not_mistaken_for_a_channel_loss(board):  # noqa: F811
+    """The worker's broad exception frame is deliberately not infrastructure."""
+    run_id = board.running("t_card_exception", claim_expires_in=900, heartbeat_age=30,
+                           worker_lost="managed_worker_exception")
+    board.conn.execute("UPDATE tasks SET consecutive_failures = ? WHERE id = 't_card_exception'",
+                       (kbd.DEFAULT_FAILURE_LIMIT - 1,))
+    board.conn.commit()
+    board.tick()
+    row, run = board.state("t_card_exception"), board.run(run_id)
+    assert row["status"] == "blocked"
+    assert row["consecutive_failures"] == kbd.DEFAULT_FAILURE_LIMIT
+    assert run["outcome"] == "crashed"
+    assert "infrastructure" not in json.loads(run["metadata"] or "{}")
+
+
+def test_worker_error_frame_reserves_managed_worker_failed_for_persistence_errors():
+    from agent.managed_worker import worker_error_reason
+    from agent.runtime_session_store import WorkerPersistenceError
+
+    assert worker_error_reason(WorkerPersistenceError("owner_unavailable")) == "managed_worker_failed"
+    assert worker_error_reason(RuntimeError("card-side failure")) == "managed_worker_exception"
+    from agent.runtime_session_store import WorkerAnswerTimeout
+    assert worker_error_reason(WorkerAnswerTimeout("worker.persist phase=answer timeout=20s")) == "managed_worker_failed"
+    assert worker_error_reason(ConnectionResetError("a card's tool failed")) == "managed_worker_exception"
+    assert worker_error_reason(ValueError("card-side")) == "managed_worker_exception"
+    try:
+        try:
+            raise WorkerAnswerTimeout("worker.persist phase=answer timeout=20s")
+        except WorkerAnswerTimeout as timeout:
+            raise RuntimeError("wrapped") from timeout
+    except RuntimeError as wrapped:
+        assert worker_error_reason(wrapped) == "managed_worker_failed"
+
+
 def test_three_cards_crashing_with_the_same_non_infrastructure_error_still_trip_as_systemic(board):  # noqa: F811
     """No ``worker_lost``: the card's own worker died the same way 3 times in a tick."""
     for n in range(3):

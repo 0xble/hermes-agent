@@ -22,7 +22,8 @@ Contract tests: `tests/hermes_cli/test_kanban_host_cap.py`, `tests/hermes_cli/te
   its verdict, and a loss during a drain that the owner did not cause is charged. A user's Stop,
   a worker crash, a plain timeout, and rate-limit, billing or terminal provider exits keep their
   existing accounting.
-- A card whose managed-worker channel was lost (`worker_lost` reason `managed_worker_failed`, such as
+- A card whose managed-worker channel was lost (`worker_lost` reason `managed_worker_failed`, reserved
+  by the managed worker for persistence/channel failures, such as
   a persist acknowledgement that timed out behind a blocked gateway loop, or `EOFError` on the
   closed pipe) is an infrastructure loss, matched on the recorded reason and never on worker text.
   The run is recorded `crashed` with `infrastructure`, `consecutive_failures` is untouched, the

@@ -539,6 +539,29 @@ def hello():
     return {'pid': me.pid, 'birth': worker_birth(me), 'ancestors': [p.pid for p in me.parents()[:3]]}
 
 
+def worker_error_reason(exc):
+    """The typed worker error frame reason, never exception text.
+
+    ``managed_worker_failed`` means the worker could not reach its owner: a persistence failure,
+    an owner RPC / handshake that timed out, or a dropped owner link.
+    Any other exception is card-side and stays an ordinary Kanban crash.
+    """
+    from agent.runtime_session_store import GatewayHandshakeTimeout, WorkerAnswerTimeout, WorkerPersistenceError
+    from hermes_state_errors import GatewayOwnerRestartError
+    from websockets.exceptions import ConnectionClosed
+    # Raw OSError is deliberately absent: a card's own tool can raise it. WorkerRPC types the owner
+    # link's socket errors as WorkerPersistenceError instead.
+    lost = (WorkerPersistenceError, WorkerAnswerTimeout, GatewayHandshakeTimeout,
+            GatewayOwnerRestartError, ConnectionClosed)
+    seen = set()
+    while exc is not None and id(exc) not in seen:
+        if isinstance(exc, lost):
+            return 'managed_worker_failed'
+        seen.add(id(exc))
+        exc = exc.__cause__  # explicit chaining only: an incidental __context__ is not the cause
+    return 'managed_worker_exception'
+
+
 def main():
     channel = WorkerChannel(os.fdopen(os.dup(sys.stdout.fileno()), 'wb', buffering=0))  # windows-footgun: ok — binary frames
     os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
@@ -552,10 +575,12 @@ def main():
         channel.send('hello', **hello())
         frame = validate_bootstrap(read_frame(sys.stdin.buffer))
         execute(frame, channel)
-    except Exception:
+    except Exception as exc:
         # Runtime exceptions can contain credentials; the owner gets no raw traceback.
         logger.exception('managed worker failed')
-        channel.send('error', reason='managed_worker_failed')
+        # ``managed_worker_failed`` is reserved for a worker persistence/channel failure. A
+        # card-side exception must remain a card crash, not inherit the infrastructure retry path.
+        channel.send('error', reason=worker_error_reason(exc))
         return 1
     finally:
         channel.stream.close()
