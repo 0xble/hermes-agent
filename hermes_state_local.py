@@ -181,7 +181,10 @@ def moved_receipts(conn, target_ids=None, *, owners=None):
     receipt guards local, and releasing it would strand that transcript. *target_ids* narrows the
     result to the rows one repoint rewrote; *owners* narrows the scan to those owners' receipts."""
     if owners is None:
-        keys, key_params = "m.key GLOB ?", (POLICY_PREFIX + '*',)
+        # The literal is the partial index's own predicate: a bound GLOB cannot imply it, so the
+        # forced index raised "no query solution" and every boot fell back to json-parsing all
+        # receipts (about 8 minutes on a 4.5 GB store, 2026-11-29).
+        keys, key_params = f"m.key GLOB '{POLICY_PREFIX}*'", ()
     else:
         keys, key_params = "m.key IN (SELECT ? || value FROM json_each(?))", (POLICY_PREFIX, json.dumps(list(owners)))
     sql = (
