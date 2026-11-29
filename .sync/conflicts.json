@@ -10045,7 +10045,7 @@
         },
         {
           "type": "ported",
-          "note": "Wrapped command evaluation in a shell group to protect epilogue parsing and added relay parent export support already present in the current code."
+          "note": "Wrapped command evaluation in a shell group to protect epilogue parsing; relay parent export support was already present."
         },
         {
           "type": "ported",
