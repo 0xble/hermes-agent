@@ -63,6 +63,9 @@ class Node {
   setAttribute(k, v) { this.attrs[k] = String(v); }
   removeAttribute(k) { delete this.attrs[k]; }
   getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; }
+  // What the inspection script asks of a control beyond its attributes.
+  matches(sel) { return sel === ":disabled" ? Boolean(this.disabled) : false; }
+  getBoundingClientRect() { return { width: 100, height: 20 }; }
   dispatchEvent(e) { for (const l of this.listeners) l(e); return true; }
   focus() { focusOn(this); }
 }
@@ -72,6 +75,13 @@ class Root {
   querySelectorAll(sel) {
     const nodes = this.all();
     if (sel === "*") return nodes;
+    if (sel.includes(",")) {
+      const parts = sel.split(",").map((p) => p.trim());
+      return nodes.filter((n) => parts.some((p) => this.querySelectorAll(p).includes(n)));
+    }
+    if (/^[a-z]+$/.test(sel)) return nodes.filter((n) => n.tagName === sel.toUpperCase());
+    const unquoted = sel.match(/^\[([\w-]+)=([\w-]+)\]$/);
+    if (unquoted) return nodes.filter((n) => n.getAttribute(unquoted[1]) === unquoted[2]);
     let m = sel.match(/^\[([\w-]+)="(.*)"\]$/);
     if (m) return nodes.filter((n) => n.getAttribute(m[1]) === m[2]);
     m = sel.match(/^\[([\w-]+)\]$/);
@@ -231,7 +241,8 @@ class TestReadBack:
         setup = """
           const s = stamp(select(document, [["", "Choose"], ["7", " July "]], 0), 3);
         """
-        fills = [{"index": 3, "token": "cc-exp-month", "value": "july"}]
+        # A plain (address) select: a card field goes by the shared checkout fill instead.
+        fills = [{"index": 3, "token": "address-level1", "value": "july"}]
         expr = ("(() => { " + build_fill_js(fills, expected_origin="https://example.com", nonce=NONCE)
                 + "; return " + build_fill_verify_js(fills, nonce=NONCE, expected_origin=ORIGIN) + "; })()")
         assert _run(setup, expr) == {"landed": 1, "reverted": 0, "missing": []}

@@ -60,7 +60,9 @@ def _fill(page, remember=True, origin="https://login.example"):
     controls = [LoginControl.from_dict(raw) for raw in json.loads(page.evaluate(build_inspection_js(nonce)))]
     classified = [c for c in (classify_login_control(control) for control in controls) if c]
     fills = select_password_fill(classified, "pw-value")
-    return json.loads(page.evaluate(build_fill_js(fills, expected_origin=origin, nonce=nonce, remember=remember)))
+    # A plain (remember=False) login fill is the guarded fill, whose verdict is an object, not JSON text.
+    verdict = page.evaluate(build_fill_js(fills, expected_origin=origin, nonce=nonce, remember=remember))
+    return json.loads(verdict) if isinstance(verdict, str) else verdict
 
 
 def _checked(page, box_id):
@@ -184,7 +186,7 @@ def test_origin_change_writes_and_ticks_nothing(page):
 def test_remember_off_leaves_box_alone(page, checked):
     _open(page, inside=_box("rm", "Remember me", "checked" if checked else ""))
     result = _fill(page, remember=False)
-    assert result["filled"] == 1 and result["remembered"] is False
+    assert result["filled"] == 1 and result.get("remembered", False) is False
     assert _checked(page, "rm") is checked and page.evaluate("window.clicks") == []
 
 
@@ -455,7 +457,9 @@ def test_remember_fill_and_automatic_code_stay_inside_backend_context(page, acti
     assert _checked(page, "trust") is expected
     assert page.evaluate("window.seen") == [expected]
     resolver = "resolve_password" if action == "fill" else "resolve_otp"
-    assert backend.calls == ["meta", "enter", "meta", resolver, "write", "exit"]
+    # The write, then (for a password) the read-backs, all secret-bearing scripts inside the context.
+    calls = [c for i, c in enumerate(backend.calls) if c != "write" or backend.calls[i - 1] != "write"]
+    assert calls == ["meta", "enter", "meta", resolver, "write", "exit"]
     assert backend.active is False
     assert "fixture-password" not in json.dumps(outcome) and "246810" not in json.dumps(outcome)
 

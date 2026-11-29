@@ -19,6 +19,7 @@ import os
 import shutil
 import stat
 import sys
+from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import patch
 
@@ -415,6 +416,8 @@ class TestBrowserVaultTools:
             return {"success": True, "result": json.dumps(controls)}
 
         def fake_eval_secret(task_id, expression):
+            if "reverted" in expression:  # read-back pass (build_fill_verify_js)
+                return {"success": True, "result": json.dumps({"landed": 1, "reverted": 0, "missing": []})}
             return {"success": True, "result": json.dumps({"filled": 1})}
 
         with patch("agent.vault_store.get_vault_store", return_value=store), \
@@ -465,7 +468,7 @@ class TestBrowserVaultTools:
 
         meta = self._manager_meta()
 
-        class _ManagerBackend(LocalLoginBackend):
+        class _ManagerBackend:
             name, display_name, needs_unlock = "onepassword", "1Password", False
 
             def is_unlocked(self):
@@ -473,6 +476,9 @@ class TestBrowserVaultTools:
 
             def get_meta(self, handle):
                 return meta if handle == meta.id else None
+
+            def fill_context(self):
+                return nullcontext()
 
             def resolve_password(self, handle):
                 return "s3cret-pw"
@@ -512,7 +518,7 @@ class TestBrowserVaultTools:
 
         meta = self._manager_meta()
 
-        class _ManagerBackend(LocalLoginBackend):
+        class _ManagerBackend:
             name, display_name, needs_unlock = "onepassword", "1Password", False
 
             def is_unlocked(self):
@@ -574,6 +580,7 @@ class TestBrowserVaultTools:
             "kind": "login",
             "origin": "https://example.com",
             "identifier_filled": False,
+            "remembered": False,
         }
         assert "s3cret-pw" not in raw
         # The secret expression only ever goes through the secret eval path,
@@ -1576,20 +1583,20 @@ class TestBrowserVaultTools:
                 return {"success": True, "result": "https://example.com/login"}
             return {"success": True, "result": json.dumps(controls)}
 
-        # No supervisor registered and the local daemon exposes no CDP endpoint → the fill refuses.
-        # The daemon may be asked for its endpoint (`get cdp-url`, no secret) but NEVER handed an
-        # `eval` carrying the password: that is the argv exposure this test pins.
+        # No supervisor registered and the task's session exposes no CDP endpoint → the fill refuses.
+        # There is no other path the password could take (argv, a subprocess eval): nothing is attached
+        # and nothing evaluates the secret-bearing script.
         with patch("agent.vault_store.get_vault_store", return_value=store), \
              patch.object(browser_vault_tool, "_eval_js", side_effect=fake_eval), \
-             patch("tools.browser_supervisor.SUPERVISOR_REGISTRY") as reg, \
-             patch("tools.browser_tool_session._run_browser_command", return_value={"success": False}) as run_cmd:
+             patch("tools.browser_session.session_for_task", return_value={}), \
+             patch("tools.browser_supervisor.SUPERVISOR_REGISTRY") as reg:
             reg.get.return_value = None
             raw = browser_vault_tool.browser_vault_fill(meta.id)
         out = json.loads(raw)
         assert out["success"] is False
         assert out["error_type"] == "supervisor_required"
-        assert all(call.args[1] == "get" for call in run_cmd.call_args_list), run_cmd.call_args_list
-        assert "s3cret-pw" not in json.dumps([str(c) for c in run_cmd.call_args_list]) and "s3cret-pw" not in raw
+        reg.get_or_start.assert_not_called()
+        assert "s3cret-pw" not in json.dumps([str(c) for c in reg.mock_calls]) and "s3cret-pw" not in raw
 
 
     def test_vault_canary_redacted_from_browser_cdp_results(self, store):
@@ -1664,9 +1671,9 @@ class TestBrowserVaultTools:
 
         def fake_eval_secret(task_id, expression):
             secret_exprs.append(expression)
-            if "reverted" in expression:  # read-back pass
-                return {"success": True, "result": json.dumps({"landed": 3, "reverted": 0, "missing": []})}
-            return {"success": True, "result": json.dumps({"filled": 3})}
+            return {"success": True, "result": json.dumps({"filled": 3, "fieldResults": [
+                {"token": token, "status": "missing" if partial and token != "cc-number" else "filled"}
+                for token in ("cc-number", "cc-exp", "cc-csc")]})}
 
         try:
             with patch("agent.vault_store.get_vault_store", return_value=store), \
@@ -1680,14 +1687,16 @@ class TestBrowserVaultTools:
             with patch("agent.vault_store.get_vault_store", return_value=store), \
                  patch.object(browser_vault_tool, "_eval_js", side_effect=fake_eval), \
                  patch.object(browser_vault_tool, "_eval_js_secret", side_effect=fake_eval_secret), \
+                 patch("tools.approval_context.get_current_session_key", return_value="new-session"), \
                  patch("tools.approval_prompt.request_elicitation_consent", return_value="accept"):
                 raw = browser_vault_tool.browser_vault_fill(meta.id)
             out = json.loads(raw)
-            assert out["success"] is True and out["fields"] == ["cc-csc", "cc-exp", "cc-number"]
+            assert out["success"] is (not partial) and out["partial"] is partial
+            assert out["fields"] == (["cc-number"] if partial else ["cc-csc", "cc-exp", "cc-number"])
+            assert out["missing_fields"] == (["cc-csc", "cc-exp-month", "cc-exp-year"] if partial else [])
             assert _CARD["card_number"] not in raw and _CARD["cvc"] not in raw
-            # the fill, then the read-back that proves the page kept it
-            assert _CARD["card_number"] in secret_exprs[0] and "07/29" in secret_exprs[0]
-            assert secret_exprs[1:] and all("reverted" in e for e in secret_exprs[1:])
+            # the fill, then the value-blind verification pass over every target
+            assert len(secret_exprs) == 2 and _CARD["card_number"] in secret_exprs[0] and "07/29" in secret_exprs[0]
             assert '"index": 3' not in secret_exprs[0]  # the email box is never a card target
             assert _CARD["card_number"] not in redact.redact_sensitive_text(f"dom says {_CARD['card_number']}")
         finally:
@@ -1954,6 +1963,34 @@ class TestTwoFactor:
             assert out["error_type"] == "fill_not_written"
         assert page["stamped"] is False
 
+    def test_saved_authenticator_key_allows_https_upgrade_for_login(self, store):
+        from tools import browser_vault_tool
+
+        meta = store.add_item(
+            "login", "gh", {"identifier_type": "username", "identifier": "tek", "password": "pw",
+                         "otp_secret": "JBSWY3DPEHPK3PXP"}, origin="http://github.com",
+        )
+        controls = [{"index": 0, "type": "text", "name": "otp", "label": "Authentication code",
+                     "autocomplete": "one-time-code"}]
+        seen = {}
+
+        def fake_eval(task_id, expr):
+            return {"success": True, "result": json.dumps(controls) if "querySelectorAll" in expr else "https://github.com/sessions/two-factor"}
+
+        def fake_secret(task_id, expr):
+            seen["expr"] = expr
+            return {"success": True, "result": json.dumps({"filled": 1})}
+
+        with patch("agent.vault_store.get_vault_store", return_value=store), \
+             patch.object(browser_vault_tool, "_focus_bound_origin", lambda *a, **k: None), \
+             patch.object(browser_vault_tool, "_eval_js", side_effect=fake_eval), \
+             patch.object(browser_vault_tool, "_eval_js_secret", side_effect=fake_secret):
+            out = json.loads(browser_vault_tool.browser_vault_enter_code(meta.id, task_id="otp-upgrade"))
+
+        assert out["success"] is True
+        assert out["source"] == "local"
+        assert re.search(r'"value": "\d{6}"', seen["expr"])
+
     def test_without_a_key_the_user_is_asked_and_split_boxes_get_one_digit_each(self, store):
         from agent.vault_backends import unlock as unlock_mod
         from tools import browser_vault_tool
@@ -2096,3 +2133,9 @@ class TestTwoFactor:
              patch.object(browser_vault_tool, "_eval_js", side_effect=fake_eval):
             out = json.loads(browser_vault_tool.browser_vault_enter_code(task_id="t"))
         assert out["error_type"] == "no_code_field"
+        assert "1Password passkey" in out["error"]
+        assert "issuer's web or desktop path" in out["error"]
+        assert "phone-only approval" in out["error"]
+        assert "Never use iPhone Mirroring" in out["error"]
+        assert "passkey not in 1Password" in out["error"]
+        assert "intended identity" in out["error"]

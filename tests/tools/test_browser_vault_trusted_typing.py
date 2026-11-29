@@ -64,6 +64,10 @@ class _Supervisor:
             return {"landed": expression.count('"index"'), "reverted": 0, "missing": []}
         if "unstamped" in expression:
             return {"unstamped": True}
+        if "fieldResults" in expression:  # the shared checkout fill (cards): a per-field receipt
+            fills = json.loads(expression.split("const fills = ", 1)[1].split(";", 1)[0])
+            return json.dumps({"filled": len(fills),
+                               "fieldResults": [{"token": f["token"], "status": "filled"} for f in fills]})
         if "filled }" in expression:
             return {"filled": expression.count('"index"')}
         return self.controls
@@ -427,7 +431,9 @@ def test_card_values_are_never_sent_as_keystrokes(tmp_path):
     """A card number and CVC are secrets like the password: the guarded JS write, never insert_text."""
     from tools import browser_vault_tool
 
+    # A complete card form: a payment fill succeeds only once number, expiry and CVC are all confirmed.
     controls = [{"autocomplete": "cc-number", "formIndex": 0, "index": 0, "label": "", "name": "card", "type": "text"},
+                {"autocomplete": "cc-exp", "formIndex": 0, "index": 2, "label": "", "name": "exp", "type": "text"},
                 {"autocomplete": "cc-csc", "formIndex": 0, "index": 1, "label": "", "name": "cvc", "type": "text"}]
     sup = _Supervisor(controls)
     store = VaultStore(base_dir=tmp_path / "vault")
@@ -438,10 +444,10 @@ def test_card_values_are_never_sent_as_keystrokes(tmp_path):
          patch.object(browser_vault_tool, "_ensure_supervisor", return_value=sup), \
          patch.object(browser_vault_tool, "_page_backend", return_value=None), \
          patch.object(browser_vault_tool, "_bot_desktop_browser_session", return_value=False), \
-         patch.object(browser_vault_tool, "_confirm_payment_fill", return_value=True), \
+         patch.object(browser_vault_tool, "_confirm_payment_fill", return_value="accept"), \
          patch.object(browser_vault_tool, "_FILL_VERIFY_STABLE_S", 0):
         out = json.loads(browser_vault_tool.browser_vault_fill(meta.id, task_id="t"))
-    assert out["success"] is True and out["filled_fields"] == 2, out
+    assert out["success"] is True and out["filled_fields"] == 3, out
     assert sup.typed == []
 
 
