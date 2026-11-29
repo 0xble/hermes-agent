@@ -600,8 +600,8 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
         ``cwd_fallback`` lets the ``cd`` walk up from a missing *cwd* (see ``execute``)."""
         from agent.delegation_context import in_process_child_relay_parent_address
         from agent.incognito import is_incognito
-        own, *seed_paths = self._shell_state_paths()
-        seeds = [self._quote_shell_path(p) for p in seed_paths]
+        own, *seed_paths = self._shell_state_snapshot_paths()
+        seeds = [self._quote_shell_path(p) for p in (*seed_paths, self._snapshot_path)] if own else []
         private_scratch = ""
         if self.uses_host_filesystem:
             from agent.incognito_private_dir import private_path_for_current_session
@@ -792,7 +792,8 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
         ``result["output"]``. ``result["cwd_observed"]``/``["cwd"]`` are set only when THIS
         command emitted a marker: a killed/timed-out command emits none. Concurrent callers
         must read ``result["cwd"]`` rather than ``self.cwd``."""
-        pipe_split = _split_cwd_marker(result.get("output", ""), self._pipe_marker) if self._pipe_marker else None
+        pipe_split = (_split_cwd_marker(result.get("output", ""), self._pipe_marker, validate_cwd=False)
+                      if self._pipe_marker else None)
         if pipe_split is not None:
             statuses, cleaned = pipe_split
             result["output"] = cleaned
@@ -837,11 +838,13 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
         command: str,
         cwd: str = "",
         *,
-        timeout: int | None = None,
+        timeout: float | None = None,
         stdin_data: str | None = None,
         rewrite_compound_background: bool = True,
         bounded_capture: bool = False,
         yield_handler: Callable[[ProcessHandle, str], dict] | None = None,
+        yield_after_seconds: float | None = None,
+        yield_when: Callable[[], bool] | None = None,
         allow_cwd_fallback: bool = False) -> dict:
         """Execute a command, return {"output": str, "returncode": int}. ``bounded_capture=True``
         caps retention at ``tool_output.max_bytes`` WHILE draining; only the foreground terminal

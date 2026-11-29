@@ -9944,8 +9944,22 @@
       "failed": 3,
       "fuzzed": 0,
       "bucket": "3-5 failed",
-      "status": "partial-rejects",
-      "test": false
+      "status": "resolved",
+      "test": false,
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Used resolved shell-state snapshot paths and preserved relay/incognito behavior in command wrapping."
+        },
+        {
+          "type": "ported",
+          "note": "Parsed PIPESTATUS markers without applying absolute-CWD validation."
+        },
+        {
+          "type": "ported",
+          "note": "Accepted fractional execute timeouts and exposed admission-yield callback parameters."
+        }
+      ]
     },
     {
       "path": "tools/environments/base_session_env.py",
