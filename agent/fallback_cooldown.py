@@ -16,8 +16,14 @@ logger = logging.getLogger(__name__)
 _RATE_LIMIT_FAILOVER_REASONS = frozenset({FailoverReason.rate_limit, FailoverReason.billing, FailoverReason.upstream_rate_limit})
 # Reasons that arm the shared primary cooldown. An overloaded primary (529, or 503 with an
 # overload body) is as unusable for the next minutes as a rate-limited one, so it takes the same
-# shared record, backoff and single outage notice. Generic 5xx and transport faults do not.
-_SHARED_COOLDOWN_REASONS = _RATE_LIMIT_FAILOVER_REASONS | {FailoverReason.overloaded}
+# shared record, backoff and single outage notice. Generic 5xx, billing failures and transport
+# faults do not.
+# Billing is deliberately excluded: it names the auth lane that rejected the request, not the
+# model. The credential pool records that lane's cooldown, so a model-wide breaker would hide a
+# healthy subscription lane behind a depleted metered one.
+_SHARED_COOLDOWN_REASONS = frozenset({
+    FailoverReason.rate_limit, FailoverReason.upstream_rate_limit, FailoverReason.overloaded,
+})
 
 # Delegated, cron, and other unattended runs should give a temporarily unhealthy provider a
 # chance to recover before spending the next fallback route.  Three minutes is long enough to

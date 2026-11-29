@@ -177,6 +177,33 @@ def test_long_probe_lease_does_not_preserve_malformed_record(invalid_field):
     assert agent._shared_primary_probe_token is None
 
 
+def test_legacy_billing_record_is_not_adopted_as_model_cooldown(monkeypatch):
+    """A billing record written before lane scoping must not keep a healthy model cooled."""
+    from agent.shared_primary_cooldown_runtime import _adopt_shared_primary_cooldown
+
+    now = 1_900_000_000.0
+    monkeypatch.setattr(spc.time, "time", lambda: now)
+    assert spc.arm_cooldown(ROUTE, reason=FailoverReason.billing) is None
+    record = {
+        **spc._route_fields(ROUTE),
+        "reset_at": now + 86_400, "recorded_at": now,
+        "reason": FailoverReason.billing.value, "outage_id": "legacy-billing",
+    }
+    with spc._locked_state() as (path, state):
+        key = spc.route_key(provider=ROUTE[0], base_url=ROUTE[1], model=ROUTE[2])
+        state["routes"][key] = record
+        spc._write_state(path, state)
+    agent = SimpleNamespace(
+        provider=ROUTE[0], base_url=ROUTE[1], model=ROUTE[2], _primary_runtime=None,
+        _fallback_chain=[{"provider": "openai", "model": "fallback"}],
+        _shared_primary_cooldown_record=None, _shared_primary_probe_token=None,
+    )
+
+    assert _adopt_shared_primary_cooldown(agent) is False
+    assert agent._shared_primary_cooldown_record is None
+    assert spc.read_cooldown(ROUTE) is None
+
+
 def test_expired_runtime_owner_reclaims_before_request(monkeypatch):
     from agent.shared_primary_cooldown_runtime import _adopt_shared_primary_cooldown
 

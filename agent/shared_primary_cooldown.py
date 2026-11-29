@@ -17,6 +17,7 @@ Invariants:
 from __future__ import annotations
 
 from agent.fallback_cooldown import _SHARED_COOLDOWN_REASONS
+from agent.error_classifier import FailoverReason
 from agent.notice_style import ContextNotice
 
 import contextlib
@@ -343,6 +344,12 @@ def _merge_duplicate_routes(state: dict[str, Any]) -> bool:
     for raw_key, raw_entry in list(state["routes"].items()):
         if not isinstance(raw_entry, dict):
             continue
+        # Releases before billing became lane-scoped persisted it in the model-wide breaker.
+        # Drop those records during every state transaction so they cannot keep cooling a healthy
+        # subscription route after an upgrade, regardless of which reader reaches the store first.
+        if str(raw_entry.get("reason") or "") == FailoverReason.billing.value:
+            changed = True
+            continue
         route = route_from_record(raw_entry)
         key = route_key(provider=route[0], base_url=route[1], model=route[2])
         entry = dict(raw_entry)
@@ -430,6 +437,10 @@ def arm_cooldown(
     request_started_at: Any = None, short_window: bool = False,
 ) -> dict[str, Any] | None:
     """Create or re-arm a route outage and return its durable record."""
+    if getattr(reason, "value", reason) == FailoverReason.billing.value:
+        # Billing is credential-lane state. Never create a model-wide record, even if a
+        # future caller reaches this durable writer without going through the arming helper.
+        return None
     now = time.time()
     # All callers may receive provider hints in epoch seconds, epoch milliseconds, or ISO-8601
     # form. Normalize at the durable boundary so a new caller cannot silently fall back to 60 s.

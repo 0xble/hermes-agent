@@ -56,6 +56,23 @@ def test_fallback_429_does_not_bench_a_primary_sharing_its_provider_name(fb_mode
     assert (agent.provider, agent.model, agent.base_url.rstrip("/")) == ("custom", "primary-model", _PRIMARY_URL)
 
 
+def test_fallback_billing_exhaustion_keeps_uncooled_recheck(monkeypatch):
+    """A billing failure on the fallback must not turn the primary into a 5-second cooldown."""
+    from agent.chat_completion_helpers import try_activate_fallback
+    from agent.fallback_route_recovery import _mid_turn_recovery_allowed
+
+    agent = _agent([{"provider": "custom", "model": "fallback-model", "base_url": _FALLBACK_URL}])
+    with patch("agent.auxiliary_client.resolve_provider_client",
+               return_value=(_fallback_client(_FALLBACK_URL), "fallback-model")):
+        assert try_activate_fallback(agent, reason=FailoverReason.server_error) is True
+        assert try_activate_fallback(agent, reason=FailoverReason.billing) is False
+
+    assert not getattr(agent, "_rate_limited_until", 0)
+    assert getattr(agent, "_fallback_episode_cooled", None) is False
+    assert getattr(agent, "_uncooled_recheck_at", None) is not None
+    assert _mid_turn_recovery_allowed(agent) is False
+
+
 def test_primary_429_still_benches_the_primary():
     """The guard narrows only chain-switches: leaving the primary on a 429 still arms its cooldown."""
     agent = _agent([{"provider": "custom", "model": "fallback-model", "base_url": _FALLBACK_URL}])

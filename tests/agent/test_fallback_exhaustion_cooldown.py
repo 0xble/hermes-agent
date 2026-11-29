@@ -12,7 +12,8 @@ throttle on the non-rate-limit path.
 The fix arms a short cooldown via the existing ``_rate_limited_until`` gate
 when the chain exhausts on a non-rate-limit failure, so the next turn's
 restore stays gated (and does NOT reset the index) until the cooldown clears.
-Rate-limit / billing failures keep their own 60s cooldown and are unaffected.
+Rate-limit failures keep their own 60s cooldown and are unaffected. Billing is lane-scoped and
+arms no model-wide cooldown.
 """
 
 from unittest.mock import MagicMock, patch
