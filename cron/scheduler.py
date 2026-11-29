@@ -2699,12 +2699,11 @@ def run_job(
             _worker_state.get("future"), _session_db, agent, job_id, job_name, _cron_session_id,
             workdir=scope.workdir)
         scope.exit()
-        if _session_db and not _worker_teardown_deferred:
-            if agent is None:
-                from hermes_state_registry import release_or_close
-                _run_cron_cleanup_with_timeout(
-                    lambda: release_or_close(_session_db), job_id=job_id,
-                    label="unused session store release")
+        if not _worker_teardown_deferred:
+            if agent is None:  # also when the store never opened: an agent needs it first
+                from cron.scheduler_unused_session import close_unused_session
+                close_unused_session(_session_db, owner_execution, _cron_session_id, job_id,
+                                     _run_cron_cleanup_with_timeout)
             else:
                 # Finalization is best-effort bookkeeping: it must never replace the run's
                 # result or skip the agent teardown below.
