@@ -27,6 +27,7 @@ from persistence.gateway.routing import (
     END_REASON_SUPERSEDED_BY_REPAIR,
     ORPHAN_ADOPTION_MAX_GAP_S,
     PEER_RESET_END_REASONS,
+    TOPIC_ICON_HISTORY_LIMIT,
     TOPIC_SCHEMA_META_KEY,
     NeverActivePrune,
     NeverActiveSession,
@@ -34,6 +35,10 @@ from persistence.gateway.routing import (
     RecoveredPeerSession,
     TopicAlreadyLinked,
     TopicBinding,
+    TopicIconState,
+    TopicOwner,
+    TopicOwnerConflict,
+    TopicTitleCandidate,
     normalize_topic_profile_name,
     route_namespace,
 )
@@ -199,6 +204,18 @@ class InMemoryRoutingRepository:
         rows = [(key, text) for key, text in entries.items() if key and text]
         skipped = {key for key, text in rows if self._route_retired(key, text, now)}
         self._index()[routing_scope] = {key: StoredRoute.of(key, text) for key, text in rows if key not in skipped}
+        return skipped
+
+    def apply_routing_delta(self, upserts: Mapping[str, str], removed: Iterable[str], *, routing_scope: str = "",
+                            held: set[str] | None = None) -> set[str] | None:
+        now = time.time()
+        upserts = {key: text for key, text in upserts.items() if key and text}
+        index = self._index().setdefault(routing_scope, {})
+        for key in removed:
+            if key and key not in upserts:
+                index.pop(key, None)
+        skipped = {key for key, text in upserts.items() if self._route_retired(key, text, now)}
+        index.update({key: StoredRoute.of(key, text) for key, text in upserts.items() if key not in skipped})
         return skipped
 
     def load_routing_entries(self, *, routing_scope: str = "") -> dict[str, str]:
@@ -667,6 +684,7 @@ class InMemoryRoutingRepository:
         profile_name: str = "default",
         expected_session_id: str | None = None,
         move_session: bool = False,
+        only_if_unbound: bool = False,
     ) -> bool:
         self.prepare_topic_storage()
         _modes, bindings = self._topic_tables()  # type: ignore[misc]
@@ -687,12 +705,112 @@ class InMemoryRoutingRepository:
             del bindings[old_key]
         fields = {"user_id": str(user_id), "session_key": str(session_key), "session_id": SessionId(sid), "managed_mode": managed_mode, "updated_at": now}
         existing = bindings.get(key)
+        if only_if_unbound and existing is not None:
+            return True
         bindings[key] = (
             dataclasses.replace(existing, **fields)
             if existing is not None
             else TopicBinding(profile_name=key[0], chat_id=key[1], thread_id=key[2], linked_at=now, **fields)
         )
         return True
+
+    def unbind_session_peer(self, session_key: str, expected_session_id: str) -> bool:
+        holding = [scoped for scoped in self._index().values() if session_key in scoped]
+        if any(_route_sid(scoped[session_key]) != expected_session_id for scoped in holding):
+            return False
+        for scoped in holding:
+            del scoped[session_key]
+        row = self._sessions().get(expected_session_id)
+        if row is not None and row.get("session_key") == session_key:
+            row["session_key"] = None
+        return True
+
+    def live_topic_title_candidates(self, *, chat_id: str, topic_name: str,
+                                    profile_name: str = "default") -> tuple[TopicTitleCandidate, ...]:
+        found = []
+        for binding in self.list_topic_bindings_for_chat(chat_id=chat_id, profile_name=profile_name):
+            row = self._sessions().get(binding.session_id) or {}
+            if (row.get("title") == topic_name and normalize_topic_profile_name(row.get("profile_name")) == binding.profile_name
+                    and row.get("ended_at") is None and not row.get("archived") and not row.get("hidden")):
+                found.append(TopicTitleCandidate(binding=binding, title=topic_name))
+        return tuple(found)
+
+    # Owners and icons are fork-only topic tables; this reference keeps them as plain dicts in the scope store.
+
+    def _owners(self) -> dict[tuple[str, str, str], TopicOwner]:
+        owners: dict[tuple[str, str, str], TopicOwner] = self._store().setdefault("topic_owners", {})
+        return owners
+
+    def get_topic_owner(self, *, chat_id: str, owner_key: str, profile_name: str = "default") -> TopicOwner | None:
+        return self._owners().get((normalize_topic_profile_name(profile_name), str(chat_id), str(owner_key)))
+
+    def get_topic_owner_for_thread(self, *, chat_id: str, thread_id: str, profile_name: str = "default") -> TopicOwner | None:
+        pair = (normalize_topic_profile_name(profile_name), str(chat_id))
+        return next((owner for key, owner in self._owners().items()
+                     if key[:2] == pair and owner.thread_id == str(thread_id) and owner.status == "active"), None)
+
+    def reserve_topic_owner(self, *, chat_id: str, owner_key: str, topic_name: str, profile_name: str = "default") -> TopicOwner:
+        key = (normalize_topic_profile_name(profile_name), str(chat_id), str(owner_key))
+        if (existing := self._owners().get(key)) is not None:
+            return existing
+        now = time.time()
+        self._owners()[key] = TopicOwner(profile_name=key[0], chat_id=key[1], owner_key=key[2], thread_id=None,
+                                         topic_name=str(topic_name), status="creating", canonical_owner_key=None,
+                                         created_at=now, updated_at=now)
+        return dataclasses.replace(self._owners()[key], reserved=True)
+
+    def _update_owner(self, chat_id: str, owner_key: str, profile_name: str, statuses, **fields: Any) -> TopicOwner | None:
+        key = (normalize_topic_profile_name(profile_name), str(chat_id), str(owner_key))
+        owner = self._owners().get(key)
+        if owner is not None and (statuses is None or owner.status in statuses):
+            owner = self._owners()[key] = dataclasses.replace(owner, updated_at=time.time(), **fields)
+        return owner
+
+    def activate_topic_owner(self, *, chat_id: str, owner_key: str, thread_id: str, topic_name: str,
+                             profile_name: str = "default") -> TopicOwner | None:
+        current = self.get_topic_owner(chat_id=chat_id, owner_key=owner_key, profile_name=profile_name)
+        holder = self.get_topic_owner_for_thread(chat_id=chat_id, thread_id=thread_id, profile_name=profile_name)
+        if current is not None and current.status == "creating" and holder is not None and holder.owner_key != str(owner_key):
+            self.set_topic_owner_state(chat_id=chat_id, owner_key=owner_key, status="conflict",
+                                       canonical_owner_key=holder.owner_key, profile_name=profile_name)
+            raise TopicOwnerConflict(str(owner_key), str(thread_id), holder.owner_key)
+        return self._update_owner(chat_id, owner_key, profile_name, {"creating"}, thread_id=str(thread_id),
+                                  topic_name=str(topic_name), status="active")
+
+    def share_topic_owner(self, *, chat_id: str, owner_key: str, canonical_owner_key: str, topic_name: str,
+                          profile_name: str = "default") -> TopicOwner | None:
+        return self._update_owner(chat_id, owner_key, profile_name, {"creating", "conflict", "retired"}, thread_id=None,
+                                  topic_name=str(topic_name), status="active", canonical_owner_key=str(canonical_owner_key))
+
+    def set_topic_owner_state(self, *, chat_id: str, owner_key: str, status: str, canonical_owner_key: str | None = None,
+                              profile_name: str = "default") -> TopicOwner | None:
+        if status not in {"unresolved", "retired", "conflict", "active"}:
+            raise ValueError("invalid Telegram topic owner state")
+        return self._update_owner(chat_id, owner_key, profile_name, None, status=status,
+                                  canonical_owner_key=canonical_owner_key)
+
+    def record_topic_icon(self, *, chat_id: str, thread_id: str, custom_emoji_id: str | None, emoji: str | None,
+                          owner: str = "auto", profile_name: str = "default") -> None:
+        if owner not in {"auto", "manual"}:
+            raise ValueError("owner must be auto or manual")
+        icons: dict = self._store().setdefault("topic_icons", {})
+        icons[(normalize_topic_profile_name(profile_name), str(chat_id), str(thread_id))] = TopicIconState(
+            custom_emoji_id=custom_emoji_id, emoji=emoji, owner=owner, updated_at=time.time())
+
+    def get_topic_icon_state(self, *, chat_id: str, thread_id: str, profile_name: str = "default") -> TopicIconState | None:
+        return self._store().get("topic_icons", {}).get((normalize_topic_profile_name(profile_name), str(chat_id), str(thread_id)))
+
+    def record_topic_icon_history(self, *, chat_id: str, emoji: str, custom_emoji_id: str | None = None,
+                                  profile_name: str = "default") -> None:
+        history: dict = self._store().setdefault("topic_icon_history", {})
+        picks = history.setdefault((normalize_topic_profile_name(profile_name), str(chat_id)), [])
+        picks.insert(0, str(emoji))
+        del picks[TOPIC_ICON_HISTORY_LIMIT:]
+
+    def recent_topic_icons(self, *, chat_id: str, limit: int = TOPIC_ICON_HISTORY_LIMIT,
+                           profile_name: str = "default") -> tuple[str, ...]:
+        picks = self._store().get("topic_icon_history", {}).get((normalize_topic_profile_name(profile_name), str(chat_id)), [])
+        return tuple(picks[:max(1, int(limit))])
 
 
 register_repository("routing", InMemoryRoutingRepository)

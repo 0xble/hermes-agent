@@ -103,7 +103,7 @@ def test_unavailable_state_refuses_turn_when_fallback_cannot_bind(tmp_path, monk
 
 def test_unavailable_adoption_keeps_cached_record_and_deadline(tmp_path, monkeypatch):
     from unittest.mock import patch
-    from tests.agent.test_shared_primary_cooldown import _CHAIN, _agent_with_chain, _fallback_client
+    from tests.agent.test_shared_primary_cooldown import _CHAIN, _agent_with_chain, _fallback_client, _pending
     from agent.agent_runtime_helpers import _adopt_shared_primary_cooldown
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
@@ -122,7 +122,7 @@ def test_unavailable_adoption_keeps_cached_record_and_deadline(tmp_path, monkeyp
         assert agent.model == "fallback-one"
         assert agent._shared_primary_cooldown_record == record
         assert agent._rate_limited_until == deadline
-        notices = getattr(agent, "_pending_fallback_notice", [])
+        notices = _pending(agent)
         assert any("cooldown state unreadable" in notice for notice in notices)
         assert not any("provider failure" in notice for notice in notices)
     finally:

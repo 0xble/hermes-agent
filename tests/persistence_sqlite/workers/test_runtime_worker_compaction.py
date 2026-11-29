@@ -1,7 +1,9 @@
 """Watermarked compaction and rotation share the worker receipt transaction."""
 import pytest
 
-from persistence.sqlite.conversation._store.messages import append_messages_batch, get_messages_as_conversation
+from persistence.sqlite.conversation._store.messages import (
+    append_messages_batch, archive_and_compact, get_messages_as_conversation,
+)
 from persistence.sqlite.conversation._store.sessions import create_session, get_session
 from tests.persistence_sqlite.workers._runtime_worker import worker as worker  # noqa: PLC0414 -- the self-alias is load-bearing: it suppresses F811 for the pytest fixture parameter shadowing this import
 
@@ -114,21 +116,22 @@ def test_micro_compaction_live_dicts_persist_through_the_worker_like_direct(work
 @pytest.mark.parametrize('durable_identity', [False, True])
 def test_worker_stale_compaction_is_acknowledged_without_mutation_or_sticky_failure(worker, durable_identity):
     from agent.context_compressor import COMPRESSED_SUMMARY_METADATA_KEY, StaleHeldHistory
-    db, store = worker
+    persistence, store = worker
+    db = persistence.holder()
     store.append_messages_batch('owned', [{'role': 'user', 'content': 'before'}])
     held = store.get_messages_as_conversation('owned', include_row_ids=durable_identity)
-    db.archive_and_compact('owned', [{
+    archive_and_compact(db, 'owned', [{
         'role': 'assistant', 'content': 'winning summary',
         COMPRESSED_SUMMARY_METADATA_KEY: True,
     }])
     rows = [dict(row) for row in db._read_all('SELECT * FROM messages ORDER BY id')]
-    config = db.get_session('owned')['model_config']
+    config = get_session(db, 'owned')['model_config']
     sequence = store.journal['next_sequence']
     with pytest.raises(StaleHeldHistory):
         store.archive_and_compact('owned', [{'role': 'assistant', 'content': 'stale rewrite'}],
                                   held_messages=held, model_config_patch={'_proactive_prune_rearm_tokens': 42})
     assert [dict(row) for row in db._read_all('SELECT * FROM messages ORDER BY id')] == rows
-    assert db.get_session('owned')['model_config'] == config
+    assert get_session(db, 'owned')['model_config'] == config
     assert store.failure is None and store.journal['pending'] == []
     assert store.journal['next_sequence'] == sequence + 1
     assert store.retry_pending() == []
@@ -139,11 +142,12 @@ def test_worker_stale_compaction_is_acknowledged_without_mutation_or_sticky_fail
 
 def test_worker_held_compaction_preserves_tail_and_receipt_rollback(worker):
     import sqlite3
-    db, store = worker
+    persistence, store = worker
+    db = persistence.holder()
     store.append_messages_batch('owned', [{'role': 'user', 'content': 'before'}])
     held = store.get_messages_as_conversation('owned', include_row_ids=True)
     watermark = store.get_active_message_watermark('owned')
-    db.append_messages_batch('owned', [{'role': 'user', 'content': 'concurrent tail',
+    append_messages_batch(db, 'owned', [{'role': 'user', 'content': 'concurrent tail',
         'api_content': ' EXACT TAIL ', 'platform_message_id': 'delivery-tail',
         'display_metadata': {'_accepted_input_id': 'tail-input'}}])
     rows = [dict(row) for row in db._read_all('SELECT * FROM messages ORDER BY id')]

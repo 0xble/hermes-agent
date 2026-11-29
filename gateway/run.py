@@ -135,7 +135,7 @@ def _hygiene_cooldown_for_failure(gateway, session_key: str, base_cooldown_secon
     store = getattr(gateway, "persistence", None)
     increment = getattr(getattr(store, "coordination", None), "increment_hygiene_failure_streak", None)
     streak, state = 1, None
-    try:
+    try:  # SQLite authoritative: refresh only a live session (off-loop get-or-create resurrects one)
         lookup = gateway._peek_session_state if callable(increment) else gateway._session_state
         state = getattr(lookup(session_key), "persistent", None)
     except Exception as exc:
@@ -3807,6 +3807,18 @@ class GatewayRunner(
     def _session_db(self, value) -> None:
         self._session_db_pinned = value
 
+    @property
+    def persistence(self):
+        """The storage interface handle for the active profile scope, borrowed from ``session_store`` as
+        ``_session_db`` is (the store closes it); without a session store, the runner's own handle on the scope's
+        store, as ``_session_db`` opens it. None while ``_session_db`` is pinned."""
+        if getattr(self, "_session_db_pinned", _SESSION_DB_UNPINNED) is not _SESSION_DB_UNPINNED:
+            return None
+        store = getattr(self, "session_store", None)
+        if store is None:
+            return self._open_session_db_for_active_scope()
+        return getattr(store, "persistence", None)
+
     def close_all_session_db_handles(self) -> None:
         """Close every per-profile storage interface handle this runner opened.
 
@@ -4684,6 +4696,8 @@ def _housekeeping_state_db_maintenance(launch: Optional[tuple[Path, Path]] = Non
                 store, idle_days=float(_sess_cfg.get("auto_archive_days", 3)),
                 min_interval_hours=int(_sess_cfg.get("min_interval_hours", 24)))
         if _sess_cfg.get("auto_prune", False):
+            # Keep the 24-hour throttle unspent until the configured low-I/O window. This
+            # maintenance path can delete a large FTS cascade and must never do so during the day.
             from hermes_cli.maintenance_window import deletion_window_open
             if not deletion_window_open():
                 return
@@ -5266,10 +5280,13 @@ def _run_requested_state_db_compaction() -> None:
     rewrites it. The startup watchdog lease is renewed inside. Never raises.
     """
     try:
-        from hermes_state import _default_db_path
         from hermes_state_compaction import request_path, run_pending_compaction
+        from persistence_assembly import profile_scope, store_location
 
-        db_path = Path(_default_db_path())
+        location = store_location(profile_scope())
+        if location is None:
+            return
+        db_path = Path(location)
         if request_path(db_path).exists():
             run_pending_compaction(db_path)
     except Exception as exc:

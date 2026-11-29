@@ -35,7 +35,7 @@ def _end_suppressed_cron_session(db, job: dict, job_id: str, job_name: str, cron
 def finish_cron_run(job, job_name, session_id, owner_execution, scope, session_db,
                     agent, worker_future, defer_agent_teardown):
     """One cleanup decision: a live worker owns teardown, otherwise finalize this fire now."""
-    from cron.scheduler import _finalize_cron_session, _teardown_cron_agent
+    from cron.scheduler import _finalize_cron_session, _run_cron_cleanup_with_timeout, _teardown_cron_agent
     from cron.scheduler_detached_worker import defer_teardown_to_running_worker
 
     job_id = job["id"]
@@ -47,10 +47,27 @@ def finish_cron_run(job, job_name, session_id, owner_execution, scope, session_d
             scope.exit()
     finally:
         if not deferred:
-            if session_db is not None:
-                _finalize_cron_session(session_db, agent, job_id, job_name, session_id, workdir=workdir)
+            if session_db is not None and agent is None:
+                # A gate or setup refusal returned before any agent ran: end the admission's row,
+                # then release the store this fire acquired up front (bounded: a wedged handle
+                # must not hold the fire).
+                if owner_execution is not None:
+                    _end_suppressed_cron_session(session_db, job, job_id, job_name, session_id)
+                _run_cron_cleanup_with_timeout(
+                    session_db.close, job_id=job_id,
+                    label="unused session store release")
+            elif session_db is not None:
+                # Finalization is best-effort bookkeeping: it must never replace the run's
+                # result or skip the agent teardown below.
+                try:
+                    _finalize_cron_session(session_db, agent, job_id, job_name, session_id, workdir=workdir)
+                except (Exception, KeyboardInterrupt) as e:
+                    logger.warning("Job '%s': cron session finalization failed: %s", job_id, e)
             elif owner_execution is not None:
-                _end_suppressed_cron_session(owner_execution[0].persistence, job, job_id, job_name, session_id)
+                # The owner's store (a detached child's owner carries its worker store as ``db``).
+                owner = owner_execution[0]
+                owner_store = getattr(owner, "persistence", None) or getattr(owner, "db", None)
+                _end_suppressed_cron_session(owner_store, job, job_id, job_name, session_id)
             if scope is not None:
                 if defer_agent_teardown is None:
                     _teardown_cron_agent(agent, job_id)

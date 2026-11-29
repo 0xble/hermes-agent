@@ -129,7 +129,7 @@ def resolve_target(target: str) -> str:
     if not raw:
         raise ValueError("unknown_target")
     db = _db()
-    if db is None or not db.get_session(raw):
+    if db is None or db.sessions.get(raw) is None:
         raise ValueError("unknown_target")
     return raw
 
@@ -478,7 +478,7 @@ def _load_record(request_id: str) -> Optional[dict[str, Any]]:
     db = _db()
     if db is None:
         return None
-    raw = db.get_meta(_record_key(request_id))
+    raw = db.state_meta.get(_record_key(request_id))
     if not raw:
         return None
     try:
@@ -491,7 +491,7 @@ def _save_record(record: dict[str, Any], *, cursor=None) -> None:
     db = _db()
     if db is None:
         raise RuntimeError("session database unavailable")
-    db.set_meta(_record_key(record["id"]), json.dumps(record, ensure_ascii=False), cursor=cursor)
+    cursor.set(_record_key(record["id"]), json.dumps(record, ensure_ascii=False))
 
 
 def _manager_apply(kind: str, action: str, target_sid: str, *, reason: str,
@@ -580,7 +580,7 @@ def _session_title(session_id: str, *, cursor=None) -> str:
         if cursor is not None:
             row = cursor.execute("SELECT title FROM sessions WHERE id = ?", (session_id,)).fetchone()
             return str(row[0] or "") if row else ""
-        return str(db.get_session_title(session_id) or "")
+        return str(db.sessions.get_title(session_id) or "")
     except Exception:
         return ""
 
@@ -717,12 +717,12 @@ def migrated_successor(kind: str, session_id: str, stored: Any = ...) -> Optiona
         if db is None:
             return None
         if stored is ...:
-            raw = db.get_meta(_definition_key(kind, session_id))
+            raw = db.state_meta.get(_definition_key(kind, session_id))
             stored = json.loads(raw) if raw else None
         if isinstance(stored, dict) and stored.get("status") != "cleared":
             return None
         successor = compression_successor(session_id)
-        if not successor or not db.get_meta(_definition_key(kind, successor)):
+        if not successor or not db.state_meta.get(_definition_key(kind, successor)):
             return None
         return successor
     except Exception:
@@ -766,7 +766,7 @@ def goal_continuation_is_current(metadata: Any, session_id: str = "", *, cursor=
     try:
         db = _db() if cursor is None else None
         raw = _meta_value(cursor, _definition_key("goal", target_sid)) if cursor is not None else (
-            db.get_meta(_definition_key("goal", target_sid)) if db is not None else None
+            db.state_meta.get(_definition_key("goal", target_sid)) if db is not None else None
         )
         definition = json.loads(raw) if raw else None
         if not session_id and cursor is None:
@@ -839,7 +839,7 @@ def _loop_wake_matches(metadata: dict[str, Any], sid: str, *, cursor=None, requi
         if cursor is None and db is None:
             return not require_stored
         raw = _meta_value(cursor, _definition_key("loop", sid)) if cursor is not None else (
-            db.get_meta(_definition_key("loop", sid))
+            db.state_meta.get(_definition_key("loop", sid))
         )
         stored = json.loads(raw) if raw else None
     except Exception:
@@ -988,8 +988,8 @@ _APPROVABLE_SOURCES = frozenset({"telegram"})
 
 def _session_source(session_id: str) -> str:
     db = _db()
-    row = db.get_session(session_id) if db is not None else None
-    return str((row or {}).get("source") or "").strip().lower()
+    row = db.sessions.get(session_id) if db is not None else None
+    return str(getattr(row, "source", None) or "").strip().lower()
 
 
 def _has_approval_surface(session_id: str) -> bool:
@@ -1000,11 +1000,11 @@ def _has_gateway_route(session_id: str) -> bool:
     db = _db()
     if db is None:
         return False
-    row = db.get_session(session_id)
-    if not row:
+    row = db.sessions.get(session_id)
+    if row is None:
         return False
-    source = str(row.get("source") or "").strip().lower()
-    chat_id = row.get("chat_id")
+    source = str(row.source or "").strip().lower()
+    chat_id = row.chat_id
     if not source or chat_id in (None, ""):
         return False
     try:
@@ -1078,7 +1078,7 @@ def request_control(kind: str, action: str, target_sid: str, *, requester_sid: s
         _save_record(record, cursor=conn)
         return record
 
-    return db._execute_write(create)
+    return db.state_meta.transaction(create)
 
 
 def _is_cross_session_goal_change(kind: str, action: str, target_sid: str, requester_sid: str) -> bool:
@@ -1177,7 +1177,7 @@ def apply_control(kind: str, action: str, target_sid: str, *, requester_sid: str
             return commit(conn, authority, "session_control_autonomy")
 
         try:
-            return _db()._execute_write(apply_autonomous)
+            return _db().state_meta.transaction(apply_autonomous)
         except Exception as exc:
             logger.warning("autonomous %s control failed", kind, exc_info=True)
             return {"ok": False, "error_code": "apply_failed", "error": str(exc)}
@@ -1188,7 +1188,7 @@ def apply_control(kind: str, action: str, target_sid: str, *, requester_sid: str
     if cross_session_goal_change and not quote_matches:
         authority = {"via": "session", "session_id": str(requester_sid)}
         try:
-            return _db()._execute_write(
+            return _db().state_meta.transaction(
                 lambda conn: commit(conn, authority, "session_control_session"))
         except Exception as exc:
             return {"ok": False, "error_code": "apply_failed", "error": str(exc)}
@@ -1230,7 +1230,7 @@ def apply_control(kind: str, action: str, target_sid: str, *, requester_sid: str
                       "session_control_quote")
 
     try:
-        outcome = _db()._execute_write(apply)
+        outcome = _db().state_meta.transaction(apply)
     except Exception as exc:
         return {"ok": False, "error_code": "apply_failed", "error": str(exc)}
     if _REFUSED in outcome:
@@ -1303,7 +1303,7 @@ def resolve_request(request_id: str, decision: str, user_id: str) -> Optional[di
         _save_record(record, cursor=conn)
         return record
 
-    record = db._execute_write(resolve)
+    record = db.state_meta.transaction(resolve)
     if record is not None and record.get("status") == "failed":
         # Not persisted: the explanation is for the card that tapped approve, which renders it as-is.
         record["error_reason"] = control_error_reason(record.get("error"), kind=record.get("kind"))
@@ -1338,7 +1338,7 @@ def continuation_is_current(request_id: str) -> bool:
             _save_record(record, cursor=conn)
         return bool(valid)
 
-    return db._execute_write(validate)
+    return db.state_meta.transaction(validate)
 
 def fail_request(request_id: str, error: str) -> Optional[dict[str, Any]]:
     """CAS a pending request to failed so an unroutable target can notify its requester."""
@@ -1358,10 +1358,10 @@ def fail_request(request_id: str, error: str) -> Optional[dict[str, Any]]:
         if record.get("status") != "pending":
             return None
         record["status"], record["error"], record["resolved_at"] = "failed", error, now
-        db.set_meta(key, json.dumps(record, ensure_ascii=False), cursor=conn)
+        conn.set(key, json.dumps(record, ensure_ascii=False))
         return record
 
-    return db._execute_write(_fail)
+    return db.state_meta.transaction(_fail)
 
 
 def expire_request(request_id: str) -> Optional[dict[str, Any]]:
@@ -1382,10 +1382,10 @@ def expire_request(request_id: str) -> Optional[dict[str, Any]]:
         if record.get("status") != "pending" or float(record.get("expires_at") or 0) > now:
             return None
         record["status"], record["resolved_at"] = "expired", now
-        db.set_meta(key, json.dumps(record, ensure_ascii=False), cursor=conn)
+        conn.set(key, json.dumps(record, ensure_ascii=False))
         return record
 
-    return db._execute_write(_expire)
+    return db.state_meta.transaction(_expire)
 
 
 def pending_outbox() -> list[dict[str, Any]]:
@@ -1394,7 +1394,7 @@ def pending_outbox() -> list[dict[str, Any]]:
         return []
     out = []
     now = _now()
-    for _key, raw in db.list_meta_prefix(_CONTROL_PREFIX):
+    for _key, raw in [(_e.key, _e.value) for _e in db.state_meta.list_prefix(_CONTROL_PREFIX)]:
         try:
             record = json.loads(raw)
         except (TypeError, ValueError):
@@ -1428,10 +1428,10 @@ def mark_outbox(request_id: str, flag: str, value: Any = True) -> Optional[dict[
         except (TypeError, ValueError):
             return None
         record[flag] = value
-        db.set_meta(key, json.dumps(record, ensure_ascii=False), cursor=conn)
+        conn.set(key, json.dumps(record, ensure_ascii=False))
         return record
 
-    return db._execute_write(_mark)
+    return db.state_meta.transaction(_mark)
 
 
 def _pause_goal(sid, reason, payload, authority, cursor=None):

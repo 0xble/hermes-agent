@@ -87,7 +87,7 @@ class SessionIncognitoMixin:
             return entry
         # Resolve the owning handle before taking the store lock. No DB opener or
         # store lookup may run under the writer lock/exclusive privacy gate.
-        db = self._db_for_key(session_key) if enabled else None
+        db = self._persistence_for_key(session_key) if enabled else None
         from gateway.session_incognito_boundary import idle_privacy_boundary, require_open_database, saved_prefix
         if enabled:
             require_open_database(db)

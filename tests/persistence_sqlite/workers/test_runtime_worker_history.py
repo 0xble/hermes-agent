@@ -12,7 +12,7 @@ from persistence.sqlite.conversation._store.messages import (
 from persistence.sqlite.conversation._store.sessions import create_session, end_session
 from persistence.sqlite.workers._executions import register_worker_execution
 from persistence.sqlite.workers._receipt import mutate_worker_execution
-from tests.persistence_sqlite.workers._runtime_worker import worker_store
+from tests.persistence_sqlite.workers._runtime_worker import worker as worker, worker_store  # noqa: PLC0414 -- the self-alias keeps the pytest fixture import from reading as F811
 
 
 def test_history_and_lineage_keep_cache_scope_distinct_from_attribution(backend, scope_a, tmp_path):
@@ -99,17 +99,21 @@ def test_terminal_worker_keeps_no_full_history_receipt(backend, scope_a):
                                    payload={}) == {'status': 'terminal'}
 
 # Fork cases relocated from tests/hermes_state/test_runtime_worker_history.py.
+@pytest.mark.parametrize('repair', [False, True])
+@pytest.mark.parametrize('row_ids', [False, True])
 def test_worker_history_keeps_summary_markers_like_direct(worker, repair, row_ids):
     from agent.context_compressor import COMPRESSED_SUMMARY_METADATA_KEY
-    db, store = worker
-    db.append_messages_batch('owned', [{'role': 'user', 'content': 'before'}])
-    db.archive_and_compact('owned', [{
+    from persistence.sqlite.conversation._store.messages import archive_and_compact
+    persistence, store = worker
+    db = persistence.holder()
+    append_messages_batch(db, 'owned', [{'role': 'user', 'content': 'before'}])
+    archive_and_compact(db, 'owned', [{
         'role': 'assistant', 'content': 'summary',
         COMPRESSED_SUMMARY_METADATA_KEY: True,
         '_compressed_summary_has_user_turn': True,
     }])
     options = dict(repair_alternation=repair, include_row_ids=row_ids)
-    expected = db.get_messages_as_conversation('owned', **options)
+    expected = get_messages_as_conversation(db, 'owned', **options)
     actual = store.get_messages_as_conversation('owned', **options)
     assert actual == expected
     assert any(message.get(COMPRESSED_SUMMARY_METADATA_KEY) for message in actual) is repair

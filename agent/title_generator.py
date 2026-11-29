@@ -1013,7 +1013,16 @@ def generate_title(
         choice = response.choices[0]
         finish_reason = getattr(choice, "finish_reason", None)
         if finish_reason in {"length", "max_tokens"}:
-            logger.debug("Rejecting truncated title output (finish_reason=%s)", finish_reason)
+            message = getattr(choice, "message", None)
+            cut_title = _clean_title(_extract_title_text(getattr(message, "content", "") or "")
+                                     or _title_from_reasoning(message), user_snippet)
+            if cut_title is None:
+                # e.g. thinking spent the output budget, or the cut left only text cleanup drops ("...");
+                # without this the derived title just stays, unlogged.
+                logger.warning("Title generation ended with finish_reason=%s before returning a usable title",
+                               finish_reason)
+            else:
+                logger.debug("Rejecting truncated title output (finish_reason=%s)", finish_reason)
             return None
         raw_content = getattr(getattr(choice, "message", None), "content", "") or ""
         # Normalize the visible answer before any structured extraction,
@@ -1118,9 +1127,12 @@ def pick_topic_icon(title: str, icon_options, *, instructions: str = "", timeout
         return None
 
 
-def _has_upgraded_title(session_db, session_id: str) -> bool:
+def _has_upgraded_title(session_db, session_id: str, *, persistence=None) -> bool:
     """True when the session already carries an ``llm``/``user`` title (or the check fails)."""
     try:
+        if persistence is not None:
+            from persistence.conversation.sessions import TitleSource
+            return persistence.sessions.get_title_source(session_id) not in (None, TitleSource.DERIVED)
         source_fn = getattr(session_db, "get_session_title_source", None)
         if source_fn is not None:
             return source_fn(session_id) not in (None, "derived")
@@ -1129,7 +1141,8 @@ def _has_upgraded_title(session_db, session_id: str) -> bool:
         return True
 
 
-def _persist_session_title(session_db, session_id, title, *, source, dedupe=True, reject_collision=False):
+def _persist_session_title(session_db, session_id, title, *, source, dedupe=True, reject_collision=False,
+                           persistence=None):
     """Persist at *source* authority via ``set_auto_title`` (precedence check + write in one
     transaction, so a manual ``/title`` is never overwritten); None when a higher authority held the row.
     ``ValueError`` = unique-title index collision → append ``#N`` via ``get_next_title_in_lineage``;
@@ -1139,7 +1152,14 @@ def _persist_session_title(session_db, session_id, title, *, source, dedupe=True
     ``ValueError`` means the name is taken by an unrelated session (the unique-title index); rather than
     leave the session untitled (#50537), append a ``#N`` suffix via ``get_next_title_in_lineage``.
     """
-    auto_fn = getattr(session_db, "set_auto_title", None)
+    if persistence is not None:
+        from persistence.conversation.sessions import TitleSource
+
+        def auto_fn(sid, candidate, *, source, reject_collision=False):
+            return persistence.sessions.set_auto_title(sid, candidate, source=TitleSource(source),
+                                                       reject_collision=reject_collision)
+    else:
+        auto_fn = getattr(session_db, "set_auto_title", None)
 
     def _set(candidate):
         if auto_fn is not None:
@@ -1159,11 +1179,21 @@ def _persist_session_title(session_db, session_id, title, *, source, dedupe=True
     try:
         return _set(title)
     except ValueError:
-        next_title_fn = getattr(session_db, "get_next_title_in_lineage", None)
+        next_title_fn = (persistence.sessions.next_title_in_lineage if persistence is not None
+                         else getattr(session_db, "get_next_title_in_lineage", None))
         deduped = next_title_fn(title) if dedupe and next_title_fn is not None else None
         if not deduped or deduped == title:
             raise
         return _set(deduped)
+
+
+def _persistence_of(session_db, persistence):
+    """The storage interface handle the title writes go through: *persistence*, else *session_db* when the caller
+    passed a storage interface handle as the store itself."""
+    if persistence is not None or session_db is None:
+        return persistence
+    from persistence_assembly import Persistence
+    return session_db if isinstance(session_db, Persistence) else None
 
 
 def _title_session_boundary(method):
@@ -1178,13 +1208,16 @@ def _title_session_boundary(method):
 
 
 @_title_session_boundary
-def apply_subagent_title(session_db, session_id: str, goal: str) -> Optional[str]:
+def apply_subagent_title(session_db, session_id: str, goal: str, *, persistence=None) -> Optional[str]:
     """Title a delegate run ``Subagent: <goal's first line>`` at ``derived`` authority. No model call:
     runs fan out in bulk, and the prefix alone is what tells them apart from conversations wherever
     ``sessions.show_subagents`` lists them (#97202). Collisions get ``#N``. Never raises."""
+    persistence = _persistence_of(session_db, persistence)
     try:
         derived = derive_title(goal) if is_titleable_user_message(goal) else None
-        return _persist_session_title(session_db, session_id, f"Subagent: {derived}", source="derived") if derived else None
+        return _persist_session_title(
+            session_db, session_id, f"Subagent: {derived}", source="derived", persistence=persistence,
+        ) if derived else None
     except Exception:
         logger.debug("Subagent title failed for %s", session_id, exc_info=True)
         return None
@@ -1193,17 +1226,19 @@ def apply_subagent_title(session_db, session_id: str, goal: str) -> Optional[str
 @_title_session_boundary
 def apply_instant_title(
     session_db, session_id: str, user_message: str, title_callback: Optional[TitleCallback] = None,
-    title_preview: str | None = None,
+    title_preview: str | None = None, *, persistence=None,
 ) -> Optional[str]:
     """Write the derived title inline. Returns it, or None (no usable text, or a ``derived``+ title exists). Never raises.
 
     ``title_preview`` must reach this stage too: the model upgrade's own ``derive_title`` fallback writes
     ``derived`` provenance, which never replaces the ``derived`` title written here."""
+    persistence = _persistence_of(session_db, persistence)
     if not session_db or not session_id:
         return None
     try:
-        title = derive_title(user_message, title_preview) if is_titleable_user_message(user_message) else None
-        persisted = _persist_session_title(session_db, session_id, title, source="derived", dedupe=False) if title else None
+        title = derive_title(user_message, title_preview) if is_titleable_user_message(user_message, title_preview) else None
+        persisted = _persist_session_title(session_db, session_id, title, source="derived", dedupe=False,
+                                           persistence=persistence) if title else None
         if persisted:
             _notify_title(
                 title_callback, persisted, "derived", "Instant-title", display_title=title
@@ -1228,13 +1263,15 @@ def auto_title_session(
     reply_excerpt: str | None = None,
     conversation_history: Optional[list] = None,
     title_style: str = "noun",
+    persistence=None,
 ) -> None:
     """Generate and store the model title (daemon-thread target); skips sessions already carrying an
     ``llm``/``user`` title (a ``derived`` one is expected — upgrading it is the point). Never lets an
     exception escape (the threading excepthook would spray a traceback into the terminal); the canonical
     trigger is the post-``hermes update`` window where lazy imports read NEW source against OLD modules."""
+    persistence = _persistence_of(session_db, persistence)
     try:
-        if not session_db or not session_id or _has_upgraded_title(session_db, session_id):
+        if not session_db or not session_id or _has_upgraded_title(session_db, session_id, persistence=persistence):
             return
         # This thread starts AFTER the turn's ambient context was reset; republish it so the call carries
         # the same Portal ``conversation=`` tag (root-of-lineage) and bills usage to this session.
@@ -1242,16 +1279,20 @@ def auto_title_session(
         from agent.portal_tags import set_conversation_context
         conversation_id = session_id
         with suppress(Exception):
-            conversation_id = session_db.get_conversation_root(session_id) or session_id
+            conversation_id = (persistence.lineage.conversation_root(session_id) if persistence is not None
+                               else session_db.get_conversation_root(session_id)) or session_id
         set_conversation_context(conversation_id)
         # Same for the accounting context, so the title call's token usage is recorded against this session
         # (task='title_generation', #23270).
-        set_accounting_context(session_db, session_id)
+        set_accounting_context(session_db, session_id, persistence=persistence)
         recent_titles = []
         with suppress(Exception):
-            list_recent = getattr(session_db, "list_recent_session_titles", None)
-            if callable(list_recent):
-                recent_titles = list_recent(exclude_session_id=session_id, limit=20)
+            if persistence is not None:
+                recent_titles = list(persistence.sessions.recent_titles(excluding=session_id, limit=20))
+            else:
+                list_recent = getattr(session_db, "list_recent_session_titles", None)
+                if callable(list_recent):
+                    recent_titles = list_recent(exclude_session_id=session_id, limit=20)
         chosen_icon: list = []
         icon_kwargs: dict = {}
         if isinstance(icon_context, dict) and icon_context.get("options"):
@@ -1260,9 +1301,11 @@ def auto_title_session(
                 icon_instructions=str(icon_context.get("instructions") or ""),
                 icon_callback=lambda icon, _how: chosen_icon.append(icon),
             )
+        # The three-turn model budget does not make a rejected placeholder final.
+        # Later user turns can still supply a usable literal subject without more I/O.
         hold_until_reply = _hold_until_reply_enabled()
         user_turns = _real_user_turns(conversation_history)
-        fallback_only = hold_until_reply and user_turns > 3 and not _session_is_untitled(session_db, session_id)
+        fallback_only = hold_until_reply and user_turns > 3 and not _session_is_untitled(session_db, session_id, persistence=persistence)
         if fallback_only:
             title = ""
         else:
@@ -1279,17 +1322,26 @@ def auto_title_session(
         if is_incognito(session_id):
             return
         source = "llm"
+        # The prompt's recent-name sample is not a uniqueness check: older topics still exist.
         duplicate = False
         if title:
             with suppress(Exception):
-                duplicate = session_db.has_auto_title_collision(title, exclude_session_id=session_id)
+                duplicate = (persistence.sessions.auto_title_collides(title, excluding=session_id)
+                             if persistence is not None
+                             else session_db.has_auto_title_collision(title, exclude_session_id=session_id))
+        # Empty string is an explicit abstention. None is a failed/unusable provider response,
+        # which must keep the existing derived fallback rather than hold the topic nameless.
         rejected = title == "" or bool(title and is_junk_title(title)) or duplicate
         terminal_fallback = rejected and hold_until_reply and user_turns >= 3
         if rejected and hold_until_reply and not terminal_fallback:
             if duplicate and title and not is_junk_title(title):
+                # The advisory collision read cannot classify a reclaimable holder.
+                # Let the atomic write decide before holding the candidate, at the
+                # authority the uncontested path would use: a greeting placeholder
+                # stays provisional so a later substantive turn can still upgrade it.
                 reclaim_source = "derived" if _is_provisional_greeting_title(title) else "llm"
                 persisted = _persist_session_title(
-                    session_db, session_id, title, source=reclaim_source, reject_collision=True,
+                    session_db, session_id, title, source=reclaim_source, reject_collision=True, persistence=persistence,
                 )
                 if persisted is not None:
                     _notify_title(
@@ -1301,6 +1353,8 @@ def auto_title_session(
             return
         if duplicate or terminal_fallback:
             title = derive_title(user_message, title_preview)
+            # The final decision must outrank the instant derived placeholder
+            # and stop later upgrades. Existing CAS still gives /title priority.
             source = "llm" if terminal_fallback else "derived"
             chosen_icon.clear()
         if title and not terminal_fallback and _is_provisional_greeting_title(title):
@@ -1309,9 +1363,15 @@ def auto_title_session(
             title, source = derive_title(user_message, title_preview), "derived"
         if not title:
             return
+        # Only a usable final candidate may acquire final authority. A derived
+        # replacement has not passed the model candidate's earlier checks, and an
+        # earlier collision read can be stale, so the write rechecks atomically.
+        if source == "llm" and is_junk_title(title):
+            logger.debug("Auto-title held: unsupported final subject")
+            return
         try:
             persisted = _persist_session_title(session_db, session_id, title, source=source,
-                                               reject_collision=source == "llm")
+                                               reject_collision=source == "llm", persistence=persistence)
         except Exception as e:
             logger.debug("Failed to set auto-generated title: %s", e)
             return
@@ -1344,9 +1404,9 @@ def _is_real_user_turn(message: Any) -> bool:
     return is_titleable_user_message(content if isinstance(content, str) else flatten_message_text(content))
 
 
-def _session_is_untitled(session_db, session_id: str) -> bool:
+def _session_is_untitled(session_db, session_id: str, *, persistence=None) -> bool:
     """No title of any provenance; False when it can't tell (no model call per turn for an unreadable title)."""
-    getter = getattr(session_db, "get_session_title", None)
+    getter = persistence.sessions.get_title if persistence is not None else getattr(session_db, "get_session_title", None)
     try:
         return callable(getter) and not str(getter(session_id) or "").strip()
     except Exception:
@@ -1466,11 +1526,13 @@ def maybe_auto_title(
     icon_context: dict | None = None,
     title_preview: str | None = None,
     title_style: str = "noun",
+    persistence=None,
 ) -> Optional[threading.Thread]:
     """Instant inline title, then a daemon-thread upgrade. Call at the START of a turn, before the model.
 
     Returns the upgrade thread: already started, or — when ``title_upgrade_must_wait_for_turn`` — left
     UNSTARTED for the caller to hand to ``start_title_upgrade`` once the turn's model request settled."""
+    persistence = _persistence_of(session_db, persistence)
     if not session_db or not session_id or not user_message:
         return None
     # History may be pre- or post-message. Past the opening turn, skip once the session holds an
@@ -1481,8 +1543,8 @@ def maybe_auto_title(
     # may still recover using a deterministic subject, without more model or link requests.
     user_msg_count = sum(1 for m in (conversation_history or []) if _is_real_user_turn(m))
     if user_msg_count > 1 and (
-        _has_upgraded_title(session_db, session_id)
-        or (user_msg_count > 3 and not _session_is_untitled(session_db, session_id)
+        _has_upgraded_title(session_db, session_id, persistence=persistence)
+        or (user_msg_count > 3 and not _session_is_untitled(session_db, session_id, persistence=persistence)
             and not _hold_until_reply_enabled())
     ):
         return None
@@ -1492,7 +1554,7 @@ def maybe_auto_title(
         # only competes with the worker for capacity (#111166). Final (``llm``) authority: nothing
         # upgrades it later, and a manual ``/title`` still wins inside ``set_auto_title``.
         with suppress(Exception):
-            persisted = _persist_session_title(session_db, session_id, kanban_title, source="llm")
+            persisted = _persist_session_title(session_db, session_id, kanban_title, source="llm", persistence=persistence)
             if persisted:
                 _notify_title(title_callback, persisted, "llm", "Kanban task title")
         return None
@@ -1501,7 +1563,8 @@ def maybe_auto_title(
     if not _auto_title_enabled():  # config read after the cheap guards so the file isn't touched every turn
         logger.debug("Auto-title skipped: auxiliary.title_generation.enabled=false")
         return None
-    apply_instant_title(session_db, session_id, user_message, title_callback, title_preview=title_preview)
+    apply_instant_title(session_db, session_id, user_message, title_callback, title_preview=title_preview,
+                        persistence=persistence)
     if not _model_title_upgrade_enabled():
         logger.debug("Instant title persisted; model upgrade disabled by auxiliary.title_generation.model_upgrade_enabled=false")
         return None
@@ -1515,11 +1578,19 @@ def maybe_auto_title(
         upgrade_kwargs["title_style"] = title_style
     if isinstance(title_preview, str) and title_preview.strip():
         upgrade_kwargs["title_preview"] = title_preview
-    upgrade = spawn_context_thread(
-        auto_title_session, name="auto-title",
-        args=(session_db, session_id, user_message),
-        kwargs={**upgrade_kwargs, "icon_context": icon_context},
-    )
+    target, args = auto_title_session, (session_db, session_id, user_message)
+    kwargs = {**upgrade_kwargs, "icon_context": icon_context}
+    if persistence is not None:
+        # The caller may close its handle while the model is still answering: the thread writes through its own
+        # reference, which keeps the profile's store open until the title is written (released when the thread ends,
+        # or when a thread that never started is collected).
+        from persistence_assembly import open_persistence
+        hold = open_persistence(persistence.scope)
+        kwargs["persistence"] = hold
+        target, args = _upgrade_holding_store, (hold, *args)
+    upgrade = spawn_context_thread(target, name="auto-title", args=args, kwargs=kwargs)
+    if persistence is not None:
+        weakref.finalize(upgrade, hold.close)
     # The original and its completion retry belong to the same initiating work,
     # even if retry construction happens after an entire private interval.
     setattr(upgrade, "_hermes_title_context", copy_context())

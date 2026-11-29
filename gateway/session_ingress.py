@@ -442,7 +442,8 @@ async def _handle_compression_deferred_admission(authority, ref, row, event, cap
             held = await runner._session_has_compression_in_flight(session_key)
             if not held:
                 from gateway.session_results import validate_unexecuted_claim
-                await asyncio.to_thread(validate_unexecuted_claim, authority.db, authority.epoch, row)
+                from gateway.session_persistence import authority_persistence
+                await asyncio.to_thread(validate_unexecuted_claim, authority_persistence(authority), authority.epoch, row)
             # Both the lock read and ownership validation yield: a Stop or drain
             # accepted during either await must win before handler re-entry.
             stopped = authority.pending_stops.get(ref.session_id) == row['generation']

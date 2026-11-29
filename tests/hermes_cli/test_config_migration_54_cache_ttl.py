@@ -1,4 +1,4 @@
-"""Migration 53→54: prompt_caching.cache_ttl defaults to "auto".
+"""Migration 54→55 (upstream numbers it 53→54): prompt_caching.cache_ttl defaults to "auto".
 
 Contract: only a ``cache_ttl: "5m"`` Hermes provably wrote is dropped — the line the config
 template seeded, its trailing comment intact. A bare ``"5m"`` may be the user's pin and survives,

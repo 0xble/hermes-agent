@@ -63,30 +63,25 @@ class CheckinState:
 
 
 class CheckinManager:
-    def __init__(self, db, session_id: str, config: CheckinConfig):
-        self.db, self.config = db, config
-        self.lineage = db.get_compression_lineage(session_id) or [session_id]
+    def __init__(self, store, session_id: str, config: CheckinConfig):
+        """*store* is the profile's storage interface handle."""
+        self.store, self.config = store, config
+        self.lineage = list(store.lineage.lineage(session_id)) or [session_id]
         self.root = self.lineage[0]
         self.key = META_PREFIX + self.root
 
     @property
     def state(self):
-        raw = self.db.get_meta(self.key)
+        raw = self.store.state_meta.get(self.key)
         return CheckinState(**json.loads(raw)) if raw else None
 
     def _update(self, mutate):
         # Visible output and the poller run on different executor workers. Read/modify/write
         # must share the store's transaction, or an old poll snapshot can erase a fresh ACK.
-        def transaction(conn):
-            row = conn.execute("SELECT value FROM state_meta WHERE key=?", (self.key,)).fetchone()
-            state = CheckinState(**json.loads(row[0])) if row and row[0] else None
-            state, result = mutate(state)
-            if state is None:
-                conn.execute("DELETE FROM state_meta WHERE key=?", (self.key,))
-            else:
-                self.db.set_meta(self.key, json.dumps(asdict(state)), cursor=conn)
-            return result
-        return self.db._execute_write(transaction)
+        def transaction(raw):
+            state, result = mutate(CheckinState(**json.loads(raw)) if raw else None)
+            return (None if state is None else json.dumps(asdict(state))), result
+        return self.store.state_meta.update(self.key, transaction)
 
     def reconcile(self, work, *, now=None, last_visible_at=None):
         now = time.time() if now is None else now
@@ -147,7 +142,7 @@ def _mtime(*paths):
     return max(times) if times else None
 
 
-def outstanding_work(db, session_id):
+def outstanding_work(store, session_id):
     """Fresh observations, never infer progress from process liveness. Errors propagate:
     the caller retains supervision and logs them, rather than disarming on an unknown roster.
     """
@@ -155,7 +150,7 @@ def outstanding_work(db, session_id):
     from tools.process_registry import process_registry
     from hermes_cli.goals import GoalState, _pid_alive, _process_outcome
 
-    lineage = db.get_compression_lineage(session_id) or [session_id]
+    lineage = list(store.lineage.lineage(session_id)) or [session_id]
     work = supervisor_inventory(lineage)
     with process_registry._lock:
         sessions = list(process_registry._running.values())
@@ -170,7 +165,7 @@ def outstanding_work(db, session_id):
                          "last_activity_at": _mtime(process.log_path, process.output_log)})
     # Goals move to the transcript tip on compression. Use this proven profile DB,
     # and let storage errors propagate rather than mistaking them for an empty roster.
-    raw = db.get_meta("goal:" + lineage[-1])
+    raw = store.state_meta.get("goal:" + lineage[-1])
     goal = GoalState.from_json(raw) if raw else None
     if goal is not None and goal.status == "active":
         work.extend({"kind": "peer", "id": row["ref"], "peer": row["peer"],

@@ -305,8 +305,7 @@ async def test_turn_hold_keeps_admission_and_adopts_watermark_fenced_summary(
     # advances it (the deferral is not a failure).
     assert not handle.coordination.increment_hygiene_failure_streak.called
     assert handle.coordination.reset_hygiene_failure_streak.called
-    # Deferral notice still reaches the user.
-
+    # The summary was adopted: the turn-hold is internal lifecycle, so the user sees nothing.
     sent = [m["content"] for m in adapter.sent]
     assert sent == [], f"adopted turn-hold must not notify the user, got: {sent}"
     # The pre-compaction prompt count is dropped so the next turn does not re-fire hygiene.
@@ -539,4 +538,65 @@ async def test_turn_hold_without_watermark_fence_still_cancels(
     # Legacy path still records the flat retry-after immediately.
     assert handle.messages.record_compression_cooldown.called
     assert not handle.coordination.increment_hygiene_failure_streak.called
+    # Cancelled: nothing will be adopted, so the deferral notice is the user's only signal.
+    from agent.i18n import t
+    assert [m["content"] for m in adapter.sent] == [t("gateway.compress.turnhold_deferred")]
 
+
+class _OrderedStore:
+    """``update_session`` in completion order, like the off-loop facade. *during_first_write* runs while the
+    turn's own write is in flight, before it lands."""
+
+    def __init__(self, during_first_write=None):
+        self.last_prompt_tokens = None
+        self.writes = []
+        self._during_first_write = during_first_write
+
+    async def update_session(self, _key, last_prompt_tokens=None, touch_activity=True):
+        hook, self._during_first_write = self._during_first_write, None
+        if hook is not None:
+            await hook(self)
+        self.writes.append(last_prompt_tokens)
+        self.last_prompt_tokens = last_prompt_tokens
+
+
+def _bare_runner():
+    gateway_run = importlib.import_module("gateway.run")
+    return object.__new__(gateway_run.GatewayRunner)
+
+
+@pytest.mark.asyncio
+async def test_adoption_landing_while_the_turn_count_is_written_still_ends_at_zero():
+    """The turn checks the adoption epoch, then writes its count off-loop. An adoption that lands in that
+    window bumps the epoch and its own ``last_prompt_tokens=0`` write can finish FIRST; the turn's stale
+    pre-compaction count then lands on top and re-fires hygiene next turn. The re-check after the write
+    must leave 0."""
+    runner = _bare_runner()
+    key = "agent:main:telegram:dm:12345"
+
+    async def _adoption_lands(store):
+        runner._note_hygiene_deferred_adoption(key)
+        store.writes.append(0)
+        store.last_prompt_tokens = 0
+
+    store = _OrderedStore(during_first_write=_adoption_lands)
+    await runner._hmwa_store_turn_prompt_tokens(store, key, key, 91_000, 0, touch_activity=True)
+    assert store.writes == [0, 91_000, 0]
+    assert store.last_prompt_tokens == 0
+
+
+@pytest.mark.asyncio
+async def test_turn_count_is_kept_when_no_adoption_lands():
+    runner = _bare_runner()
+    store = _OrderedStore()
+    await runner._hmwa_store_turn_prompt_tokens(store, "k", "k", 91_000, 0, touch_activity=True)
+    assert store.writes == [91_000]
+
+
+@pytest.mark.asyncio
+async def test_adoption_before_the_write_stores_zero_once():
+    runner = _bare_runner()
+    runner._note_hygiene_deferred_adoption("k")
+    store = _OrderedStore()
+    await runner._hmwa_store_turn_prompt_tokens(store, "k", "k", 91_000, 0, touch_activity=True)
+    assert store.writes == [0]

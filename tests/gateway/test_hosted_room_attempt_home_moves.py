@@ -14,7 +14,8 @@ from gateway.runtime_ownership import ProfileOwnership
 from gateway.session import SessionStore
 from tests.fakes.runtime_owner import initialize_session_authority
 from gateway.session_group_controls import _disband
-from gateway.session_hosted_member_homes import _HOMES, record_member_home
+from gateway.session_hosted_member_homes import record_member_home
+from persistence.sqlite.gateway.hosted_rooms import MEMBER_HOMES_PREFIX as _HOMES
 from gateway.session_hosted_service import CanonicalHostedRoomService
 from hermes_state import SessionDB
 from hermes_state_runtime import claim_session_input, list_session_admissions, settle_session_input

@@ -1682,7 +1682,7 @@ class SessionStore(
                 return False
             self._entries[entry.session_key] = entry
             self._save()
-        if self._db_for_key(entry.session_key):
+        if self._persistence_for_key(entry.session_key):
             self._reopen_session_row(entry.session_key, entry.session_id)
         self._announce_route(entry.session_key, entry)
         return True
@@ -1716,7 +1716,7 @@ class SessionStore(
             # Adopt a delegate target under the route lock, after the CAS and BEFORE the route moves: a
             # failed marker write leaves the old route intact, and a refused switch never adopts, so it
             # has nothing to undo that an overlapping successful switch onto the same row relies on.
-            if self._db_for_key(session_key):
+            if self._persistence_for_key(session_key):
                 self._adopt_delegate_row(session_key, target_session_id)
             if old_entry.session_id == target_session_id:
                 return old_entry
@@ -1735,10 +1735,10 @@ class SessionStore(
                           if preserve_prompt_pin and "terminal_cwd" in old_entry.metadata else {}),
             )
         try:
-            if self._db_for_key(session_key) and old_entry.session_id:
+            if self._persistence_for_key(session_key) and old_entry.session_id:
                 self._promote_session_reset(session_key, old_entry.session_id, "session_switch",
                                             log=lambda e: logger.debug("Session DB end_session failed: %s", e))
-            if self._db_for_key(session_key):
+            if self._persistence_for_key(session_key):
                 self._reopen_session_row(session_key, target_session_id,
                                          log_prefix="Session DB reopen_session failed")
                 self._record_gateway_session_peer(

@@ -544,10 +544,10 @@ class SessionTranscriptMixin:
                 session_id = getattr(entry, "session_id", None)
             if not session_id:
                 return False
-            db = self._db_for_session_id(session_id)
-            if db is None:
+            store = self._persistence_for_session_id(session_id)
+            if store is None:
                 return False
-            if db.record_outbound_platform_message(
+            if store.messages.record_outbound_platform_message(
                     session_id, platform_message_id, content, message_uid=message_uid):
                 return True
             self._lazy("_pending_outbound_platform_messages", dict).setdefault(
@@ -571,11 +571,11 @@ class SessionTranscriptMixin:
 
     def has_user_message_content(self, session_id: str, content: str, *, min_timestamp=None) -> bool:
         """Whether a user row with exact content is persisted (False without a DB)."""
-        db = self._db_for_session_id(session_id)
-        if not db:
+        store = self._persistence_for_session_id(session_id)
+        if not store:
             return False
         try:
-            return db.has_user_message_content(session_id, content, min_timestamp=min_timestamp)
+            return store.messages.has_user_message_content(session_id, content, min_timestamp=min_timestamp)
         except Exception:
             logger.debug("has_user_message_content lookup failed", exc_info=True)
             return False
@@ -600,11 +600,11 @@ class SessionTranscriptMixin:
         session_id = self._compression_tip_for_session_id(self._follow_reroutes(session_id))
         if self._private_history(session_id) is not None:
             return False
-        db = self._db_for_session_id(session_id)
-        if not db or not hasattr(db, "set_failed_turn_boundary_content"):
+        store = self._persistence_for_session_id(session_id)
+        if not store:
             return False
         try:
-            return db.set_failed_turn_boundary_content(session_id, row_id, content) == 1
+            return store.messages.set_failed_turn_boundary_content(session_id, row_id, content) == 1
         except Exception:
             logger.debug("failed-turn boundary replace failed for %s", session_id, exc_info=True)
             return False

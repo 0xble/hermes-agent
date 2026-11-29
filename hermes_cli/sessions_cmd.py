@@ -759,7 +759,7 @@ def _now_param(args):
 
 
 def _prune_runtime_refusal(args):
-    from hermes_state_prune_budget import validate_max_seconds
+    from persistence.sqlite.admin.prune_budget import validate_max_seconds
     value = getattr(args, "max_seconds", None)
     try:
         validate_max_seconds(value)
@@ -935,9 +935,16 @@ def _cmd_prune_or_archive(args, action, *, persistence=None):
         except (GatewayClientError, OSError, TimeoutError) as exc:
             return report_owner_failure(exc)
     elif prune:
+        from persistence.sqlite.admin.prune_pacing import DeletionWindowClosedError, PruneInProgressError
         from session_retention import after_sessions_removed
-        outcome = persistence.maintenance.prune_sessions(
-            **bounds, criteria=criteria, exclude_active_write_guards=True, media_root=_media_root())
+        try:
+            outcome = persistence.maintenance.prune_sessions(
+                **bounds, criteria=criteria, exclude_active_write_guards=True, media_root=_media_root(),
+                within_deletion_window=not getattr(args, "now", False),
+                max_seconds=getattr(args, "max_seconds", None))
+        except (DeletionWindowClosedError, PruneInProgressError) as exc:
+            print(f"Error: {exc}")
+            return 1
         after_sessions_removed(persistence, persistence.scope.profile_dir, outcome.deleted_ids, reason="prune",
                                sessions_dir=_sessions_dir())
         print(f"Pruned {outcome.count} session(s).")

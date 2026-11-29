@@ -30,13 +30,17 @@ from persistence.sqlite.conversation._store.messages import append_message, get_
 from persistence.sqlite.conversation._store.sessions import create_session
 
 
-def _hold_write_lock(db_path, hold_s, started_evt):
-    """Hold the SQLite write lock on *db_path* for *hold_s* seconds."""
+def _hold_write_lock(db_path, hold_s, started_evt, release_evt=None):
+    """Hold the SQLite write lock on *db_path* for *hold_s* seconds, or until
+    *release_evt* is set when given (hold_s is then only a safety cap)."""
     conn = sqlite3.connect(str(db_path), timeout=1.0, isolation_level=None)
     try:
         conn.execute("BEGIN IMMEDIATE")
         started_evt.set()
-        time.sleep(hold_s)  # health: allow HX013 -- the sibling holding the write lock this long is the contention under test
+        if release_evt is None:
+            time.sleep(hold_s)  # health: allow HX013 -- the sibling holding the write lock this long is the contention under test
+        else:
+            release_evt.wait(hold_s)
         conn.execute("COMMIT")
     finally:
         conn.close()

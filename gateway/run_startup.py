@@ -1878,8 +1878,8 @@ class GatewayStartupMixin(GatewayStartupHandoffMixin, GatewayStartupSecretsMixin
         "_kanban_notifier_watcher", "_kanban_dispatcher_watcher",
     )
     _POST_RECONNECT_WATCHERS = (
-        "_handoff_watcher", "_async_delegation_watcher", "_loop_wakeup_watcher", "_profile_reconcile_watcher",
-        "_delegation_auto_resume_watcher")
+        "_handoff_watcher", "_async_delegation_watcher", "_loop_wakeup_watcher", "_session_control_watcher",
+        "_profile_reconcile_watcher", "_delegation_auto_resume_watcher")
 
     _status_reporter: Optional[StatusReporter] = None
 
@@ -1961,6 +1961,9 @@ class GatewayStartupMixin(GatewayStartupHandoffMixin, GatewayStartupSecretsMixin
             startup_succeeded = bool(result and getattr(self, "_running", False))
             return result
         except Exception:
+            # Fail closed through the normal stop path: adapters may already be connected and inbound
+            # may be queued behind restore, so spool it and disconnect before the error propagates. A
+            # failed boot never writes a clean receipt: the next start must still recover this run.
             self._suppress_clean_shutdown_receipt = True
             try:
                 await self.stop()
@@ -1968,6 +1971,8 @@ class GatewayStartupMixin(GatewayStartupHandoffMixin, GatewayStartupSecretsMixin
                 logger.exception("Gateway cleanup failed after startup error")
             raise
         finally:
+            # Early startup aborts can return before the normal finish-wiring discovery phase; release any
+            # API requests waiting on the readiness barrier when the runner is no longer starting.
             mcp_ready = getattr(self, "_mcp_discovery_ready", None)
             if isinstance(mcp_ready, asyncio.Event) and not startup_succeeded:
                 mcp_ready.set()
@@ -1976,20 +1981,30 @@ class GatewayStartupMixin(GatewayStartupHandoffMixin, GatewayStartupSecretsMixin
             await self._start_flush_runtime_status()
 
     async def _start_impl(self) -> bool:
+        # Until the previous-run recovery decision completes, shutdown must not write a fresh
+        # clean receipt: an abort during adapter startup would otherwise turn an unclean boot into
+        # a clean one on the next restart.
         self._suppress_clean_shutdown_receipt = True
         await self._note_boot_platform_signature()  # before boot builds adapters from the config it read
         self._start_install_faulthandler()
         await self._start_log_startup_environment()
+        # Spools remain on disk on early aborts: only a boot with an initialized session
+        # store and connected adapters can safely claim a deferred follow-up for delivery.
         if await self._abort_startup_if_shutdown_requested():
             return True
         if self._start_check_access_policy():
             return True
+        # Register plugins, the relay adapter, and hooks before creating platform adapters. Relay
+        # self-provisioning may disable direct platforms, leaving Platform.RELAY as the only ingress.
         await asyncio.to_thread(self._start_register_plugins_relay_hooks)
         self._start_relay_provision_retry()
+        # Plugins that load later (force re-discovery, install/enable nudge) re-wire live adapters (#87770).
         with _log_suppressed(logging.WARNING, "plugin re-wire subscription failed", exc_info=True):
             from hermes_cli.plugins import get_plugin_manager
             self._subscribe_plugin_rewire(get_plugin_manager())
         self.hooks.discover_and_load()
+        # The free-tier bootstrap resolves demand-time identity locally before inbound admission; it does
+        # not touch state.db.
         await self._run_free_tier_bootstrap()
         self._mcp_discovery_ready = asyncio.Event()
         await self._start_recover_previous_run()

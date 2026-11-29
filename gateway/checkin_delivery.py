@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 
 from hermes_cli.checkins import CheckinConfig, DISPLAY_KIND
 
@@ -67,21 +66,12 @@ def retain_policy(manager, event, root):
     if not token:
         return
 
-    def write(conn):
-        from gateway.run_checkins import descriptor
-        lineage = list(dict.fromkeys([*manager.lineage, descriptor(event)[0]]))
-        placeholders = ",".join("?" for _ in lineage)
-        opaque, legacy = _checkin_turn_ids(token)
-        row = conn.execute(
-            f"SELECT id, display_metadata FROM messages WHERE session_id IN ({placeholders}) "
-            "AND role='user' AND display_kind=? AND json_valid(display_metadata) "
-            "AND json_extract(display_metadata, '$.checkin_turn_id') IN (?, ?) ORDER BY id DESC LIMIT 1",
-            (*lineage, DISPLAY_KIND, opaque, legacy)).fetchone()
-        if row is not None:
-            metadata = {**json.loads(row[1]), "checkin_turn_id": opaque,
-                        "checkin_pending_root": root}
-            conn.execute("UPDATE messages SET display_metadata=? WHERE id=?", (json.dumps(metadata), row[0]))
-    manager.db._execute_write(write)
+    from gateway.run_checkins import descriptor
+    lineage = list(dict.fromkeys([*manager.lineage, descriptor(event)[0]]))
+    opaque, legacy = _checkin_turn_ids(token)
+    manager.store.messages.merge_latest_user_display_metadata(
+        lineage, display_kind=DISPLAY_KIND, key="checkin_turn_id", values=(opaque, legacy),
+        updates={"checkin_turn_id": opaque, "checkin_pending_root": root})
 
 
 def pending_root(runner, route, token, *, known_supervisor=False):
@@ -90,12 +80,12 @@ def pending_root(runner, route, token, *, known_supervisor=False):
             raise OSError("Supervisor provenance token is unavailable")
         return None
     store = getattr(runner, "session_store", None)
-    if not callable(getattr(store, "_db_for_key", None)):
+    if not callable(getattr(store, "_persistence_for_key", None)):
         if known_supervisor:
             raise OSError("Supervisor provenance store is unavailable")
         return None
     try:
-        db = store._db_for_key(route)
+        db = store._persistence_for_key(route)
     except OSError:
         if known_supervisor:
             raise
@@ -105,20 +95,14 @@ def pending_root(runner, route, token, *, known_supervisor=False):
             raise OSError("Supervisor provenance store is unavailable")
         return None
     entry = store.lookup_by_session_key(route)
-    lineage = db.get_compression_lineage(entry.session_id) if entry is not None else []
-    placeholders = ",".join("?" for _ in lineage) or "NULL"
+    lineage = list(db.lineage.lineage(entry.session_id)) if entry is not None else []
     # The token is unique to this exact turn. Do not look only in the current route's
     # lineage: a reset may have moved it while the original delivery was pending.
     opaque, legacy = _checkin_turn_ids(token)
-    rows = db._read_all(
-        "SELECT display_metadata FROM messages WHERE session_id IN "
-        f"(SELECT id FROM sessions WHERE session_key=? OR id IN ({placeholders})) "
-        "AND role='user' AND display_kind=? AND json_valid(display_metadata) "
-        "AND json_extract(display_metadata, '$.checkin_turn_id') IN (?, ?) ORDER BY id DESC LIMIT 1",
-        (route, *lineage, DISPLAY_KIND, opaque, legacy))
-    if not rows:
+    metadata = db.messages.latest_user_display_metadata(
+        lineage, display_kind=DISPLAY_KIND, key="checkin_turn_id", values=(opaque, legacy), session_key=route)
+    if metadata is None:
         return None
-    metadata = json.loads(rows[0][0])
     # A crash before terminal shaping still owes only a supervisor status. After shaping,
     # explicit null records a human takeover or the permitted completed result.
     return metadata.get("checkin_pending_root", metadata["checkin_root"])

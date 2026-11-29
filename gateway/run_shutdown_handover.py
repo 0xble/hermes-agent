@@ -45,7 +45,15 @@ def request_restart(self, *, detached: bool = False, via_service: bool = False,
     # the boundary from the moment new turns are refused, not only once stop() begins (#115133).
     self._mark_api_runs_shutdown_requested()
 
+    in_stop = []
+
     async def _run_restart() -> None:
+        try:
+            await _restart_when_idle()
+        except Exception:
+            _recover_failed_restart(self, in_stop)
+
+    async def _restart_when_idle() -> None:
         await self._await_active_work_before_restart()
         # Admission closes only after the bounded wait.  A forced update pause
         # must never launch a detached helper captured by an earlier /restart.
@@ -61,6 +69,7 @@ def request_restart(self, *, detached: bool = False, via_service: bool = False,
             with _log_suppressed(logging.ERROR, "Failed to launch detached gateway restart helper: %s"):
                 await self._launch_detached_restart_command()
         await asyncio.sleep(0.05)
+        in_stop.append(True)
         await self.stop(restart=True, detached_restart=restart_detached, service_restart=restart_via_service)
 
     # NOT in _background_tasks: _stop_impl cancels those, which would cancel _run_restart while it
@@ -72,3 +81,46 @@ def request_restart(self, *, detached: bool = False, via_service: bool = False,
     # would run the HOST restart as that profile (watcher HERMES_HOME, stop()'s flushes).
     self._restart_task = Context().run(lambda: asyncio.create_task(_run_restart()))
     return True
+
+
+def _recover_failed_restart(runner, in_stop: list) -> None:
+    """Log a restart task's failure (nothing else awaits it) and, when no stop has begun, keep serving.
+
+    A failure raised inside its own stop() after the stop's guard was entered was logged by that guard,
+    which owns the exit. Before any stop the gateway reopens admission, drops the failed restart's plan,
+    requester, notice and force, and gives a force's drain budgets back, so the next request runs."""
+    if getattr(runner, "_stop_task", None) is not None:
+        if not in_stop:
+            logger.warning("Restart wait failed while the gateway was already stopping", exc_info=True)
+        elif not getattr(runner, "_stop_guard_entered", False):
+            logger.exception("Restart stop failed before its teardown began; the gateway stays "
+                             "draining with no shutdown watchdog and needs an external restart")
+        return
+    logger.exception("Restart failed before the gateway began stopping; still serving, and the "
+                     "next restart request will run")
+    if getattr(runner, "_detached_restart_helper_started", False):
+        logger.warning("The detached restart helper launched for this restart still runs and will "
+                       "restart the gateway; this process launches no second helper, so if that "
+                       "restart fails, a later detached /restart stops the gateway without relaunching it")
+    runner._draining = False
+    runner._restart_task_started = runner._restart_requested = False
+    # Drop the failed restart's plan too: a later plain stop would otherwise exit 75 and be relaunched.
+    runner._restart_detached = runner._restart_via_service = False
+    chat_restart = getattr(runner, "_restart_command_source", None) is not None
+    runner._restart_command_source = None  # a /restart's requester: the next restart is not theirs
+    runner._restart_force_event = None
+    budgets = runner.__dict__.pop("_budgets_before_force", None)
+    if budgets is not None:  # the force expected a stop that never came: drain as before it
+        runner._restart_drain_timeout, runner._cron_drain_timeout = budgets
+    from gateway.drain_control import RESTART_WAIT_REASON
+    descriptor = getattr(runner, "session_runtime_descriptor", None)
+    if isinstance(descriptor, dict) and descriptor.get("drain_reason") == RESTART_WAIT_REASON:
+        descriptor.pop("drain_reason", None)  # the restart wait it published is over
+    if not getattr(runner, "_external_drain_active", False):  # an operator's drain still holds
+        runner._scale_to_zero_status(runner._serving_state(), "restart failure: status restore failed")
+    if chat_restart:  # nor is its notice; best-effort, after the recovery (a read-only home)
+        try:
+            from gateway import restart_when_idle
+            (restart_when_idle.get_hermes_home() / ".restart_notify.json").unlink(missing_ok=True)
+        except OSError:
+            logger.warning("Could not remove the failed /restart's notice", exc_info=True)

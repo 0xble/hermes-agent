@@ -14,14 +14,9 @@ SIDECAR_KEYS = frozenset(set(SIDECAR_KEYS) | {'_fallback_route'})
 
 
 def _replace_prompt_reference(holder, conn, session_id, value, *, tool_names=False):
-    """Replace a content-addressed prompt reference and reclaim its old row."""
-    from ..conversation._store.core import _delete_unreferenced_system_prompts
-    stored = holder._store_system_prompt(conn, value)
-    if tool_names:
-        conn.execute('UPDATE sessions SET tool_names=? WHERE id=?', (stored, session_id))
-    else:
-        conn.execute('UPDATE sessions SET system_prompt_hash=?, system_prompt=NULL WHERE id=?', (stored, session_id))
-    _delete_unreferenced_system_prompts(conn)
+    """Replace a content-addressed prompt reference and reclaim only its previous row."""
+    from ..conversation._store.core import _replace_prompt_reference as replace
+    replace(holder, conn, session_id, value, tool_names=tool_names)
 
 
 def worker_context(holder, conn, session_id, payload):

@@ -43,7 +43,9 @@ class ProcessRegistry:
 
         One ``execute()`` per tick: the read command also reports the process
         status (see ``log_delta_command``). Sandboxes rate-limit exec starts."""
-        from tools.process_registry import shlex, time, parse_log_delta_reply, fallback_exit_code
+        import shlex
+        import time
+        from tools.process_registry_env_log import fallback_exit_code, parse_log_delta_reply
         registry = cast("ConcreteProcessRegistry", self)
         q = shlex.quote
         # Byte offset already read from the log (bytes, not chars: the shell counts bytes).

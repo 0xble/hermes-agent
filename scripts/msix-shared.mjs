@@ -14,9 +14,6 @@ const require = createRequire(import.meta.url)
 // multiplies cost without adding a check. Rejections are never cached.
 const admittedChannelRequests = new Set()
 
-/** @type {Set<string> | null} */
-let admittedChannelRequests = null
-
 const channelValidator = [
   'import sys',
   'sys.path.insert(0, sys.argv[1])',
@@ -40,9 +37,10 @@ function channelAdmissionKey(env) {
   return JSON.stringify([env.HERMES_PYTHON || 'python', env._HERMES_CHANNEL_REQUEST_JSON])
 }
 
-/** Validate exact request bytes together, then reuse them only within a
+/** Validate exact request bytes together in one interpreter, then run a
  * synchronous callback. Every caller still performs its packaging guards,
- * JSON decoding and version checks; no verdict survives the scope.
+ * JSON decoding and version checks; the accepted bytes join the process's
+ * admitted requests like any single validation.
  * @template T
  * @param {NodeJS.ProcessEnv[]} environments
  * @param {() => T} action
@@ -59,16 +57,12 @@ export function withChannelBuildRequestBatch(environments, action) {
     return value._HERMES_CHANNEL_REQUEST_JSON
   })
   validateChannelRequests(raws, env)
-  const previous = admittedChannelRequests
-  admittedChannelRequests = new Set(environments.map(channelAdmissionKey))
-  try {
-    for (const value of environments) channelBuildRequest(value)
-    const result = action()
-    if (result && typeof Object(result).then === 'function') throw new Error('Channel request batch callback must be synchronous')
-    return result
-  } finally {
-    admittedChannelRequests = previous
-  }
+  // One interpreter validated every request: admit them all, so no build in the batch spawns its own.
+  for (const value of environments) admittedChannelRequests.add(channelAdmissionKey(value))
+  for (const value of environments) channelBuildRequest(value)
+  const result = action()
+  if (result && typeof Object(result).then === 'function') throw new Error('Channel request batch callback must be synchronous')
+  return result
 }
 
 /** Build-only structured bridge; never read by the installed runtime.
@@ -82,15 +76,11 @@ export function channelBuildRequest(env = process.env) {
   if (env.HERMES_BUILD_COMMIT || env.HERMES_PAYLOAD_TAG) throw new Error('Channel request conflicts with commit or tag identity')
   // The bundled toolchain already supplies Python. Reuse the authoritative
   // validator rather than maintaining a third protocol decoder for packaging.
-  const validator = [
-    'import sys',
-    'sys.path.insert(0, sys.argv[1])',
-    'from hermes_cli.release_channels import decode_json',
-    'from scripts.bundles.desktop_prepare import validate_channel_request',
+  const validator = [...channelValidator,
     'validate_channel_request(decode_json(sys.stdin.buffer.read()))'
   ].join('; ')
   const python = env.HERMES_PYTHON || 'python'
-  const admitted = JSON.stringify([python, env._HERMES_CHANNEL_REQUEST_JSON])
+  const admitted = channelAdmissionKey(env)
   if (!admittedChannelRequests.has(admitted)) {
     execFileSync(python, ['-I', '-S', '-c', validator, path.resolve(import.meta.dirname, '..')], {
       env, input: env._HERMES_CHANNEL_REQUEST_JSON, encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'], timeout: 30_000

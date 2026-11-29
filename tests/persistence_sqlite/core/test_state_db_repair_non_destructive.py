@@ -478,21 +478,27 @@ def test_exhaustion_is_rechecked_after_acquiring_repair_lock(tmp_path, monkeypat
     """A queued repairer must not start surgery on a newly exhausted ledger."""
     db = tmp_path / "state.db"
     _make_repair_test_db(db)
-    exhaustion_checks = []
+    for _ in range(repair_module._MAX_PERSISTENT_REPAIR_ATTEMPTS - 1):
+        repair_module._record_repair_outcome(db, repaired=False)
+    assert not repair_module._persistent_repair_attempts_exhausted(db)
+    original_bytes = db.read_bytes()
+    real_lock = repair_module._cross_process_repair_lock
 
-    def exhaustion_probe(_db_path):
-        exhaustion_checks.append(True)
-        # The first caller's pre-lock view is stale; the queued view is
-        # terminal because another repairer just recorded the final failure.
-        return len(exhaustion_checks) >= 2
+    @contextlib.contextmanager
+    def lock_after_final_failure(path):
+        with real_lock(path) as acquired:
+            assert acquired
+            # A prior repairer can exhaust the persisted budget while this caller queues.
+            repair_module._record_repair_outcome(path, repaired=False)
+            assert repair_module._persistent_repair_attempts_exhausted(path)
+            yield acquired
 
     monkeypatch.setattr(
-        repair_module, "_persistent_repair_attempts_exhausted", exhaustion_probe
+        repair_module, "_cross_process_repair_lock", lock_after_final_failure
     )
-    monkeypatch.setattr(repair_module, "_live_writer_holds_db", lambda _path: False)
     surgery_calls = []
 
-    def unexpected_surgery(_db_path, *, backup, report):
+    def unexpected_surgery(_db_path, *, backup, report, **_kwargs):
         surgery_calls.append(True)
         return report
 

@@ -15,33 +15,6 @@ from gateway.session_persistence import authority_persistence
 from gateway.session_results import admission_result
 from persistence.core.canonical import canonical_json
 from persistence.core.errors import AuthorityRefusal
-from hermes_state_runtime import RuntimeStoreError, admit_session_input, _json
-
-def _admit_target(session_id, request_id, settings, conn, *, client_key=True):
-    """Inside the admission's own off-loop transaction: one target per request id, and the
-    session's settings for its later payload-less (internal) turns, committed with the admitted
-    turn rather than by the drain on the owner loop (N50)."""
-    _one_target(session_id, request_id, conn, client_key=client_key)
-    conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
-                 (_SETTINGS_PREFIX + session_id, _json(settings)))
-
-
-
-def _one_target(session_id, request_id, conn, *, client_key=True):
-    """One API request id (an Idempotency-Key) names one admission. The ledger keys identity by
-    target too, so the same key aimed at another session would otherwise run the work again.
-    A deleted session's admission is gone from the ledger but its tombstone still spends the key
-    (a target that already holds the key replays before this guard runs). Only a client key can
-    name a tombstone: a server-minted id (key-less turn, run id) is fresh, so it skips that scan."""
-    if conn.execute("SELECT 1 FROM session_admissions WHERE principal_id='api' AND request_id=? "
-                    'AND target_session_id!=? LIMIT 1', (request_id, session_id)).fetchone():
-        raise RuntimeStoreError('admission_conflict')
-    if not client_key:
-        return
-    from hermes_state_terminal import terminal_api_admissions
-    if any(row['target_session_id'] != session_id for row in terminal_api_admissions(conn, request_id)):
-        raise RuntimeStoreError('admission_conflict')
-
 
 
 api_execution: ContextVar[dict | None] = ContextVar('api_execution', default=None)
@@ -82,7 +55,7 @@ def check_api_turn(authority, ref, payload):
         restore_api_session(authority, ref.session_id)
         live = authority.sessions.get(ref.session_id)
     if live is None:
-        raise RuntimeStoreError('runtime_draining')
+        raise AuthorityRefusal('runtime_draining')
     adapter = authority.runner._adapter_for_source(live.source)
     if adapter is None or getattr(adapter, 'gateway_runner', None) is not authority.runner:
         raise AuthorityRefusal('runtime_draining')
@@ -301,13 +274,16 @@ def _admit_api_payload(authority, adapter, sid, request_id, payload, settings, d
         return authority, SessionRef(authority.profile_id, sid), admission_row(row)
     ref = yield from bind_api_steps(authority, sid, hosted_dispatch=kwargs.get("room_dispatch"), declared_key=declared_key,
                                     caller_key=kwargs.get('gateway_session_key'), walked_from=kwargs.get('walked_from'))
+    # Checked in the write thread, like the admission it gates: it reads the store.
     yield partial(check_api_turn, authority, ref, payload)
-    row = yield partial(admit_session_input, authority.db, epoch=authority.epoch, principal_id='api',
-                        session_id=sid, request_id=request_id, payload=payload,
-                        _authorize_write=authority._admission_gate(partial(
-                            _admit_target, sid, request_id, payload['api_turn_v1']['settings'],
-                            client_key=bool(kwargs.get('request_id')))))
-    return authority, ref, row
+    # In the admission's own off-loop transaction: one target per request id (an Idempotency-Key; a
+    # deleted session's tombstone still spends a client key), and the session's settings for its later
+    # payload-less (internal) turns, committed with the admitted turn rather than by the drain (N50).
+    target = ApiTargetClaim(settings=payload['api_turn_v1']['settings'], client_key=bool(kwargs.get('request_id')))
+    row, _created = yield lambda: store.admissions.admit(
+        epoch=authority.epoch, principal_id='api', session_id=sid, request_id=request_id, payload=payload,
+        gate=authority.gate_refusal(), api_target=target)
+    return authority, ref, admission_row(row)
 
 
 def owns_api_run(adapter, run_id, owner_scope):

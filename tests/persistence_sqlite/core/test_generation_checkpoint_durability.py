@@ -5,7 +5,7 @@ from contextlib import ExitStack, closing
 
 import pytest
 
-from hermes_state import SessionDB
+from persistence.sqlite._holder import StoreHolder
 from hermes_state_dbfile import _pread_db_range
 from hermes_state_errors import _STATE_DB_GENERATION_KEY
 
@@ -29,7 +29,7 @@ def test_warm_open_makes_generation_durable_after_reader_releases(tmp_path):
     db_path = tmp_path / "state.db"
     snapshot_path = tmp_path / "main-only.db"
     # Keep schema setup out of the disputed first generation-stamping open.
-    with closing(SessionDB(db_path=db_path)):
+    with closing(StoreHolder(db_path)):
         pass
 
     with ExitStack() as handles:
@@ -46,7 +46,7 @@ def test_warm_open_makes_generation_durable_after_reader_releases(tmp_path):
         reader.execute("BEGIN")
         reader.execute("SELECT count(*) FROM state_meta").fetchone()
 
-        first = handles.enter_context(closing(SessionDB(db_path=db_path)))
+        first = handles.enter_context(closing(StoreHolder(db_path)))
         token = keeper.execute(
             "SELECT value FROM state_meta WHERE key = ?", (_STATE_DB_GENERATION_KEY,)
         ).fetchone()[0]
@@ -56,6 +56,6 @@ def test_warm_open_makes_generation_durable_after_reader_releases(tmp_path):
 
         reader.execute("ROLLBACK")
         # No close() or periodic checkpoint may repair the stamp for this open.
-        handles.enter_context(closing(SessionDB(db_path=db_path)))
+        handles.enter_context(closing(StoreHolder(db_path)))
         assert _disk_generation(db_path, snapshot_path) == (application_id, token)
         assert first._db_file_application_id == application_id

@@ -33,8 +33,13 @@ __all__ = [
     "OrphanReport",
     "RecoveredPeerSession",
     "RoutingRepository",
+    "TOPIC_ICON_HISTORY_LIMIT",
     "TopicAlreadyLinked",
     "TopicBinding",
+    "TopicIconState",
+    "TopicOwner",
+    "TopicOwnerConflict",
+    "TopicTitleCandidate",
     "gateway_runtime",
     "normalize_topic_profile_name",
     "resume_route",
@@ -57,6 +62,9 @@ BARE_BILLING_PROVIDERS: frozenset[str] = frozenset({"auto", "custom"})
 
 #: The ``state_meta`` key ``prepare_topic_storage`` sets to ``"3"``.
 TOPIC_SCHEMA_META_KEY = "telegram_dm_topic_schema_version"
+
+#: Icon picks ``record_topic_icon_history`` keeps per (profile, chat), newest first.
+TOPIC_ICON_HISTORY_LIMIT = 12
 
 
 def route_namespace(session_key: Optional[str]) -> str:
@@ -92,6 +100,54 @@ class TopicBinding:
     managed_mode: str
     linked_at: float
     updated_at: float
+
+
+class TopicOwnerConflict(Conflict, RuntimeError):
+    """``activate_topic_owner`` refused: another active owner already holds that thread. The refused owner is left
+    in ``conflict`` state, its ``canonical_owner_key`` naming the holder when one was found."""
+
+    def __init__(self, owner_key: str, thread_id: str, holder: Optional[str]) -> None:
+        super().__init__("topic_owner", owner_key)
+        detail = f" by {holder}" if holder else ""
+        self.args = (f"Telegram topic thread {thread_id} is already owned{detail}; refusing duplicate owner",)
+        self.holder = holder
+
+
+@dataclass(frozen=True, slots=True)
+class TopicOwner:
+    """One ``telegram_dm_topic_owners`` row: a stable automation owner key mapped to its DM topic. ``status`` is
+    ``creating``, ``active``, ``unresolved``, ``retired`` or ``conflict``; an active owner with no ``thread_id``
+    shares ``canonical_owner_key``'s topic. ``reserved`` is True only on the ``reserve_topic_owner`` result that
+    inserted the row."""
+
+    profile_name: str
+    chat_id: str
+    owner_key: str
+    thread_id: Optional[str]
+    topic_name: str
+    status: str
+    canonical_owner_key: Optional[str]
+    created_at: float
+    updated_at: float
+    reserved: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class TopicIconState:
+    """The icon last applied to one topic; ``owner`` is ``auto`` or ``manual`` (a user's own pick)."""
+
+    custom_emoji_id: Optional[str]
+    emoji: Optional[str]
+    owner: str
+    updated_at: float
+
+
+@dataclass(frozen=True, slots=True)
+class TopicTitleCandidate:
+    """A topic binding whose session holds the exact title asked for and is live, visible and unarchived."""
+
+    binding: TopicBinding
+    title: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -247,6 +303,11 @@ class RoutingRepository(Protocol):
         """Replace ``routing_scope``'s whole index with ``entries`` in one write (keys absent from ``entries`` go; other routing scopes are untouched). Pairs with an empty key or entry are dropped; retired routes are skipped, and their keys are returned so the sessions.json mirror leaves them out too."""
         ...
 
+    def apply_routing_delta(self, upserts: Mapping[str, str], removed: Iterable[str], *, routing_scope: str = "",
+                            held: set[str] | None = None) -> set[str] | None:
+        """Write one routing-index diff the caller computed against the stored rows: only ``upserts`` and ``removed`` are touched, with ``replace_routing_entries``' retired-route skip, and the skipped retired keys among ``upserts`` are returned. During a private interval a stored private row stays byte-exact, a private entry is never written and a stored public row whose entry turned private goes; keys left different from the caller's diff are added to ``held``. None, writing nothing, when the calling turn itself is private."""
+        ...
+
     def fence_retired_routes(self, session_ids: Iterable[str], *, namespace: str, expiring: Iterable[str] = ()) -> None:
         """Fence the routes of ``session_ids``, retired in the profile whose routing keys use the ``agent:<namespace>:`` slot, and drop them, in one write. Sweep fences older than the retry horizon are reclaimed first; each id gets a fence for ``namespace`` and, when this store holds no session of that id, for ``main`` too; a fence of an ``expiring`` id ages out at the horizon and never shortens a permanent one. Every routing row (any routing scope) whose key's namespace is fenced for the id its entry names is deleted. No id: no write."""
         ...
@@ -318,8 +379,37 @@ class RoutingRepository(Protocol):
         profile_name: str = "default",
         expected_session_id: str | None = None,
         move_session: bool = False,
+        only_if_unbound: bool = False,
     ) -> bool:
-        """Run ``prepare_topic_storage``, then bind the (profile, chat, thread) to the session in a second write. A session already bound to another (profile, chat, thread) raises :class:`TopicAlreadyLinked`, unless ``move_session`` (a handoff moves the conversation) and that binding is in the same profile: it is dropped in the same write. Rebinding the same triple refreshes it (``linked_at`` kept); binding the triple to another session replaces the old session's binding. A session id with no row raises ``SessionRowMissing``. ``expected_session_id`` makes the bind a compare-and-swap inside that write: it goes through only while the triple's stored binding names that id, and an absent binding or one naming another session (a concurrent /new or /topic off that rebound or cleared the topic) returns ``False`` with nothing written. ``True`` otherwise."""
+        """``only_if_unbound``: an existing binding of the triple is kept as it is (the bind still refuses a session bound elsewhere). Run ``prepare_topic_storage``, then bind the (profile, chat, thread) to the session in a second write. A session already bound to another (profile, chat, thread) raises :class:`TopicAlreadyLinked`, unless ``move_session`` (a handoff moves the conversation) and that binding is in the same profile: it is dropped in the same write. Rebinding the same triple refreshes it (``linked_at`` kept); binding the triple to another session replaces the old session's binding. A session id with no row raises ``SessionRowMissing``. ``expected_session_id`` makes the bind a compare-and-swap inside that write: it goes through only while the triple's stored binding names that id, and an absent binding or one naming another session (a concurrent /new or /topic off that rebound or cleared the topic) returns ``False`` with nothing written. ``True`` otherwise."""
+        ...
+
+    def unbind_session_peer(self, session_key: str, expected_session_id: str) -> bool:
+        """Finish a partial routing unbind without touching transcript history: while every routing entry of ``session_key`` still names ``expected_session_id``, delete them and clear that session row's ``session_key`` (only where it is still ``session_key``), in one write; ``False`` with nothing written when an entry names another session."""
+        ...
+
+    def reserve_topic_owner(self, *, chat_id: str, owner_key: str, topic_name: str, profile_name: str = "default") -> TopicOwner:
+        """Insert the owner as ``creating`` with no thread unless the (profile, chat, owner_key) row exists, and return the stored row; ``reserved`` says whether this call inserted it (only that caller may create the remote topic). Needs the topic tables (a store without them raises the store error)."""
+        ...
+
+    def activate_topic_owner(self, *, chat_id: str, owner_key: str, thread_id: str, topic_name: str, profile_name: str = "default") -> TopicOwner | None:
+        """Publish a ``creating`` owner's remote thread: it becomes ``active`` on ``thread_id`` and the row is returned (unchanged when it was not ``creating``; ``None`` when absent). Another owner already holding the thread raises :class:`TopicOwnerConflict` after this owner is set ``conflict``."""
+        ...
+
+    def share_topic_owner(self, *, chat_id: str, owner_key: str, canonical_owner_key: str, topic_name: str, profile_name: str = "default") -> TopicOwner | None:
+        """Make a ``creating``, ``conflict`` or ``retired`` owner an active alias of ``canonical_owner_key`` (no thread of its own); returns the row as stored afterwards, ``None`` when absent."""
+        ...
+
+    def set_topic_owner_state(self, *, chat_id: str, owner_key: str, status: str, canonical_owner_key: str | None = None, profile_name: str = "default") -> TopicOwner | None:
+        """Record ``status`` (``unresolved``, ``retired``, ``conflict`` or ``active``; another value raises ``ValueError``) and ``canonical_owner_key`` on the owner; returns the row afterwards, ``None`` when absent."""
+        ...
+
+    def record_topic_icon(self, *, chat_id: str, thread_id: str, custom_emoji_id: str | None, emoji: str | None, owner: str = "auto", profile_name: str = "default") -> None:
+        """Upsert the topic's applied icon; ``owner`` other than ``auto`` or ``manual`` raises ``ValueError``."""
+        ...
+
+    def record_topic_icon_history(self, *, chat_id: str, emoji: str, custom_emoji_id: str | None = None, profile_name: str = "default") -> None:
+        """Append one icon pick for the chat and keep only the newest :data:`TOPIC_ICON_HISTORY_LIMIT` of them."""
         ...
 
     # ── reads ───────────────────────────────────────────────────────────────
@@ -387,4 +477,24 @@ class RoutingRepository(Protocol):
 
     def is_session_linked_to_topic(self, *, session_id: str) -> bool:
         """Whether the session is bound to any topic under any profile."""
+        ...
+
+    def live_topic_title_candidates(self, *, chat_id: str, topic_name: str, profile_name: str = "default") -> tuple[TopicTitleCandidate, ...]:
+        """The chat's bindings whose session's title is exactly ``topic_name`` and which are live, visible, unarchived and owned by the binding's profile, newest binding first."""
+        ...
+
+    def get_topic_owner(self, *, chat_id: str, owner_key: str, profile_name: str = "default") -> TopicOwner | None:
+        """The (profile, chat, owner_key) owner row in any status, or ``None``."""
+        ...
+
+    def get_topic_owner_for_thread(self, *, chat_id: str, thread_id: str, profile_name: str = "default") -> TopicOwner | None:
+        """The ``active`` owner holding the thread, or ``None``."""
+        ...
+
+    def get_topic_icon_state(self, *, chat_id: str, thread_id: str, profile_name: str = "default") -> TopicIconState | None:
+        """The topic's applied icon, or ``None``."""
+        ...
+
+    def recent_topic_icons(self, *, chat_id: str, limit: int = TOPIC_ICON_HISTORY_LIMIT, profile_name: str = "default") -> tuple[str, ...]:
+        """The chat's most recent icon picks (emoji), newest first, at most ``limit`` (at least 1)."""
         ...

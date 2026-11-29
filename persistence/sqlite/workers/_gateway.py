@@ -84,7 +84,19 @@ def reserve_admission_worker(holder, *, epoch, admission_id, principal_id, profi
                      (execution_id, sid, epoch, generation, _secret_digest(claim)))
         return scope | {'epoch': epoch}
 
-    return holder._execute_write(write)
+    # An incognito admission's lineage never reaches SQL: its owners are resolved before the write
+    # and again on the writer's connection, and a private one refuses instead of writing.
+    # A missing admission resolves no owners, so the write raises its own refusal in contract order.
+    from persistence.sqlite.authority.runtime_privacy import admission_owners, execute_owned_write
+
+    def owners(conn):
+        try:
+            return admission_owners(conn, admission_id)
+        except AuthorityRefusal as exc:
+            if exc.reason == 'not_found':
+                return ()
+            raise
+    return execute_owned_write(holder, write, (), resolve=owners)
 
 
 def lose_admission_worker(holder, row, scope):

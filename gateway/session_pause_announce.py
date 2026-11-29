@@ -24,13 +24,8 @@ import logging
 
 logger = logging.getLogger(__name__)
 
-_TOLD = 'pause_notice:'
-# The key range of every marker: ';' sorts right after ':'.
-_TOLD_END = 'pause_notice;'
 # Per session: the unprompted send in flight, resolved with whether it was delivered.
 _SENDING = 'pause_notice_sends'
-_UNKNOWN_HEAD = ("SELECT admission_id FROM session_admissions WHERE target_session_id=? AND status='unknown' "
-                 'ORDER BY seq LIMIT 1')
 
 
 def schedule_pause_announcement(authority, ref, reason):
@@ -68,31 +63,20 @@ def _person_waiting(rows) -> bool:
 
 def _owns_store(authority) -> bool:
     from gateway.session_authority import _stored_epoch
-    return _stored_epoch(authority.db) == authority.epoch
+    return _stored_epoch(authority) == authority.epoch
 
 
-def _already_told(db, session_id) -> bool:
+def _already_told(authority, session_id) -> bool:
     """This pause episode's notice already reached the chat, possibly from an earlier boot."""
-    with db._read_ctx() as conn:
-        head = conn.execute(_UNKNOWN_HEAD, (session_id,)).fetchone()
-        return head is not None and conn.execute(
-            'SELECT 1 FROM state_meta WHERE key=?', (_TOLD + head[0],)).fetchone() is not None
+    from gateway.session_persistence import authority_persistence
+    return authority_persistence(authority).admissions.pause_notice_told(session_id)
 
 
 def _record_told(authority, session_id) -> None:
     """Mark the current episode told. Markers of earlier episodes, whose lost turn is no longer
     unknown, are dropped in the same write, so at most one per paused session remains."""
-    from hermes_state_runtime import _epoch
-
-    def write(conn):
-        _epoch(conn, authority.epoch)
-        conn.execute('DELETE FROM state_meta WHERE key >= ? AND key < ? AND NOT EXISTS ('
-                     "SELECT 1 FROM session_admissions WHERE admission_id=substr(state_meta.key, ?) AND status='unknown')",
-                     (_TOLD, _TOLD_END, len(_TOLD) + 1))
-        head = conn.execute(_UNKNOWN_HEAD, (session_id,)).fetchone()
-        if head is not None:
-            conn.execute("INSERT OR REPLACE INTO state_meta(key,value) VALUES(?,'1')", (_TOLD + head[0],))
-    authority.db._execute_write(write, session_ids=(session_id,))
+    from gateway.session_persistence import authority_persistence
+    authority_persistence(authority).admissions.record_pause_notice(epoch=authority.epoch, session_id=session_id)
 
 
 async def remember_told(authority, ref) -> None:
@@ -120,7 +104,8 @@ async def announce_pause(authority, ref, reason) -> bool:
     from gateway.bot_peer_notices import automatic_notices_allowed
     from gateway.config import Platform
     from gateway.session_ingress import pause_notice
-    from hermes_state_runtime import list_session_admissions
+    from gateway.session_authority import admission_row
+    from gateway.session_persistence import authority_persistence
     runner = authority.runner
     live = authority.sessions.get(ref.session_id)
     if live is None or live.pause_notified or getattr(runner, '_draining', False):
@@ -132,10 +117,10 @@ async def announce_pause(authority, ref, reason) -> bool:
 
     def due():
         """None: nobody to tell. False: an earlier notice for this episode already reached the chat."""
-        if not (_owns_store(authority) and _person_waiting(
-                list_session_admissions(authority.db, session_id=ref.session_id))):
+        if not (_owns_store(authority) and _person_waiting(map(admission_row, authority_persistence(
+                authority).admissions.list(session_id=ref.session_id)))):
             return None
-        return not _already_told(authority.db, ref.session_id)
+        return not _already_told(authority, ref.session_id)
     verdict = await asyncio.to_thread(due)
     if not verdict:
         if verdict is False and authority.sessions.get(ref.session_id) is live:

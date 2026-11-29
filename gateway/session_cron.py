@@ -15,7 +15,6 @@ from gateway.session_contract import SessionActor, SessionRef
 from gateway.session_persistence import authority_persistence
 from persistence.authority.bindings import cron_request_id
 from persistence.authority.vocabulary import CRON_PRINCIPAL_ID
-from hermes_state_runtime import RuntimeStoreError
 from persistence.core.errors import AuthorityRefusal
 
 _execution: ContextVar[tuple | None] = ContextVar('cron_owner_execution', default=None)
@@ -214,8 +213,9 @@ async def operation(authority, name, params, actor=None):
         from gateway.session_runtime_workers import tracked_write
         if isinstance(ref, dict):
             # The creation commit waits on the writer off the owner loop, like session.create (N50).
-            from hermes_state_local import commit_local_session
-            await tracked_write(authority, partial(commit_local_session, authority.db, epoch=authority.epoch, receipt=ref))
+            from gateway.session_local import commit_local_session
+            await tracked_write(authority, partial(
+                commit_local_session, authority_persistence(authority), epoch=authority.epoch, receipt=ref))
             ref = await _restore_local_session_for_cron(authority, ref['session_id'], admission_gate=True)
         from gateway.session_authority import admission_row
         store = authority_persistence(authority)
@@ -252,13 +252,13 @@ async def operation(authority, name, params, actor=None):
         return {'ok': True}
     from cron.detached_authority import recover_detached
     if row['status'] in ('started', 'unknown', 'terminal') and await asyncio.to_thread(
-            recover_detached, authority.db, authority.epoch, row):
+            recover_detached, authority_persistence(authority), authority.epoch, row):
         # Recovery may have just settled this admission: read the row AND its saved result again,
         # in one worker hop. The result read before recovery is None for a run that was not yet
         # terminal, and reporting that would book a captured completion as a failure.
-        row, saved = await asyncio.to_thread(_read_admission, authority.db, row['admission_id'], True)
+        row, saved = await asyncio.to_thread(_read_admission, authority_persistence(authority), row['admission_id'], True)
         if row is None:
-            raise RuntimeStoreError('not_found')
+            raise AuthorityRefusal('not_found')
     result, flags = None, {}
     if row['status'] == 'terminal':
         result = saved['result'].get('cron_result') if saved else None
@@ -340,8 +340,7 @@ async def execute(authority, ref, row, policy):
         from cron.cancellation import CancelRequest, _CombinedCancelEvent
 
         from agent.runtime_scope import bind_turn, claim_fence
-        db_path = await asyncio.to_thread(Path(authority.db.db_path).resolve)
-        with _profile_runtime_scope(db_path.parent), bind_turn(ref.session_id, row['admission_id'], claim_fence(row)):
+        with _profile_runtime_scope(authority_persistence(authority).scope.profile_dir), bind_turn(ref.session_id, row['admission_id'], claim_fence(row)):
             from cron.detached_authority import detached_assignment, observe_detached
             if await asyncio.to_thread(detached_assignment, job['id'], execution_id):
                 observed = await observe_detached(row)

@@ -29,8 +29,8 @@ from gateway.session import SessionSource
 from gateway.run_profile_home import completion_event_scope_or_refuse
 from gateway.run_shutdown import _delivery_target_key, _log_suppressed, _notice_target_key, _send_error, _send_failed
 from gateway.run_notifications_update import GatewayUpdateNotificationsMixin
-from gateway.run_notifications_ledger import (
-    settle_durable_claim,
+from gateway.run_notifications_ledger import (  # re-exported for run_notifications_completion / _delegation
+    claim_off_loop, claim_siblings_off_loop, settle_durable_claim, settle_durable_claims,
 )
 from gateway.run_notifications_ownership import GatewayNotificationOwnershipMixin, _local_completion_card, owns_notice_work
 from gateway.run_notifications_restart import GatewayRestartNoticeMixin
@@ -40,6 +40,12 @@ from gateway.watch_match_coalesce import coalesce_pending_watch_matches
 
 # Log-record parity with the origin module.
 logger = logging.getLogger("gateway.run")
+
+
+def _process_event_turn_origin(evt: dict) -> str:
+    """The ``turn_origin()`` of the turn a process-registry event wakes: an async delegation's result,
+    or a background process's own notice (completion, watch match, liveness tick)."""
+    return "delegation_result" if str(evt.get("type") or "").startswith("async_delegation") else "process_notification"
 
 
 def _watch_notification_metadata(evt: dict, source) -> dict[str, Any]:
@@ -314,7 +320,7 @@ class GatewayNotificationsMixin(
             # Compression migrates the goal to the continuation session and clears this row,
             # while the event keeps the spawning id: follow the chain to its live tip.
             db = _get_session_db()
-            tip = db.get_compression_tip(parent_session_id) if db is not None else None
+            tip = db.lineage.tip(parent_session_id) if db is not None else None
             if tip and tip != parent_session_id:
                 state = load_goal(tip)
         if state is None or state.status != "active":
@@ -1417,13 +1423,14 @@ class GatewayNotificationsMixin(
                 logger.info("state.db recovered before the home-channel warning went out; not broadcasting")
                 return
         from hermes_constants import get_default_hermes_root, profile_cli_selector
-        from hermes_state import _default_db_path, classify_persistence_error
+        from storage_errors import classify_persistence_error
         cause = classify_persistence_error(error)
         # Copy-pasteable, so name the real store and pin the profile: a bare `hermes` follows
         # active_profile, which may be a different database (#105887).
         profile_arg = profile_cli_selector()
         if cause == "corrupt":
-            db_path = _default_db_path()
+            from persistence_assembly import profile_scope, store_location
+            db_path = store_location(profile_scope())
             backups_dir = get_default_hermes_root() / "backups"
             message = t("gateway.startup.db_corrupt", profile_arg=profile_arg, db_path=db_path, backups_dir=backups_dir)
         elif cause == "fts_index":
@@ -1431,7 +1438,7 @@ class GatewayNotificationsMixin(
             # restore advice above would be destructive on a healthy file (#97794).
             message = t("gateway.startup.db_fts_corrupt", profile_arg=profile_arg)
         else:
-            from hermes_state_user_copy import describe_storage_failure
+            from storage_user_copy import describe_storage_failure
             failure = describe_storage_failure(error)
             # The cause table owns the remedy: for a held retired-WAL generation a bare `doctor --fix`
             # is the second-writer trap this notice used to send users into (#110054). Its copy is
@@ -1766,6 +1773,7 @@ class GatewayNotificationsMixin(
                 text=synth_text, message_type=MessageType.TEXT, source=source, internal=True,
                 metadata=metadata,
             )
+            synth_event.set_turn_origin(_process_event_turn_origin(evt))
             logger.info(
                 "Watch pattern notification — injecting for %s chat=%s thread=%s",
                 platform_name, source.chat_id, source.thread_id,

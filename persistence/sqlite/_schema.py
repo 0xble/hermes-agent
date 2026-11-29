@@ -852,6 +852,12 @@ def _reconcile_columns(cursor: sqlite3.Cursor, home: Path) -> None:
             continue  # PRAGMA table_info returns [] for a missing table; the DDL creates it whole
         # PRAGMA table_info rows: (cid, name, type, notnull, dflt_value, pk)
         live_cols = {row[1] for row in rows}
+        if table_name == "sessions":
+            from hermes_state_session_signature import SESSION_SIGNATURE_FIELDS
+            if set(SESSION_SIGNATURE_FIELDS) - live_cols:
+                # SQLite reparses triggers during ALTER TABLE. A narrowed trigger naming
+                # missing columns blocks catch-up itself; schema setup restores it after ADDs.
+                cursor.execute("DROP TRIGGER IF EXISTS sessions_projection_update")
         for col_name, col_type in declared_cols.items():
             if col_name in live_cols:
                 continue
@@ -1614,6 +1620,11 @@ def _ensure_fts_schema(holder: StoreHolder, cursor: sqlite3.Cursor, table_name: 
     try:
         # Run even when the table exists: recreates triggers a no-FTS5 runtime dropped.
         cursor.executescript(ddl)
+        # Automatic segment merges run in the row-insert trigger's transaction and can hold
+        # the shared state.db writer for seconds on a large index. The bounded maintenance
+        # merge path owns this work outside the application writer guard.
+        if table_name in _FTS_AUTOMERGE_TABLES and status is False:
+            cursor.execute(f"INSERT INTO {table_name}({table_name}, rank) VALUES('automerge', 0)")
         return True
     except sqlite3.OperationalError as exc:
         if not _is_fts5_unavailable_error(exc):
@@ -1624,6 +1635,30 @@ def _ensure_fts_schema(holder: StoreHolder, cursor: sqlite3.Cursor, table_name: 
         else:
             _warn_fts5_unavailable(holder, exc)
         return False
+
+
+_FTS_AUTOMERGE_TABLES = frozenset(("messages_fts", "messages_fts_trigram"))
+
+
+def _disable_fts_automerge_for_writer(holder: StoreHolder, cursor) -> None:
+    """Disable FTS5 automatic merges once, inside the first message-write transaction.
+
+    Existing stores must not acquire the main writer lock during a settled open. A store
+    created by an older release therefore receives this setting immediately before its first
+    message insert, while a newly-created table is initialized at schema ensure without an extra write.
+    """
+    if holder._fts_automerge_disabled:
+        return
+    if not holder._fts_enabled or holder._fts_stale:
+        # Fail-open writes deliberately run with FTS detached. A corrupt or
+        # unavailable index must never be touched by the fallback write path.
+        holder._fts_automerge_disabled = True
+        return
+    conn = getattr(cursor, "connection", cursor)
+    for table_name in _FTS_AUTOMERGE_TABLES:
+        if _fts_table_queryable(conn, table_name):
+            cursor.execute(f"INSERT INTO {table_name}({table_name}, rank) VALUES('automerge', 0)")
+    holder._fts_automerge_disabled = True
 
 
 def _is_fts_write_corruption_error(exc: sqlite3.DatabaseError) -> bool:
@@ -1815,6 +1850,15 @@ def _fts_table_exists(holder: StoreHolder, name: str) -> bool:
         return False
 
 
+def _fts_table_queryable(conn, name: str) -> bool:
+    """``_fts_table_exists`` on a given connection (the maintenance connection's own view)."""
+    try:
+        conn.execute(f"SELECT 1 FROM {name} LIMIT 0")
+        return True
+    except sqlite3.DatabaseError:
+        return False
+
+
 def _present_fts_tables(holder: StoreHolder) -> list[str]:
     """Queryable FTS tables (caller holds ``self._lock``)."""
     return [tbl for tbl in _FTS_TABLES if _fts_table_exists(holder, tbl)]
@@ -1836,15 +1880,22 @@ def _merge_fts_incrementally(holder: StoreHolder, *, max_pages: int, max_command
         max_commands = holder._FTS_MERGE_COMMANDS_PER_PASS
     _positive_int("max_commands", max_commands)
     executed = 0
-    with holder._lock:
-        for tbl in _present_fts_tables(holder):
+    # On the maintenance connection, NOT under holder._lock: each command commits on its own
+    # (synchronous=FULL), and holding the in-process writer lock across a whole pass stalled every
+    # writer for seconds on a busy disk (2026-10-11 11:39: 19 turns, 48 writers queued). SQLite's
+    # own write lock still serializes each command against every other writer. A concurrent
+    # maintenance pass (a periodic checkpoint) skips this one to the next period.
+    with holder._maintenance_conn() as conn:
+        if conn is None:
+            return 0
+        for tbl in [t for t in _FTS_TABLES if _fts_table_queryable(conn, t)]:
             if not holder._fts_usermerge_floor_applied:
-                holder._conn.execute(f"INSERT INTO {tbl}({tbl}, rank) VALUES('usermerge', 2)")
+                conn.execute(f"INSERT INTO {tbl}({tbl}, rank) VALUES('usermerge', 2)")
             for _ in range(max_commands):
-                before = holder._conn.total_changes
-                holder._conn.execute(f"INSERT INTO {tbl}({tbl}, rank) VALUES('merge', ?)", (max_pages,))
+                before = conn.total_changes
+                conn.execute(f"INSERT INTO {tbl}({tbl}, rank) VALUES('merge', ?)", (max_pages,))
                 executed += 1
-                if holder._conn.total_changes - before < 2:
+                if conn.total_changes - before < 2:
                     break
         holder._fts_usermerge_floor_applied = True
     return executed
@@ -1921,6 +1972,10 @@ def apply_declared_schema(cursor: sqlite3.Cursor, home: Path) -> None:
     _reconcile_columns(cursor, home)
     _execute_ddl_script_transactional(cursor, SCHEMA_SQL)
     _reconcile_columns(cursor, home)
+    # The session projection triggers name signature columns the reconciler may just have added; a
+    # settled definition is skipped without taking the write lock.
+    from hermes_state_session_signature import SESSION_SIGNATURE_TRIGGER_SQL
+    _execute_ddl_skipping_settled_triggers(cursor, SESSION_SIGNATURE_TRIGGER_SQL)
 
 
 def reconcile_state_schema(conn: sqlite3.Connection, home: Path) -> None:

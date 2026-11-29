@@ -23,11 +23,15 @@ def recover_abandoned_delegations() -> int:
     now, recovered = time.time(), 0
     # Each child of a dead owner keeps a resumable record (``delegate_tool_resumable``). Its git probes run here,
     # before the ledger's write lock is taken, so no other writer waits on them.
-    from tools.delegate_tool_resumable import continuable_of, plan_recovery, recover_abandoned
+    from persistence.sqlite.authority.subagents import recover_subagents
+    from tools.delegate_tool_resumable import _limits, plan_recovery, recovered_records as stopped_records
+    from tools.delegate_tool_resumable import subagent_recoveries
     plan = plan_recovery(_db_path(), alive)
-    recovered_records: dict[str, dict[str, Any]] = {}
+    # ``{subagent_id: (record as stored, its resumable write)}``, built before the write lock is taken.
+    stopped = stopped_records(plan)
+    recovered_records = {sid: record for sid, (record, _write) in stopped.items()}
+    promised_ids: set[str] = set()
     with _DB_LOCK, _transaction() as conn:
-        recover_abandoned(conn, plan, recovered_records)
         rows = conn.execute("""SELECT delegation_id, origin_session, origin_ui_session_id,
                       parent_session_id, dispatched_at, owner_pid,
                       owner_started_at, task_json, origin_session_id, result_json, state
@@ -123,10 +127,11 @@ def recover_abandoned_delegations() -> int:
             if hint := git_state_hint(task.get("owner_cwd")):
                 diagnostics["git_state_hint"] = hint
             silent = False
-            if continuable := continuable_of(conn, delegation_id):
+            if continuable := _continuable(conn, delegation_id, stopped):
                 diagnostics["resumable_subagent_ids"] = continuable
                 from tools.delegate_tool_auto_resume import boot_notice
-                notice, promised = boot_notice(conn, continuable, recovered_records)
+                notice, promised = boot_notice(continuable, recovered_records)
+                promised_ids.update(promised)
                 error += notice or (
                     " Its subagents can be continued on their own conversation and worktree: "
                     "delegate_task(action='continue', subagent_id=..., message=...); check git state and the "
@@ -153,7 +158,30 @@ def recover_abandoned_delegations() -> int:
                    WHERE delegation_id=?""", (now, now, json.dumps(event), json.dumps(result),
                                               "delivered" if silent else "pending", delegation_id))
             recovered += 1
+        # The subagent half lands in this same transaction: each record still held by its dead owner becomes
+        # resumable, ``auto_promised`` stamped on the ids the scheduler will report on.
+        recover_subagents(conn, subagent_recoveries(stopped, promised_ids), _limits(), now)
     return recovered
+
+
+def _continuable(conn, unit_id: str, recovered: dict[str, Any]) -> list[str]:
+    """Every child of the async unit *unit_id* its parent can continue once this recovery lands: the ones it
+    finishes (*recovered*), and the ones that recorded their own resumable stop before the owner exited; oldest
+    first, a record whose TTL already passed left out (the recovery's limits pass retires it)."""
+    import time
+    now, rows = time.time(), {}
+    for sid, created, expires in conn.execute(
+            "SELECT subagent_id, created_at, expires_at FROM resumable_subagents WHERE state='resumable' AND COALESCE("
+            "json_extract(record_json, '$.unit_id'), json_extract(record_json, '$.delegation_id'))=?", (unit_id,)):
+        if sid not in recovered:
+            rows[sid] = (created, expires)
+    for sid, (_record, (document, columns)) in recovered.items():
+        unit = document.get("unit_id") if document.get("unit_id") is not None else document.get("delegation_id")
+        if columns["state"] == "resumable" and unit == unit_id:
+            got = conn.execute("SELECT created_at FROM resumable_subagents WHERE subagent_id=?", (sid,)).fetchone()
+            rows[sid] = (got[0] if got is not None else now, columns["expires_at"])
+    live = [(created, sid) for sid, (created, expires) in rows.items() if expires is None or expires > now]
+    return [sid for _created, sid in sorted(live)]
 
 
 def restore_undelivered_completions(target_queue) -> int:

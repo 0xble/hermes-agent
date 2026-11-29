@@ -48,7 +48,7 @@ __all__ = [
 
 
 def authorize_admission(holder, conn, *, epoch, principal_id, session_id, request_id, replaces=None, supersedes=None,
-                        api_target=None, rewrite=None, hosted=None, fold=None) -> None:
+                        api_target=None, rewrite=None, hosted=None, fold=None, goal_wait=None) -> None:
     """The typed extras of one admission, inside its write after the queue cap and gate and before the insert."""
     if replaces is not None:
         retire_replaced_input(conn, replaces.admission_id, replacement_binding(principal_id, session_id, request_id))
@@ -62,6 +62,9 @@ def authorize_admission(holder, conn, *, epoch, principal_id, session_id, reques
         _hosted_authorize_write(conn, epoch, hosted)
     if fold is not None:
         _fold_queued(conn, fold.admission_id, session_id, fold.skip_ids)
+    if goal_wait is not None:
+        from ._automation_retry import acknowledge_goal_wait
+        acknowledge_goal_wait(conn, goal_wait)
 
 
 def _replace_queued(conn, admission_id, session_id):
@@ -83,7 +86,10 @@ def _fold_queued(conn, admission_id, session_id, skip):
                        "AND target_session_id=? AND status='queued'", (admission_id, session_id)).fetchone()
     later = row and conn.execute("SELECT admission_id FROM session_admissions WHERE target_session_id=? "
                                  "AND status='queued' AND seq>?", (session_id, row[0])).fetchall()
-    if row is None or any(other[0] not in skip for other in later):
+    from ._automation_retry import refusal_held
+    # A refused head keeps its persisted backoff by admission id; folding would cancel it and admit an undelayed
+    # replacement, so the later completion queues behind it instead.
+    if row is None or refusal_held(conn, admission_id) or any(other[0] not in skip for other in later):
         raise AuthorityRefusal('stale_generation')
     _replace_queued(conn, admission_id, session_id)
     payload = folded_payload(json.loads(row[1]))

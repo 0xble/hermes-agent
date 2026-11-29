@@ -492,7 +492,7 @@ def load_loop(session_id: str, *, cursor=None) -> Optional[LoopState]:
         row = cursor.execute("SELECT value FROM state_meta WHERE key = ?", (_meta_key(session_id),)).fetchone()
         raw = row[0] if row else None
     else:
-        raw = _db_op("get_meta", lambda: db.get_meta(_meta_key(session_id)))
+        raw = _db_op("get_meta", lambda: db.state_meta.get(_meta_key(session_id)))
     state = _parse_state(raw, session_id) if raw else None
     _remember_control_generation(session_id, state)
     return state
@@ -553,12 +553,12 @@ def save_loop(session_id: str, state: Optional[LoopState] = None, *, cursor=None
                 session_id, stored, updated, tick_lifecycle=tick_lifecycle)
             # Every durable write gets a fresh token so snapshot CAS detects same-value (ABA) changes.
             updated.mutation_id = uuid.uuid4().hex
-            db.set_meta(key, updated.to_json(), cursor=conn)
+            conn.set(key, updated.to_json())
         return updated, result
 
     # Transaction owners must see failures, not acknowledge an unapplied control.
     saved = write(cursor) if cursor is not None else _db_op(
-        "set_meta", lambda: db._execute_write(write))
+        "set_meta", lambda: db.state_meta.transaction(write))
     if saved is not None:
         _remember_control_generation(session_id, saved[0])
     return saved
@@ -650,7 +650,7 @@ def migrate_loop_to_session(old_session_id: str, new_session_id: str, *, reason:
             save_loop(old_session_id, retired, cursor=conn)
             return True
 
-        if not db._execute_write(migrate):
+        if not db.state_meta.transaction(migrate):
             return False
         logger.debug(
             "LoopManager: migrated loop %s -> %s (%s)",

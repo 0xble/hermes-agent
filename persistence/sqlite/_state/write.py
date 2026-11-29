@@ -34,6 +34,30 @@ class WriterMutexTimeout(sqlite3.OperationalError):
 _WRAPPER_NAMES = frozenset({"_write_sql", "_write_rowcount"})
 
 
+@contextmanager
+def storage_write_in_progress():
+    """Mark this thread as inside a store write (queued on the writer lock, retrying a busy
+    database, or committing). The turn-liveness watchdog does not count that time as a stalled
+    turn: under write contention a turn can queue behind dozens of writers for minutes."""
+    thread = threading.current_thread()
+    depth = getattr(thread, "_hermes_storage_write_depth", 0)
+    thread._hermes_storage_write_depth = depth + 1
+    try:
+        yield
+    finally:
+        thread._hermes_storage_write_depth = depth
+        thread._hermes_storage_write_ended_at = time.time()
+
+
+def storage_write_activity(thread_id) -> tuple:
+    """``(in_progress, last_ended_at)`` of store writes on thread *thread_id*."""
+    thread = threading._active.get(thread_id) if thread_id is not None else None
+    if thread is None:
+        return False, None
+    return (getattr(thread, "_hermes_storage_write_depth", 0) > 0,
+            getattr(thread, "_hermes_storage_write_ended_at", None))
+
+
 def write_site(fn):
     """Where this write comes from, as code objects (no frame: locals are never retained): the
     caller of ``_execute_write`` (or of the generic ``_write_sql``/``_write_rowcount`` wrappers)

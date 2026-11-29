@@ -26,7 +26,7 @@ _SCAN_YIELD_EVERY = 512
 
 
 def _manager(runner, entry, config=None):
-    return CheckinManager(runner.session_store._db_for_key(entry.session_key), entry.session_id,
+    return CheckinManager(runner.session_store._persistence_for_key(entry.session_key), entry.session_id,
                           CheckinConfig.load() if config is None else config)
 
 
@@ -34,7 +34,7 @@ def _observe(manager, session_id):
     if not manager.config.permits(manager.root):
         return []
     try:
-        return outstanding_work(manager.db, session_id)
+        return outstanding_work(manager.store, session_id)
     except Exception:
         # An error is neither completion nor a new dependency. Retain only a previously
         # armed clock, including after restart, and tell the truth in its normal status.
@@ -130,7 +130,7 @@ async def _poll_profile_watches(runner, profile_key, config, scope_key):
     """Observe this profile's armed roster under its poll's single scope/config snapshot."""
     from gateway.session_authorities import active_authority
     from gateway.platforms.event import MessageEvent
-    from hermes_state_runtime import list_session_admissions
+    from gateway.session_persistence import authority_persistence
     for route, (source, expected) in list(getattr(runner, "_checkin_watch", {}).items()):
         if scope_key(source) != profile_key:
             continue
@@ -161,8 +161,8 @@ async def _poll_profile_watches(runner, profile_key, config, scope_key):
             # Never fall back around a missing/failed canonical owner. The next poll retries.
             if authority is None:
                 continue
-            pending = await runner._run_in_executor_with_context(lambda: list_session_admissions(
-                authority.db, session_id=authority.logical_owner(entry.session_id)))
+            pending = await runner._run_in_executor_with_context(lambda: authority_persistence(
+                authority).admissions.list(session_id=authority.logical_owner(entry.session_id)))
             if pending:
                 continue
             descriptor = [manager.root, state.due_at]
@@ -201,7 +201,7 @@ async def prepare_checkin(runner, event, entry, *, start=False):
     if tick is None:
         return True
     from gateway.session_authorities import active_authority
-    from hermes_state_runtime import list_session_admissions
+    from gateway.session_persistence import authority_persistence
 
     route = entry.session_key
     adapter = runner._delivery_adapter_for(event.source)
@@ -209,9 +209,9 @@ async def prepare_checkin(runner, event, entry, *, start=False):
     if (authority is None or adapter is None or _queued(adapter, route)
             or getattr(runner, "_user_stop_latched", lambda *_: False)(route)):
         return False
-    pending = await runner._run_in_executor_with_context(lambda: list_session_admissions(
-        authority.db, session_id=authority.logical_owner(entry.session_id)))
-    if any(row["request_id"] != event.message_id for row in pending):
+    pending = await runner._run_in_executor_with_context(lambda: authority_persistence(
+        authority).admissions.list(session_id=authority.logical_owner(entry.session_id)))
+    if any(row.request_id != event.message_id for row in pending):
         return False
 
     def observe():
@@ -275,7 +275,7 @@ async def silence_fallback(runner, event, entry, result: dict) -> dict:
         if manager is None:
             raise OSError("Supervisor delivery policy unavailable")
         # Disarm is a delivery policy, not evidence that the last dependency completed.
-        work = outstanding_work(manager.db, entry.session_id)
+        work = outstanding_work(manager.store, entry.session_id)
         if config_readable:
             manager.reconcile(work)
         return (fallback_status(work, manager.config) if work else "",

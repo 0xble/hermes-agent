@@ -4,7 +4,6 @@ import concurrent.futures
 import contextvars
 import logging
 import time
-from pathlib import Path
 
 logger = logging.getLogger("cron.scheduler")
 
@@ -28,25 +27,36 @@ def _open_cron_session_db(job: dict):
     _session_db_timeout = _get_session_db_timeout()
     attempts = _CRON_SESSION_DB_ATTEMPTS if _session_db_timeout > 0 else 1
     last_error = None
-    from hermes_state_registry import acquire, release_or_close
     from gateway.session_cron import current_execution
 
     owner = current_execution()
     from agent.runtime_session_store import RuntimeSessionStore, WorkerPersistenceError, is_worker_process
-    if owner is not None and isinstance(owner[0].db, RuntimeSessionStore):
+    # A detached cron child binds its worker-side store as the owner: that one store is the run's.
+    if owner is not None and isinstance(getattr(owner[0], "db", None), RuntimeSessionStore):
         return owner[0].db
     if owner is None and is_worker_process():
         # Worker assignments must bind their canonical owner store before running billed inference.
         raise WorkerPersistenceError("worker_cron_registration_required")
 
     def acquire_store():
+        # The run's own reference on the store: ``close()`` releases only this handle, never the
+        # owner's or any other user's handle on the same store.
+        from persistence_assembly import open_persistence, profile_scope
         if owner is None:
-            return acquire()
-        db = acquire(Path(owner[0].db.db_path))
-        if db is not owner[0].db:
-            release_or_close(db)
+            return open_persistence(profile_scope(), eager=True)
+        from gateway.session_persistence import authority_persistence
+        canonical = authority_persistence(owner[0])
+        store = open_persistence(canonical.scope, eager=True)
+        try:
+            # The owner's accepted-work record and this run's writes must land in one store generation: a
+            # handle opened after the file was replaced, or after the owner's store closed, holds another.
+            same = canonical.serves_same_store(store)
+        except Exception:  # health: allow BLE001 -- a failing owner handle means its store is closed
+            same = False
+        if not same:
+            store.close()
             raise RuntimeError("cron requires the canonical owner store")
-        return db
+        return store
 
     for attempt in range(1, attempts + 1):
         try:

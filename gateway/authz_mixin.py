@@ -70,11 +70,12 @@ def _standalone_runtime_home(runner) -> Optional[Path]:
     loop every few seconds, and one realpath per session (36,898 on the live gateway, each a
     handful of GIL-releasing lstat calls) held the loop for seconds per pass under thread load.
     """
-    db = None
+    path = None
     with contextlib.suppress(Exception):
-        db = runner._session_db
-    inner = getattr(db, "_db", db)
-    path = getattr(inner, "db_path", None)
+        scope = getattr(runner._session_db, "scope", None)
+        if scope is not None:
+            from persistence_assembly import store_location
+            path = store_location(scope)
     if path:
         return _resolved_db_parent(os.fspath(path))
     with contextlib.suppress(Exception):

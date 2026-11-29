@@ -7,7 +7,7 @@ Owner-memory checks arrive as data: ``gate`` is the ``GateRefusal`` the caller d
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum, StrEnum
 from typing import TYPE_CHECKING, Any, Literal, NewType, Protocol, runtime_checkable
@@ -35,6 +35,7 @@ __all__ = [
     "CarrierRewind",
     "ClaimedAdmission",
     "GateRefusal",
+    "GoalWaitAck",
     "QueuedFold",
     "QueuedReplacement",
     "RetryRewriteRefused",
@@ -186,6 +187,26 @@ class QueuedFold:
 
 
 @dataclass(frozen=True, slots=True)
+class GoalWaitAck:
+    """``admit`` acknowledges a parked goal's wait in its own write: ``session_id`` must still be the route's live
+    conversation (``route_in_store``: the route's durable row ``route_key`` under ``route_scope`` is in this store and
+    must still name it; else the session row must be open and the compression tip of ``stamped_session_id``), the
+    stamped continuation must still resolve to it, and the goal must still be active at ``instance`` with this
+    ``waiting_since`` and definition ``fingerprint``. The wait is then cleared and the dispatch stamped. A missing
+    durable route refuses ``admission_conflict`` with ``field='goal_route'``; any other mismatch ``admission_conflict``
+    with ``field`` ``goal_session`` or ``goal_wait``."""
+
+    session_id: str
+    route_scope: str
+    route_key: str
+    route_in_store: bool
+    stamped_session_id: str | None
+    instance: Any
+    waiting_since: float
+    fingerprint: str | None
+
+
+@dataclass(frozen=True, slots=True)
 class ApiTargetClaim:
     """An API turn's target claim: one target per API request id, and the session's API settings written with the admitted turn. ``client_key`` is whether the request id came from the client, so a retired tombstone also spends it."""
 
@@ -248,19 +269,19 @@ class AdmissionRepository(Protocol):
 
     # Writes
 
-    def admit(self, *, epoch: int, principal_id: str, session_id: str, request_id: str, payload: Mapping[str, Any], intent: Literal['queue', 'steer', 'redirect'] = 'queue', gate: AdmissionGate = None, replaces: QueuedReplacement | None = None, supersedes: str | None = None, api_target: ApiTargetClaim | None = None, rewrite: TranscriptRewrite | None = None, hosted: HostedMemberGuard | None = None, fold: QueuedFold | None = None) -> tuple[AdmissionRecord, bool]:
+    def admit(self, *, epoch: int, principal_id: str, session_id: str, request_id: str, payload: Mapping[str, Any], intent: Literal['queue', 'steer', 'redirect'] = 'queue', gate: AdmissionGate = None, replaces: QueuedReplacement | None = None, supersedes: str | None = None, api_target: ApiTargetClaim | None = None, rewrite: TranscriptRewrite | None = None, hosted: HostedMemberGuard | None = None, fold: QueuedFold | None = None, goal_wait: GoalWaitAck | None = None) -> tuple[AdmissionRecord, bool]:
         """Admit one input; the bool is ``created``.
 
         The digest covers the target, the payload without the owner's ``surface_v1.client`` stamp (``vocabulary.retry_input``) and the intent; the stored payload keeps the stamp.
 
-        Order: identity texts, intent and payload encoding (``invalid_params``); the tombstone read on a retired target (epoch fence; an exact retry replays its tombstone with ``created`` False, an unseen identity is ``not_found``, another digest ``admission_conflict`` with :data:`ADMITTED_REQUEST_CONFLICT`); then one write: epoch, session (``not_found``), the (principal, target, request) row (another digest ``admission_conflict`` with :data:`ADMITTED_REQUEST_CONFLICT`; an exact live replay runs only the ``replaces`` check and returns ``created`` False), the queue cap (``queue_full`` at :data:`ADMISSION_QUEUE_MAX` queued rows), ``gate`` (its refusal is raised when given; a callable is answered here, on every attempt), then the typed extras: ``replaces`` (the replaced row must still be queued, else ``admission_started``; it is cancelled and bound to this identity), ``supersedes`` (that queued row on this target is cancelled, else ``stale_generation``), ``api_target`` (another target holds this API request id, live or, for a client key, tombstoned: ``admission_conflict``; the settings are stored), ``rewrite`` (the ``/retry`` rewrite; a failure other than a refusal is ``RetryRewriteRefused``), ``hosted`` (the hosted member check, ``permission_denied``), ``fold`` (the folded row must still be queued on this target with no later queued row outside ``skip_ids``, else ``stale_generation``; it is cancelled and its payload becomes ``session_rules.automation.folded_payload`` of it); then the queued insert.
+        Order: identity texts, intent and payload encoding (``invalid_params``); the tombstone read on a retired target (epoch fence; an exact retry replays its tombstone with ``created`` False, an unseen identity is ``not_found``, another digest ``admission_conflict`` with :data:`ADMITTED_REQUEST_CONFLICT`); then one write: epoch, session (``not_found``), the (principal, target, request) row (another digest ``admission_conflict`` with :data:`ADMITTED_REQUEST_CONFLICT`; an exact live replay runs only the ``replaces`` check and returns ``created`` False), the queue cap (``queue_full`` at :data:`ADMISSION_QUEUE_MAX` queued rows), ``gate`` (its refusal is raised when given; a callable is answered here, on every attempt), then the typed extras: ``replaces`` (the replaced row must still be queued, else ``admission_started``; it is cancelled and bound to this identity), ``supersedes`` (that queued row on this target is cancelled, else ``stale_generation``), ``api_target`` (another target holds this API request id, live or, for a client key, tombstoned: ``admission_conflict``; the settings are stored), ``rewrite`` (the ``/retry`` rewrite; a failure other than a refusal is ``RetryRewriteRefused``), ``hosted`` (the hosted member check, ``permission_denied``), ``fold`` (the folded row must still be queued on this target with no later queued row outside ``skip_ids``, else ``stale_generation``; it is cancelled and its payload becomes ``session_rules.automation.folded_payload`` of it; a folded row holding an automation retry clock refuses ``stale_generation`` too), ``goal_wait`` (:class:`GoalWaitAck`); then the queued insert.
         """
         ...
 
-    def claim(self, *, epoch: int, session_id: str, gate: AdmissionGate = None, head: str | None | AnyHead = ANY_HEAD) -> ClaimedAdmission | Literal[False] | None:
+    def claim(self, *, epoch: int, session_id: str, gate: AdmissionGate = None, head: str | None | AnyHead = ANY_HEAD, passing: Collection[str] = ()) -> ClaimedAdmission | Literal[False] | None:
         """Start the FIFO head under the next execution generation.
 
-        Order: epoch, ``gate`` (its refusal is raised when given; a callable is answered here, on every attempt), session (``not_found``); an ``unknown`` admission or worker on the session is ``unknown_execution``; a started admission or a live worker is ``None``; ``head`` other than :data:`ANY_HEAD` must name the current head (``None``: none queued) else ``False``; an empty queue is ``None``. The claim bumps ``runtime_generation`` and starts the row under ``epoch``.
+        Order: epoch, ``gate`` (its refusal is raised when given; a callable is answered here, on every attempt), session (``not_found``); an ``unknown`` admission or worker on the session is ``unknown_execution``; a started admission or a live worker is ``None``; ``head`` other than :data:`ANY_HEAD` must name the current head (``None``: none queued) else ``False``; an empty queue is ``None``. ``passing`` names queued rows the caller let ``head`` overtake (an automation retry in backoff): when every row queued ahead of ``head`` is in it, ``head`` counts as the current head. The claim bumps ``runtime_generation`` and starts the row under ``epoch``.
         """
         ...
 
@@ -294,12 +315,36 @@ class AdmissionRepository(Protocol):
         """Mark this owner's started admission ``unknown`` after its settlement failed: another owner or generation refuses ``stale_generation``; a terminal or unknown row answers its status; a queued row refuses ``stale_generation``; else the row goes ``unknown``, its transfers settle (delivered ones ``interrupted``, others queued again) and the session revision bumps."""
         ...
 
+    def pause_notice_told(self, session_id: str) -> bool:
+        """Whether the session's current pause episode (its oldest ``unknown`` admission) carries a told marker (``record_pause_notice``); False with no ``unknown`` admission."""
+        ...
+
+    def record_pause_notice(self, *, epoch: int, session_id: str) -> None:
+        """Mark the session's current pause episode told, under the epoch fence; markers of episodes whose admission is no longer ``unknown`` are dropped in the same write."""
+        ...
+
+    def requeue_unstarted(self, *, epoch: int, admission_id: str, generation: int, transfers: Sequence[str] = (), transcript_mark: int | None = None) -> bool:
+        """Put back a claim this owner's own shutdown stopped before its first model call ran: False unless the row is still ``started`` under ``epoch`` at ``generation``; else it is ``queued`` again at its ``seq`` (no outcome, no generation), the steers in ``transfers`` handed to it are queued again, the turn's own transcript rows above ``transcript_mark`` (its one user row and at most the failed-turn boundary) are archived so the replay writes the input once, and the session revision bumps."""
+        ...
+
     def rehome_queued(self, *, epoch: int, old_session_id: str, new_session_id: str, principal_prefix: str) -> list[str]:
         """Move the old owner's queued ``principal_prefix*`` admissions to ``new_session_id``, keeping ids, request ids and ``seq``, re-keying their digests; nothing moves behind an ``unknown`` row; both revisions bump when any moved. Returns the moved ids in FIFO order."""
         ...
 
     def retarget_local_automation(self, *, epoch: int, session_id: str, principal_id: str, old_targets: Iterable[str], new_target: str) -> list[str]:
         """Point the queued ``principal_id`` automation rows whose ``local_automation_v1.target`` is in ``old_targets`` at ``new_target``, re-keying their digests; nothing moves behind an ``unknown`` row; the revision bumps when any moved."""
+        ...
+
+    def defer_refused(self, *, epoch: int, admission_id: str, generation: int, retried: bool, stop_accepted: Callable[[], bool]) -> bool:
+        """Requeue a started automation claim its executor refused before execution, with the next retry clock (attempt capped at 4, due after ``min(60, 10 * 2 ** (attempt - 1))`` seconds): True. ``stop_accepted()`` is answered inside the write: when True the clock is dropped, nothing requeues and the result is False. ``retried``: an earlier attempt reported failure, so a row already back in the queue with no owner, no generation and a clock means it committed (True). Otherwise the row must be ``started`` by ``epoch`` at ``generation``, else ``stale_generation``."""
+        ...
+
+    def clear_retry_clock(self, *, epoch: int, admission_id: str) -> None:
+        """Delete the retry clock of an executed admission, and every clock left on an admission no claim can read again (settled, or gone), under the epoch fence."""
+        ...
+
+    def adopt_captured(self, *, epoch: int, admission_id: str, generation: int) -> AdmissionRecord | None:
+        """Adopt a lost turn whose detached executor already captured its result: a ``started`` or ``unknown`` row at ``generation``, its session at ``generation``, has its workers retired under the row's own epoch and becomes ``started`` by ``epoch`` (then settled by the caller). A terminal row is returned unchanged for the caller to compare its stored result; any other state is None."""
         ...
 
     def recover(self, *, epoch: int) -> int:
@@ -337,6 +382,14 @@ class AdmissionRepository(Protocol):
 
     def match(self, *, request_id: str | None = None, admission_id: str | None = None, principal_id: str | None = None, session_id: str | None = None, include_retired: bool = False) -> list[AdmissionRecord]:
         """Live rows matching every given filter, in ``seq`` order; ``include_retired`` appends the API tombstones carrying ``request_id`` that match the other filters."""
+        ...
+
+    def retry_clock(self, *, admission_id: str) -> Mapping[str, Any]:
+        """The automation retry clock of ``admission_id`` (``attempt``, ``due_at``), or ``{}`` when it holds none."""
+        ...
+
+    def retry_clock_cleanup_due(self, *, admission_id: str) -> bool:
+        """Whether ``admission_id`` holds a retry clock, or any clock is left on an admission no claim can read again."""
         ...
 
     def list(self, *, session_id: str, pending_only: bool = True) -> list[AdmissionRecord]:
@@ -391,8 +444,8 @@ class AdmissionRepository(Protocol):
         """Terminal API admissions carrying an inline image beside committed media, or a client history outside ``responses:``."""
         ...
 
-    def history_mentions(self, references: Sequence[Mapping[str, Any]]) -> tuple[int, frozenset[str]]:
-        """One read: the highest ``messages.id`` and the reference paths a transcript row mentions by their ``<sha256>/<name>`` tail, raw or JSON-escaped."""
+    def history_mentions(self, references: Sequence[Mapping[str, Any]], *, admitted_root: str | None = None) -> tuple[int, frozenset[str]]:
+        """One read: the highest ``messages.id`` and the reference paths a transcript row mentions by their ``<sha256>/<name>`` tail, raw or JSON-escaped. ``admitted_root`` (the profile's media root): the references belong to admissions still on record, so only the conversations the admissions naming them (hosted documents under that root included) targeted, with their ``parent_session_id`` family, are read, not every transcript row."""
         ...
 
     def settled_media(self) -> list[Sequence[Mapping[str, Any]]]:

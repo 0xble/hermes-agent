@@ -39,7 +39,7 @@ def saved_prefix(db, conn, session_id):
     rows = conn.execute(f'SELECT {db._CONVERSATION_ROW_COLUMNS} FROM messages '
                         f'WHERE session_id=? AND {visible_session_sql("session_id")} AND active=1 ORDER BY id',
                         (target,)).fetchall()
-    from hermes_state_identity import _newest_message_uid_rows
+    from persistence.sqlite.conversation._store.identity import _newest_message_uid_rows
     rows = _newest_message_uid_rows(rows)
     return db._rows_to_conversation(rows, session_id=target, include_ancestors=False,
         repair_alternation=True, include_row_ids=False, include_summary_markers=True)

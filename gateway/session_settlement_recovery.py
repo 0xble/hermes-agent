@@ -5,7 +5,6 @@ import sqlite3
 
 from gateway.session_persistence import authority_persistence
 from gateway.session_producer_lifecycle import drop_producer_turn
-from hermes_state_runtime import RuntimeStoreError
 from persistence.core.errors import STORE_FAILURES, AuthorityRefusal
 
 logger = logging.getLogger(__name__)
@@ -56,13 +55,13 @@ async def requeue_shutdown_unstarted(authority, ref, live, row):
     from gateway.session_ingress import deliver_settled, waiter_replies
     from gateway.session_queued_controls import publish_transfers
     from gateway.session_runtime_workers import track_mutation
-    from hermes_state_runtime import requeue_unstarted_claim
     try:
         transfers = tuple(_transfers(authority, live, row) or ())
         requeued = await asyncio.shield(track_mutation(authority, asyncio.to_thread(
-            requeue_unstarted_claim, authority.db, epoch=authority.epoch, admission_id=admission_id,
-            generation=row['generation'], transfers=transfers, transcript_mark=row.get('transcript_mark'))))
-    except (OSError, sqlite3.Error, RuntimeStoreError):
+            authority_persistence(authority).admissions.requeue_unstarted, epoch=authority.epoch,
+            admission_id=admission_id, generation=row['generation'], transfers=transfers,
+            transcript_mark=row.get('transcript_mark'))))
+    except (OSError, sqlite3.Error, AuthorityRefusal, *STORE_FAILURES):
         logger.warning('Requeue of shutdown-interrupted admission %s failed; settling it', admission_id, exc_info=True)
         return False
     if not requeued:

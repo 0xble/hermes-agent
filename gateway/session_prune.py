@@ -39,13 +39,39 @@ async def prune(connection, ref, params):
                                           or never_active < 0)):
         raise AuthorityRefusal('invalid_params')
     filters = _filters(params['filters']) if 'filters' in params else None
+    from persistence.sqlite.admin.prune_budget import validate_max_seconds
+    try:
+        max_seconds = validate_max_seconds(params.get('max_seconds'))
+        if max_seconds is not None and filters is None:
+            raise ValueError("max_seconds is only supported for retention pruning")
+    except ValueError as exc:
+        raise AuthorityRefusal('invalid_params', detail=str(exc)) from exc
+    now = params.get('now') is True
+    from hermes_cli.maintenance_window import deletion_window_refusal
+    if not now and (refusal := deletion_window_refusal('pass --now')):
+        raise AuthorityRefusal('outside_deletion_window', detail=refusal)
     authority._require_admission_open()
     from gateway.session_runtime_workers import track_mutation
-    task = track_mutation(authority, _apply(authority, filters, never_active))
+    from hermes_cli.sessions_owner import PRUNE_RPC_TIMEOUT
+    # The owner remains bounded even when its client disappears; its worker owns the
+    # deadline, not an asyncio timeout (which cannot stop a running SQLite thread).
+    # Reserve 10% of the client's timeout for settlement and returning the result.
+    task = track_mutation(authority, _apply(authority, filters, never_active, not now,
+                                          max_seconds if max_seconds is not None else PRUNE_RPC_TIMEOUT * 0.9))
     return await asyncio.shield(task)
 
 
-async def _apply(authority, filters, never_active):
+async def _apply(authority, filters, never_active, within_window=False, max_seconds=None):
+    from persistence.sqlite.admin.prune_pacing import DeletionWindowClosedError, PruneInProgressError
+    try:
+        return await _prune(authority, filters, never_active, within_window, max_seconds)
+    except PruneInProgressError as exc:
+        raise AuthorityRefusal('prune_in_progress', detail=str(exc)) from exc
+    except DeletionWindowClosedError as exc:
+        raise AuthorityRefusal('outside_deletion_window', detail=str(exc)) from exc
+
+
+async def _prune(authority, filters, never_active, within_window, max_seconds=None):
     from hermes_constants import get_hermes_home
     from gateway.session_ingress_media import native_inputs_root
     from gateway.session_mutations import retire_live_sessions
@@ -58,6 +84,11 @@ async def _apply(authority, filters, never_active):
     media_root = str(native_inputs_root())
 
     def prune_never_active():
+        from persistence.sqlite.admin.prune_pacing import prune_pass
+        with prune_pass(store.holder().db_path):
+            return _prune_never_active()
+
+    def _prune_never_active():
         outcome = store.routing.prune_never_active(older_than_days=float(never_active), media_root=media_root)
         if outcome.deleted_ids or outcome.sessions_skipped:  # the delete ran: its post-commit work follows
             single = len(outcome.deleted_ids) == 1 and not outcome.sessions_skipped
@@ -70,7 +101,8 @@ async def _apply(authority, filters, never_active):
         bounds = {key: filters[key] for key in ('older_than_days', 'source') if key in filters}
         criteria = PruneCriteria(**{key: value for key, value in filters.items() if key not in bounds})
         outcome = store.maintenance.prune_sessions(
-            **bounds, criteria=criteria, exclude_active_write_guards=True, media_root=media_root)
+            **bounds, criteria=criteria, exclude_active_write_guards=True, media_root=media_root,
+            within_deletion_window=within_window, max_seconds=max_seconds)
         after_sessions_removed(store, store.scope.profile_dir, outcome.deleted_ids, reason='prune',
                                sessions_dir=sessions_dir)
         return outcome

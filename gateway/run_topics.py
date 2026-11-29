@@ -20,7 +20,7 @@ from gateway.config import Platform
 from gateway.platforms.base import _prefix_within_utf16_limit, utf16_len
 from gateway.platforms.event import MessageEvent
 from gateway.session import SessionSource
-from persistence.sqlite.conversation._store.telegram import TELEGRAM_TOPIC_ICON_HISTORY_LIMIT
+from persistence.gateway.routing import TOPIC_ICON_HISTORY_LIMIT
 from gateway.session_identity import replace_source
 from persistence import TopicAlreadyLinked
 from utils import is_truthy_value
@@ -721,12 +721,16 @@ class GatewayTopicThreadsMixin:
         Never takes a topic bound to another session, and never moves a session that is already
         bound to a different topic (``bind_telegram_topic`` raises ValueError for that)."""
         thread = source.thread_id
-        binding = await self._session_db.get_telegram_topic_binding(
+        store = await asyncio.to_thread(self._sync_session_db)
+        if store is None:
+            logger.info("Explicit /title rename skipped for topic %s: session storage unavailable", thread)
+            return False
+        binding = await store.aio.routing.get_topic_binding(
             chat_id=str(source.chat_id), thread_id=str(thread),
             profile_name=self._telegram_topic_profile_name(source),
         )
         if binding:
-            if str(binding.get("session_id") or "") == str(session_id):
+            if str(binding.session_id or "") == str(session_id):
                 return True
             logger.info("Explicit /title rename skipped for topic %s: bound to another session", thread)
             return False
@@ -734,12 +738,12 @@ class GatewayTopicThreadsMixin:
             logger.info("Explicit /title rename skipped for topic %s: topic not bound yet", thread)
             return False
         try:
-            await self._session_db.bind_telegram_topic(
+            await store.aio.routing.bind_topic(
                 chat_id=str(source.chat_id), thread_id=str(thread), user_id=str(source.user_id or ""),
                 session_key=session_key, session_id=session_id,
                 profile_name=self._telegram_topic_profile_name(source), only_if_unbound=True,
             )
-        except ValueError:
+        except TopicAlreadyLinked:
             logger.info("Explicit /title rename skipped for topic %s: session bound to another topic", thread)
             return False
         if not await self._telegram_topic_bound_to(source, session_id):
@@ -748,11 +752,14 @@ class GatewayTopicThreadsMixin:
         return True
 
     async def _telegram_topic_bound_to(self, source: SessionSource, session_id: str) -> bool:
-        binding = await self._session_db.get_telegram_topic_binding(
+        store = await asyncio.to_thread(self._sync_session_db)
+        if store is None:
+            return False
+        binding = await store.aio.routing.get_topic_binding(
             chat_id=str(source.chat_id), thread_id=str(source.thread_id),
             profile_name=self._telegram_topic_profile_name(source),
         )
-        return bool(binding) and str(binding.get("session_id") or "") == str(session_id)
+        return bool(binding) and str(binding.session_id or "") == str(session_id)
 
     async def _explicit_title_icon_proposal(
         self, source: SessionSource, adapter, session_id: str, topic_name: str,
@@ -775,7 +782,8 @@ class GatewayTopicThreadsMixin:
             def _pick() -> Optional[str]:
                 from agent.aux_accounting import set_accounting_context
                 from agent.title_generator import pick_topic_icon
-                set_accounting_context(self._sync_session_db(), session_id)
+                store = self._sync_session_db()
+                set_accounting_context(store, session_id, persistence=store)
                 return pick_topic_icon(topic_name, options, instructions=str(extra.get("topic_icon_instructions") or ""),
                                        timeout=_EXPLICIT_TITLE_ICON_TIMEOUT_S)
             # call_llm's timeout bounds each provider attempt, not retries or fallbacks; cap the whole pick.
@@ -847,8 +855,9 @@ class GatewayTopicThreadsMixin:
         sync_db = self._sync_session_db()
         if sync_db is not None and source.chat_id:
             with suppress(Exception):
-                recent = sync_db.list_recent_telegram_topic_icons(
-                    str(source.chat_id), TELEGRAM_TOPIC_ICON_HISTORY_LIMIT, self._telegram_topic_profile_name(source))
+                recent = list(sync_db.routing.recent_topic_icons(
+                    chat_id=str(source.chat_id), limit=TOPIC_ICON_HISTORY_LIMIT,
+                    profile_name=self._telegram_topic_profile_name(source)))
         return {
             "options": list(options),
             "recent": recent,
@@ -895,12 +904,8 @@ class GatewayTopicThreadsMixin:
                 options = await adapter.get_forum_topic_icon_options()
             profile_name = self._telegram_topic_profile_name(source)
             recent = (
-                await asyncio.to_thread(
-                    sync_session_db.list_recent_telegram_topic_icons,
-                    str(source.chat_id),
-                    TELEGRAM_TOPIC_ICON_HISTORY_LIMIT,
-                    profile_name,
-                )
+                list(await sync_session_db.aio.routing.recent_topic_icons(
+                    chat_id=str(source.chat_id), limit=TOPIC_ICON_HISTORY_LIMIT, profile_name=profile_name))
                 if sync_session_db
                 else []
             )
@@ -937,16 +942,12 @@ class GatewayTopicThreadsMixin:
                     profile_name,
                 )
             state = (
-                await asyncio.to_thread(
-                    sync_session_db.get_telegram_topic_icon_state,
-                    str(source.chat_id),
-                    str(source.thread_id),
-                    profile_name,
-                )
+                await sync_session_db.aio.routing.get_topic_icon_state(
+                    chat_id=str(source.chat_id), thread_id=str(source.thread_id), profile_name=profile_name)
                 if sync_session_db
                 else None
             )
-            if state and state.get("owner") == "manual" and preserve_manual:
+            if state and state.owner == "manual" and preserve_manual:
                 icon_custom_emoji_id = None
             if sync_session_db and icon_custom_emoji_id:
                 icon_state_to_record = (icon_custom_emoji_id, icon_emoji, profile_name)
@@ -962,16 +963,15 @@ class GatewayTopicThreadsMixin:
         if not (state_record and sync_session_db):
             return
         custom_id, emoji, profile_name = state_record
-        await asyncio.to_thread(
-            sync_session_db.record_telegram_topic_icon_state,
-            str(source.chat_id), str(source.thread_id),
+        await sync_session_db.aio.routing.record_topic_icon(
+            chat_id=str(source.chat_id), thread_id=str(source.thread_id),
             custom_emoji_id=custom_id, emoji=emoji, owner=owner, profile_name=profile_name,
         )
         if history_record:
             history_emoji, history_id, history_profile = history_record
-            await asyncio.to_thread(
-                sync_session_db.record_telegram_topic_icon_history,
-                str(source.chat_id), emoji=history_emoji, custom_emoji_id=history_id, profile_name=history_profile,
+            await sync_session_db.aio.routing.record_topic_icon_history(
+                chat_id=str(source.chat_id), emoji=history_emoji, custom_emoji_id=history_id,
+                profile_name=history_profile,
             )
 
     def _telegram_topic_chat_lock(self, source: SessionSource) -> asyncio.Lock:

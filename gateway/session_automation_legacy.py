@@ -3,7 +3,7 @@ from copy import copy
 from pathlib import Path
 
 from gateway.platforms.event import MessageEvent
-from hermes_state_runtime import RuntimeStoreError
+from persistence.core.errors import AuthorityRefusal
 
 
 def revalidate_legacy_route(authority, entry, adapter):
@@ -13,7 +13,7 @@ def revalidate_legacy_route(authority, entry, adapter):
 
     runner = authority.runner
     if entry.origin is None or adapter is None:
-        raise RuntimeStoreError('not_found', field='automation_envelope')
+        raise AuthorityRefusal('not_found', field='automation_envelope')
     restored = copy(entry)
     restored.origin = copy(entry.origin)
     source = runner._restored_source(restored)
@@ -26,12 +26,14 @@ def revalidate_legacy_route(authority, entry, adapter):
             runner._adapter_flag(source.platform, 'authorization_is_upstream', profile)):
         # No native delegation exists to restore. Retrying cannot create it, only
         # a fresh human admission can. Use the producer's existing permanent code.
-        raise RuntimeStoreError('not_found', field='automation_legacy_delegation')
+        raise AuthorityRefusal('not_found', field='automation_legacy_delegation')
     if not registered or runner._delivery_adapter_for(source) is not adapter:
-        raise RuntimeStoreError('not_found', field='automation_envelope_adapter')
+        raise AuthorityRefusal('not_found', field='automation_envelope_adapter')
     bound, _, runtime_home, provenance = _binding(runner, source, profile)
-    if bound is not adapter or Path(runtime_home).resolve() != Path(authority.db.db_path).parent.resolve():
-        raise RuntimeStoreError('profile_mismatch')
+    from gateway.session_persistence import authority_persistence
+    store_home = authority_persistence(authority).scope.profile_dir
+    if bound is not adapter or Path(runtime_home).resolve() != Path(store_home).resolve():
+        raise AuthorityRefusal('profile_mismatch')
     source.message_id = None
     event = MessageEvent(text='', source=source)
     # Same source, authorization and connector checks as native ingress. No inbound

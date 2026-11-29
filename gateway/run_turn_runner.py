@@ -139,25 +139,13 @@ class _ExecApprovalDeclined(RuntimeError):
 
 
 
-def _settle_api_runtime_lock(agent, result, captured):
-    """A confirmed API model lock settles only on the runtime it named (main's
-    ``_finish_turn_result``): the served runtime rides the usage, a mismatch fails the turn."""
-    from gateway.session_api_turn import api_runtime_locked
-    api = api_runtime_locked()
-    if api is None or not isinstance(result, dict):
-        return
-    settings = api['settings']
-    try:
-        captured['usage']['runtime'] = api['adapter']._turn_runtime_metadata(
-            agent, route=settings.get('route'), requested_runtime=settings.get('requested_runtime'),
-            route_source=settings.get('route_source') or '', confirmed_runtime_lock=True)
-    except RuntimeError as exc:
-        result.update(final_response='', failed=True, completed=False, error=str(exc))
-
+from gateway.run_turn_runner_approval import TurnRunner as TurnRunnerApprovalMixin
 
 
 def _observed_turn_persist_message(run_message, override, live_text):
-    """The durable user row for an observed-group turn: the clean text, or for a native image turn the
+    """Retain the clean native-image input when an observed group wraps its live view.
+
+    The durable user row for an observed-group turn: the clean text, or for a native image turn the
     pre-wrap content-part list (a str override cannot replace list content, so the wrapped list would be
     persisted and re-wrapped every turn). A clean override still swaps the live text's leading copy."""
     if not isinstance(run_message, list):
@@ -168,23 +156,31 @@ def _observed_turn_persist_message(run_message, override, live_text):
         return [{**first, "text": override + first["text"][len(live_text):]}, *run_message[1:]]
     return run_message
 
-class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
-    """Per-turn collaborator carrying ``GatewayRunner._run_agent_inner``'s tool-progress callbacks."""
+from gateway.run_turn_runner_notices import TurnRunner as TurnRunnerNoticesMixin
 
-    # ``None`` is a legitimate state: a turn with no owning session authority (messaging
-    # adapters without a canonical session) publishes no execution events and takes no
-    # controls snapshot. Class-level so every publish/snapshot seam can read it unconditionally.
+
+class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTitlesMixin, TaskCardProgressMixin, GatewayTurnProgressMixin, GatewaySessionAgentMixin):
+    """Per-turn callbacks, with routing assignment supplied by gateway turn assembly."""
+
+    # ``None`` is a legitimate state: turns without a canonical session authority publish no
+    # execution events and take no controls snapshot.
     _approval_owner = None
 
-    def __init__(self, runner: GatewayRunner, ctx: TurnContext) -> None:
+    def __init__(self, runner: GatewayRunner, ctx: TurnContext, *, model_assignment: Optional[dict] = None) -> None:
         self._runner = runner
         self._ctx = ctx
+        from gateway.reply_latency import current_receipt
+        ctx._reply_latency_receipt = current_receipt()
+        self._model_assignment = model_assignment
+        from gateway.status_delivery import StatusDelivery
+        self._status_delivery = StatusDelivery(ctx, lambda: runner._delivery_adapter_for(ctx.source))
+        ctx._status_delivery = self._status_delivery
         from gateway.session_authorities import active_authority
         authority = active_authority(runner)
         if authority is not None:
-            source = getattr(ctx, 'source', None)
-            owner_id = (source.chat_id if getattr(source, 'platform', None) == Platform.LOCAL
-                        else authority.logical_owner(ctx.session_id))
+            source = getattr(ctx, "source", None)
+            owner_id = (source.chat_id if getattr(source, "platform", None) == Platform.LOCAL
+                        else authority.logical_owner(getattr(ctx, "session_id", None)))
             if owner_id in authority.sessions:
                 from gateway.session_persistence import authority_persistence
                 from persistence.core.errors import StoreUnavailable
@@ -581,14 +577,15 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
     def _current_message_count(self):
         """Cross-process write guard input: the session's current DB message_count (or None)."""
         ctx = self._ctx
-        if self._runner._session_db is None or not ctx.session_id:
+        store = getattr(self._runner, "persistence", None)
+        if store is None or not ctx.session_id:
             return None
         count = None
         with suppress(Exception):
-            # run_sync is off-loop (executor); sync DB is fine.
-            row = self._runner._session_db._db.get_session(ctx.session_id)
-            if row:
-                count = row.get("message_count", 0)
+            # run_sync is off-loop (executor); a blocking read is fine.
+            row = store.sessions.get(ctx.session_id)
+            if row is not None:
+                count = row.message_count or 0
         return count
 
     def _lookup_cached_agent(self, sig, cache_lock, cache, max_iterations, peek_sid, dead, msg_count):

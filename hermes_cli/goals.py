@@ -1339,7 +1339,7 @@ def load_goal(session_id: str, *, cursor=None, db=None) -> Optional[GoalState]:
             row = cursor.execute("SELECT value FROM state_meta WHERE key = ?", (_meta_key(session_id),)).fetchone()
             raw = row[0] if row else None
         else:
-            raw = db.get_meta(_meta_key(session_id))
+            raw = db.state_meta.get(_meta_key(session_id))
     except Exception as exc:
         if cursor is not None:
             raise
@@ -1375,7 +1375,7 @@ def load_goal(session_id: str, *, cursor=None, db=None) -> Optional[GoalState]:
         return live
 
     try:
-        return db._execute_write(_txn)
+        return db.state_meta.transaction(_txn)
     except Exception as exc:
         # The row existed and the migration was computed successfully. Returning None here makes
         # GoalManager believe there is no goal, so a following /goal <text> can overwrite the
@@ -1400,9 +1400,9 @@ def save_goal(session_id: str, state: GoalState, *, cursor=None) -> None:
     try:
         state.mutation_id = uuid.uuid4().hex
         if cursor is None:
-            db.set_meta(_meta_key(session_id), state.to_json())
+            db.state_meta.set(_meta_key(session_id), state.to_json())
         else:
-            db.set_meta(_meta_key(session_id), state.to_json(), cursor=cursor)
+            cursor.set(_meta_key(session_id), state.to_json())
     except Exception as exc:
         if cursor is not None:
             raise
@@ -1433,7 +1433,7 @@ def clear_goal_wait_if_since(session_id: str, waiting_since: float) -> tuple[boo
         return True, state
 
     try:
-        return db._execute_write(_txn)
+        return db.state_meta.transaction(_txn)
     except Exception as exc:
         logger.warning("GoalManager: conditional wait clear failed for %s: %s", session_id, exc)
         return False, None
@@ -1644,7 +1644,7 @@ def list_parked_goals() -> list[tuple[str, GoalState]]:
         return []
     out: list[tuple[str, GoalState]] = []
     try:
-        rows = db.list_meta_prefix("goal:")
+        rows = [(_e.key, _e.value) for _e in db.state_meta.list_prefix("goal:")]
     except Exception as exc:
         logger.debug("GoalManager: list_meta_prefix failed: %s", exc)
         return []
@@ -1664,7 +1664,7 @@ def list_parked_goals() -> list[tuple[str, GoalState]]:
 def store_has_parked_goal(db: Any) -> bool:
     """True when *db* holds an active goal with a wait barrier. Propagates read errors so an idle
     gate can tell "empty" from "unavailable" (callers fail open)."""
-    for _key, raw in db.list_meta_prefix("goal:"):
+    for _key, raw in [(_e.key, _e.value) for _e in db.state_meta.list_prefix("goal:")]:
         if raw and ('"active"' in raw or goal_autonomy_enabled()):
             try:
                 state = GoalState.from_json(raw)
@@ -2833,7 +2833,7 @@ class GoalManager(GoalPeersMixin, GoalAutonomyMixin, GoalStatusMixin, GoalRevisi
                 self._save()
             return result
         db = _get_session_db() if self.session_id else None
-        if db is None or not hasattr(db, "_execute_write"):
+        if db is None or not hasattr(db, "state_meta"):
             result = mutate(self._state)
             if self._state is not None:
                 save_goal(self.session_id, self._state)   # warns on a dropped write
@@ -2887,7 +2887,7 @@ class GoalManager(GoalPeersMixin, GoalAutonomyMixin, GoalStatusMixin, GoalRevisi
             return result
 
         try:
-            live, result = db._execute_write(_txn)
+            live, result = db.state_meta.transaction(_txn)
         except _GoalMutationRefused as refused:
             if seen:
                 self._adopt(seen[0])

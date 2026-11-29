@@ -15,10 +15,10 @@ Error taxonomy: a store failure surfaces as the store errors (``TransientStoreEr
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Optional, Protocol, runtime_checkable
+from typing import Any, Callable, Optional, Protocol, runtime_checkable
 
 
-__all__ = ["StateMetaEntry", "StateMetaRepository"]
+__all__ = ["StateMetaCursor", "StateMetaEntry", "StateMetaRepository"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -27,6 +27,21 @@ class StateMetaEntry:
 
     key: str
     value: str
+
+
+class StateMetaCursor(Protocol):
+    """The open write ``StateMetaRepository.transaction`` hands its callback: key reads and writes inside it, plus the
+    backend's raw ``execute``/``executemany`` for the core callers that compare-and-swap their own rows."""
+
+    def get(self, key: str) -> Optional[str]: ...
+
+    def set(self, key: str, value: str) -> None: ...
+
+    def delete(self, key: str) -> None: ...
+
+    def execute(self, sql: str, params: Any = ()) -> Any: ...
+
+    def executemany(self, sql: str, rows: Any) -> Any: ...
 
 
 @runtime_checkable
@@ -39,6 +54,14 @@ class StateMetaRepository(Protocol):
 
     def set(self, key: str, value: str) -> None:
         """Upsert ``key`` to ``value`` in this scope: a first write creates, a later write overwrites, and a following ``get`` reads the latest value. Empty ``key`` raises ``ValueError`` before any store access; a read-only assembly refuses with a typed store error and writes nothing."""
+        ...
+
+    def update(self, key: str, mutate: Callable[[Optional[str]], tuple[Optional[str], Any]]) -> Any:
+        """Read-modify-write one key in one transaction: ``mutate(current)`` (``None`` when unset) returns ``(new, result)``; ``new`` is stored (``None`` deletes the key) and ``result`` returned. ``mutate`` may run again when the write retries, so it must have no other effect. Empty ``key`` raises ``ValueError`` before any store access."""
+        ...
+
+    def transaction(self, fn: Callable[[StateMetaCursor], Any]) -> Any:
+        """Run ``fn(cursor)`` inside one write and return its result: every read and write through ``cursor`` commits together, or none does when ``fn`` raises. ``fn`` may run again when the write retries, so it must have no other effect. A ``set`` of a key that names an incognito session is skipped, as ``set`` skips it."""
         ...
 
     def list_prefix(self, prefix: str) -> tuple[StateMetaEntry, ...]:

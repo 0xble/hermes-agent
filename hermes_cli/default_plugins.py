@@ -522,6 +522,9 @@ def spawn_install(home: Optional[Path] = None) -> bool:
     scans again when it finishes cleanly. Never waits."""
     from hermes_cli.memory_provider_migration import _failed_recently
     from pm.environments import dependency_home_root
+    from pm.install import lazy_installs_env_disabled
+    if lazy_installs_env_disabled():
+        return False  # every home the child would scan is denied by the same environment
     root = Path(dependency_home_root())
     if home is not None and fetch_policy(home) == "denied":
         return False

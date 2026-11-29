@@ -39,10 +39,25 @@ def is_malformed_schema_error(exc: BaseException) -> bool:
     )
 
 
+def is_fts_query_syntax_error(exc: BaseException) -> bool:
+    """Only FTS5 parser diagnostics, never contention, interruption or broken schema.
+
+    A known non-SQLITE_ERROR code wins over text. SQLITE_ERROR alone is too broad
+    (it also covers missing tables), so require the parser's exact message shape.
+    """
+    if not isinstance(exc, sqlite3.OperationalError):
+        return False
+    code = getattr(exc, "sqlite_errorcode", None)
+    if isinstance(code, int) and code & 0xFF != sqlite3.SQLITE_ERROR:
+        return False
+    text = str(exc).lower()
+    return text == "unterminated string" or text.startswith("fts5: syntax error near ")
+
+
 # Every classify_persistence_error bucket; consumers enumerate this tuple.
 PERSISTENCE_ERROR_CAUSES = (
     "locked", "compression", "compression_closed", "turn_lease", "corrupt", "fts_index",
-    "replaced", "deleted_wal", "disk", "session_row_missing", "unknown",
+    "replaced", "deleted_wal", "disk", "session_row_missing", "owner_restart", "unknown",
 )
 
 
@@ -69,7 +84,7 @@ class SessionCompressionInProgressError(CompressionSessionBusyError):
 
 
 class CompressionLeaseLostError(SessionCompressionInProgressError):
-    """This publication lost its holder; waiting cannot revive the old snapshot."""
+    """This publication lost its holder. Waiting cannot revive the old snapshot."""
 
 
 class PruneRowUnresolvedError(RuntimeError):
@@ -102,6 +117,12 @@ class SessionTurnLeaseLostError(RuntimeError):
 class SessionActiveWriteGuardError(RuntimeError):
     """Raised when an active turn lease or compression lock rejects session deletion."""
 
+
+
+class GatewayOwnerRestartError(RuntimeError):
+    """The worker could not reconnect before its owner-transition deadline."""
+
+    phase = 'owner_transition'
 
 class StateDbReplacedError(RuntimeError):
     """The state.db path no longer names the file this store holder opened
@@ -173,6 +194,7 @@ _STATE_DB_CORRUPT_MSG = (
 
 
 _PERSISTENCE_CAUSE_BY_TYPE = (
+    (GatewayOwnerRestartError, "owner_restart"),
     (SessionTurnLeaseLostError, "turn_lease"),
     (CompressionSessionClosedError, "compression_closed"),
     (CompressionSessionBusyError, "compression"),
@@ -193,7 +215,8 @@ def classify_persistence_error(exc_or_str) -> str:
     corruption to the FTS index (the transcript store is not damaged); "replaced" =
     main-file replacement; "deleted_wal" = a retired sidecar generation requiring
     capture inspection; "session_row_missing" = the session row was deleted under a
-    live agent (FK rejection; the flush recreates it)."""
+    live agent (FK rejection; the flush recreates it); "owner_restart" = gateway owner
+    unavailable during worker persistence (pending journal retained)."""
     if exc_or_str is None:
         return "unknown"
     # Lease refusals contain neither "locked" nor "busy": match this backend's types first,

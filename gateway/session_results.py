@@ -1,6 +1,6 @@
 """Exact execution results commit with settlement, before delivery/publication."""
 from contextvars import ContextVar
-from hermes_state_runtime import RuntimeStoreError, _admission, _epoch, settle_session_input
+from hermes_state_runtime import RuntimeStoreError
 
 execution_result: ContextVar[dict | None] = ContextVar("execution_result", default=None)
 
@@ -20,14 +20,17 @@ def record_compression_deferral(session_key):
     return True
 
 
-def validate_unexecuted_claim(db, epoch, row):
-    """A compression wait may outlive this runtime's lease; never resume a fenced claim."""
-    with db._read_ctx() as conn:
-        _epoch(conn, epoch)
-        current = _admission(conn, row['admission_id'])
-        if (current['status'] != 'started' or current['owner_epoch'] != epoch
-                or current['generation'] != row['generation']):
-            raise RuntimeStoreError('stale_generation')
+def validate_unexecuted_claim(store, epoch, row):
+    """A compression wait may outlive this runtime's lease; never resume a fenced claim. *store* is the
+    owner's storage interface handle."""
+    if store.runtime.current_epoch() != epoch:
+        raise RuntimeStoreError('stale_epoch')
+    current = store.admissions.get(admission_id=row['admission_id'])
+    if current is None:
+        raise RuntimeStoreError('not_found')
+    if (current.status != 'started' or current.owner_epoch != epoch
+            or current.generation != row['generation']):
+        raise RuntimeStoreError('stale_generation')
 
 
 def record_unexecuted_failure(reply, reason=None, error=None):

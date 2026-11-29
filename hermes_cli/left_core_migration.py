@@ -1326,10 +1326,12 @@ def _install_locked(home: Path, feature: LeftCoreFeature, *, install: Callable[[
                          f"({feature.unchanged}), but {kept_off_sentence(feature.plugin, home)}",
                          home, feature, process_env))
             return True
-        say(_noticed(f"  ✓ Installed the '{feature.plugin}' plugin from the catalog for {feature.label}, which this "
-                     f"profile is set up for ({feature.unchanged})." if default else
-                     f"  ✓ {feature.label} moved out of core — installed the '{feature.plugin}' plugin from the "
-                     f"catalog ({feature.unchanged}).", home, feature, process_env))
+        from agent.notice_style import ContextNotice
+        say(ContextNotice(_noticed(
+            f"  ✓ Installed the '{feature.plugin}' plugin from the catalog for {feature.label}, which this "
+            f"profile is set up for ({feature.unchanged})." if default else
+            f"  ✓ {feature.label} moved out of core — installed the '{feature.plugin}' plugin from the "
+            f"catalog ({feature.unchanged}).", home, feature, process_env)))
         return True
     if plugin_present(feature.plugin, home):  # owed, not installed: the next attempt enables this tree
         _placed(home, feature.plugin).parent.mkdir(parents=True, exist_ok=True)

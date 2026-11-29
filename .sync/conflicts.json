@@ -9230,8 +9230,34 @@
       "failed": 6,
       "fuzzed": 0,
       "bucket": ">5 failed",
-      "status": "partial-rejects",
-      "test": true
+      "status": "resolved",
+      "test": true,
+      "hunks_resolution": [
+        {
+          "type": "upstream-equivalent",
+          "note": "The fork removed the v0.23.2 form of test_build_fill_js_leaves_no_dom_marker_and_binds_target_to_inspection; upstream's per-inspection-stamp rewrite of that test is in the file and passes."
+        },
+        {
+          "type": "ported",
+          "note": "Login fill result expects remembered: False."
+        },
+        {
+          "type": "ported",
+          "note": "Payment stub returns per-field fieldResults (partial and complete)."
+        },
+        {
+          "type": "ported",
+          "note": "Payment test patches the approval session key and asserts partial receipts and two secret scripts (write + verification pass)."
+        },
+        {
+          "type": "ported",
+          "note": "test_saved_authenticator_key_allows_https_upgrade_for_login added verbatim."
+        },
+        {
+          "type": "ported",
+          "note": "no_code_field asserts the 1Password passkey / issuer / phone-only / no iPhone Mirroring guidance."
+        }
+      ]
     },
     {
       "path": "tests/tools/test_browser_vault_preview.py",
@@ -10060,8 +10086,46 @@
       "failed": 9,
       "fuzzed": 0,
       "bucket": ">5 failed",
-      "status": "partial-rejects",
-      "test": false
+      "status": "resolved",
+      "test": false,
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Module docstring: browser_vault actions incl. filtered list, protected field and enter_code, on upstream's one-tool layout."
+        },
+        {
+          "type": "ported",
+          "note": "Payment retry guard and alias-decision caches, browser_key, shared-scope tab probe import, availability gate (Browser Use / CDP override / built-in / plugin) with the single no_cache wrapper."
+        },
+        {
+          "type": "ported",
+          "note": "Native Camofox eval as a page backend (_NativeCamofoxPage via _get_session, async-safe secret wrapper); local-session supervisor attach via `get cdp-url` on the native browser_tool registry. The fork's unpinned agent-browser CLI eval fallback was not carried: upstream removed it and it would leave the pinned channel (flagged in A-marks)."
+        },
+        {
+          "type": "ported",
+          "note": "_TAB_PROBES built with build_form_probe_js (same DOM scope as inspection), otp and protected_field probes; frame probe on the same helper."
+        },
+        {
+          "type": "ported",
+          "note": "Browser-account pinning, remember_logins, two-factor list metadata and kind/origin list filters with agent-secret-entry hints; focus result stays upstream's filter, with a pinned live-origin re-read before a code is minted (PR 128194 intent)."
+        },
+        {
+          "type": "ported",
+          "note": "enter_code: credential_missing/unlock_required, alias consent/refusal cache and revalidation, browser-account re-check at write, remember, agent-secret-entry no_code_field passkey/approval guidance, on upstream's pinned/stamped flow."
+        },
+        {
+          "type": "ported",
+          "note": "_fill_metadata keeps saved origins apart from vault.origin_aliases; upstream _identifier_fill kept."
+        },
+        {
+          "type": "ported",
+          "note": "fill: manager cards bound to the checkout page, payment consent after a stamped card-target inspection, fresh re-inspection after consent, retry guard, approval_unavailable, metadata refresh, processor frames and fork payment plan/fill/receipts, scoped card redaction, protected birth-date fills with private-browser checks, alias authorization, remember; login/address keep upstream trusted typing, read-back and stamp cleanup."
+        },
+        {
+          "type": "ported",
+          "note": "browser_vault_list + browser_vault schemas (agent-secret-entry policy text, kind/origin/remember), _private_protected_field_refusal, native Bot Desktop fence, attached task browser refused for every action, remember passed through."
+        }
+      ]
     },
     {
       "path": "tools/code_execution_tool.py",

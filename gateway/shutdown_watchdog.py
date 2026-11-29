@@ -173,7 +173,7 @@ def start_loop_liveness_watchdog(
                 return
             if _run_liveness_forensics(stop_event, strikes=strikes, exit_code=exit_code,
                                        probe_interval=probe_interval, probe_timeout=probe_timeout,
-                                       loop_thread_id=loop_thread_id):
+                                       loop_thread_id=loop_thread_id, store_snapshot_fn=store_snapshot_fn):
                 _hard_exit(exit_code)
 
     thread = threading.Thread(target=_watchdog, daemon=True, name="gateway-loop-liveness-watchdog")
@@ -187,7 +187,8 @@ def start_loop_liveness_watchdog(
 
 def _run_liveness_forensics(stop_event: threading.Event, *, strikes: int, exit_code: int,
                             probe_interval: float, probe_timeout: float,
-                            loop_thread_id: Optional[int] = None) -> bool:
+                            loop_thread_id: Optional[int] = None,
+                            store_snapshot_fn: Optional[Callable[[], dict[str, Any]]] = None) -> bool:
     """Log, sample, dump, stamp and drain in one daemon worker the kill waits on for at most
     ``_FIRE_FORENSICS_BUDGET_S``, so a Python-level stall (wedged log handler, stalled disk) costs
     the forensics, not the exit (#148527).  Returns False when a ``stop()`` won the race against
@@ -206,9 +207,13 @@ def _run_liveness_forensics(stop_event: threading.Event, *, strikes: int, exit_c
         memory = _sample_fire_memory()  # bounded, never raises; {} when sampling failed or stalled
         # File + stderr: a console-less launcher (Windows .vbs login item) discards stderr, so a
         # liveness death used to leave no stack anywhere (#120356, #91097).
+        snapshot = {"strikes": strikes, "probe_interval_s": probe_interval, **memory}
+        if store_snapshot_fn is not None:  # the session store's lock state, for a wedged-store kill
+            with contextlib.suppress(Exception):
+                snapshot.update(store_snapshot_fn())
         _write_watchdog_dump(
             get_shutdown_watchdog_dump_path(), delay_s=probe_timeout * strikes,
-            snapshot={"strikes": strikes, "probe_interval_s": probe_interval, **memory},
+            snapshot=snapshot,
             event="loop_liveness_watchdog_fired", loop_thread_id=loop_thread_id)
         with decided:
             if stop_event.is_set():  # the last stand-down point
@@ -442,6 +447,8 @@ def _write_watchdog_dump(dump_path: Path, *, delay_s: float, snapshot: Optional[
         sys.stderr.write(f"Gateway {event.replace('_', ' ')} after {delay_s:.0f}s "
                          f"(pid={os.getpid()}); dumping all thread stacks.\n" + loop_section)
         sys.stderr.flush()
+        # The main thread first, as in the file copy: the all-threads list stops at its cap.
+        write_main_thread_stack(sys.stderr)
         # Not faulthandler: it writes with the GIL held, so a full supervisor pipe would freeze
         # every thread, the deadline that bounds this worker included. Python stream writes
         # release the GIL while they block (#148853).

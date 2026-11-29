@@ -282,6 +282,9 @@ class DurableTurnLease:
         """True only when a read shows the row no longer names this holder. An unreadable row is
         not evidence of a successor (the same contention that blocked the renewal)."""
         try:
+            if self.persistence is not None:
+                return self.persistence.coordination.turn_lease_expires_at(
+                    session_id=self._current_session_id(), holder=self.holder) is None
             return self.db.session_turn_lease_expires_at(self._current_session_id(), self.holder) is None
         except Exception:
             logger.debug("Session turn lease ownership read failed", exc_info=True)

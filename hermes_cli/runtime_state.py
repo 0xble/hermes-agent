@@ -22,6 +22,7 @@ from pm.filesystem import (
     durable_write_bytes as _atomic_bytes,
     file_digest as _digest,
     lock_fd as _lock,
+    long_root,
     read_bytes_or_none as _bytes,
 )
 
@@ -64,7 +65,7 @@ def _recover_plugin_publication(project: Path, row: dict, journal: Path) -> None
     committed = row.get("committed") or _digest(runtime_facts_path(project)) != row["facts_before"]
     if committed:
         if backup.exists():
-            rmtree_force(backup)
+            rmtree_force(long_root(backup))
     else:
         old = base64.b64decode(row["metadata_before"], validate=True) if row["metadata_before"] is not None else None
         current = _bytes(metadata)
@@ -73,10 +74,10 @@ def _recover_plugin_publication(project: Path, row: dict, journal: Path) -> None
             raise ValueError("plugin metadata changed after publication; preserve it for manual recovery")
         if backup.exists():
             if target.exists():
-                rmtree_force(target)
+                rmtree_force(long_root(target))
             os.replace(backup, target)
         elif not row["target_existed"] and target.exists():
-            rmtree_force(target)
+            rmtree_force(long_root(target))
         if old is None:
             metadata.unlink(missing_ok=True)
         else:
@@ -145,12 +146,28 @@ def lease_generation(environment: Path, *, install_locked: bool = False) -> Call
                                else environment)
 
 
+def lease_dirs(generation: Path) -> list[Path]:
+    """Where *generation*'s leases are taken now, then where releases before that took them.
+
+    An install's generations lease from ``installs/<key>/leases/<kind>/<generation>``, outside the
+    dependency tree, so that tree can be mounted read-only. Processes started on an earlier
+    release still lease ``<generation>/.leases`` until they exit.
+    """
+    old = generation / ".leases"
+    parent = generation.parent
+    if parent.name == "environments":
+        return [parent.parent / "leases" / "environments" / generation.name, old]
+    if parent.name == "generations" and parent.parent.name == "pm-runtime":
+        return [parent.parent.parent / "leases" / "pm-runtime" / generation.name, old]
+    return [old]
+
+
 def lease_directory(generation: Path) -> Callable[[], None]:
     """Pin a lease-managed generation directory for this process's lifetime."""
     if not (generation / ".lease-managed").is_file():
         return lambda: None  # Generations produced before leases stay conservatively retained.
-    leases = generation / ".leases"
-    leases.mkdir(exist_ok=True)
+    leases = lease_dirs(generation)[0]
+    leases.mkdir(parents=True, exist_ok=True)
     _prune_unlocked_leases(leases)
     while True:
         lease = leases / uuid.uuid4().hex
@@ -202,14 +219,25 @@ def collect_generations(project: Path, *, min_age_seconds: float = 86400) -> lis
             if not marker.is_file() or time.time() - marker.stat().st_mtime < min_age_seconds:
                 continue
             if not leases_held(generation):
-                shutil.rmtree(generation)
+                shutil.rmtree(long_root(generation))
                 removed.append(generation)
+        collect_lease_dirs(root / "leases" / "environments", generations)
     return removed
 
 
 def leases_held(generation: Path) -> bool:
     """True while any process still holds a lease taken by ``lease_directory``."""
-    return _prune_unlocked_leases(generation / ".leases")
+    return any([_prune_unlocked_leases(leases) for leases in lease_dirs(generation)])
+
+
+def collect_lease_dirs(leases: Path, generations: Path) -> None:
+    """Remove the lease directories under *leases* whose generation is gone and nothing holds."""
+    if not leases.is_dir():
+        return
+    for directory in leases.iterdir():
+        if not (generations / directory.name).exists() and not _prune_unlocked_leases(directory):
+            with suppress(OSError):
+                directory.rmdir()  # a lease taken since the prune keeps it
 
 
 def _open_lease_probe(lease: Path) -> int:

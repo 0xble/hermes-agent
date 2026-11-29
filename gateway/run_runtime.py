@@ -43,19 +43,30 @@ async def _build_profile_authority(runner, name, home, *, register, claim=True):
     instance_id = runner.session_runtime_descriptor['instance_id']
     # Each home's store resolves through the runner's scope-following handle cache, exactly
     # the handle every later scoped read of that profile uses (one writer per state.db).
-    db = await asyncio.to_thread(open_profile_store, runner, home)
+    persistence = await asyncio.to_thread(open_profile_store, runner, home)
     with _profile_runtime_scope(home, hydrate_secrets=False):
-        if db is None:
+        if persistence is None:
             raise RuntimeError(_store_open_failure(runner, home))
-        if (await asyncio.to_thread(Path(db.db_path).resolve)).parent != home:
+        from persistence_assembly import open_persistence, store_location
+        location = store_location(persistence.scope)
+        owner = (persistence.scope.profile_dir if location is None
+                 else (await asyncio.to_thread(Path(location).resolve)).parent)
+        if owner != home:
             raise RuntimeError(f'session authority database does not belong to the reserved profile {home}')
         registry.add(home, None, name=name)
+        # The authority reads and writes through its own reference on its store, held until it retires: the stop
+        # closes the runner's handles while startup recovery may still read through the authority, and the store
+        # must answer it then.
+        reference = open_persistence(persistence.scope)
         try:
             authority = await initialize_session_authority(
-                runner, profile_id=str(home), instance_id=instance_id, db=db, register=register, claim=claim)
+                runner, profile_id=str(home), instance_id=instance_id, persistence=reference,
+                register=register, claim=claim)
         except BaseException:
+            reference.close()
             registry.remove(home)
             raise
+        authority.store_reference = reference
     registry.replace(home, authority)
     return authority
 
@@ -233,7 +244,7 @@ async def claim_gateway_runtime(runner):
     launch = registry.launch
     for authority in [launch, *(a for a in registry if a is not None and a is not launch)]:
         try:
-            with _profile_runtime_scope(Path(authority.db.db_path).resolve().parent, hydrate_secrets=False):
+            with _profile_runtime_scope(Path(authority.profile_id).resolve(), hydrate_secrets=False):
                 await claim_session_authority(authority, successor=True)
         except Exception as exc:
             if authority is launch:
@@ -371,7 +382,7 @@ def stop_authority_turns(authority, *, in_process=False, reason=None):
     ``reason`` (a gateway restart/shutdown) is recorded on each worker it signals, so the turn settles
     with that cause; a worker already stopped (the user's Stop came first) keeps none. A worker
     still being spawned gets the same Stop and cause through latches (``_stop_spawning_managed``)."""
-    from hermes_state_runtime import RuntimeStoreError
+    from persistence.core.errors import AuthorityRefusal
     signalled = 0
     workers = getattr(authority, '_managed_workers', {})
     for worker in list(workers.values()):
@@ -380,7 +391,7 @@ def stop_authority_turns(authority, *, in_process=False, reason=None):
         worker.stop_cause = reason
         try:
             worker.control({'type': 'stop', 'source': 'system'})
-        except RuntimeStoreError as exc:
+        except AuthorityRefusal as exc:
             # A full control queue: control() latched worker.stop first, and the owner's read
             # loop escalates on that latch alone (terminate after STOP_ACK_SECONDS).
             logger.debug('managed Stop not queued (%s); the latch escalates it', exc.reason)
@@ -481,12 +492,15 @@ async def _retire_profile_authority(authority, timeout=None):
     authority.retired = True
     # No drain is left to answer an observer (a session_busy pause keeps API/webhook/Bot ones
     # waiting): release them all. Their rows stay queued for the next owner, so nothing is resent.
-    from hermes_state_runtime import RuntimeStoreError
+    from persistence.core.errors import AuthorityRefusal
     authority.native_waiters.clear()
     for waiter in authority.waiters.values():
         if not waiter.done():
-            waiter.set_exception(RuntimeStoreError('runtime_draining'))
+            waiter.set_exception(AuthorityRefusal('runtime_draining'))
     authority.waiters.clear()
+    reference, authority.store_reference = getattr(authority, 'store_reference', None), None
+    if reference is not None:
+        reference.close()
     return True
 
 
@@ -608,7 +622,11 @@ async def recover_bot_mailbox(authority):
     try:
         await recover_bot_deliveries(authority)
     except MailboxUnusable as exc:
-        logger.warning('Bot Chat recovery skipped for %s: %s', authority.db.db_path, exc)
+        from gateway.session_persistence import authority_persistence
+        from persistence_assembly import store_location
+        store = authority_persistence(authority)
+        logger.warning('Bot Chat recovery skipped for %s: %s',
+                       store_location(store.scope) if store is not None else authority.profile_id, exc)
 
 
 async def _recover_profile_bot_mailbox(runner, authority):

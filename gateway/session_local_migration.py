@@ -70,6 +70,12 @@ def legacy_launch_params(row):
     their workspace only there. ``api_mode`` is no create field, so it is
     returned apart.
     """
+    from agent.fallback_session_route import fallback_restored_row
+    view = {'id': row.session_id, 'model': row.model, 'model_config': dict(row.model_config)}
+    restored = fallback_restored_row(view)  # a fallback's model is not the session's route (#152333)
+    if restored is not view:
+        row = replace(row, model=restored['model'], model_config=parse_model_config(restored['model_config']),
+                      billing_provider=None, billing_base_url=None)
     params = {key: getattr(row, key) for key in ('cwd', 'model') if getattr(row, key)}
     saved = parse_model_config(row.model_config)
     from persistence.gateway.routing import gateway_runtime

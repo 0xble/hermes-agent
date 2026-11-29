@@ -24,7 +24,8 @@ SETTLE_FAILPOINT = "admissions.between-retire-and-terminal"
 class AdmissionWritesMixin:
     """The lifecycle writes; mixed into ``InMemoryAdmissionRepository``."""
 
-    def claim(self, *, epoch: int, session_id: str, gate: AdmissionGate = None, head: Any = ANY_HEAD) -> ClaimedAdmission | Literal[False] | None:
+    def claim(self, *, epoch: int, session_id: str, gate: AdmissionGate = None, head: Any = ANY_HEAD,
+              passing: Any = ()) -> ClaimedAdmission | Literal[False] | None:
         state = self._state()
         with state.transaction() as staged:
             authority = staged.authority
@@ -40,7 +41,12 @@ class AdmissionWritesMixin:
                 raise rows.unknown("worker_execution", session_id)
             if blocked or workers:
                 return None
-            first = next((row for row in session_rows if row["status"] == "queued"), None)
+            queued = [row for row in session_rows if row["status"] == "queued"]
+            first = queued[0] if queued else None
+            if passing and first is not None and first["admission_id"] in passing and head not in (None, ANY_HEAD):
+                index = next((i for i, row in enumerate(queued) if row["admission_id"] == head), None)
+                if index is not None and {row["admission_id"] for row in queued[:index]} <= set(passing):
+                    first = queued[index]
             if head is not ANY_HEAD and (first["admission_id"] if first is not None else None) != head:
                 return False
             if first is None:

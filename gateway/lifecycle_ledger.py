@@ -287,7 +287,7 @@ def detect_unclean_exit(home: Optional[Path] = None) -> Optional[dict[str, Any]]
     sentinel = _read_json(get_lifecycle_sentinel_path(home))
     if not sentinel or sentinel.get("phase") != "running":
         return None
-    from hermes_state_pidns import persistent_record_pidns_checkable
+    from process_identity import persistent_record_pidns_checkable
     if not persistent_record_pidns_checkable(sentinel.get("pidns")):
         # Written in another PID namespace, so its pid means nothing here (#123081). The home's
         # gateway.lock flock does: held by another process = that life is still running.
@@ -480,6 +480,26 @@ def _warn_unclean_exit(evidence: dict[str, Any]) -> None:
     )
 
 
+def _report_watchdog_exit(sentinel: dict[str, Any], home: Optional[Path]) -> dict[str, Any]:
+    """``prior_*`` keys for the new claim when the previous life was killed by a watchdog
+    (``phase=exited`` with a ``WATCHDOG_EXIT_REASONS`` reason), after appending a
+    ``gateway.previous_watchdog_exit`` exit-diag record; ``{}`` otherwise.  Without this the
+    next claim overwrites the only record of why the gateway restarted (#148527)."""
+    from gateway.status import is_watchdog_exit_reason
+
+    reason = sentinel.get("exit_reason")
+    if sentinel.get("phase") != "exited" or not is_watchdog_exit_reason(reason):
+        return {}
+    carry: dict[str, Any] = {"prior_exit_reason": reason}
+    pressure = sentinel.get("host_memory_pressure")
+    if isinstance(pressure, str) and pressure:
+        carry["prior_host_memory_pressure"] = pressure
+    _append_exit_diag({"ts": _now_iso(), "tag": "gateway.previous_watchdog_exit", "pid": os.getpid(),
+                       "prior_pid": sentinel.get("pid"), "prior_exit_code": sentinel.get("exit_code"),
+                       "prior_exited_at": sentinel.get("exited_at"), **carry}, home)
+    return carry
+
+
 def record_startup(
     home: Optional[Path] = None, *, defer_integrity_check: bool = True,
 ) -> Optional[dict[str, Any]]:
@@ -503,12 +523,15 @@ def record_startup(
     (``maintenance/gateway-loop-statedb-guard.md``).  Never raises.
     """
     evidence: Optional[dict[str, Any]] = None
+    watchdog_exit: dict[str, Any] = {}
     wal_mode: Optional[bool] = None
     try:
         home = _process_hermes_home() if home is None else home
         evidence = detect_unclean_exit(home)
         if evidence is not None:
             _warn_unclean_exit(evidence)
+        else:  # a watchdog's exit stamp is the only record of why the gateway restarted
+            watchdog_exit = _report_watchdog_exit(_read_json(get_lifecycle_sentinel_path(home)) or {}, home)
     except Exception:
         logger.debug("Unclean-exit detection failed", exc_info=True)
     if evidence is not None:
@@ -527,7 +550,7 @@ def record_startup(
         except Exception:
             logger.error("Unclean-exit state.db integrity check could not run", exc_info=True)
     try:
-        from hermes_state_pidns import pid_namespace_id
+        from process_identity import pid_namespace_id
         claim: dict[str, Any] = {
             "phase": "running", "pid": os.getpid(), "pidns": pid_namespace_id(),
                                  "start_time": time.time(), "started_at": _now_iso(),
@@ -546,6 +569,7 @@ def record_startup(
             claim["prior_unclean_exit"] = True
             if evidence.get("suspected_oom"):
                 claim["prior_suspected_oom"] = True
+        claim.update(watchdog_exit)
         _write_sentinel(claim, home)
     except Exception:
         logger.debug("Failed to claim lifecycle sentinel", exc_info=True)
@@ -625,8 +649,10 @@ def run_deferred_integrity_check(
         return "check-failed: deferred scan raised"
 
 
-def mark_exited(exit_code: Optional[int] = None, reason: str = "graceful_shutdown", home: Optional[Path] = None) -> None:
-    """Mark the current life as cleanly exited.  Idempotent, never raises.
+def mark_exited(exit_code: Optional[int] = None, reason: str = "graceful_shutdown", home: Optional[Path] = None,
+                *, host_memory_pressure: Optional[str] = None) -> None:
+    """Mark the current life as cleanly exited.  Idempotent, never raises.  ``host_memory_pressure``
+    (the liveness watchdog's fire-time ``classify_pressure`` verdict) is stamped only when given.
 
     Only rewrites a sentinel provably owned by this process: during ``--replace``
     the replacement claims it before the old process finishes teardown and must not
@@ -638,6 +664,8 @@ def mark_exited(exit_code: Optional[int] = None, reason: str = "graceful_shutdow
             return
         exited: dict[str, Any] = {"phase": "exited", "pid": os.getpid(), "exit_code": exit_code, "exit_reason": reason,
                                   "exited_at": _now_iso()}
+        if host_memory_pressure:
+            exited["host_memory_pressure"] = host_memory_pressure
         # Carry the incarnation identity: the Windows start attestation matches a clean exit by
         # PID *and* start time so a reused PID's exit cannot vouch for a different life (#110020).
         for key in ("start_time", "create_time"):

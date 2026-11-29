@@ -787,8 +787,8 @@ def _prompt_caching_child_lines(text: str) -> list[str]:
     return block
 
 
-def _migrate_to_54(results: dict[str, Any], quiet: bool) -> None:
-    # 53 → 54: prompt_caching.cache_ttl defaults to "auto" (1h for human-paced sessions, 5m for
+def _migrate_to_55(results: dict[str, Any], quiet: bool) -> None:
+    # 54 → 55: prompt_caching.cache_ttl defaults to "auto" (1h for human-paced sessions, 5m for
     # machine-paced ones). A "5m" still on the template's seeded line is Hermes' copy, not a choice,
     # and is dropped; any other "5m" may be the user's pin and stays (with a notice).
     config = read_raw_config()
@@ -987,8 +987,12 @@ MIGRATIONS: tuple[tuple[int, Callable[[dict[str, Any], bool], None]], ...] = (
         section="agent", key="clarify_timeout", old=3600, new=90,
         added="agent.clarify_timeout=90",
         message="  ✓ Lowered agent.clarify_timeout from 3600 to 90 seconds (unanswered questions no longer hold the chat for an hour)")),
-    # 53 → 54: prompt_caching.cache_ttl defaults to "auto" (see _migrate_to_54).
-    (54, _migrate_to_54),
+    # 53 → 54: fork model presets retire into upstream aliases and model_map (a legacy-key step:
+    # config_migrations_model_aliases.migrate_to_54).
+    (54, migrate_to_54),
+    # 54 → 55: prompt_caching.cache_ttl defaults to "auto" (see _migrate_to_55). Upstream numbers
+    # this step 54; the fork's preset retirement already held 54, so it runs one later here.
+    (55, _migrate_to_55),
 )
 
 #: Steps triggered by a legacy key or identifier (a renamed or retired key, a removed plugin or

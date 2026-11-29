@@ -24,7 +24,7 @@ repo, stop = Path(sys.argv[1]), sys.argv[2]
 sys.path.insert(0, str(repo))
 import hermes_cli.env_loader as env_loader
 env_loader.load_hermes_dotenv = lambda **_kwargs: []
-from gateway import restart_when_idle, run_api, run_bootstrap, run_runtime
+from gateway import run_api, run_bootstrap, run_runtime
 from gateway.config import GatewayConfig
 from gateway.run_shutdown import GatewayShutdownMixin
 from gateway.status import write_planned_stop_marker
@@ -60,7 +60,7 @@ async def serve_until_stop(runner):
 
     await async_wait_until(settled, timeout=60, interval=0.1, what="boot imports to settle")
     recorder.armed = True
-    await restart_when_idle.await_idle(runner)
+    await runner._await_active_work_before_restart()  # the restart wait (restart_when_idle names its units)
     GatewayShutdownMixin._restart_watcher_env()  # a detached restart builds its helper's environment
     if stop == "planned_sigterm":  # the CLI's planned stop: the planned-stop marker, then SIGTERM
         write_planned_stop_marker(os.getpid())

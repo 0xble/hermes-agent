@@ -25,6 +25,7 @@ from typing import Any, Optional
 from agent.redact import redact_derived_text
 from hermes_time import safe_strftime
 from persistence import MessageId, RowVisibility
+from persistence.core.errors import STORE_FAILURES
 from persistence.conversation.messages import MessageRecord, MessageStorageState, TranscriptRead, TranscriptRow, TranscriptView
 from persistence.conversation.search import SearchHit, SearchSort
 from persistence.conversation.sessions import BOUNDARY_END_REASONS, RecentBrowseQuery, SessionRecord
@@ -1047,9 +1048,12 @@ def session_search(query: str = "", role_filter: str | None = None, limit: int |
             persistence = _quiet(_open_own, None, "session store unavailable for session_search")
             if persistence is None:
                 return tool_error(format_session_db_unavailable(), success=False)
-        result = _dispatch(query, role_filter, limit, persistence, current_session_id, session_id,
-                           around_message_id, window, sort, profile, detail,
-                           after=after, before=before, exclude_session_ids=exclude_session_ids)
+        try:
+            result = _dispatch(query, role_filter, limit, persistence, current_session_id, session_id,
+                               around_message_id, window, sort, profile, detail,
+                               after=after, before=before, exclude_session_ids=exclude_session_ids)
+        except (sqlite3.Error, *STORE_FAILURES) as exc:  # a read the store refused reaches the agent as an error
+            return tool_error(f"Search failed: {exc}", success=False)
         return _shape_session_links(result, platform)
     finally:
         _quiet(handles.close, None, "Failed to close the session_search store")

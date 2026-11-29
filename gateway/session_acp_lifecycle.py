@@ -72,10 +72,18 @@ async def reopen_if_reattached(authority, session_id, ended):
 
 
 def _end_idle_acp_sessions(authority, stopped):
-    """Gateway shutdown: every ACP session nobody is viewing, attached this run or not."""
+    """Gateway shutdown: every ACP session nobody is viewing, attached this run or not. Include
+    unviewed ACP sessions that were never attached during this run; stop once ``stopped`` is set
+    (the settle budget ran out while this worker thread still held the store)."""
+    if stopped.is_set():
+        return 0
     ids = authority_persistence(authority).bindings.local_session_ids()
-    return sum(end_idle_acp_session(authority, sid) for sid in ids)
-
+    ended = 0
+    for session_id in ids:
+        if stopped.is_set():
+            break
+        ended += end_idle_acp_session(authority, session_id)
+    return ended
 
 
 async def end_idle_acp_sessions(authority, deadline):

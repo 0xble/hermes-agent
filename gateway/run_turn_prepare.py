@@ -490,6 +490,7 @@ class GatewayTurnPrepareMixin:
             # provider until the user deletes it — the exact live-report shape (#89497 / #94818).
             config = dict(row.model_config)
             gateway_runtime = dict(config.get("gateway_runtime") or {})
+            # Off a fallback, the route is the session's own: a stale fallback marker must not undo it (#152333).
             stale_marker = not runtime["fallback_active"] and config.pop("_fallback_route", None) is not None
             if (row.model == model and all(gateway_runtime.get(k) == v for k, v in runtime.items())
                     and not stale_marker):
@@ -560,6 +561,8 @@ class GatewayTurnPrepareMixin:
             session_entry = await self._hmwa_heal_telegram_topic_binding(source, session_entry, session_key)
             if strict_session and not await GatewayTurnMixin._wake_pin_matches(
                     self, event, pinned_session_id, session_entry.session_id):
+                # Topic-binding recovery may switch conversations; a pinned event belongs only to
+                # the session it was admitted for, never to whatever the topic now points at.
                 logger.warning(
                     "Dropping internally routed event: topic binding moved pinned session=%s to %s",
                     pinned_session_id, session_entry.session_id,
@@ -596,7 +599,8 @@ class GatewayTurnPrepareMixin:
             return False
         if claimed[1] not in (authority.pending_stops.get(claimed[0]), authority.delivered_stops.get(claimed[0])):
             return False
-        if resolved_session_id in authority.db.get_compression_chain(claimed[0]):
+        from gateway.session_persistence import authority_persistence
+        if resolved_session_id in authority_persistence(authority).lineage.chain(claimed[0]):
             return False
         from gateway.session_results import execution_result
         result = execution_result.get()

@@ -160,18 +160,19 @@ async def automation(connection, ref, params):
     runner = authority.runner
     home = Path(authority.profile_id)
 
+    from gateway.session_persistence import authority_persistence
+    meta = authority_persistence(authority).state_meta
+
     def run():
         from gateway.run import _profile_runtime_scope
         from gateway.session_commands import _session_workspace
         with _profile_runtime_scope(home), _session_workspace(runner, live.source):
             from gateway.session_context import scoped_current_session_id
             with scoped_current_session_id(target):
-                before = authority.db.get_meta(f"goal:{target}") if kind == "goal" else None
+                before = meta.get(f"goal:{target}") if kind == "goal" else None
                 result = invoke(runner, kind, target, call, args, kwargs)
-                changed = kind == "goal" and authority.db.get_meta(f"goal:{target}") != before
+                changed = kind == "goal" and meta.get(f"goal:{target}") != before
                 return result, changed
-    from gateway.session_persistence import authority_persistence
-    meta = authority_persistence(authority).state_meta
     rows = lambda: tuple(meta.get(f"{k}:{target}") for k in ("goal", "loop", "heartbeat"))
     # Publish read-side writes if any, but pure barrier checks leave the wait for wake admission.
     before = rows() if call in _READS else None

@@ -12,7 +12,7 @@ import psutil
 from agent.incognito import is_registered, register_session
 from gateway.config import GatewayConfig, Platform
 from gateway.session import SessionSource, SessionStore
-from gateway.session_worker_child import reserve_child_execution
+from persistence.sqlite.workers._gateway import reserve_child_execution
 from hermes_cli.process_identity import worker_birth
 from hermes_state import SessionDB
 import hermes_state_runtime as rt

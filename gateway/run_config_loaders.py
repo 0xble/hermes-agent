@@ -691,6 +691,7 @@ class GatewayConfigLoadersMixin:
         ``busy_input_mode`` is the source of truth (default ``interrupt``); legacy ``busy_text_mode``
         is honored only when explicitly set so existing queue setups keep working.
         """
+        from gateway.run import GatewayRunner
         legacy = cls._env_or_cfg_str("HERMES_GATEWAY_BUSY_TEXT_MODE", "display", "busy_text_mode").lower()
         if legacy in {"interrupt", "queue"}:
             return legacy

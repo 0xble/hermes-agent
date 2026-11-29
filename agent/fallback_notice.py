@@ -1,14 +1,28 @@
-"""Notice policy for a bound fallback route and its backend credential surface."""
+"""The user-visible fallback-switch notice: why the picked model could not respond, and when it is shown.
+
+The fallback walk (``chat_completion_helpers.try_activate_fallback``) builds one line per switch and
+shows it at the switch, before the fallback model is called, so the user sees which model is answering
+while the turn runs. The error handler that classified the failure records the provider's own words on
+``agent._fallback_trigger``; the switch for that same reason quotes them, redacted and truncated.
+
+It also holds the notice policy for a bound fallback route and its backend credential surface:
+which switches are silent retries, and which announce a shared outage.
+"""
+
+from __future__ import annotations
+
 import contextlib
 import logging
 import math
 import time
 from urllib.parse import urlsplit
 
+from agent.error_classifier import FailoverReason
 from hermes_cli.route_identity import normalize_route_base_url
 
-# Keep the fallback walk's logger namespace so existing filters retain these diagnostics.
-logger = logging.getLogger("agent.chat_completion_helpers")
+logger = logging.getLogger(__name__)
+# Keep the fallback walk's logger namespace so existing filters retain its route diagnostics.
+_walk_logger = logging.getLogger("agent.chat_completion_helpers")
 
 
 def resolved_route(agent) -> tuple[str, str, str]:
@@ -30,13 +44,14 @@ def resolved_route(agent) -> tuple[str, str, str]:
 def buffer_fallback_route_notice(agent, reason, shared_adoption, old_model, old_provider, old_route, cooldown_seconds):
     """Silence identical alias retries, never distinct first-class credential surfaces."""
     from agent.backend_identity import BackendIdentity, distinct_credential_surface
-    from agent.chat_completion_helpers import (
-        _buffer_fallback_notice, _fallback_reason_text, _rate_limit_fallback_notice,
-    )
+    from agent.chat_completion_helpers import _buffer_fallback_notice, _rate_limit_fallback_notice
     from agent.redact import redact_sensitive_text
     from agent.fallback_route_recovery_uncooled import note_fallback_activated
     from agent.turn_failure_routes import note_route_left
 
+    # The provider's words are stashed for one switch of this reason: consume them here, so a
+    # silent switch never leaves them for a later one to borrow.
+    trigger = fallback_trigger_text(agent, reason)
     # Reached only once a fallback is bound, so both record a switch that really happened.
     note_route_left(agent, old_provider, old_model)
     note_fallback_activated(agent)
@@ -47,9 +62,9 @@ def buffer_fallback_route_notice(agent, reason, shared_adoption, old_model, old_
     agent._provider_fallback_silent_retry = same_route and (
         not getattr(agent, "_provider_fallback_active", False)
         or getattr(agent, "_provider_fallback_silent_retry", False))
-    logger.info("Fallback resolved routes: %s -> %s (silent retry=%s)",
-                redact_sensitive_text(str(old_route), force=True, redact_url_credentials=True),
-                redact_sensitive_text(str(new_route), force=True, redact_url_credentials=True), same_route)
+    _walk_logger.info("Fallback resolved routes: %s -> %s (silent retry=%s)",
+                      redact_sensitive_text(str(old_route), force=True, redact_url_credentials=True),
+                      redact_sensitive_text(str(new_route), force=True, redact_url_credentials=True), same_route)
     # A custom label-only alias is another bounded attempt, not a backend switch.
     if same_route:
         return
@@ -58,11 +73,14 @@ def buffer_fallback_route_notice(agent, reason, shared_adoption, old_model, old_
         agent, reason, shared_adoption, old_model, fb_model, fb_provider)
     if use_generic:
         notice = (
-            f"⚠️ Model fallback: {old_model} via {old_provider} unavailable "
-            f"({_fallback_reason_text(reason)}); using {fb_model} via {fb_provider}.")
+            f"⚠️ Model fallback: {old_model} via {old_provider} could not respond "
+            f"({trigger}); using {fb_model} via {fb_provider}.")
         if cooldown_seconds is not None:
             remaining = max(0, math.ceil(agent._rate_limited_until - time.monotonic()))
             notice += f" Primary retry eligible in ~{remaining} s; recovery is not guaranteed."
+    elif notice and trigger != fallback_reason_text(reason):
+        # A shared-outage notice quotes the provider's words too, like the generic one.
+        notice = f"{notice.rstrip('.')} ({trigger})."
     if notice:
         _buffer_fallback_notice(agent, notice)
 
@@ -78,7 +96,7 @@ def finish_fallback_restore(agent, was_active, held_shared_record, previous_mode
         from agent.spare_guards import release_fallback_route
         release_fallback_route(agent)
     except Exception:
-        logger.debug("Spare lease release during primary restore failed", exc_info=True)
+        _walk_logger.debug("Spare lease release during primary restore failed", exc_info=True)
     agent._provider_fallback_active = False
     agent._provider_fallback_silent_retry = False
     agent._provider_fallback_route = None
@@ -92,21 +110,6 @@ def finish_fallback_restore(agent, was_active, held_shared_record, previous_mode
         with contextlib.suppress(Exception):
             agent._emit_diagnostic_status(ContextNotice(f"✅ Primary model restored: {agent.model} via {agent.provider}; "
                 f"fallback {previous_model} via {previous_provider} is no longer active."))
-"""The user-visible fallback-switch notice: why the picked model could not respond, and when it is shown.
-
-The fallback walk (``chat_completion_helpers.try_activate_fallback``) builds one line per switch and
-shows it at the switch, before the fallback model is called, so the user sees which model is answering
-while the turn runs. The error handler that classified the failure records the provider's own words on
-``agent._fallback_trigger``; the switch for that same reason quotes them, redacted and truncated.
-"""
-
-from __future__ import annotations
-
-import logging
-
-from agent.error_classifier import FailoverReason
-
-logger = logging.getLogger(__name__)
 
 _FALLBACK_REASON_LABELS = {
     FailoverReason.auth: "authentication failed",

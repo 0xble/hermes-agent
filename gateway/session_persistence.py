@@ -795,21 +795,21 @@ class SessionPersistenceMixin:
         """
         db = getattr(replacer, "__self__", replacer)
         owner = (id(db), self._routing_scope())
-        apply_delta = getattr(db, "apply_gateway_routing_delta", None)
-        loader = getattr(db, "load_gateway_routing_entries", None)
+        apply_delta = getattr(db, "apply_routing_delta", None)
+        loader = getattr(db, "load_routing_entries", None)
         if not callable(apply_delta) or not callable(loader):
-            return replacer(encoded, scope=owner[1])
+            return replacer(encoded, routing_scope=owner[1])
         baseline = getattr(self, "_routing_baseline", None)
         self._routing_baseline = None  # uncertain until a write below returns
         if (baseline is None or getattr(self, "_routing_baseline_owner", None) != owner
                 or time.monotonic() - getattr(self, "_routing_full_at", 0.0) >= _ROUTING_RECONCILE_S):
             started = time.monotonic()
-            baseline = dict(loader(scope=owner[1]))
+            baseline = dict(loader(routing_scope=owner[1]))
             self._routing_baseline_owner, self._routing_full_at = owner, started
         upserts = {k: v for k, v in encoded.items() if baseline.get(k) != v}
         removed = [k for k in baseline if k not in encoded]
         held: set[str] = set()
-        retired = apply_delta(upserts, removed, scope=owner[1], held=held) if upserts or removed else set()
+        retired = apply_delta(upserts, removed, routing_scope=owner[1], held=held) if upserts or removed else set()
         if retired is None:  # a private turn: nothing written, the next save re-reads the rows
             return set()
         for key in removed:

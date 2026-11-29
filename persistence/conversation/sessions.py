@@ -925,8 +925,12 @@ class SessionRepository(Protocol):
         """Write a user title (empty clears it and its source); True when the row changed. A compression ancestor, a retired canonical Bot Chat (hidden or visible, by the rule ``get_by_title`` skips it under) or an empty ended ghost yields its title; any other holder raises :class:`TitleConflict`. Renaming the hidden canonical Bot Chat raises :class:`CanonicalTitleLocked`."""
         ...
 
-    def set_auto_title(self, session_id: SessionId, title: str, *, source: TitleSource) -> bool:
-        """Write a derived or llm title over an untitled row or a strictly lower provenance; False otherwise and on the hidden canonical Bot Chat. ``TitleSource.USER`` raises ``ValueError``; a held title raises :class:`TitleConflict`."""
+    def set_title_in_lineage(self, session_id: SessionId, title: str) -> str:
+        """Write the user title ``title``, or, while another session legitimately holds that exact text, the next free ``"<title> #N"`` alias (an existing ``#N`` suffix on ``title`` is advanced past every number in use); returns the stored text. Each attempt is a ``set_title`` (same yielding holders and :class:`CanonicalTitleLocked`). An empty title raises ``ValueError``; a missing row raises ``ValueError``; no free alias within the title length raises ``ValueError``."""
+        ...
+
+    def set_auto_title(self, session_id: SessionId, title: str, *, source: TitleSource, reject_collision: bool = False) -> bool:
+        """Write a derived or llm title over an untitled row or a strictly lower provenance; False otherwise and on the hidden canonical Bot Chat. ``TitleSource.USER`` raises ``ValueError``; a held title raises :class:`TitleConflict`. ``reject_collision``: False, untouched, when another session holds a title equal to ``title`` ignoring case (unless every such holder yields its title, as for ``set_title``)."""
         ...
 
     def set_title_source(self, session_id: SessionId, source: TitleSource) -> bool:
@@ -974,6 +978,13 @@ class SessionRepository(Protocol):
 
     def update_system_prompt(self, session_id: SessionId, system_prompt: Optional[str]) -> None:
         """Store the system prompt snapshot byte for byte; ``None`` clears it."""
+        ...
+
+    def clear_system_prompt_if_unchanged(self, session_id: SessionId, *, expected_prompt: str,
+                                         expected_tool_names: Optional[str]) -> bool:
+        """Clear the stored system prompt only while its resolved prompt and ``tools[]`` pin text still equal what
+        the caller inspected (``SessionRecord.system_prompt`` / ``tool_names`` from ``get``), in one write. False,
+        with nothing written, when either changed or the row is gone."""
         ...
 
     def request_prompt_refresh(self, session_id: Optional[SessionId] = None) -> int:
@@ -1134,6 +1145,14 @@ class SessionRepository(Protocol):
 
     def next_title_in_lineage(self, base_title: str) -> str:
         """The base title when unused, else ``"<base> #N"`` past the highest number (the unnumbered title counts as #1)."""
+        ...
+
+    def auto_title_collides(self, title: str, *, excluding: Optional[SessionId] = None) -> bool:
+        """Whether a session other than ``excluding`` holds a title equal to ``title`` ignoring case; False for an empty title."""
+        ...
+
+    def recent_titles(self, *, excluding: Optional[SessionId] = None, limit: int = 20) -> tuple[str, ...]:
+        """Non-empty titles of visible (not retired) sessions other than ``excluding``, newest started first, at most ``limit`` (clamped to 1..100)."""
         ...
 
     def title_holder(self, title: str, *, excluding: SessionId) -> Optional[SessionId]:

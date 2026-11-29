@@ -11,14 +11,15 @@ import time
 import pytest
 
 from hermes_loop_guard import set_loop_thread
-from hermes_state import SessionDB
-from hermes_state_readpool import close_loop_reader_if_closed
+from persistence.sqlite._holder import StoreHolder
+from persistence.sqlite._state.readpool import close_loop_reader_if_closed
+from persistence.sqlite.conversation._store.sessions import create_session, get_session
 
 
 @pytest.fixture()
 def db(tmp_path):
-    handle = SessionDB(tmp_path / "state.db")
-    handle.create_session("s", source="test")
+    handle = StoreHolder(tmp_path / "state.db")
+    create_session(handle, "s", "test")
     handle.set_meta("goal:s", "{}")
     yield handle
     handle.close()
@@ -57,7 +58,7 @@ def test_loop_read_at_capacity_does_not_wait_on_a_held_writer(db, monkeypatch, o
     release, worker = _hold_writer(db)
     try:
         started = time.monotonic()
-        assert db.get_session("s") is not None
+        assert get_session(db, "s") is not None
         assert db.get_meta("goal:s") == "{}"
         assert time.monotonic() - started < 2.0
     finally:
@@ -111,7 +112,7 @@ def test_loop_meta_read_does_not_wait_on_a_held_writer(db, on_loop):
 
 def test_admission_read_at_capacity_on_the_loop_does_not_wait_on_a_held_writer(db, monkeypatch, on_loop):
     """The typed-message admission re-read stays synchronous (atomic with its waiter) and never waits."""
-    from hermes_state_runtime import get_session_admission
+    from persistence.sqlite.authority._admission_store import get_session_admission
     _exhaust(monkeypatch, db)
     release, worker = _hold_writer(db)
     try:
@@ -125,7 +126,7 @@ def test_admission_read_at_capacity_on_the_loop_does_not_wait_on_a_held_writer(d
 
 def test_failed_loop_reader_open_backs_off(db, monkeypatch, on_loop):
     import sqlite3
-    from hermes_state_readpool import checkout_loop_reader
+    from persistence.sqlite._state.readpool import checkout_loop_reader
     _exhaust(monkeypatch, db)
     opens = []
 

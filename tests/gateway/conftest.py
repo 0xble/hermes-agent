@@ -727,18 +727,19 @@ def owner(tmp_path):
     from gateway.config import GatewayConfig
     from gateway.session import SessionStore
     from gateway.session_authority import SessionAuthority
-    from hermes_state import SessionDB
+    from persistence_assembly import open_persistence, profile_scope
     from tests.fakes.runtime_owner import begin_runtime_epoch
 
-    db = SessionDB(tmp_path / 'state.db')
+    persistence = open_persistence(profile_scope(home=tmp_path))
     store = SessionStore(config=GatewayConfig(), sessions_dir=tmp_path / 'sessions')
-    store._db = db  # production: the routing store and the authority share the profile's state.db
+    # production: the routing store and the authority share the profile's state.db
+    store._db, store._persistence_beside = persistence, lambda pinned: pinned
     runner = SimpleNamespace(_draining=False, session_store=store)
-    authority = SessionAuthority(runner, profile_id='default', instance_id='first', db=db,
-                                 epoch=begin_runtime_epoch(db, instance_id='first'))
+    authority = SessionAuthority(runner, profile_id='default', instance_id='first',
+                                 epoch=begin_runtime_epoch(persistence, instance_id='first'), persistence=persistence)
     runner.session_authority = authority
     yield authority
-    db.close()
+    persistence.close()
 
 
 @pytest.fixture
@@ -750,7 +751,7 @@ def api(owner, tmp_path, monkeypatch):
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
     adapter = APIServerAdapter(PlatformConfig(enabled=True))
     adapter.gateway_runner = owner.runner
-    adapter._session_db = owner.db
+    adapter._session_db = owner.persistence
     owner.runner._adapter_for_source = lambda source: adapter
     yield adapter
     adapter._response_store.close()
@@ -782,16 +783,17 @@ def hosted_owner(tmp_path, monkeypatch):
     store = SessionStore(tmp_path / 'sessions', GatewayConfig())
     agent = SimpleNamespace(interrupted=False)
     agent.interrupt = lambda: setattr(agent, 'interrupted', True)
-    runner = SimpleNamespace(session_store=store, _session_db=store._db, adapters={}, _draining=False,
+    runner = SimpleNamespace(session_store=store, _session_db=store.persistence, adapters={}, _draining=False,
                              _cached_agent_for=lambda route: agent)
     loop = asyncio.new_event_loop()
     thread = threading.Thread(target=loop.run_forever)
     thread.start()
-    authority = asyncio.run_coroutine_threadsafe(initialize_session_authority(runner, profile_id=str(Path(store._db.db_path).parent.resolve()), instance_id='first'), loop).result()
+    authority = asyncio.run_coroutine_threadsafe(initialize_session_authority(runner, profile_id=str(Path(store.persistence.scope.profile_dir).resolve()), instance_id='first'), loop).result()
     monkeypatch.setattr(authority, '_schedule', lambda ref: None)
     principal = SessionActor('durable-room-owner', authority.profile_id, frozenset({'session:create', 'session:read', 'session:submit', 'session:control', 'session:approve'}), 'room-worker')
     yield authority, loop, principal, agent
     loop.call_soon_threadsafe(loop.stop)
     thread.join()
     loop.close()
-    store._db.close()
+    from persistence_assembly import close_stores_under
+    close_stores_under(store.persistence.scope.profile_dir)

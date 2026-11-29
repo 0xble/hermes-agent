@@ -2791,7 +2791,7 @@ DEFAULT_CONFIG = {
         # Extra ports detection probes for an external llama-server (besides 8080).
         "detect_ports": [],
     },
-    "_config_version": 54,  # Config schema version - bump this when adding new required fields
+    "_config_version": 55,  # Config schema version - bump this when adding new required fields
 }
 
 from hermes_cli.config_defaults_env import OptionalEnvVars, _base_url, _env, _msg, _prov, _setting, _skill, _tool

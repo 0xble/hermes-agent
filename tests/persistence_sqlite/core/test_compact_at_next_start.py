@@ -150,7 +150,7 @@ def test_failures_never_raise_and_are_bounded(bloated_db, monkeypatch):
     assert not compaction.request_path(bloated_db).exists()
 
     compaction.request_compaction(bloated_db)
-    monkeypatch.setattr("hermes_state_holders.foreign_state_db_holders",
+    monkeypatch.setattr("persistence.sqlite._state.holders.foreign_state_db_holders",
                         lambda path: (_ for _ in ()).throw(OSError("scan failed")))
     assert compaction.run_pending_compaction(bloated_db)["status"] == "error"
     assert compaction.request_path(bloated_db).exists()

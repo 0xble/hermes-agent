@@ -7,6 +7,7 @@ any dependency from that environment has been imported.
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import json
 import os
@@ -44,8 +45,15 @@ def install_state_lock(state: Path, *, timeout: float | None = None):
     from pm.filesystem import lock_fd
 
     lock_path = install_state_lock_path(state)
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    except OSError as exc:
+        # A sandbox may see the lock read-only while a process outside it still locks the file:
+        # take the same flock through a read-only descriptor rather than failing or skipping it.
+        if exc.errno not in (errno.EACCES, errno.EROFS) or not lock_path.exists():
+            raise
+        fd = os.open(lock_path, os.O_RDONLY)
     try:
         with _patient_lock_wait.get()() if timeout is None else nullcontext():
             held = lock_fd(fd, wait=True, timeout=timeout)
@@ -199,11 +207,18 @@ def record_install_use(project_root: Path) -> Path:
     path = install_metadata_path(root)
     from pm.filesystem import durable_write_bytes
 
-    durable_write_bytes(
-        path,
-        (json.dumps({"schema": INSTALL_METADATA_SCHEMA, "project_root": str(root)},
-                    sort_keys=True) + "\n").encode("utf-8"),
-    )
+    try:
+        durable_write_bytes(
+            path,
+            (json.dumps({"schema": INSTALL_METADATA_SCHEMA, "project_root": str(root)},
+                        sort_keys=True) + "\n").encode("utf-8"),
+        )
+    except OSError as exc:
+        # Best-effort: a sandbox may keep install state read-only; activation must not fail on it.
+        if not isinstance(exc, PermissionError) and exc.errno != errno.EROFS:
+            raise
+        import logging
+        logging.getLogger(__name__).debug("install metadata not recorded (%s): %s", path, exc)
     return path
 
 
@@ -588,7 +603,7 @@ def activate_dependencies(project_root: Path) -> None:
             environment = committed_venv(project_root)
             if environment is None:
                 return _require_own_dependencies(project_root)
-            _release = lease_generation(environment)
+            _release = lease_generation(environment, install_locked=True)
             selected = site_packages(environment)
             if not selected.is_dir() and not runtime_facts_path(project_root).is_file():
                 return

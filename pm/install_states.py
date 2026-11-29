@@ -101,7 +101,7 @@ def orphan_install_states(installs: Path) -> list[Path]:
 
 @contextlib.contextmanager
 def _install_fence(state: Path):
-    """Hold the stable, recovery, and legacy install locks without waiting."""
+    """Hold both fork install locks and the legacy lock without waiting."""
     from pm.environments import install_recovery_lock_path, install_state_lock
     from pm.filesystem import lock_path
 
@@ -122,16 +122,20 @@ def _install_fence(state: Path):
 
 @contextlib.contextmanager
 def _install_lock(state: Path):
-    """Hold the legacy per-state lock without waiting, alongside stable locks."""
-    from hermes_cli.runtime_state import install_lock_paths
-    from pm.filesystem import moved_lock
+    """Hold the legacy per-state lock without waiting, alongside the stable fork locks."""
+    from pm.filesystem import lock_path
 
-    with contextlib.ExitStack() as stack:
-        try:
-            held = stack.enter_context(moved_lock(*install_lock_paths(state), timeout=0))
-        except OSError:
-            held = False
-        yield held
+    try:
+        fd = lock_path(state / ".install.lock", timeout=0)
+    except OSError:
+        fd = None
+    if fd is None:
+        yield False
+        return
+    try:
+        yield True
+    finally:
+        os.close(fd)
 
 
 def _leased(state: Path) -> bool:

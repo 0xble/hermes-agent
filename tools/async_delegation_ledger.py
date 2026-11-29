@@ -275,7 +275,7 @@ def _prune_durable_records() -> None:
     require_ledger_owner()
     # The row a waiting child reports on is neither deleted nor counted against a cap: a silent unit is
     # 'delivered', the first kind the caps delete, and its one give-up failure is routed through that row.
-    from tools.delegate_tool_auto_resume import KEEP_WAITING_UNITS_SQL as keep
+    from persistence.sqlite.authority.subagents import KEEP_WAITING_UNITS_SQL as keep
     cutoff = time.time() - _DURABLE_RETENTION_SECONDS
     from tools.delegation_resume import classify_armed
     classify_armed()

@@ -210,19 +210,24 @@ def worker_history(holder, conn, sid, payload):
         rows = _with_removed_identities(view, rows, ids)
     if payload['include_compacted']:
         rows = _dedupe_display_generations(holder, rows, drop_removed=display)
+    elif payload['repair_alternation'] and not payload['include_inactive'] and not payload['include_ancestors']:
+        # The owner's live-replay rule: an already-corrupt session names each message_uid once.
+        from ..conversation._store.identity import _newest_message_uid_rows
+        rows = _newest_message_uid_rows(rows)
     return {'messages': _rows_to_conversation(holder, rows, session_id=target,
         include_ancestors=payload['include_ancestors'], repair_alternation=payload['repair_alternation'],
-        include_row_ids=payload['include_row_ids'])}
+        include_row_ids=payload['include_row_ids'],
+        include_summary_markers=payload['repair_alternation'])}
 
 
-def archive_on_connection(holder, conn, session_id: str, compacted_messages: list[dict[str, Any]], model_config_patch: Optional[dict[str, Any]]=None, watermark: Optional[int]=None, lock_holder: Optional[str]=None, tail_count: int=0, carried_messages: Optional[list[dict[str, Any]]]=None, covered_ids: Optional[list[int]]=None, unresolved_held: Optional[list[dict[str, Any]]]=None, held_for_cas: Optional[list[dict[str, Any]]]=None):
+def archive_on_connection(holder, conn, session_id: str, compacted_messages: list[dict[str, Any]], model_config_patch: Optional[dict[str, Any]]=None, watermark: Optional[int]=None, lock_holder: Optional[str]=None, tail_count: int=0, carried_messages: Optional[list[dict[str, Any]]]=None, covered_ids: Optional[list[int]]=None, unresolved_held: Optional[list[dict[str, Any]]]=None, held_messages: Optional[list[dict[str, Any]]]=None, held_for_cas: Optional[list[dict[str, Any]]]=None):
     # The owner's in-place compaction body, on this receipt's connection: one implementation, so
     # main's coverage/merge/timestamp/display-order fixes reach worker and mutation verbs too.
     from ..conversation._store.messages import _archive_and_compact_on_conn
     return _archive_and_compact_on_conn(holder, conn, session_id, compacted_messages,
         model_config_patch=model_config_patch, watermark=watermark, lock_holder=lock_holder,
         tail_count=tail_count, carried_messages=carried_messages, covered_ids=covered_ids,
-        unresolved_held=unresolved_held, held_for_cas=held_for_cas)
+        unresolved_held=unresolved_held, held_messages=held_messages, held_for_cas=held_for_cas)
 
 
 def publish_on_connection(holder, conn, *, parent_session_id: str, child_session_id: str, source: str, messages: list[dict[str, Any]], model: str | None=None, model_config: dict[str, Any] | None=None, system_prompt: str | None=None, cwd: str | None=None, profile_name: str | None=None, compression_lock_holder: str | None=None, require_compression_lease: bool=True, require_lease_refresh: bool=False, lease_ttl_seconds: float=300.0, watermark: Optional[int]=None, watermark_ceiling: Optional[int]=None):
@@ -294,9 +299,14 @@ def worker_archive(holder, conn, sid, payload):
         raise AuthorityRefusal('invalid_params')
     if type(payload['tail_count']) is not int or payload['tail_count'] < 0:
         raise AuthorityRefusal('invalid_params')
-    value = archive_on_connection(holder, conn, sid, payload['messages'], model_config_patch=patch,
-        watermark=payload['watermark'], lock_holder=payload['lock_holder'], tail_count=payload['tail_count'],
-        carried_messages=carried, covered_ids=covered, unresolved_held=unresolved, held_for_cas=cas)
+    from agent.context_compressor import StaleHeldHistory
+    try:
+        value = archive_on_connection(holder, conn, sid, payload['messages'], model_config_patch=patch,
+            watermark=payload['watermark'], lock_holder=payload['lock_holder'], tail_count=payload['tail_count'],
+            carried_messages=carried, covered_ids=covered, unresolved_held=unresolved,
+            held_messages=held, held_for_cas=cas)
+    except StaleHeldHistory as exc:
+        return {'stale_held_history': str(exc)}
     return {'value': value, 'annotations': row_annotations(payload['messages'])}
 
 

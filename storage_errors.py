@@ -136,6 +136,8 @@ def is_fts_scoped_corruption_error(exc_or_str) -> bool:
 
 
 _PERSISTENCE_CAUSE_BY_PHRASE = (
+    # A worker that outlived its owner's restart window (RPC-wrapped strings keep the marker).
+    (("owner_restart", "owner_unavailable", "incomplete_control_response"), "owner_restart"),
     (("turn lease",), "turn_lease"),
     (("closed by compression",), "compression_closed"),
     (("being compressed", "compression lease"), "compression"),
@@ -158,7 +160,8 @@ def classify_persistence_error(exc_or_str) -> str:
     corruption to the FTS index (the transcript store is not damaged); "replaced" =
     main-file replacement; "deleted_wal" = a retired sidecar generation requiring
     capture inspection; "session_row_missing" = the session row was deleted under a
-    live agent (FK rejection; the flush recreates it).
+    live agent (FK rejection; the flush recreates it); "owner_restart" = gateway owner
+    unavailable during worker persistence (pending journal retained).
 
     A contract error that declares its cause answers with it; any other error or string is
     classified by result code, then by phrase. Corruption comes BEFORE the lock/disk buckets

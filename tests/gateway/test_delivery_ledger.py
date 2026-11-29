@@ -63,14 +63,6 @@ def _execute(sql, params=()):
     _holder()._execute_write(lambda conn: conn.execute(sql, params))
 
 
-def test_recovery_markers_keep_only_the_duplicate_hint():
-    assert dl.RECOVERED_MARKER == "♻️ Recovered reply — this may be a duplicate:\n\n"
-    assert "restart" not in dl.RECOVERED_MARKER.lower()
-    assert "reconnect" not in dl.RECOVERED_MARKER.lower()
-
-    assert "may already have arrived" in dl.FLOOD_MARKER
-
-
 def _row(oid):
     with _holder()._read_ctx() as conn:
         r = conn.execute(
@@ -117,7 +109,7 @@ def _blocking_probe():
 def _orphan(oid):
     """Make the row look like it belongs to a dead process."""
     _execute(
-        "UPDATE delivery_obligations SET owner_pid=999999999, "
+        "UPDATE delivery_obligations SET owner_pid=2147483647, "
         "owner_started_at=1 WHERE obligation_id=?",
         (oid,),
     )

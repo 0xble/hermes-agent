@@ -344,23 +344,23 @@ class GatewayNotificationOwnershipMixin:
                 "offered again" if requeued else "not offered again (result remains queryable)",
             )
 
-    async def _settle_ended_compression_tip(self, session_db: Any, parent_session_id: str) -> str:
+    async def _settle_ended_compression_tip(self, store_aio: Any, parent_session_id: str) -> str:
         """Terminal-report verdict for a compression lineage whose tip has itself ENDED.
 
         Injection cannot follow an ended tip, so delivery pre-flight keeps it ``"retry"``. A terminal
         report instead settles by the tip's own end reason, like an uncompressed parent."""
         from gateway.run import _USER_BOUNDARY_END_REASONS
         try:
-            tip_session_id = await session_db.get_compression_tip(parent_session_id)
+            tip_session_id = await store_aio.lineage.tip(parent_session_id)
             if not tip_session_id or tip_session_id == parent_session_id:
                 return "retry"
-            tip = await session_db.get_session(tip_session_id)
+            tip = await store_aio.sessions.get(tip_session_id)
         except Exception:
             logger.debug("Async-completion ended-tip lookup failed for %s", parent_session_id, exc_info=True)
             return "retry"
-        if tip is None or not tip.get("ended_at"):
+        if tip is None or not tip.ended_at:
             return "retry"
-        tip_end_reason = str(tip.get("end_reason") or "")
+        tip_end_reason = str(tip.end_reason or "")
         if tip_end_reason == "compression":
             # A compression-ended tip means the next continuation is not visible yet.
             return "retry"
@@ -388,8 +388,8 @@ class GatewayNotificationOwnershipMixin:
         (a delegate child's pin resolved through ``model_config._delegate_from``) and the session delivery
         reaches (the owner, or its compression tip)."""
         from gateway.run import _USER_BOUNDARY_END_REASONS
-        session_db = await asyncio.to_thread(lambda: getattr(self, "_session_db", None))
-        if session_db is None:
+        store = await asyncio.to_thread(lambda: getattr(self, "persistence", None))
+        if store is None:
             return "retry", "", ""
         entry = None
         if session_key:
@@ -405,21 +405,21 @@ class GatewayNotificationOwnershipMixin:
         )
         target_session_id = parent_session_id
         # A local conversation a viewer closed keeps its own work as a note on its closed tip (#134889 LC-7).
-        closed_tip = await self._closed_local_target(session_db, entry, parent_session_id, parent)
+        closed_tip = await self._closed_local_target(store.aio, entry, parent_session_id, parent)
         if closed_tip:
             verdict, target_session_id = "deliver", closed_tip
-        elif verdict == "deliver" and parent is not None and parent.get("ended_at"):
-            end_reason = str(parent.get("end_reason") or "")
+        elif verdict == "deliver" and parent is not None and parent.ended_at:
+            end_reason = str(parent.end_reason or "")
             if end_reason != "compression":
                 # Only a USER-closed session (/new, user_exit, session_switch) is unreachable; idle/timeout
                 # ends stay routable and the resolver retargets. Boundary set shared with the resolver.
                 verdict = "terminal" if end_reason in _USER_BOUNDARY_END_REASONS else "deliver"
             else:
                 verdict, target_session_id = await self._resolve_compression_lineage_target(
-                    session_db, entry, parent_session_id,
+                    store.aio, entry, parent_session_id,
                 )
                 if verdict == "retry" and settle_ended_tip:
-                    verdict = await self._settle_ended_compression_tip(session_db, parent_session_id)
+                    verdict = await self._settle_ended_compression_tip(store.aio, parent_session_id)
         if verdict != "deliver":
             return verdict, "", ""
         return verdict, parent_session_id, target_session_id or parent_session_id

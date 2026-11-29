@@ -969,7 +969,7 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
                 if entry is None or not getattr(entry, "resume_pending", False) or not getattr(entry, "resume_human", True):
                     return 0
                 marker = await self.async_session_store.get_resume_pending_marker(session_key)
-                async def _release_note_claim():
+                async def _release_claim():
                     await self.async_session_store.release_restart_note_claim(
                         session_key, expected_marker=marker,
                     )

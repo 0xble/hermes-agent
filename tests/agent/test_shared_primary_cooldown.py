@@ -228,6 +228,10 @@ def _agent_with_chain(chain):
         )
     agent.client = MagicMock()
     agent._pending_fallback_notice = None
+    # A switch notice is shown at the switch, on its own ``fallback`` status kind.
+    agent._shown_fallback_notices = []
+    agent.status_callback = lambda kind, message: (
+        agent._shown_fallback_notices.append(str(message)) if kind == "fallback" else None)
     return agent
 
 
@@ -257,7 +261,13 @@ def _activate(agent, reason=FailoverReason.rate_limit, reset_at=None):
 
 
 def _pending(agent):
-    return list(getattr(agent, "_pending_fallback_notice", None) or [])
+    """The switch notices shown since the last ``_clear``; nothing is held for the turn's end."""
+    assert not getattr(agent, "_pending_fallback_notice", None)
+    return list(agent._shown_fallback_notices)
+
+
+def _clear(agent):
+    agent._shown_fallback_notices.clear()
 
 
 @pytest.mark.parametrize("failure", ["raises", "returns_none"])
@@ -280,7 +290,7 @@ def test_switch_to_a_different_fallback_under_rate_limit_still_notifies():
     _activate(agent, reset_at=time.time() + 7200)
     first = _pending(agent)
     assert len(first) == 1 and "rate-limited until" in first[0] and "fallback-one" in first[0]
-    agent._pending_fallback_notice = None
+    _clear(agent)
     _activate(agent)  # fallback-one is now rate-limited too: move to fallback-two
     second = _pending(agent)
     assert len(second) == 1, second

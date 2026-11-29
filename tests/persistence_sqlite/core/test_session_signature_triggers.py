@@ -4,7 +4,10 @@ import sqlite3
 
 import pytest
 
-from hermes_state import SessionDB
+from persistence.sqlite._holder import StoreHolder
+from persistence.sqlite._schema import _execute_ddl_skipping_settled_triggers
+from persistence.sqlite.conversation._store.messages import append_message
+from persistence.sqlite.conversation._store.sessions import create_session
 from hermes_state_session_signature import (
     SESSION_SIGNATURE_FIELDS, SESSION_SIGNATURE_TABLE_SQL, SESSION_SIGNATURE_TRIGGER_SQL,
 )
@@ -22,8 +25,8 @@ def test_projection_journals_only_changed_signature_fields(tmp_path, legacy_coll
             conn.executescript(SESSION_SIGNATURE_TABLE_SQL + SESSION_SIGNATURE_TRIGGER_SQL)
             conn.execute("INSERT INTO sessions(id) VALUES ('s')")
     else:
-        with SessionDB(path) as db:
-            db.create_session("s", source="cli")
+        with StoreHolder(path) as db:
+            create_session(db, "s", "cli")
     with sqlite3.connect(path) as conn:
         conn.execute("DELETE FROM session_projection_changes")
         for sql in (
@@ -67,13 +70,13 @@ def test_projection_journals_only_changed_signature_fields(tmp_path, legacy_coll
 
 def test_settle_replaces_broad_projection_trigger_and_then_stays_read_only(tmp_path):
     path = tmp_path / "state.db"
-    with SessionDB(path) as db:
-        db.create_session("s", source="cli")
+    with StoreHolder(path) as db:
+        create_session(db, "s", "cli")
     with sqlite3.connect(path) as conn:
         conn.execute("DROP TRIGGER sessions_projection_update")
         conn.execute("CREATE TRIGGER sessions_projection_update AFTER UPDATE ON sessions BEGIN "
                      "INSERT INTO session_projection_changes(session_rowid) VALUES (new.rowid); END")
-    with SessionDB(path):
+    with StoreHolder(path):
         pass
     with sqlite3.connect(path) as conn:
         before = conn.execute("SELECT MAX(sequence) FROM session_projection_changes").fetchone()[0]
@@ -83,20 +86,20 @@ def test_settle_replaces_broad_projection_trigger_and_then_stays_read_only(tmp_p
         schema = conn.execute("PRAGMA schema_version").fetchone()[0]
         conn.execute("BEGIN IMMEDIATE")
         with sqlite3.connect(path, timeout=0.05) as reader:
-            SessionDB._execute_ddl_skipping_settled_triggers(reader.cursor(), SESSION_SIGNATURE_TRIGGER_SQL)
+            _execute_ddl_skipping_settled_triggers(reader.cursor(), SESSION_SIGNATURE_TRIGGER_SQL)
         assert conn.execute("PRAGMA schema_version").fetchone()[0] == schema
 
 
 @pytest.mark.parametrize("opener", ["startup", "reconcile"])
 @pytest.mark.parametrize("stale_trigger", [False, True])
 def test_reconcile_restores_projection_trigger_after_adding_columns(tmp_path, opener, stale_trigger):
-    from hermes_state_schema import apply_declared_schema, reconcile_state_schema
+    from persistence.sqlite._schema import apply_declared_schema, reconcile_state_schema
 
     path = tmp_path / "state.db"
     missing = ("archived", "pinned", "last_read_at")
-    with SessionDB(path) as db:
-        db.create_session("kept", source="cli")
-        db.append_message("kept", role="user", content="history survives")
+    with StoreHolder(path) as db:
+        create_session(db, "kept", "cli")
+        append_message(db, "kept", role="user", content="history survives")
     with sqlite3.connect(path) as conn:
         conn.execute("DROP TRIGGER sessions_projection_update")
         for field in missing:
@@ -111,15 +114,15 @@ def test_reconcile_restores_projection_trigger_after_adding_columns(tmp_path, op
             conn.commit()
         if opener == "reconcile":
             conn.execute("BEGIN")
-            apply_declared_schema(conn.cursor())
+            apply_declared_schema(conn.cursor(), tmp_path)
             conn.rollback()
             assert not set(missing) & {row[1] for row in conn.execute("PRAGMA table_xinfo(sessions)")}
             if stale_trigger:
                 with pytest.raises(sqlite3.OperationalError, match="no such column: old.archived"):
                     conn.execute("UPDATE sessions SET title = 'still blocked'")
-            reconcile_state_schema(conn)
+            reconcile_state_schema(conn, tmp_path)
     if opener == "startup":
-        with SessionDB(path):
+        with StoreHolder(path):
             pass
     with sqlite3.connect(path) as conn:
         assert set(missing) <= {row[1] for row in conn.execute("PRAGMA table_xinfo(sessions)")}

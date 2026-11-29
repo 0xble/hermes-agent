@@ -244,7 +244,8 @@ def _export_dump_excluding_session_vars(
         # environment the next command needs, so they stay out of the snapshot.
         "builtin export -n SHELLOPTS BASHOPTS 2>/dev/null; "
         f"{handoff}export -p; ) || true; }} "
-        # ``>|``: the target is mktemp's existing file, which ``set -C`` would refuse with ``>``.
+        # ``>|`` truncates the mktemp file even when the session has ``noclobber`` (``set -C``) on:
+        # mktemp pre-creates it, so a plain ``>`` fails and the snapshot never persists exports.
         f">| {tmp_path}")
 
 
@@ -252,7 +253,13 @@ def _shell_state_dump(tmp_path: str, excluded_names: Iterable[str] = (), *, secr
                       secret_names: Iterable[str] = (), secret_gen: str = "") -> str:
     """Shell snippet writing the whole replayable shell state to *tmp_path*: exports (via
     ``_export_dump_excluding_session_vars``), then functions and aliases. Both snapshot writers
-    (the bootstrap and the per-command re-dump) MUST use this one snippet."""
+    (the bootstrap and the per-command re-dump) MUST use this one snippet: the re-dump replaces the
+    snapshot, so a writer that dumps only exports silently deletes every function and alias after
+    the first command. Functions are filtered by NAME via ``declare -F`` (a line-based
+    ``declare -f | grep -v`` strips the header and leaves an orphaned body that breaks every sourced
+    command); the non-empty guard matters because bare ``declare -f`` dumps ALL functions. The
+    trailing ``shopt``/``set`` lines make aliases expand under ``bash -c`` and keep a profile's
+    ``set -eu`` from killing later commands. Succeeds only if every write to *tmp_path* did."""
     dump = _export_dump_excluding_session_vars(
         tmp_path, excluded_names, secret_fd=secret_fd, secret_names=secret_names, secret_gen=secret_gen)
     return (
@@ -272,11 +279,10 @@ def _snapshot_bootstrap_script(
     """Login-shell bootstrap that captures env/functions/aliases into the snapshot. Atomic publish:
     assemble in a ``mktemp`` file, then ``mv`` over the final path so a concurrent ``source`` never
     reads a half-written snapshot (``$$`` is the parent PID in ``&``-launched subshells and macOS
-    bash 3.2 lacks ``$BASHPID``, so only ``mktemp`` is portable). Functions are filtered by NAME via
-    ``declare -F`` (a line-based ``declare -f | grep -v`` strips the header and leaves an orphaned
-    body that breaks every sourced command); the non-empty guard matters because bare ``declare -f``
-    dumps ALL functions. The trailing ``cd`` restores the configured cwd after profile scripts (e.g.
-    ``cd ~``) so ``pwd -P`` reports terminal.cwd, not the profile's directory."""
+    bash 3.2 lacks ``$BASHPID``, so only ``mktemp`` is portable). The state written is
+    ``_shell_state_dump``, shared with the per-command re-dump. The trailing ``cd`` restores the
+    configured cwd after profile scripts (e.g. ``cd ~``) so ``pwd -P`` reports terminal.cwd, not
+    the profile's directory."""
     return (
         "umask 077\n"
         f"__hermes_snap_tmp=$(mktemp {snap_tmp_template}) || exit 1\n"
@@ -317,13 +323,17 @@ def _wrap_command_script(
     ``source`` stdout goes to /dev/null because macOS bash 3.2 / some Homebrew builds echo
     ``declare -x`` lines when sourcing. AI_AGENT/HERMES_AGENT advertise the harness to remote
     backends (whose env is not inherited); ``${VAR:-default}`` never clobbers an outer harness.
-    GIT_PAGER/PAGER=cat stop pager-happy tools hanging a PTY-backed command. The env re-dump
-    uses the same mktemp+mv atomic publish as the bootstrap and chains ``mv`` on the dump
-    succeeding so a failed dump never replaces a good snapshot. ``umask 077`` is applied after
+    GIT_PAGER/PAGER=cat stop pager-happy tools hanging a PTY-backed command. The state re-dump
+    writes the same ``_shell_state_dump`` as the bootstrap (exports, functions, aliases), uses the
+    same mktemp+mv atomic publish, and chains ``mv`` on the dump succeeding so a failed dump never
+    replaces a good snapshot. ``umask 077`` is applied after
     the user's command so snapshot files (which may carry secrets) are private without
     changing the command's umask. *seed_snaps* (quoted paths) are read, first existing wins,
     while *quoted_snap* does not exist yet: a delegated child's own snapshot starts as a copy of
-    its parent's shell state and its re-dump never writes the parent's file. *secret_fd* is
+    its parent's shell state and its re-dump never writes the parent's file. ``relay_parent_address``
+    (a delegated child's parent) is exported after the snapshot is sourced, so every backend's
+    command sees it, including remote ones whose process env is not inherited; the re-dump unsets
+    it, so it never persists. *secret_fd* is
     closed for the user's command, so nothing it starts (``server &``) holds the channel open.
     With *secret_src* the backend already opened the snapshot to source (its own, else the first
     ancestor's) and the script reads that open file, never a newer one published meanwhile.

@@ -74,8 +74,8 @@ def turn_origin() -> str | None:
     ``ctx.turn_origin()`` asks the gateway instead."""
     if _in_delegated_child() or fork_origin():
         return None
-    from gateway.session_context import bound_turn_origin
-    return bound_turn_origin()
+    from gateway.session_context import bound_producer_origin
+    return bound_producer_origin()
 
 
 def session_viewers() -> list[dict]:

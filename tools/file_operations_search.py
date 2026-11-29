@@ -670,11 +670,18 @@ class SearchMixin:
     def _run_rg_native(self, argv: list[str], fetch_limit: int, timeout: int,
                        merge_stderr: bool = False, row_mark: str = "",
                        capture_stderr: bool = False, cwd: Optional[str] = None) -> ExecuteResult:
-        """Run ``argv`` natively and stop reading after ``fetch_limit`` lines.
-
-        ``merge_stderr`` prepends diagnostics to stdout for content parsing;
-        ``capture_stderr`` keeps a bounded separate stream for filename searches.
-        """
+        """Run ``argv`` (shell-quoted rg words) natively and stop reading after
+        ``fetch_limit`` lines — the ``| head -n`` of the shell pipeline without the
+        two bash spawns. ``shlex.split`` undoes the escaping the builders apply for
+        the shell path, so both transports see identical arguments. Exit code and
+        stdout follow the shell contract (rg 0/1/2; 124 on timeout with partial
+        output; 130 on interrupt), so ``_parse_search_output`` is shared. Once the
+        bound is reached rg is killed like ``head`` closing the pipe would.
+        ``merge_stderr`` keeps diagnostics on a separately drained pipe and
+        prepends them to stdout for content search, so diagnostics never consume
+        the result-line budget. ``capture_stderr`` instead returns a bounded
+        separate stream for filename searches. ``row_mark`` prefixes every stdout
+        row (files_only). Probes discard stderr."""
         from tools.environments.local import _kill_process_group_posix, _make_run_env
         env = getattr(self, "env")
         cwd = cwd or getattr(env, "cwd", None) or getattr(self, "cwd")
@@ -684,12 +691,14 @@ class SearchMixin:
                 args, cwd=cwd, env=_make_run_env(env.env), stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE if merge_stderr or capture_stderr else subprocess.DEVNULL,
-                # detached-spawn: awaited rg under a deadline; group killed on timeout or interrupt
+                # detached-spawn: ok — awaited rg under a deadline; group killed on timeout or interrupt
                 start_new_session=True)
         except OSError as exc:
             diagnostic = f"rg: {exc}"[:4096]
             return ExecuteResult(stdout="" if capture_stderr else diagnostic,
                                  stderr=diagnostic if capture_stderr else "", exit_code=2)
+        # Record the process group as its leader's pid: start_new_session makes this true,
+        # and a getpgid read-back can race with a short-lived rg child.
         from gateway.status import get_process_start_time
         proc._hermes_pgid = proc.pid
         proc._hermes_pgid_start = get_process_start_time(proc.pid)
@@ -755,9 +764,11 @@ class SearchMixin:
                         merge_stderr: bool = False, native_ok: bool = True,
                         shell_prefix: str = "", row_mark: str = "", capture_stderr: bool = False,
                         native_cwd: Optional[str] = None) -> ExecuteResult:
-        """Run an rg command and keep the first ``fetch_limit`` lines: natively on
-        a local POSIX host, else through the backend shell. ``native_cwd`` scopes
-        either transport without changing the enclosing environment wrapper's cwd."""
+        """Run an rg command (shell-quoted words) and keep the first ``fetch_limit``
+        lines: natively on a local POSIX host, else through the backend shell as
+        ``<prefix><words> | head -n N``. ``native_ok=False`` keeps shell-only
+        forms; ``native_cwd`` scopes either transport without changing the
+        enclosing environment wrapper's observed working directory."""
         if native_ok and self._native_read_enabled():
             return self._run_rg_native(words, fetch_limit, timeout, merge_stderr=merge_stderr,
                                        row_mark=row_mark, capture_stderr=capture_stderr, cwd=native_cwd)
@@ -777,6 +788,9 @@ class SearchMixin:
                                   timeout: int, shell_prefix: str) -> ExecuteResult:
         """Separate bounded diagnostics without remote temp files or mixed paths."""
         marker = f"__HERMES_RG_STDERR_{uuid.uuid4().hex}__"
+        # fd 3 carries only the head-bounded paths. Command substitution captures
+        # stderr through a capped, fully drained pipe. pipefail preserves rg's
+        # status through both pipelines, including the benign full-page SIGPIPE.
         command = (
             f"{shell_prefix}{{ diagnostic=$( {{ {' '.join(words)} | head -n {fetch_limit}; }} "
             "2>&1 1>&3 | { head -c 4096; cat >/dev/null; }); status=$?; "

@@ -154,11 +154,54 @@ class SessionTitlesConfigMixin:
         scope = self._backend.scope
         return bool(self._write_title(scope, session_id, title, TitleSource.USER))
 
-    def set_auto_title(self, session_id: SessionId, title: str, *, source: TitleSource) -> bool:
+    def set_title_in_lineage(self, session_id: SessionId, title: str) -> str:
+        from persistence.conversation.sessions import MAX_TITLE_LENGTH
+        clean = sanitize_title(title)
+        if not clean:
+            raise ValueError("title cannot be empty")
+        candidate = clean
+        for _attempt in range(50):
+            try:
+                if not self.set_title(session_id, candidate) and self.get_title(session_id) != candidate:
+                    raise ValueError(f"session not found: {session_id}")
+                return candidate
+            except TitleConflict:
+                pass
+            match = _NUMBERED_TITLE_RE.match(candidate)
+            base = match.group(1) if match else candidate
+            n = int(match.group(2)) + 1 if match else 2
+            held = [row["title"] for sid, row in self._table(self._backend.scope).items()
+                    if sid != session_id and row["title"] is not None
+                    and (row["title"] == base or row["title"].startswith(base + " #"))]
+            n = max([n, *[int(m.group(2)) + 1 for m in map(_NUMBERED_TITLE_RE.match, held) if m]])
+            suffix = f" #{n}"
+            alias_base = base[:MAX_TITLE_LENGTH - len(suffix)].rstrip()
+            if not alias_base:
+                raise ValueError("title is too long to reserve a unique lineage alias")
+            candidate = f"{alias_base}{suffix}"
+        raise ValueError(f"could not reserve a unique lineage alias for {clean!r}")
+
+    def set_auto_title(self, session_id: SessionId, title: str, *, source: TitleSource,
+                       reject_collision: bool = False) -> bool:
         scope = self._backend.scope
         if source is TitleSource.USER:
             raise ValueError(f"invalid automatic title source: {source.value!r}")
+        if reject_collision and title and self.auto_title_collides(title, excluding=session_id):
+            return False
         return bool(self._write_title(scope, session_id, title, source))
+
+    def auto_title_collides(self, title: str, *, excluding: Optional[SessionId] = None) -> bool:
+        if not title:
+            return False
+        folded = title.lower()
+        return any(sid != excluding and row["title"] is not None and row["title"].lower() == folded
+                   for sid, row in self._table(self._backend.scope).items())
+
+    def recent_titles(self, *, excluding: Optional[SessionId] = None, limit: int = 20) -> tuple[str, ...]:
+        rows = [row for sid, row in self._table(self._backend.scope).items()
+                if sid != excluding and row["title"] and row["title"].strip()]
+        rows.sort(key=lambda row: row["started_at"], reverse=True)
+        return tuple(row["title"] for row in rows[:max(1, min(100, int(limit)))])
 
     def set_title_source(self, session_id: SessionId, source: TitleSource) -> bool:
         scope = self._backend.scope

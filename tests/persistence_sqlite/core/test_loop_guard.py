@@ -66,15 +66,15 @@ def test_production_logs_once_per_call_site_and_still_locks(monkeypatch, caplog)
 
 
 def test_session_db_open_and_write_on_the_loop_thread_raise(tmp_path):
-    from hermes_state import SessionDB
+    from persistence.sqlite._holder import StoreHolder as SessionDB
 
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = SessionDB(tmp_path / "state.db")
     try:
         async def on_loop():
             hermes_loop_guard.set_loop_thread(threading.get_ident())
             try:
                 with pytest.raises(LoopThreadBlockingError, match="SessionDB open"):
-                    SessionDB(db_path=tmp_path / "state.db")
+                    SessionDB(tmp_path / "state.db")
                 with pytest.raises(LoopThreadBlockingError, match="SessionDB writer lock"):
                     db.set_meta("probe", "1")
                 await asyncio.to_thread(db.set_meta, "probe", "2")  # the supported route

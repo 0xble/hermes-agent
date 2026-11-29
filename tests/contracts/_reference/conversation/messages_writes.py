@@ -332,6 +332,69 @@ class MessageWritesMixin(MessageBase):
         newest = next((row for row in reversed(transcript.active()) if row.message.role == "user"), None) if transcript else None
         return newest is not None and self._stamp_api_content(scope, session_id, newest, content, api_content)
 
+    def has_user_message_content(self, session_id: SessionId, content: str, *, min_timestamp: float | None = None) -> bool:
+        transcript = self._transcript(self._backend.scope, session_id)
+        return transcript is not None and any(
+            row.message.role == "user" and row.message.content == content
+            and (min_timestamp is None or (row.message.timestamp or 0) >= min_timestamp)
+            for row in transcript.rows)
+
+    def record_outbound_platform_message(self, session_id: SessionId, platform_message_id: str, content: str,
+                                         message_uid: str | None = None) -> bool:
+        scope = self._backend.scope
+        transcript = self._transcript(scope, session_id)
+        if not message_uid or transcript is None:
+            return False
+        rows = [row for row in transcript.rows if row.visibility is RowVisibility.ACTIVE
+                and row.message.role == "assistant" and row.message.message_uid == str(message_uid)]
+        if not rows:
+            return False
+        row = max(rows, key=lambda item: item.id)
+        if row.message.platform_message_id is None:
+            row.message = replace(row.message, platform_message_id=str(platform_message_id))
+            self._bump_transcript_revision(scope, session_id)
+        return True
+
+    def _latest_user_metadata_row(self, session_ids, display_kind, key, values, session_key=None):
+        scope = self._backend.scope
+        ids = {str(sid) for sid in session_ids}
+        if session_key is not None:
+            ids |= {sid for sid, record in self._ns(scope).get("sessions", {}).items()
+                    if getattr(record, "session_key", None) == session_key}
+        rows = [row for sid in ids if (transcript := self._transcript(scope, SessionId(sid))) is not None
+                for row in transcript.rows
+                if row.message.role == "user" and row.message.display_kind == display_kind
+                and isinstance(row.message.display_metadata, dict)
+                and str(row.message.display_metadata.get(key)) in {str(v) for v in values}]
+        return max(rows, key=lambda row: row.id) if rows else None
+
+    def latest_user_display_metadata(self, session_ids, *, display_kind, key, values, session_key=None):
+        row = self._latest_user_metadata_row(session_ids, display_kind, key, values, session_key)
+        return dict(row.message.display_metadata) if row is not None else None
+
+    def merge_latest_user_display_metadata(self, session_ids, *, display_kind, key, values, updates):
+        row = self._latest_user_metadata_row(session_ids, display_kind, key, values)
+        if row is None:
+            return False
+        row.message = replace(row.message, display_metadata={**row.message.display_metadata, **updates})
+        return True
+
+    def set_failed_turn_boundary_content(self, session_id: SessionId, row_id: int, content: str) -> int:
+        from agent.turn_failure_copy import FAILED_TURN_DISPLAY_KIND
+        scope = self._backend.scope
+        transcript = self._transcript(scope, session_id)
+        if (transcript is None or isinstance(row_id, bool) or not isinstance(row_id, int) or row_id <= 0
+                or not isinstance(content, str) or not content.strip()):
+            return 0
+        active = [row for row in transcript.rows if row.visibility is RowVisibility.ACTIVE]
+        target = next((row for row in active if row.id == row_id), None)
+        if (target is None or target.message.role != "assistant" or target.message.display_kind != FAILED_TURN_DISPLAY_KIND
+                or any(row.id > row_id and row.message.role not in ("session_meta", "system") for row in active)):
+            return 0
+        target.message = replace(target.message, content=content)
+        self._bump_transcript_revision(scope, session_id)
+        return 1
+
     def set_message_api_content(self, session_id: SessionId, message_id: MessageId, content: JsonValue, api_content: str) -> bool:
         scope = self._backend.scope
         row = self._active_row(scope, session_id, message_id, "user")

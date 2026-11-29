@@ -1404,7 +1404,7 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin):
             # /new retires it in the reset handler, never here.
             try:
                 tip = await self._run_in_executor_with_context(
-                    lambda: self.session_store._db_for_key(session_key).get_compression_tip(sid)
+                    lambda: self.session_store._persistence_for_key(session_key).lineage.tip(sid)
                 )
             except Exception:
                 logger.debug("loop wakeup: compression lineage lookup failed", exc_info=True)

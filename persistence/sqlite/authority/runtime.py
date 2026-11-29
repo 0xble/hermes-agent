@@ -80,9 +80,9 @@ class SQLiteSessionRuntimeRepository:
 
     # Writes
 
-    def begin_epoch(self, *, instance_id: str) -> int:
+    def begin_epoch(self, *, instance_id: str, successor: bool = False) -> int:
         with refused():
-            return _runtime_ends.begin_runtime_epoch(self._store.holder(), instance_id=instance_id)
+            return _runtime_ends.begin_runtime_epoch(self._store.holder(), instance_id=instance_id, successor=successor)
 
     def prepare_mutation(self, epoch: int, *, principal_id: str, session_id: str, request_id: str, expected_revision: int,
                          command: MutationCommand, expected_generation: int | None = None,
@@ -163,6 +163,10 @@ class SQLiteSessionRuntimeRepository:
     def current_epoch(self) -> int | None:
         with refused():
             return _runtime_ends.current_epoch(self._store.holder())
+
+    def epoch_holder(self) -> tuple[int, str] | None:
+        with refused():
+            return _runtime_ends.epoch_holder(self._store.holder())
 
     def has_mutation_receipt(self, principal_id: str, session_id: str, request_id: str) -> bool:
         with refused():

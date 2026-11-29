@@ -8,6 +8,7 @@ them over the ids ``prune_sessions`` and ``prune_empty_ghost_sessions`` return."
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
 import time
 from dataclasses import asdict
@@ -32,6 +33,9 @@ from ._portability import SessionPortability
 from ._retirement import prune_retired_tombstones
 
 __all__ = ["SQLiteSessionMaintenance"]
+
+# caplog tests pin the "hermes_state" logger name.
+logger = logging.getLogger("hermes_state")
 
 # The prune and archive selection SQL.
 _LAST_ACTIVE_SQL = _sql_session_last_active("s")
@@ -227,6 +231,18 @@ _SERVED_TREE_SQL = (
     "AND (json_valid(m.value)=0 OR COALESCE(json_extract(m.value,'$.status'),'active')='active'))) LIMIT 1")
 
 
+def _prune_conversation_groups(holder, candidate_ids: list[str]) -> list[list[str]]:
+    """*candidate_ids* in order, each local reset/compression conversation's candidates moved together
+    to its first one: ``retire_prunable`` sweeps such a conversation only when every segment is in the
+    same transaction, so a batch boundary between them would keep it forever once batches shrink."""
+    from ..conversation._store.local import local_conversation_ids
+    groups: dict[str, list[str]] = {}
+    with holder._read_ctx() as conn:
+        for sid in candidate_ids:
+            groups.setdefault(local_conversation_ids(conn, sid)[0], []).append(sid)
+    return list(groups.values())
+
+
 class SQLiteSessionMaintenance(SessionPortability):
     """Maintenance verbs on the bound profile's ``state.db``."""
 
@@ -237,36 +253,76 @@ class SQLiteSessionMaintenance(SessionPortability):
 
     def prune_sessions(self, older_than_days: Optional[float] = 90, source: Optional[str] = None, *,
                        criteria: PruneCriteria = PruneCriteria(), exclude_active_write_guards: bool = False,
-                       media_root: str) -> PruneResult:
+                       media_root: str, within_deletion_window: bool = False,
+                       max_seconds: Optional[float] = None) -> PruneResult:
+        """Delete the ended rows the whole-lineage selection matches, in short paced transactions.
+
+        Candidates are selected on a reader, newest first (a continuation is deleted no later than its
+        compression ancestor), and grouped by local conversation, whose segments ``retire_prunable``
+        sweeps only together. Each batch rechecks the full predicate and the write guards in its own
+        transaction, so a concurrent change becomes a no-op and foreground writers get the lock between
+        batches (``PrunePacer`` sizes the next batch by this one's hold and pauses at least as long).
+        ``within_deletion_window`` refuses to start outside ``maintenance.deletion_window`` and stops
+        between transactions once it closes; ``max_seconds`` stops between transactions after that
+        long. The rest is left for the next run. One pass per store runs at a time in this process."""
+        from hermes_cli.maintenance_window import deletion_window_open
+        from persistence.sqlite.admin.prune_pacing import DeletionWindowClosedError, PrunePacer, prune_pass
         filters = asdict(criteria)
         if filters.get("include_open"):
             # Deletion is not reversible, so the ended-session guard is structural here: the
             # archive-only escape hatch must never reach the delete path.
             raise ValueError("prune_sessions() never deletes open sessions: include_open is archive-only")
+        if within_deletion_window and not deletion_window_open():
+            raise DeletionWindowClosedError("session prune refused: maintenance.deletion_window is closed")
+        deadline = None if max_seconds is None else time.monotonic() + float(max_seconds)
         where, where_params = _prune_where(older_than_days, source, filters, whole_lineages=True)
         removed_ids: list[str] = []
-        def _do(conn):
-            cursor = conn.execute(f"SELECT s.id FROM sessions s WHERE {where}", where_params)
-            session_ids = {row["id"] for row in cursor.fetchall()}
-            if exclude_active_write_guards:
-                session_ids -= _guarded_ids(holder, conn, session_ids)
-            session_ids = retire_prunable(conn, sorted(session_ids), media_root=media_root)
-            prune_retired_tombstones(conn)  # every prune pass also reclaims expired deletion tombstones
-            if not session_ids:
-                return 0
-            # Batched: a cron-heavy store prunes tens of thousands of ids in one call.
-            for chunk in _id_chunks(session_ids):
-                ph = _placeholders(chunk)
-                conn.execute(f"UPDATE sessions SET parent_session_id = NULL WHERE parent_session_id IN ({ph})", chunk)
-                conn.execute(f"DELETE FROM messages WHERE session_id IN ({ph})", chunk)
-                conn.execute(f"DELETE FROM sessions WHERE id IN ({ph})", chunk)
-                removed_ids.extend(chunk)
-            _delete_unreferenced_system_prompts(conn)
-            return len(session_ids)
         with translated():
             holder = self._store.holder()
-            count = holder._execute_write(_do)
-        return PruneResult(count=count, deleted_ids=tuple(SessionId(sid) for sid in removed_ids))
+            with prune_pass(holder.db_path):
+                # Every prune pass also reclaims expired deletion tombstones, even when nothing matches.
+                holder._execute_write(prune_retired_tombstones)
+                candidates = [str(row["id"]) for row in holder._read_all(
+                    f"SELECT s.id FROM sessions s WHERE {where} ORDER BY s.started_at DESC", where_params)]
+                groups = _prune_conversation_groups(holder, candidates)
+                pacer, position = PrunePacer(max_size=25), 0
+                while position < len(groups):
+                    if within_deletion_window and not deletion_window_open():
+                        logger.info("session prune stopped: maintenance.deletion_window closed with %d candidate(s) "
+                                    "left for the next run", sum(map(len, groups[position:])))
+                        break
+                    if deadline is not None and time.monotonic() >= deadline:
+                        logger.info("session prune stopped at its %.0fs budget with %d candidate(s) left for the "
+                                    "next run", max_seconds, sum(map(len, groups[position:])))
+                        break
+                    requested: list[str] = []
+                    while position < len(groups) and (not requested or len(requested) + len(groups[position]) <= pacer.size):
+                        requested += groups[position]
+                        position += 1
+
+                    def _do(conn, requested=requested):
+                        ph = _placeholders(requested)
+                        session_ids = {row["id"] for row in conn.execute(
+                            f"SELECT s.id FROM sessions s WHERE {where} AND s.id IN ({ph})",
+                            (*where_params, *requested)).fetchall()}
+                        if exclude_active_write_guards:
+                            session_ids -= _guarded_ids(holder, conn, session_ids)
+                        session_ids = retire_prunable(conn, sorted(session_ids), media_root=media_root)
+                        for chunk in _id_chunks(session_ids):
+                            chunk_ph = _placeholders(chunk)
+                            conn.execute(f"UPDATE sessions SET parent_session_id = NULL "
+                                         f"WHERE parent_session_id IN ({chunk_ph})", chunk)
+                            conn.execute(f"DELETE FROM messages WHERE session_id IN ({chunk_ph})", chunk)
+                            conn.execute(f"DELETE FROM sessions WHERE id IN ({chunk_ph})", chunk)
+                        return list(session_ids)
+
+                    started = time.monotonic()
+                    removed_ids.extend(holder._execute_write(_do))
+                    if position < len(groups):
+                        pacer.pause(time.monotonic() - started)
+                if removed_ids:
+                    holder._execute_write(_delete_unreferenced_system_prompts)
+        return PruneResult(count=len(removed_ids), deleted_ids=tuple(SessionId(sid) for sid in removed_ids))
 
     def prune_empty_ghost_sessions(self, *, media_root: str) -> tuple[SessionId, ...]:
         cutoff = time.time() - 86400

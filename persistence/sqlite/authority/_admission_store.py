@@ -61,7 +61,7 @@ __all__ = [
 def admit_session_input(holder, *, epoch: int, principal_id: str, session_id: str,
                         request_id: str, payload: dict, intent: str = 'queue',
                         gate=None, replaces=None, supersedes=None, api_target=None, rewrite=None,
-                        hosted=None, fold=None) -> tuple[dict, bool]:
+                        hosted=None, fold=None, goal_wait=None) -> tuple[dict, bool]:
     """Admit input; ``(row, created)``. ``gate`` (the owner's ``GateRefusal``, or a callable answered here on every
     attempt) refuses a NEW write after the queue cap, then the typed extras run in the same write before the insert. Exact
     existing and terminal replays bypass both; ``replaces`` runs its replay check on the exact live replay."""
@@ -96,7 +96,7 @@ def admit_session_input(holder, *, epoch: int, principal_id: str, session_id: st
         raise_gate(gate)
         authorize_admission(holder, conn, epoch=epoch, principal_id=principal_id, session_id=session_id,
                             request_id=request_id, replaces=replaces, supersedes=supersedes,
-                            api_target=api_target, rewrite=rewrite, hosted=hosted, fold=fold)
+                            api_target=api_target, rewrite=rewrite, hosted=hosted, fold=fold, goal_wait=goal_wait)
         admission_id = uuid.uuid4().hex
         conn.execute('''INSERT INTO session_admissions(admission_id,request_id,principal_id,
             target_session_id,lineage_json,payload_json,payload_digest,intent,status,owner_epoch)
@@ -150,12 +150,14 @@ def latest_session_admission(holder, *, session_id: str, payload_marker: str) ->
 _ANY_HEAD = object()
 
 
-def claim_session_input(holder, *, epoch: int, session_id: str, gate=None, head=_ANY_HEAD) -> dict | bool | None:
+def claim_session_input(holder, *, epoch: int, session_id: str, gate=None, head=_ANY_HEAD,
+                        passing=()) -> dict | bool | None:
     """Claim the FIFO head. ``gate`` (the owner's ``GateRefusal``, or a callable answered here on every attempt)
     refuses right after the epoch fence. ``head`` is the admission id the caller's preclaim checks validated (None: it saw nothing queued); if
     the head is another row by the time this write runs, nothing is claimed and False tells the caller to re-read and
-    validate the row that is now first. The claimed row carries ``queued_owner_epoch``, the ``owner_epoch`` it held
-    while queued."""
+    validate the row that is now first. ``passing`` names queued rows the caller let ``head`` overtake (an automation
+    retry in backoff); any other row still ahead of it refuses the claim the same way. The claimed row carries
+    ``queued_owner_epoch``, the ``owner_epoch`` it held while queued."""
     def write(conn):
         _epoch(conn, epoch)
         raise_gate(gate)
@@ -170,6 +172,14 @@ def claim_session_input(holder, *, epoch: int, session_id: str, gate=None, head=
         if blocked or workers:
             return None
         row = conn.execute("SELECT * FROM session_admissions WHERE target_session_id=? AND status='queued' ORDER BY seq LIMIT 1", (session_id,)).fetchone()
+        if passing and row is not None and row['admission_id'] in passing and head not in (None, _ANY_HEAD):
+            target = conn.execute("SELECT * FROM session_admissions WHERE admission_id=? AND target_session_id=? "
+                                  "AND status='queued'", (head, session_id)).fetchone()
+            ahead = () if target is None else {item[0] for item in conn.execute(
+                "SELECT admission_id FROM session_admissions WHERE target_session_id=? AND status='queued' "
+                "AND seq<?", (session_id, target['seq']))}
+            if target is not None and ahead <= set(passing):
+                row = target
         if head is not _ANY_HEAD and (row['admission_id'] if row is not None else None) != head:
             return False
         if row is None:
@@ -383,6 +393,76 @@ def recover_session_inputs(holder, *, epoch: int) -> int:
                      "AND owner_epoch!=?", (STEERING, epoch))
         return conn.execute("UPDATE session_admissions SET status='unknown' WHERE status='started' AND owner_epoch!=?", (epoch,)).rowcount
     return holder._execute_write(write)
+
+
+_PAUSE_TOLD = 'pause_notice:'
+# The key range of every marker: ';' sorts right after ':'.
+_PAUSE_TOLD_END = 'pause_notice;'
+_UNKNOWN_HEAD = ("SELECT admission_id FROM session_admissions WHERE target_session_id=? AND status='unknown' "
+                 'ORDER BY seq LIMIT 1')
+
+
+def pause_notice_told(holder, session_id: str) -> bool:
+    """This pause episode's notice already reached the chat, possibly from an earlier boot."""
+    with holder._read_ctx() as conn:
+        head = conn.execute(_UNKNOWN_HEAD, (session_id,)).fetchone()
+        return head is not None and conn.execute(
+            'SELECT 1 FROM state_meta WHERE key=?', (_PAUSE_TOLD + head[0],)).fetchone() is not None
+
+
+def record_pause_notice(holder, *, epoch: int, session_id: str) -> None:
+    """Mark the current episode told; markers of earlier episodes, whose lost turn is no longer unknown,
+    are dropped in the same write, so at most one per paused session remains."""
+    def write(conn):
+        _epoch(conn, epoch)
+        conn.execute('DELETE FROM state_meta WHERE key >= ? AND key < ? AND NOT EXISTS ('
+                     "SELECT 1 FROM session_admissions WHERE admission_id=substr(state_meta.key, ?) AND status='unknown')",
+                     (_PAUSE_TOLD, _PAUSE_TOLD_END, len(_PAUSE_TOLD) + 1))
+        head = conn.execute(_UNKNOWN_HEAD, (session_id,)).fetchone()
+        if head is not None:
+            conn.execute("INSERT OR REPLACE INTO state_meta(key,value) VALUES(?,'1')", (_PAUSE_TOLD + head[0],))
+    holder._execute_write(write)
+
+
+def requeue_unstarted_claim(holder, *, epoch: int, admission_id: str, generation: int, transfers=(),
+                            transcript_mark: int | None = None) -> bool:
+    """A claim this owner's own shutdown interrupted before its first model call ran nothing goes back to
+    its FIFO place (``seq``) for the next owner to run once, like an undelivered steer; the steers handed
+    to it go back to theirs. Recovery only fences ``started`` rows, so the successor drains it as ordinary
+    committed input. The turn's own transcript rows after ``transcript_mark`` are archived so the replay
+    writes the input once. False when the claim is no longer this owner's started generation."""
+    def write(conn):
+        _epoch(conn, epoch)
+        row = _admission(conn, admission_id)
+        if row['status'] != 'started' or row['owner_epoch'] != epoch or row['generation'] != generation:
+            return False
+        conn.execute("UPDATE session_admissions SET status='queued',outcome=NULL,generation=NULL "
+                     "WHERE admission_id=?", (admission_id,))
+        for transfer in transfers or ():
+            _requeue_transfer(conn, admission_id=transfer, epoch=epoch, generation=generation)
+        if type(transcript_mark) is int:
+            _archive_unstarted_turn(conn, row['target_session_id'], transcript_mark)
+        conn.execute('UPDATE sessions SET runtime_revision=runtime_revision+1 WHERE id=?', (row['target_session_id'],))
+        return True
+    return holder._execute_write(write)
+
+
+def _archive_unstarted_turn(conn, session_id: str, mark: int) -> None:
+    from agent.turn_failure_copy import FAILED_TURN_DISPLAY_KIND
+    from ..conversation._store.messages import _active_transcript_counts
+    from ..conversation._store.messages_sql import _SET_COUNTERS_SQL
+    from ._local import local_physical_target
+    target = _canonical_chain(conn, local_physical_target(conn, session_id))[-1]
+    rows = conn.execute("SELECT id, role, display_kind, observed, _compressed_summary FROM messages "
+                        "WHERE session_id=? AND active=1 AND id>? ORDER BY id", (target, mark)).fetchall()
+    # Only the exact shape a turn leaves without a model call: its one input row, then at most the
+    # core closer's boundary. A compaction handoff, a steer or any other row means more happened.
+    if not rows or len(rows) > 2 or rows[0][1] != 'user' or rows[0][3] or rows[0][4] or (
+            len(rows) == 2 and (rows[1][1] != 'assistant' or rows[1][2] != FAILED_TURN_DISPLAY_KIND)):
+        return
+    ids = [r[0] for r in rows]
+    conn.execute(f"UPDATE messages SET active=0 WHERE id IN ({','.join('?' * len(ids))})", ids)
+    conn.execute(f"{_SET_COUNTERS_SQL} WHERE id = ?", (*_active_transcript_counts(conn, target), target))
 
 
 def _canonical_chain(conn, session_id):

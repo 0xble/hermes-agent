@@ -48,7 +48,8 @@ STOP_PATH_MODULES = (
     "gateway.config_loader", "gateway.drain_control", "gateway.host_rendezvous", "gateway.lifecycle_ledger",
     "gateway.restart_loop_guard", "gateway.restart_notice", "gateway.restart_watcher_env",
     "gateway.restart_when_idle", "gateway.run_api", "gateway.session_acp_lifecycle",
-    "gateway.session_hosted_service", "gateway.session_llm_oneshot", "gateway.shutdown_flush", "gateway.status",
+    "gateway.run_shutdown_pending", "gateway.session_hosted_service", "gateway.session_llm_oneshot",
+    "gateway.shutdown_flush", "gateway.status",
     "gateway.stuck_loop_counts",
     "hermes_cli._launchers", "hermes_cli.nous_auth_keepalive", "hermes_cli.observability.shared_metrics_process",
     "persistence_assembly",
@@ -770,6 +771,7 @@ async def _start_gateway_listener_and_runner(
     from gateway.run_api import preload_session_socket
     ws_preload = preload_session_socket() if idle_exit else None  # overlaps the adapter/cron start
 
+    # After the PID claim: a losing replacement must not clobber crash evidence.
     from gateway.run_client_owned import start_daemon_lifecycle
     from gateway.zero_cut_standby import is_standby
     _unclean_exit = start_daemon_lifecycle(client_owned=client_owned, standby=is_standby())
@@ -853,6 +855,7 @@ def _record_process_exit_state(runner) -> None:
     restart_requested = bool(getattr(runner, "_restart_requested", False))
     signal_shutdown = bool(getattr(runner, "_signal_initiated_shutdown", False))
     planned_signal_stop = bool(runner is not None and bounded_stop_requested(runner)) and not signal_shutdown
+    # stop() sets _shutdown_event even for exception cleanup, so it is not stop intent.
     explicit_stop = bool(getattr(runner, "_exit_cleanly", False)) and not signal_shutdown
     process_exit_state.update(
         shutdown_requested=restart_requested or planned_signal_stop or explicit_stop,
@@ -977,6 +980,8 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
         release_gateway_runtime_lock()
         return False
 
+    # Only the authoritative gateway may rewrite a pending state.db compaction request. Keep
+    # this before constructing the runner, whose initialization opens the store.
     from gateway.zero_cut_standby import is_standby
     from gateway.run import _run_requested_state_db_compaction
     if not is_standby():
@@ -1073,7 +1078,8 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
         try:
             await await_session_socket_preload(ws_preload)
             # READY only once adapters, cron and housekeeping run; missing systemd state just disables watchdog.
-            publish_gateway_runtime_ready(runner)
+            if hasattr(runner, "session_runtime_descriptor"):
+                publish_gateway_runtime_ready(runner)
             mark_ready()
             runner._start_systemd_watchdog()
             from gateway.run_client_owned import arm_owner_ready_services

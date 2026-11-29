@@ -8,6 +8,7 @@ inside its file-line cap (see root AGENTS.md).
 from __future__ import annotations
 
 import threading
+import time
 from pathlib import Path
 
 from tests.tui_gateway import test_hosted_room_driver_runtime as runtime_fixtures

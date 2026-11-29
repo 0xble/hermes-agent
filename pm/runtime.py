@@ -130,10 +130,10 @@ _HELD: dict[Path, Callable[[], None]] = {}
 
 
 def _hold_for_children(environment: Path) -> None:
-    from hermes_cli.runtime_state import lease_directory
+    from hermes_cli.runtime_state import lease_generation
 
     if environment not in _HELD:
-        _HELD[environment] = lease_directory(environment)
+        _HELD[environment] = lease_generation(environment, install_locked=True)
 
 
 def prepare_runtime(uv: Path, python: Path, root: Path, *, offline: bool = False,
@@ -195,9 +195,9 @@ def prepare_runtime(uv: Path, python: Path, root: Path, *, offline: bool = False
 def lease_current_runtime() -> None:
     """Pin the PM runtime this process runs from so the collector leaves it alone."""
     if (Path(sys.prefix) / "pm-runtime.json").is_file():
-        from hermes_cli.runtime_state import lease_directory
+        from hermes_cli.runtime_state import lease_generation
 
-        lease_directory(Path(sys.prefix))
+        lease_generation(Path(sys.prefix))
 
 
 def collect_runtime_generations(root: Path) -> list[Path]:

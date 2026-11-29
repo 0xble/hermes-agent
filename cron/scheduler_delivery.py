@@ -27,6 +27,12 @@ from gateway.delivery_ledger import (
     short_flood_wait as _short_flood_wait,
 )
 
+# Rich Messages. Keep the shared budget and parser beside the call site so cron and goal notices
+# use the same bounded recovery contract. Longer penalties, or repeated refusals past the budget,
+# still fall back.
+# A reconnect-only refusal is emitted before the request reaches Telegram. Keep the rich live lane
+# authoritative through a short, bounded recovery window instead of immediately degrading to the
+# standalone sender. Exhaustion still falls through to the existing ledger-backed fallback.
 _LIVE_RECONNECT_WAIT_BUDGET_SECS = 120.0
 _LIVE_RECONNECT_BACKOFF_SECS = (1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 60.0)
 
@@ -79,30 +85,6 @@ def _origin_thread_is(job: dict, thread_id) -> bool:
     """Whether ``thread_id`` is the thread/topic recorded on the job's own origin."""
     origin_thread = (_resolve_origin(job) or {}).get("thread_id")
     return origin_thread is not None and str(origin_thread) == str(thread_id)
-
-
-def _resolve_origin(job: dict) -> Optional[dict]:
-    """Extract origin info from a job. Non-dict origins (provenance strings, hand-edited
-    jobs.json) are treated as missing — otherwise every fire crashed on ``origin.get``.
-
-    Without this guard, a job tagged with e.g. ``"combined-digest-replaces-x-and-y"`` crashed every fire
-    attempt with ``'str' object has no attribute 'get'`` — ``mark_job_run`` recorded the failure, but the
-    next tick re-loaded the same poisoned origin and crashed identically until the field was patched
-    manually (#18722).
-    """
-    origin = job.get("origin")
-    if isinstance(origin, dict) and origin.get("platform") and origin.get("chat_id"):
-        # Jobs stamped before non-push origins stopped being captured (#69304): the api_server
-        # adapter's send() is a stub, so honouring this origin fails every fire with
-        # last_status=ok. Treat it as missing so deliver=origin takes the home-channel fallback.
-        if str(origin["platform"]).lower() in _NON_PUSH_ORIGIN_PLATFORMS:
-            return None
-        return origin
-    return None
-
-
-
-
 
 
 # Provenance rank for the dedup OR-merge in _resolve_delivery_targets (higher = stronger mirror
@@ -1425,82 +1407,6 @@ class _StandaloneTimeout(str):
     """Ambiguous standalone outcome: the Bot API request may still be in flight."""
 
 
-def _standalone_send(
-    t: _TargetDelivery, content: str, media_files: list, *, copy_block: bool = False) -> tuple[Any, Optional[str]]:
-    """Run the standalone sender for one target: ``(result, None)`` or ``(None, error)`` (already
-    logged — WARNING for a shutdown race, ERROR with traceback otherwise)."""
-    from gateway.outbound.send import _send_to_platform
-    job = t.job
-    shutdown_msg = f"delivery to {t.where} skipped — interpreter is shutting down"
-
-    send_timeout = _get_standalone_send_timeout()
-
-    async def _send():
-        # The bound lives inside the coroutine: the running-loop fallback below closes ``coro``
-        # unstarted, and a wait_for wrapper created out here would be left never awaited.
-        # notify: the live lane's metadata["notify"] (cron.delivery.notify), so a brief rings either way.
-        return await asyncio.wait_for(_send_to_platform(
-            t.platform, t.pconfig, t.chat_id, content, thread_id=t.thread_id,
-            media_files=media_files, notify=t.notify_delivery,
-            args={"copy_block": True} if copy_block else None), timeout=send_timeout)
-
-    def _warned(msg: str) -> tuple[None, str]:
-        logger.warning("Job '%s': %s", job["id"], msg)
-        return None, msg
-
-    def _failed(e) -> tuple[None, str]:
-        msg = f"delivery to {t.where} failed: {e}"
-        logger.error("Job '%s': %s", job["id"], msg, exc_info=True)
-        return None, msg
-
-    def _timed_out(seconds: int) -> tuple[None, str]:
-        msg = _StandaloneTimeout(
-            f"standalone send to {t.where} timed out after {seconds}s "
-            "(the send may still be in flight)"
-        )
-        logger.error("Job '%s': %s", job["id"], msg)
-        return None, msg
-
-    # Interpreter finalizing (SIGTERM/restart/OOM): asyncio.run and a fresh ThreadPoolExecutor both
-    # raise "cannot schedule new futures after interpreter shutdown" — warn, not ERROR traceback.
-    if _sched._interpreter_shutting_down():
-        return _warned(shutdown_msg)
-    # The live lane failed closed on an empty payload; standalone senders don't (Telegram returns
-    # success=True for empty content WITHOUT an API call) — a phantom delivery would result.
-    if not content.strip() and not media_files:
-        return _warned(f"standalone send skipped (empty text and no media) for {t.where}")
-    coro = _send()
-    try:
-        return asyncio.run(coro), None
-    except TimeoutError:
-        # The send may still complete on the gateway loop (the dispatch shield keeps an in-flight
-        # send un-cancelled); the run is released instead of waiting on it unbounded (#115469).
-        return _timed_out(send_timeout)
-    except RuntimeError as run_err:
-        # asyncio.run() refuses inside a running loop; close the unstarted coro, retry in a thread.
-        coro.close()
-        if _sched._interpreter_shutting_down(run_err):
-            return _warned(shutdown_msg)
-        # The fallback can itself raise (SMTP, result timeout); catch it or remaining targets skip.
-        try:
-            pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-            try:
-                # A fresh thread does NOT inherit the profile ContextVars (home override + secret
-                # scope); run in the active context or the sender reads the default bot token.
-                return pool.submit(contextvars.copy_context().run, asyncio.run, _send()).result(
-                    timeout=30), None
-            finally:
-                pool.shutdown(wait=False)
-        except TimeoutError:
-            return _timed_out(30)
-        except Exception as e:
-            if _sched._interpreter_shutting_down(e):
-                return _warned(shutdown_msg)
-            return _failed(e)
-    except Exception as e:
-        return _failed(e)
-
-
 def _mark_formatting_degraded(t: _TargetDelivery) -> None:
     """Record when Telegram had to use standalone after a transient live-path rejection."""
     if t.platform_name.lower() != "telegram":
@@ -1973,7 +1879,7 @@ from cron import scheduler_script as _script
 
 # Late-bound standalone lane: the facade remains the seam used by the cron scheduler, while
 # the delivery implementation owns timeout ambiguity and reconnect admission.
-from cron.scheduler_delivery_standalone import _standalone_send as _standalone_send_imported
+from cron.scheduler_delivery_standalone import _standalone_send
 from cron import scheduler_delivery_reconnect as _reconnect
 
 
@@ -1982,7 +1888,7 @@ def _queue_for_live_reconnect(*args, **kwargs):
     return _reconnect.queue_for_live_reconnect(*args, **kwargs)
 
 from cron.scheduler_delivery_sessions import (
-    _resolve_cron_surface_mode, _cron_mirror_delivery_enabled, _target_matches_origin,
+    _resolve_cron_surface_mode, _resolve_origin, _cron_mirror_delivery_enabled, _target_matches_origin,
     _target_mirror_eligible, _inchannel_seed_allowed, _redact_cron_payload, _cron_display_name,
     _cron_mirror_message, _maybe_mirror_cron_delivery, _open_continuable_cron_thread,
     _seed_cron_session, _seed_cron_thread_session, _seed_cron_channel_session,

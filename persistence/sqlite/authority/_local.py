@@ -105,12 +105,22 @@ def release_handed_off_receipts(holder, *, epoch, lanes):
     (``stored identity mismatch``) and its title never resolved. Retire each such receipt, so the row
     restores from its route like any other platform session, and move the rest of its conversation
     there with it (``hand_off_conversations``). Only receipts whose CURRENT target a messaging lane
-    now holds (a source in *lanes*): any other refused receipt stays as it is, logged when it is touched."""
+    now holds (a source in *lanes*): any other refused receipt stays as it is, logged when it is touched.
+
+    The scan over every receipt runs on a reader: inside the write lock it held the writer 30-70 s
+    at each start while it found nothing to release. The writer re-checks only its candidates."""
+    def handed_off(conn, owners=None):
+        return {owner: (target, source) for owner, (target, source) in moved_receipts(conn, owners=owners).items()
+                if source in lanes}
+
+    with holder._read_ctx() as conn:
+        candidates = list(handed_off(conn))
+    if not candidates:
+        return {}
+
     def write(conn):
         _epoch(conn, epoch)
-        moved = {owner: (target, source) for owner, (target, source) in moved_receipts(conn).items()
-                 if source in lanes}
-        return hand_off_conversations(conn, moved)
+        return hand_off_conversations(conn, handed_off(conn, candidates))
     return holder._execute_write(write)
 
 

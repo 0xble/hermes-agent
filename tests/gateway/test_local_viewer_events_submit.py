@@ -20,7 +20,7 @@ async def test_cli_turn_fields_are_admitted_and_bound_to_their_own_turn(tmp_path
     from gateway.session_cli_turn import cli_turn
     from gateway.session_controls import AuthorityConnection
     from gateway.session_ingress import admission_author
-
+    from gateway.platforms.event import turn_origin_for_event
 
     seen = []
     async def answer(event):
@@ -53,13 +53,11 @@ async def test_cli_turn_fields_are_admitted_and_bound_to_their_own_turn(tmp_path
 
     rows = {row.request_id: row for row in authority.persistence.admissions.list(session_id='s', pending_only=False)}
     assert rows['full'].payload['cli_turn_v1'] == {
-        'turn_author': author, 'api_text': '[voice] hi', 'clarify_batch': True,
-
+        'turn_author': author, 'turn_origin': 'goal_loop', 'api_text': '[voice] hi', 'clarify_batch': True,
         'model_override': {'model': 'gpt-x', 'provider': 'openrouter'}}
     assert 'cli_turn_v1' not in rows['plain'].payload
     assert not {'no-model', 'extra-key', 'bad-text', 'bad-author', 'bad-batch'} & set(rows)
-    assert seen[0] == ('full', rows['full'].payload['cli_turn_v1'], {}, author)
-
+    assert seen[0] == ('full', rows['full'].payload['cli_turn_v1'], {}, author, 'goal_loop')
     # The next admission never inherits the previous turn's fields.
     assert seen[1][:3] == ('plain', {}, {})
 

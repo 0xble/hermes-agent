@@ -52,7 +52,7 @@ def _assert_profile_unowned(holder) -> None:
     )
 
 
-def begin_runtime_epoch(holder, *, instance_id: str) -> int:
+def begin_runtime_epoch(holder, *, instance_id: str, successor: bool = False) -> int:
     """Caller MUST hold the profile ownership lock, not merely an endpoint ticket.
 
     The bump is the takeover of the store, and the owner captures the epoch once at boot:
@@ -60,12 +60,33 @@ def begin_runtime_epoch(holder, *, instance_id: str) -> int:
     behind the fence, and every write on that store then fails with ``stale_epoch`` until
     the owner restarts (#142330). The ownership is therefore verified here, not assumed."""
     _text(instance_id)
-    _assert_profile_unowned(holder)
+    home = _profile_home_of(holder)
+    if home is not None:
+        # Gateway slots (zero-cut handover): each slot holds its own runtime lock, so the slot-aware probe
+        # decides; a promoting ``successor`` begins beside its predecessor, which still holds the sibling slot.
+        from gateway.runtime_ownership import assert_runtime_epoch_owner, foreign_runtime_owner, held_in_process
+        if foreign_runtime_owner(home, successor=successor):
+            raise AuthorityRefusal('ownership_conflict', field='runtime_epoch',
+                                   detail=f'another process owns the gateway runtime of {home}')
+        if not successor:
+            _assert_profile_unowned(holder)
     def write(conn):
         conn.execute('''INSERT INTO runtime_epoch(singleton,epoch,instance_id) VALUES(1,1,?)
             ON CONFLICT(singleton) DO UPDATE SET epoch=runtime_epoch.epoch+1, instance_id=excluded.instance_id''', (instance_id,))
         return conn.execute('SELECT epoch FROM runtime_epoch WHERE singleton=1').fetchone()[0]
-    return holder._execute_write(write)
+    if home is None or not (successor or held_in_process(home)):
+        return holder._execute_write(write)
+    # A reservation this process holds (always, for a promotion) is pinned through the write: a release
+    # mid-write cannot slip in between the ownership check and the bump.
+    with assert_runtime_epoch_owner(holder.db_path):
+        return holder._execute_write(write)
+
+
+def epoch_holder(holder):
+    """``(epoch, instance_id)`` of the stored epoch, None before the first ``begin_runtime_epoch``."""
+    with holder._read_ctx() as conn:
+        row = conn.execute('SELECT epoch, instance_id FROM runtime_epoch WHERE singleton=1').fetchone()
+    return (int(row[0]), str(row[1])) if row is not None else None
 
 
 def current_epoch(holder):

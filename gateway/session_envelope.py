@@ -15,7 +15,7 @@ import os
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.session import SessionSource
 from gateway.session_ingress_media import capture_native_media, restore_native_media
-from hermes_state_runtime import RuntimeStoreError
+from persistence.core.errors import AuthorityRefusal
 
 logger = logging.getLogger(__name__)
 
@@ -176,7 +176,7 @@ def _refuse(event, reason, clause):
     log('Native admission refused: %s (%s) platform=%s chat=%s message=%s', reason, clause,
                    getattr(getattr(source, 'platform', None), 'value', None), getattr(source, 'chat_id', None),
                    event.message_id)
-    raise RuntimeStoreError(reason, field=clause)
+    raise AuthorityRefusal(reason, field=clause)
 
 
 def _media_clause(event):
@@ -349,7 +349,7 @@ def _native_payload(runner, event, provenance, fresh_roles=False, encoded_source
         from gateway.platforms.webhook_delivery import route_digest, snapshot_destination
         adapter = runner._adapter_for_source(event.source)
         if provenance is None:
-            raise RuntimeStoreError('permission_denied')
+            raise AuthorityRefusal('permission_denied')
         delivery = snapshot_destination(adapter, adapter._delivery_info.get(event.source.chat_id))
         envelope['webhook_delivery'] = delivery
         envelope['webhook_route'] = route_digest(adapter, event.source.chat_id)
@@ -387,8 +387,8 @@ def _native_payload(runner, event, provenance, fresh_roles=False, encoded_source
 def _legacy_retry_payload(runner, event, payload, entry):
     # Only an exact persisted legacy retry retains its old fingerprint. New
     # ordinary admissions must bind homes too, including execution after restart.
-    from hermes_state_runtime import list_session_admissions
     from gateway.session_authorities import active_authority
+    from gateway.session_persistence import authority_persistence
     if entry is None:
         return payload
     legacy = deepcopy(payload)
@@ -396,13 +396,13 @@ def _legacy_retry_payload(runner, event, payload, entry):
     legacy['native_text_v1'].pop('attended_activity', None)
     legacy['native_text_v1'].pop('absorbed_synthetic', None)
     authority = active_authority(runner)
-    for row in list_session_admissions(authority.db, session_id=entry.session_id, pending_only=False):
-        prior = deepcopy(row['payload'])
+    for row in authority_persistence(authority).admissions.list(session_id=entry.session_id, pending_only=False):
+        prior = deepcopy(dict(row.payload))
         if isinstance(prior.get('native_text_v1'), dict):
             prior['native_text_v1'].pop('attended_activity', None)
             prior['native_text_v1'].pop('absorbed_synthetic', None)
-        if row['request_id'] == event.message_id and prior == legacy:
-            return row['payload']
+        if row.request_id == event.message_id and prior == legacy:
+            return row.payload
     return payload
 
 
@@ -489,6 +489,8 @@ def restore_native(payload, runner=None):
         event.metadata.update(automation_checkin_metadata(envelope['automation']))
         from gateway.session_automation import automation_retry_metadata
         event.metadata.update(automation_retry_metadata(envelope['automation']))
+        from gateway.session_automation import restore_origin
+        restore_origin(event, envelope['automation'])
     if 'synthetic' in envelope:
         from gateway.session_synthetic import restore_synthetic
         restore_synthetic(event, envelope['synthetic'])
@@ -513,17 +515,17 @@ async def check_native_route(runner, payload, session_id, available_source, adap
     store = runner.session_store
     if (store._generate_session_key(event.source) != route
             or store._generate_session_key(available_source) != route):
-        raise RuntimeStoreError('admission_conflict')
+        raise AuthorityRefusal('admission_conflict')
     from gateway.session_store_async import run_store_lookup
     entry = await run_store_lookup(store, 'lookup_by_session_key', route)
     if entry is None or entry.session_id != session_id:
-        raise RuntimeStoreError('admission_conflict')
+        raise AuthorityRefusal('admission_conflict')
     if adapter is None or runner._adapter_for_source(event.source) is not adapter:
-        raise RuntimeStoreError('not_found')
+        raise AuthorityRefusal('not_found')
     if event.source.platform.value == 'webhook':
         from gateway.platforms.webhook_delivery import route_digest, validate_destination
         envelope = payload['native_text_v1']
         validate_destination(envelope.get('webhook_delivery'))
         if envelope.get('webhook_route') != route_digest(adapter, event.source.chat_id):
-            raise RuntimeStoreError('admission_conflict')
+            raise AuthorityRefusal('admission_conflict')
     return event.source, route

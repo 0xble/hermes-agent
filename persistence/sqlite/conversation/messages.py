@@ -679,6 +679,85 @@ class SQLiteMessageRepository:
         with _refusals(holder, session_id):
             return has_platform_message_id(holder, session_id, platform_message_id)
 
+    def has_user_message_content(self, session_id: SessionId, content: str, *, min_timestamp: float | None = None) -> bool:
+        from hermes_state_deletion import visible_session_sql
+        timestamp_clause = " AND timestamp >= ?" if min_timestamp is not None else ""
+        params = (session_id, content) if min_timestamp is None else (session_id, content, min_timestamp)
+        holder = self._store.holder()
+        with _refusals(holder, session_id):
+            return holder._read_one(
+                f"SELECT 1 FROM messages WHERE {visible_session_sql('session_id')} AND session_id = ? AND role = 'user' "
+                "AND content = ?" + timestamp_clause + " LIMIT 1", params) is not None
+
+    def record_outbound_platform_message(self, session_id: SessionId, platform_message_id: str, content: str,
+                                         message_uid: str | None = None) -> bool:
+        if not message_uid:
+            return False
+
+        def _write(conn):
+            row = conn.execute(
+                "SELECT id, platform_message_id FROM messages WHERE session_id = ? AND role = 'assistant' AND active = 1 "
+                "AND message_uid = ? ORDER BY id DESC LIMIT 1", (session_id, str(message_uid))).fetchone()
+            if row is None:
+                return False
+            if row[1] is not None:
+                return True  # the exact row already has its primary receipt; never overwrite it
+            return bool(conn.execute("UPDATE messages SET platform_message_id = ? WHERE id = ?",
+                                     (str(platform_message_id), row[0])).rowcount)
+        holder = self._store.holder()
+        with _refusals(holder, session_id):
+            return holder._execute_write(_write, session_id=session_id)
+
+    _LATEST_USER_METADATA_SQL = (
+        "AND role='user' AND display_kind=? AND json_valid(display_metadata) "
+        "AND json_extract(display_metadata, '$.' || ?) IN (SELECT value FROM json_each(?)) ORDER BY id DESC LIMIT 1")
+
+    def latest_user_display_metadata(self, session_ids: Sequence[str], *, display_kind: str, key: str,
+                                     values: Sequence[str], session_key: str | None = None) -> Mapping[str, JsonValue] | None:
+        ids = json.dumps([str(sid) for sid in session_ids])
+        holder = self._store.holder()
+        with _refusals(holder):
+            row = holder._read_one(
+                "SELECT display_metadata FROM messages WHERE session_id IN "
+                "(SELECT id FROM sessions WHERE (? IS NOT NULL AND session_key=?) OR id IN (SELECT value FROM json_each(?))) "
+                + self._LATEST_USER_METADATA_SQL,
+                (session_key, session_key, ids, display_kind, key, json.dumps([str(v) for v in values])))
+        return json.loads(row[0]) if row is not None else None
+
+    def merge_latest_user_display_metadata(self, session_ids: Sequence[str], *, display_kind: str, key: str,
+                                           values: Sequence[str], updates: Mapping[str, JsonValue]) -> bool:
+        ids = json.dumps([str(sid) for sid in session_ids])
+
+        def _write(conn):
+            row = conn.execute(
+                "SELECT id, display_metadata FROM messages WHERE session_id IN (SELECT value FROM json_each(?)) "
+                + self._LATEST_USER_METADATA_SQL, (ids, display_kind, key, json.dumps([str(v) for v in values]))).fetchone()
+            if row is None:
+                return False
+            conn.execute("UPDATE messages SET display_metadata=? WHERE id=?",
+                         (json.dumps({**json.loads(row[1]), **updates}), row[0]))
+            return True
+        holder = self._store.holder()
+        with _refusals(holder):
+            return bool(holder._execute_write(_write, session_ids=tuple(str(sid) for sid in session_ids),
+                                              skip_result=False))
+
+    def set_failed_turn_boundary_content(self, session_id: SessionId, row_id: int, content: str) -> int:
+        if (not session_id or isinstance(row_id, bool) or not isinstance(row_id, int) or row_id <= 0
+                or not isinstance(content, str) or not content.strip()):
+            return 0
+        from agent.turn_failure_copy import FAILED_TURN_DISPLAY_KIND
+        from hermes_state_deletion import visible_session_sql
+        from ._store.messages import _encode_content
+        holder = self._store.holder()
+        with _refusals(holder, session_id):
+            return holder._write_rowcount(
+                f"UPDATE messages SET content = ? WHERE {visible_session_sql('session_id')} AND id = ? AND session_id = ? "
+                "AND role = 'assistant' AND display_kind = ? AND active = 1 AND NOT EXISTS ("
+                "SELECT 1 FROM messages later WHERE later.session_id = messages.session_id AND later.active = 1 "
+                "AND later.id > messages.id AND later.role NOT IN ('session_meta', 'system'))",
+                (_encode_content(content), row_id, session_id, FAILED_TURN_DISPLAY_KIND), session_ids=(session_id,))
+
     def has_gateway_input_owner(self, session_id: SessionId, owner: str) -> bool:
         holder = self._store.holder()
         with _refusals(holder, session_id):

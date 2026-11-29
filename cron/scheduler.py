@@ -2199,11 +2199,14 @@ def _finalize_cron_session(session_db, agent, job_id: str, job_name: str, cron_s
         logger.debug("Job '%s': failed to set cron session title: %s", job_id, e)
         # Never leave the session untitled.
         # Try the next free title in the lineage, then a bare id-stamped title. See #50535.
-        for _fallback in (
-            getattr(_sessions, "next_title_in_lineage", lambda b: b)(f"cron {job_id}"),
-            f"cron {job_id} {_final_cron_session_id[-6:]}"):
+        # Resolve each fallback inside the guard: after a cleanup timeout the bounded proxy fails
+        # every call, and an escape here would skip end/release and mask the run's own result.
+        _fallbacks = (
+            lambda: getattr(_sessions, "next_title_in_lineage", lambda b: b)(f"cron {job_id}"),
+            lambda: f"cron {job_id} {_final_cron_session_id[-6:]}")
+        for _fallback in _fallbacks:
             try:
-                if _set_cron_session_title(_sessions, _final_cron_session_id, _fallback):
+                if _set_cron_session_title(_sessions, _final_cron_session_id, _fallback()):
                     break
             except (Exception, KeyboardInterrupt):
                 continue
@@ -2527,16 +2530,29 @@ def run_job(
     ``extra_prompt``: optional per-run context from ``cronjob(action='run', prompt=...)`` (#57331). Appended
     to the stored prompt for this fire only — never persisted to the job definition.
     """
+    job_id = job["id"]
+    job_name = str(job.get("name") or job.get("prompt") or job_id or "cron job")
+    job.pop("_script_failed", None)
+    # no_agent short-circuits BEFORE importing run_agent / opening SessionDB.
+    if job.get("no_agent"):
+        return _run_no_agent_job(job, job_id, job_name, cancel_event)
+    # Malformed jobs need no agent admission. Pause in the firing context so its
+    # run-local ownership marker can still authorize the one blocked-run alert.
+    from cron.jobs import EMPTY_PAYLOAD_ERROR, job_payload_is_empty
+
+    if job_payload_is_empty(job):
+        return _block_and_pause_job(job_id, job_name, EMPTY_PAYLOAD_ERROR)
     from gateway.session_cron import current_execution
     owner_execution = current_execution()
     if owner_execution is not None and owner_execution[2:] != (job['id'], execution_id):
         owner_execution = None
-    if not job.get("no_agent") and owner_execution is None:
+    if owner_execution is None:
         from cron.scheduler_authority import run_canonical_job
         return run_canonical_job(job, extra_prompt=extra_prompt, cancel_event=cancel_event,
                                  execution_id=execution_id)
-    job_id = job["id"]
-    job_name = str(job.get("name") or job.get("prompt") or job_id or "cron job")
+    job.pop("_session_store_unavailable", None)
+    prompt = str(job.get("prompt") or "")
+    script_error = None
 
     _cron_session_id = (owner_execution[1] if owner_execution is not None else
                         f"cron_{job_id}_{_hermes_now().strftime('%Y%m%d_%H%M%S')}")
@@ -2545,17 +2561,21 @@ def run_job(
     _session_db = None
     _audit: Optional[_FireAudit] = None
     _worker_state: dict = {}
-    scope = None
+    logger.info("Running job '%s' (ID: %s)", job_name, job_id)
+
+    scope = _CronRunScope(job, job_id, execution_id)
+    _dependency_started = time.monotonic()
     try:
-        early, prompt = _prepare_job_prompt(job, job_id, job_name, extra_prompt, cancel_event)
+        scope.enter()
+        # Gate scripts and monitors can acknowledge work. Acquire first so a store outage
+        # cannot consume their state, with every early return covered by this finally.
+        _session_db = _open_cron_session_db(job)
+        early, prompt, script_error = _prepare_job_prompt(job, job_id, job_name, extra_prompt, cancel_event)
         if early is not None:
-            return early
+            return _merge_script_failure(early, script_error, job=job)
         from run_agent import AIAgent
 
-        logger.info("Running job '%s' (ID: %s)", job_name, job_id)
         logger.info("Prompt: %s", prompt[:100])
-        scope = _CronRunScope(job, job_id, execution_id)
-        scope.enter()
         if scope.workdir:
             logger.info("Job '%s': using task-scoped workdir %s", job_id, scope.workdir)
         _reload_dotenv_and_publish_delivery_target(job)
@@ -2565,11 +2585,9 @@ def run_job(
         model = jc.model
         setup = _resolve_cron_agent_setup(job, job_id, job_name, jc)
         if setup.blocked is not None:
-            return setup.blocked
+            return _merge_script_failure(setup.blocked, script_error, job=job)
         model = setup.model
 
-        # Open state.db only after every early-return gate has passed.
-        _session_db = _open_cron_session_db(job)
         agent = _construct_cron_agent(AIAgent, job, _cfg, setup, workdir=scope.workdir, session_id=_cron_session_id,
                                       session_db=_session_db, persistence=_session_db)
         _audit = _FireAudit(job, job_id, model)
@@ -2596,24 +2614,28 @@ def run_job(
                             prompt_stamp=f"{_PROMPT_FRAME}{len(framed_prompt)}\n")
             + f"{_RESPONSE_FRAME}{len(logged_response)}\n{_RESPONSE_HEADING}{logged_response}{_RESPONSE_TERMINATOR}"
         )
-        logger.info("Job '%s' completed successfully", job_name)
-        _audit.write(dict(result, response_silent=_is_cron_silence_response(final_response or "")), None)
-        return True, output, final_response, None
+        outcome = _merge_script_failure((True, output, final_response, None), script_error, job=job)
+        logger.info("Job '%s' completed (success=%s)", job_name, outcome[0])
+        _audit.write(dict(result, response_silent=_is_cron_silence_response(final_response or "")), outcome[3])
+        return outcome
 
     except (Exception, ConfigBackendUnavailable) as e:  # the plane being down fails THIS fire only
-        if scope is None:
-            # Preparation exceptions historically propagate to the owner, rather than becoming
-            # a scheduler result. The finally still owns the admission row's end attempt.
-            raise
+        if isinstance(e, CronSessionStoreUnavailable):
+            job["_session_store_unavailable"] = True
+        from cron.dependency_timeout import annotate_job_failure
         from storage_user_copy import error_type_name
-        error_msg = f"{error_type_name(e)}: {e!s}"
+        named = annotate_job_failure(
+            e, base_url=getattr(agent, "base_url", None) or job.get("base_url"),
+            elapsed=time.monotonic() - _dependency_started)
+        error_msg = _merge_script_failure(
+            (False, "", "", f"{error_type_name(named)}: {named!s}"), script_error, job=job)[3]
         logger.exception("Job '%s' failed: %s", job_name, error_msg)
         # Cowork-style unreachable-model re-run (cron/unreachable_retry.py): flag failures where
         # the model was never reached (transient network/DNS, zero API calls) so the bookkeeping
         # tail can schedule a bounded automatic re-run instead of waiting a full period.
         try:
             from cron.unreachable_retry import is_model_unreachable_failure
-            if is_model_unreachable_failure(e, agent):
+            if not isinstance(e, CronSessionStoreUnavailable) and is_model_unreachable_failure(e, agent):
                 job["_model_unreachable"] = True
             # Provider usage window closed for a known duration (cron/quota_hold.py): flag it so the
             # bookkeeping tail parks the job past the window instead of re-firing into it (#89376).
@@ -3148,18 +3170,28 @@ def _save_compose_deliver(
         logger.warning("Job '%s': skipping delivery after fire claim ownership loss", job["id"])
 
     if not d.should_deliver:
+        record_review_suppression(job, deliver_content, d.success)
+        if commit_result is not None:
+            commit_result()
         return
     d.unresolved_origin = (
         _normalize_deliver_value(_delivery_lane_value(job, for_failure=not d.success)) == "origin"
         and not _resolve_delivery_targets(job, for_failure=not d.success, skipped=(skipped := [])) and not skipped
     )
-    execution_id = job.get('execution_id')
-    if execution_id and not job.get('no_agent'):
-        from cron.delivery_queue import enqueue
-        # Nothing to send: an origin-less job is ``not_configured``, never a queued "delivery".
-        if d.unresolved_origin or _normalize_deliver_value(
-                _delivery_lane_value(job, for_failure=not d.success)) == "local":
+    normalized_deliver = _normalize_deliver_value(
+        _delivery_lane_value(job, for_failure=not d.success))
+    execution_id = job.get("execution_id")
+    queue_delivery = bool(execution_id and not job.get("no_agent")
+                          and not d.unresolved_origin and normalized_deliver != "local")
+    if execution_id and not job.get("no_agent") and (d.unresolved_origin or normalized_deliver == "local"):
+        # Nothing to queue: an origin-less job is ``not_configured``, never a queued "delivery".
+        # A self-paused blocked run may still send its one failure notice directly. Operator pauses,
+        # and origin-less runs without that exact marker, stay fail-closed.
+        from cron.jobs import _self_pause_delivery_allowed
+        if not _self_pause_delivery_allowed(job):
             return
+    if queue_delivery:
+        from cron.delivery_queue import enqueue
         queued_job = dict(job)
         if d.failure_incident_id:
             queued_job["_failure_incident_id"] = d.failure_incident_id

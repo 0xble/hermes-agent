@@ -14,7 +14,6 @@ from typing import TYPE_CHECKING, Iterator, Optional
 
 if TYPE_CHECKING:  # pragma: no cover
     from persistence.sqlite._holder import StoreHolder
-    from hermes_state import SessionDB
 
 # caplog tests pin the "hermes_state" logger name.
 logger = logging.getLogger("hermes_state")
@@ -289,7 +288,7 @@ def note_read_pool_exhausted(db_path) -> None:
     )
 
 
-def checkout_loop_reader(db: "SessionDB"):
+def checkout_loop_reader(db: "StoreHolder"):
     """The gateway event loop's reader when the pool is at capacity; None keeps the writer fallback.
 
     The writer fallback would freeze every adapter behind in-flight writes. There is one loop thread,
@@ -299,7 +298,7 @@ def checkout_loop_reader(db: "SessionDB"):
     """
     if not db._wal_active or db.read_only:
         return None
-    from hermes_state import _READ_BUSY_TIMEOUT_S, _READ_OPEN_RETRY_SECONDS
+    from persistence.sqlite._holder import _READ_BUSY_TIMEOUT_S, _READ_OPEN_RETRY_SECONDS
     with db._read_conns_lock:
         if db._read_conns_closed:
             return None
@@ -310,7 +309,7 @@ def checkout_loop_reader(db: "SessionDB"):
         if failed_at and time.monotonic() - failed_at < _READ_OPEN_RETRY_SECONDS:
             return None
     import sqlite3
-    from hermes_state_wal import apply_database_pragmas
+    from sqlite_support import apply_database_pragmas
     conn = None
     try:
         conn = db._connect_read_only(timeout=_READ_BUSY_TIMEOUT_S)
@@ -330,13 +329,13 @@ def checkout_loop_reader(db: "SessionDB"):
     return None
 
 
-def return_loop_reader(db: "SessionDB") -> None:
+def return_loop_reader(db: "StoreHolder") -> None:
     with db._read_conns_lock:
         db._loop_reader_depth -= 1
     close_loop_reader_if_closed(db)
 
 
-def close_loop_reader_if_closed(db: "SessionDB") -> None:
+def close_loop_reader_if_closed(db: "StoreHolder") -> None:
     """Close the loop reader once close() began and no loop read is using it."""
     with db._read_conns_lock:
         if not db._read_conns_closed or db._loop_reader_depth:

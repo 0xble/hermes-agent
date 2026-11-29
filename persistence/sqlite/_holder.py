@@ -43,7 +43,8 @@ from persistence.sqlite._state.guard import (
     _register_test_instance,
 )
 from persistence.sqlite._state.readpool import (
-    _READ_POOL_MAX, _proc_fd_targets, _read_budget_for, note_read_pool_exhausted,
+    _READ_POOL_MAX, _proc_fd_targets, _read_budget_for, checkout_loop_reader, close_loop_reader_if_closed,
+    note_read_pool_exhausted, return_loop_reader,
 )
 from persistence.sqlite._state import holders as _state_holders
 from persistence.sqlite._state import lockguard as _lockguard
@@ -51,10 +52,12 @@ from persistence.sqlite._state.lockowners import log_write_lock_holders
 from persistence.sqlite._state.write import (
     WriterMutexTimeout, storage_write_in_progress, write_site, writer_mutex_until,
 )
+from hermes_loop_guard import LoopGuardedLock, check as check_loop_thread, on_loop_thread
 from persistence.sqlite._state.dbfile import (
     _chmod_pinned_inode, _connect_tracked_db, _fd_is_truly_unlinked, _is_operator_store_link, _prepare_connection_retirement,
     _read_sqlite_application_id, _stat_sqlite_sidecar_identity,
-    _watched_sqlite_sidecar_paths, has_invalid_sqlite_header_preopen, quarantine_cross_process_lock,
+    _watched_sqlite_sidecar_paths, has_invalid_sqlite_header_preopen, has_valid_sqlite_header_preopen,
+    quarantine_cross_process_lock,
     quarantine_invalid_state_db,
     RetiredGenerationCaptureError, capture_retired_wal_generation, refuse_deleted_wal_generation,
 )
@@ -232,6 +235,24 @@ def _apply_token_delta(holder: "StoreHolder", session_id: str, kwargs: dict[str,
     _token_delta_applier(holder, session_id, kwargs)
 
 
+class _DirectWarningObservation:
+    """A write observation that only logs ``settle_write_transaction``'s long-hold warning as it is raised."""
+
+    operation = "unknown"
+
+    def phase(self, phase):
+        pass
+
+    def end(self):
+        pass
+
+    def warn(self, warning_logger, message, args):
+        warning_logger.warning(message, *args)
+
+
+_DIRECT_WARNINGS = _DirectWarningObservation()
+
+
 class StoreHolder:
     """SQLite-backed store for one ``state.db``: many reader threads, one writer (WAL)."""
 
@@ -243,6 +264,8 @@ class StoreHolder:
     # writes (failure aborts the turn) get the long budget; observation-only activity
     # writes sit on the response-critical path and get a sub-second one.
     _WRITE_PATIENCE_S, _TRANSCRIPT_WRITE_PATIENCE_S, _ACTIVITY_WRITE_PATIENCE_S = 20.0, 60.0, 0.5
+    # Warn with callback and pid when one transaction holds the WAL write lock unusually long.
+    _WRITE_LOCK_WARN_S = 3.0
     # A live compression lock gets a short wait (compression publishes in seconds), but the lease
     # is a correctness boundary: a writer still locked out afterwards is refused.
     # Observation-only activity heartbeat/label writes (#76354 review S1): these run on (or adjacent to) the
@@ -320,7 +343,9 @@ class StoreHolder:
             pass  # Diagnostic metadata must not prevent opening the database.
         finally:
             del caller
-        self._lock = threading.Lock()
+        check_loop_thread("SessionDB open")
+        # A blocking acquisition on the gateway loop thread is reported (raised under pytest).
+        self._lock = LoopGuardedLock("SessionDB writer lock")
         # Read-path split (WAL only): reads borrow from a BOUNDED read-only pool so they
         # never queue behind writer flushes on self._lock (see _read_ctx); unbounded
         # per-thread connections pinned fds for the process lifetime and hit EMFILE.
@@ -357,11 +382,17 @@ class StoreHolder:
         self._wal_lock_guard: dict = {}  # lockguard.hold() record, see _open_writer
         self._db_corrupt, self._db_corrupt_reason = False, ""  # sticky quarantine (StateDbCorruptError)
         self._fts_usermerge_floor_applied = False  # one-shot usermerge-floor write guard
+        self._fts_automerge_disabled = False  # one-shot: automatic FTS5 merges off the writer path
         self._fts_enabled = self._fts_stale = self._trigram_available = False
         self._fts_unavailable_warned = False
         # The read connection each thread's open ``transcript_read_snapshot`` pinned.
         self._snapshot_pins = threading.local()
         self._conn = None
+        # The gateway event loop's own reader, used only when the pool is at capacity: the writer
+        # fallback would freeze every adapter behind in-flight writes. One loop thread, so one
+        # connection that is never contended. Depth counts nested reads; close() defers to the last.
+        self._loop_reader: Optional[sqlite3.Connection] = None
+        self._loop_reader_depth = 0
         self._maintenance_lock = threading.Lock()
         self._maintenance_db: Optional[sqlite3.Connection] = None
         # Async token accounting; distinct from self._lock so enqueue/flush never contends with writes.
@@ -413,8 +444,10 @@ class StoreHolder:
         mkdir_under_hermes_home(self.db_path.parent)
         try:
             # Serialize zero-byte check, quarantine, connect and schema commit so concurrent
-            # openers don't race the absent-path -> schema-commit window.
-            if not self.db_path.exists() or has_invalid_sqlite_header_preopen(self.db_path):
+            # openers don't race the absent-path -> schema-commit window. Only a positively
+            # observed SQLite header can bypass startup serialization: permission repair can
+            # reveal a damaged header after an indeterminate probe.
+            if not has_valid_sqlite_header_preopen(self.db_path):
                 # The directory must be writable before the lock file can be created in it; the
                 # directory never vanishes mid-quarantine, so checking it unlocked is race-free.
                 preflight_db_writability(self.db_path, db_label="state.db", directory_only=True)
@@ -529,8 +562,12 @@ class StoreHolder:
         """Connect + WAL/pragma setup for a writer connection (no schema init). Short timeout:
         jittered application-level retry handles contention, not SQLite's busy handler;
         isolation_level=None: explicit BEGIN IMMEDIATE."""
+        # The publication factory counts statement rows only while compaction telemetry is active
+        # (see settle_write_transaction); ordinary writes keep sqlite3's own shortcuts.
+        from hermes_state_publication import PublicationConnection
         conn = _connect_tracked_db(
             str(self.db_path), check_same_thread=False, timeout=1.0, isolation_level=None,
+            factory=PublicationConnection,
         )
         try:
             conn.row_factory = sqlite3.Row
@@ -689,6 +726,13 @@ class StoreHolder:
                     # permits == maxsize, load-bearing if they drift): surplus.
                     self._close_read_conn(conn)
             return
+        conn = checkout_loop_reader(self) if on_loop_thread() else None
+        if conn is not None:
+            try:
+                yield conn
+            finally:
+                return_loop_reader(self)
+            return
         if pooled_only:
             yield None
             return
@@ -821,13 +865,29 @@ class StoreHolder:
 
     def _execute_write(
         self, fn: Callable[[sqlite3.Connection], T], patience_s: Optional[float] = None,
+        *, session_id: Optional[str] = None, input_rows: Optional[int] = None,
+        session_ids: Any = (), skip_result: Any = None,
     ) -> T:
-        """Run *fn(conn)* as one write; time queued or retrying here counts as turn activity."""
-        with storage_write_in_progress():
-            return self._execute_write_unmarked(fn, patience_s)
+        """Run *fn(conn)* as one write; time queued or retrying here counts as turn activity.
+
+        ``session_id`` / ``session_ids`` name the sessions the write touches: an incognito one
+        (or an incognito turn scope) skips the write before SQLite sees any content and returns
+        ``skip_result``. ``session_id`` and ``input_rows`` also label a long writer-lock hold."""
+        from hermes_state_write_stalls import current_observation
+        # The long-hold warning reports through the active write observation; without the retired
+        # stall sampler none is active, so log it directly.
+        token = current_observation.set(_DIRECT_WARNINGS)
+        try:
+            with storage_write_in_progress():
+                return self._execute_write_unmarked(fn, patience_s, session_id=session_id, input_rows=input_rows,
+                                                    session_ids=session_ids, skip_result=skip_result)
+        finally:
+            current_observation.reset(token)
 
     def _execute_write_unmarked(  # health: allow CC -- lock retry, rollback and repair share one deadline
         self, fn: Callable[[sqlite3.Connection], T], patience_s: Optional[float] = None,
+        *, session_id: Optional[str] = None, input_rows: Optional[int] = None,
+        session_ids: Any = (), skip_result: Any = None,
     ) -> T:
         """Run *fn(conn)* inside BEGIN IMMEDIATE with jittered lock retry; commit
         is handled here (callers must not commit). Returns *fn*'s result.
@@ -846,35 +906,52 @@ class StoreHolder:
         # settlement unknown and must propagate — this helper owns non-idempotent transcript/counter
         # mutations, not just idempotent UPSERTs.
         ioerr_begin_retried = False
+        # Privacy and the long-hold label share one session identity. Transcript transactions
+        # pass the singular form, while batches pass session_ids.
+        from hermes_state_incognito import private_write, write_admission
+        from hermes_state_transactions import settle_write_transaction
+        session_ids = (session_ids, session_id)
         while True:
+            if private_write(session_ids):
+                return cast(T, skip_result)
             self._raise_if_db_corrupt(storage=True)
-            # NOTE: the replaced/generation live probe runs INSIDE the lock below,
-            # not here. close() mutates _conn and _db_sidecar_identity under that
-            # same lock, ending the WAL generation (SQLite unlinks the -wal/-shm
-            # sidecars on a clean close). A lock-free probe that races close() can
-            # observe the mid-teardown state — sidecars already unlinked while
-            # _db_sidecar_identity is not yet cleared — and misclassify this
-            # process's OWN clean close as an externally deleted generation,
-            # raising a sticky DeletedWalGenerationError that permanently refuses
-            # later writes (#105567). Inside the lock the probe only ever sees the
-            # stable post-close state (identity cleared → adopt / reopen path).
+            # NOTE: the AUTHORITATIVE replaced/generation probe runs INSIDE the lock below.
+            # close() mutates _conn and _db_sidecar_identity under that same lock, ending the
+            # WAL generation (SQLite unlinks the -wal/-shm sidecars on a clean close). A
+            # lock-free probe that races close() can observe the mid-teardown state — sidecars
+            # already unlinked while _db_sidecar_identity is not yet cleared — and misclassify
+            # this process's OWN clean close as an externally deleted generation, raising a
+            # sticky DeletedWalGenerationError that permanently refuses later writes (#105567).
+            # The lock-free pre-probe below can therefore only CLEAR the healthy path: any doubt
+            # (a mismatch, nothing recorded, an error) defers to the in-lock probe, which only
+            # ever sees the stable post-close state. Its stat()/pread syscalls stall in the
+            # kernel on a saturated disk, and under the lock that stalled every queued writer.
+            generation_clean = self._db_generation_probe_clean()
             fn_started = False
             try:
-                with writer_mutex_until(self._lock, deadline, db=self, site=write_site(fn)):
-                    self._raise_if_db_replaced()
+                acquisition_started = time.monotonic()
+                # Privacy admission is held through COMMIT, so entering incognito cannot race
+                # between the check and the disk write; rollback cannot unwrite WAL bytes.
+                with writer_mutex_until(self._lock, deadline, db=self, site=write_site(fn)), \
+                        write_admission(session_ids) as admitted:
+                    if not admitted:
+                        return cast(T, skip_result)
+                    if generation_clean:
+                        self._raise_if_db_generation_flagged()
+                    else:
+                        self._raise_if_db_replaced()
+                    if private_write(session_ids):
+                        return cast(T, skip_result)
                     if self._conn is None:  # close() raced this writer
                         self._reopen_after_close_locked(context="write")
-                    self._conn.execute("BEGIN IMMEDIATE")
-                    try:
-                        fn_started = True
-                        result = fn(self._conn)
-                        self._conn.commit()
-                    except BaseException:
-                        try:
-                            self._conn.rollback()
-                        except Exception:  # health: allow BLE001 S110 -- a failed rollback must not hide the error re-raised
-                            pass
-                        raise
+                    conn = cast(sqlite3.Connection, self._conn)  # reopen succeeded under the writer guard
+                    conn.execute("BEGIN IMMEDIATE")
+                    fn_started = True
+                    # Commits or rolls back; warns (callback, pid, bounded target, row count) when
+                    # acquisition or the hold crosses _WRITE_LOCK_WARN_S.
+                    result = settle_write_transaction(conn, fn, clock=time, logger=logger,
+                        warn_s=self._WRITE_LOCK_WARN_S, acquire_s=time.monotonic() - acquisition_started,
+                        session_id=session_id, input_rows=input_rows)
                 # Success — periodic best-effort checkpoint + FTS merge.
                 self._write_count += 1
                 if self._write_count % self._CHECKPOINT_EVERY_N_WRITES == 0:
@@ -951,13 +1028,15 @@ class StoreHolder:
 
     def _write_sql(
         self, sql: str, params: Any = (), *, many: bool = False, patience_s: Optional[float] = None,
+        session_ids: Any = (),
     ) -> None:
         """Run one INSERT/UPDATE/DELETE through ``_execute_write``."""
         def _do(conn):
             (conn.executemany if many else conn.execute)(sql, params)
-        self._execute_write(_do, patience_s=patience_s)
+        self._execute_write(_do, patience_s=patience_s, session_ids=(session_ids, params,))
 
-    def _write_rowcount(self, sql: str, params: Any = (), *, patience_s: Optional[float] = None) -> int:
+    def _write_rowcount(self, sql: str, params: Any = (), *, patience_s: Optional[float] = None,
+                        session_ids: Any = ()) -> int:
         """Run one UPDATE/DELETE through ``_execute_write``; return rows changed
         (``SELECT changes()`` when the driver reports None / negative)."""
         def _do(conn):
@@ -965,7 +1044,7 @@ class StoreHolder:
             if rowcount is None or rowcount < 0:
                 rowcount = conn.execute("SELECT changes()").fetchone()[0]
             return rowcount
-        return self._execute_write(_do, patience_s=patience_s)
+        return self._execute_write(_do, patience_s=patience_s, session_ids=(session_ids, params,), skip_result=0)
 
     def _read_one(self, sql: str, params: Any = ()) -> Optional[sqlite3.Row]:
         """``fetchone()`` of one read-only statement via ``_read_ctx``."""
@@ -1002,7 +1081,8 @@ class StoreHolder:
 
     def _ensure_db_file_generation(self) -> None:
         """Mint a once-per-file generation stamp (state_meta + application_id). First opener wins (INSERT
-        OR IGNORE); application_id is written only while 0 so racers converge. PASSIVE checkpoint only.
+        OR IGNORE); application_id is written only while 0 so racers converge. Skip the checkpoint only
+        when the generation's application_id is already visible in the main file. PASSIVE checkpoint only.
 
         See #45383.
         """
@@ -1018,7 +1098,8 @@ class StoreHolder:
                 row = self._conn.execute(
                     "SELECT value FROM state_meta WHERE key = ?", (_STATE_DB_GENERATION_KEY,),
                 ).fetchone()
-                if not (row and row[0]):
+                generation_needs_checkpoint = not (row and row[0])
+                if generation_needs_checkpoint:
                     self._conn.execute(
                         "INSERT OR IGNORE INTO state_meta (key, value) VALUES (?, ?)",
                         (_STATE_DB_GENERATION_KEY, token),
@@ -1034,11 +1115,17 @@ class StoreHolder:
                 if current == 0:
                     current = (int(token[:8], 16) & 0x7FFFFFFF) or 1
                     self._conn.execute(f"PRAGMA application_id={current}")
+                    generation_needs_checkpoint = True
                 self._db_file_application_id = current
-                try:
-                    self._conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
-                except sqlite3.Error:
-                    pass
+                if generation_needs_checkpoint or _read_sqlite_application_id(self.db_path) != current:
+                    try:
+                        # A reader can block the first PASSIVE checkpoint; WAL-visible
+                        # values alone do not prove durability. The header is written
+                        # after the row, so retry until it reaches the main DB. Use the
+                        # lock-safe probe; a settled warm open still skips the write.
+                        self._conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+                    except sqlite3.Error:
+                        pass
         except sqlite3.Error as exc:
             logger.debug("state.db generation stamp skipped: %s", exc)
 
@@ -1148,11 +1235,39 @@ class StoreHolder:
 
     def _raise_if_db_replaced(self) -> None:
         """Sticky-flag fast path (no log spam on every write), then the live probe."""
+        self._raise_if_db_generation_flagged()
+        self._halt_if_db_generation_changed()
+
+    def _raise_if_db_generation_flagged(self) -> None:
+        """The sticky replaced / lost-generation flags only (no filesystem syscalls)."""
         if self._db_replaced:
             raise StateDbReplacedError(_STATE_DB_REPLACED_MSG)
         if self._db_wal_generation_lost:
             raise DeletedWalGenerationError(_DELETED_WAL_GENERATION_MSG)
-        self._halt_if_db_generation_changed()
+
+    def _db_generation_probe_clean(self) -> bool:
+        """Lock-free healthy-path probe for writes: True only when the main file and every
+        recorded sidecar still carry the identities recorded under ``self._lock`` and the
+        header's application_id still matches. Pure (never adopts, never flags): any doubt
+        returns False so the authoritative probe runs under the lock (see _execute_write_unmarked)."""
+        if self._db_replaced or self._db_wal_generation_lost:
+            return False
+        try:
+            recorded_main, recorded_sidecars = self._db_file_identity, self._db_sidecar_identity
+            if recorded_main is None or (self._wal_active and not recorded_sidecars):
+                return False
+            if _stat_db_file_identity(self.db_path) != recorded_main:
+                return False
+            recorded_app = int(self._db_file_application_id or 0)
+            if recorded_app:
+                disk_app = _read_sqlite_application_id(self.db_path)
+                if disk_app and disk_app != recorded_app:
+                    return False
+            base = os.fspath(self.db_path)
+            return all(_stat_db_file_identity(Path(base + suffix)) == ident
+                       for suffix, ident in (recorded_sidecars or {}).items())
+        except Exception:  # health: allow BLE001 -- any doubt defers to the authoritative in-lock probe
+            return False
 
     @classmethod
     def _is_structural_corruption_error(cls, exc: BaseException) -> bool:
@@ -1395,6 +1510,7 @@ class StoreHolder:
             self._read_conns_closed = True
         while self._evict_one_idle_read_conn():
             pass
+        close_loop_reader_if_closed(self)  # a loop read in flight closes it on exit instead
         with self._maintenance_lock, self._lock:
             if self._conn:
                 generation_lost = not self.read_only and (
@@ -1470,14 +1586,23 @@ class StoreHolder:
 
     def get_meta(self, key: str) -> Optional[str]:
         """Read state_meta[key] on self._lock (not _read_ctx): fts_rebuild_step reads progress before its
-        write transaction and a WAL reader would not see it."""
-        with self._lock:
-            row = self._conn.execute("SELECT value FROM state_meta WHERE key = ?", (key,)).fetchone()
+        write transaction and a WAL reader would not see it. The gateway event loop never writes there,
+        so it reads committed state through ``_read_ctx`` instead of waiting on writers (goal, loop and
+        heartbeat snapshots read meta on the loop)."""
+        if on_loop_thread():
+            with self._read_ctx(reopen=False) as conn:  # closed raises, as the writer path did
+                row = conn.execute("SELECT value FROM state_meta WHERE key = ?", (key,)).fetchone()
+        else:
+            with self._lock:
+                row = self._conn.execute("SELECT value FROM state_meta WHERE key = ?", (key,)).fetchone()
         return None if row is None else row[0]
 
     def set_meta(self, key: str, value: str, *, cursor: Optional[sqlite3.Cursor] = None) -> None:
         """Upsert state_meta[key]; with ``cursor`` the write is inline (the caller already holds a
         transaction — nesting BEGIN IMMEDIATE would deadlock)."""
+        from hermes_state_incognito import private_write
+        if private_write((key, value)):
+            return
         sql = (
             "INSERT INTO state_meta (key, value) VALUES (?, ?) "
             "ON CONFLICT(key) DO UPDATE SET value = excluded.value"

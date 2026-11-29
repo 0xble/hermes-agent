@@ -530,8 +530,8 @@ class SessionRuntimeRepository(Protocol):
 
     # Writes
 
-    def begin_epoch(self, *, instance_id: str) -> int:
-        """Advance the store's authority epoch (1 on first acquisition), record ``instance_id`` as holder, return it. The bump is a takeover and an owner captures the epoch once at boot, so the caller must own the profile: while another process holds the profile's gateway ownership the bump raises ``AuthorityRefusal('ownership_conflict', field='runtime_epoch')`` and the epoch is unchanged; a reservation this process holds is granted. A store with no profile directory (the reference backend) has no owner to fence out and never refuses."""
+    def begin_epoch(self, *, instance_id: str, successor: bool = False) -> int:
+        """Advance the store's authority epoch (1 on first acquisition), record ``instance_id`` as holder, return it. ``successor`` is passed only by a zero-cut promotion: its predecessor still holds the sibling gateway slot while it finishes its in-flight turns, so that holder does not refuse the bump. The bump is a takeover and an owner captures the epoch once at boot, so the caller must own the profile: while another process holds the profile's gateway ownership the bump raises ``AuthorityRefusal('ownership_conflict', field='runtime_epoch')`` and the epoch is unchanged; a reservation this process holds is granted. A store with no profile directory (the reference backend) has no owner to fence out and never refuses."""
         ...
 
     def prepare_mutation(self, epoch: int, *, principal_id: str, session_id: str, request_id: str, expected_revision: int, command: MutationCommand, expected_generation: int | None = None, live_guard: GateRefusal | None = None) -> LocalSnapshot | MutationOutcome:
@@ -589,6 +589,10 @@ class SessionRuntimeRepository(Protocol):
 
     def current_epoch(self) -> int | None:
         """The stored epoch, ``None`` before the first ``begin_epoch``."""
+        ...
+
+    def epoch_holder(self) -> tuple[int, str] | None:
+        """``(epoch, instance_id)`` the last ``begin_epoch`` recorded, ``None`` before the first."""
         ...
 
     def has_mutation_receipt(self, principal_id: str, session_id: str, request_id: str) -> bool:

@@ -2127,18 +2127,107 @@ def _rescope_fallback_extra_body(agent, old_model: str, old_provider: str, old_b
         logger.debug("Failed to resolve extra_body for fallback %s; keeping current: %s", agent.model, _eb_err)
 
 
-def try_activate_fallback(agent, reason: FailoverReason | None = None, reset_at=None) -> bool:
+def _buffer_fallback_notice(agent, notice: str) -> None:
+    """Show a fallback-switch notice at the switch (``fallback_notice.announce_fallback_switch``:
+    status rail, held on a background wake turn)."""
+    from agent.fallback_notice import announce_fallback_switch
+    announce_fallback_switch(agent, notice)
+
+
+def _rate_limit_fallback_notice(agent, reason, shared_adoption, old_model, fb_model, fb_provider):
+    """Choose the user notice for a fallback switch.
+
+    Returns ``(use_generic, notice)``: ``use_generic`` selects the pre-existing generic notice;
+    otherwise ``notice`` is the shared outage notice, or None to stay silent. Silence is
+    reserved for switches the user was already told about: a session adopting a shared outage,
+    or a re-arm of the same outage that lands on the model the claimed notice already
+    announced. Missing shared state (a failed write) or a move to a different model than the
+    one announced keeps a notice.
+    """
+    from agent.fallback_cooldown import _SHARED_COOLDOWN_REASONS
+    if reason not in _SHARED_COOLDOWN_REASONS:
+        return True, None
+    if shared_adoption:
+        return False, None  # one notice per outage: another session already announced it
+    record = getattr(agent, "_shared_primary_cooldown_record", None)
+    if not isinstance(record, dict) or not record.get("outage_id"):
+        return True, None  # shared state unavailable; never drop the notice
+    target = (str(fb_model), str(fb_provider or "").strip().lower())
+    try:
+        from agent.shared_primary_cooldown import announced_fallback, claim_outage_notice, route_from_record
+        route = route_from_record(record)
+        outage_id = str(record["outage_id"])
+        if claim_outage_notice(route, outage_id, fallback=target):
+            state = "overloaded" if record.get("reason") == FailoverReason.overloaded.value else "rate-limited"
+            try:
+                reset_at = float(record["reset_at"])
+                reset_label = datetime.fromtimestamp(reset_at).astimezone().strftime("%H:%M %Z")
+            except (KeyError, TypeError, ValueError, OSError, OverflowError):
+                reset_at, reset_label = None, "the cooldown expiry"
+            if reset_at is not None and reset_at <= time.time():
+                # The recorded reset already passed. Do not imply an active
+                # recovery window or promise that the primary is back.
+                return False, (f"⚠️ {old_model} was {state}; using {fb_model} via "
+                               f"{fb_provider} while the primary is rechecked.")
+            return False, f"⚠️ {old_model} is {state} until {reset_label}; using {fb_model} via {fb_provider} until then."
+        if announced_fallback(route, outage_id) == target:
+            return False, None
+    except Exception:
+        logger.debug("Shared outage notice claim failed; using the generic notice", exc_info=True)
+    return True, None
+
+
+def _finalize_fallback_route(agent, provider: str) -> None:
+    """Apply bookkeeping shared by a normal fallback bind and an earlier-route reclaim."""
+    rewrite_prompt_model_identity(agent, agent.model, provider)
+    # The stale-call streak measured the OLD provider; carrying it over would
+    # short-circuit the fresh fallback before its first stream attempt.
+    _reset_stale_streak(agent)
+    from agent.native_compaction import resolve_native_compaction_capabilities
+    agent.runtime_capabilities = resolve_native_compaction_capabilities(
+        model=agent.model, base_url=agent.base_url, provider=provider,
+        is_codex_backend=provider == "openai-codex")
+    agent._provider_fallback_route = (str(agent.model), str(provider))
+
+
+def try_activate_fallback(
+    agent, reason: FailoverReason | None = None, reset_at=None, *,
+    _shared_cooldown_record=None,
+) -> bool:
     """Switch to the next fallback model/provider in the chain; False when exhausted. Swaps client,
     model slug and provider in place so the retry loop continues on the new backend; client
-    construction goes through resolve_provider_client (no duplicated provider→key mappings)."""
-    from agent.fallback_cooldown import _arm_rate_limit_cooldown, switch_deferred_by_reset
-    from agent.fallback_notice import announce_fallback_switch, fallback_trigger_text
+    construction goes through resolve_provider_client (no duplicated provider→key mappings).
+
+    ``_shared_cooldown_record`` is used only by a newly-created agent adopting an outage that
+    another process already armed; it must not re-arm the record or emit a duplicate notice.
+    """
+    if getattr(agent, "_turn_independent_attempt_active", False) is True:
+        return False
+    from agent.fallback_cooldown import _arm_rate_limit_cooldown, mark_fallback_route, switch_deferred_by_reset
+    from agent.fallback_notice import buffer_fallback_route_notice, resolved_route
+    shared_adoption = isinstance(_shared_cooldown_record, dict)
+    new_fallback_episode = not getattr(agent, "_provider_fallback_active", False)
+    if new_fallback_episode and not shared_adoption:
+        # An older episode's deadline must not authorize recovery; an uncooled one gets a bounded re-check.
+        from agent.fallback_route_recovery_uncooled import begin_uncooled_episode
+        begin_uncooled_episode(agent, reason)
     if switch_deferred_by_reset(agent, reason, reset_at):
         return False
-    cooldown_seconds = _arm_rate_limit_cooldown(agent, reason, reset_at=reset_at)
+    if shared_adoption:
+        agent._shared_primary_cooldown_record = _shared_cooldown_record
+        agent._fallback_episode_cooled = True
+        remaining = max(0, math.ceil(float(_shared_cooldown_record.get("reset_at", 0)) - time.time()))
+        agent._rate_limited_until = time.monotonic() + remaining
+        agent._rate_limit_backoff_count = int(_shared_cooldown_record.get("backoff_count", 0) or 0)
+        cooldown_seconds = remaining
+    else:
+        cooldown_seconds = _arm_rate_limit_cooldown(agent, reason, reset_at=reset_at)
     while True:
         if agent._fallback_index >= len(agent._fallback_chain):
-            return _fallback_chain_exhausted(agent, reason)
+            if getattr(agent, "_shared_primary_probe_token", None):
+                from agent.shared_primary_cooldown import settle_primary_probe_on_exit
+                settle_primary_probe_on_exit(agent, reason=reason, reset_at=reset_at)
+            return _fallback_chain_exhausted(agent, reason, cooldown_armed=cooldown_seconds is not None)
         fb = agent._fallback_chain[agent._fallback_index]
         agent._fallback_index += 1
         fb_key = _fallback_entry_key(fb)
@@ -2149,44 +2238,75 @@ def try_activate_fallback(agent, reason: FailoverReason | None = None, reset_at=
         fb_model = (fb.get("model") or "").strip()
         if _should_skip_fallback_candidate(agent, fb, fb_key, fb_provider, fb_model, unavailable):
             continue
+        reservation = None
+        try:
+            from agent.spare_guards import reserve_fallback_route
+            reservation = reserve_fallback_route(agent, fb)
+            if not reservation:
+                continue
+        except Exception:
+            logger.debug("Spare fallback admission check failed; keeping the route available", exc_info=True)
 
+        reservation_committed = False
         try:
             from agent.route_binding import bind_route_entry
+            old_route = resolved_route(agent)
+            agent._billing_fallback_attempt = reason == FailoverReason.billing
             bound = bind_route_entry(agent, fb, fb_provider, fb_model)
+            agent._billing_fallback_attempt = False
             if bound is None:
                 logger.warning("Fallback to %s failed: provider not configured", fb_provider)
-                unavailable.add(fb_key)
+                from hermes_cli.fallback_config import same_fallback_model
+                pinned = getattr(agent, "_pinned_fallback_model", None)
+                pin_rejection = (
+                    isinstance(pinned, str)
+                    and pinned
+                    and not same_fallback_model(pinned, fb_model)
+                )
+                if not pin_rejection:
+                    unavailable.add(fb_key)
+                _release_spare_lease(agent, reservation)
                 continue
             old_model, old_provider = bound
             fb_model = agent.model  # normalized by the binder
-            rewrite_prompt_model_identity(agent, fb_model, fb_provider)
-
-            notice = (
-                f"⚠️ Model fallback: {old_model} via {old_provider} could not respond "
-                f"({fallback_trigger_text(agent, reason)}); using {fb_model} via {fb_provider}.")
-            if cooldown_seconds is not None:
-                remaining = max(0, math.ceil(agent._rate_limited_until - time.monotonic()))
-                notice += f" Primary retry eligible in ~{remaining} s; recovery is not guaranteed."
-            announce_fallback_switch(agent, notice)
-            # ``_fallback_activated`` is also reused by `/model --once` restoration; separate
-            # provenance so the restore path only emits a recovery notice after a real fallback.
+            if getattr(agent, "_shared_primary_probe_token", None):
+                from agent.shared_primary_cooldown import settle_primary_probe_on_exit
+                settle_primary_probe_on_exit(agent, reason=reason, reset_at=reset_at)
+            from agent.spare_guards import commit_fallback_route
+            commit_fallback_route(agent, reservation)
+            reservation_committed = True
+            buffer_fallback_route_notice(
+                agent, reason, shared_adoption, old_model, old_provider, old_route, cooldown_seconds)
+            # Provenance apart from ``_fallback_activated`` (`/model --once`): recovery notice + turn-scoped row (#152333).
             agent._provider_fallback_active = True
-            agent._provider_fallback_route = (str(fb_model), str(fb_provider))
+            _finalize_fallback_route(agent, fb_provider)
+            mark_fallback_route(agent, fb_model)
+            from agent.fallback_attribution import note_fallback
+            note_fallback(agent, old_model, fb_model, fb_provider, reason)
             _log_fallback_activated(agent, reason, old_model, old_provider, fb_model, fb_provider)
             from hermes_cli.observability.shared_metrics_events import record_fallback
             record_fallback(from_provider=old_provider, to_provider=fb_provider, reason=reason)
-            # The stale-call streak measured the OLD provider; carrying it over would
-            # short-circuit the fresh fallback before its first stream attempt.
-            _reset_stale_streak(agent)
-            from agent.native_compaction import resolve_native_compaction_capabilities
-            agent.runtime_capabilities = resolve_native_compaction_capabilities(
-                model=agent.model, base_url=agent.base_url, provider=fb_provider, is_codex_backend=fb_provider == "openai-codex")
             return True
         except Exception as e:
+            agent._billing_fallback_attempt = False
             if fb_provider == "nous":
                 unavailable.add(fb_key)
+            if not reservation_committed:
+                _release_spare_lease(agent, reservation)
             logger.error("Failed to activate fallback %s: %s", fb_model, e)
             continue  # try next in chain
+
+
+def _release_spare_lease(agent, reservation=None) -> None:
+    """Roll back an admission or release the child's currently held lease."""
+    try:
+        from agent.spare_guards import release_fallback_route
+        if reservation is not None:
+            release_fallback_route(agent, _lease=reservation)
+        else:
+            release_fallback_route(agent)
+    except Exception:
+        logger.debug("Spare lease release failed", exc_info=True)
 
 
 # Keys outside the Chat Completions schema that strict gateways (Fireworks-backed OpenCode

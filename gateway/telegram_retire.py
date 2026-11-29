@@ -62,13 +62,18 @@ def state_key(source):
     return f"{PREFIX}{source.profile or 'default'}:{source.chat_id}:{source.thread_id}"
 
 
+def topic_store(runner):
+    """The runner's storage interface handle for the active profile scope, or None (storage unavailable)."""
+    return getattr(runner, "persistence", None)
+
+
 async def load(runner, source):
     if source.platform != Platform.TELEGRAM or not source.thread_id:
         return None
-    db = getattr(runner, "_session_db", None)
-    if db is None:
+    store = await asyncio.to_thread(topic_store, runner)
+    if store is None:
         return None
-    raw = await db.get_meta(state_key(source))
+    raw = await store.aio.state_meta.get(state_key(source))
     return json.loads(raw) if isinstance(raw, str) and raw else None
 
 
@@ -92,14 +97,14 @@ async def save(runner, source, state, *, force=False, expected_generation="", re
         if retry_of and (not current or current["generation"] != retry_of or current["phase"] != "failed"
                          or current.get("user_active_at")):
             raise RetirementSuperseded
-        await runner._session_db.set_meta(state_key(source), json.dumps(state))
+        await topic_store(runner).aio.state_meta.set(state_key(source), json.dumps(state))
 
 
 async def request(runner, source, *, target=None, now=False, cancel=False, owners=None, reason="", generation="", context="",
                   retry_of="", auto_retries=0):
     if source.platform != Platform.TELEGRAM or not source.thread_id or str(source.thread_id) in {"0", "1"}:
         raise TopicRequestError("Retirement requires a non-General Telegram topic.")
-    if runner._session_db is None:
+    if await asyncio.to_thread(topic_store, runner) is None:
         raise TopicRequestError("Session storage is unavailable. The topic was not changed.")
     existing = await load(runner, source)
     from gateway.telegram_retire_prepare import save_decision, validate_decision
@@ -271,11 +276,12 @@ async def _unbind(runner, source, state):
     profile = source.profile or "default"
     from gateway.telegram_retire_prepare import redirect_owner
     await redirect_owner(runner, source, state)
-    await runner._session_db.delete_telegram_topic_binding(
+    store = topic_store(runner)
+    await store.aio.routing.delete_topic_binding(
         chat_id=str(source.chat_id), thread_id=str(source.thread_id), profile_name=profile)
     if not await asyncio.to_thread(runner.session_store.unbind_session, state["session_key"], state["session_id"]):
         raise RuntimeError("Topic routing changed before unbinding, session was preserved")
-    if not await runner._session_db.unbind_gateway_session_peer(state["session_key"], state["session_id"]):
+    if not await store.aio.routing.unbind_session_peer(state["session_key"], state["session_id"]):
         raise RuntimeError("Persisted topic routing changed before unbinding, session was preserved")
     state["phase"] = "done"
     await save(runner, source, state)
@@ -534,9 +540,11 @@ async def _auto_retry(runner, source, generation):
 
 
 async def resume_all(runner):
-    if getattr(runner, "_session_db", None) is None:
+    store = await asyncio.to_thread(topic_store, runner)
+    if store is None:
         return
-    for _, raw in await runner._session_db.list_meta_prefix(PREFIX):
+    for entry in await store.aio.state_meta.list_prefix(PREFIX):
+        raw = entry.value
         try:
             state = json.loads(raw)
             if state["phase"] not in {"cancelled", "done"}:

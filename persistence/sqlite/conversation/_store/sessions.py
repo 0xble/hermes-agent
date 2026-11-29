@@ -22,7 +22,9 @@ from persistence.sqlite.conversation._store.sql_common import (
 from persistence.sqlite.conversation._store.compression import (
     _CHAIN_CAP, _UNSET_CREATED_SQL, get_compression_chain, get_compression_tip,
 )
-from persistence.sqlite.conversation._store.core import CANONICAL_BOT_CHAT_TITLE, _delete_unreferenced_system_prompts, _session_row_dict
+from persistence.sqlite.conversation._store.core import (
+    CANONICAL_BOT_CHAT_TITLE, _delete_unreferenced_system_prompts, _replace_prompt_reference, _session_row_dict,
+)
 from persistence.sqlite.conversation._store.messages import _bump_conversation_generation, _display_messages_from_conn, _is_explicit_fork_child_row
 from persistence.sqlite.conversation._store.portability import _compact_session_cols
 from persistence.sqlite.conversation._store.write_guards import _guarded_ids
@@ -659,13 +661,26 @@ def update_session_meta(
 
 def update_system_prompt(holder: StoreHolder, session_id: str, system_prompt: Optional[str]) -> None:
     """Store the full assembled system prompt snapshot."""
+    holder._execute_write(lambda conn: _replace_prompt_reference(holder, conn, session_id, system_prompt),
+                          session_ids=(session_id,))
+
+
+def clear_system_prompt_if_unchanged(
+    holder: StoreHolder, session_id: str, *, expected_prompt: str, expected_tool_names: Optional[str],
+) -> bool:
+    """Clear the stored prompt only while the prompt/pin pair still reads as inspected, in one write."""
     def _do(conn):
-        conn.execute(
-            "UPDATE sessions SET system_prompt_hash = ?, system_prompt = NULL WHERE id = ?",
-            (holder._store_system_prompt(conn, system_prompt), session_id),
-        )
-        _delete_unreferenced_system_prompts(conn)
-    holder._execute_write(_do)
+        row = conn.execute(
+            "SELECT COALESCE(sp.prompt, s.system_prompt), COALESCE(tp.prompt, s.tool_names) "
+            "FROM sessions s LEFT JOIN system_prompts sp ON sp.hash = s.system_prompt_hash "
+            "LEFT JOIN system_prompts tp ON tp.hash = s.tool_names WHERE s.id = ?",
+            (session_id,),
+        ).fetchone()
+        if row is None or tuple(row) != (expected_prompt, expected_tool_names):
+            return False
+        _replace_prompt_reference(holder, conn, session_id, None)
+        return True
+    return holder._execute_write(_do, session_ids=(session_id,), skip_result=False)
 
 
 def update_session_tool_names(holder: StoreHolder, session_id: str, pin: Any) -> None:
@@ -674,11 +689,8 @@ def update_session_tool_names(holder: StoreHolder, session_id: str, pin: Any) ->
     is stored in the same content-addressed ``system_prompts`` table and the column holds its hash
     (legacy rows: an inline JSON name list); ``get_session`` resolves either."""
     payload = json.dumps(pin) if pin is not None else None
-    def _do(conn):
-        conn.execute("UPDATE sessions SET tool_names = ? WHERE id = ?",
-                     (holder._store_system_prompt(conn, payload), session_id))
-        _delete_unreferenced_system_prompts(conn)
-    holder._execute_write(_do)
+    holder._execute_write(lambda conn: _replace_prompt_reference(holder, conn, session_id, payload, tool_names=True),
+                          session_ids=(session_id,))
 
 
 def update_session_model(

@@ -192,10 +192,12 @@ async def test_stopping_a_profile_mid_recovery_leaves_no_reply_stranded(tmp_path
     assert len(sent) == (1 if stop_during == "send" else 0)
 
     # The profile starts again and its next sweep runs.
-    assert await runner._redeliver_failed_obligations_for_platform(Platform.TELEGRAM, profile="work") == 3
+    assert await runner._redeliver_failed_obligations_for_platform(Platform.TELEGRAM, profile="work") == (
+        2 if stop_during == "send" else 3)
+    assert len(sent) == 3
+    assert all(sum(text.endswith(f"answer {oid}") for text in sent) == 1 for oid in ("ob-1", "ob-2", "ob-3"))
     with raw_holder(storage_handle(ledger._scope().profile_dir))._read_ctx() as conn:
         states = {oid: conn.execute(
             "SELECT state FROM delivery_obligations WHERE obligation_id=?", (oid,)).fetchone()[0]
             for oid in ("ob-1", "ob-2", "ob-3")}
-
     assert states == {"ob-1": "delivered", "ob-2": "delivered", "ob-3": "delivered"}

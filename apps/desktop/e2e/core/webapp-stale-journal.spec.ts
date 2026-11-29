@@ -218,6 +218,11 @@ async function phoneReopens(phone: Phone, sandbox: CoreSandbox): Promise<{ tab: 
   return { tab, newestPage }
 }
 
+// The 4 x 32 tool rounds cross the 64k sandbox window's compaction threshold mid-turn, and the
+// compacted transcript re-keys the scripted turn (run 45783683759). Journal replay is this spec's
+// contract; lineage-compaction-prompt.spec.ts owns compaction inside a turn. Both journeys here run with it off.
+const JOURNAL_CONFIG = `compression:\n  enabled: false\n`
+
 test('a Webapp tab that died mid-turn does not replay that turn after the newest reply', async () => {
   test.setTimeout(480_000)
   const hold = gate()
@@ -293,7 +298,7 @@ test('a Webapp tab that died mid-turn does not replay that turn after the newest
     } finally {
       hold.open()
     }
-  })
+  }, JOURNAL_CONFIG)
 })
 
 test('a Webapp tab whose gateway died mid-turn still shows the streamed reply after a restart', async () => {
@@ -321,5 +326,5 @@ test('a Webapp tab whose gateway died mid-turn still shows the streamed reply af
     } finally {
       hold.open()
     }
-  })
+  }, JOURNAL_CONFIG)
 })

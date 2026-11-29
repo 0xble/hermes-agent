@@ -182,7 +182,7 @@ from tools.environments.base import EnvironmentConnectionError
 # Tool description for LLM
 TERMINAL_TOOL_DESCRIPTION = """Run shell commands on the OS/shell/backend named in your environment section. The cwd and env persist between calls: activate a virtualenv or export once. Output is truncated, full text saved to a file; never pipe through head/tail just to shorten output.
 
-Foreground (default) returns when done; to wait a fixed time, sleep in the foreground, never a background or polling loop. Health-check background servers separately; use process_manage for jobs. Trust the result's "cwd" after a cd."""
+Foreground (default) returns when done, even with a high timeout; to wait a fixed time, sleep in the foreground, never a background or polling loop. Never use a standalone foreground sleep or timer to wait for another process; use the process wait action or run the actual command with its timeout. Health-check background servers separately; use process_manage for jobs. Trust the result's "cwd" after a cd."""
 
 # Appended by model_tools._rewrite_terminal only when the session has the tools they name: a
 # terminal-only session must not be told to avoid its only file route. Kept last in the description
@@ -1480,16 +1480,37 @@ def _run_foreground(
             # bounded_capture: model-facing output keeps a head/tail window
             # while streaming so a verbose command can't OOM the gateway;
             # internal env.execute() consumers stay unbounded.
+            from tools.code_execution_rpc import cell_deadline
+            deadline = cell_deadline.get()
+            if bound_turn_origin() == "cron" and deadline is not None:
+                # Recompute per attempt from the absolute host deadline: setup/retries
+                # and earlier calls spent this budget. Leave explicit cleanup/reply slack
+                # BEFORE rounding down; a fractional remainder is not a safety margin.
+                effective_timeout = min(
+                    effective_timeout, int(deadline - time.monotonic() - _CRON_CELL_CLEANUP_MARGIN_S),
+                )
+                if effective_timeout <= 0:
+                    return _error_json(
+                        "Command not started: execute_code cell deadline expired", exit_code=124,
+                    )
             # Only the session's inherited cwd may fall back (the result tells the model); a
             # ``workdir`` the model named is refused, or a typo would run ``rm -f ./*`` a level up.
             result = env.execute(
-                command, timeout=effective_timeout, cwd=command_cwd, bounded_capture=True,
+                execution_command or command, timeout=effective_timeout, cwd=command_cwd, bounded_capture=True,
                 allow_cwd_fallback=not workdir,
-                **_yield_kwargs(command, env_type=env_type, cwd=command_cwd, effective_task_id=eff,
+                **_yield_kwargs(command, yield_to_background_handler, env_type=env_type,
+                                cwd=command_cwd, effective_task_id=eff,
                                 task_id=task_id, session_key=session_key),
+                **({"yield_after_seconds": yield_after_seconds, "yield_when": yield_when}
+                   if yield_after_seconds is not None else {}),
             )
             break
         except Exception as e:
+            if current_execution():
+                return _error_json(_redact_terminal_error_text(
+                    f"Selected-node command outcome is unknown: {type(e).__name__}: {e}. "
+                    "The command may have taken effect. Inspect this node before retrying, do not replay it."),
+                    status="unknown")
             # A backend exception (e.g. an SSH connect timeout) never reached an exit status, so it
             # is not a terminal outcome; Hermes' own deadline arrives as ``hermes_timed_out``.
             if "timeout" in str(e).lower():

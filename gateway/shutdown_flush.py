@@ -410,11 +410,20 @@ def _quarantine_spool_file(path: Path, session_id: str, exc: BaseException) -> N
                    session_id, exc, target)
 
 
+# Source bytes of decoded payloads one recovery pass may hold for replay. Past it, files are re-read at
+# replay so recovery memory stays bounded however large the backlog; below it, each is parsed once.
 _RETAINED_PAYLOAD_BUDGET = 512 * 1024
 
 
 def _scan_flush_files(paths) -> tuple[list[tuple[Path, Any]], bool]:
-    """Order recovery payloads, retaining small decoded payloads to avoid a second read."""
+    """Order recovery payloads by :func:`_spool_sort_key`, as :func:`drain_transcript_spool` does,
+    reading each file once. The store restores a conversation by AUTOINCREMENT id and spool files
+    have random names, so any other order permanently scrambles the recovered transcript.
+
+    Returns the ordered ``(path, retained)`` pairs and whether any payload needs the shared default
+    state.db. ``retained`` is the decoded payload while :data:`_RETAINED_PAYLOAD_BUDGET` lasts, the
+    decode error for an unparseable file (sorted last by name), or None for a file the caller re-reads.
+    """
     entries, budget, needs_ambient_db = [], _RETAINED_PAYLOAD_BUDGET, False
     for path in paths:
         try:
@@ -422,6 +431,7 @@ def _scan_flush_files(paths) -> tuple[list[tuple[Path, Any]], bool]:
             payload = json.loads(text)
             if not isinstance(payload, dict):
                 raise ValueError("payload must be an object")
+        # OSError: unreadable; ValueError: bad JSON or bytes; RecursionError: nesting too deep.
         except (OSError, ValueError, RecursionError) as exc:
             entries.append(((1, 0.0, 0.0, path.name), path, exc))
             continue
@@ -441,24 +451,32 @@ def _order_flush_files(paths) -> list[Path]:
 
 
 def _payload_needs_ambient_db(payload: dict[str, Any]) -> bool:
+    """Legacy session_id rows and transcript-cap drops replay into the shared default state.db."""
     data = payload.get("data")
     return payload.get("reason") == TRANSCRIPT_CAP_DROP_REASON or bool(
         isinstance(data, dict) and data.get("session_id"))
 
 
-OTHER_PLATFORM_PENDING = object()
-CLAIMED_FOLLOWUP = object()
-DROP_PENDING = object()
+OTHER_PLATFORM_PENDING = object()  # retained for a different adapter's reconnect, not a failure
+CLAIMED_FOLLOWUP = object()  # queued in memory, disk copy retained until adapter accepts replay
+DROP_PENDING = object()  # obsolete or unsafe drain arrival; delete without transcript append
+# A stale (>24h) shutdown follow-up waits for its decline note's delivery path only this long.
+# Its session may be pruned, suspended, or never reconnect; without a bound the spool is kept
+# and re-scanned on every boot with no recorded outcome.
 _STALE_FOLLOWUP_RETENTION_SECS = 7 * 24 * 60 * 60
 
 
 def _drop_stale_followup(session_key: str) -> object:
+    """Record the one visible decision for a stale follow-up whose note cannot be sent."""
     outcome_logger.info("Restart recovery outcome: session=%s outcome=%s",
                         session_key, "skipped:stale:note-unavailable")
     return DROP_PENDING
 
 
 def _upgrade_shutdown_follow_up(payload: dict[str, Any], data: dict[str, Any]) -> dict[str, Any]:
+    """Shutdown follow-ups are independent future turns even when the answered predecessor's
+    resume marker was cleared by delivery recovery. Upgrade legacy spools at read time too:
+    False from the deferral callback otherwise appends them to history and deletes the spool."""
     if payload.get("reason") in ("shutdown_follow_up", "turn_lease_wait"):
         return {**data, "drain_deferred": True, "shutdown_follow_up": True,
                 "_recovery_reason": payload["reason"]}
@@ -466,6 +484,12 @@ def _upgrade_shutdown_follow_up(payload: dict[str, Any], data: dict[str, Any]) -
 
 
 def _drop_drain_deferred(path: Path, text: str, data: dict[str, Any], *, keep_expired: bool = False) -> bool:
+    """An expired drain arrival, or a spooled built-in control command, is never replayed.
+
+    With ``keep_expired`` an expired spool is flagged ``_recovery_stale`` instead, so its follow-up
+    owner can decline it visibly rather than deleting a user's message without a word. Past
+    ``_STALE_FOLLOWUP_RETENTION_SECS`` it is also flagged ``_recovery_abandoned``: a note that still
+    cannot be delivered by then is given up with a logged outcome instead of re-scanned forever."""
     age = time.time() - path.stat().st_mtime
     if age > 24 * 60 * 60:
         if keep_expired:
@@ -487,7 +511,8 @@ def _drop_drain_deferred(path: Path, text: str, data: dict[str, Any], *, keep_ex
 
 
 def recover_pending_to_db(persistence=None, *, session_resolver=None, deferred_followup=None) -> int:
-    """Replay flush-dir ``*.json`` files into state.db; return the number of messages recovered."""
+    """Replay flush-dir ``*.json`` files into state.db; return the number of messages recovered.
+    See :func:`recover_pending_spool`, which also reports the sessions it held back."""
     return recover_pending_spool(
         persistence, session_resolver=session_resolver, deferred_followup=deferred_followup)[0]
 
@@ -509,6 +534,11 @@ def recover_pending_spool(persistence=None, *, session_resolver=None, deferred_f
     if not flush_files:
         return 0, set()
     own_store = persistence is None
+    # Recovery callers that provide a session resolver normally route every ordinary pending
+    # message to its profile-owned store. Do not open the shared default state.db just to
+    # discover that fact: on a loaded gateway the acquisition can take several seconds,
+    # delaying claim-and-queue of follow-ups. Payloads that inherently need the ambient store (legacy
+    # session_id rows and transcript-cap drops) still opt into the existing eager path.
     if own_store and session_resolver is not None and not needs_ambient_db:
         own_store = False
     if own_store:
@@ -564,8 +594,9 @@ def recover_pending_spool(persistence=None, *, session_resolver=None, deferred_f
 def _recover_one_payload(persistence, path: Path, payload: dict[str, Any], *,
                          session_resolver=None, deferred_followup=None,
                          blocked_sessions: dict[str, int]) -> bool | object:
-    """Append one flush payload through ``persistence``; False when it was not replayed (the file is
-    kept, or quarantined when the database rejected the row itself)."""
+    """Append a flush payload through ``persistence`` or retain a claimed follow-up until adapter
+    admission; False when it was not replayed (the file is kept, or quarantined when the database
+    rejected the row itself)."""
     from persistence.conversation.messages import NewMessage
     # Cap-dropped transcript payloads carry the full message dict keyed by session_id: replay it
     # directly (#78182). This handles spool files that were never drained before a restart.
@@ -610,6 +641,11 @@ def _recover_one_payload(persistence, path: Path, payload: dict[str, Any], *,
         logger.warning("Cannot recover structurally invalid pending message from %s; "
                        "the flush file has been preserved", path)
         return False
+    # session_key is a gateway routing key (e.g. "agent:main:telegram:..."); appending a row
+    # needs the real session_id, which real payloads lack — the resolver supplies it together with
+    # the store owning the key. ``persistence`` (the owned default) serves only payloads that already
+    # carry a session_id; a resolver-resolved payload goes to the resolver's handle alone, never the
+    # ambient root store (a None handle from the resolver is not a fallback signal — it is "preserve").
     session_id, target = data.get("session_id", ""), persistence
     if not session_id and session_resolver is not None:
         try:
@@ -621,7 +657,7 @@ def _recover_one_payload(persistence, path: Path, payload: dict[str, Any], *,
             session_id, target = resolved
     if not session_id:
         if data.get("_recovery_abandoned") is True:
-            return _drop_stale_followup(session_key)
+            return _drop_stale_followup(session_key)  # pruned session: no note route will return
         logger.warning("Cannot recover pending message for %s: no session_id in flush file and "
                        "session_key-to-id resolution failed. "
                        "The message text is preserved in %s", session_key, path)
@@ -636,13 +672,17 @@ def _recover_one_payload(persistence, path: Path, payload: dict[str, Any], *,
             logger.debug("Pending message for %s retained until its platform reconnects", session_key)
             return False
         if claim is None and data.get("_recovery_abandoned") is True:
+            # Whatever blocks the note (offline adapter, pruned/suspended/mismatched entry, running
+            # session, failed auth check) has outlived the retention bound; decide once and stop.
             return _drop_stale_followup(session_key)
-        if claim is None:
+        if claim is None:  # resume deferred until its delivery path is ready
             logger.warning("Pending message for %s retained in %s: delivery adapter offline or "
                            "resume awaiting platform reconnect", session_key, path)
             return False
         if claim:
             return CLAIMED_FOLLOWUP
+    # Keep a machinery notice machinery in the transcript too, so a later reader (crash-left
+    # reply judgement, display filters) does not treat it as a human prompt.
     row_display: dict[str, Any] = {}
     if data.get("internal") is True:
         from gateway.response_filters import INTERNAL_NOTIFICATION_DISPLAY_KIND

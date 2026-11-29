@@ -287,10 +287,8 @@ class GatewayTurnHygieneMixin:
             if session_entry.last_prompt_tokens <= 0:
                 from agent.usage_anchor import persisted_anchor_tokens
                 def _read_anchor():
-                    session_db = getattr(self, "_session_db", None)
-                    return persisted_anchor_tokens(
-                        getattr(session_db, "_db", session_db), session_entry.session_id, history,
-                    )
+                    store = getattr(self, "persistence", None)
+                    return persisted_anchor_tokens(store, session_entry.session_id, history, persistence=store)
                 _anchored = await asyncio.to_thread(_read_anchor)
             if session_entry.last_prompt_tokens > 0:
                 _approx_tokens, _token_source = session_entry.last_prompt_tokens, "actual"
@@ -309,9 +307,12 @@ class GatewayTurnHygieneMixin:
             # The in-memory dict was reset on every restart, re-triggering the same failing compression and
             # wedging session storage (#74136).
             def _read_cooldown():
-                session_db = getattr(self, "_session_db", None)
-                getter = getattr(getattr(session_db, "_db", session_db), "get_compression_failure_cooldown", None)
-                return getter(session_entry.session_id) if getter is not None else None
+                store = getattr(self, "persistence", None)
+                if store is None:
+                    return None
+                now = time.time()
+                cooldown = store.messages.read_compression_cooldown(session_entry.session_id, now)
+                return {"remaining_seconds": cooldown.until - now} if cooldown is not None else None
 
             _cooldown_state = None
             await self._hmwa_hygiene_await_pending_cooldown(session_entry.session_id)

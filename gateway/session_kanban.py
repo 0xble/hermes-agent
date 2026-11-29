@@ -99,6 +99,7 @@ def _pin_alias_credential(policy, private, name, config):
     model_section = config.get('model')
     sections = ((('model_aliases',), config.get('model_aliases')),
                 (('model', 'aliases'), model_section.get('aliases') if isinstance(model_section, dict) else None))
+    # model_aliases wins over model.aliases, as in the alias loader.
     entry = next(((path, written, value) for path, entries in sections if isinstance(entries, dict)
                   for written, value in entries.items()
                   if str(written).strip().lower() == name and isinstance(value, dict)), None)
@@ -109,6 +110,8 @@ def _pin_alias_credential(policy, private, name, config):
     elif entry and entry[2].get('key_env'):
         model['key_env'] = str(entry[2]['key_env']).strip()
     return replace(policy, config_json=json.dumps(frozen))
+
+
 async def run_task(connection, params):
     if not connection.native_owner or 'session:create' not in connection.actor.capabilities:
         raise AuthorityRefusal('permission_denied')

@@ -340,6 +340,8 @@ def append_message(
     def _do(conn):
         _check_transcript_write_guards(holder, conn, session_id, compression_lock_holder,
             turn_lease_holder=turn_lease_holder, turn_lease_ttl_seconds=turn_lease_ttl_seconds)
+        from persistence.sqlite._schema import _disable_fts_automerge_for_writer
+        _disable_fts_automerge_for_writer(holder, conn.cursor())
         msg_id = conn.execute(_INSERT_MESSAGE_SQL, params).lastrowid
         _bump_session_counters(conn, session_id, 1, _tool_calls_count(tool_calls), unit=True)
         return msg_id
@@ -592,6 +594,9 @@ def _insert_message_rows(holder: StoreHolder, conn, session_id: str, messages: l
     now_ts = time.time()
     inserted = tool_calls_total = 0
     batch_tool_index: dict[str, str] = {}
+    if messages:
+        from persistence.sqlite._schema import _disable_fts_automerge_for_writer
+        _disable_fts_automerge_for_writer(holder, conn.cursor())
     for msg in messages:
         role = msg.get("role", "unknown")
         tool_calls = _parse_tool_calls(msg.get("tool_calls"))
@@ -848,7 +853,8 @@ def archive_and_compact(holder: StoreHolder, session_id: str, compacted_messages
     carried_messages: Optional[list[dict[str, Any]]] = None,
     covered_ids: Optional[list[int]] = None,
     unresolved_held: Optional[list[dict[str, Any]]] = None,
-    held_for_cas: Optional[list[dict[str, Any]]] = None) -> int:
+    held_for_cas: Optional[list[dict[str, Any]]] = None,
+    held_messages: Optional[list[dict[str, Any]]] = None) -> int:
     """Non-destructive in-place compaction under ONE session id: soft-archive the active rows (``active=0,
     compacted=1``: summarized away, still searchable) and insert *compacted_messages* as fresh active
     rows, atomically; returns the new ACTIVE count (= ``message_count``). *watermark* (compression
@@ -871,6 +877,11 @@ def archive_and_compact(holder: StoreHolder, session_id: str, compacted_messages
     rewrite, and the turn's own writes are the ones a CAS here would misread.
     ``model_config_patch`` merges in the same txn (``None`` removes a key).
 
+    *held_messages*: the history a LEASE-LESS caller (proactive prune, micro-compaction) rewrote. Checked
+    in the transaction: an active summary row it does not hold means another compaction committed
+    after it loaded that history, so publishing would put a stale generation beside the winner (the
+    whole pre-compaction transcript re-inserted). Raises ``StaleHeldHistory`` and writes nothing.
+
     Concurrent-append safety (#75316): when *watermark* is provided (the value of
     :meth:`get_active_message_watermark` captured at compression START), rows that arrived during the
     slow provider summary call (``id > watermark``) are NOT summarized away. They are re-sequenced after
@@ -886,7 +897,8 @@ def archive_and_compact(holder: StoreHolder, session_id: str, compacted_messages
         conn, session_id, compacted_messages, model_config_patch=model_config_patch,
         watermark=watermark, lock_holder=lock_holder, tail_count=tail_count,
         carried_messages=carried_messages, covered_ids=covered_ids,
-        unresolved_held=unresolved_held, held_for_cas=held_for_cas), compacted_messages)
+        unresolved_held=unresolved_held, held_for_cas=held_for_cas, held_messages=held_messages),
+        compacted_messages)
 
 
 def _archive_and_compact_on_conn(
@@ -896,9 +908,14 @@ def _archive_and_compact_on_conn(
         carried_messages: Optional[list[dict[str, Any]]] = None,
         covered_ids: Optional[list[int]] = None,
         unresolved_held: Optional[list[dict[str, Any]]] = None,
-        held_for_cas: Optional[list[dict[str, Any]]] = None) -> int:
+        held_for_cas: Optional[list[dict[str, Any]]] = None,
+        held_messages: Optional[list[dict[str, Any]]] = None) -> int:
     """:meth:`archive_and_compact` on the caller's write transaction (never commits). The owner
-    and the worker/canonical-mutation verbs share this one body so they cannot drift."""
+    and the worker/canonical-mutation verbs share this one body so they cannot drift.
+
+    *held_messages*: the history a LEASE-LESS caller (proactive prune, micro-compaction) rewrote. An
+    active summary row it does not hold means another compaction committed after it loaded that
+    history; raises ``StaleHeldHistory`` before any row moves."""
     from persistence.sqlite._state.errors import SessionCompressionInProgressError
     from persistence.sqlite.conversation._store.coverage import (
         _carried_tail_ids, _carried_tail_slots, _proved_coverage, _resolve_carried_row_ids, _uncounted_merged_rows,
@@ -914,6 +931,9 @@ def _archive_and_compact_on_conn(
     # on_missing="raise": never commit against a vanished session row (caller keeps the original).
     patched_model_config = _merge_model_config_json(holder,
         conn, session_id, model_config_patch, on_missing="raise") if patch else None
+    if held_messages is not None:
+        from persistence.sqlite.conversation._store.coverage import _raise_if_unheld_summary
+        _raise_if_unheld_summary(holder, conn, session_id, held_messages)
     # The in-transaction half of the lease-less staleness gate (#124102): the caller's
     # rewritten_held_row_ids precheck runs outside the write lock, so a concurrent in-place
     # rewrite landing between precheck and BEGIN IMMEDIATE was archived and its stale held

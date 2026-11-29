@@ -6,7 +6,7 @@ Registered onto the assembled backend as the ``state_meta`` attribute per the ap
 from __future__ import annotations
 
 import string
-from typing import Dict, Optional
+from typing import Any, Callable, Dict, Optional
 
 from persistence import ProfileScope
 from persistence.housekeeping.state_meta import StateMetaEntry
@@ -50,6 +50,44 @@ class InMemoryStateMetaRepository:
         scope = self._backend.scope
         require_key(key)
         state_meta_table(self._backend, scope)[key] = value
+
+    def update(self, key: str, mutate: Callable[[Optional[str]], tuple[Optional[str], Any]]) -> Any:
+        scope = self._backend.scope
+        require_key(key)
+        table = state_meta_table(self._backend, scope)
+        new, result = mutate(table.get(key))
+        if new is None:
+            table.pop(key, None)
+        else:
+            table[key] = new
+        return result
+
+    def transaction(self, fn: Callable[[Any], Any]) -> Any:
+        import copy
+        table = state_meta_table(self._backend, self._backend.scope)
+        staged = copy.deepcopy(table)
+
+        class _Cursor:
+            def get(self, key):
+                require_key(key)
+                return staged.get(key)
+
+            def set(self, key, value):
+                require_key(key)
+                staged[key] = value
+
+            def delete(self, key):
+                staged.pop(key, None)
+
+            def execute(self, sql, params=()):
+                raise NotImplementedError("the in-memory reference has no SQL")
+
+            executemany = execute
+
+        result = fn(_Cursor())
+        table.clear()
+        table.update(staged)
+        return result
 
     def list_prefix(self, prefix: str) -> tuple[StateMetaEntry, ...]:
         scope = self._backend.scope

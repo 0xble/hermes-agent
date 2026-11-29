@@ -13,20 +13,38 @@ from tests.gateway.fixtures.storage_handles import close_storage_handles, storag
 @pytest.mark.asyncio
 async def test_cron_status_restores_before_authorize(monkeypatch):
     from gateway import session_cron
+
     sid = 'cron-session'
-    row = {'admission_id': 'admission', 'target_session_id': sid, 'principal_id': 'cron-owner',
-           'status': 'queued', 'generation': 0, 'request_id': 'cron:job:fire'}
-    authority = SimpleNamespace(profile_id='profile', sessions={}, retired=False, db=object(), epoch='epoch')
+    row = {
+        'admission_id': 'admission', 'target_session_id': sid,
+        'principal_id': 'cron-owner', 'status': 'queued', 'generation': 0,
+        'request_id': 'cron:job:fire',
+    }
+    authority = SimpleNamespace(
+        profile_id='profile', sessions={}, retired=False, db=object(), persistence=object(), epoch='epoch',
+    )
+    authorize_threads = []
+
     def authorize(_actor, ref, capability):
+        authorize_threads.append((threading.current_thread().name, ref.session_id, capability))
         assert ref.session_id in authority.sessions
+
     authority.authorize = authorize
-    monkeypatch.setattr(session_cron, 'get_session_admission', lambda *_args, **_kwargs: row)
+    monkeypatch.setattr(session_cron, '_read_admission', lambda *_args, **_kwargs: (row, None))
+
     async def restore(_authority, restored_sid, *, admission_gate):
-        assert restored_sid == sid and admission_gate is False
+        assert restored_sid == sid
+        assert admission_gate is False
         authority.sessions[sid] = object()
+
     monkeypatch.setattr(session_cron, '_restore_local_session_for_cron', restore)
-    result = await session_cron.operation(authority, 'status', {'session_id': sid, 'admission_id': 'admission'})
+
+    result = await session_cron.operation(authority, 'status', {
+        'session_id': sid, 'admission_id': 'admission',
+    })
+
     assert result['status'] == 'queued'
+    assert authorize_threads == [(threading.current_thread().name, sid, 'session:submit')]
 
 
 def test_cron_admission_uses_job_model_and_exact_retry(tmp_path, monkeypatch):

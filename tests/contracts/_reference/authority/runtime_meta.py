@@ -69,7 +69,7 @@ def _ledger_status(authority: Mapping[str, Any], session_id: str) -> str | None:
 class RuntimeMetaMixin:
     """The runtime verbs other than the receipted mutation; mixed into ``InMemorySessionRuntimeRepository``."""
 
-    def begin_epoch(self, *, instance_id: str) -> int:
+    def begin_epoch(self, *, instance_id: str, successor: bool = False) -> int:
         rows.text(instance_id)
         return int(self._state().begin_epoch(instance_id))
 

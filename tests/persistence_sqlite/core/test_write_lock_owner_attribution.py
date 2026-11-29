@@ -52,7 +52,7 @@ def test_holder_skipped_by_one_proc_locks_pass_is_still_named(tmp_path, monkeypa
 
 @pytest.mark.platforms("macos")
 def test_non_linux_lock_diagnostic_does_not_claim_holder_released(monkeypatch, tmp_path, caplog):
-    import hermes_state_lockowners
+    from persistence.sqlite._state import lockowners as hermes_state_lockowners
 
     monkeypatch.setattr(hermes_state_lockowners.sys, "platform", "darwin")
     monkeypatch.setattr(hermes_state_lockowners, "state_db_write_lock_holders", lambda _path: [])
@@ -62,11 +62,11 @@ def test_non_linux_lock_diagnostic_does_not_claim_holder_released(monkeypatch, t
 
 
 def test_long_transaction_warning_names_callback_and_pid(tmp_path, monkeypatch, caplog):
-    from hermes_state import SessionDB
+    from persistence.sqlite._holder import StoreHolder
 
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = StoreHolder(tmp_path / "state.db")
     try:
-        monkeypatch.setattr(SessionDB, "_WRITE_LOCK_WARN_S", 0.0)
+        monkeypatch.setattr(StoreHolder, "_WRITE_LOCK_WARN_S", 0.0)
         with caplog.at_level("WARNING", logger="hermes_state"):
             db._execute_write(lambda conn: None)
         warning = next(record.message for record in caplog.records

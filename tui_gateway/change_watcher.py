@@ -197,10 +197,11 @@ def _pet_changed_payload() -> dict:
     return {"enabled": False}
 
 
-# path -> (database/WAL mtime, signature, whether that is a fallback rather than a read answer). The
-# mtime guard keeps the normal 0.5 s watch pass stat-only; the store is read only after another process
-# actually commits (and for ``utils.RACY_MTIME_WINDOW_NS`` after it, see _settled_mtime).
-_sessions_db_sig_cache: dict[str, tuple[object, tuple | None, bool]] = {}
+# path -> (database/WAL mtime, session-table digest, incremental projection). Journal-backed stores read
+# only changed session rows after the first scan. The mtime guard keeps the normal 0.5 s watch pass
+# stat-only; SQLite is read only after another process actually commits (and for
+# ``utils.RACY_MTIME_WINDOW_NS`` after it, see _settled_mtime).
+_sessions_db_sig_cache: dict[str, tuple[object, tuple | None, object]] = {}
 
 
 _MTIME_FALLBACK = "mtime-fallback"
@@ -265,7 +266,7 @@ def _session_db_content_sig(db_path: Path):
     revision = None
     try:
         from hermes_state import _connect_tracked_db
-        from hermes_state_holders import read_only_db_uri
+        from sqlite_support import read_only_db_uri
         from hermes_state_session_signature import session_content_signature
 
         conn = _connect_tracked_db(read_only_db_uri(db_path), tracking_path=db_path,

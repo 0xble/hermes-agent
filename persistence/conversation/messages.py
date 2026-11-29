@@ -1150,6 +1150,29 @@ class MessageRepository(Protocol):
         """Whether any row of the session, of any visibility, carries the platform message id."""
         ...
 
+    def has_user_message_content(self, session_id: SessionId, content: str, *, min_timestamp: float | None = None) -> bool:
+        """Whether a visible ``user`` row of the session (its session not retired) carries exactly ``content``, at or after ``min_timestamp`` when given: the id-less inbound dedupe."""
+        ...
+
+    def record_outbound_platform_message(self, session_id: SessionId, platform_message_id: str, content: str,
+                                         message_uid: str | None = None) -> bool:
+        """Attach a successful transport send to the active ``assistant`` row carrying ``message_uid``: its ``platform_message_id`` is set unless one is already there (first receipt wins). True when the row holds a receipt afterwards; False when no ``message_uid`` is given or no such row exists."""
+        ...
+
+    def latest_user_display_metadata(self, session_ids: Sequence[str], *, display_kind: str, key: str,
+                                     values: Sequence[str], session_key: str | None = None) -> Mapping[str, JsonValue] | None:
+        """The ``display_metadata`` of the newest ``user`` row of ``display_kind`` whose ``display_metadata[key]`` is one of ``values``, on the sessions ``session_ids`` (and, when ``session_key`` is given, every session carrying that key); None when none matches."""
+        ...
+
+    def merge_latest_user_display_metadata(self, session_ids: Sequence[str], *, display_kind: str, key: str,
+                                           values: Sequence[str], updates: Mapping[str, JsonValue]) -> bool:
+        """Merge ``updates`` into the ``display_metadata`` of the row ``latest_user_display_metadata`` finds on ``session_ids``, in one write; False when none matches."""
+        ...
+
+    def set_failed_turn_boundary_content(self, session_id: SessionId, row_id: int, content: str) -> int:
+        """Rewrite the content of the failed-turn boundary row ``row_id`` (an active ``assistant`` row of the failed-turn display kind) only while no later active conversation row follows it; the rows changed (0 or 1). Invalid arguments change nothing."""
+        ...
+
     def has_gateway_input_owner(self, session_id: SessionId, owner: str) -> bool:
         """Whether an unobserved active or compaction-archived ``user`` row of the session carries ``display_metadata.gateway_input_owner == owner``."""
         ...

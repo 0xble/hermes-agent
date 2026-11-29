@@ -8,7 +8,6 @@ observe → commit → project pipeline so the tool-result wire shape is produce
 
 from __future__ import annotations
 
-from agent import plugin_live_notes
 
 import concurrent.futures
 import contextlib
@@ -1238,14 +1237,14 @@ def _persist_multimodal_text_parts(result: dict, tool_name: str, tool_call_id: s
 
 
 def _finalize_tool_batch(agent, messages: list, effective_task_id: str, num_tools: int, budget: BudgetConfig) -> None:
-    """Per-turn aggregate budget enforcement, then /steer injection — in that order, so the
-    steer marker is never truncated/discarded when enforcement replaces a result."""
+    """Enforce the aggregate result budget. Notices and steer drain before the next request,
+    outside the complete tool batch, so budget enforcement cannot spill their text. Each result
+    spills to the environment that produced it (``result_environment``)."""
     if num_tools <= 0:
         return
     batch = messages[-num_tools:]
     contents_before = [message.get("content") for message in batch]
-    enforce_turn_budget(batch, env=get_active_env(effective_task_id), config=budget)
-    plugin_live_notes.keep_after_turn_budget(agent, batch)
+    enforce_turn_budget(batch, env=get_active_env(effective_task_id), config=budget, env_for_message=result_environment)
     sync_rewritten_tool_rows(agent, batch, contents_before)
     record_tool_batch(agent, batch, contents_before)
     release_replaced_skill_views(effective_task_id, batch, contents_before)

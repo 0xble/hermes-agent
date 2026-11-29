@@ -5,7 +5,7 @@ import json
 import logging
 import re
 import sqlite3
-from typing import Any
+from typing import Any, Optional
 from persistence.sqlite.conversation._store.sql_common import escape_like as _escape_like, _placeholders
 from persistence.sqlite._holder import StoreHolder
 
@@ -135,9 +135,32 @@ def _auto_title_collides(conn, title: str, exclude_session_id: str) -> bool:
 
 def _delete_prompt_if_unreferenced(conn, prompt_hash: str) -> None:
     conn.execute(
-        "DELETE FROM system_prompts WHERE hash = ? AND NOT EXISTS ("
-        "SELECT 1 FROM sessions WHERE sessions.system_prompt_hash = system_prompts.hash) AND NOT EXISTS ("
-        "SELECT 1 FROM sessions WHERE sessions.tool_names = system_prompts.hash)", (prompt_hash,))
+        "DELETE FROM system_prompts WHERE hash=? AND NOT EXISTS ("
+        "SELECT 1 FROM sessions WHERE system_prompt_hash=system_prompts.hash) AND NOT EXISTS ("
+        "SELECT 1 FROM sessions WHERE tool_names=system_prompts.hash)",
+        (prompt_hash,),
+    )
+
+
+def _replace_prompt_reference(holder, conn, session_id: str, value: Optional[str], *, tool_names: bool = False) -> None:
+    """Point *session_id*'s prompt (or ``tools[]`` pin) at *value* and reclaim only its previous row.
+
+    A binding change can orphan only its previous reference, and both reference columns are checked
+    in this transaction, so one binding cannot remove a prompt another still shares. Bulk maintenance
+    and session deletion still collect older orphans."""
+    row = conn.execute("SELECT system_prompt_hash, tool_names FROM sessions WHERE id = ?", (session_id,)).fetchone()
+    if row is None:
+        return
+    new_hash = holder._store_system_prompt(conn, value)
+    if tool_names:
+        conn.execute("UPDATE sessions SET tool_names = ? WHERE id = ?", (new_hash, session_id))
+        old_hash = row[1]
+    else:
+        conn.execute("UPDATE sessions SET system_prompt_hash = ?, system_prompt = NULL WHERE id = ?",
+                     (new_hash, session_id))
+        old_hash = row[0]
+    if old_hash is not None and old_hash != new_hash:
+        _delete_prompt_if_unreferenced(conn, old_hash)
 
 
 def _session_row_dict(row: sqlite3.Row) -> dict[str, Any]:

@@ -908,6 +908,9 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *,
         with _core._lock:
             parallel = _server_key(server_name) in _core._parallel_safe_servers
         image_paths: list[str] = []  # the LAST attempt's cached images (a recoverer may retry _call)
+        # Captured in the calling turn's thread, before scheduling onto the MCP loop.
+        from tools import mcp_tool_discovery as _discovery  # lazy: discovery -> registration -> handlers cycle
+        meta = _caller.caller_identity_meta() if _discovery.mcp_server_wants_caller_identity(server_name) else None
         # Read on the agent's thread: the coroutine below runs on the MCP loop, outside this context.
         from agent.tool_progress_relay import current_tool_progress
         report = current_tool_progress()
@@ -927,7 +930,8 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *,
                 if still_cleared and _core._tool_read_only_hints.get(hint_key, {}).get(tool_name) is not True:
                     return await _refuse_unconsented_write(server_name, tool_name)
                 result = await _call_tool_racing_stdio_death(
-                    server, server_name, tool_name, args, _on_progress if report is not None else None)
+                    server, server_name, tool_name, args, meta=meta,
+                    progress_callback=_on_progress if report is not None else None)
             if getattr(server, "_mark_session_proven", None) is not None:  # round-trip done: transport healthy
                 server._mark_session_proven()
             image_paths.clear()

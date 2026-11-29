@@ -2176,13 +2176,11 @@ def _resolve_api_key_provider() -> tuple[Optional[OpenAI], Optional[str]]:
         logger.debug("Auxiliary text client: %s (%s)%s", pconfig.name, model, via)
         # Provider-owned native transport (e.g. Gemini), else OpenAI-wire + Anthropic rewrap.
         base_url = _to_openai_base_url(raw_base_url)
-        if provider_id == "gemini":
-            from plugins.model_providers.google.native_adapter import GeminiNativeClient, is_native_gemini_base_url
-            if is_native_gemini_base_url(base_url):
-                return _tag_backend(GeminiNativeClient(api_key=api_key, base_url=base_url,
-                                                       **_openai_http_client_kwargs(base_url)), provider_id), model
+        # Gemini's native aux client rides the keepalive httpx client with the env-only proxy, as the
+        # fork's pre-plugin branch did; the profile (plugins/model-providers/google) builds the client.
+        http_kwargs = _openai_http_client_kwargs(base_url) if provider_id == "gemini" else {}
         aux_profile_client = _api_key_profile_supplied_client(
-            provider_id, api_key=api_key, base_url=base_url, auxiliary_chain=True,
+            provider_id, api_key=api_key, base_url=base_url, auxiliary_chain=True, **http_kwargs,
         )
         if aux_profile_client is not None:
             return _tag_backend(aux_profile_client, provider_id), model
@@ -5438,13 +5436,6 @@ def _resolve_api_key_branch(req: _ResolveRequest, pconfig: Any, resolve_creds: C
     if profile_client is not None:
         logger.debug("resolve_provider_client: %s native client from provider profile (%s)", provider, final_model)
         return _route_client(req, profile_client, final_model)
-    if provider == "gemini":
-        from plugins.model_providers.google.native_adapter import GeminiNativeClient, is_native_gemini_base_url
-        if is_native_gemini_base_url(base_url):
-            client = GeminiNativeClient(api_key=api_key, base_url=base_url,
-                                        **_openai_http_client_kwargs(base_url))
-            logger.debug("resolve_provider_client: %s (%s)", provider, final_model)
-            return _route_client(req, client, final_model)
     headers = _endpoint_default_headers(base_url, provider, is_vision=req.is_vision, xai=True)
     client = _create_openai_client(api_key=api_key, base_url=base_url, **({"default_headers": headers} if headers else {}))
     from agent.provider_route_hooks import model_api_mode  # a Responses-only model: call_llm() streams responses

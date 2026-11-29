@@ -274,6 +274,15 @@ def set_turn_origin(turn_origin: str) -> None:
     _TURN_ORIGIN.set(normalize_turn_origin(turn_origin))
 
 
+def bound_producer_origin() -> str | None:
+    """``MessageEvent.turn_origin()`` of the turn this context runs: the Hermes producer that started it
+    (``PRODUCER_TURN_ORIGINS``), ``None`` with no turn bound or no producer named. A different vocabulary
+    from :func:`bound_turn_origin`, the gateway's turn provenance."""
+    event = _SESSION_TURN_EVENT.get()
+    reader = getattr(event, "turn_origin", None)
+    return reader() if callable(reader) else None
+
+
 def bound_turn_origin() -> str:
     """This task's bound turn provenance, never ``os.environ``: an ambient or stale
     ``HERMES_TURN_ORIGIN`` must not grant human-turn treatment. Unbound is ``unknown``."""
@@ -319,11 +328,14 @@ def _bound_session_value(name: str) -> Any:
     return _UNSET if var is None else var.get()
 
 
-def bound_session_env(name: str) -> str:
-    """``get_session_env`` without the ``os.environ`` fallback: ``""`` when THIS context never bound
-    *name*, so a caller outside a turn never reads the process's (or another session's) values."""
-    value = _bound_session_value(name)
-    return "" if value is _UNSET else value
+def bound_session_env(name: str, default: str = "") -> str:
+    """Like :func:`get_session_env`, but for identity that crosses a trust boundary: once any
+    session has been bound in this process the ContextVar is authoritative and an unbound var is
+    *default*, because ``os.environ`` then mirrors whichever concurrent turn wrote last. A process
+    that never bound one (plain CLI) has a single session, so its ``os.environ`` mirror is used."""
+    if (value := _bound_session_value(name)) is not _UNSET:
+        return value
+    return default if _session_context_engaged else os.getenv(name, default)
 
 
 def get_session_env(name: str, default: str = "") -> str:

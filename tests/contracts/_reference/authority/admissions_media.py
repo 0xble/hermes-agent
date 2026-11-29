@@ -61,7 +61,9 @@ class AdmissionMediaMixin:
                 mentioned.update(raw for needle, raw in needles.items() if needle in text)
         return watermark, mentioned
 
-    def history_mentions(self, references: Sequence[Mapping[str, Any]]) -> tuple[int, frozenset[str]]:
+    def history_mentions(self, references: Sequence[Mapping[str, Any]], *,
+                         admitted_root: str | None = None) -> tuple[int, frozenset[str]]:
+        # The scope only narrows which rows are read; reading every row returns the same mentions.
         watermark, mentioned = self._mentions(references)
         return watermark, frozenset(mentioned)
 

@@ -79,7 +79,10 @@ def test_clean_close_never_causes_false_sticky_loss(tmp_path, monkeypatch, entry
 
     monkeypatch.setattr(db, "_lock", ObservedLock())
     monkeypatch.setattr(db, "_close_connection_quietly", paused_close)
-    monkeypatch.setattr(db, "_raise_if_db_replaced", observed_guard)
+    # Normal writers use the cached generation check, SQLite-error recovery the
+    # full probe. Both must observe the stable state under the same writer lock.
+    for name in ("_raise_if_db_replaced", "_raise_if_db_generation_flagged"):
+        monkeypatch.setattr(db, name, observe_guard(getattr(db, name)))
     if entry == "vacuum":  # the store admin's vacuum runs on the registry's writer for the file: lend it this handle
         monkeypatch.setattr(_registry, "acquire", lambda _path: db)
         monkeypatch.setattr(_registry, "release_or_close", lambda _db: None)

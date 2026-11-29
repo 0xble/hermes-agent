@@ -10,10 +10,10 @@ import hashlib
 import json
 import logging
 import re
-from dataclasses import replace
+from dataclasses import asdict, replace
 from hermes_platform.resolver import locate_command
 
-from gateway.telegram_retire import save
+from gateway.telegram_retire import save, topic_store
 from gateway.telegram_retire_context import authored_definition, context_identity, task_context
 
 
@@ -81,8 +81,9 @@ async def inventory(runner, source, state) -> list[dict]:
 
     sid, key = state["session_id"], state["session_key"]
     items = []
+    store = await asyncio.to_thread(topic_store, runner)
     for kind in ("goal", "loop"):
-        raw = await runner._session_db.get_meta(f"{kind}:{sid}")
+        raw = await store.aio.state_meta.get(f"{kind}:{sid}")
         if raw:
             record = json.loads(raw)
             if open_control(raw):
@@ -127,8 +128,11 @@ async def inventory(runner, source, state) -> list[dict]:
 
 async def destination(runner, source, selector):
     """Use the existing exact-title/live-binding lookup, not recency or word overlap."""
-    candidates = await runner._session_db.list_live_telegram_topic_title_candidates(
+    store = await asyncio.to_thread(topic_store, runner)
+    matches = await store.aio.routing.live_topic_title_candidates(
         chat_id=str(source.chat_id), topic_name=selector, profile_name=source.profile or "default")
+    # The destination is recorded in the retirement state (JSON): the binding row plus the matched title.
+    candidates = [{**asdict(match.binding), "title": match.title} for match in matches]
     candidates = [candidate for candidate in candidates if str(candidate["thread_id"]) != str(source.thread_id)]
     if len(candidates) != 1:
         raise ValueError(f"Owner '{selector}' is not 1 unambiguous live topic in this chat.")
@@ -392,7 +396,8 @@ async def transfer_control(runner, source, state, item, dest):
 
     kind = item["kind"]
     old_key, new_key = f"{kind}:{state['session_id']}", f"{kind}:{dest['session_id']}"
-    db = runner._session_db._db
+    from gateway.telegram_retire import topic_store
+    store = await asyncio.to_thread(topic_store, runner)
 
     def read(conn, key):
         row = conn.execute("SELECT value FROM state_meta WHERE key = ?", (key,)).fetchone()
@@ -430,7 +435,7 @@ async def transfer_control(runner, source, state, item, dest):
             # carries its definition; there is no live control left to move or clear.
             proof = {"source": old, "session_id": dest["session_id"], "ended": True}
             handoff["control_receipt"] = proof
-            db.set_meta(state_key(source), json.dumps(stored), cursor=conn)
+            conn.set(state_key(source), json.dumps(stored))
             return proof
         # A running loop or goal advances its counters every tick, and the judge or budget may pause
         # it. Only its authored definition says whether it is still the work that was handed off
@@ -469,10 +474,10 @@ async def transfer_control(runner, source, state, item, dest):
         else:
             proof["destination"] = read(conn, new_key)
         handoff["control_receipt"] = proof
-        db.set_meta(state_key(source), json.dumps(stored), cursor=conn)
+        conn.set(state_key(source), json.dumps(stored))
         return proof
 
-    proof = await runner._session_db._execute_write(move)
+    proof = await store.aio.state_meta.transaction(move)
     state["handoffs"].setdefault(item["id"], {"item": item, "destination": dest, "moved": False})["control_receipt"] = proof
 
 
@@ -594,7 +599,8 @@ async def reconcile_controls(runner, source, state, items, *, confirmed_absent=F
     # retirement look idle. External inventories cannot share this DB's lock.
     if not controls or len(controls) != len(items):
         return items
-    db = runner._session_db._db
+    from gateway.telegram_retire import topic_store
+    store = await asyncio.to_thread(topic_store, runner)
 
     def cancel(conn):
         row = conn.execute("SELECT value FROM state_meta WHERE key = ?", (state_key(source),)).fetchone()
@@ -631,10 +637,10 @@ async def reconcile_controls(runner, source, state, items, *, confirmed_absent=F
             receipts[f"{kind}:{control_id}"] = {"kind": kind, "control_id": control_id,
                 "before": before, "after": after, "generation": state["generation"],
                 "reason": state["reason"], "action": "clear"}
-        db.set_meta(state_key(source), json.dumps(stored), cursor=conn)
+        conn.set(state_key(source), json.dumps(stored))
         return receipts
 
-    state["cancelled_controls"] = await asyncio.to_thread(db._execute_write, cancel)
+    state["cancelled_controls"] = await store.aio.state_meta.transaction(cancel)
     for receipt in state["cancelled_controls"].values():
         logger.info("Topic retirement %s cleared %s for session %s: selected topic deletion",
                     state["generation"], receipt.get("kind", "control"), state["session_id"])
@@ -692,7 +698,7 @@ async def prepare(runner, source, state):
             continue
         # A destination that already runs its own goal or loop receives this one as a task, never as a
         # new topic (2026-10-30: "choose a compatible successor" made retiring topics create new ones).
-        task_only = item["kind"] in {"goal", "loop"} and open_control(await runner._session_db.get_meta(
+        task_only = item["kind"] in {"goal", "loop"} and open_control(await topic_store(runner).aio.state_meta.get(
             f"{item['kind']}:{dest['session_id']}"))
         selected.append((item, dest, task_only))
     for item, dest, task_only in selected:

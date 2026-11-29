@@ -600,8 +600,8 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
         ``cwd_fallback`` lets the ``cd`` walk up from a missing *cwd* (see ``execute``)."""
         from agent.delegation_context import in_process_child_relay_parent_address
         from agent.incognito import is_incognito
-        own, *seed_paths = self._shell_state_snapshot_paths()
-        seeds = [self._quote_shell_path(p) for p in (*seed_paths, self._snapshot_path)] if own else []
+        chain = self._shell_state_snapshot_paths()
+        seeds = [self._quote_shell_path(p) for p in (*chain[1:], self._snapshot_path)] if chain else []
         private_scratch = ""
         if self.uses_host_filesystem:
             from agent.incognito_private_dir import private_path_for_current_session
@@ -618,7 +618,7 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
             private_scratch=private_scratch,
             cwd_fallback_marker=self._cwd_fallback_marker if cwd_fallback else "",
             **self._secret_dump_args(),
-            **self._snapshot_script_kwargs(cwd, own))
+            **self._snapshot_script_kwargs(cwd, chain[0] if chain else None))
 
     @staticmethod
     def _embed_stdin_heredoc(command: str, stdin_data: str) -> str:

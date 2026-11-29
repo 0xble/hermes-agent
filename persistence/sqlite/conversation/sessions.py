@@ -54,12 +54,13 @@ from ._store.sessions import (
     session_count_by_source, session_count_ge, session_lifecycle_statuses, session_unread, set_session_archived,
     set_session_hidden, set_session_pinned, set_session_read, set_session_yolo, touch_session_activity,
     unarchive_recoverable_session, update_session_cwd, update_session_meta, update_session_model,
-    update_session_runtime_lock, update_session_tool_names, update_system_prompt,
+    update_session_runtime_lock, update_session_tool_names, update_system_prompt, clear_system_prompt_if_unchanged,
 )
 from ._store.telegram import list_unlinked_telegram_sessions_for_user
 from ._store.titles import (
     _resolve_title_conflict, get_next_title_in_lineage, get_session_by_title, get_session_title,
     get_session_title_source, resolve_session_by_title, sanitize_title, set_auto_title, set_session_title,
+    set_session_title_in_lineage,
     set_session_title_source,
 )
 from ._errors import refusals
@@ -369,10 +370,40 @@ class SQLiteSessionRepository:
         with refusals(holder, session_id), _title_refusals(session_id):
             return bool(set_session_title(holder, session_id, title))
 
-    def set_auto_title(self, session_id: SessionId, title: str, *, source: TitleSource) -> bool:
+    def set_title_in_lineage(self, session_id: SessionId, title: str) -> str:
         holder = self._store.holder()
         with refusals(holder, session_id), _title_refusals(session_id):
-            return bool(set_auto_title(holder, session_id, title, source=source.value))
+            return set_session_title_in_lineage(holder, session_id, title)
+
+    def set_auto_title(self, session_id: SessionId, title: str, *, source: TitleSource,
+                       reject_collision: bool = False) -> bool:
+        holder = self._store.holder()
+        with refusals(holder, session_id), _title_refusals(session_id):
+            return bool(set_auto_title(holder, session_id, title, source=source.value,
+                                       reject_collision=reject_collision))
+
+    def auto_title_collides(self, title: str, *, excluding: Optional[SessionId] = None) -> bool:
+        if not title:
+            return False
+        from ._store.core import _auto_title_collides
+        holder = self._store.holder()
+        with refusals(holder):
+            with holder._read_ctx() as conn:
+                return _auto_title_collides(conn, title, str(excluding or ""))
+
+    def recent_titles(self, *, excluding: Optional[SessionId] = None, limit: int = 20) -> tuple[str, ...]:
+        from hermes_state_deletion import visible_session_sql
+        where = f"{visible_session_sql('sessions.id')} AND title IS NOT NULL AND TRIM(title) != ''"
+        params: list = []
+        if excluding:
+            where += " AND id != ?"
+            params.append(str(excluding))
+        params.append(max(1, min(100, int(limit))))
+        holder = self._store.holder()
+        with refusals(holder):
+            rows = holder._read_all(f"SELECT title FROM sessions WHERE {where} ORDER BY started_at DESC LIMIT ?",
+                                    tuple(params))
+        return tuple(row["title"] for row in rows if row["title"])
 
     def delete(
         self,
@@ -571,6 +602,13 @@ class SQLiteSessionRepository:
         holder = self._store.holder()
         with refusals(holder, session_id):
             update_system_prompt(holder, session_id, system_prompt)
+
+    def clear_system_prompt_if_unchanged(self, session_id: SessionId, *, expected_prompt: str,
+                                         expected_tool_names: Optional[str]) -> bool:
+        holder = self._store.holder()
+        with refusals(holder, session_id):
+            return clear_system_prompt_if_unchanged(holder, session_id, expected_prompt=expected_prompt,
+                                                    expected_tool_names=expected_tool_names)
 
     def request_prompt_refresh(self, session_id: Optional[SessionId] = None) -> int:
         holder = self._store.holder()

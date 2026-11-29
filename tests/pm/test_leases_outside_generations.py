@@ -20,12 +20,18 @@ from pathlib import Path
 import pytest
 
 from hermes_cli.runtime_state import collect_generations, lease_directory, leases_held, runtime_lock
-from pm.environments import activate_dependencies, install_state_dir, runtime_facts_path, site_packages
+from pm.environments import (
+    activate_dependencies, install_state_dir, install_state_lock_path, runtime_facts_path, site_packages,
+)
 from pm.filesystem import lock_fd
 from pm.install_states import collect_orphan_install_states
 from pm.runtime import collect_runtime_generations
 
 GENERATIONS = {"environments": "environments", "pm-runtime": "pm-runtime/generations"}
+
+# Fork divergence: the install lock is the fork's stable installs/.locks/<key>.lock, which v0.23.2 also holds
+# (upstream: locks/install.lock, then the legacy .install.lock); so "new" and "old" name the same file here.
+_install_lock = install_state_lock_path
 
 non_root = pytest.mark.skipif(getattr(os, "geteuid", lambda: 1)() == 0, reason="root ignores file modes")
 
@@ -205,7 +211,7 @@ def test_collected_generations_take_their_lease_directories_with_them(install, k
 @pytest.mark.parametrize("where", ["new", "old"])
 def test_install_lock_held_in_either_place_excludes_an_installer(install, where):
     project, state = install
-    fd = _hold(state / "locks" / "install.lock" if where == "new" else state / ".install.lock")
+    fd = _hold(_install_lock(state))  # fork layout: one lock for both releases
     try:
         with runtime_lock(project, timeout=0.2) as held:
             assert held is False
@@ -222,7 +228,7 @@ def test_old_install_lock_still_excludes_where_it_can_only_be_read(install):
     that file: the sandboxed installer waits on it rather than failing or skipping it."""
     project, state = install
     (state / "locks").mkdir(parents=True)
-    old = state / ".install.lock"
+    old = _install_lock(state)  # fork layout: the lock an older process holds
     fd = _hold(old)
     old.chmod(0o444)
     try:
@@ -247,7 +253,8 @@ def test_failure_to_lock_a_read_only_old_lock_reaches_the_caller(install, monkey
 
     project, state = install
     (state / "locks").mkdir(parents=True)
-    old = state / ".install.lock"
+    old = _install_lock(state)  # fork layout: the lock an older process holds
+    old.parent.mkdir(parents=True, exist_ok=True)
     old.touch()
     old.chmod(0o444)
 
@@ -309,7 +316,7 @@ def test_orphan_reclaim_skips_a_state_held_beside_its_generations(tmp_path, held
     _generation(state, "pm-runtime", "gen")
     path = {"environments-lease": state / "leases" / "environments" / "gen" / "reader",
             "pm-runtime-lease": state / "leases" / "pm-runtime" / "gen" / "reader",
-            "install-lock": state / "locks" / "install.lock"}[held]
+            "install-lock": _install_lock(state)}[held]  # fork layout
     fd = _hold(path)
     try:
         assert collect_orphan_install_states(installs) == []
@@ -343,10 +350,11 @@ def test_a_launch_beside_the_generations_counts_as_recent_use(tmp_path):
 def test_moved_lock_releases_old_lock_when_new_lock_times_out(install):
     """Timing out on the new lock must release the old lock before yielding False."""
     project, state = install
-    fd = _hold(state / "locks" / "install.lock")
+    fd = _hold(_install_lock(state))  # fork layout: the lock runtime_lock takes
     try:
         with runtime_lock(project, timeout=0.05) as held:
             assert held is False
+            state.mkdir(parents=True, exist_ok=True)  # fork layout: the legacy lock sits in the state dir
             probe = os.open(state / ".install.lock", os.O_CREAT | os.O_RDWR, 0o600)
             try:
                 assert lock_fd(probe, wait=False) is True

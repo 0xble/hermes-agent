@@ -8,12 +8,16 @@ import sqlite3
 
 import pytest
 
-from gateway.session_ingress_media import _held_media_paths
-from gateway.session_api_media import compact_settled_api_payloads
-from hermes_state import SessionDB
-from hermes_state_local import POLICY_PREFIX, moved_receipts
-from hermes_state_worker_context import worker_prompt
-from hermes_state_worker_lifecycle import insert_session_row_in_transaction
+from persistence.sqlite._holder import StoreHolder
+from persistence.sqlite.authority._admission_media import _held_media_paths as _held_media_paths_under
+from persistence.sqlite.authority._admission_owner import compact_api_payloads
+from persistence.sqlite.conversation._store.local import POLICY_PREFIX
+from persistence.sqlite.conversation._store.sessions import (
+    create_session, get_session, update_session_tool_names, update_system_prompt,
+)
+from persistence.sqlite.gateway._local_lineage import moved_receipts
+from persistence.sqlite.workers._context import worker_prompt
+from persistence.sqlite.conversation._store.worker_lifecycle import insert_session_row_in_transaction
 
 
 class _RecordingConnection:
@@ -35,6 +39,14 @@ class _RecordingConnection:
         return getattr(self._conn, name)
 
 
+def _held_media_paths(conn):
+    return _held_media_paths_under(conn, "/media")
+
+
+def compact_settled_api_payloads(holder, *, admission_id):
+    return compact_api_payloads(holder, [admission_id])
+
+
 def _plan(conn, sql, params):
     return [row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + sql, params)]
 
@@ -47,11 +59,11 @@ def _receipt(session_id, route, lineage=None):
 
 
 def test_moved_receipts_is_indexed_and_matches_not_indexed_for_all_target_modes(tmp_path):
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = StoreHolder(tmp_path / "state.db")
     try:
         for sid, source in (("s1", "telegram"), ("s2", "slack"), ("s3", "cli")):
-            db.create_session(sid, source, session_key=f"session:{sid}")
-        db.create_session("s-null", "telegram")
+            create_session(db, sid, source, session_key=f"session:{sid}")
+        create_session(db, "s-null", "telegram")
         db._conn.executemany(
             "INSERT INTO state_meta(key, value) VALUES (?, ?)",
             [
@@ -111,9 +123,9 @@ def _insert_admission(conn, seq_name, request_id, status, payload, principal_id=
 
 
 def test_held_media_uses_partial_index_and_matches_not_indexed_after_mutations(tmp_path):
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = StoreHolder(tmp_path / "state.db")
     try:
-        db.create_session("media-session", "cli")
+        create_session(db, "media-session", "cli")
         media = lambda name: [{"path": f"/media/{name}", "sha256": "a" * 64}]
         _insert_admission(db._conn, "terminal-no-media", "r1", "terminal", {})
         _insert_admission(
@@ -161,13 +173,13 @@ def test_held_media_uses_partial_index_and_matches_not_indexed_after_mutations(t
 
 
 def test_targeted_prompt_delete_plan_and_reupsert_behavior(tmp_path):
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = StoreHolder(tmp_path / "state.db")
     try:
         original = "original prompt"
         replacement = "replacement prompt"
-        db.create_session("new-prompt-session", "cli", system_prompt="new prompt kept")
+        create_session(db, "new-prompt-session", "cli", system_prompt="new prompt kept")
         assert db._conn.execute("SELECT COUNT(*) FROM system_prompts WHERE prompt='new prompt kept'").fetchone()[0] == 1
-        db.create_session("prompt-session", "cli", system_prompt=original)
+        create_session(db, "prompt-session", "cli", system_prompt=original)
         original_hash = hashlib.sha256(original.encode()).hexdigest()
         replacement_hash = hashlib.sha256(replacement.encode()).hexdigest()
         assert db._conn.execute("SELECT 1 FROM system_prompts WHERE hash=?", (original_hash,)).fetchone()
@@ -187,12 +199,12 @@ def test_targeted_prompt_delete_plan_and_reupsert_behavior(tmp_path):
 
 @pytest.mark.parametrize("worker", [False, True])
 def test_prompt_replacement_collects_only_its_previous_reference(tmp_path, monkeypatch, worker):
-    with SessionDB(db_path=tmp_path / "state.db") as db:
+    with StoreHolder(tmp_path / "state.db") as db:
         pins = ["fixture-tool"]
         original = json.dumps(pins)
-        db.create_session("owner", "cli", system_prompt=original)
-        db.create_session("shared", "cli")
-        db.update_session_tool_names("shared", pins)
+        create_session(db, "owner", "cli", system_prompt=original)
+        create_session(db, "shared", "cli")
+        update_session_tool_names(db, "shared", pins)
         original_hash = hashlib.sha256(original.encode()).hexdigest()
         unrelated_hash = db._store_system_prompt(db._conn, "unrelated old orphan")
         recorder = _RecordingConnection(db._conn)
@@ -201,16 +213,16 @@ def test_prompt_replacement_collects_only_its_previous_reference(tmp_path, monke
             worker_prompt(db, recorder, "owner", {"system_prompt": "updated"})
         else:
             monkeypatch.setattr(db, "_execute_write", lambda write, **_kwargs: write(recorder))
-            db.update_system_prompt("owner", "updated")
+            update_system_prompt(db, "owner", "updated")
 
         deletes = [(sql, params) for sql, params in recorder.calls if sql.startswith("DELETE FROM system_prompts")]
         assert len(deletes) == 1
         sql, params = deletes[0]
         assert params == (original_hash,)
         assert any(detail.startswith("SEARCH system_prompts") for detail in _plan(db._conn, sql, params))
-        assert db.get_session("owner")["system_prompt"] == "updated"
+        assert get_session(db, "owner")["system_prompt"] == "updated"
         assert db._conn.execute("SELECT hash FROM system_prompts WHERE hash=?", (original_hash,)).fetchone()
 
-        db.update_session_tool_names("shared", None)
+        update_session_tool_names(db, "shared", None)
         assert db._conn.execute("SELECT hash FROM system_prompts WHERE hash=?", (original_hash,)).fetchone() is None
         assert db._conn.execute("SELECT hash FROM system_prompts WHERE hash=?", (unrelated_hash,)).fetchone()

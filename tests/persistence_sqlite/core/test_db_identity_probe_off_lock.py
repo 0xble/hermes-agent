@@ -12,13 +12,13 @@ import threading
 
 import pytest
 
-import hermes_state
-from hermes_state import SessionDB
+from persistence.sqlite import _holder as hermes_state
+from persistence.sqlite._holder import StoreHolder
 
 
 @pytest.fixture
 def db(tmp_path):
-    d = SessionDB(db_path=tmp_path / "state.db")
+    d = StoreHolder(tmp_path / "state.db")
     d.set_meta("warm", "1")  # records the WAL generation the probe compares against
     yield d
     d.close()
