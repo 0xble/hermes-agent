@@ -27,6 +27,8 @@ class SlackThreadStatusMixin:
 
     def _status_entry(self, chat_id, team_id, thread_ts, owner):
         key = self._workspace_thread_key(team_id, chat_id, str(thread_ts))
+        # A new turn on this root re-arms cleanup that an earlier clear completed.
+        self._cleared_status_roots().pop(key, None)
         previous = self._active_status_threads.get(key)
         if previous and not previous.get("ending") and previous.get("owner") is owner:
             return key, previous
@@ -132,12 +134,18 @@ class SlackThreadStatusMixin:
         # An exact untracked root can still be cleared after restart/eviction.
         return self._workspace_thread_key(team_id, chat_id, thread_ts), None
 
+    def _cleared_status_roots(self) -> dict:
+        """Roots whose native clear already succeeded, so repeated gateway cleanup stays silent."""
+        return self.__dict__.setdefault("_cleared_status_threads", {})
+
     async def stop_typing(self, chat_id: str, metadata=None) -> None:
         """Clear both protocols, retaining the target if native active fails."""
         if self._suppressed_ignored(chat_id, "status clear in", level=logging.DEBUG) or not self._app:
             return
         key, entry = self._status_clear_target(chat_id, metadata)
         if key is None:
+            return
+        if entry is None and key in self._cleared_status_roots():
             return
         team_id, _, thread_ts = key
         md = {"thread_id": thread_ts, "slack_team_id": team_id}
@@ -157,3 +165,6 @@ class SlackThreadStatusMixin:
                 if (self._active_status_threads.get(key) is entry
                         and not self._typing_owner_retired(chat_id, md, owner or asyncio.current_task())):
                     self._active_status_threads.pop(key, None)
+                    cleared = self._cleared_status_roots()
+                    cleared[key] = True
+                    self._evict_oldest_by_ts(cleared, self._ACTIVE_STATUS_THREADS_MAX, lambda k: k[2])

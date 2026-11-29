@@ -304,3 +304,35 @@ async def test_sdk_without_native_method_keeps_legacy_only(adapter, monkeypatch)
     await adapter.stop_typing("C1", md)
     assert [c.kwargs["status"] for c in legacy.await_args_list] == ["is thinking...", "is thinking...", ""]
     assert not adapter._active_status_threads
+
+
+@pytest.mark.asyncio
+async def test_repeated_cleanup_of_a_completed_root_clears_native_once(adapter):
+    """_keep_typing, _stop_typing_refresh and final-send cleanup each call stop_typing."""
+    md = {"thread_id": "1700.0001", "slack_team_id": "T1"}
+    native = adapter._app.client.agents_sessions_setStatus = AsyncMock()
+    await adapter.send_typing("C1", md)
+    for _ in range(3):
+        await adapter.stop_typing("C1", md)
+    assert [c.kwargs["status"] for c in native.await_args_list] == ["processing", "active"]
+
+    await adapter.send_typing("C1", md)  # a later turn on the same root is a fresh session
+    await adapter.stop_typing("C1", md)
+    await adapter.stop_typing("C1", md)
+    assert [c.kwargs["status"] for c in native.await_args_list] == [
+        "processing", "active", "processing", "active"]
+
+
+@pytest.mark.asyncio
+async def test_failed_native_clear_is_retried_not_deduplicated(adapter):
+    md = {"thread_id": "1700.0001", "slack_team_id": "T1"}
+    native = adapter._app.client.agents_sessions_setStatus = AsyncMock()
+    await adapter.send_typing("C1", md)
+    native.side_effect = RuntimeError("native unavailable")
+    await adapter.stop_typing("C1", md)
+    await adapter.stop_typing("C1", md)
+    native.side_effect = None
+    await adapter.stop_typing("C1", md)
+    await adapter.stop_typing("C1", md)
+    assert [c.kwargs["status"] for c in native.await_args_list] == [
+        "processing", "active", "active", "active"]
