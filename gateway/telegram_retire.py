@@ -194,6 +194,11 @@ async def save(runner, source, state, *, force=False, expected_generation="", re
     await _update_state(runner, source, transition)
 
 
+def _carry_closing_attempt(state, previous):
+    if previous.get("closing_attempt"):
+        state["closing_attempt"] = previous["closing_attempt"]
+
+
 async def request(runner, source, *, target=None, now=False, cancel=False, owners=None, reason="", generation="", context="",
                   retry_of="", auto_retries=0):
     if source.platform != Platform.TELEGRAM or not source.thread_id or str(source.thread_id) in {"0", "1"}:
@@ -274,8 +279,7 @@ async def request(runner, source, *, target=None, now=False, cancel=False, owner
             state["handoff_generation"] = previous.get("handoff_generation", previous["generation"])
         if auto_retries:
             state["auto_retries"] = auto_retries
-            if previous.get("closing_attempt"):
-                state["closing_attempt"] = previous["closing_attempt"]
+            _carry_closing_attempt(state, previous)
     await save_decision(runner, source, state, previous, generation, retry_of)
     if now:
         adapter = runner._delivery_adapter_for(source)
@@ -598,7 +602,7 @@ async def advance(runner, source):
             if current:
                 current["phase"] = "pending"
                 await save(runner, source, current)
-        except Exception as exc:
+        except Exception as exc:  # health: allow BLE001 -- terminal boundary of the retire executor, _record_failure logs the traceback
             if state and state["phase"] == "delete_unresolved":
                 # A deleted topic cannot receive another user retry. Quietly
                 # reconcile read-only evidence without replaying sends/deletes.
