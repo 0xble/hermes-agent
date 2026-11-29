@@ -1,0 +1,105 @@
+"""A managed worker lost to its channel is the host's fault: the card stays retryable.
+
+The gateway records why it lost a managed worker as the run's ``worker_lost`` reason
+(``managed_worker_failed`` after the worker's error frame, e.g. a persist acknowledgement that
+timed out behind a blocked event loop, or ``EOFError`` on the closed pipe). The dispatcher books
+that as infrastructure: the run is recorded, ``consecutive_failures`` is untouched, the breaker
+never trips, and ``check_respawn_guard`` spaces the retry. A card whose own code crashes keeps
+the breaker, including the systemic same-error rule.
+"""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from hermes_cli import kanban_db as kb
+from hermes_cli import kanban_db_dispatch as kbd
+from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
+pytest_plugins = ("tests.hermes_cli.test_kanban_managed_worker_loss",)
+
+
+def _write_exit_trailer(tid: str, code: int) -> None:
+    log = kb.worker_log_path(tid)
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text(f"\n{KANBAN_WORKER_EXIT_TRAILER}{code}\n", encoding="utf-8")
+
+
+def test_five_cards_lost_to_managed_worker_failed_in_one_tick_stay_retryable(board):  # noqa: F811
+    """The 6:16 PM incident: 5 workers lost together. 5 identical errors must not read as systemic."""
+    runs = {f"t_lost{n}": board.running(f"t_lost{n}", claim_expires_in=900, heartbeat_age=30,
+                                        worker_lost="managed_worker_failed") for n in range(5)}
+    result = board.tick()
+    assert result.auto_blocked == []
+    for tid, run_id in runs.items():
+        row, run = board.state(tid), board.run(run_id)
+        assert row["status"] == "ready"
+        assert row["consecutive_failures"] == 0
+        assert run["outcome"] == "crashed"
+        assert json.loads(run["metadata"])["infrastructure"] is True
+        assert kbd.check_respawn_guard(board.conn, tid) == "infrastructure_cooldown"
+        kinds = [r["kind"] for r in board.conn.execute(
+            "SELECT kind FROM task_events WHERE task_id = ?", (tid,))]
+        assert "gave_up" not in kinds
+
+
+def test_one_card_lost_to_eoferror_is_retried_and_its_failure_count_is_unchanged(board):  # noqa: F811
+    run_id = board.running("t_eof", claim_expires_in=900, heartbeat_age=30, worker_lost="EOFError")
+    board.conn.execute("UPDATE tasks SET consecutive_failures = 2 WHERE id = 't_eof'")
+    board.conn.commit()
+    board.tick(failure_limit=3)
+    row, run = board.state("t_eof"), board.run(run_id)
+    assert (row["status"], row["consecutive_failures"]) == ("ready", 2)
+    assert run["outcome"] == "crashed"
+    assert "managed worker lost: EOFError" in run["error"]
+    assert row["last_failure_error"]
+    # Spaced, then free to spawn again.
+    assert kbd.check_respawn_guard(board.conn, "t_eof") == "infrastructure_cooldown"
+    board.conn.execute("UPDATE task_runs SET ended_at = ended_at - 86400 WHERE id = ?", (run_id,))
+    board.conn.commit()
+    assert kbd.check_respawn_guard(board.conn, "t_eof") is None
+
+
+def test_three_cards_crashing_with_the_same_non_infrastructure_error_still_trip_as_systemic(board):  # noqa: F811
+    """No ``worker_lost``: the card's own worker died the same way 3 times in a tick."""
+    for n in range(3):
+        board.running(f"t_same{n}", claim_expires_in=900, heartbeat_age=30, owner=False)
+        _write_exit_trailer(f"t_same{n}", 1)
+    result = board.tick()
+    assert sorted(result.auto_blocked) == ["t_same0", "t_same1", "t_same2"]
+    for n in range(3):
+        row = board.state(f"t_same{n}")
+        assert (row["status"], row["consecutive_failures"]) == ("blocked", 1)
+        gave_up = board.conn.execute(
+            "SELECT payload FROM task_events WHERE task_id = ? AND kind = 'gave_up'", (f"t_same{n}",)).fetchone()
+        assert json.loads(gave_up["payload"])["sticky"] is True
+
+
+def test_a_terminal_provider_crash_still_trips_at_once(board):  # noqa: F811
+    """A worker that lost its channel after exiting on a rejected credential is the card's wall:
+    the provider exit outranks the channel-loss reason."""
+    run_id = board.running("t_provider", claim_expires_in=900, heartbeat_age=30,
+                           worker_lost="managed_worker_failed")
+    _write_exit_trailer("t_provider", kb.KANBAN_TERMINAL_PROVIDER_EXIT_CODE)
+    result = board.tick()
+    row, run = board.state("t_provider"), board.run(run_id)
+    assert result.auto_blocked == ["t_provider"]
+    assert (row["status"], row["consecutive_failures"]) == ("blocked", 1)
+    assert "infrastructure" not in json.loads(run["metadata"])
+    gave_up = board.conn.execute(
+        "SELECT payload FROM task_events WHERE task_id = 't_provider' AND kind = 'gave_up'").fetchone()
+    assert json.loads(gave_up["payload"])["terminal_provider"] is True
+
+
+def test_infrastructure_losses_do_not_count_toward_the_systemic_fingerprint(board):  # noqa: F811
+    """2 cards crash the same way as 1 infrastructure loss: that is 2 same-error crashes, not 3."""
+    error = "pid 1 exited with code 1"
+    for n in range(3):
+        board.running(f"t_mix{n}", claim_expires_in=900, heartbeat_age=30, owner=False)
+    dead = [kbd._DeadWorker("nonzero_exit", 1, error, "crashed", {"pid": 1}),
+            kbd._DeadWorker("nonzero_exit", 1, error, "crashed", {"pid": 1}),
+            kbd._DeadWorker("nonzero_exit", 1, error, "crashed", {"pid": 1}, infrastructure=True)]
+    tripped = kbd._account_crashes(board.conn, [(f"t_mix{n}", 1, "c", d) for n, d in enumerate(dead)])
+    assert tripped == []
+    assert [board.state(f"t_mix{n}")["consecutive_failures"] for n in range(3)] == [1, 1, 0]
