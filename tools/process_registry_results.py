@@ -268,7 +268,9 @@ def prune_completed_results(*, deadline: float | None = None) -> None:
         _RESULT_WRITE_LOCK.release()
 
 
+
 def _owns_result(owner: str, parent: str | None, *, db_path=None) -> bool:
+    from hermes_state import SessionDB
     if not parent:
         return False
     if owner == parent:

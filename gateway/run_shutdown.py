@@ -945,7 +945,7 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
             marker = None
             send_started = False
             claim_kept = False
-            release_claim = None
+            _release_claim = None
             note_claims = getattr(self, "_s2_note_claimed_keys", None)
             if note_claims is None:
                 note_claims = self._s2_note_claimed_keys = {}
@@ -969,7 +969,7 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
                 if entry is None or not getattr(entry, "resume_pending", False) or not getattr(entry, "resume_human", True):
                     return 0
                 marker = await self.async_session_store.get_resume_pending_marker(session_key)
-                async def release_claim():
+                async def _release_note_claim():
                     await self.async_session_store.release_restart_note_claim(
                         session_key, expected_marker=marker,
                     )
@@ -1052,8 +1052,8 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
                         await self.async_session_store.release_restart_note_after_failed_send(
                             session_key, expected_marker=marker,
                         )
-                    elif callable(release_claim):
-                        await release_claim()
+                    elif callable(_release_claim):
+                        await _release_claim()
                     return 0
                 note_id = getattr(result, "message_id", None) or "sent:no-id"
                 if await self.async_session_store.set_restart_note_message_id(
@@ -1073,9 +1073,9 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
                     claim_kept = True
                 else:
                     # Cancellation before the transport boundary leaves a reclaimable pending claim.
-                    if callable(release_claim):
+                    if callable(_release_claim):
                         try:
-                            await asyncio.wait_for(asyncio.shield(release_claim()), timeout=0.5)
+                            await asyncio.wait_for(asyncio.shield(_release_claim()), timeout=0.5)
                         except Exception:
                             pass
                 raise
@@ -1090,9 +1090,9 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
                     )
                 else:
                     note_failed.add(session_key)
-                    if callable(release_claim):
+                    if callable(_release_claim):
                         try:
-                            await release_claim()
+                            await _release_claim()
                         except Exception:
                             pass
                     logger.warning("Interrupted-turn note failed for %s", session_key, exc_info=True)

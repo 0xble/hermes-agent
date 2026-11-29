@@ -678,7 +678,7 @@ class AuthorityConnection:
         # persisted route under the session-store lock.
         await run_store_call(self.authority.authorize, self.actor, ref, capability)
         if ref.session_id not in self.authority.sessions:
-            raise RuntimeStoreError('not_found')
+            raise AuthorityRefusal('not_found')
 
     async def resume(self, ref, params):
         from gateway.session_local_inventory import snapshot_info

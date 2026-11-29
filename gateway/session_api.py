@@ -2,6 +2,7 @@
 import asyncio
 import hashlib
 import logging
+from functools import partial
 
 from gateway.config import Platform
 from gateway.session import SessionEntry, SessionSource, _is_path_unsafe

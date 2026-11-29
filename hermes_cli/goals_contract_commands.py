@@ -93,7 +93,7 @@ class GoalContractCommandsMixin:
                       evidence: str, evidence_error: Optional[dict[str, str]]) -> dict[str, Any]:
         """Validate and apply an additive revision to the live row (pure; no I/O)."""
         from hermes_cli.goals import (
-            GoalContract, _CONTRACT_FIELDS, _REVISION_EVIDENCE_MIN_CHARS, _requirement_diff,
+            GoalContract as _GoalContract, _CONTRACT_FIELDS, _REVISION_EVIDENCE_MIN_CHARS, _requirement_diff,
             contract_items, goal_remove_usage, time,
         )
 
@@ -165,7 +165,7 @@ class GoalContractCommandsMixin:
             "after": {key: after[key] for key in changed},
         }
         state.goal = after["goal"]
-        state.contract = GoalContract.from_dict({key: after[key] for key in _CONTRACT_FIELDS})
+        state.contract = _GoalContract.from_dict({key: after[key] for key in _CONTRACT_FIELDS})
         state.subgoals = contract_items("subgoals", after["subgoals"])
         state.revisions.append(revision)
         return {"ok": True, "revision": revision,

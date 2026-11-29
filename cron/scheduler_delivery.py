@@ -1973,7 +1973,7 @@ from cron import scheduler_script as _script
 
 # Late-bound standalone lane: the facade remains the seam used by the cron scheduler, while
 # the delivery implementation owns timeout ambiguity and reconnect admission.
-from cron.scheduler_delivery_standalone import _standalone_send
+from cron.scheduler_delivery_standalone import _standalone_send as _standalone_send_imported
 from cron import scheduler_delivery_reconnect as _reconnect
 
 
@@ -1982,7 +1982,7 @@ def _queue_for_live_reconnect(*args, **kwargs):
     return _reconnect.queue_for_live_reconnect(*args, **kwargs)
 
 from cron.scheduler_delivery_sessions import (
-    _resolve_cron_surface_mode, _resolve_origin, _cron_mirror_delivery_enabled, _target_matches_origin,
+    _resolve_cron_surface_mode, _cron_mirror_delivery_enabled, _target_matches_origin,
     _target_mirror_eligible, _inchannel_seed_allowed, _redact_cron_payload, _cron_display_name,
     _cron_mirror_message, _maybe_mirror_cron_delivery, _open_continuable_cron_thread,
     _seed_cron_session, _seed_cron_thread_session, _seed_cron_channel_session,

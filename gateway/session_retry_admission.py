@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
 from persistence.authority.admissions import TranscriptRewrite
+from persistence.core.errors import AuthorityRefusal
 
 _bound: ContextVar[Optional[RetryRewrite]] = ContextVar('retry_rewrite', default=None)
 
@@ -44,7 +45,7 @@ def refuse_deferred_retry(event) -> None:
     rewrite = _bound.get()
     if (rewrite is not None and not rewrite.taken and not rewrite.applied
             and getattr(event, 'source', None) is rewrite.source):
-        raise RuntimeStoreError('runtime_draining')
+        raise AuthorityRefusal('runtime_draining')
 
 
 def take(event, store) -> Optional[RetryRewrite]:

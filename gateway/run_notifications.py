@@ -7,15 +7,14 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import contextvars
-import dataclasses
 import json
 import logging
 import math
 import time
 from contextlib import suppress
-from datetime import datetime, timezone, UTC
+from datetime import datetime, UTC
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Optional
 
 _UpdatePaths = Any
 _UpdateTarget = Any
@@ -26,12 +25,12 @@ from gateway.config import Platform
 from agent.notice_style import ContextNotice, notice_metadata
 from gateway.platforms.base import BasePlatformAdapter, _mark_notify_metadata
 from gateway.platforms.event import MessageEvent, MessageType
-from gateway.session import SessionEntry, SessionSource
+from gateway.session import SessionSource
 from gateway.run_profile_home import completion_event_scope_or_refuse
 from gateway.run_shutdown import _delivery_target_key, _log_suppressed, _notice_target_key, _send_error, _send_failed
 from gateway.run_notifications_update import GatewayUpdateNotificationsMixin
 from gateway.run_notifications_ledger import (
-    claim_off_loop, claim_siblings_off_loop, settle_durable_claim, settle_durable_claims,
+    settle_durable_claim,
 )
 from gateway.run_notifications_ownership import GatewayNotificationOwnershipMixin, _local_completion_card, owns_notice_work
 from gateway.run_notifications_restart import GatewayRestartNoticeMixin

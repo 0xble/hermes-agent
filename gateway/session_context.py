@@ -319,13 +319,6 @@ def _bound_session_value(name: str) -> Any:
     return _UNSET if var is None else var.get()
 
 
-def bound_turn_origin() -> str | None:
-    """``MessageEvent.turn_origin`` of the turn this context runs, ``None`` with no turn bound (a
-    managed worker, cron, the CLI or a plugin's slash command bind no event)."""
-    event = _SESSION_TURN_EVENT.get()
-    return event.turn_origin() if event is not None else None
-
-
 def bound_session_env(name: str) -> str:
     """``get_session_env`` without the ``os.environ`` fallback: ``""`` when THIS context never bound
     *name*, so a caller outside a turn never reads the process's (or another session's) values."""
@@ -339,17 +332,6 @@ def get_session_env(name: str, default: str = "") -> str:
     if (value := _bound_session_value(name)) is not _UNSET:
         return value
     return os.getenv(name, default)
-
-
-def bound_session_env(name: str, default: str = "") -> str:
-    """Like :func:`get_session_env`, but for identity that crosses a trust boundary: once any
-    session has been bound in this process the ContextVar is authoritative and an unbound var is
-    *default*, because ``os.environ`` then mirrors whichever concurrent turn wrote last. A process
-    that never bound one (plain CLI) has a single session, so its ``os.environ`` mirror is used."""
-    var = _VAR_MAP[name]
-    if (value := var.get()) is not _UNSET:
-        return value
-    return default if _session_context_engaged else os.getenv(name, default)
 
 
 # Surfaces that are not a human chat channel (gateway binds HERMES_SESSION_PLATFORM, CLI/TUI/

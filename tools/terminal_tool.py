@@ -1634,10 +1634,12 @@ def terminal_tool(
     from agent.incognito import is_incognito
     if is_incognito(session_id) and (background or persist_on_release or survive_restart or pty):
         return _error_json("Background and durable processes are unavailable in incognito mode.", status="error")
-    from hermes_cli.observability.shared_metrics_loop import record_terminal_backend as _metered
+    from hermes_cli.observability.shared_metrics_loop import record_terminal_backend as _record_terminal_backend_default
     if is_incognito(session_id):
-        def _metered(plan, result, **kwargs):
+        def _record_terminal_backend_impl(plan, result, **kwargs):
             return result
+    else:
+        _record_terminal_backend_impl = _record_terminal_backend_default
     plan = None
     try:
         plan = _plan_execution(
@@ -1747,11 +1749,11 @@ def terminal_tool(
                 )
                 if plan.promoted_from_foreground_timeout is not None:
                     result = _with_promoted_note(result, plan.promoted_from_foreground_timeout, cap=FOREGROUND_MAX_TIMEOUT)
-                return _metered(None if _host_local else plan, result)
+                return _record_terminal_backend_impl(None if _host_local else plan, result)
             with foreground_semaphore_command(
                 command, env_type=env_type, environment=getattr(env, "env", None),
             ) as (execution_command, waiting_for_admission):
-                return _metered(None if _host_local else plan, _run_foreground(
+                return _record_terminal_backend_impl(None if _host_local else plan, _run_foreground(
                     command, env, plan, execution_command=execution_command,
                     yield_after_seconds=max_wait_seconds if execution_command != command else None,
                     yield_when=waiting_for_admission,
@@ -1762,9 +1764,9 @@ def terminal_tool(
     except _Rejected as r:
         return r.result_json
     except EnvironmentConnectionError as e:
-        return _metered(None if _host_local else plan, _degraded_result(e, task_id), error_class="tool_error")
+        return _record_terminal_backend_impl(None if _host_local else plan, _degraded_result(e, task_id), error_class="tool_error")
     except Exception as e:
-        return _metered(None if _host_local else plan, _fatal_error_json(e), error_class="exception")
+        return _record_terminal_backend_impl(None if _host_local else plan, _fatal_error_json(e), error_class="exception")
 
 
 def check_terminal_requirements() -> bool:

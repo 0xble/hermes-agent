@@ -8,6 +8,8 @@ observe → commit → project pipeline so the tool-result wire shape is produce
 
 from __future__ import annotations
 
+from agent import plugin_live_notes
+
 import concurrent.futures
 import contextlib
 import importlib

@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import logging
 import re
-from session_rules.turns import sanitize_context
 
 logger = logging.getLogger(__name__)
 

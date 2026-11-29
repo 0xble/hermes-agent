@@ -8,6 +8,8 @@ active database.
 
 from __future__ import annotations
 
+import sqlite3
+
 import json
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -85,18 +87,6 @@ _MINIMUM_SPACE_HEADROOM = 256 * 1024 * 1024
 _MAX_SALVAGE_RANGE_QUERIES = 10_000
 _MIN_SQLITE_ROWID = -(2**63)
 _MAX_SQLITE_ROWID = 2**63 - 1
-
-
-class SessionRecoveryError(RuntimeError):
-    """Base error for offline session recovery."""
-
-
-class SessionRecoverySafetyError(SessionRecoveryError):
-    """Raised before recovery when a path or overwrite guard fails."""
-
-
-class SessionRecoverySourceError(SessionRecoveryError):
-    """Raised when the source cannot provide the required canonical tables."""
 
 
 def _sidecar_path(db_path: Path, suffix: str) -> Path:

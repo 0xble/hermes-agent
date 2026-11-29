@@ -28,6 +28,10 @@ _SKILL_VIEW_DEDUP_MESSAGE = (
     "returns the full content again.)")
 
 
+def _digest(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
 def _view_digest(payload: dict, result: str) -> str:
     if not isinstance(payload.get("content"), str):
         return hashlib.sha256(result.encode("utf-8")).hexdigest()

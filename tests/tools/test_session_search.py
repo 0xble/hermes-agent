@@ -10,7 +10,7 @@ All run zero LLM calls.
 """
 import json
 import time
-from datetime import datetime, timezone, UTC
+from datetime import datetime, UTC
 
 import pytest
 

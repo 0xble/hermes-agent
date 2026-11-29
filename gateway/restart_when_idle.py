@@ -28,6 +28,9 @@ from hermes_constants import get_hermes_home
 
 logger = logging.getLogger("gateway.run")
 
+_POLL_S = 0.1
+_STATUS_EVERY_S = 30.0
+
 
 def delegation_units(now: float) -> list[dict]:
     """One unit per live background delegation, with the parent session it reports back to."""

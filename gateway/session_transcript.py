@@ -466,7 +466,10 @@ class SessionTranscriptMixin:
         key = (session_id, str(message.get("message_uid") or "")) if message.get("role") == "assistant" else None
         if key in pending:
             message = {**message, "platform_message_id": message.get("platform_message_id") or pending[key]}
-        _db.append_message(**transcript_append_kwargs(session_id, message))
+        from persistence.conversation.messages import NewMessage
+        kwargs = transcript_append_kwargs(session_id, message)
+        kwargs.pop("session_id")
+        store.messages.append(session_id, NewMessage.from_live(kwargs))
         pending.pop(key, None)  # Consume only after the exact row was successfully written.
 
     @staticmethod
@@ -577,17 +580,6 @@ class SessionTranscriptMixin:
             logger.debug("has_user_message_content lookup failed", exc_info=True)
             return False
 
-    def has_user_message_content(self, session_id: str, content: str, *, min_timestamp=None) -> bool:
-        """Whether a user row with exact content is persisted (False without a DB)."""
-        db = self._db_for_session_id(session_id)
-        if not db:
-            return False
-        try:
-            return db.has_user_message_content(session_id, content, min_timestamp=min_timestamp)
-        except Exception:
-            logger.debug("has_user_message_content lookup failed", exc_info=True)
-            return False
-
     def transcript_tail_role(self, session_id: str) -> Optional[str]:
         """Role of the newest live conversation row on the route ``load_transcript`` reads (``None``
         when empty, no DB, or the read fails — the boundary write would fail the same way)."""
@@ -600,22 +592,6 @@ class SessionTranscriptMixin:
         except Exception:
             logger.debug("transcript tail lookup failed for %s", session_id, exc_info=True)
             return None
-
-    def replace_failed_turn_boundary(self, session_id: str, row_id: int, content: str) -> bool:
-        """Replace this turn's own failed-turn boundary copy in place (``row_id`` from the agent's
-        flushed boundary), on the route ``transcript_tail_role`` reads. False (no write) without a
-        DB, when the row is not that session's live tail boundary, or on failure."""
-        session_id = self._compression_tip_for_session_id(self._follow_reroutes(session_id))
-        if self._private_history(session_id) is not None:
-            return False
-        db = self._db_for_session_id(session_id)
-        if not db or not hasattr(db, "set_failed_turn_boundary_content"):
-            return False
-        try:
-            return db.set_failed_turn_boundary_content(session_id, row_id, content) == 1
-        except Exception:
-            logger.debug("failed-turn boundary replace failed for %s", session_id, exc_info=True)
-            return False
 
     def replace_failed_turn_boundary(self, session_id: str, row_id: int, content: str) -> bool:
         """Replace this turn's own failed-turn boundary copy in place (``row_id`` from the agent's
@@ -647,8 +623,8 @@ class SessionTranscriptMixin:
             from copy import deepcopy
             private[:] = deepcopy(messages)
             return True
-        db = self._db_for_session_id(session_id)
-        if not db:
+        store = self._persistence_for_session_id(session_id)
+        if store is None:
             return True
         from persistence.conversation.messages import NewMessage, ReplaceMode
         with self._get_transcript_drain_lock():

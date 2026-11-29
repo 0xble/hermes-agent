@@ -5036,7 +5036,6 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
         outbound_stamp = None
         try:
             from gateway.reply_latency import delivery_scope, record_final_reply
-            from gateway.outbound_reply import reply_uid_for_final
             receipt = getattr(event, "_terminal_reply_latency_receipt",
                               getattr(event, "_reply_latency_receipt", None))
             with delivery_scope(receipt, "text_send"):

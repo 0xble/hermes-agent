@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Iterator, Optional
 
 if TYPE_CHECKING:  # pragma: no cover
     from persistence.sqlite._holder import StoreHolder
+    from hermes_state import SessionDB
 
 # caplog tests pin the "hermes_state" logger name.
 logger = logging.getLogger("hermes_state")

@@ -35,13 +35,12 @@ from gateway.run_adapters_recovery import (
 from gateway.run_shutdown import _log_suppressed
 from gateway.run_adapters_scope import _UnresolvedProfileHome
 from gateway.session import SessionSource
-from hermes_cli.observability.shared_metrics_gateway import record_platform_connect, record_platform_disconnect
+from hermes_cli.observability.shared_metrics_gateway import record_platform_disconnect
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Dict, Optional
+from typing import Any, Awaitable, Callable, Optional
 
 if TYPE_CHECKING:  # string annotations only; never imported at runtime (cycle)
-    from gateway.run import GatewayRunner
-    from gateway.run_turn_runner import TurnRunner
+    pass
 
 # Log-record parity with the origin module.
 logger = logging.getLogger("gateway.run")
@@ -1859,8 +1858,8 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
     @staticmethod
     def _adapter_credential_claim(platform: Platform, adapter: Any) -> Optional[tuple]:
         """Return the exclusive credential resource claimed by an adapter."""
-        from gateway.run import GatewayRunner
-        fingerprint = GatewayRunner._adapter_credential_fingerprint(adapter)
+        from gateway.run import GatewayRunner as Runner
+        fingerprint = Runner._adapter_credential_fingerprint(adapter)
         return None if fingerprint is None else (platform, fingerprint)
 
     @staticmethod

@@ -3,10 +3,18 @@ marker, its row's identity, timestamp and ownership version, and what the store'
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Callable, Dict, List, Mapping
+import hashlib
+import sqlite3
 
 from agent.context_compressor import _DB_PERSISTED_MARKER
-from agent.message_metadata import CANONICAL_ROW, DB_ROW_SNAPSHOT, copy_identity_fields
+from agent.message_metadata import (
+    ABSORBED_MESSAGE_UIDS, CANONICAL_ROW, DB_ROW_SNAPSHOT, MESSAGE_UID, RESTORED_FROM_STORE,
+    TOOL_CALL_UIDS, TYPED_ASK, copy_identity_fields, message_uid_or_none,
+)
+from hermes_state_common import _id_chunks, _placeholders
+from hermes_state_identity import _fill_missing_tool_call_uids, _restore_row_identity
+from hermes_state_messages import _MESSAGE_WRITE_COLUMNS, SessionMessagesMixin
 
 
 # The durable payload fields a canonical row hands a live dict, ``role`` first: every column a transcript write stores
@@ -34,6 +42,29 @@ _SYNC_FIELDS = (
     "absorbed_message_uids",
     "tool_call_uids",
 )
+# Durable payload columns a row-addressed rewrite may change: every INSERT column except row identity,
+# role, active flag and the ones owned by the display index / timestamp / session linkage. ``message_uid``
+# and a result row's ``tool_call_uid`` are identity too: a rewrite changes the message's content, never
+# which logical message (or which call occurrence) the row is. ``tool_call_uids`` IS payload: it follows
+# ``tool_calls`` (an assistant merge unions both), so it is rewritten with the row.
+_NON_PAYLOAD_COLUMNS = frozenset(
+    {"session_id", "role", "timestamp", "active", "display_identity", MESSAGE_UID, "tool_call_uid"})
+_REPAIR_COLUMNS = tuple(c for c in _MESSAGE_WRITE_COLUMNS if c not in _NON_PAYLOAD_COLUMNS)
+# Columns same-process writers update after our flush (reactions / display-kind stamps, api_content
+# backfill, codex reasoning backfill + checkpoint pruning, platform message ids). They are not part of the
+# ownership version: a metadata write must never make our own row look like a foreign winner.
+_METADATA_COLUMNS = frozenset(
+    {"display_kind", "display_metadata", "api_content", "codex_reasoning_items", "platform_message_id"}
+)
+# The ownership version: what we last committed for the payload the sanitizer / live edits change.
+_OWNED_COLUMNS = tuple(c for c in _REPAIR_COLUMNS if c not in _METADATA_COLUMNS)
+# What a replay of the row sends: the owned payload plus the two metadata columns the provider request reads back
+# (``api_content`` replaces the content bytes, ``codex_reasoning_items`` is replayed reasoning). A copy that equals
+# the row on these carries no new information; a metadata write stays outside the ownership version above.
+_REPLAY_COLUMNS = _OWNED_COLUMNS + ("api_content", "codex_reasoning_items")
+# The replayed reasoning carriers among them; a compaction claim checks these plus ``api_content`` (it compares
+# the content itself, and the compressor may rewrite the rest of a carry's columns).
+REPLAY_SIDECARS = ("reasoning", "reasoning_content", "reasoning_details", "codex_reasoning_items", "codex_message_items")
 # Presentation-only metadata a matched (ours) row may hand to a live dict that lacks it.
 _LIVE_MISSING_METADATA = ("display_kind", "display_metadata")
 # Canonical-row markers: a matched row hands over only missing presentation metadata; a legacy (no-digest)

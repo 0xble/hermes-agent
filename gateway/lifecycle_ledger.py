@@ -13,13 +13,15 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import sqlite3
 import time
 from contextlib import closing
-from datetime import datetime, timezone, UTC
+from functools import lru_cache
+from datetime import datetime, UTC
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -72,6 +74,133 @@ def sample_memory() -> dict[str, Any]:
     if swap_total is not None and swap_free is not None:
         sample["swap_used_kib"] = swap_total - swap_free
     return sample
+
+
+_PSI_ROOT = Path("/proc/pressure")
+
+
+def _psi_fields(path: Path) -> dict[str, float]:
+    """``{some_avg10, some_avg60, full_avg10, full_avg60}`` from one PSI file, whose lines read
+    ``some avg10=0.00 avg60=0.00 avg300=0.00 total=0``."""
+    fields: dict[str, float] = {}
+    with open(path, encoding="utf-8-sig") as fh:
+        for line in fh:
+            kind, *pairs = line.split() or [""]
+            if kind not in ("some", "full"):
+                continue
+            for key, _, value in (pair.partition("=") for pair in pairs):
+                if key in ("avg10", "avg60"):
+                    fields[f"{kind}_{key}"] = float(value)
+    return fields
+
+
+def sample_pressure_stall(root: Optional[Path] = None) -> dict[str, dict[str, float]]:
+    """Linux PSI stall percentages: ``{"memory": {...}, "io": {...}}`` from ``/proc/pressure``
+    (``root`` overrides it for tests).  A resource whose file is missing or unparsable is left
+    out, so off Linux the result is ``{}``.  Never raises."""
+    base = _PSI_ROOT if root is None else root
+    sample: dict[str, dict[str, float]] = {}
+    for resource in ("memory", "io"):
+        try:
+            if fields := _psi_fields(base / resource):
+                sample[resource] = fields
+        except (OSError, ValueError):
+            continue
+    return sample
+
+
+_VMSTAT_PATH = "/proc/vmstat"
+_CGROUP_ROOT = Path("/sys/fs/cgroup")
+# Counter growth is compared only when the dead life's last heartbeat is this recent: a supervisor
+# restart takes seconds, and over a longer gap the counters say nothing about that death.
+_OOM_WINDOW_S = 900.0
+
+
+@lru_cache(maxsize=1)
+def _cgroup_v2_events_path() -> Optional[Path]:
+    """This process's cgroup v2 ``memory.events``, or ``None`` without a unified-hierarchy entry.
+    Resolved once per process, not per heartbeat: a supervised gateway is not moved between
+    cgroups, and one that is keeps sampling its first cgroup's counters."""
+    try:
+        from gateway.cgroup_cleanup import _own_cgroup_path
+
+        own = _own_cgroup_path()
+    except (ImportError, OSError, ValueError):
+        return None
+    return _CGROUP_ROOT / own.lstrip("/") / "memory.events" if own else None
+
+
+def sample_oom_kills() -> dict[str, Any]:
+    """Kernel OOM-kill counters, so the next boot can tell whether the kernel OOM-killed a
+    process while this life was dying: ``boot_id``, ``host_oom_kills`` (``oom_kill`` in
+    ``/proc/vmstat``, host-wide: counts every process the kernel OOM-killed) and
+    ``cgroup_oom_kills`` (``oom_kill`` in this process's cgroup v2 ``memory.events``: only kills
+    inside the gateway's own cgroup, i.e. its systemd unit or container, tool subprocesses
+    included) with ``cgroup_id`` (the cgroup directory's inode: a recreated cgroup, e.g. after a
+    systemd unit or container restart, gets a new one and a counter reset to 0).  Each key is
+    present only when readable: Linux-only (``{}`` elsewhere), cgroup v1 has no counter.  Never
+    raises."""
+    sample: dict[str, Any] = {}
+    try:
+        from hermes_cli.process_identity import _live_boot_id
+
+        if boot_id := _live_boot_id():
+            sample["boot_id"] = boot_id
+    except Exception:
+        logger.debug("boot_id unavailable for the OOM-kill sample", exc_info=True)
+    sample.update(_proc_fields(_VMSTAT_PATH, {"oom_kill": "host_oom_kills"}))
+    if (events := _cgroup_v2_events_path()) is not None and (
+            counter := _proc_fields(str(events), {"oom_kill": "cgroup_oom_kills"})):
+        try:
+            sample.update(counter, cgroup_id=events.parent.stat().st_ino)
+        except (OSError, ValueError):
+            pass  # cgroup removed between the read and the stat: no comparable counter
+    return sample
+
+
+def _heartbeat_oom_baseline(sentinel: dict[str, Any], hb: dict[str, Any]) -> Any:
+    """The heartbeat's ``oom`` sample when the heartbeat provably belongs to the life the
+    sentinel describes (same pid, written after that life's claim) and was written at most
+    ``_OOM_WINDOW_S`` ago, else ``None``.  ``record_startup`` replaces the sentinel before the
+    new life's first heartbeat, so a life that dies before then leaves an older life's
+    heartbeat behind; its counters must not be read as this life's."""
+    pid = hb.get("pid")
+    if type(pid) is not int or pid != sentinel.get("pid"):
+        return None
+    from gateway.memory_status import _parse_iso
+
+    written = _parse_iso(hb.get("updated_at"))
+    if written is None:
+        return None
+    claimed = sentinel.get("start_time")
+    if type(claimed) not in (int, float) or not math.isfinite(claimed) or written.timestamp() < claimed:
+        return None  # bool is an int and NaN compares False: neither proves the heartbeat's life
+    return hb.get("oom") if 0 <= time.time() - written.timestamp() <= _OOM_WINDOW_S else None
+
+
+def _oom_kill_scope(prior: Any) -> Optional[str]:
+    """``"cgroup"``/``"host"`` when an OOM-kill counter grew since the heartbeat sample
+    ``prior`` within the same boot, else ``None``.  Growth shows only that the kernel
+    OOM-killed SOME process in that scope, not which one: the gateway, a tool subprocess in
+    its cgroup, or (host scope) any process on the host.
+
+    ``cgroup`` (kills inside the gateway's own cgroup) is used when the cgroup is still the same
+    one, i.e. the gateway restarted inside a surviving cgroup.  Otherwise the host counter is
+    used, with scope ``host``: no cgroup v2 counter on either side (cgroup v1, no memory
+    controller), or a different cgroup now; a systemd unit or container restart recreates the
+    cgroup at 0, so after a supervisor restart the comparison is usually host-scoped."""
+    if not isinstance(prior, dict) or not isinstance(prior.get("boot_id"), str):
+        return None
+    now = sample_oom_kills()
+    if prior["boot_id"] != now.get("boot_id"):
+        return None  # a reboot reset the counters; nothing to compare
+    same_cgroup = type(prior.get("cgroup_id")) is int and prior.get("cgroup_id") == now.get("cgroup_id")
+    key, source = ("cgroup_oom_kills", "cgroup") if same_cgroup else ("host_oom_kills", "host")
+    before, after = prior.get(key), now.get(key)
+    if type(before) is int and type(after) is int and after > before:
+        return source
+    return None
+
 
 
 def _read_json(path: Path) -> Optional[dict[str, Any]]:

@@ -1971,18 +1971,3 @@ _SIZE_THRESHOLDS = (
 def size_bucket(count: int) -> str:
     """Bucket a non-negative install-scale count."""
     return _bucket(max(0, int(count)), _SIZE_THRESHOLDS, "gte_251")
-
-
-def _metric_identifier(value: Any, *, max_length: int) -> str:
-    """Normalize one structurally safe identifier without a product catalog."""
-    if not isinstance(value, str):
-        return "unknown"
-    identifier = value.strip().lower()
-    if (
-        not identifier
-        or len(identifier) > max_length
-        or identifier[0] not in _METRIC_IDENTIFIER_START_CHARACTERS
-        or not _METRIC_IDENTIFIER_CHARACTERS.issuperset(identifier)
-    ):
-        return "unknown"
-    return identifier

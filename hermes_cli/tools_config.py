@@ -937,11 +937,10 @@ def _prompt_toolset_checklist(platform_label: str, enabled: set[str], platform: 
         for ts_key, ts_label, ts_desc in effective]
     pre_selected = {i for i, (ts_key, _, _) in enumerate(effective) if ts_key in enabled}
 
-    status_fn = None
     if tool_tokens:
         ts_keys = [ts_key for ts_key, _, _ in effective]
 
-        def status_fn(chosen: set) -> str:
+        def _status_fn(chosen: set) -> str:
             """Deduplicated token cost of the selected toolsets."""
             all_tools: set = set()
             for idx in chosen:
@@ -949,6 +948,10 @@ def _prompt_toolset_checklist(platform_label: str, enabled: set[str], platform: 
             total = sum(tool_tokens.get(name, 0) for name in all_tools)
             return f"Est. tool context: ~{total / 1000:.1f}k tokens" if total >= 1000 else f"Est. tool context: ~{total} tokens"
 
+    else:
+        _status_fn = None
+
+    status_fn = _status_fn
     chosen = curses_checklist(
         f"Tools for {platform_label}", labels, pre_selected, cancel_returns=pre_selected, status_fn=status_fn,
     )

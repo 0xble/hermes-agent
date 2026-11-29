@@ -1048,14 +1048,14 @@ class GatewayTopicThreadsMixin:
 
         # The binding can change while icon discovery is awaiting Telegram. Recheck
         # immediately before the write so a stale title/icon cannot cross sessions.
-        if session_db is not None:
+        if store is not None:
             try:
-                binding = await session_db.get_telegram_topic_binding(
+                binding = await store.aio.routing.get_topic_binding(
                     chat_id=str(source.chat_id),
                     thread_id=str(source.thread_id),
                     profile_name=self._telegram_topic_profile_name(source),
                 )
-                if not binding or str(binding.get("session_id") or "") != str(session_id):
+                if not binding or str(binding.session_id or "") != str(session_id):
                     return
             except Exception:
                 logger.debug("Failed to verify Telegram topic binding before final rename", exc_info=True)

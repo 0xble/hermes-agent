@@ -55,9 +55,6 @@ from agent.sdk_transform_bypass import bypass_chat_sdk_request_transform
 # `openai.OpenAI` is imported lazily (~240 ms cold); `OpenAI` below is a proxy
 # so in-module calls, `auxiliary_client.OpenAI` reads and
 # `patch("agent.auxiliary_client.OpenAI")` all keep working.
-if TYPE_CHECKING:
-    from openai import OpenAI
-
 _OPENAI_CLS_CACHE: Optional[type] = None
 
 

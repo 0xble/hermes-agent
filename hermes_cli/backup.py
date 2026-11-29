@@ -11,9 +11,9 @@ import time
 import zipfile
 import zlib
 from contextlib import contextmanager, suppress
-from datetime import datetime, timedelta, timezone, UTC
+from datetime import datetime, timedelta, UTC
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Optional
 
 # Pre-hand-off updaters leave root utils cached while purging packages.
 # Backup's state/agent imports reach prompt_builder before config's bridge.

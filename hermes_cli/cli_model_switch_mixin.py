@@ -57,8 +57,13 @@ def stored_session_route(session_meta, *, current_model, current_provider):
     else the TUI's top-level keys). Bare ``custom`` is healed because the CLI resolve path
     hard-fails on it (the TUI gateway keeps it when a base_url exists)."""
     from agent.fallback_session_route import fallback_restored_row
-    session_meta = fallback_restored_row(session_meta)
-    stored_model = str((session_meta or {}).get("model") or "").strip()
+    session_meta = fallback_restored_row(session_meta) or {}
+    from persistence.conversation.sessions import parse_model_config
+    from persistence.gateway.routing import resume_route
+    stored_model, runtime = resume_route(parse_model_config(session_meta.get("model_config")),
+                                         model=session_meta.get("model"),
+                                         billing_provider=str(session_meta.get("billing_provider") or ""),
+                                         billing_base_url=str(session_meta.get("billing_base_url") or ""))
     if not stored_model:
         return None
     base_url = runtime.base_url or None

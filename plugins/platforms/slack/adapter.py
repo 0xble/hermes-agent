@@ -1055,8 +1055,6 @@ def _is_transient_transport_error(e: BaseException) -> bool:
         and not is_permanent_tls_error)
 
 
-from plugins.platforms.slack.adapter_thread_titles import SlackThreadTitlesMixin
-from plugins.platforms.slack.adapter_thread_status import SlackThreadStatusMixin
 from plugins.platforms.slack.adapter_missed_inbound import SlackMissedInboundMixin
 
 
