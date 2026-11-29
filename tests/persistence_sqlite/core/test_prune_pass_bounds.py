@@ -74,7 +74,7 @@ def test_a_window_bound_pass_refuses_to_start_and_stops_when_the_window_closes(t
 def test_a_local_reset_conversation_is_pruned_whole_even_one_session_per_transaction(tmp_path, monkeypatch):
     """Its segments sweep only together, so a shrunken batch must still carry the whole conversation."""
     from tests.fakes.runtime_owner import begin_runtime_epoch
-    from tests.hermes_state.test_target_advance_fence import _local_session, _mutate
+    from tests.persistence_sqlite.authority.test_target_advance_fence import _local_session, _mutate
     real_pacer = hermes_state_maintenance.PrunePacer
     monkeypatch.setattr(hermes_state_maintenance, "PrunePacer", lambda max_size: real_pacer(max_size=1))
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))

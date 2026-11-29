@@ -130,7 +130,7 @@ def test_retired_parent_rejects_child_row_publication(tmp_path, monkeypatch, pro
 @pytest.mark.parametrize("producer", ["local_reset", "branch", "reset"])
 def test_retirement_refuses_local_child_producers(tmp_path, monkeypatch, producer):
     from hermes_state_local_lineage import reset_local_target
-    from tests.hermes_state.test_ledger_delete_consistency import _local_session
+    from tests.persistence_sqlite.housekeeping.test_ledger_delete_consistency import _local_session
     with closing(SessionDB(tmp_path / "state.db")) as db:
         epoch = _begin_owned_runtime_epoch(db, instance_id="owner")
         sid, entry = _local_session(db, epoch)

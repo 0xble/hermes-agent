@@ -8,7 +8,7 @@ import pytest
 
 from hermes_state import SessionDB
 from hermes_state_mutation_retirement import RETIRED_PREFIX
-from tests.hermes_state.test_prune_pass_bounds import _old_ended
+from tests.persistence_sqlite.core.test_prune_pass_bounds import _old_ended
 
 
 def test_slow_retirement_batch_shrinks_and_finishes_without_a_pass_limit(tmp_path, monkeypatch):

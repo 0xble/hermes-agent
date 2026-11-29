@@ -12,7 +12,7 @@ import pytest
 from hermes_state import SessionDB
 from hermes_state_mutation_retirement import RETIRED_PREFIX, retire_prunable
 from hermes_state_deletion import stage_delete
-from tests.hermes_state.test_prune_pass_bounds import _old_ended
+from tests.persistence_sqlite.core.test_prune_pass_bounds import _old_ended
 
 
 def _slow_delete(db):

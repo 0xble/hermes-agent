@@ -13,7 +13,7 @@ def test_three_thousand_message_delete_uses_operation_pacing(tmp_path, monkeypat
     import hermes_state_deletion as deletion
     import hermes_state_media as media
     import hermes_state_prune_budget as budgets
-    from tests.hermes_state.test_prune_pass_bounds import _old_ended
+    from tests.persistence_sqlite.core.test_prune_pass_bounds import _old_ended
 
     with closing(SessionDB(tmp_path / "state.db")) as db:
         _old_ended(db, "large")
@@ -130,7 +130,7 @@ def test_unbounded_foreign_writer_retries_warn_every_thirty_seconds(tmp_path, mo
 @pytest.mark.parametrize("exhausted", [False, True])
 def test_prune_merges_fts_once_at_end_only_with_remaining_budget(tmp_path, monkeypatch, exhausted):
     import hermes_state_prune_budget as budgets
-    from tests.hermes_state.test_prune_pass_bounds import _old_ended
+    from tests.persistence_sqlite.core.test_prune_pass_bounds import _old_ended
 
     with closing(SessionDB(tmp_path / "state.db")) as db:
         _old_ended(db, "old")

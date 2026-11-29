@@ -14,7 +14,7 @@ def test_core_helpers_vertex_and_env_blocklist_work_without_google_plugin():
     code = r"""
 import sys
 sys.modules["plugins.model_providers.google"] = None
-sys.modules["agent.gemini_native_adapter"] = None
+sys.modules["plugins.model_providers.google.native_adapter"] = None
 sys.modules["agent.gemini_schema"] = None
 sys.modules["agent.gemini_long_decode"] = None
 

@@ -536,7 +536,7 @@ from unittest.mock import patch
 _resolve = socket.getaddrinfo
 socket.getaddrinfo = lambda _host, port, *args, **kwargs: _resolve("127.0.0.1", port, *args, **kwargs)
 from agent.bedrock_adapter import is_bedrock_openai_base_url
-from agent.gemini_native_adapter import is_native_gemini_base_url
+from plugins.model_providers.google.native_adapter import is_native_gemini_base_url
 from hermes_cli.config import load_config_readonly
 from hermes_cli.runtime_provider import resolve_runtime_provider
 requested = load_config_readonly()['model']['provider']
