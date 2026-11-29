@@ -774,8 +774,54 @@
       "failed": 11,
       "fuzzed": 0,
       "bucket": ">5 failed",
-      "status": "partial-rejects",
-      "test": false
+      "status": "resolved",
+      "test": false,
+      "hunks_resolution": [
+        {
+          "type": "ported",
+          "note": "Ported context propagation and title-session privacy boundary."
+        },
+        {
+          "type": "ported",
+          "note": "Ported structured title/icon response parsing and finish-reason handling."
+        },
+        {
+          "type": "ported",
+          "note": "Ported combined title/icon response schema and ranked icon fallback."
+        },
+        {
+          "type": "ported",
+          "note": "Ported automatic-title persistence collision/reclaim behavior."
+        },
+        {
+          "type": "ported",
+          "note": "Ported title-session boundary decorator around auxiliary title operations."
+        },
+        {
+          "type": "ported",
+          "note": "Ported reply-aware title generation and callback metadata."
+        },
+        {
+          "type": "ported",
+          "note": "Ported icon context and reply excerpt parameters."
+        },
+        {
+          "type": "ported",
+          "note": "Ported recent-title avoidance and title-style prompt inputs."
+        },
+        {
+          "type": "ported",
+          "note": "Ported explicit topic-icon selection for user-supplied titles."
+        },
+        {
+          "type": "ported",
+          "note": "Ported deferred opening-turn retry and deterministic fallback gating."
+        },
+        {
+          "type": "ported",
+          "note": "Ported title-style, incognito, and context-preserving upgrade scheduling."
+        }
+      ]
     },
     {
       "path": "agent/tool_executor/__init__.py",
