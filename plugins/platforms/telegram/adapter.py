@@ -3317,7 +3317,7 @@ class TelegramAdapter(TelegramDailyQuotaMixin, TelegramProgressMixin, TelegramCo
                         raise
                     logger.warning(
                         "[%s] Telegram flood control on topic rename (attempt %d/3), retrying in %.1fs: %s",
-                        self.name, attempt + 1, retry_after, _redact_telegram_error_text(error))
+                        getattr(self, "name", "Telegram"), attempt + 1, retry_after, _redact_telegram_error_text(error))
                     await asyncio.sleep(retry_after)
                     continue
                 transient = (
@@ -3331,7 +3331,7 @@ class TelegramAdapter(TelegramDailyQuotaMixin, TelegramProgressMixin, TelegramCo
                 wait = 2 ** attempt
                 logger.warning(
                     "[%s] Network error on topic rename (attempt %d/3), retrying in %ds: %s",
-                    self.name, attempt + 1, wait, _redact_telegram_error_text(error))
+                    getattr(self, "name", "Telegram"), attempt + 1, wait, _redact_telegram_error_text(error))
                 await asyncio.sleep(wait)
         if icon_custom_emoji_id:
             written = getattr(self, "_auto_topic_icons_written", None)

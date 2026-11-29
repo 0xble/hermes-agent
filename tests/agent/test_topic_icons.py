@@ -85,7 +85,7 @@ def _retrying_topic_adapter(bot):
     adapter = object.__new__(TelegramAdapter)
     adapter._bot = bot
     adapter.platform = Platform.TELEGRAM
-    adapter.name = "Telegram"
+
     adapter._telegram_error_types = lambda: (_TopicNetworkError, _TopicBadRequest, _TopicTimedOut)
     return adapter
 
