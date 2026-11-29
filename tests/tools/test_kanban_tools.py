@@ -45,9 +45,9 @@ def test_kanban_tools_hidden_without_env_var(monkeypatch, tmp_path):
 @pytest.fixture(autouse=True)
 def _assignees_are_installed(monkeypatch):
     """These tests name throwaway assignees in a scratch home with no profiles; kanban_create's
-    installed-profile check has its own tests."""
+    runnable-profile check has its own tests."""
     from tools import kanban_tools
-    monkeypatch.setattr(kanban_tools, "_assignee_installed", lambda name: True)
+    monkeypatch.setattr(kanban_tools, "_assignee_spawnable", lambda name: True)
 
 @pytest.fixture
 def worker_env(monkeypatch, tmp_path):
@@ -1498,11 +1498,11 @@ def test_create_refuses_an_assignee_that_is_not_an_installed_profile(monkeypatch
     never hear of it, so kanban_create refuses it while the agent can still fix it."""
     from tools import kanban_tools as kt
 
-    monkeypatch.setattr(kt, "_assignee_installed", lambda name: name == "default")
-    monkeypatch.setattr(kt, "_installed_profiles", lambda: ["default", "isolated"])
+    monkeypatch.setattr(kt, "_assignee_spawnable", lambda name: name == "default")
+    monkeypatch.setattr(kt, "_spawnable_profiles", lambda: ["default", "isolated"])
     refused = json.loads(kt._handle_create({"title": "provision schema", "assignee": "worker"}))
     assert "error" in refused
-    assert "'worker' is not installed" in refused["error"]
+    assert "'worker' is not a profile this home's dispatcher runs" in refused["error"]
     assert "default, isolated" in refused["error"]
     accepted = json.loads(kt._handle_create({"title": "provision schema", "assignee": "default"}))
     assert "error" not in accepted and accepted.get("task_id")

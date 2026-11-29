@@ -225,3 +225,23 @@ def test_diagnostics_reports_resolved_allowlist(kanban_home, capsys, config, exp
     payload = json.loads(capsys.readouterr().out)
     assert payload == [{"task_id": None, "dispatch_profiles": payload[-1]["dispatch_profiles"], "diagnostics": []}]
     assert payload[-1]["dispatch_profiles"].startswith(expected)
+
+
+def test_kanban_create_refuses_an_installed_profile_outside_the_allowlist(kanban_home, all_assignees_spawnable):
+    """kanban_create uses the dispatcher's own predicate: a profile this home's allowlist
+    excludes would sit in ready as skipped_nonspawnable, so it is refused at create time
+    (review of #1468). ``lane: true`` still admits a profile another home claims."""
+    import json
+    from tools import kanban_tools as kt
+
+    (kanban_home / "config.yaml").write_text(
+        "kanban:\n  dispatch_profiles:\n    - sage\n", encoding="utf-8",
+    )
+    body = "Done when: it ran\nProof: the run log"
+    refused = json.loads(kt._handle_create({"title": "foreign", "assignee": "default", "body": body}))
+    assert "'default' is not a profile this home's dispatcher runs" in refused.get("error", ""), refused
+    accepted = json.loads(kt._handle_create({"title": "local", "assignee": "sage", "body": body}))
+    assert accepted.get("task_id"), accepted
+    lane = json.loads(kt._handle_create({"title": "other home", "assignee": "default", "body": body,
+                                         "lane": True}))
+    assert lane.get("task_id"), lane

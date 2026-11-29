@@ -20,9 +20,9 @@ import pytest
 @pytest.fixture(autouse=True)
 def _assignees_are_installed(monkeypatch):
     """These tests name throwaway assignees in a scratch home with no profiles; kanban_create's
-    installed-profile check has its own tests."""
+    runnable-profile check has its own tests."""
     from tools import kanban_tools
-    monkeypatch.setattr(kanban_tools, "_assignee_installed", lambda name: True)
+    monkeypatch.setattr(kanban_tools, "_assignee_spawnable", lambda name: True)
 
 @pytest.fixture
 def worker_env(monkeypatch, tmp_path):
