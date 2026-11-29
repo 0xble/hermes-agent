@@ -9,8 +9,7 @@ This maintenance unit owns the fork patch identity `shared-primary-cooldown`.
 A rate-limited, upstream-rate-limited, or overloaded primary route
 records its wall-clock cooldown under `$HERMES_HOME/state/model_cooldowns.json`. Billing
 exhaustion is lane-scoped and stays in `CredentialPool`, so it does not arm this model-wide
-breaker. The
-subagents, cron runs, and gateway-created agents adopt the first configured fallback
+breaker. Legacy billing-only records from releases before this lane-scoped behavior are discarded during state reads, so an upgrade cannot inherit a stale model-wide billing cooldown. Subagents, cron runs, and gateway-created agents adopt the first configured fallback
 without retrying the primary while that record is active. The outage notice is
 atomically claimed once per outage; the recovery notice is emitted only after a
 successful primary response and only by the process that clears the record. A
