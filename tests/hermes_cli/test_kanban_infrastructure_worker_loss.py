@@ -245,3 +245,25 @@ def test_a_stored_failure_keeps_its_kind_when_flush_raises_it_again(tmp_path, ra
         assert worker_error_reason(again.value) == reason
     finally:
         store._outbox_owner.close()
+
+
+def test_a_local_outbox_refusal_from_the_real_store_stays_a_card_crash(tmp_path):
+    """A full local outbox is the worker's own refusal, never the owner link: it must keep the
+    breaker's accounting (review of #1465, run 2)."""
+    from agent.managed_worker import worker_error_reason
+    from agent.runtime_session_store import RuntimeSessionStore, WorkerOwnerLinkLost, WorkerPersistenceError
+
+    def unavailable(*args, **kwargs):
+        raise TimeoutError("offline")
+
+    store = RuntimeSessionStore(unavailable, {"session_id": "s"}, tmp_path / "private", max_bytes=500)
+    try:
+        with pytest.raises(WorkerPersistenceError, match="outbox_full") as full:
+            store.append_messages_batch("s", [{"role": "user", "content": "x" * 1000}])
+        assert not isinstance(full.value, WorkerOwnerLinkLost)
+        assert worker_error_reason(full.value) == "managed_worker_exception"
+        with pytest.raises(WorkerPersistenceError, match="outbox_full") as again:
+            store.flush_token_counts()
+        assert worker_error_reason(again.value) == "managed_worker_exception"
+    finally:
+        store._outbox_owner.close()
