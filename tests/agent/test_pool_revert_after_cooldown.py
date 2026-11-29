@@ -104,7 +104,30 @@ def test_live_session_reverts_to_quota_benched_credential_once_cooldown_lifts(mo
     assert getattr(late, "_credential_pool_revert_id", None) is None  # rotated UP: nothing to revert to
     _expire_cooldowns(monkeypatch, real_time, 2)  # fall's cooldown lifts too
     assert restore_primary_runtime(late) is False
-    assert late.api_key == "sk-ant-oat01-PREF" and pool2.select().id == "pref0000"
+    selected2 = pool2.select()
+    assert selected2 is not None and selected2.id == "pref0000"
+
+
+def test_billing_cooldown_stays_on_metered_lane_when_subscription_lane_is_healthy():
+    """A metered credit refusal must rotate to a healthy subscription lane for the same model."""
+    pool = CredentialPool(provider="anthropic", entries=[
+        _entry("metered", "metered-api-key", priority=0, auth_type="api_key", token="metered-token"),
+        _entry("subscription", "subscription-oauth", priority=1, auth_type="oauth", token="oauth-token"),
+    ])
+
+    next_entry = pool.mark_exhausted_and_rotate(
+        status_code=402,
+        credential_id="metered",
+        failure_reason="billing",
+        error_context={"message": "credit balance is too low"},
+        model="claude-opus-5",
+    )
+
+    assert next_entry is not None and next_entry.id == "subscription"
+    assert next(e for e in pool.entries() if e.id == "metered").last_status == cp.STATUS_EXHAUSTED
+    assert pool.has_available(model="claude-opus-5")
+    selected = pool.select(model="claude-opus-5")
+    assert selected is not None and selected.id == "subscription"
 
 
 def test_auth_bench_does_not_arm_a_revert(monkeypatch):

@@ -12,10 +12,7 @@ from tests.agent import _shared_cooldown_stub as harness
     ("status", "message", "reason"),
     [
         (503, "auth_unavailable: no auth available (providers=claude; last upstream error: "
-         "invalid_request_error: Your credit balance is too low to access the Anthropic API)", "billing"),
-        (503, "auth_unavailable: no auth available (providers=claude; last upstream error: "
          "rate_limit_error: This request would exceed your account's rate limit)", "rate_limit"),
-        (400, "Your credit balance is too low to access the Anthropic API", "billing"),
         (503, "auth_unavailable: no auth available (providers=claude; last upstream error: "
          "overloaded_error: upstream at capacity)", "overloaded"),
         (529, "The server is overloaded, please try again later", "overloaded"),
@@ -89,21 +86,17 @@ def test_request_specific_or_unclassified_failures_do_not_arm_shared_cooldown(
 
 
 @pytest.mark.parametrize(
-    ("status", "message", "reason"),
-    [(400, "Your credit balance is too low", "billing")],
+    ("status", "message"),
+    [(400, "Your credit balance is too low to access the Anthropic API"),
+     (503, "auth_unavailable: no auth available (providers=claude; last upstream error: "
+      "invalid_request_error: Your credit balance is too low to access the Anthropic API)")],
 )
-def test_known_outage_arms_even_when_agent_a_has_no_fallback_chain(
-    tmp_path, monkeypatch, status, message, reason,
+def test_billing_lane_failure_does_not_arm_model_wide_cooldown(
+    tmp_path, monkeypatch, status, message,
 ):
+    """Credit exhaustion names one auth lane, not the model: another lane may still serve it."""
     home = tmp_path / ".hermes"
     harness.write_home_config(home)
-    original_run = harness.subprocess.run
-
-    def bounded_run(*args, **kwargs):
-        kwargs["timeout"] = 20
-        return original_run(*args, **kwargs)
-
-    monkeypatch.setattr(harness.subprocess, "run", bounded_run)
     monkeypatch.setitem(harness._FAILURE_BODIES, status, {"type": "api_error", "message": message})
     monkeypatch.setattr(harness, "CHILD", harness.CHILD.replace("fallback_model=fallback", "fallback_model=[]"))
     with harness.StubProvider() as stub:
@@ -111,9 +104,7 @@ def test_known_outage_arms_even_when_agent_a_has_no_fallback_chain(
         stub.retry_after = None
         result = harness.run_turn(home, stub.url, "nonstream")
     assert result["failed"] is True
-    records = json.loads((home / "state" / "model_cooldowns.json").read_text(encoding="utf-8-sig"))["routes"]
-    (record,) = records.values()
-    assert record["reason"] == reason
+    assert not (home / "state" / "model_cooldowns.json").exists()
 
 
 def test_retryable_rate_limit_arms_once_without_fallback_when_shared_write_fails(

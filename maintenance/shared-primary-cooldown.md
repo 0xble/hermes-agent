@@ -6,10 +6,10 @@ This maintenance unit owns the fork patch identity `shared-primary-cooldown`.
 
 ## Required behavior
 
-A rate-limited, billing-limited, upstream-rate-limited, or overloaded primary route
-records its wall-clock cooldown under `$HERMES_HOME/state/model_cooldowns.json`. The
-arming set is `_SHARED_COOLDOWN_REASONS` in `agent/fallback_cooldown.py`; the writer,
-the outage notice and the chain-exhaustion guard all read it. New agents,
+A rate-limited, upstream-rate-limited, or overloaded primary route
+records its wall-clock cooldown under `$HERMES_HOME/state/model_cooldowns.json`. Billing
+exhaustion is lane-scoped and stays in `CredentialPool`, so it does not arm this model-wide
+breaker. The
 subagents, cron runs, and gateway-created agents adopt the first configured fallback
 without retrying the primary while that record is active. The outage notice is
 atomically claimed once per outage; the recovery notice is emitted only after a
@@ -92,9 +92,10 @@ replacement), and every primary exit consumes its local token even if settlement
 An older claimant must not overwrite another process's live probe. Runtime claims size
 the lease to the primary request timeout plus a 120 s margin (SDK default: 600 s),
 rather than scheduling renewal. A valid live lease survives expired-record pruning.
-Probe failure reasons derive from `_SHARED_COOLDOWN_REASONS`, so billing failures,
-like rate limits and overload, re-arm the existing outage and double its backoff instead
-of releasing the lease for an immediate retry. `server_error` and `timeout` are explicit
+Probe failure reasons derive from `_SHARED_COOLDOWN_REASONS`, so rate-limit and overload
+failures re-arm the existing outage and double its backoff instead
+of releasing the lease for an immediate retry. Billing failures are lane-scoped and do not
+re-arm the model-wide outage. `server_error` and `timeout` are explicit
 probe-only additions: they do not arm a fresh shared breaker, but a failed half-open
 probe is evidence that an already-recorded outage persists. When the request leaves the
 primary for either reason, re-arm that outage with the same exponential backoff. Same-primary
@@ -119,8 +120,8 @@ the cross-process state lock; alias merging cannot parse config while holding th
   clearing that reaches a cached agent at its next turn. Overload cases cover 529 with
   Retry-After and 503 without it through `run_conversation`, in-flight versus lapsed
   overload backoff, non-arming 500 and timeout, and non-finite record pruning.
-- `tests/agent/test_shared_primary_probe_review.py`: all shared arming reasons (including billing)
-  re-arm and double probe backoff for enum/string inputs; server errors and timeouts escalate only
+- `tests/agent/test_shared_primary_probe_review.py`: all shared arming reasons (rate-limit, upstream-rate-limit,
+  and overload) re-arm and double probe backoff for enum/string inputs; billing stays lane-scoped. Server errors and timeouts escalate only
   an existing probe outage, never arm a fresh breaker. Also covers lost-lease rearming, operator clear,
   takeover recovery, preserved tombstones, profile/revision-scoped config caching, and
   long-request lease coverage through both runtime claim entry points.
