@@ -86,9 +86,15 @@ def _pin_environment() -> None:
     # Third-party packages pick a native backend at import time from ``sys.platform``
     # (psutil loads ``_pslinux`` and its POSIX-only imports); load them for the real host first.
     import psutil
+    # Import zoneinfo-backed modules before pinning ``sys.platform``. On macOS, changing it
+    # first makes Python's stdlib look for the Linux sysconfig-data module and breaks ``zoneinfo``.
+    import hermes_time
+    # Import native platform extensions before pinning sys.platform. psutil selects its
+    # compiled module from the real host platform at import time; importing it afterward
+    # makes a macOS interpreter look for the Linux extension and drops browser/terminal tools.
+    import psutil
     sys.platform = "linux"  # skills index ``platforms:`` gate
 
-    import hermes_time
     hermes_time.now = lambda: FIXED_NOW  # type: ignore[assignment]
     # Every registered tool counts as available, as on a fully configured install: check_fns
     # read credentials, binaries and the tool store, which vary by host and would hide schemas.
@@ -227,7 +233,7 @@ def _write_snapshot(out: Path, prompts: dict[str, dict[str, str]], tools_by_surf
 def render(out: Path) -> int:
     """Render into *out* from a fresh child process and home, so nothing from the caller's
     environment, config or imported modules reaches the bytes."""
-    with tempfile.TemporaryDirectory(prefix="prompt-surface-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="prompt-surface-", dir=temporary_parent()) as tmp:
         tmp = str(Path(tmp).resolve())  # the child scrubs the resolved home; macOS temp dirs sit behind a symlink
         home = Path(tmp) / "home"
         home.mkdir()

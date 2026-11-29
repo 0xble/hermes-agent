@@ -459,14 +459,24 @@ def restore_native(payload, runner=None):
         event.metadata.update(automation_display_metadata(envelope['automation']))
         from gateway.session_automation import restore_origin
         restore_origin(event, envelope['automation'])
+        from gateway.session_automation import automation_checkin_metadata
+        event.metadata.update(automation_checkin_metadata(envelope['automation']))
+        from gateway.session_automation import automation_retry_metadata
+        event.metadata.update(automation_retry_metadata(envelope['automation']))
+    if 'synthetic' in envelope:
+        from gateway.session_synthetic import restore_synthetic
+        restore_synthetic(event, envelope['synthetic'])
+    if 'synthetic' in envelope or 'absorbed_synthetic' in envelope:
+        # Absence on a legacy synthetic row is unknown, not proof that no human merged.
+        event._native_absorbed_synthetic = deepcopy(envelope.get('absorbed_synthetic'))
     return event
 
 
 async def check_native_route(runner, payload, session_id, available_source, adapter):
     """Read-only preflight: route/auth rejection must never consume a queued row."""
     if 'automation' in payload['native_text_v1']:
-        from gateway.session_automation import check_automation_route
-        return check_automation_route(runner, payload, session_id, available_source, adapter)
+        from gateway.session_automation import check_automation_route_async
+        return await check_automation_route_async(runner, payload, session_id, available_source, adapter)
     event = restore_native(payload, runner)
     # Validate the stored sender without recapturing files or trusting the binding caller.
     from gateway.session_ingress_context import reauthorize_roles
@@ -478,7 +488,8 @@ async def check_native_route(runner, payload, session_id, available_source, adap
     if (store._generate_session_key(event.source) != route
             or store._generate_session_key(available_source) != route):
         raise AuthorityRefusal('admission_conflict')
-    entry = store.lookup_by_session_key(route)
+    from gateway.session_store_async import run_store_lookup
+    entry = await run_store_lookup(store, 'lookup_by_session_key', route)
     if entry is None or entry.session_id != session_id:
         raise AuthorityRefusal('admission_conflict')
     if adapter is None or runner._adapter_for_source(event.source) is not adapter:

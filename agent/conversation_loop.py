@@ -1897,11 +1897,14 @@ def run_conversation(
                 persist_user_platform_id=persist_user_platform_id,
                 moa_config=moa_config,
                 turn_author=turn_author,
+                turn_origin=turn_origin,
                 title_user_message=title_user_message,
                 prelude=prelude,
             )
         finally:
             end_voice_turn_route(agent)
+            from agent.turn_preflight_gate import _clear_preflight_output_state
+            _clear_preflight_output_state(agent)
             # Every turn exit (early returns included): a machine session stops warming; a chat a
             # person types into keeps its budget of keep-alives while idle (prompt_cache_lifecycle).
             end_turn_prompt_cache_warming(agent)

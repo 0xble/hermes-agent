@@ -556,9 +556,9 @@ def candidate_workflow_step(tmp_path, r2_server, staged_candidate):
 @pytest.mark.parametrize('ambient_needs', [None, {job: {'result': 'skipped'} for job in SMOKE_RESULTS}])
 @pytest.mark.platforms('posix')
 def test_candidate_smoke_survives_real_promotion_and_renderer(tmp_path, monkeypatch, r2_server, staged_candidate,
-                                                           candidate_workflow_step, ambient_needs, https_origin):
+                                                           candidate_cli_steps, ambient_needs, https_origin):
     manifest, _, base = staged_candidate
-    jobs, run, body_file = candidate_workflow_step
+    jobs, run, body_file = candidate_cli_steps
     stored = json.loads(r2_server.store[f"releases/tag/{manifest['archive']}/release-candidates.json"][0])
     assert stored['smoke_results'] == SMOKE_RESULTS
     # An unrelated orphan object must not acquire the candidate's Passed label.

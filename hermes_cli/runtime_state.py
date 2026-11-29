@@ -135,14 +135,20 @@ def finish_publication(project: Path) -> None:
     recover_publication(project)
 
 
-def lease_generation(environment: Path) -> Callable[[], None]:
-    """Hold a kernel lock until process exit; the returned callable releases it early.
-
-    Call under ``runtime_lock`` at boot. Without the lock (``runtime_lock`` timed out) the
-    caller must re-read the selection after leasing: an installer may have moved it in between,
-    and an unselected, unleased generation is exactly what the collector removes.
-    """
-    return lease_directory(environment.parent)
+def lease_generation(environment: Path, *, install_locked: bool = False) -> Callable[[], None]:
+    """Admit a generation under the install lock, then hold its kernel lease."""
+    state = next((parent for parent in environment.parents
+                  if len(parent.name) == 16 and all(char in "0123456789abcdef" for char in parent.name)), None)
+    if state is None:
+        return lambda: None
+    if install_locked:
+        return lease_directory(environment.parent if (environment.parent / ".lease-managed").is_file()
+                               else environment)
+    with install_state_lock(state) as held:
+        if not held:
+            return lambda: None
+        return lease_directory(environment.parent if (environment.parent / ".lease-managed").is_file()
+                               else environment)
 
 
 def lease_dirs(generation: Path) -> list[Path]:

@@ -22,18 +22,129 @@ from persistence.authority.vocabulary import CRON_PRINCIPAL_ID
 logger = logging.getLogger(__name__)
 
 
+def _trusted_synthetic_descriptor(synthetic) -> bool:
+    if not isinstance(synthetic, dict):
+        return False
+    if type(synthetic.get('internal')) is not bool:
+        return False
+    metadata = synthetic.get('metadata')
+    if not isinstance(metadata, dict):
+        return False
+    origin = metadata.get('notification_origin')
+    return (
+        metadata.get('goal_continuation') is True
+        or metadata.get('loop_wakeup') is True
+        or metadata.get('hermes_loop_wakeup') is True
+        or (isinstance(origin, str) and origin in {
+            'process_registry_synthetic', 'delegation_result',
+            'relay_delivery', 'cron_delivery',
+        })
+    )
+
+
+def _synthetic_merge_veto(native) -> bool:
+    if 'synthetic' not in native and 'absorbed_synthetic' not in native:
+        return False
+    # Receipts are incomplete: prefixes, edits, reactions and recovery may omit them.
+    # Native ingress requires proof for the head AND every absorbed input before marker shortcuts.
+    trail = native.get('absorbed_synthetic')
+    return ('attended_activity' in native
+            or not _trusted_synthetic_descriptor(native.get('synthetic'))
+            or not isinstance(trail, list)
+            or not all(_trusted_synthetic_descriptor(item) for item in trail))
+
+
 def is_unattended(row) -> bool:
     """True for an admission no person submitted (so nobody can be asked to resend it)."""
     principal = row.get('principal_id') or ''
-    if principal == CRON_PRINCIPAL_ID or principal.startswith('automation:'):
-        return True
     payload = row.get('payload') or {}
     native = payload.get('native_text_v1') or {}
+    if principal == CRON_PRINCIPAL_ID or principal.startswith('automation:'):
+        # These producers never absorb native ingress merges. Legacy snapshots omitted
+        # the empty trail, but an explicit human receipt or non-synthetic member still vetoes.
+        trail = native.get('absorbed_synthetic', [])
+        return ('attended_activity' not in native and isinstance(trail, list)
+                and all(_trusted_synthetic_descriptor(item) for item in trail))
+    if _synthetic_merge_veto(native):
+        return False
     # A webhook delivery: the provider already got its 202 and nobody can be asked to resend it.
     # A Kanban card attempt (#134889 KB-8): the dispatcher's marker, committed only by
     # ``SessionAuthority.submit(_kanban_card=...)``; a card row main minted without it still pauses.
     return ('local_automation_v1' in payload or 'kanban_card_v1' in payload
-            or 'automation' in native or 'webhook_delivery' in native)
+            or 'automation' in native or 'webhook_delivery' in native
+            or _trusted_synthetic_descriptor(native.get('synthetic')))
+
+
+_NAME_CHARS = 80
+
+
+def _quoted(text) -> str | None:
+    """The first line of *text*, bounded, in quotes; None when empty."""
+    line = (text or '').strip().splitlines()[0].strip() if (text or '').strip() else ''
+    if not line:
+        return None
+    return f'"{line[:_NAME_CHARS - 1]}…"' if len(line) > _NAME_CHARS else f'"{line}"'
+
+
+def _after(text: str, prefix: str) -> str | None:
+    """The text after the first line starting with *prefix*, or None."""
+    for line in (text or '').splitlines():
+        if line.strip().startswith(prefix):
+            return line.strip()[len(prefix):]
+    return None
+
+
+def _cron_job_name(job_id: str) -> str:
+    try:
+        from cron.jobs import get_job
+        job = get_job(job_id) or {}
+    except Exception:  # health: allow BLE001 -- best-effort label: the notice still names the job id
+        job = {}
+    return f'cron job {_quoted(job.get("name")) or job_id}'
+
+
+def automation_name(row) -> str | None:
+    """The interrupted automation in words the user recognizes (cron job, goal, /loop, process,
+    delegation, relay note, webhook, Kanban card), or None when the admission does not say. Read
+    from the producer's own request identity and prompt, never guessed."""
+    import json
+
+    request_id = str(row.get('request_id') or '')
+    payload = row.get('payload') or {}
+    text = payload.get('text') if isinstance(payload.get('text'), str) else ''
+    if row.get('principal_id') == CRON_PRINCIPAL_ID and request_id.startswith('cron:'):
+        return _cron_job_name(request_id.split(':')[1])
+    try:
+        identity = json.loads(request_id)
+    except ValueError:
+        identity = None
+    kind = identity[0] if isinstance(identity, list) and identity and isinstance(identity[0], str) else ''
+    subject = identity[1] if kind and len(identity) > 1 and isinstance(identity[1], str) else ''
+    if kind == 'goal-wait':
+        goal = _quoted(_after(text, 'Goal:') or _after(text, '[Continuing toward your standing goal] Goal:'))
+        return f'the goal continuation for {goal}' if goal else 'a goal continuation'
+    if kind == 'loop-tick':
+        task = _quoted(_after(text, 'Recurring task:'))
+        return f'the /loop wakeup for {task}' if task else 'a /loop wakeup'
+    if kind == 'completion' and subject:
+        command = _quoted(_after(text, 'Command:'))
+        return f'the completion notice for background process {subject}' + (f' ({command})' if command else '')
+    if kind in {'async_delegation', 'delegation_retry'} and subject:
+        return f'the {"retry notice" if kind == "delegation_retry" else "result"} of delegation {subject}'
+    if kind == 'plugin' and subject == 'session-relay':
+        return 'a relayed inter-session note'
+    native = payload.get('native_text_v1') or {}
+    if 'webhook_delivery' in native:
+        return 'a webhook delivery'
+    if 'kanban_card_v1' in payload:
+        return 'a Kanban card attempt'
+    return None
+
+
+def interrupted_notice(row) -> str:
+    """The transcript notice for an unattended *row* settled interrupted, naming the automation."""
+    from agent.turn_failure_copy import automation_interrupted_notice
+    return automation_interrupted_notice(automation_name(row))
 
 
 def _unattended_unknown(records):
@@ -45,7 +156,6 @@ def settle_recovered_unattended(store, epoch) -> int:
     """Boot recovery, right after ``admissions.recover`` fenced lost turns ``unknown`` and before
     any FIFO is scheduled: settle every unattended one. Synchronous; runs off the owner loop.
     *store* is the profile's storage interface handle."""
-    from agent.turn_failure_copy import AUTOMATION_INTERRUPTED_NOTICE
     from gateway.session_ingress_media import release_admission_media
     from persistence.core.errors import AuthorityRefusal
     settled = 0

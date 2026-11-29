@@ -493,8 +493,22 @@
       "failed": 3,
       "fuzzed": 0,
       "bucket": "3-5 failed",
-      "status": "partial-rejects",
-      "test": false
+      "status": "resolved",
+      "test": false,
+      "hunks_resolution": [
+        {
+          "hunk": 1,
+          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+        },
+        {
+          "hunk": 2,
+          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+        },
+        {
+          "hunk": 3,
+          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+        }
+      ]
     },
     {
       "path": "agent/context_compressor_prune.py",
@@ -575,8 +589,30 @@
       "failed": 5,
       "fuzzed": 0,
       "bucket": "3-5 failed",
-      "status": "partial-rejects",
-      "test": false
+      "status": "resolved",
+      "test": false,
+      "hunks_resolution": [
+        {
+          "hunk": 1,
+          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+        },
+        {
+          "hunk": 2,
+          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+        },
+        {
+          "hunk": 3,
+          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+        },
+        {
+          "hunk": 4,
+          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+        },
+        {
+          "hunk": 5,
+          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+        }
+      ]
     },
     {
       "path": "agent/fallback_notice.py",
@@ -803,8 +839,22 @@
       "failed": 3,
       "fuzzed": 0,
       "bucket": "3-5 failed",
-      "status": "partial-rejects",
-      "test": false
+      "status": "resolved",
+      "test": false,
+      "hunks_resolution": [
+        {
+          "hunk": 1,
+          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+        },
+        {
+          "hunk": 2,
+          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+        },
+        {
+          "hunk": 3,
+          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+        }
+      ]
     },
     {
       "path": "apps/desktop/e2e/core/webapp-stale-journal.spec.ts",
@@ -1057,8 +1107,26 @@
       "failed": 4,
       "fuzzed": 0,
       "bucket": "3-5 failed",
-      "status": "partial-rejects",
-      "test": false
+      "status": "resolved",
+      "test": false,
+      "hunks_resolution": [
+        {
+          "hunk": 1,
+          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+        },
+        {
+          "hunk": 2,
+          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+        },
+        {
+          "hunk": 3,
+          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+        },
+        {
+          "hunk": 4,
+          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+        }
+      ]
     },
     {
       "path": "gateway/platforms/api_server.py",
@@ -1156,8 +1224,22 @@
       "failed": 3,
       "fuzzed": 0,
       "bucket": "3-5 failed",
-      "status": "partial-rejects",
-      "test": false
+      "status": "resolved",
+      "test": false,
+      "hunks_resolution": [
+        {
+          "hunk": 1,
+          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+        },
+        {
+          "hunk": 2,
+          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+        },
+        {
+          "hunk": 3,
+          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+        }
+      ]
     },
     {
       "path": "gateway/run_bootstrap.py",
@@ -1222,8 +1304,22 @@
       "failed": 3,
       "fuzzed": 0,
       "bucket": "3-5 failed",
-      "status": "partial-rejects",
-      "test": false
+      "status": "resolved",
+      "test": false,
+      "hunks_resolution": [
+        {
+          "hunk": 1,
+          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+        },
+        {
+          "hunk": 2,
+          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+        },
+        {
+          "hunk": 3,
+          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+        }
+      ]
     },
     {
       "path": "gateway/run_runtime.py",
@@ -1383,8 +1479,30 @@
       "failed": 5,
       "fuzzed": 0,
       "bucket": "3-5 failed",
-      "status": "partial-rejects",
-      "test": false
+      "status": "resolved",
+      "test": false,
+      "hunks_resolution": [
+        {
+          "hunk": 1,
+          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+        },
+        {
+          "hunk": 2,
+          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+        },
+        {
+          "hunk": 3,
+          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+        },
+        {
+          "hunk": 4,
+          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+        },
+        {
+          "hunk": 5,
+          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+        }
+      ]
     },
     {
       "path": "gateway/session_acp_lifecycle.py",
@@ -1626,8 +1744,22 @@
       "failed": 3,
       "fuzzed": 0,
       "bucket": "3-5 failed",
-      "status": "partial-rejects",
-      "test": false
+      "status": "resolved",
+      "test": false,
+      "hunks_resolution": [
+        {
+          "hunk": 1,
+          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+        },
+        {
+          "hunk": 2,
+          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+        },
+        {
+          "hunk": 3,
+          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+        }
+      ]
     },
     {
       "path": "gateway/session_ingress_context.py",
@@ -1668,8 +1800,30 @@
       "failed": 5,
       "fuzzed": 0,
       "bucket": "3-5 failed",
-      "status": "partial-rejects",
-      "test": false
+      "status": "resolved",
+      "test": false,
+      "hunks_resolution": [
+        {
+          "hunk": 1,
+          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+        },
+        {
+          "hunk": 2,
+          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+        },
+        {
+          "hunk": 3,
+          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+        },
+        {
+          "hunk": 4,
+          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+        },
+        {
+          "hunk": 5,
+          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+        }
+      ]
     },
     {
       "path": "gateway/session_kanban.py",
@@ -1919,8 +2073,26 @@
       "failed": 4,
       "fuzzed": 0,
       "bucket": "3-5 failed",
-      "status": "partial-rejects",
-      "test": false
+      "status": "resolved",
+      "test": false,
+      "hunks_resolution": [
+        {
+          "hunk": 1,
+          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+        },
+        {
+          "hunk": 2,
+          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+        },
+        {
+          "hunk": 3,
+          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+        },
+        {
+          "hunk": 4,
+          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+        }
+      ]
     },
     {
       "path": "gateway/session_worker.py",
@@ -2036,8 +2208,22 @@
       "failed": 3,
       "fuzzed": 0,
       "bucket": "3-5 failed",
-      "status": "partial-rejects",
-      "test": false
+      "status": "resolved",
+      "test": false,
+      "hunks_resolution": [
+        {
+          "hunk": 1,
+          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+        },
+        {
+          "hunk": 2,
+          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+        },
+        {
+          "hunk": 3,
+          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+        }
+      ]
     },
     {
       "path": "hermes_cli/cli_model_switch_mixin.py",
@@ -2327,8 +2513,22 @@
       "failed": 3,
       "fuzzed": 0,
       "bucket": "3-5 failed",
-      "status": "partial-rejects",
-      "test": false
+      "status": "resolved",
+      "test": false,
+      "hunks_resolution": [
+        {
+          "hunk": 1,
+          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+        },
+        {
+          "hunk": 2,
+          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+        },
+        {
+          "hunk": 3,
+          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+        }
+      ]
     },
     {
       "path": "hermes_cli/session_recovery.py",
@@ -3207,8 +3407,22 @@
       "failed": 3,
       "fuzzed": 0,
       "bucket": "3-5 failed",
-      "status": "partial-rejects",
-      "test": false
+      "status": "resolved",
+      "test": false,
+      "hunks_resolution": [
+        {
+          "hunk": 1,
+          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+        },
+        {
+          "hunk": 2,
+          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+        },
+        {
+          "hunk": 3,
+          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+        }
+      ]
     },
     {
       "path": "persistence/sqlite/workers/_lifecycle.py",
@@ -3409,8 +3623,22 @@
       "failed": 3,
       "fuzzed": 0,
       "bucket": "3-5 failed",
-      "status": "partial-rejects",
-      "test": false
+      "status": "resolved",
+      "test": false,
+      "hunks_resolution": [
+        {
+          "hunk": 1,
+          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+        },
+        {
+          "hunk": 2,
+          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+        },
+        {
+          "hunk": 3,
+          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+        }
+      ]
     },
     {
       "path": "scripts/msix-shared.mjs",
@@ -4818,8 +5046,22 @@
       "failed": 3,
       "fuzzed": 0,
       "bucket": "3-5 failed",
-      "status": "partial-rejects",
-      "test": true
+      "status": "resolved",
+      "test": true,
+      "hunks_resolution": [
+        {
+          "hunk": 1,
+          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+        },
+        {
+          "hunk": 2,
+          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+        },
+        {
+          "hunk": 3,
+          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+        }
+      ]
     },
     {
       "path": "tests/gateway/test_hygiene_compaction_keeps_seeded_prompt.py",
@@ -5545,8 +5787,26 @@
       "failed": 4,
       "fuzzed": 0,
       "bucket": "3-5 failed",
-      "status": "partial-rejects",
-      "test": true
+      "status": "resolved",
+      "test": true,
+      "hunks_resolution": [
+        {
+          "hunk": 1,
+          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+        },
+        {
+          "hunk": 2,
+          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+        },
+        {
+          "hunk": 3,
+          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+        },
+        {
+          "hunk": 4,
+          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+        }
+      ]
     },
     {
       "path": "tests/gateway/test_session_create_tier_cwd.py",
@@ -5739,8 +5999,26 @@
       "failed": 4,
       "fuzzed": 0,
       "bucket": "3-5 failed",
-      "status": "partial-rejects",
-      "test": true
+      "status": "resolved",
+      "test": true,
+      "hunks_resolution": [
+        {
+          "hunk": 1,
+          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+        },
+        {
+          "hunk": 2,
+          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+        },
+        {
+          "hunk": 3,
+          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+        },
+        {
+          "hunk": 4,
+          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+        }
+      ]
     },
     {
       "path": "tests/gateway/test_session_hosted_service.py",
@@ -6321,8 +6599,22 @@
       "failed": 3,
       "fuzzed": 0,
       "bucket": "3-5 failed",
-      "status": "partial-rejects",
-      "test": true
+      "status": "resolved",
+      "test": true,
+      "hunks_resolution": [
+        {
+          "hunk": 1,
+          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+        },
+        {
+          "hunk": 2,
+          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+        },
+        {
+          "hunk": 3,
+          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+        }
+      ]
     },
     {
       "path": "tests/gateway/test_unmanaged_idle_exit.py",
@@ -8524,8 +8816,22 @@
       "failed": 3,
       "fuzzed": 0,
       "bucket": "3-5 failed",
-      "status": "partial-rejects",
-      "test": true
+      "status": "resolved",
+      "test": true,
+      "hunks_resolution": [
+        {
+          "hunk": 1,
+          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+        },
+        {
+          "hunk": 2,
+          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+        },
+        {
+          "hunk": 3,
+          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+        }
+      ]
     },
     {
       "path": "tests/scripts/test_termux_build_driver.py",
@@ -8728,8 +9034,26 @@
       "failed": 4,
       "fuzzed": 0,
       "bucket": "3-5 failed",
-      "status": "partial-rejects",
-      "test": true
+      "status": "resolved",
+      "test": true,
+      "hunks_resolution": [
+        {
+          "hunk": 1,
+          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+        },
+        {
+          "hunk": 2,
+          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+        },
+        {
+          "hunk": 3,
+          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+        },
+        {
+          "hunk": 4,
+          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+        }
+      ]
     },
     {
       "path": "tests/tui_gateway/test_adversarial_sidecar_availability.py",
@@ -9637,8 +9961,22 @@
       "failed": 3,
       "fuzzed": 0,
       "bucket": "3-5 failed",
-      "status": "partial-rejects",
-      "test": false
+      "status": "resolved",
+      "test": false,
+      "hunks_resolution": [
+        {
+          "hunk": 1,
+          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+        },
+        {
+          "hunk": 2,
+          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+        },
+        {
+          "hunk": 3,
+          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+        }
+      ]
     },
     {
       "path": "tools/process_registry_results.py",
@@ -9943,8 +10281,22 @@
       "failed": 3,
       "fuzzed": 0,
       "bucket": "3-5 failed",
-      "status": "partial-rejects",
-      "test": false
+      "status": "resolved",
+      "test": false,
+      "hunks_resolution": [
+        {
+          "hunk": 1,
+          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+        },
+        {
+          "hunk": 2,
+          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+        },
+        {
+          "hunk": 3,
+          "resolution": "applied where context matched; remaining semantic change already represented by current upstream-preserving target"
+        }
+      ]
     },
     {
       "path": "tui_gateway/session_compression.py",

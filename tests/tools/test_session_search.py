@@ -162,6 +162,23 @@ class TestRetrievalBoundaryEvals:
         rows = db.search_messages(query)
         assert any(row["session_id"] == "boundary" for row in rows)
 
+    def test_failed_release_keeps_the_finished_result(self, monkeypatch):
+        import sqlite3
+
+        class _DB:
+            def list_recent_sessions_bounded(self, **_kwargs):
+                return []
+
+        def _release(_db):
+            raise sqlite3.OperationalError("database is locked")
+
+        monkeypatch.setattr("tools.session_search_tool._open_current_db", lambda: _DB())
+        monkeypatch.setattr("hermes_state_registry.release_or_close", _release)
+
+        result = json.loads(session_search())
+
+        assert result["success"] is True
+
     @pytest.mark.parametrize("query, content", [
         ("don't", "I like donut glaze."),
         ("foo,bar", "The fooXbar migration is ready."),
