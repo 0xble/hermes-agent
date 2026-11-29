@@ -29,7 +29,9 @@ from gateway.config import Platform
 from gateway.cron_review import is_review_event
 from gateway.inbound_reply_context import reply_pointer
 from gateway.platforms.base import EphemeralReply, as_command_reply
-from gateway.platforms.event import MessageEvent, MessageType, clean_attachment_filename, turn_origin_for_event
+from gateway.platforms.event import (
+    MessageEvent, MessageType, _is_human_event, clean_attachment_filename, turn_origin_for_event,
+)
 from gateway.platforms.typing_state import resume_typing_after_prompt
 from gateway.run_busy_approval import approval_input_words
 from gateway.run_common import _UNSET
@@ -1190,6 +1192,7 @@ class GatewayInboundMixin(
         # An authorized bot's attachment is not the person speaking, so it never preempts.
         media_preempts = (event.message_type in _PREEMPTING_MEDIA_TYPES and mode == "queue"
                           and not superseded and not getattr(source, "is_bot", False)
+                          and _is_human_event(event)
                           and self._human_preempts_autonomous_turn(event, state))
         if (running_agent is _AGENT_PENDING_SENTINEL or media_preempts
                 or (event.message_type == MessageType.TEXT and mode != "steer" and not superseded

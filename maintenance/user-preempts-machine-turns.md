@@ -21,7 +21,9 @@ task.
 Preemption happens only when all of these hold:
 
 - the waiter is a genuine user turn (`_is_user_turn_event`, not agent-origin text): typed `TEXT`,
-  or `VOICE`, `AUDIO`, `PHOTO`, `VIDEO` or `DOCUMENT` (`_PREEMPTING_MEDIA_TYPES`)
+  or `VOICE`, `AUDIO`, `PHOTO`, `VIDEO` or `DOCUMENT` (`_PREEMPTING_MEDIA_TYPES`); media also
+  passes the default-deny provenance classifier `_is_human_event` in `gateway/platforms/event.py`
+  so machine ingress, notification stamps and connector-relayed events stay queued
 - the holder's event is internal
 - the busy mode is `queue` or `interrupt` (`steer` keeps waiting)
 - the holder agent has no active subagents and no compression in flight
@@ -30,6 +32,9 @@ Preemption happens only when all of these hold:
 Only typed `TEXT` and the media above, in `queue` mode, preempt; `steer` mode keeps queue
 semantics. Typed text behind a person's own turn stays silent, as on main, and media behind it
 keeps main's busy handling.
+
+The typed-text path intentionally remains on `_is_user_turn_event` and is not covered by this
+media-only provenance fence.
 
 For the authority path's pending-agent window, wait in the background on the
 turn's `agent_published_event` or `turn_ended_event`, bounded by

@@ -142,7 +142,8 @@ async def _queued_behind(tmp_path, monkeypatch, opener, message_id, *, publish_p
         event = MessageEvent(
             text='check now', source=source, message_id=message_id, reply_expected=True,
             message_type=message_type,
-            **({'media_urls': [str(attachment)], 'media_types': ['application/octet-stream']} if attachment else {}),
+            media_urls=[str(attachment)] if attachment else [],
+            media_types=['application/octet-stream'] if attachment else [],
         )
         task = asyncio.ensure_future(runner._hm_admit_to_fifo(
             authority, event, source, runner._session_key_for_source(source), True,
@@ -280,6 +281,74 @@ async def test_media_behind_machine_turn_is_soft_preempted_once(tmp_path, monkey
     assert steers == []
     assert interrupts == [((None,), {'tool_reason': 'gateway user turn preemption'})], interrupts
     assert len(sent) == 1 and 'Interrupting' in str(sent[0]), sent
+
+
+@pytest.mark.asyncio
+async def test_webhook_media_behind_machine_turn_never_preempts(tmp_path, monkeypatch):
+    """Machine-ingress provenance queues media instead of cutting the machine turn."""
+    import dataclasses
+
+    runner, authority, source, agent, sent, turn = await _setup(tmp_path, monkeypatch, 'queue')
+    attachment = tmp_path / 'webhook-media.bin'
+    attachment.write_bytes(b'webhook attachment')
+    monkeypatch.setattr(runner, '_delivery_adapter_for', lambda _source: runner.adapters[Platform.WHATSAPP])
+    try:
+        event_source = dataclasses.replace(source, chat_type='webhook')
+        _goal_turn(runner, source, turn, agent)
+        event = MessageEvent(
+            text='check now', source=event_source, message_id='h-webhook-media', reply_expected=True,
+            message_type=MessageType.PHOTO, media_urls=[str(attachment)], media_types=['image/jpeg'],
+        )
+        assert not await runner._hm_busy_preempt(event, event_source, runner._session_key_for_source(source))
+        await asyncio.gather(*getattr(runner, '_background_tasks', ()), return_exceptions=True)
+        assert agent.interrupts == [] and agent.steers == []
+        assert not any('Interrupting' in str(x) for x in sent), sent
+    finally:
+        authority.db.close()
+
+
+@pytest.mark.asyncio
+async def test_notification_media_behind_machine_turn_never_preempts(tmp_path, monkeypatch):
+    """Notification provenance queues media instead of cutting the machine turn."""
+    runner, authority, source, agent, sent, turn = await _setup(tmp_path, monkeypatch, 'queue')
+    attachment = tmp_path / 'notification-media.bin'
+    attachment.write_bytes(b'notification attachment')
+    try:
+        monkeypatch.setattr(runner, '_delivery_adapter_for', lambda _source: runner.adapters[Platform.WHATSAPP])
+        _goal_turn(runner, source, turn, agent)
+        event = MessageEvent(
+            text='check now', source=source, message_id='h-notification-media', reply_expected=True,
+            message_type=MessageType.DOCUMENT, metadata={'notification_origin': 'cron_delivery'},
+            media_urls=[str(attachment)], media_types=['application/octet-stream'],
+        )
+        assert not await runner._hm_busy_preempt(event, source, runner._session_key_for_source(source))
+        await asyncio.gather(*getattr(runner, '_background_tasks', ()), return_exceptions=True)
+        assert agent.interrupts == [] and agent.steers == []
+        assert not any('Interrupting' in str(x) for x in sent), sent
+    finally:
+        authority.db.close()
+
+
+@pytest.mark.asyncio
+async def test_upstream_relay_media_behind_machine_turn_never_preempts(tmp_path, monkeypatch):
+    """Connector-relayed media queues instead of cutting the machine turn."""
+    runner, authority, source, agent, sent, turn = await _setup(tmp_path, monkeypatch, 'queue')
+    source.delivered_via_upstream_relay = True
+    attachment = tmp_path / 'relayed-media.bin'
+    attachment.write_bytes(b'relayed attachment')
+    try:
+        monkeypatch.setattr(runner, '_delivery_adapter_for', lambda _source: runner.adapters[Platform.WHATSAPP])
+        _goal_turn(runner, source, turn, agent)
+        event = MessageEvent(
+            text='check now', source=source, message_id='h-relayed-media', reply_expected=True,
+            message_type=MessageType.VOICE, media_urls=[str(attachment)], media_types=['audio/ogg'],
+        )
+        assert not await runner._hm_busy_preempt(event, source, runner._session_key_for_source(source))
+        await asyncio.gather(*getattr(runner, '_background_tasks', ()), return_exceptions=True)
+        assert agent.interrupts == [] and agent.steers == []
+        assert not any('Interrupting' in str(x) for x in sent), sent
+    finally:
+        authority.db.close()
 
 
 @pytest.mark.asyncio
