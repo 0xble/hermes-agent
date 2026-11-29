@@ -96,14 +96,16 @@ class SlackThreadStatusMixin:
 
     async def _set_thread_status(
         self, chat_id: str, team_id: str, thread_ts: str, status: str, fail_label: str,
-    ) -> None:
+    ) -> bool:
         from plugins.platforms.slack.adapter import _session_status_method
 
         try:
             setter = _session_status_method(self._get_client(chat_id, team_id=team_id))
             await setter(channel_id=chat_id, thread_ts=thread_ts, status=status)
+            return True
         except Exception as error:
             logger.debug("[Slack] assistant.threads.setStatus %s: %s", fail_label, error, exc_info=True)
+            return False
 
     @staticmethod
     def _default_status_text(started: Optional[float]) -> str:
@@ -157,11 +159,12 @@ class SlackThreadStatusMixin:
             if (self._active_status_threads.get(key) is not entry
                     or self._typing_owner_retired(chat_id, md, owner or asyncio.current_task())):
                 return
-            await self._set_thread_status(chat_id, team_id, thread_ts, "", "clear failed")
+            legacy_cleared = await self._set_thread_status(chat_id, team_id, thread_ts, "", "clear failed")
             if (self._active_status_threads.get(key) is not entry
                     or self._typing_owner_retired(chat_id, md, owner or asyncio.current_task())):
                 return
-            if await self._set_agent_session_status(chat_id, team_id, thread_ts, "active"):
+            native_cleared = await self._set_agent_session_status(chat_id, team_id, thread_ts, "active")
+            if legacy_cleared and native_cleared:
                 if (self._active_status_threads.get(key) is entry
                         and not self._typing_owner_retired(chat_id, md, owner or asyncio.current_task())):
                     self._active_status_threads.pop(key, None)

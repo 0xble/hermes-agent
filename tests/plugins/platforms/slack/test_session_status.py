@@ -336,3 +336,20 @@ async def test_failed_native_clear_is_retried_not_deduplicated(adapter):
     await adapter.stop_typing("C1", md)
     assert [c.kwargs["status"] for c in native.await_args_list] == [
         "processing", "active", "active", "active"]
+
+
+@pytest.mark.asyncio
+async def test_failed_legacy_clear_is_retried_not_deduplicated(adapter):
+    md = {"thread_id": "1700.0001", "slack_team_id": "T1"}
+    native = adapter._app.client.agents_sessions_setStatus = AsyncMock()
+    legacy = adapter._app.client.assistant_threads_setStatus = AsyncMock()
+    await adapter.send_typing("C1", md)
+    legacy.side_effect = RuntimeError("legacy unavailable")
+    await adapter.stop_typing("C1", md)
+    legacy.side_effect = None
+    await adapter.stop_typing("C1", md)
+    await adapter.stop_typing("C1", md)
+    assert [c.kwargs["status"] for c in native.await_args_list] == [
+        "processing", "active", "active"]
+    assert [c.kwargs["status"] for c in legacy.await_args_list] == [
+        "is thinking...", "", ""]
