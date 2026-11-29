@@ -23,6 +23,18 @@ def _accepts_keyword(callable_obj: Any, name: str) -> bool:
     )
 
 
+def _accepts_message(callable_obj: Any) -> bool:
+    """Whether a callable takes a positional message. ``ManagedWorker.interrupt()`` takes none: the
+    message it was handed raised TypeError inside shutdown settlement on 2026-11-29, which disarmed
+    the stop watchdog and left the gateway draining for 5 minutes."""
+    try:
+        parameters = inspect.signature(callable_obj).parameters.values()
+    except (TypeError, ValueError):
+        return True  # unintrospectable builtins and C facades keep the historical call
+    return any(p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                          inspect.Parameter.VAR_POSITIONAL) for p in parameters)
+
+
 def _user_interrupt_pending(agent: Any) -> bool:
     return bool(getattr(agent, "_interrupt_requested", False)
                 and getattr(agent, "_tool_interrupt_reason", None) in _USER_REASONS)
@@ -100,7 +112,7 @@ def request_hard_interrupt(
         kwargs["tool_reason"] = tool_reason
     if interrupt_source is not None and accepts_source:
         kwargs["interrupt_source"] = interrupt_source
-    if message is None:
+    if message is None or not _accepts_message(interrupt):
         interrupt(**kwargs)
     else:
         interrupt(message, **kwargs)

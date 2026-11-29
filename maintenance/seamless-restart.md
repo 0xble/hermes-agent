@@ -24,6 +24,11 @@ exit, after "cron interrupt notices done". The snapshot reads counters under loc
 a wedged stop can hold, such as cron `_running_lock`. The old gateway refused all
 work for 5 minutes until an operator SIGKILLed it.
 
+The root cause that day was a `TypeError` in settlement:
+`request_hard_interrupt` handed its message to `ManagedWorker.interrupt()`, which takes
+none. The old `finally` then disarmed the watchdog. Now a phase error leaves it armed,
+and `request_hard_interrupt` passes a message only to callables that accept one.
+
 Both process entrypoints call the existing flushed hard-exit path **inside**
 their main coroutine, after `start_gateway` completes all teardown/finally blocks.
 Calling it after `asyncio.run` is too late: `Runner.close` first cancels tasks

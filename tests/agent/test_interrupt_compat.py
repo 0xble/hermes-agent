@@ -124,3 +124,17 @@ def test_tui_subagent_interrupt_is_an_explicit_hard_stop() -> None:
     assert len(agent.calls) == 1
     assert agent.calls[0][0] == "hard"
     assert subagent_id in agent.calls[0][1]
+
+
+def test_shutdown_interrupt_reaches_a_managed_worker_without_a_message_parameter() -> None:
+    # 2026-11-29: shutdown settlement passed its message to ManagedWorker.interrupt(), which takes
+    # none. The TypeError escaped the stop, disarmed its watchdog and left the gateway draining.
+    from gateway.session_managed_worker import ManagedWorker
+
+    worker = object.__new__(ManagedWorker)
+    frames = []
+    worker.control = frames.append
+
+    assert request_hard_interrupt(worker, "Profile stopping", tool_reason="gateway shutdown",
+                                  interrupt_source="system") is True
+    assert frames == [{"type": "stop"}]
