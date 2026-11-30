@@ -39,7 +39,7 @@ def _authority_with_a_lost_worker(tmp_path, monkeypatch):
     runner = SimpleNamespace(_draining=False, _cached_agent_for=lambda route: None,
                              _adapter_for_source=lambda source: None)
     authority = SessionAuthority(runner, profile_id='owned', instance_id='i',
-                                 epoch=db.runtime.begin_epoch(instance_id='i'), persistence=storage_handle(tmp_path))
+                                 epoch=begin_runtime_epoch(db, instance_id='i'), persistence=storage_handle(tmp_path))
     live = authority.sessions['s'] = LiveSession(SimpleNamespace(platform=None, user_id='human', chat_id='c'), 'route')
     published = []
     original = live.event_stream.publish

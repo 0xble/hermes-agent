@@ -22,6 +22,7 @@ from persistence.gateway.hosted_rooms import RoomStopPendingError
 from persistence_assembly import open_persistence, profile_scope
 from tests.fixtures.storage_holder import raw_holder
 from tests.gateway.test_session_hosted_transport import _SourceTask, _server
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 _HOMES = 'gateway.hosted.member_homes.v1:'
 
@@ -118,7 +119,7 @@ class _Homes:
         self.source.db.close()
         self.source.db = open_persistence(profile_scope(home=Path(self.source.authority.profile_id)))
         self.source.authority.db = self.source.authority.persistence = self.source.db
-        self.source.authority.epoch = self.source.db.runtime.begin_epoch(instance_id='restarted')
+        self.source.authority.epoch = begin_runtime_epoch(self.source.db, instance_id='restarted')
         self.service = CanonicalHostedRoomService(self.source.authority, None)
         self.service.runtime.prepare_room = self.service.runtime.publish_terminal = None
         self.now += 1001

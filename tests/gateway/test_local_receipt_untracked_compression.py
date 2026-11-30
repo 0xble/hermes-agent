@@ -71,7 +71,7 @@ def _unrecovered_owner(tmp_path, instance_id):
     runner = SimpleNamespace(session_store=store, _session_db=store.persistence, adapters={}, _draining=False,
                              _cached_agent_for=lambda route: None, _adapter_for_source=lambda source: None)
     authority = SessionAuthority(runner, profile_id=str(tmp_path), instance_id=instance_id, persistence=store.persistence,
-                                 epoch=store.persistence.runtime.begin_epoch(instance_id=instance_id))
+                                 epoch=begin_runtime_epoch(store.persistence, instance_id=instance_id))
     return authority, AuthorityConnection(authority, object(), {'user_id': 'owner'})
 
 

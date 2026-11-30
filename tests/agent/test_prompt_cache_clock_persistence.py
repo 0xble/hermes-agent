@@ -13,6 +13,7 @@ from agent.usage_pricing import normalize_usage
 from persistence.conversation.messages import NewMessage
 from persistence_assembly import open_persistence, profile_scope
 from tests.fixtures.storage_seed import seed_messages, seed_session, seed_usage
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 _OR = ("openrouter", "https://openrouter.ai/api/v1", "anthropic/claude-sonnet-4.6")
 
@@ -169,7 +170,7 @@ def test_a_managed_worker_clock_carries_the_owner_generation(tmp_path, monkeypat
         from gateway.runtime_ownership import exclusive_maintenance
 
         with exclusive_maintenance([tmp_path], purpose="prompt-cache-test"):
-            scope = dict(epoch=db.runtime.begin_epoch(instance_id="fixture"), execution_id="w", session_id="s1",
+            scope = dict(epoch=begin_runtime_epoch(db, instance_id="fixture"), execution_id="w", session_id="s1",
                          generation=0)
             db.worker_executions.register(**scope, kind="compute", adoption_secret="secret")
             store = RuntimeSessionStore(lambda method, **p: db.worker_executions.persist_operation(**p), scope,

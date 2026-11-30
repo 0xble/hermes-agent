@@ -10,6 +10,7 @@ import threading
 
 from tests.gateway.fixtures.local_recovery_probe import Model, daemon, rpc, websocket
 from tests.waiting import async_wait_until
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 
 def test_restore_refuses_live_authority_without_changing_data(tmp_path):
@@ -193,7 +194,7 @@ def test_recovery_output_exemption_excludes_canonical_activation(tmp_path):
         with open_persistence(profile_scope(home=source_home)) as store:
             seed_session(store, 'retained', 'cli')
             seed_messages(store, 'retained', {'role': 'user', 'content': 'retained content'})
-            epoch = store.runtime.begin_epoch(instance_id='source-owner')
+            epoch = begin_runtime_epoch(store, instance_id='source-owner')
             store.admissions.admit(epoch=epoch, principal_id='fixture', session_id='retained',
                                    request_id='pending', payload={'text': 'must not execute in salvage'})
         before = hashlib.sha256(source.read_bytes()).hexdigest()

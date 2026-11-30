@@ -16,6 +16,7 @@ from persistence.workers.executions import WorkerExecutionId
 from tests.fixtures.storage_seed import seed_session
 from tests.persistence_sqlite.authority._support import AUTHORITY_TABLES, counted_transactions, dump
 from tests.persistence_sqlite.conftest import store_for
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 SESSION = "sess-worker"
 EXECUTION = "exec-1"
@@ -59,7 +60,7 @@ def frozen(monkeypatch):
 def seed_store(store: Any, *, source: str = "cli", extra: Callable[[Any, int], None] | None = None, **session: Any) -> int:
     """Seed the opened ``store`` through the backend: :data:`SESSION`, a live epoch, :data:`EXECUTION` registered on it; then ``extra(store, epoch)``. Returns the epoch."""
     seed_session(store, SESSION, source, **session)
-    epoch = store.runtime.begin_epoch(instance_id="owner")
+    epoch = begin_runtime_epoch(store, instance_id="owner")
     store.worker_executions.register(epoch=epoch, execution_id=EXECUTION, session_id=SESSION, generation=0,
                                      kind="compute", adoption_secret=SECRET)
     if extra is not None:

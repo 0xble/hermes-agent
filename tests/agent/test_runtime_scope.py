@@ -39,6 +39,7 @@ from tools.terminal_scope import (
     reset_terminal_scope,
     set_terminal_scope,
 )
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 
 F1 = Fence(1, 1)
@@ -640,8 +641,8 @@ def test_claim_fence_reads_the_claimed_admission(tmp_path):
     from tests.persistence_sqlite.authority.test_target_advance_fence import _local_session
 
     with closing(open_persistence(profile_scope(home=tmp_path))) as db, exclusive_maintenance([tmp_path]):
-        db.runtime.begin_epoch(instance_id="owner")
-        epoch = db.runtime.begin_epoch(instance_id="owner")  # a restarted owner: epoch 2
+        begin_runtime_epoch(db, instance_id="owner")
+        epoch = begin_runtime_epoch(db, instance_id="owner")  # a restarted owner: epoch 2
         sid = _local_session(db, epoch, tmp_path)
         for n in range(3):
             db.admissions.admit(epoch=epoch, principal_id="human", session_id=sid,

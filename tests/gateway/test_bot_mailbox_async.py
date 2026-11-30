@@ -4,6 +4,7 @@ import threading
 import time
 
 import pytest
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 pytest_plugins = ('tests.gateway.test_session_bot_retry',)
 
@@ -123,7 +124,7 @@ async def test_adopted_result_during_unknown_projection_is_not_lost(bot, monkeyp
     assignment = dict(execution_id='recovered-worker', session_id=ref.session_id, generation=row.generation)
     bot.authority.persistence.worker_executions.register(epoch=bot.authority.epoch, **assignment,
                                                          kind=WorkerKind.COMPUTE, adoption_secret='owned-worker')
-    bot.authority.epoch = bot.authority.persistence.runtime.begin_epoch(instance_id='recovery')
+    bot.authority.epoch = begin_runtime_epoch(bot.authority.persistence, instance_id='recovery')
     bot.authority.persistence.admissions.recover(epoch=bot.authority.epoch)
     bot.authority._pause(ref, 'unknown_execution')
     await asyncio.wait_for(asyncio.gather(*list(bot.authority._bot_receipt_tasks)), 5)

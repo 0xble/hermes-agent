@@ -21,7 +21,7 @@ async def exercise_control_boundaries(tmp_path, monkeypatch):
 
     store = storage_handle(tmp_path)
     seed_session(store, 's', 'telegram')
-    epoch = store.runtime.begin_epoch(instance_id='controls')
+    epoch = begin_runtime_epoch(store, instance_id='controls')
     store.admissions.admit(epoch=epoch, principal_id='owner', session_id='s', request_id='first', payload={'text': 'first'})
     row = admission_row(store.admissions.claim(epoch=epoch, session_id='s'))
     authority = SessionAuthority(SimpleNamespace(), profile_id='p', instance_id='controls', epoch=epoch,

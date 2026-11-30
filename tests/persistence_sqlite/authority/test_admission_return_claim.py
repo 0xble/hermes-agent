@@ -14,6 +14,7 @@ from tests.persistence_sqlite.authority._support import copy_db, counted_transac
 from tests.persistence_sqlite.authority._admission_support import (
     EPOCH, admit, assert_rolls_back, begin_epoch, claim, get, record_dict, recover, register, settle, steer,
 )
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 
 def _claimed(db, epoch):
@@ -132,7 +133,7 @@ def test_return_claim_is_one_write_and_rolls_back(seeded):
 
 def _handover(store, results):
     """The next owner on its own thread: a new epoch, then boot recovery."""
-    epoch = store.runtime.begin_epoch(instance_id="next-owner")
+    epoch = begin_runtime_epoch(store, instance_id="next-owner")
     results["recovered"] = store.admissions.recover(epoch=epoch)
 
 

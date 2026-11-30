@@ -10,6 +10,7 @@ from gateway.session_persistence import authority_persistence
 from persistence.core.errors import AuthorityRefusal
 from persistence.gateway.hosted_rooms import HostedTaskIdentity
 from tests.fixtures.storage_seed import seed_messages
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 pytest_plugins = ('tests.gateway.test_hosted_mux_runtime',)
 
@@ -27,7 +28,7 @@ def _restart_target(target, sid):
     """The target's input claimed, then a restart: a new epoch whose recovery marks it ``unknown``."""
     _claim(target, sid)
     store = authority_persistence(target)
-    target.epoch = store.runtime.begin_epoch(instance_id='restarted')
+    target.epoch = begin_runtime_epoch(store, instance_id='restarted')
     return store.admissions.recover(epoch=target.epoch)
 
 
