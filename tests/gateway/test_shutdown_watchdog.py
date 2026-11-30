@@ -282,3 +282,21 @@ async def test_loop_tick_witness_arms_over_tcp_on_windows(short_home, caplog):
 async def test_loop_tick_witness_arms_on_posix(short_home):
     payload = await _run_heartbeat_until_payload(short_home)
     assert payload["loop_tick_socket"] is True
+
+
+def test_watchdog_exits_at_once_when_no_exit_ceiling_can_start(monkeypatch):
+    # Thread exhaustion: without a ceiling, the snapshot and dump steps could block for good.
+    exits = []
+
+    class NoThread:
+        def __init__(self, *a, **k):
+            pass
+
+        def start(self):
+            raise RuntimeError("can't start new thread")
+
+    with patch("gateway.shutdown_watchdog.os._exit", side_effect=exits.append):
+        monkeypatch.setattr(shutdown_watchdog_module.threading, "Thread", NoThread)
+        shutdown_watchdog_module._arm_exit_ceiling(6)
+        assert shutdown_watchdog_module._bounded_snapshot(dict)["snapshot_error"].startswith("snapshot thread did not start")
+    assert exits == [6]

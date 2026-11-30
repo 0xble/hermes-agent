@@ -367,8 +367,10 @@ def _arm_exit_ceiling(exit_code: int) -> None:
     def _ceiling() -> None:
         time.sleep(wait_s)
         exit_now(exit_code)
-    with contextlib.suppress(Exception):
+    try:
         threading.Thread(target=_ceiling, daemon=True, name="gateway-shutdown-exit-ceiling").start()
+    except Exception:  # health: allow BLE001 -- no ceiling (e.g. thread exhaustion) means exit now, unbounded steps never run
+        exit_now(exit_code)
 
 
 def _bounded_snapshot(snapshot_fn: Optional[Callable[[], dict[str, Any]]]) -> Optional[dict[str, Any]]:
@@ -384,7 +386,10 @@ def _bounded_snapshot(snapshot_fn: Optional[Callable[[], dict[str, Any]]]) -> Op
         except Exception as exc:  # health: allow BLE001 -- a hard-exit diagnostic path must never raise
             result[0] = {"snapshot_error": repr(exc)}
     worker = threading.Thread(target=_take, daemon=True, name="gateway-shutdown-watchdog-snapshot")
-    worker.start()
+    try:
+        worker.start()
+    except Exception as exc:  # health: allow BLE001 -- a snapshot that cannot start never stops the exit
+        return {"snapshot_error": f"snapshot thread did not start: {exc!r}"}
     worker.join(WATCHDOG_SNAPSHOT_TIMEOUT_S)
     return result[0]
 
