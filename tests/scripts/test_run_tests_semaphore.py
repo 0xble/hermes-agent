@@ -28,7 +28,7 @@ def runner(tmp_path):
         'hermes_activation_current() { [ "${__HERMES_ACTIVATED:-}" = 1 ]; }\n'
     )
     scripts.joinpath("run-in-hermes-env").write_text(
-        '#!/bin/bash\nexport __HERMES_ACTIVATED=1\n'
+        '#!/usr/bin/env bash\nexport __HERMES_ACTIVATED=1\n'
         'export __HERMES_TEST_PYTHON="$HERMES_PYTHON"\n'
         'exec "$@"\n'
     )
@@ -54,7 +54,7 @@ def runner(tmp_path):
         source = shutil.which(name)
         if source:
             commands.joinpath(name).symlink_to(source)
-    commands.joinpath("git").write_text("#!/bin/bash\nexit 0\n")
+    commands.joinpath("git").write_text("#!/usr/bin/env bash\nexit 0\n")
     commands.joinpath("git").chmod(0o755)
     env = {"PATH": str(commands), "HOME": str(tmp_path), "HERMES_PYTHON": str(python)}
     return entry, commands, log, env

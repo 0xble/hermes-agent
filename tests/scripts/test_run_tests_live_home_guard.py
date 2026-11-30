@@ -63,7 +63,7 @@ def _checkout(tmp_path: Path) -> tuple[Path, Path]:
     _guard_checkout(root)
     setup = root / "setup-hermes.sh"
     setup.write_text(
-        "#!/bin/bash\n"
+        "#!/usr/bin/env bash\n"
         "mkdir -p \"${HERMES_HOME:?}\"\n"
         "printf 'setup\\n' > \"$HERMES_HOME/setup-wrote\"\n"
         "printf 'SETUP_RAN\\n' >&2\n"
@@ -198,7 +198,7 @@ def test_refusal_advice_selects_rebuilt_interpreter_without_setup(tmp_path, acti
     before = _snapshot(home)
     interpreter = root / ".venv" / "bin" / "python"  # replaces _checkout's shim with a rebuilt one
     interpreter.write_text(
-        "#!/bin/bash\n"
+        "#!/usr/bin/env bash\n"
         "case \"$1\" in\n"
         "  -c) [ \"$2\" = 'import pytest' ] ;;\n"
         "  -m) exit 0 ;;\n"

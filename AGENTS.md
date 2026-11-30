@@ -62,16 +62,6 @@ otherwise).
 
 ## Development Environment
 
-Provider HTTP diagnostics MUST use `.venv/bin/python scripts/probe_provider.py <key>`
-with an explicit, uniquely named `providers.<key>` entry. Never use `curl` with
-inline keys, put credentials in argv, or echo config secrets. The probe refuses
-implicit/legacy routes, env routing overrides, overlapping aliases and persisted
-pools; do not bypass refusals with an inline credentialed request. Add an
-unambiguous keyed entry or extend the guarded contract with tests. See
-`maintenance/io-safe-provider-probe.md` for the supported boundary.
-
-Run `./bin/ci` for the complete portable gate in this isolated checkout.
-
 `source ./activate` (`activate.fish`, `activate.ps1`) provisions and activates the PM environment; pick an isolated `HERMES_HOME`/`HERMES_RUNTIME_DIR` first
 (`website/docs/reference/package-management.md#developer-workflow`). Tests need the separate test
 environment in `CONTRIBUTING.md`. **`python scripts/check`** (`just check`) runs every blocking
