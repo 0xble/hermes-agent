@@ -35,9 +35,11 @@ def _bot_mode_delivery_text(response: Any, *, successful: bool) -> Any:
 
 def _silence_hidden_turn(session: dict, prompt: Any) -> bool:
     """Whether a successful bare silence marker stays invisible for this turn: every Bot Chat turn,
-    and heartbeat or /loop wakeups, whose prompt asks for ``[SILENT]`` when nothing changed."""
+    heartbeat or /loop wakeups, whose prompt asks for ``[SILENT]`` when nothing changed, and
+    wake-only Kanban events, whose guidance asks for ``NO_REPLY``."""
     from hermes_cli.loops import is_quiet_wakeup_prompt
-    return is_quiet_wakeup_prompt(prompt) or _is_bot_mode_session(session)
+    from tui_gateway.session_notifications import is_quiet_kanban_prompt
+    return is_quiet_wakeup_prompt(prompt) or is_quiet_kanban_prompt(prompt) or _is_bot_mode_session(session)
 
 
 def _is_bot_mode_session(session: dict) -> bool:

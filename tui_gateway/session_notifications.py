@@ -567,7 +567,44 @@ def _kb_reclaim_stray_subs(_kbn, slug: str, session_key: str, stray: tuple) -> b
 
 
 class _QuietKanbanText(str):
-    """A wake-only subscription's event: the agent turn still runs, but no status line is shown."""
+    """A wake-only subscription's event: the agent turn still runs, but no status line is shown.
+
+    ``claim`` is the board cursor claim it came from (``slug, sub_ident, old, new``): a refused
+    turn rewinds it in the board, so the event outlives this session's memory."""
+
+    claim = None
+
+
+def is_quiet_kanban_prompt(prompt) -> bool:
+    """Whether a turn's prompt carries a wake-only Kanban event, whose bare silence marker is
+    the agent's intended reply and stays hidden like a quiet wakeup's."""
+    from agent.i18n import t
+    return isinstance(prompt, str) and t("gateway.kanban.wake.guidance") in prompt
+
+
+def _kb_rewind_quiet_claims(quiet: list) -> list:
+    """Rewind each refused quiet event's board cursor so the next poll (from this session or a
+    resumed one) claims it again. Returns the events whose rewind did not land, kept in memory."""
+    from hermes_cli import kanban_db_connect as _kbc
+    from hermes_cli import kanban_db_notify as _kbn
+    kept, done = [], {}
+    for text in quiet:
+        claim = text.claim
+        if claim is None:
+            kept.append(text)
+            continue
+        key = (claim[0], tuple(sorted(claim[1].items())), claim[2], claim[3])
+        if key not in done:
+            slug, sub_ident, old, new = claim
+            try:
+                with contextlib.closing(_kbc.connect(board=slug)) as conn:
+                    done[key] = _kbn.rewind_notify_cursor(conn, **sub_ident, claimed_cursor=new, old_cursor=old)
+            except Exception as exc:
+                _notif_log_failure(f"kanban quiet-event rewind failed on {slug}", exc)
+                done[key] = False
+        if not done[key]:
+            kept.append(text)
+    return kept
 
 
 def _kb_poll_board(_kb, slug: str, session_key: str, stray: tuple = (), unreclaimed: list | None = None) -> list:
@@ -611,6 +648,7 @@ def _kb_poll_board(_kb, slug: str, session_key: str, stray: tuple = (), unreclai
                         # The woken agent needs the same guidance the gateway notifier's wake carries.
                         from agent.i18n import t
                         text = _QuietKanbanText(f"{text}\n\n{t('gateway.kanban.wake.guidance')}")
+                        text.claim = (slug, sub_ident, _old, _new)
                     texts.append(text)
             # Unsubscribe only on archive: ``done`` is reversible in review/controller flows, so keeping the sub lets a
             # later reopen notify the same session. The claimed cursor prevents replay.
@@ -689,9 +727,12 @@ def _notif_poll_kanban_scoped(sid: str, session: dict) -> None:
                                  **({"display_metadata": {"notification_category": "diagnostic"}} if diagnostic else {}))
     quiet = [text for text in batch if isinstance(text, _QuietKanbanText)]
     if not accepted and quiet:
-        # A wake-only event has no status line to fall back on: keep it for the next poll rather than lose it.
-        with session["history_lock"]:
-            session["_kanban_pending"] = quiet + (session.get("_kanban_pending") or [])
+        # A wake-only event has no status line to fall back on. Rewind its board cursor so it is
+        # claimed again even if this session closes; keep in memory only what could not rewind.
+        kept = _kb_rewind_quiet_claims(quiet)
+        if kept:
+            with session["history_lock"]:
+                session["_kanban_pending"] = kept + (session.get("_kanban_pending") or [])
 
 
 def _notif_defer_event(evt, claim, put=None):

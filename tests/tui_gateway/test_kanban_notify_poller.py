@@ -424,5 +424,23 @@ class TestWakeOnlyTuiSubscriptions:
                 patch.object(sn, "_notif_claim_turn", lambda s: True), \
                 patch.object(sn, "_notif_submit", submit):
             sn._notif_poll_kanban_scoped("sid-1", session)
-        # Deliberate break: drop the requeue and the pending list is empty.
+        # The board cursor is rewound, not just this session's memory: a session that closes now
+        # loses nothing, and its resumed successor (same key) claims the event again.
+        # Deliberate break: keep the in-memory requeue only and the fresh session gets nothing.
+        assert not session.get("_kanban_pending")
+        [again] = _collect_kanban_notifications(_session())
+        assert tid in again
+
+    def test_a_quiet_event_whose_rewind_fails_stays_queued_in_memory(self):
+        import threading
+        from hermes_cli import kanban_db_notify
+        from tui_gateway import server as sn
+        tid = self._wake_sub_task()
+        _complete(tid, summary="shipped quietly")
+        session = {**_session(), "history_lock": threading.Lock()}
+        with patch.object(sn, "_emit", lambda *a, **k: None), \
+                patch.object(sn, "_notif_claim_turn", lambda s: True), \
+                patch.object(sn, "_notif_submit", lambda *a, **k: False), \
+                patch.object(kanban_db_notify, "rewind_notify_cursor", lambda *a, **k: False):
+            sn._notif_poll_kanban_scoped("sid-1", session)
         assert len(session["_kanban_pending"]) == 1 and tid in session["_kanban_pending"][0]

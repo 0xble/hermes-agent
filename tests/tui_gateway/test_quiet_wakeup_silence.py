@@ -275,3 +275,41 @@ def test_cli_streaming_tts_never_speaks_a_wakeup_marker(monkeypatch):
         monkeypatch, quiet=True, chunks=["Queue", " is 2."]) == "Queue is 2."
     # A typed turn speaks exactly what streamed.
     assert _cli_streaming_tts_turn(monkeypatch, quiet=False, chunks=["[SIL", "ENT]"]) == "[SILENT]"
+
+
+def test_tui_hides_no_reply_on_a_wake_only_kanban_turn(monkeypatch):
+    """A wake-only Kanban event's guidance asks for exactly NO_REPLY: that reply is neither streamed
+    nor shown in message.complete, while a real reply and a typed NO_REPLY stay visible (review of #1469)."""
+    from agent.i18n import t
+    from tui_gateway.session_notifications import is_quiet_kanban_prompt
+    wake = f"Kanban t_1 done: shipped\n\n{t('gateway.kanban.wake.guidance')}"
+    assert is_quiet_kanban_prompt(wake) and not is_quiet_kanban_prompt("NO_REPLY please")
+    monkeypatch.setattr(srv, "_get_usage", lambda _agent: {})
+    monkeypatch.setattr(srv, "render_message", lambda _text, _cols: None)
+    monkeypatch.setattr(srv, "_clear_inflight_turn", lambda _session: None)
+    monkeypatch.setattr(srv, "_session_live_title", lambda _s, _k: "Scratch")
+    session = {"pending_title": None, "session_key": "k", "history_lock": contextlib.nullcontext(),
+               "agent": SimpleNamespace(_session_title_hint="Scratch")}
+    payload, raw, status = srv._complete_turn_payload(session, _turn({"final_response": "NO_REPLY"}, wake), None, 80)
+    assert (status, payload["text"], raw) == ("complete", "", "NO_REPLY")  # deliberate break: drop the kanban check
+    payload, _, _ = srv._complete_turn_payload(session, _turn({"final_response": "Card t_1 needs you."}, wake), None, 80)
+    assert payload["text"] == "Card t_1 needs you."
+    payload, _, _ = srv._complete_turn_payload(session, _turn({"final_response": "NO_REPLY"}, "say NO_REPLY"), None, 80)
+    assert payload["text"] == "NO_REPLY"
+
+    events = []
+    monkeypatch.setattr(srv, "_emit", lambda event, _sid, payload=None: events.append((event, payload)))
+    monkeypatch.setattr(srv, "_load_interim_assistant_messages", lambda: False)
+    monkeypatch.setattr(srv, "_start_usage_ticker", lambda _sid, _agent: (
+        SimpleNamespace(set=lambda: None), SimpleNamespace(join=lambda: None)))
+
+    def run_conversation(_message, **kwargs):
+        for chunk in ("NO_", "REPLY"):
+            kwargs["stream_callback"](chunk)
+        return {"final_response": "NO_REPLY"}
+
+    agent = SimpleNamespace(_session_title_hint="Scratch", run_conversation=run_conversation)
+    live = {"pending_title": None, "session_key": "k", "history_lock": contextlib.nullcontext(), "agent": agent}
+    st = srv._TurnRun(agent=agent, one_turn_restore=None, terminal_callback=None, receipt_committed=True)
+    srv._invoke_agent("sid", live, st, wake, wake, None, [], None, None)
+    assert [p["text"] for e, p in events if e == "message.delta"] == []
