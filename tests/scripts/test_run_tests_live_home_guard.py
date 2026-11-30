@@ -45,7 +45,7 @@ def _guard_checkout(root: Path) -> Path:
     no ``.venv``; a probe sourced from it would test the missing interpreter, not the guard."""
     scripts = root / "scripts"
     scripts.mkdir(parents=True)
-    for name in ("run_tests.sh", "run-in-hermes-env", "_activation.sh", "_setup_guard.sh", "setup_guard.py"):
+    for name in ("run_tests.sh", "_setup_guard.sh", "run-in-hermes-env", "_activation.sh", "_setup_guard.sh", "setup_guard.py"):
         shutil.copy2(ROOT / "scripts" / name, scripts / name)
     (scripts / "run-in-hermes-env").chmod(0o755)
     # Admission imports the same runtime as setup, before any provisioning.

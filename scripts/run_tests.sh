@@ -378,7 +378,7 @@ done
 # Windows' bash may expose it uppercased (PROGRAMFILES(X86)), so match the name case-insensitively
 # like Windows does. Without it windows-deps.ps1 cannot find vswhere and tries to install Visual
 # Studio instead.
-_pf86="$(awk 'BEGIN { for (name in ENVIRON) if (tolower(name) == "programfiles(x86)") { print ENVIRON[name]; exit } }')"
+_pf86="$(env | sed -n 's/^ProgramFiles(x86)=//p' | head -n1)"
 [ -z "$_pf86" ] || WIN_ENV+=("ProgramFiles(x86)=$_pf86")
 
 # ── Test-runner knobs (computed before we drop env) ────────────────────────
