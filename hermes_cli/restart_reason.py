@@ -107,6 +107,7 @@ def record(reason: str, verb: str, *, home: Optional[Path] = None, by: Optional[
             written = {"reason": _clean(reason) or NO_REASON, "requested_by": by or requester(),
                        "verb": verb, "at": time.time(), "pid": os.getpid()}
             atomic_json_write(path, written, indent=None)
+            _WRITTEN[0] = written
             return written
     except Exception:  # health: allow BLE001 -- an unwritable home costs the reason, not the restart
         logging.getLogger(__name__).debug("Could not record the restart reason", exc_info=True)
@@ -119,6 +120,9 @@ def _lock_exclusive(handle) -> None:
         import fcntl
     except ImportError:
         import msvcrt
+        if handle.seek(0, 2) == 0:  # msvcrt locks a byte range that must exist
+            handle.write("\0")
+            handle.flush()
         handle.seek(0)
         try:
             msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)  # retries for about 10s
@@ -141,11 +145,13 @@ def forget(written: Optional[dict], home: Optional[Path] = None) -> None:
             pass
 
 
+_WRITTEN: list[Optional[dict]] = [None]
+
+
 def discard_own(home: Optional[Path] = None) -> None:
-    """Remove the reason file if this process wrote it (a restart that restarts no gateway)."""
-    found = read(home)
-    if found and found.get("pid") == os.getpid():
-        forget(found, home)
+    """Remove the reason file only if it is still the exact record this process last wrote
+    (pid and timestamp), for a restart that restarts no gateway. A reused pid never matches."""
+    forget(_WRITTEN[0], home)
 
 
 def _guarded(handler, args, written: Optional[dict]):

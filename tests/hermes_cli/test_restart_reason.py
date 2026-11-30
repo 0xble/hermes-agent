@@ -15,9 +15,9 @@ def home(tmp_path, monkeypatch):
     for name in (*rr.AGENT_ENV, rr.ENV_REASON, rr.ENV_BY, "HERMES_RESTART_EMERGENCY"):
         monkeypatch.setenv(name, "")  # recorded, so the teardown restores whatever was there
         monkeypatch.delenv(name)
-    rr._NOTED[0] = None
+    rr._NOTED[0] = rr._WRITTEN[0] = None
     yield tmp_path
-    rr._NOTED[0] = None
+    rr._NOTED[0] = rr._WRITTEN[0] = None
 
 
 def test_reason_file_lives_in_the_host_home(home):
@@ -208,9 +208,20 @@ def test_a_named_profile_hot_restart_leaves_no_reason_behind(home, monkeypatch):
     rr.record("reload work profile", "gateway restart", by="me")
     assert lifecycle.profile_lifecycle("restart", SimpleNamespace()) is True
     assert rr.read() is None
-    rr.record("theirs", "update", by="other")
-    data = json.loads(rr.reason_path().read_text())
-    data["pid"] = data["pid"] + 1  # another process's reason survives
-    rr.reason_path().write_text(json.dumps(data))
+    # A record this process did not just write survives, even with the same pid (pid reuse).
+    rr.reason_path().write_text(json.dumps({"reason": "theirs", "requested_by": "other", "verb": "update",
+                                            "at": time.time(), "pid": __import__("os").getpid()}))
     lifecycle.profile_lifecycle("restart", SimpleNamespace())
     assert rr.read()["reason"] == "theirs"
+
+
+def test_the_windows_lock_seeds_its_byte_range(tmp_path, monkeypatch):
+    # msvcrt.locking needs an existing byte; an empty sidecar used to fail and run unlocked.
+    import sys, types
+    calls = []
+    fake = types.SimpleNamespace(LK_LOCK=1, locking=lambda fd, mode, n: calls.append(__import__("os").fstat(fd).st_size))
+    monkeypatch.setitem(sys.modules, "msvcrt", fake)
+    monkeypatch.setitem(sys.modules, "fcntl", None)  # import fcntl raises ImportError
+    with open(tmp_path / "x.lock", "a+", encoding="utf-8") as handle:
+        rr._lock_exclusive(handle)
+    assert calls == [1]
