@@ -6,7 +6,7 @@ import re
 from typing import Any, Optional
 from persistence.sqlite._schema import (
     TITLE_SOURCE_DERIVED, TITLE_SOURCE_LLM, TITLE_SOURCE_USER, _TITLE_SOURCE_RANK, _title_rank,
-    next_title_in_lineage,
+    LINEAGE_TITLES_SQL, lineage_title_params, next_title_in_lineage,
 )
 from persistence.sqlite._holder import StoreHolder
 from persistence.sqlite._schema_ddl import _COMPRESSION_CHILD_SQL
@@ -216,8 +216,8 @@ def set_session_title_in_lineage(holder: StoreHolder, session_id: str, title: st
         base = match.group(1) if match else candidate
         n = int(match.group(2)) + 1 if match else 2
         rows = holder._read_all(
-            "SELECT title FROM sessions WHERE id != ? AND (title = ? OR title LIKE ? ESCAPE '\\')",
-            (session_id, base, f"{_escape_like(base)} #%"))
+            f"SELECT title FROM sessions WHERE id != ? AND {LINEAGE_TITLES_SQL}",
+            (session_id, *lineage_title_params(base)))
         numbers = [int(m.group(2)) for m in (_NUMBERED_TITLE_RE.match(str(r["title"])) for r in rows) if m]
         n = max([n, *[k + 1 for k in numbers]])
         suffix = f" #{n}"

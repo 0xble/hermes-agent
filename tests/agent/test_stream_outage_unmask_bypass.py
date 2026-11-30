@@ -27,19 +27,19 @@ def _child_at(now, child):
 
 
 @pytest.mark.parametrize(
-    ("status", "message", "reason"),
+    ("status", "message", "reason", "shared"),
     [
         (503, "auth_unavailable: no auth available; last upstream error: "
-         "invalid_request_error: Your credit balance is too low to access the Anthropic API", "billing"),
+         "invalid_request_error: Your credit balance is too low to access the Anthropic API", "billing", False),
         (503, "auth_unavailable: no auth available; last upstream error: "
-         "rate_limit_error: This request would exceed your account's rate limit", "rate_limit"),
-        (429, "rate_limit_error: retry later", "rate_limit"),
+         "rate_limit_error: This request would exceed your account's rate limit", "rate_limit", True),
+        (429, "rate_limit_error: retry later", "rate_limit", True),
         (503, "auth_unavailable: no auth available; last upstream error: "
-         "overloaded_error: upstream at capacity", "overloaded"),
-        (529, "The server is overloaded, please try again later", "overloaded"),
+         "overloaded_error: upstream at capacity", "overloaded", True),
+        (529, "The server is overloaded, please try again later", "overloaded", True),
     ],
 )
-def test_stream_outage_falls_back_after_one_primary_call(tmp_path, monkeypatch, status, message, reason):
+def test_stream_outage_falls_back_after_one_primary_call(tmp_path, monkeypatch, status, message, reason, shared):
     home = tmp_path / ".hermes"
     home.mkdir()
     (home / "config.yaml").write_text(
@@ -72,9 +72,13 @@ def test_stream_outage_falls_back_after_one_primary_call(tmp_path, monkeypatch, 
     assert first_primary == [{"model": "primary-model", "status": status, "stream": True}], (
         "a definitive outage must reach fallback after 1 primary call, without an unmask probe", first_primary,
     )
-    assert all_primary == first_primary, "a fresh process must not call the cooled primary"
-    (record,) = json.loads((home / "state" / "model_cooldowns.json").read_text(encoding="utf-8-sig"))["routes"].values()
-    assert record["reason"] == reason
+    if shared:
+        assert all_primary == first_primary, "a fresh process must not call the cooled primary"
+        (record,) = json.loads((home / "state" / "model_cooldowns.json").read_text(encoding="utf-8-sig"))["routes"].values()
+        assert record["reason"] == reason
+    else:
+        assert all_primary == first_primary * 2, "billing is lane-scoped, so a fresh process may retry the model"
+        assert not (home / "state" / "model_cooldowns.json").exists()
 
 
 def test_transient_stream_outage_allows_one_primary_probe_after_short_window(tmp_path, monkeypatch):

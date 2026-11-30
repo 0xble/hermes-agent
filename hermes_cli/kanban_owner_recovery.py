@@ -213,6 +213,13 @@ def owner_attempt_note(conn, task_id, lost=None) -> str:
 # card whose attempts keep taking its owner down still reaches its retry budget.
 OWNER_RESTART_LIMIT = 3
 
+# ``worker_lost`` reasons (``gateway.session_managed_worker``) that mean the managed-worker channel
+# died under the card, not that the card's own code crashed: the worker's ``managed_worker_failed``
+# error frame (reserved by the managed worker for persistence/channel failures, e.g. a persist
+# acknowledgement that timed out while the gateway's loop was blocked) and the owner's read of a
+# closed pipe (``EOFError``). Matched on the recorded reason, never on text.
+MANAGED_CHANNEL_LOSS_REASONS = frozenset({"managed_worker_failed", "EOFError"})
+
 
 def owner_restart_streak(conn, task_id) -> int:
     """The card's trailing closed runs re-queued for an owner restart (``owner_restart`` in the run
@@ -283,6 +290,10 @@ def apply_attempt_note(conn, task_id, pid, dead) -> None:
                            f"charged as a failure{sep}{output}")
     elif lost:
         dead.event_payload["worker_lost"] = lost
+        if str(lost.get("reason") or "") in MANAGED_CHANNEL_LOSS_REASONS and not (
+                dead.rate_limited or dead.terminal_provider):
+            dead.infrastructure = True
+            dead.event_payload["infrastructure"] = True
         if dead.protocol_violation:
             from hermes_cli.kanban_db_dispatch import _PROTOCOL_VIOLATION_ERROR
             dead.protocol_violation = False

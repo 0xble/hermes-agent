@@ -8,8 +8,10 @@ lost attempt:
   A1  a killed worker under a live claim is booked ``crashed`` within one tick;
   A2  an elapsed ``claim_expires`` never leaves the card ``running`` after one tick, even
       with no heartbeat and no pid (and even behind a settled owner receipt);
-  A3  every such booking increments ``consecutive_failures``, so ``kanban.failure_limit``
-      covers this outcome class and the card blocks at the limit.
+  A3  every such booking of a card-side loss increments ``consecutive_failures``, so
+      ``kanban.failure_limit`` covers it and the card blocks at the limit. A lost managed-worker
+      channel (``MANAGED_CHANNEL_LOSS_REASONS``) is the host's fault and is never charged
+      (``test_kanban_infrastructure_worker_loss``).
 """
 
 from __future__ import annotations
@@ -137,12 +139,13 @@ def test_a_killed_managed_worker_is_disposed_of_within_one_tick(board):
     assert run["outcome"] == "crashed"
     assert "managed worker lost: managed_worker_failed" in run["error"]
     assert json.loads(run["metadata"])["attempt_note"] == "managed worker lost: managed_worker_failed"
-    assert row["consecutive_failures"] == 1               # A3: the breaker sees it
+    assert row["consecutive_failures"] == 0               # the host's fault: never charged
+    assert json.loads(run["metadata"])["infrastructure"] is True
     assert row["last_failure_error"]
 
 
-def test_a_killed_managed_worker_blocks_the_card_at_the_failure_limit(board):
-    """The breaker covers this class: one loss short of the limit, the next loss blocks.
+def test_a_worker_lost_to_a_card_side_reason_blocks_the_card_at_the_failure_limit(board):
+    """The breaker covers a card-side loss: one loss short of the limit, the next loss blocks.
 
     ``_account_crashes`` books a plain crash against ``DEFAULT_FAILURE_LIMIT`` (the sweep
     resolves the threshold there rather than against the dispatcher's ``failure_limit``),
@@ -150,7 +153,7 @@ def test_a_killed_managed_worker_blocks_the_card_at_the_failure_limit(board):
     this path never reads.
     """
     board.running("t_killed", claim_expires_in=900, heartbeat_age=30,
-                  worker_lost="managed_worker_failed")
+                  worker_lost="invalid_worker_frame")
     board.conn.execute("UPDATE tasks SET consecutive_failures = ? WHERE id = 't_killed'",
                        (kbd.DEFAULT_FAILURE_LIMIT - 1,))
     board.conn.commit()
@@ -163,10 +166,12 @@ def test_a_killed_managed_worker_blocks_the_card_at_the_failure_limit(board):
     assert "gave_up" in kinds
 
 
-def test_a_lost_worker_that_exited_cleanly_still_charges_the_breaker(board):
-    """rc=0 after a lost managed execution is not a protocol violation: the turn never ran."""
-    run_id = board.running("t_clean", claim_expires_in=900, heartbeat_age=30,
-                           worker_lost="managed_worker_failed")
+@pytest.mark.parametrize("reason, charged", [("invalid_worker_frame", 1), ("managed_worker_failed", 0)],
+                         ids=["card-side", "channel-lost"])
+def test_a_lost_worker_that_exited_cleanly_is_a_crash_not_a_protocol_violation(board, reason, charged):
+    """rc=0 after a lost managed execution is not a protocol violation: the turn never ran.
+    A card-side loss charges the breaker once, a lost channel never."""
+    run_id = board.running("t_clean", claim_expires_in=900, heartbeat_age=30, worker_lost=reason)
     # The worker's own exit trailer says rc=0 (the CLI's epilogue after a lost turn).
     log = kb.worker_log_path("t_clean")
     log.parent.mkdir(parents=True, exist_ok=True)
@@ -176,12 +181,12 @@ def test_a_lost_worker_that_exited_cleanly_still_charges_the_breaker(board):
     board.tick(failure_limit=2)
     run = board.run(run_id)
     assert run["outcome"] == "crashed"
-    assert "managed worker lost" in run["error"]
+    assert f"managed worker lost: {reason}" in run["error"]
     assert run["error"].startswith("pid ") and "exited cleanly after its managed worker was lost." in run["error"]
     assert "I fixed the protocol violation" in run["error"]  # the worker's own output is kept
     assert run["error"].index("[managed worker lost") < run["error"].index("Worker's last output")
     assert "without kanban_complete" not in run["error"]
-    assert board.state("t_clean")["consecutive_failures"] == 1
+    assert board.state("t_clean")["consecutive_failures"] == charged
     # Not a protocol violation as well: one loss is charged to one budget.
     assert "protocol_violation" not in json.loads(run["metadata"] or "{}")
     kinds = [r[0] for r in board.conn.execute(
@@ -289,7 +294,7 @@ async def test_the_owner_records_the_loss_on_the_board_and_one_tick_disposes_of_
     run = board.run(run_id)
     assert run["outcome"] == "crashed"
     assert "managed worker lost: managed_worker_failed" in run["error"]
-    assert board.state("t_owner")["consecutive_failures"] == 1
+    assert board.state("t_owner")["consecutive_failures"] == 0     # the host's fault: never charged
 
 
 def test_a_loss_recorded_against_a_superseded_run_is_dropped(board):
@@ -396,7 +401,7 @@ async def test_only_the_owners_own_stop_records_a_restart(board):
 
     crashed = board.running("t_crash", claim_expires_in=900, heartbeat_age=30)
     policy = _owner_policy(board, "t_crash", crashed)
-    await _record_lost_attempt(draining, policy, RuntimeError(), "managed_worker_failed", None)
+    await _record_lost_attempt(draining, policy, RuntimeError(), "invalid_worker_frame", None)
     record_worker_loss(policy, "owner restarted", restart=True)
     board.tick(failure_limit=5)
     assert (board.state("t_stopped")["consecutive_failures"], board.run(run_id)["outcome"]) == (0, "reclaimed")

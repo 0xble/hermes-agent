@@ -539,6 +539,18 @@ def hello():
     return {'pid': me.pid, 'birth': worker_birth(me), 'ancestors': [p.pid for p in me.parents()[:3]]}
 
 
+def worker_error_reason(exc):
+    """The typed worker error frame reason, never exception text.
+
+    ``managed_worker_failed`` means the worker lost its owner link: a typed link failure, an owner
+    RPC or handshake that timed out, or an owner that did not return in time. An owner's refusal
+    and any other exception, including a card tool's own websocket close, stay card-side and
+    remain an ordinary Kanban crash.
+    """
+    from agent.runtime_session_store import owner_link_lost
+    return 'managed_worker_failed' if owner_link_lost(exc) else 'managed_worker_exception'
+
+
 def main():
     channel = WorkerChannel(os.fdopen(os.dup(sys.stdout.fileno()), 'wb', buffering=0))  # windows-footgun: ok — binary frames
     os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
@@ -552,10 +564,12 @@ def main():
         channel.send('hello', **hello())
         frame = validate_bootstrap(read_frame(sys.stdin.buffer))
         execute(frame, channel)
-    except Exception:
+    except Exception as exc:
         # Runtime exceptions can contain credentials; the owner gets no raw traceback.
         logger.exception('managed worker failed')
-        channel.send('error', reason='managed_worker_failed')
+        # ``managed_worker_failed`` is reserved for a worker persistence/channel failure. A
+        # card-side exception must remain a card crash, not inherit the infrastructure retry path.
+        channel.send('error', reason=worker_error_reason(exc))
         return 1
     finally:
         channel.stream.close()

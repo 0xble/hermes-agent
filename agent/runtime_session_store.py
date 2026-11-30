@@ -51,6 +51,16 @@ class WorkerPersistenceError(RuntimeError):
     pass
 
 
+class WorkerOwnerLinkLost(WorkerPersistenceError):
+    """The worker's link to its owner failed: a socket error or close on the owner link, or an
+    owner that could not be reached. An owner's own refusal (invalid_params, permission_denied,
+    stale_generation) is never this, so it stays a card-side failure."""
+
+
+class WorkerAnswerTimeout(TimeoutError):
+    """The owner did not acknowledge a worker RPC within its receipt budget (a blocked gateway loop)."""
+
+
 class GatewayHandshakeTimeout(TimeoutError):
     """A timeout during the pre-send gateway handshake, with its phase typed."""
 
@@ -60,6 +70,22 @@ class GatewayHandshakeTimeout(TimeoutError):
         if detail:
             message += f": {detail}"
         super().__init__(message)
+
+
+def owner_link_lost(exc):
+    """True when *exc*, or an exception it was explicitly raised from, is the owner link's loss:
+    a typed link failure, an answer or handshake timeout, or an owner that did not return in time.
+    An incidental ``__context__`` is not a cause, and an untyped error a card's own tool raised
+    (a websocket close, an OSError) never counts."""
+    from hermes_state_errors import GatewayOwnerRestartError
+    lost = (WorkerOwnerLinkLost, WorkerAnswerTimeout, GatewayHandshakeTimeout, GatewayOwnerRestartError)
+    seen = set()
+    while exc is not None and id(exc) not in seen:
+        if isinstance(exc, lost):
+            return True
+        seen.add(id(exc))
+        exc = exc.__cause__
+    return False
 
 
 def _caller_summary(limit=8):
@@ -226,7 +252,7 @@ class WorkerRPC:
                 'invalid_runtime_state', 'foreign_stale_lock')
             if discovery.state in ('inaccessible', 'incompatible') and not transient:
                 raise WorkerPersistenceError(reason or 'owner_inaccessible')
-            raise WorkerPersistenceError('owner_unavailable')
+            raise WorkerOwnerLinkLost('owner_unavailable')
         from hermes_cli.gateway_runtime import control_home_for
         endpoint = self.endpoint
         descriptor = _handshake_call(
@@ -312,10 +338,16 @@ class WorkerRPC:
                 except TimeoutError as exc:
                     identity = ' '.join(f'{key}={params[key]}' for key in
                                         ('execution_id', 'session_id', 'generation') if key in params)
-                    raise TimeoutError(f'{method} phase=answer timeout=20s {identity}: {exc}') from exc
-            except BaseException:
+                    raise WorkerAnswerTimeout(f'{method} phase=answer timeout=20s {identity}: {exc}') from exc
+            except BaseException as exc:
                 # Outcome unknown once sent: surface the error and never resend; the next call redials.
                 self._drop()
+                if isinstance(exc, ConnectionClosed) or (
+                        isinstance(exc, OSError) and not isinstance(exc, TimeoutError)):
+                    # A close or raw socket error on the owner link is the channel's loss, typed so
+                    # the worker reports it as such and a card's own websocket or OSError is never
+                    # mistaken for it.
+                    raise WorkerOwnerLinkLost(f'owner_link_lost: {type(exc).__name__}') from exc
                 raise
             if 'error' in response:
                 raise WorkerPersistenceError(response['error'].get('message', 'persistence_failed'))
@@ -347,6 +379,7 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
         self.max_bytes = max_bytes
         self.lock = threading.RLock()
         self.failure = None
+        self.failure_link_lost = False
         self.path = Path(outbox_dir) / 'pending.json'
         from agent.runtime_session_privacy import open_public_outbox
         self._outbox_owner = open_public_outbox(self)
@@ -458,6 +491,7 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
                 from agent.runtime_session_privacy import authoritative_privacy_denial
                 if not authoritative_privacy_denial(exc):
                     self.failure = str(exc)
+                    self.failure_link_lost = owner_link_lost(exc)
                 raise
             self.failure = None
             return results
@@ -551,7 +585,7 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
     def flush_token_counts(self, timeout=5.0):
         with self.lock:
             if self.failure:
-                raise WorkerPersistenceError(self.failure)
+                raise (WorkerOwnerLinkLost if self.failure_link_lost else WorkerPersistenceError)(self.failure)
             if self.journal['pending']:
                 raise WorkerPersistenceError('pending_receipt')
             return True

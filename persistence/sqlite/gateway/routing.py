@@ -37,6 +37,18 @@ __all__ = ["SQLiteRoutingRepository"]
 
 # caplog tests pin the "hermes_state" logger name.
 logger = logging.getLogger("hermes_state")
+# Routing rows for one session_key in every scope. The primary key is (scope, session_key), so a bare
+# ``WHERE session_key = ?`` scanned the whole table inside the unbind write transaction, holding the
+# writer for seconds on a long-lived store. Walking the few distinct scopes through the same index
+# makes each probe a seek.
+_ROUTING_BY_KEY_SQL = (
+    "WITH RECURSIVE scopes(scope) AS ("
+    "SELECT MIN(scope) FROM gateway_routing UNION ALL "
+    "SELECT (SELECT MIN(g.scope) FROM gateway_routing g WHERE g.scope > scopes.scope) "
+    "FROM scopes WHERE scopes.scope IS NOT NULL) "
+    "{action} FROM gateway_routing "
+    "WHERE scope IN (SELECT scope FROM scopes WHERE scope IS NOT NULL) AND session_key = ?"
+)
 
 
 class SQLiteRoutingRepository:
@@ -516,11 +528,11 @@ class SQLiteRoutingRepository:
 
     def unbind_session_peer(self, session_key: str, expected_session_id: str) -> bool:
         def _do(conn):
-            rows = conn.execute("SELECT entry_json FROM gateway_routing WHERE session_key = ?",
+            rows = conn.execute(_ROUTING_BY_KEY_SQL.format(action="SELECT entry_json"),
                                 (session_key,)).fetchall()
             if any(json.loads(row[0]).get("session_id") != expected_session_id for row in rows):
                 return False
-            conn.execute("DELETE FROM gateway_routing WHERE session_key = ?", (session_key,))
+            conn.execute(_ROUTING_BY_KEY_SQL.format(action="DELETE"), (session_key,))
             conn.execute("UPDATE sessions SET session_key = NULL WHERE id = ? AND session_key = ?",
                          (expected_session_id, session_key))
             return True

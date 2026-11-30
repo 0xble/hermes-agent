@@ -18,10 +18,16 @@ import threading
 import time
 import weakref
 
+from persistence.sqlite._state.readpool import _READ_POOL_MAX
+
 logger = logging.getLogger("hermes_state")
 _READER_WAIT_S = 5.0
 _QUERY_BUDGET_S = 30.0
 _MAX_WAITERS = 64
+# Searches may hold at most half of the file's read permits. A recall query can run for its whole 30 s
+# budget on a large store; with every permit held by searches, ordinary reads degrade onto the locked
+# writer connection and every write queues behind them.
+_MAX_ACTIVE_SEARCHES = max(1, _READ_POOL_MAX // 2)
 _local = threading.local()
 _queues_lock = threading.Lock()
 _queues: "weakref.WeakKeyDictionary[Any, _ReaderQueue]" = weakref.WeakKeyDictionary()
@@ -32,6 +38,7 @@ class _ReaderQueue:
         self.condition = threading.Condition()
         self.waiters = []
         self.sequence = 0
+        self.active = 0
 
     def checkout(self, db, priority):
         deadline = time.monotonic() + _READER_WAIT_S
@@ -44,7 +51,7 @@ class _ReaderQueue:
         try:
             while True:
                 with self.condition:
-                    eligible = ticket == min(self.waiters)
+                    eligible = ticket == min(self.waiters) and self.active < _MAX_ACTIVE_SEARCHES
                 if eligible:
                     # Connection opens may themselves encounter SQLite contention.
                     # Never hold the queue mutex while opening: other waiters must
@@ -52,10 +59,11 @@ class _ReaderQueue:
                     conn = db._checkout_read_conn(independent=True)
                     if conn is not None:
                         with self.condition:
-                            if ticket == min(self.waiters):
+                            if ticket == min(self.waiters) and self.active < _MAX_ACTIVE_SEARCHES:
+                                self.active += 1
                                 return conn
-                        # A higher-priority caller arrived during the open. Give
-                        # back its permit before rejoining admission, not the SQL.
+                        # A higher-priority caller arrived, or the search slots filled, during the
+                        # open. Give back its permit before rejoining admission, not the SQL.
                         db._return_read_conn(conn)
                         with self.condition:
                             self.condition.notify_all()
@@ -182,6 +190,7 @@ def search_operation(db, *, caller="other", query="", sort=None, filters=None):
                 operation.connection.set_progress_handler(None, 0)
             db._return_read_conn(operation.connection)
             with admission.condition:
+                admission.active -= 1
                 admission.condition.notify_all()
         total_ms = (time.monotonic() - operation.started) * 1000
         from persistence.sqlite.conversation._store.search import _search_slow_ms

@@ -15,7 +15,6 @@ import pytest
 
 from gateway.config import PlatformConfig
 from plugins.platforms.telegram.adapter import TelegramAdapter
-import itertools
 
 
 class _Clock:
@@ -243,23 +242,53 @@ async def test_penalty_recorded_while_queued_is_rechecked_before_egress(monkeypa
 
 
 @pytest.mark.asyncio
-async def test_concurrent_deliveries_share_the_slot_and_are_never_dropped():
+async def test_concurrent_deliveries_share_the_slot_and_are_never_dropped(monkeypatch):
     from plugins.platforms.telegram import chat_budget as cb
 
-    budget = cb.ChatOutboundBudget(gap_override=0.05)
-    limiter = cb.ChatBudgetRateLimiter(budget)
-    loop = asyncio.get_running_loop()
-    fired: list[float] = []
+    clock = _Clock()
+    start = clock.t
+    real_sleep = asyncio.sleep
+    sleepers: list[tuple[float, asyncio.Future[None]]] = []
 
-    async def callback():
-        fired.append(loop.time())
+    async def virtual_sleep(seconds: float):
+        if seconds <= 0:
+            await real_sleep(0)
+            return
+        wake_at = clock.t + seconds
+        wake = asyncio.get_running_loop().create_future()
+        sleepers.append((wake_at, wake))
+        await wake
+
+    monkeypatch.setattr(cb.asyncio, "sleep", virtual_sleep)
+    budget = cb.ChatOutboundBudget(gap_override=0.05, clock=clock)
+    limiter = cb.ChatBudgetRateLimiter(budget)
+    fired: list[tuple[int, float]] = []
+
+    async def callback(index: int):
+        fired.append((index, clock.t))
         return {"ok": True}
 
-    await asyncio.gather(*(limiter.process_request(callback, (), {}, "sendMessage", {"chat_id": 5}, None)
-                           for _ in range(6)))
-    assert len(fired) == 6
-    gaps = [b - a for a, b in itertools.pairwise(fired)]
-    assert min(gaps) >= 0.05 - 0.01
+    async def delivery(index: int):
+        return await limiter.process_request(
+            lambda: callback(index), (), {}, "sendMessage", {"chat_id": 5}, None)
+
+    deliveries = [asyncio.create_task(delivery(index)) for index in range(6)]
+    while not all(delivery.done() for delivery in deliveries):
+        await real_sleep(0)
+        if sleepers:
+            clock.t = min(wake_at for wake_at, _ in sleepers)
+            ready, sleepers[:] = sleepers[:], []
+            for wake_at, wake in ready:
+                if wake_at <= clock.t and not wake.done():
+                    wake.set_result(None)
+                else:
+                    sleepers.append((wake_at, wake))
+    results = await asyncio.gather(*deliveries)
+    assert results == [{"ok": True}] * 6
+    assert [index for index, _ in fired] == list(range(6))
+    assert [timestamp for _, timestamp in fired] == pytest.approx(
+        [start + 0.05 * index for index in range(6)])
+    assert limiter.shed_count == 0
 
 
 @pytest.mark.asyncio

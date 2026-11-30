@@ -38,6 +38,7 @@ class StubProvider:
         self.retry_after: str | None = "7200"
         self.failure_status = 429
         self.billing_failures = 0
+        self.primary_model = PRIMARY_MODEL
         self.requests: list[dict] = []
         stub = self
 
@@ -55,11 +56,11 @@ class StubProvider:
                 body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))) or b"{}")
                 model = body.get("model")
                 stream = bool(body.get("stream"))
-                if model == PRIMARY_MODEL and stub.billing_failures:
+                if model == stub.primary_model and stub.billing_failures:
                     stub.billing_failures -= 1
                     ok = False
                 else:
-                    ok = model != PRIMARY_MODEL or stub.primary_available
+                    ok = model != stub.primary_model or stub.primary_available
                 status = 200 if ok else stub.failure_status
                 stub.requests.append({"model": model, "status": status, "stream": stream})
                 if not ok:
@@ -107,7 +108,7 @@ class StubProvider:
         return f"http://127.0.0.1:{self.server.server_port}/v1"
 
     def primary_requests(self) -> list[dict]:
-        return [r for r in self.requests if r["model"] == PRIMARY_MODEL]
+        return [r for r in self.requests if r["model"] == self.primary_model]
 
     def __enter__(self) -> StubProvider:
         self.thread.start()
@@ -123,13 +124,15 @@ class StubProvider:
 # "direct" (platform=cron, which routes chat_completions through direct_api_call).
 # Prints a JSON line with the final model, response and every status/notice line emitted.
 CHILD = r'''
-import json, sys
+import json, os, sys
 from run_agent import AIAgent
 url, mode = sys.argv[1:3]
+primary_model = os.environ.get("HERMES_TEST_PRIMARY_MODEL", "primary-model")
+fallback_model = os.environ.get("HERMES_TEST_FALLBACK_MODEL", "fallback-model")
 notices = []
-fallback = [] if mode == "nonproxy" else [{"provider": "custom", "model": "fallback-model", "base_url": url, "api_key": "fixture", "api_mode": "chat_completions"}]
+fallback = [] if mode == "nonproxy" else [{"provider": "custom", "model": fallback_model, "base_url": url, "api_key": "fixture", "api_mode": "chat_completions"}]
 agent = AIAgent(
-    api_key="fixture", base_url=url, provider="custom", model="primary-model",
+    api_key="fixture", base_url=url, provider="custom", model=primary_model,
     api_mode="chat_completions", quiet_mode=True, skip_context_files=True, skip_memory=True,
     enabled_toolsets=[], fallback_model=fallback, max_iterations=3,
     requested_provider="cliproxy" if mode == "pooled" else None,
@@ -149,6 +152,7 @@ print(json.dumps({
     "model": agent.model,
     "final_response": result.get("final_response"),
     "failed": bool(result.get("failed")),
+    "completed": bool(result.get("completed")),
     "notices": notices,
 }))
 '''
@@ -167,6 +171,8 @@ def run_turn(hermes_home: Path, url: str, mode: str = "stream") -> dict:
         "HERMES_HOME": str(hermes_home),
         "PYTHONPATH": str(ROOT),
         "PYTHONDONTWRITEBYTECODE": "1",
+        "HERMES_TEST_PRIMARY_MODEL": PRIMARY_MODEL,
+        "HERMES_TEST_FALLBACK_MODEL": FALLBACK_MODEL,
     })
     for key in ("OPENAI_API_KEY", "OPENROUTER_API_KEY", "ANTHROPIC_API_KEY"):
         env.pop(key, None)

@@ -611,3 +611,40 @@ async def test_teardown_env_zero_still_honours_expired_shared_deadline(bare_runn
     finally:
         release.set()
         await asyncio.sleep(0)
+
+
+@pytest.mark.asyncio
+async def test_a_stop_phase_error_leaves_the_watchdog_armed(bare_runner, monkeypatch):
+    """2026-11-29: settlement raised TypeError and the old ``finally`` disarmed the watchdog, so the
+    process stayed alive refusing work as draining for 5 minutes. A failed stop must stay armed."""
+    import time
+
+    runner = bare_runner
+    runner._restart_requested = True
+    runner._signal_initiated_shutdown = False
+    runner._stop_requested_by_signal = True
+    runner._pending_messages, runner._queued_events, runner._background_tasks = {}, {}, set()
+
+    async def begin(_self, ctx):
+        ctx.started_at = time.monotonic()
+
+    async def drain(_self, _timeout, ctx):
+        ctx.timed_out = True
+        ctx.active_agents = {}
+
+    async def noop(*_args, **_kwargs):
+        return None
+
+    async def settle(*_args, **_kwargs):
+        raise TypeError("ManagedWorker.interrupt() takes 1 positional argument but 2 were given")
+
+    monkeypatch.setattr(GatewayRunner, "_stop_begin_teardown", begin)
+    monkeypatch.setattr(GatewayRunner, "_stop_drain_active_work", drain)
+    monkeypatch.setattr(GatewayRunner, "_stop_interrupt_remaining_work", noop)
+    monkeypatch.setattr("gateway.run_shutdown._persist_shutdown_pending_messages", lambda _runner: 0)
+    monkeypatch.setattr("gateway.run_runtime.settle_gateway_runtime", settle)
+
+    with pytest.raises(TypeError):
+        await GatewayRunner._stop_impl(runner)
+    assert runner._shutdown_watchdog_done is not None
+    assert not runner._shutdown_watchdog_done.is_set()

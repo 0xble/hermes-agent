@@ -1,0 +1,269 @@
+"""A managed worker lost to its channel is the host's fault: the card stays retryable.
+
+The gateway records why it lost a managed worker as the run's ``worker_lost`` reason
+(``managed_worker_failed`` after the worker's error frame, e.g. a persist acknowledgement that
+timed out behind a blocked event loop, or ``EOFError`` on the closed pipe). The dispatcher books
+that as infrastructure: the run is recorded, ``consecutive_failures`` is untouched, the breaker
+never trips, and ``check_respawn_guard`` spaces the retry. A card whose own code crashes keeps
+the breaker, including the systemic same-error rule.
+"""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from hermes_cli import kanban_db as kb
+from hermes_cli import kanban_db_dispatch as kbd
+from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
+pytest_plugins = ("tests.hermes_cli.test_kanban_managed_worker_loss",)
+
+
+def _write_exit_trailer(tid: str, code: int) -> None:
+    log = kb.worker_log_path(tid)
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text(f"\n{KANBAN_WORKER_EXIT_TRAILER}{code}\n", encoding="utf-8")
+
+
+def test_five_cards_lost_to_managed_worker_failed_in_one_tick_stay_retryable(board):  # noqa: F811
+    """The 6:16 PM incident: 5 workers lost together. 5 identical errors must not read as systemic."""
+    runs = {f"t_lost{n}": board.running(f"t_lost{n}", claim_expires_in=900, heartbeat_age=30,
+                                        worker_lost="managed_worker_failed") for n in range(5)}
+    result = board.tick()
+    assert result.auto_blocked == []
+    for tid, run_id in runs.items():
+        row, run = board.state(tid), board.run(run_id)
+        assert row["status"] == "ready"
+        assert row["consecutive_failures"] == 0
+        assert run["outcome"] == "crashed"
+        assert json.loads(run["metadata"])["infrastructure"] is True
+        assert kbd.check_respawn_guard(board.conn, tid) == "infrastructure_cooldown"
+        kinds = [r["kind"] for r in board.conn.execute(
+            "SELECT kind FROM task_events WHERE task_id = ?", (tid,))]
+        assert "gave_up" not in kinds
+
+
+def test_one_card_lost_to_eoferror_is_retried_and_its_failure_count_is_unchanged(board):  # noqa: F811
+    run_id = board.running("t_eof", claim_expires_in=900, heartbeat_age=30, worker_lost="EOFError")
+    board.conn.execute("UPDATE tasks SET consecutive_failures = 2 WHERE id = 't_eof'")
+    board.conn.commit()
+    board.tick(failure_limit=3)
+    row, run = board.state("t_eof"), board.run(run_id)
+    assert (row["status"], row["consecutive_failures"]) == ("ready", 2)
+    assert run["outcome"] == "crashed"
+    assert "managed worker lost: EOFError" in run["error"]
+    assert row["last_failure_error"]
+    # Spaced, then free to spawn again.
+    assert kbd.check_respawn_guard(board.conn, "t_eof") == "infrastructure_cooldown"
+    board.conn.execute("UPDATE task_runs SET ended_at = ended_at - 86400 WHERE id = ?", (run_id,))
+    board.conn.commit()
+    assert kbd.check_respawn_guard(board.conn, "t_eof") is None
+
+
+def test_card_side_worker_exception_is_not_mistaken_for_a_channel_loss(board):  # noqa: F811
+    """The worker's broad exception frame is deliberately not infrastructure."""
+    run_id = board.running("t_card_exception", claim_expires_in=900, heartbeat_age=30,
+                           worker_lost="managed_worker_exception")
+    board.conn.execute("UPDATE tasks SET consecutive_failures = ? WHERE id = 't_card_exception'",
+                       (kbd.DEFAULT_FAILURE_LIMIT - 1,))
+    board.conn.commit()
+    board.tick()
+    row, run = board.state("t_card_exception"), board.run(run_id)
+    assert row["status"] == "blocked"
+    assert row["consecutive_failures"] == kbd.DEFAULT_FAILURE_LIMIT
+    assert run["outcome"] == "crashed"
+    assert "infrastructure" not in json.loads(run["metadata"] or "{}")
+
+
+def test_worker_error_frame_reserves_managed_worker_failed_for_owner_link_loss():
+    from agent.managed_worker import worker_error_reason
+    from agent.runtime_session_store import WorkerOwnerLinkLost, WorkerPersistenceError
+
+    assert worker_error_reason(WorkerOwnerLinkLost("owner_unavailable")) == "managed_worker_failed"
+    # An owner's refusal is an answer, not a lost link: it stays a card crash.
+    for refusal in ("invalid_params", "permission_denied", "stale_generation"):
+        assert worker_error_reason(WorkerPersistenceError(refusal)) == "managed_worker_exception"
+    assert worker_error_reason(RuntimeError("card-side failure")) == "managed_worker_exception"
+    from agent.runtime_session_store import WorkerAnswerTimeout
+    assert worker_error_reason(WorkerAnswerTimeout("worker.persist phase=answer timeout=20s")) == "managed_worker_failed"
+    assert worker_error_reason(ConnectionResetError("a card's tool failed")) == "managed_worker_exception"
+    assert worker_error_reason(ValueError("card-side")) == "managed_worker_exception"
+    try:
+        try:
+            raise WorkerAnswerTimeout("worker.persist phase=answer timeout=20s")
+        except WorkerAnswerTimeout as timeout:
+            raise RuntimeError("wrapped") from timeout
+    except RuntimeError as wrapped:
+        assert worker_error_reason(wrapped) == "managed_worker_failed"
+
+
+def test_three_cards_crashing_with_the_same_non_infrastructure_error_still_trip_as_systemic(board):  # noqa: F811
+    """No ``worker_lost``: the card's own worker died the same way 3 times in a tick."""
+    for n in range(3):
+        board.running(f"t_same{n}", claim_expires_in=900, heartbeat_age=30, owner=False)
+        _write_exit_trailer(f"t_same{n}", 1)
+    result = board.tick()
+    assert sorted(result.auto_blocked) == ["t_same0", "t_same1", "t_same2"]
+    for n in range(3):
+        row = board.state(f"t_same{n}")
+        assert (row["status"], row["consecutive_failures"]) == ("blocked", 1)
+        gave_up = board.conn.execute(
+            "SELECT payload FROM task_events WHERE task_id = ? AND kind = 'gave_up'", (f"t_same{n}",)).fetchone()
+        assert json.loads(gave_up["payload"])["sticky"] is True
+
+
+def test_a_terminal_provider_crash_still_trips_at_once(board):  # noqa: F811
+    """A worker that lost its channel after exiting on a rejected credential is the card's wall:
+    the provider exit outranks the channel-loss reason."""
+    run_id = board.running("t_provider", claim_expires_in=900, heartbeat_age=30,
+                           worker_lost="managed_worker_failed")
+    _write_exit_trailer("t_provider", kb.KANBAN_TERMINAL_PROVIDER_EXIT_CODE)
+    result = board.tick()
+    row, run = board.state("t_provider"), board.run(run_id)
+    assert result.auto_blocked == ["t_provider"]
+    assert (row["status"], row["consecutive_failures"]) == ("blocked", 1)
+    assert "infrastructure" not in json.loads(run["metadata"])
+    gave_up = board.conn.execute(
+        "SELECT payload FROM task_events WHERE task_id = 't_provider' AND kind = 'gave_up'").fetchone()
+    assert json.loads(gave_up["payload"])["terminal_provider"] is True
+
+
+def test_infrastructure_losses_do_not_count_toward_the_systemic_fingerprint(board):  # noqa: F811
+    """2 cards crash the same way as 1 infrastructure loss: that is 2 same-error crashes, not 3."""
+    error = "pid 1 exited with code 1"
+    for n in range(3):
+        board.running(f"t_mix{n}", claim_expires_in=900, heartbeat_age=30, owner=False)
+    dead = [kbd._DeadWorker("nonzero_exit", 1, error, "crashed", {"pid": 1}),
+            kbd._DeadWorker("nonzero_exit", 1, error, "crashed", {"pid": 1}),
+            kbd._DeadWorker("nonzero_exit", 1, error, "crashed", {"pid": 1}, infrastructure=True)]
+    tripped = kbd._account_crashes(board.conn, [(f"t_mix{n}", 1, "c", d) for n, d in enumerate(dead)])
+    assert tripped == []
+    assert [board.state(f"t_mix{n}")["consecutive_failures"] for n in range(3)] == [1, 1, 0]
+
+
+def test_a_card_tools_own_websocket_close_stays_a_card_crash():
+    """A ConnectionClosed a card raised itself (an MCP or websocket tool) is not the owner link."""
+    from websockets.exceptions import ConnectionClosedError
+    from websockets.frames import Close
+
+    from agent.managed_worker import worker_error_reason
+
+    closed = ConnectionClosedError(Close(1011, "tool server went away"), None)
+    assert worker_error_reason(closed) == "managed_worker_exception"
+    try:
+        try:
+            raise closed
+        except ConnectionClosedError as exc:
+            raise RuntimeError("mcp call failed") from exc
+    except RuntimeError as wrapped:
+        assert worker_error_reason(wrapped) == "managed_worker_exception"
+
+
+def _owner_rpc(monkeypatch, tmp_path, owner):
+    """A real WorkerRPC dialing a loopback owner whose handler is *owner*."""
+    import threading
+    from types import SimpleNamespace
+
+    from websockets.sync.server import serve
+
+    from agent import runtime_session_store as store
+    from hermes_cli import gateway_client, gateway_runtime
+    import hermes_cli.gateway_runtime_discovery as discovery
+
+    server = serve(owner, "127.0.0.1", 0, subprotocols=["hermes-gateway-v1"])
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    endpoint = SimpleNamespace(api_origin=f"http://127.0.0.1:{server.socket.getsockname()[1]}", control_home=None)
+    monkeypatch.setattr(gateway_runtime, "discover_gateway_endpoint",
+                        lambda home, timeout: SimpleNamespace(state="ready", endpoint=endpoint, reason_code=None))
+    monkeypatch.setattr(discovery, "query_identify", lambda home, timeout: {"pid": -1})
+    monkeypatch.setattr(gateway_client, "_session_ticket", lambda home, endpoint, purpose, timeout=5: "ticket")
+    for name in ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    return store.WorkerRPC(tmp_path), server
+
+
+def test_an_owner_refusal_over_the_real_link_stays_a_card_crash(monkeypatch, tmp_path):
+    import json
+
+    from agent.managed_worker import worker_error_reason
+    from agent.runtime_session_store import WorkerOwnerLinkLost, WorkerPersistenceError
+
+    def owner(ws):
+        request = json.loads(ws.recv())
+        ws.send(json.dumps({"jsonrpc": "2.0", "id": request["id"],
+                            "error": {"code": -32602, "message": "invalid_params"}}))
+
+    rpc, server = _owner_rpc(monkeypatch, tmp_path, owner)
+    try:
+        with pytest.raises(WorkerPersistenceError, match="invalid_params") as refused:
+            rpc("worker.persist")
+    finally:
+        server.shutdown()
+    assert not isinstance(refused.value, WorkerOwnerLinkLost)
+    assert worker_error_reason(refused.value) == "managed_worker_exception"
+
+
+def test_an_owner_that_drops_the_link_mid_call_is_channel_loss(monkeypatch, tmp_path):
+    from agent.managed_worker import worker_error_reason
+    from agent.runtime_session_store import WorkerOwnerLinkLost
+
+    def owner(ws):
+        ws.recv()
+        ws.close()  # the owner goes away before answering
+
+    rpc, server = _owner_rpc(monkeypatch, tmp_path, owner)
+    try:
+        with pytest.raises(WorkerOwnerLinkLost, match="owner_link_lost") as lost:
+            rpc("worker.persist")
+    finally:
+        server.shutdown()
+    assert worker_error_reason(lost.value) == "managed_worker_failed"
+
+
+@pytest.mark.parametrize(
+    ("raised", "reason"),
+    [("link", "managed_worker_failed"), ("refusal", "managed_worker_exception")],
+)
+def test_a_stored_failure_keeps_its_kind_when_flush_raises_it_again(tmp_path, raised, reason):
+    """flush_token_counts re-raises the journal's stored failure: a lost link stays channel loss
+    and an owner refusal stays a card crash."""
+    from agent.managed_worker import worker_error_reason
+    from agent.runtime_session_store import RuntimeSessionStore, WorkerOwnerLinkLost, WorkerPersistenceError
+
+    def rpc(method, **params):
+        if raised == "link":
+            raise WorkerOwnerLinkLost("owner_link_lost: ConnectionResetError")
+        raise WorkerPersistenceError("invalid_params")
+
+    store = RuntimeSessionStore(rpc, {"session_id": "s"}, tmp_path / "private")
+    try:
+        with pytest.raises(WorkerPersistenceError):
+            store.append_message("s", "user", "hi")
+        with pytest.raises(WorkerPersistenceError) as again:
+            store.flush_token_counts()
+        assert worker_error_reason(again.value) == reason
+    finally:
+        store._outbox_owner.close()
+
+
+def test_a_local_outbox_refusal_from_the_real_store_stays_a_card_crash(tmp_path):
+    """A full local outbox is the worker's own refusal, never the owner link: it must keep the
+    breaker's accounting (review of #1465, run 2)."""
+    from agent.managed_worker import worker_error_reason
+    from agent.runtime_session_store import RuntimeSessionStore, WorkerOwnerLinkLost, WorkerPersistenceError
+
+    def unavailable(*args, **kwargs):
+        raise TimeoutError("offline")
+
+    store = RuntimeSessionStore(unavailable, {"session_id": "s"}, tmp_path / "private", max_bytes=500)
+    try:
+        with pytest.raises(WorkerPersistenceError, match="outbox_full") as full:
+            store.append_messages_batch("s", [{"role": "user", "content": "x" * 1000}])
+        assert not isinstance(full.value, WorkerOwnerLinkLost)
+        assert worker_error_reason(full.value) == "managed_worker_exception"
+        with pytest.raises(WorkerPersistenceError, match="outbox_full") as again:
+            store.flush_token_counts()
+        assert worker_error_reason(again.value) == "managed_worker_exception"
+    finally:
+        store._outbox_owner.close()

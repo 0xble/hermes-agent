@@ -24,7 +24,9 @@ def moved_receipts(conn, target_ids=None, *, owners=None):
     The scan uses ``idx_state_meta_local_policy_route`` and filters targets in SQL: it runs inside
     the routing verbs' write transactions, where a full receipt decode held the writer for seconds."""
     if owners is None:
-        keys, key_params = "m.key GLOB ?", (POLICY_PREFIX + '*',)
+        # The literal is the partial index's own predicate: a bound GLOB cannot imply it, so the forced
+        # index raised "no query solution" and every boot fell back to json-parsing all receipts.
+        keys, key_params = f"m.key GLOB '{POLICY_PREFIX}*'", ()
     else:
         keys, key_params = "m.key IN (SELECT ? || value FROM json_each(?))", (POLICY_PREFIX, json.dumps(list(owners)))
     sql = (

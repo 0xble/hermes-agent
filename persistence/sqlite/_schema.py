@@ -71,14 +71,24 @@ def _positive_int(name: str, value: Any) -> None:
 _NUMBERED_TITLE_RE = re.compile(r'^(.*?) #(\d+)$')
 
 
+# Lineage rows are "<base>" plus every "<base> #..." title. The " #" prefix is matched as a half-open
+# binary range so the unique title index answers it: LIKE folds ASCII case and the index is BINARY, so
+# a LIKE pattern scanned every session row inside write transactions on the title paths.
+LINEAGE_TITLES_SQL = "(title = ? OR (title >= ? AND title < ?))"
+
+
+def lineage_title_params(base: str) -> tuple[str, str, str]:
+    """Bound values for ``LINEAGE_TITLES_SQL``: the exact base, then the ``"<base> #"`` prefix range."""
+    return base, f"{base} #", f"{base} $"  # "$" is the code point after "#"
+
+
 def next_title_in_lineage(conn, base_title: str) -> str:
     """Next title in a lineage ("my session" -> "my session #2") as seen by *conn*: strip any
     " #N" suffix, then increment the highest existing number."""
     match = _NUMBERED_TITLE_RE.match(base_title)
     base = match.group(1) if match else base_title
     rows = conn.execute(
-        "SELECT title FROM sessions WHERE title = ? OR title LIKE ? ESCAPE '\\'",
-        (base, f"{_escape_like(base)} #%")).fetchall()
+        f"SELECT title FROM sessions WHERE {LINEAGE_TITLES_SQL}", lineage_title_params(base)).fetchall()
     if not rows:
         return base
     # The unnumbered original counts as #1.

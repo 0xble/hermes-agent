@@ -6,7 +6,12 @@ Fork patch identity: `slack-context-notices`.
 
 FYI producers explicitly carry `notice_style="context"` to Slack. Single-chunk
 notices whose converted mrkdwn fits 3,000 characters use a context block and a
-formatting-stripped accessibility fallback. Larger content uses the existing
+formatting-stripped accessibility fallback. Slack parses that `text` fallback as
+mrkdwn and posts it when it rejects the blocks, so it uses the same escaping as the
+rendered block (`mrkdwn_escape.escape_mrkdwn`): broadcasts cannot ping, user/channel
+mentions and links stay live, and already-escaped text is not escaped twice. Post, edit
+and ephemeral transports share `message_delivery.apply_context_fallback`, which applies
+only to producer-marked notices, never to a rich reply that starts with a `-#` line. Larger content uses the existing
 renderer. Unmarked replies and action-needed failures remain normal size.
 Other platforms retain their existing content and metadata. Presentation must
 not change notice visibility, privacy, persistence, or suppression policy.

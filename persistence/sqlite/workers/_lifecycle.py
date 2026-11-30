@@ -98,7 +98,7 @@ def worker_title_source(holder, conn, session_id, payload):
 
 
 def worker_next_title(holder, conn, session_id, payload):
-    from .._schema import _NUMBERED_TITLE_RE
+    from .._schema import _NUMBERED_TITLE_RE, LINEAGE_TITLES_SQL, lineage_title_params
     if set(payload) != {'base_title'} or not isinstance(payload['base_title'], str):
         raise AuthorityRefusal('invalid_params')
     title = conn.execute('SELECT title FROM sessions WHERE id=?', (session_id,)).fetchone()[0]
@@ -114,8 +114,8 @@ def worker_next_title(holder, conn, session_id, payload):
         raise AuthorityRefusal('permission_denied')
     match = _NUMBERED_TITLE_RE.match(candidate)
     base = match.group(1) if match else candidate
-    rows = conn.execute("SELECT title FROM sessions WHERE title=? OR title LIKE ? ESCAPE '\\'",
-                        (base, f'{escape_like(base)} #%')).fetchall()
+    rows = conn.execute(f"SELECT title FROM sessions WHERE {LINEAGE_TITLES_SQL}",
+                        lineage_title_params(base)).fetchall()
     if not rows:
         return {'value': base}
     numbers = [int(m.group(2)) for m in (_NUMBERED_TITLE_RE.match(row['title']) for row in rows) if m]

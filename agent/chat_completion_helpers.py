@@ -1970,7 +1970,7 @@ def _fallback_chain_exhausted(agent, reason: FailoverReason | None, cooldown_arm
     A 429 on a distinct fallback route cools that route, not the primary. Other
     exhaustion reasons still get the short anti-storm window."""
     agent._turn_fallback_chain_exhausted = True
-    fallback_throttled = reason == FailoverReason.rate_limit and getattr(agent, "_fallback_activated", False)
+    fallback_throttled = reason in {FailoverReason.rate_limit, FailoverReason.billing} and getattr(agent, "_fallback_activated", False)
     if agent._fallback_chain and not cooldown_armed and not fallback_throttled:
         agent._rate_limited_until = max(
             getattr(agent, "_rate_limited_until", 0) or 0, time.monotonic() + _FALLBACK_EXHAUSTED_COOLDOWN_S)

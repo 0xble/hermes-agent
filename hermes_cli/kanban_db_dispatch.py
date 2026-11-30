@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- the crash accounting for a lost managed-worker channel extends the dispatcher's existing _account_crashes/_record_task_failure path; splitting the module into a package is a separate change
 """Dispatcher: crash/stale/orphan detection, failure accounting and the respawn circuit breaker, memory-aware concurrency caps, the one-shot ``dispatch_once`` pass, worker spawning (``_default_spawn``), worker-log rotation and the long-lived ``run_daemon`` loop.
 
 Split out of ``hermes_cli.kanban_db``; origin-resident helpers are reached
@@ -1024,6 +1025,9 @@ class _DeadWorker:
     credential/model — trips the breaker on this first occurrence."""
     owner_restart: bool = False
     """The profile owner stopped or restarted under the attempt: re-queued, never charged."""
+    infrastructure: bool = False
+    """The managed-worker channel was lost (``kanban_owner_recovery.MANAGED_CHANNEL_LOSS_REASONS``):
+    the host's fault, not the card's. Booked with ``infrastructure=True``: no charge, no breaker."""
 
     @property
     def run_outcome(self) -> str:
@@ -1226,15 +1230,31 @@ def _account_crashes(conn: sqlite3.Connection, crash_details: list) -> list[str]
     ``consecutive_failures`` (per-task ``max_retries`` takes precedence);
     systemic same-error crashes (>= 3 identical fingerprints this tick) and
     terminal provider errors (credential revoked, model gone — a retry cannot
-    heal them) trip immediately.
+    heal them) trip immediately. A lost managed-worker channel is infrastructure:
+    never charged, never counted toward the systemic fingerprint.
     """
     auto_blocked: list[str] = []
     fp_counts: dict[str, int] = {}
     for _, _, _, dead in crash_details:
+        if dead.infrastructure:
+            continue  # one host fault is not a same-error pattern across cards
         fp = _error_fingerprint(dead.error_text)
         fp_counts[fp] = fp_counts.get(fp, 0) + 1
     for tid, pid, claimer, dead in crash_details:
         error_text = dead.error_text
+        if dead.infrastructure:
+            # The run is already closed ``crashed`` with ``infrastructure`` in its metadata, which is
+            # what ``check_respawn_guard`` spaces the retry on. The counter and breaker stay untouched.
+            _record_task_failure(
+                conn, tid,
+                error=error_text,
+                outcome="crashed",
+                release_claim=False,
+                end_run=False,
+                event_payload_extra={"pid": pid, "claimer": claimer, "infrastructure": True},
+                infrastructure=True,
+            )
+            continue
         if dead.protocol_violation:
             streak = _protocol_violation_streak(conn, tid)
             trow = conn.execute("SELECT max_retries FROM tasks WHERE id = ?", (tid,)).fetchone()
@@ -1540,7 +1560,8 @@ def check_respawn_guard(
 
     Called per ready/review row before any claim attempt. Priority order:
     ``"infrastructure_cooldown"`` (latest run is a ``spawn_failed`` the host
-    refused — no restart-safe scope — within the cooldown; never counted),
+    refused — no restart-safe scope — or a ``crashed`` managed worker lost to
+    its channel, within the cooldown; never counted),
     ``"rate_limit_cooldown"`` (latest run ``rate_limited`` within the cooldown;
     checked BEFORE ``blocker_auth`` because the requeue stamps a quota-flavored
     ``last_failure_error`` that would otherwise park the task forever — that

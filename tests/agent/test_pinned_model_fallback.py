@@ -69,6 +69,29 @@ def test_pinned_delegate_retries_pooled_billing_on_same_route(tmp_path, monkeypa
     assert fallback[0]["model"] == harness.FALLBACK_MODEL
 
 
+@pytest.mark.parametrize("model", ["claude-fable-5-2", "claude-opus-5-5"])
+def test_requested_model_stays_put_after_billing_retry(tmp_path, monkeypatch, model):
+    """A billing failure on one auth lane cannot silently swap an explicitly requested model to Sol."""
+    monkeypatch.setattr(harness, "PRIMARY_MODEL", model)
+    monkeypatch.setattr(harness, "FALLBACK_MODEL", "gpt-6.2-sol")
+    home = tmp_path / "hermes"
+    harness.write_home_config(home)
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    with harness.StubProvider() as primary:
+        child, _fallback = _build_pinned_child(primary, failures=1, monkeypatch=monkeypatch)
+        monkeypatch.setattr("agent.proxy_request_class._enabled_for_route", lambda *_args: True)
+        try:
+            child._disable_streaming = True
+            result = child.run_conversation("hello")
+        finally:
+            child.close()
+
+    assert result["completed"] is True
+    assert result["final_response"] == f"OK from {model}"
+    assert [request["model"] for request in primary.requests if request["model"] is not None] == [model, model]
+    assert "rate-limited" not in result["final_response"].lower()
+
+
 def test_non_proxy_billing_is_terminal_without_retry(tmp_path, monkeypatch):
     """The same OpenAI-compatible 429 stays terminal on an unopted-in route."""
     home = tmp_path / "hermes"

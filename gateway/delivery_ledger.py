@@ -372,7 +372,7 @@ def record_crash_left_reply(*, obligation_id: str, session_key: str, platform: s
                             thread_id: Optional[str], content: str, since: float,
                             adapter_profile: Optional[str] = None,
                             resume_turn_id: Optional[str] = None, part: bool = False,
-                            supervisor_checkin: bool = False, boundary: bool = False) -> None:
+                            boundary: bool = False) -> None:
     """Adopt a reply a killed process persisted but never ledgered. Unowned, so this boot's sweep
     claims it, and 'attempting', because a streamed reply may already be on screen: it is
     redelivered once, with the recovered marker. A Hermes-authored turn boundary (``boundary``: an
