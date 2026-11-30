@@ -387,7 +387,11 @@ class TestWakeOnlyTuiSubscriptions:
         tid = _create_subscribed_task()
         _complete(tid, summary="shipped loudly")
         emitted = []
+        session = _session()
         with patch.object(sn, "_emit", lambda *a, **k: emitted.append(a)), \
                 patch.object(sn, "_notif_claim_turn", lambda s: False):
-            sn._notif_poll_kanban_scoped("sid-1", _session())
+            sn._notif_poll_kanban_scoped("sid-1", session)
         assert [e[0] for e in emitted] == ["status.update"]
+        # A stored "notify" TUI subscription (the default under notify+wake) still queues the
+        # agent's turn, so completion is never visible without waking the topic (review of #1469).
+        assert len(session["_kanban_pending"]) == 1 and tid in session["_kanban_pending"][0]
