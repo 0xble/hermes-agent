@@ -100,7 +100,7 @@ def record(reason: str, verb: str, *, home: Optional[Path] = None, by: Optional[
         path.parent.mkdir(parents=True, exist_ok=True)
         # The read-then-write runs under a sidecar lock so a concurrent real reason is never lost
         # (POSIX; Windows writes unlocked).
-        with open(path.with_name(path.name + ".lock"), "a") as lock:
+        with open(path.with_name(path.name + ".lock"), "a", encoding="utf-8") as lock:
             try:
                 import fcntl
                 fcntl.flock(lock, fcntl.LOCK_EX)
