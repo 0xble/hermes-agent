@@ -3799,8 +3799,7 @@ class GatewayRunner(
     def _session_db(self) -> Any:
         """The storage interface handle for the active profile scope, or a pinned override (assigning
         ``runner._session_db`` pins it for every later read — tests install fakes/None this way)."""
-        pinned = getattr(self, "_session_db_pinned", _SESSION_DB_UNPINNED)
-        if pinned is not _SESSION_DB_UNPINNED:
+        if (pinned := getattr(self, "_session_db_pinned", _SESSION_DB_UNPINNED)) is not _SESSION_DB_UNPINNED:
             return pinned
         return self._open_session_db_for_active_scope()
 
@@ -3828,8 +3827,7 @@ class GatewayRunner(
 
         See #98573.
         """
-        owned = getattr(self, "_session_db_owned", [])
-        self.__dict__.setdefault("_session_db_owned", owned)
+        owned = self.__dict__.get("_session_db_owned", [])
 
         def _close(handle) -> None:
             if not any(handle is mine for mine in owned):
