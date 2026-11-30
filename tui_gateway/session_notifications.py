@@ -599,8 +599,8 @@ def _kb_rewind_quiet_claims(quiet: list) -> list:
             try:
                 with contextlib.closing(_kbc.connect(board=slug)) as conn:
                     done[key] = _kbn.rewind_notify_cursor(conn, **sub_ident, claimed_cursor=new, old_cursor=old)
-            except Exception as exc:
-                _notif_log_failure(f"kanban quiet-event rewind failed on {slug}", exc)
+            except Exception:  # health: allow BLE001 -- any rewind failure keeps the event in memory; never lose it or the poller
+                logger.warning("kanban quiet-event rewind failed on %s; keeping it in memory", slug, exc_info=True)
                 done[key] = False
         if not done[key]:
             kept.append(text)
