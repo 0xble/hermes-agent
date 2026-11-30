@@ -12,6 +12,8 @@ unsubscribe) and ``_format_kanban_event_text``.
 """
 
 from types import SimpleNamespace
+
+import pytest
 from unittest.mock import patch
 
 from hermes_cli import kanban_db as kb
@@ -394,4 +396,33 @@ class TestWakeOnlyTuiSubscriptions:
         assert [e[0] for e in emitted] == ["status.update"]
         # A stored "notify" TUI subscription (the default under notify+wake) still queues the
         # agent's turn, so completion is never visible without waking the topic (review of #1469).
+        assert len(session["_kanban_pending"]) == 1 and tid in session["_kanban_pending"][0]
+
+    def test_quiet_wake_text_carries_the_wake_guidance(self):
+        """The woken TUI agent gets the gateway wake's guidance, so it doesn't repeat the update (review of #1469)."""
+        tid = self._wake_sub_task()
+        _complete(tid, summary="shipped quietly")
+        [text] = _collect_kanban_notifications(_session())
+        assert "NO_REPLY" in text and "repairing or rerunning" in text
+
+    @pytest.mark.parametrize("outcome", [False, RuntimeError("session closing")])
+    def test_a_refused_or_failed_quiet_turn_is_kept_for_the_next_poll(self, outcome):
+        """A wake-only event has no status-line fallback, so a refused or failed submit keeps it
+        queued instead of dropping it (review of #1469)."""
+        import threading
+        from tui_gateway import server as sn
+        tid = self._wake_sub_task()
+        _complete(tid, summary="shipped quietly")
+        session = {**_session(), "history_lock": threading.Lock()}
+
+        def submit(*args, **kwargs):
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
+
+        with patch.object(sn, "_emit", lambda *a, **k: None), \
+                patch.object(sn, "_notif_claim_turn", lambda s: True), \
+                patch.object(sn, "_notif_submit", submit):
+            sn._notif_poll_kanban_scoped("sid-1", session)
+        # Deliberate break: drop the requeue and the pending list is empty.
         assert len(session["_kanban_pending"]) == 1 and tid in session["_kanban_pending"][0]

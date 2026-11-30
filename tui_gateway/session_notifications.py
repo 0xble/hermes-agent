@@ -607,7 +607,11 @@ def _kb_poll_board(_kb, slug: str, session_key: str, stray: tuple = (), unreclai
                 text = _format_kanban_event_text(sub, task, ev, slug)
                 if text:
                     text = DiagnosticText(text) if diagnostic_event(ev) else text
-                    texts.append(_QuietKanbanText(text) if quiet else text)
+                    if quiet:
+                        # The woken agent needs the same guidance the gateway notifier's wake carries.
+                        from agent.i18n import t
+                        text = _QuietKanbanText(f"{text}\n\n{t('gateway.kanban.wake.guidance')}")
+                    texts.append(text)
             # Unsubscribe only on archive: ``done`` is reversible in review/controller flows, so keeping the sub lets a
             # later reopen notify the same session. The claimed cursor prevents replay.
             if task and getattr(task, "status", "") == "archived":
@@ -678,10 +682,16 @@ def _notif_poll_kanban_scoped(sid: str, session: dict) -> None:
         diagnostic = split and isinstance(pending[0], DiagnosticText)
         batch = [text for text in pending if not split or isinstance(text, DiagnosticText) == diagnostic]
         session["_kanban_pending"] = [text for text in pending if split and isinstance(text, DiagnosticText) != diagnostic]
+    accepted = False
     with contextlib.suppress(Exception):
-        _notif_submit(f"__notif__{int(time.time() * 1000)}", sid, session, "\n".join(batch),
-                      "kanban notification dispatch failed",
-                      **({"display_metadata": {"notification_category": "diagnostic"}} if diagnostic else {}))
+        accepted = _notif_submit(f"__notif__{int(time.time() * 1000)}", sid, session, "\n".join(batch),
+                                 "kanban notification dispatch failed",
+                                 **({"display_metadata": {"notification_category": "diagnostic"}} if diagnostic else {}))
+    quiet = [text for text in batch if isinstance(text, _QuietKanbanText)]
+    if not accepted and quiet:
+        # A wake-only event has no status line to fall back on: keep it for the next poll rather than lose it.
+        with session["history_lock"]:
+            session["_kanban_pending"] = quiet + (session.get("_kanban_pending") or [])
 
 
 def _notif_defer_event(evt, claim, put=None):
