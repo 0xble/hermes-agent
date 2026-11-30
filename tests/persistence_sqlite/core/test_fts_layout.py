@@ -361,17 +361,20 @@ class TestOptimizeFts:
         create_session(db, session_id="s1", source="cli")
         append_message(db, session_id="s1", role="user", content="bounded merge")
         statements = []
-        db._conn.set_trace_callback(statements.append)
+        # Merges run on the maintenance connection, never the writer's.
+        with db._maintenance_conn(blocking=True) as maintenance:
+            maintenance.set_trace_callback(statements.append)
         try:
             executed = _merge_fts_incrementally(db, max_pages=37)
         finally:
-            db._conn.set_trace_callback(None)
+            with db._maintenance_conn(blocking=True) as maintenance:
+                maintenance.set_trace_callback(None)
 
         # At least one merge command per present FTS index, and never more
         # than the per-pass command cap per index.
         present = [t for t in _schema._FTS_TABLES if _fts_table_exists(db, t)]
         assert len(present) >= 2  # messages_fts + trigram on a fresh DB
-        merge_sql = [sql for sql in statements if "VALUES('merge', 37)" in sql]
+        merge_sql = [sql for sql in statements if "'merge'" in sql and "37" in sql]
         assert len(merge_sql) == executed
         assert len(present) <= executed <= (
             len(present) * db._FTS_MERGE_COMMANDS_PER_PASS

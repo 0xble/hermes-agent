@@ -169,10 +169,7 @@ async def automation(connection, ref, params):
         with _profile_runtime_scope(home), _session_workspace(runner, live.source):
             from gateway.session_context import scoped_current_session_id
             with scoped_current_session_id(target):
-                before = meta.get(f"goal:{target}") if kind == "goal" else None
-                result = invoke(runner, kind, target, call, args, kwargs)
-                changed = kind == "goal" and meta.get(f"goal:{target}") != before
-                return result, changed
+                return invoke(runner, kind, target, call, args, kwargs)
     rows = lambda: tuple(meta.get(f"{k}:{target}") for k in ("goal", "loop", "heartbeat"))
     # Publish read-side writes if any, but pure barrier checks leave the wait for wake admission.
     before = rows() if call in _READS else None

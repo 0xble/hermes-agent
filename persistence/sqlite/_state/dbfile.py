@@ -151,7 +151,11 @@ def _chmod_pinned_inode(path: Path, mode: int) -> None:
         finally:
             os.close(fd)
     else:
-        os.chmod(path, mode, follow_symlinks=False)
+        try:
+            os.chmod(path, mode, follow_symlinks=False)
+        except FileNotFoundError:
+            # SQLite's last holder can unlink a sidecar after the lstat.
+            return
 
 
 def _pread_db_range(db_path: Path, offset: int, length: int) -> Optional[bytes]:

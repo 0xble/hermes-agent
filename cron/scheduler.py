@@ -2539,12 +2539,17 @@ def run_job(
     # run-local ownership marker can still authorize the one blocked-run alert.
     from cron.jobs import EMPTY_PAYLOAD_ERROR, job_payload_is_empty
 
-    if job_payload_is_empty(job):
-        return _block_and_pause_job(job_id, job_name, EMPTY_PAYLOAD_ERROR)
     from gateway.session_cron import current_execution
     owner_execution = current_execution()
     if owner_execution is not None and owner_execution[2:] != (job['id'], execution_id):
         owner_execution = None
+    if job_payload_is_empty(job):
+        refused = _block_and_pause_job(job_id, job_name, EMPTY_PAYLOAD_ERROR)
+        if owner_execution is not None:
+            # An admitted fire's lent row ends even when no agent was ever going to run.
+            from cron.scheduler_session_cleanup import _end_suppressed_cron_session
+            _end_suppressed_cron_session(owner_execution[0].persistence, job, job_id, job_name, owner_execution[1])
+        return refused
     if owner_execution is None:
         from cron.scheduler_authority import run_canonical_job
         return run_canonical_job(job, extra_prompt=extra_prompt, cancel_event=cancel_event,
@@ -2562,17 +2567,24 @@ def run_job(
     _worker_state: dict = {}
     logger.info("Running job '%s' (ID: %s)", job_name, job_id)
 
-    scope = _CronRunScope(job, job_id, execution_id)
+    # Preparation exceptions (scope, gates, agent import) propagate to the owner, the upstream contract,
+    # instead of becoming a result: the finally still ends the admission's row.
+    _preparing = True
     _dependency_started = time.monotonic()
+    scope = None
     try:
+        scope = _CronRunScope(job, job_id, execution_id)
         scope.enter()
         # Gate scripts and monitors can acknowledge work. Acquire first so a store outage
         # cannot consume their state, with every early return covered by this finally.
+        _preparing = False
         _session_db = _open_cron_session_db(job)
+        _preparing = True
         early, prompt, script_error = _prepare_job_prompt(job, job_id, job_name, extra_prompt, cancel_event)
         if early is not None:
             return _merge_script_failure(early, script_error, job=job)
         from run_agent import AIAgent
+        _preparing = False
 
         logger.info("Prompt: %s", prompt[:100])
         if scope.workdir:
@@ -2589,10 +2601,10 @@ def run_job(
 
         # A detached child's store is the owner's client (``RuntimeSessionStore``): it takes the agent's
         # calls itself and is no storage interface handle, so only an owner-side handle is the persistence.
-        from persistence_assembly import Persistence
+        from agent.runtime_session_store import RuntimeSessionStore
         agent = _construct_cron_agent(AIAgent, job, _cfg, setup, workdir=scope.workdir, session_id=_cron_session_id,
                                       session_db=_session_db,
-                                      persistence=_session_db if isinstance(_session_db, Persistence) else None)
+                                      persistence=None if isinstance(_session_db, RuntimeSessionStore) else _session_db)
         _audit = _FireAudit(job, job_id, model)
 
         result = _run_agent_with_watchdog(
@@ -2623,6 +2635,8 @@ def run_job(
         return outcome
 
     except (Exception, ConfigBackendUnavailable) as e:  # the plane being down fails THIS fire only
+        if _preparing:
+            raise
         if isinstance(e, CronSessionStoreUnavailable):
             job["_session_store_unavailable"] = True
         from cron.dependency_timeout import annotate_job_failure
@@ -4642,6 +4656,7 @@ def _maybe_reap_dead_owners() -> None:
         return
     _last_dead_owner_reap_at[_reap_key] = _reap_now
     try:
+        from cron.executions import recover_interrupted_executions
         _reclaimed = recover_interrupted_executions()
         if _reclaimed:
             logger.warning(

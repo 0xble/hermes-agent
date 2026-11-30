@@ -36,9 +36,9 @@ def reconcile_calls(monkeypatch):
     calls = []
     real = hermes_state_schema.reconcile_state_schema
 
-    def counting(conn):
+    def counting(conn, home):
         calls.append(1)
-        return real(conn)
+        return real(conn, home)
 
     monkeypatch.setattr(hermes_state_schema, "reconcile_state_schema", counting)
     return calls
@@ -178,8 +178,8 @@ def test_replacement_during_reconcile_is_not_marked_ready(home, same_version_rep
     ad._SCHEMA_READY.clear()
     real_reconcile = hermes_state_schema.reconcile_state_schema
 
-    def replacing_reconcile(conn):
-        real_reconcile(conn)
+    def replacing_reconcile(conn, home):
+        real_reconcile(conn, home)
         os.replace(same_version_replacement, home / "state.db")
 
     with monkeypatch.context() as patch:

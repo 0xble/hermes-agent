@@ -21,12 +21,11 @@ def admitted(tmp_path, monkeypatch):
     monkeypatch.setattr(sched, "_resolve_cron_enabled_toolsets", lambda *a: None)
     from hermes_cli import runtime_provider
     monkeypatch.setattr(runtime_provider, "resolve_runtime_provider", lambda **kw: _RUNTIME)
-    from unittest.mock import Mock
-    import persistence_assembly
-    acquire_spy = Mock(wraps=persistence_assembly.open_persistence)
-    monkeypatch.setattr(persistence_assembly, "open_persistence", acquire_spy)
+    # The fork acquires the run's own handle before any gate (a store outage must not consume script
+    # state). Its handle shares the lent owner's session repository and is the only thing released.
+    handle = MagicMock(sessions=db.sessions)
+    monkeypatch.setattr(sched, "_open_cron_session_db", lambda job: handle)
     yield db, job
-    acquire_spy.assert_not_called()
     db.close.assert_not_called()
 
 
@@ -38,7 +37,7 @@ def test_pre_lifecycle_exceptions_end_owner_once(admitted, monkeypatch, stage):
     def fail(*a, **kw):
         raise error
 
-    monkeypatch.setattr(sched, "_prepare_job_prompt", fail if stage == "gate" else lambda *a: (None, "hello"))
+    monkeypatch.setattr(sched, "_prepare_job_prompt", fail if stage == "gate" else lambda *a: (None, "hello", None))
     if stage == "scope":
         monkeypatch.setattr(sched, "_CronRunScope", fail)
     if stage == "import":
@@ -76,7 +75,7 @@ def test_suppression_ends_before_cosmetics_and_bounds_stalls(admitted, monkeypat
     for name in ("end", "set_title", "update_cwd"):
         getattr(db.sessions, name).side_effect = call(name)
     result = (True, "gate", sched.SILENT_MARKER, None)
-    monkeypatch.setattr(sched, "_prepare_job_prompt", lambda *a: (result, None))
+    monkeypatch.setattr(sched, "_prepare_job_prompt", lambda *a: (result, None, None))
     try:
         with _owner_execution(db, job):
             start = time.monotonic()
@@ -96,7 +95,7 @@ def test_suppression_ends_before_cosmetics_and_bounds_stalls(admitted, monkeypat
 @pytest.mark.parametrize("stage", ["blocked", "provider", "store"])
 def test_setup_failure_ends_only_lent_owner(admitted, monkeypatch, stage):
     db, job = admitted
-    monkeypatch.setattr(sched, "_prepare_job_prompt", lambda *a: (None, "hello"))
+    monkeypatch.setattr(sched, "_prepare_job_prompt", lambda *a: (None, "hello", None))
     if stage == "blocked":
         monkeypatch.setattr(sched, "_resolve_cron_agent_setup", lambda *a: sched._CronAgentSetup(blocked=(False, "blocked", "", "blocked")))
     elif stage == "provider":
@@ -115,7 +114,7 @@ def test_live_worker_defers_end_until_stopped(admitted, monkeypatch):
     db, job = admitted
     future = Future()
     agent = MagicMock()
-    monkeypatch.setattr(sched, "_prepare_job_prompt", lambda *a: (None, "hello"))
+    monkeypatch.setattr(sched, "_prepare_job_prompt", lambda *a: (None, "hello", None))
     monkeypatch.setattr(sched, "_open_cron_session_db", lambda job: db)
     monkeypatch.setattr(sched, "_construct_cron_agent", lambda *a, **kw: agent)
 

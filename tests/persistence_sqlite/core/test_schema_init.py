@@ -57,7 +57,7 @@ class TestSchemaInit:
         assert binding.user_id == "208214988"
         assert binding.session_key == "telegram:dm:208214988:thread:17585"
         assert binding.session_id == "topic-session"
-        assert db.get_meta("telegram_dm_topic_schema_version") == "3"
+        assert db.get_meta("telegram_dm_topic_schema_version") == "4"
 
     def test_schema_sql_is_source_of_truth(self, db):
         """Every column in SCHEMA_SQL exists in the live database.
@@ -131,12 +131,8 @@ class TestAsyncDelegationsSchemaAgreement:
 
         from persistence.sqlite._schema_ddl import SCHEMA_SQL
 
-        legacy_sql = SCHEMA_SQL.replace(
-            "    origin_session_id TEXT NOT NULL DEFAULT ''\n", ""
-        ).replace(
-            "    delivery_claimed_at REAL,\n",
-            "    delivery_claimed_at REAL\n",
-        )
+        legacy_sql = SCHEMA_SQL.replace("    origin_session_id TEXT NOT NULL DEFAULT '',\n", "")
+        assert legacy_sql != SCHEMA_SQL
         conn = sqlite3.connect(db_path)
         try:
             conn.executescript(legacy_sql)
@@ -244,6 +240,8 @@ class TestReconcileColumnsErrorHandling:
         seed.close()
         conn = sqlite3.connect(str(db_path))
         try:
+            # A lagging store predates the projection trigger that names the column.
+            conn.execute("DROP TRIGGER IF EXISTS sessions_projection_update")
             conn.execute("ALTER TABLE sessions DROP COLUMN last_read_at")
             conn.commit()
         finally:

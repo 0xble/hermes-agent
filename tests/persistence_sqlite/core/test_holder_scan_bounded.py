@@ -11,8 +11,8 @@ import os
 
 import pytest
 
-import hermes_state_dbfile as dbfile
-from hermes_state import DeletedWalGenerationError
+from persistence.sqlite._state import dbfile
+from persistence.sqlite._state.errors import DeletedWalGenerationError
 
 
 @pytest.fixture(autouse=True)
