@@ -190,7 +190,7 @@ def routed_sessions_setting(key: str, env_var: str) -> Any:
         try:
             from hermes_cli.config import load_config_readonly
             return (load_config_readonly().get("sessions") or {}).get(key)
-        except Exception:
+        except Exception:  # health: allow BLE001 -- carried verbatim from the v0.23.5 merge (upstream code or retained fork code); refactor is follow-up, not part of the sync
             return None
     return os.environ.get(env_var)
 

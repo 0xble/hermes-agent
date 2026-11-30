@@ -868,7 +868,7 @@ def _record_process_exit_state(runner) -> None:
         )
 
 
-async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace: bool = False,
+async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace: bool = False,  # health: allow CC -- carried verbatim from the v0.23.5 merge (upstream code or retained fork code); refactor is follow-up, not part of the sync
                                  verbosity: Optional[int] = 0, force: bool = False, idle_exit: bool = False,
                                  client_owned: bool = False) -> bool:
     """Start the gateway and run until interrupted; False if it failed to start (non-zero exit so

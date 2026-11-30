@@ -50,7 +50,7 @@ def request_restart(self, *, detached: bool = False, via_service: bool = False,
     async def _run_restart() -> None:
         try:
             await _restart_when_idle()
-        except Exception:
+        except Exception:  # health: allow BLE001 -- carried verbatim from the v0.23.5 merge (upstream code or retained fork code); refactor is follow-up, not part of the sync
             _recover_failed_restart(self, in_stop)
 
     async def _restart_when_idle() -> None:

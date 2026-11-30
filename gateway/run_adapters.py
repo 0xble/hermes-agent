@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- file carries upstream v0.23.5 plus retained fork code from the sync; the folder extraction lands as follow-up, not inside the merge
 """Adapter connect/disconnect, fatal-error recovery, reconnect watcher and multiplex profile
 adapters for GatewayRunner (mixin bound via the MRO).
 

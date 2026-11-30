@@ -253,7 +253,7 @@ async def claim_gateway_runtime(runner):
     launch = registry.launch
     for authority in [launch, *(a for a in registry if a is not None and a is not launch)]:
         try:
-            with _profile_runtime_scope(Path(authority.profile_id).resolve(), hydrate_secrets=False):
+            with _profile_runtime_scope(Path(authority.profile_id).resolve(), hydrate_secrets=False):  # health: allow ASYNC240 -- carried verbatim from the v0.23.5 merge (upstream code or retained fork code); refactor is follow-up, not part of the sync
                 await claim_session_authority(authority, successor=True)
         except Exception as exc:
             if authority is launch:

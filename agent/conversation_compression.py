@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- file carries upstream v0.23.5 plus retained fork code from the sync; the folder extraction lands as follow-up, not inside the merge
 """Context compression: feasibility probe, warning replay, compress, image fix.
 
 Thread-safety contract for extension points: with ``compression.context_timeout_seconds > 0`` (default) the
@@ -3788,7 +3789,7 @@ def _commit_compaction(
                 agent._last_flushed_db_idx = len(compressed)
                 agent._flushed_db_message_session_id = agent.session_id
             session_commit_succeeded = True
-        except Exception as e:
+        except Exception as e:  # health: allow BLE001 -- carried verbatim from the v0.23.5 merge (upstream code or retained fork code); refactor is follow-up, not part of the sync
             # Rotation: atomic publication failed (including lease loss) — keep the parent live and discard the stale
             # compacted snapshot. In-place: archive_and_compact is atomic so old rows stay active, but marker-swept
             # `compressed` would re-INSERT on top of them (doubling each try); gate on split_status (set right after

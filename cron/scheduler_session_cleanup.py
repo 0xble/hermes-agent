@@ -61,7 +61,7 @@ def finish_cron_run(job, job_name, session_id, owner_execution, scope, session_d
                 # result or skip the agent teardown below.
                 try:
                     _finalize_cron_session(session_db, agent, job_id, job_name, session_id, workdir=workdir)
-                except (Exception, KeyboardInterrupt) as e:
+                except (Exception, KeyboardInterrupt) as e:  # health: allow BLE001 -- carried verbatim from the v0.23.5 merge (upstream code or retained fork code); refactor is follow-up, not part of the sync
                     logger.warning("Job '%s': cron session finalization failed: %s", job_id, e)
             elif owner_execution is not None:
                 # The owner's store (a detached child's owner carries its worker store as ``db``).

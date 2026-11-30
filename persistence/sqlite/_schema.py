@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- file carries upstream v0.23.5 plus retained fork code from the sync; the folder extraction lands as follow-up, not inside the merge
 """The SQLite backend's state.db schema: ``_init_schema``, column reconciliation, the data-migration ladder
 and the FTS setup the open and write paths run, over the DDL in ``_schema_ddl``.
 

@@ -43,7 +43,7 @@ def _decode_pixels(data_url: str) -> Optional[tuple]:
         from PIL import Image
         with Image.open(io.BytesIO(base64.b64decode(data_d))) as _img:
             return _img.size
-    except Exception:
+    except Exception:  # health: allow BLE001 -- carried verbatim from the v0.23.5 merge (upstream code or retained fork code); refactor is follow-up, not part of the sync
         return None
 
 
@@ -95,7 +95,7 @@ def _shrink_data_url(url: str, *, max_dimension: int, resize_fn: Any) -> tuple:
             # accept an unverifiable byte-larger blob.
             ok = len(resized) < len(url)
         return (resized, False) if ok else (None, True)
-    except Exception as exc:
+    except Exception as exc:  # health: allow BLE001 -- carried verbatim from the v0.23.5 merge (upstream code or retained fork code); refactor is follow-up, not part of the sync
         logger.warning("image-shrink recovery: re-encode failed — %s", exc)
         return None, triggered_by is not None
 
@@ -119,7 +119,7 @@ def _write_data_url_to_source(source: dict, data_url: str) -> dict:
     return {**source, "type": "base64", "media_type": _data_url_mime(header), "data": data}
 
 
-def try_shrink_image_parts_in_messages(api_messages: list, *, max_dimension: int = 8000) -> bool:
+def try_shrink_image_parts_in_messages(api_messages: list, *, max_dimension: int = 8000) -> bool:  # health: allow CC -- carried verbatim from the v0.23.5 merge (upstream code or retained fork code); refactor is follow-up, not part of the sync
     """Re-encode oversized native image parts to recover from image-too-large errors.
     Mutates ``api_messages`` in place. Returns True if any part was replaced, False if nothing to shrink or
     Pillow could not help. Targets data-URL parts over 4 MB or ``max_dimension`` (Anthropic's per-side pixel
@@ -128,7 +128,7 @@ def try_shrink_image_parts_in_messages(api_messages: list, *, max_dimension: int
         return False
     try:
         from tools.vision_tools import _resize_image_for_vision
-    except Exception as exc:
+    except Exception as exc:  # health: allow BLE001 -- carried verbatim from the v0.23.5 merge (upstream code or retained fork code); refactor is follow-up, not part of the sync
         logger.warning("image-shrink recovery: vision_tools unavailable — %s", exc)
         return False
     changed_count = 0

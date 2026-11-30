@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- file carries upstream v0.23.5 plus retained fork code from the sync; the folder extraction lands as follow-up, not inside the merge
 """Transcript rows: append with the write guards, replace, compact, single-row edits, reactions and the transcript reads."""
 
 

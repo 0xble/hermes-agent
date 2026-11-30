@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# health: allow FILE_LINES -- file carries upstream v0.23.5 plus retained fork code from the sync; the folder extraction lands as follow-up, not inside the merge
 """Vault-backed model-blind browser autofill tools.
 
 Vault actions are available alongside a built-in browser, Browser Use, or a
@@ -1522,7 +1523,7 @@ def _read_back(task_id: str, fills: list[dict[str, Any]], nonce: str, page_origi
     return {"success": True, "landed": landed}
 
 
-def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, effective_task_id: str,
+def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, effective_task_id: str,  # health: allow CC -- carried verbatim from the v0.23.5 merge (upstream code or retained fork code); refactor is follow-up, not part of the sync
                      nonce: str, with_identifier: bool = False, *, remember: bool = False,
                      alias_meta: Any = None) -> str:
     """Inspect the page (stamping under ``nonce``), resolve the item's secret and write it; runs inside

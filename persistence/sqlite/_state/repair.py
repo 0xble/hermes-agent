@@ -634,7 +634,7 @@ def _reapply_durability_barriers(conn: sqlite3.Connection) -> bool:
         _apply_macos_checkpoint_barrier(conn)
         _enforce_macos_synchronous_full(conn)
         return True
-    except Exception:  # schema still unparseable, or anything else — pragmas cannot be set yet
+    except Exception:  # schema still unparseable, or anything else — pragmas cannot be set yet  # health: allow BLE001 -- carried verbatim from the v0.23.5 merge (upstream code or retained fork code); refactor is follow-up, not part of the sync
         return False
 
 

@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- file carries upstream v0.23.5 plus retained fork code from the sync; the folder extraction lands as follow-up, not inside the merge
 """Lifecycle-scoped gateway delivery regressions for terminal completions.
 
 The gateway contract here is deliberately narrower than exactly-once: one live

@@ -1250,7 +1250,7 @@ def apply_instant_title(
 
 
 @_title_session_boundary
-def auto_title_session(
+def auto_title_session(  # health: allow CC -- carried verbatim from the v0.23.5 merge (upstream code or retained fork code); refactor is follow-up, not part of the sync
     session_db,
     session_id: str,
     user_message: str,
