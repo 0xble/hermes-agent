@@ -1245,6 +1245,19 @@ def _resolve_notify_target() -> Optional[dict[str, Any]]:
         delivery_metadata=delivery_metadata or None)
 
 
+def _auto_subscribe_delivery_mode() -> str:
+    """``kanban.auto_subscribe_delivery_mode`` for a card an agent creates from a gateway session:
+    ``notify+wake`` (default: post the status line and wake the topic), ``wake`` (wake the topic
+    only, so it decides what the user sees) or ``notify``. An unknown value keeps the default."""
+    from hermes_cli import kanban_db_notify as _kbn
+    try:
+        mode = cfg_get(load_config(), "kanban", "auto_subscribe_delivery_mode", default="notify+wake")
+    except Exception:  # health: allow BLE001 -- an unreadable config must not cost the subscription
+        logger.warning("kanban: cannot read auto_subscribe_delivery_mode; using notify+wake", exc_info=True)
+        mode = "notify+wake"
+    return mode if mode in _kbn._NOTIFY_DELIVERY_MODES else "notify+wake"
+
+
 def _maybe_auto_subscribe(conn: Any, task_id: str) -> bool:
     """Subscribe the calling session to completion/block events; True iff a row was
     written (surfaced as ``subscribed`` so an orchestrator can fall back to explicit
@@ -1267,6 +1280,14 @@ def _maybe_auto_subscribe(conn: Any, task_id: str) -> bool:
                and (sub["thread_id"] or "") == (target["thread_id"] or "")
                for sub in _kbn.list_notify_subs(conn, task_id)):
             return True
+        mode = _auto_subscribe_delivery_mode()
+        # api_server has no passive delivery (its send() always fails): a passive-only "notify"
+        # subscription there could never deliver, so it keeps its own wake mode.
+        if mode == "notify" and (target.get("platform") or "").lower() == "api_server":
+            mode = target.get("delivery_mode") or "notify+wake"
+        # TUI targets default to None (the poller's notify-plus-turn); a configured wake still applies.
+        if target.get("delivery_mode") or mode == "wake":
+            target = {**target, "delivery_mode": mode}
         _kbn.add_notify_sub(conn, task_id=task_id, **target)
         return True
     except Exception as _exc:

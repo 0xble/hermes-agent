@@ -654,6 +654,9 @@ class _KanbanNotification:
         if self.wake_review_detail:
             synth += "\n" + t("gateway.kanban.wake.review_detail", reason=self.wake_review_detail)
         synth += "\n\n" + t("gateway.kanban.wake.guidance")
+        if (sub.get("delivery_mode") or "") == "wake":
+            # Wake-only: the user saw no status line, so the agent decides what they see.
+            synth += " " + t("gateway.kanban.wake.quiet_guidance")
         if self.wake_handoff:
             synth += "\n\n" + t("gateway.kanban.wake.handoff", summary=self.wake_handoff)
         self.synth = synth

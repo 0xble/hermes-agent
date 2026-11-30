@@ -11,6 +11,8 @@ import asyncio
 from dataclasses import replace
 from unittest.mock import AsyncMock, MagicMock
 
+import pytest
+
 from gateway.config import Platform, PlatformConfig
 from gateway.kanban_watchers_notifier import _wake_scope_id
 from gateway.run import GatewayRunner
@@ -225,3 +227,21 @@ def test_slack_adapter_reports_no_scope_for_ambiguous_channels():
     adapter._remember_channel_team("D_SHARED", "T_TWO")
 
     assert adapter.scope_id_for_chat("D_SHARED") is None
+
+
+@pytest.mark.parametrize(("mode", "quiet"), [("wake", True), ("notify+wake", False)])
+def test_only_a_wake_only_subscription_carries_the_quiet_guidance(mode, quiet):
+    """A notify+wake topic saw the status line, so "the user does not see this update" is false
+    there; only a wake-only subscription's synth tells the agent to stay quiet (review of #1469)."""
+    from types import SimpleNamespace
+    from agent.i18n import t
+    from gateway.kanban_watchers_notifier import _KanbanNotification
+    n = _KanbanNotification.__new__(_KanbanNotification)
+    n.task = SimpleNamespace(assignee="worker", session_id="s")
+    n.sub = {"task_id": "t_1", "chat_id": "42", "delivery_mode": mode}
+    n.d = {"events": [SimpleNamespace(kind="completed", payload={})]}
+    n.wake_agent, n.is_push_adapter, n.title, n.board_slug = True, False, "card", "default"
+    n.wake_review_detail = n.wake_handoff = None
+    n.build_wake_text()
+    assert t("gateway.kanban.wake.guidance") in n.synth
+    assert (t("gateway.kanban.wake.quiet_guidance") in n.synth) is quiet
