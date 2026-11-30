@@ -602,10 +602,13 @@ def _kb_rewind_quiet_claims(quiet: list) -> list:
     return kept
 
 
-def _kb_poll_board(_kb, slug: str, session_key: str, stray: tuple = (), unreclaimed: list | None = None) -> list:
+def _kb_poll_board(_kb, slug: str, session_key: str, stray: tuple = (), unreclaimed: list | None = None, *,
+                   defer_wake: bool = False) -> list:
     """Claim + format this session's unseen events on one board. One poller per live session: the board is not opened
     writable unless it has a subscription owned by this exact session (a failed read-only probe — locked/corrupt DB —
-    falls through so delivery is preserved). A board whose stray-subscription reclaim failed lands in ``unreclaimed``."""
+    falls through so delivery is preserved). A board whose stray-subscription reclaim failed lands in ``unreclaimed``.
+    ``defer_wake``: the session cannot take a turn now, so a wake-only subscription's events stay unclaimed on the
+    board (they show nothing and only wake a turn) until it can."""
     from hermes_cli import kanban_db_connect as _kbc
     from hermes_cli import kanban_db_notify as _kbn
     if stray and not _kb_reclaim_stray_subs(_kbn, slug, session_key, stray) and unreclaimed is not None:
@@ -626,6 +629,9 @@ def _kb_poll_board(_kb, slug: str, session_key: str, stray: tuple = (), unreclai
         for sub in subs:
             if (sub.get("platform") or "").lower() != "tui" or sub.get("chat_id") != session_key:
                 continue
+            quiet = (sub.get("delivery_mode") or "") == "wake"
+            if quiet and defer_wake:
+                continue
             sub_ident = dict(task_id=sub["task_id"], platform=sub["platform"], chat_id=sub["chat_id"],
                              thread_id=sub.get("thread_id") or "")
             _old, _new, events = _kbn.claim_unseen_events_for_sub(conn, kinds=_KANBAN_NOTIFY_KINDS, **sub_ident)
@@ -634,7 +640,6 @@ def _kb_poll_board(_kb, slug: str, session_key: str, stray: tuple = (), unreclai
             task = _kb.get_task(conn, sub["task_id"])
             from gateway.kanban_watchers_notifier import diagnostic_event
             from gateway.warning_notifications import DiagnosticText
-            quiet = (sub.get("delivery_mode") or "") == "wake"
             for ev in events:
                 text = _format_kanban_event_text(sub, task, ev, slug)
                 if text:
@@ -654,7 +659,7 @@ def _kb_poll_board(_kb, slug: str, session_key: str, stray: tuple = (), unreclai
     return texts
 
 
-def _collect_kanban_notifications(session: dict) -> list:
+def _collect_kanban_notifications(session: dict, *, defer_wake: bool = False) -> list:
     """Claim unseen terminal kanban events for this session's ``platform="tui"`` subscriptions (``kanban_create``
     auto-subscribes with ``chat_id=HERMES_SESSION_KEY``; no "tui" messaging adapter exists, so this poller is the
     delivery path). Same atomic cursor-claim as the gateway notifier: exactly-once even if a gateway polls the same DB.
@@ -680,7 +685,8 @@ def _collect_kanban_notifications(session: dict) -> list:
     for slug, resolved in (_kb_board_key(_kb, board_meta) for board_meta in boards):
         unique.setdefault(resolved, slug)
     stray, unreclaimed = _kb_stray_delegate_keys(session, session_key), []
-    texts = [t for slug in unique.values() for t in _kb_poll_board(_kb, slug, session_key, stray, unreclaimed)]
+    texts = [t for slug in unique.values()
+             for t in _kb_poll_board(_kb, slug, session_key, stray, unreclaimed, defer_wake=defer_wake)]
     if stray and not unreclaimed:
         session["_kanban_stray_keys"] = ()  # every board is clean; stop probing
     return texts
@@ -694,8 +700,11 @@ def _notif_poll_kanban(sid: str, session: dict) -> None:
 def _notif_poll_kanban_scoped(sid: str, session: dict) -> None:
     """One kanban poll: emit new texts, buffer them, and run the buffered batch as a turn if idle. Events are
     cursor-claimed (never re-queued), so they wait in the buffer instead of dropping the agent turn."""
+    # A wake-only event shows nothing and only wakes a turn: while the session cannot take one, it stays
+    # unclaimed on the board, where a session that closes meanwhile cannot lose it.
+    defer_wake = bool(session.get("running") or session.get("_turn_cancel_requested"))
     try:
-        texts = _collect_kanban_notifications(session)
+        texts = _collect_kanban_notifications(session, defer_wake=defer_wake)
     except Exception as exc:
         _notif_log_failure("kanban notification poll failed", exc)
         texts = []
@@ -707,7 +716,16 @@ def _notif_poll_kanban_scoped(sid: str, session: dict) -> None:
                             platform="tui", diagnostic=isinstance(text, DiagnosticText))
     if texts:
         session.setdefault("_kanban_pending", []).extend(texts)
-    if not session.get("_kanban_pending") or not _notif_claim_turn(session):
+    if not session.get("_kanban_pending"):
+        return
+    if not _notif_claim_turn(session):
+        # Became busy since the claim: hand its wake-only events back to the board rather than hold them here.
+        if any(isinstance(text, _QuietKanbanText) and text.claim is not None for text in session["_kanban_pending"]):
+            with session["history_lock"]:
+                pending = session.get("_kanban_pending") or []
+                quiet = [text for text in pending if isinstance(text, _QuietKanbanText) and text.claim is not None]
+                session["_kanban_pending"] = [text for text in pending if text not in quiet]
+            _kb_release_quiet(sid, session, quiet)
         return
     with session["history_lock"]:
         pending = session.get("_kanban_pending") or []
@@ -723,18 +741,30 @@ def _notif_poll_kanban_scoped(sid: str, session: dict) -> None:
                                  "kanban notification dispatch failed", **({"quiet_wake": True} if quiet else {}),
                                  **({"display_metadata": {"notification_category": "diagnostic"}} if diagnostic else {}))
     if not accepted and quiet:
-        # A wake-only event has no status line to fall back on. Rewind its board cursor so it is
-        # claimed again even if this session closes. One whose rewind did not land would live only
-        # in this session's memory: show its status line now, so closing cannot lose it unseen.
-        kept = _kb_rewind_quiet_claims(quiet)
-        for text in kept:
-            from gateway.warning_notifications import render_notification
-            line = text.plain or str(text)
-            render_notification(lambda line=line: _emit("status.update", sid, {"kind": "process", "text": line}),
-                                platform="tui")
-        if kept:
+        shown = [text for text in quiet if text.claim is None]  # already shown: they wait here like any event
+        if shown:
             with session["history_lock"]:
-                session["_kanban_pending"] = kept + (session.get("_kanban_pending") or [])
+                session["_kanban_pending"] = shown + (session.get("_kanban_pending") or [])
+        _kb_release_quiet(sid, session, [text for text in quiet if text.claim is not None])
+
+
+def _kb_release_quiet(sid: str, session: dict, quiet: list) -> None:
+    """Hand claimed wake-only events this session cannot run now back to the board (rewind their
+    cursor), so they are claimed again even if this session closes. One whose rewind did not land
+    would live only in this session's memory: show its status line now, so closing cannot lose it
+    unseen, and keep it queued here as an ordinary (already shown) event."""
+    if not quiet:
+        return
+    kept = _kb_rewind_quiet_claims(quiet)
+    from gateway.warning_notifications import render_notification
+    for text in kept:
+        line = text.plain or str(text)
+        render_notification(lambda line=line: _emit("status.update", sid, {"kind": "process", "text": line}),
+                            platform="tui")
+        text.claim = None  # shown: never rewound or shown again
+    if kept:
+        with session["history_lock"]:
+            session["_kanban_pending"] = kept + (session.get("_kanban_pending") or [])
 
 
 def _notif_defer_event(evt, claim, put=None):

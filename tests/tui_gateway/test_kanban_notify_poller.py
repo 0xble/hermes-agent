@@ -372,17 +372,36 @@ class TestWakeOnlyTuiSubscriptions:
         [text] = _collect_kanban_notifications(_session())
         assert isinstance(text, _QuietKanbanText) and tid in text
 
-    def test_a_quiet_event_queues_the_turn_without_a_status_line(self):
+    def test_a_quiet_event_shows_no_status_line_and_returns_to_the_board_when_no_turn_can_start(self):
+        import threading
         from tui_gateway import server as sn  # split modules run with server's globals
         tid = self._wake_sub_task()
         _complete(tid, summary="shipped quietly")
-        session = _session()
+        session = {**_session(), "history_lock": threading.Lock()}
         emitted = []
         with patch.object(sn, "_emit", lambda *a, **k: emitted.append(a)), \
                 patch.object(sn, "_notif_claim_turn", lambda s: False):
             sn._notif_poll_kanban_scoped("sid-1", session)
         assert emitted == []  # deliberate break: drop the quiet skip and a status.update appears
-        assert len(session["_kanban_pending"]) == 1 and tid in session["_kanban_pending"][0]
+        # It became busy after the claim: the event goes back to the board, not into session memory.
+        assert not session.get("_kanban_pending")
+        [again] = _collect_kanban_notifications(_session())
+        assert tid in again
+
+    def test_a_busy_session_leaves_wake_events_on_the_board_and_a_closed_one_loses_nothing(self):
+        """Review of #1469: a wake-only event claimed while the session was busy waited only in its
+        memory, so a session that closed before going idle lost it. Busy now leaves it unclaimed."""
+        import threading
+        from tui_gateway import server as sn
+        tid = self._wake_sub_task()
+        _complete(tid, summary="shipped quietly")
+        busy = {**_session(), "history_lock": threading.Lock(), "running": True}
+        with patch.object(sn, "_emit", lambda *a, **k: None):
+            sn._notif_poll_kanban_scoped("sid-1", busy)
+        assert not busy.get("_kanban_pending")  # deliberate break: claim while busy and it waits in memory
+        # The busy session closes; its resumed topic (same key) claims the event.
+        [again] = _collect_kanban_notifications(_session())
+        assert tid in again
 
     def test_a_notify_subscription_still_shows_its_status_line(self):
         from tui_gateway import server as sn  # split modules run with server's globals
