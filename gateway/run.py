@@ -3828,7 +3828,8 @@ class GatewayRunner(
 
         See #98573.
         """
-        owned = self.__dict__.get("_session_db_owned", [])
+        owned = getattr(self, "_session_db_owned", [])
+        self.__dict__.setdefault("_session_db_owned", owned)
 
         def _close(handle) -> None:
             if not any(handle is mine for mine in owned):
