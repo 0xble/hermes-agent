@@ -743,6 +743,9 @@ def _notif_poll_kanban_scoped(sid: str, session: dict) -> None:
     with contextlib.suppress(Exception):
         accepted = _notif_submit(f"__notif__{int(time.time() * 1000)}", sid, session, "\n".join(batch),
                                  "kanban notification dispatch failed", **({"quiet_wake": True} if quiet else {}),
+                                 # An all-wake batch is model-facing only: its row stays out of the
+                                 # reloaded transcript too. A mixed batch already showed its notify lines.
+                                 **({"display_kind": "hidden"} if quiet and len(quiet) == len(batch) else {}),
                                  **({"display_metadata": {"notification_category": "diagnostic"}} if diagnostic else {}))
     if not accepted and quiet:
         shown = [text for text in quiet if text.claim is None]  # already shown: they wait here like any event

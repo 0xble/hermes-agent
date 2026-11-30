@@ -483,3 +483,32 @@ class TestWakeOnlyTuiSubscriptions:
                 patch.object(sn, "_notif_submit", lambda *a, **k: (calls.append(k), True)[1]):
             sn._notif_poll_kanban_scoped("sid-1", session)
         assert [call.get("quiet_wake") for call in calls] == [True]
+        # Deliberate break: drop the hidden kind and the wake persists as a visible user row.
+        assert [call.get("display_kind") for call in calls] == ["hidden"]
+
+    def test_an_all_wake_turn_never_reloads_as_a_chat_row(self):
+        """Review of #1469: the wake text was persisted as an ordinary user row, so a TUI history
+        reload showed the card. A hidden row is dropped from the reloaded transcript."""
+        from tui_gateway import server as sn  # split modules run with server's globals
+        tid = self._wake_sub_task()
+        _complete(tid, summary="shipped quietly")
+        [text] = _collect_kanban_notifications(_session())
+        history = [{"role": "user", "content": str(text), "display_kind": "hidden"},
+                   {"role": "assistant", "content": "NO_REPLY"}]
+        assert not any(tid in str(m.get("text") or m.get("content") or "") for m in sn._history_to_messages(history))
+
+    def test_a_mixed_notify_and_wake_batch_stays_visible(self):
+        """A batch that also carries a notify event was shown as status lines already: not hidden."""
+        import threading
+        from tui_gateway import server as sn
+        quiet_tid = self._wake_sub_task()
+        loud_tid = _create_subscribed_task()
+        _complete(quiet_tid, summary="shipped quietly")
+        _complete(loud_tid, summary="shipped loudly")
+        session = {**_session(), "history_lock": threading.Lock()}
+        calls = []
+        with patch.object(sn, "_emit", lambda *a, **k: None), \
+                patch.object(sn, "_notif_claim_turn", lambda s: True), \
+                patch.object(sn, "_notif_submit", lambda *a, **k: (calls.append(k), True)[1]):
+            sn._notif_poll_kanban_scoped("sid-1", session)
+        assert [(call.get("quiet_wake"), call.get("display_kind")) for call in calls] == [(True, None)]
