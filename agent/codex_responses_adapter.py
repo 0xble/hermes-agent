@@ -1316,7 +1316,7 @@ class _OutputScan:
                     phase="final_answer", content=[SimpleNamespace(
                         type="output_text", text=generated_image_content(item),
                     )],
-                ), "completed")
+                ), "completed", output_index)
             elif item_type == "message":
                 self._message(item, item_status, output_index)
             elif item_type in {"reasoning", "compaction"}:

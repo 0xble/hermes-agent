@@ -388,7 +388,7 @@ async def test_webhook_media_behind_machine_turn_never_preempts(tmp_path, monkey
         assert agent.interrupts == [] and agent.steers == []
         assert not any('Interrupting' in str(x) for x in sent), sent
     finally:
-        authority.db.close()
+        authority.persistence.close()
 
 
 @pytest.mark.asyncio
@@ -410,7 +410,7 @@ async def test_notification_media_behind_machine_turn_never_preempts(tmp_path, m
         assert agent.interrupts == [] and agent.steers == []
         assert not any('Interrupting' in str(x) for x in sent), sent
     finally:
-        authority.db.close()
+        authority.persistence.close()
 
 
 @pytest.mark.asyncio
@@ -432,7 +432,7 @@ async def test_upstream_relay_media_behind_machine_turn_never_preempts(tmp_path,
         assert agent.interrupts == [] and agent.steers == []
         assert not any('Interrupting' in str(x) for x in sent), sent
     finally:
-        authority.db.close()
+        authority.persistence.close()
 
 
 @pytest.mark.asyncio
@@ -496,7 +496,7 @@ async def test_machine_origin_attachment_behind_machine_turn_never_preempts(tmp_
         assert agent.interrupts == [] and agent.steers == []
         assert not any('Interrupting' in str(x) for x in sent), sent
     finally:
-        authority.db.close()
+        authority.persistence.close()
 
 
 @pytest.mark.asyncio
@@ -579,7 +579,7 @@ async def test_queued_voice_note_behind_machine_turn_is_transcribed_once_after_d
         release_preparation.set()
         if task is not None and not task.done():
             task.cancel()
-        authority.db.close()
+        authority.persistence.close()
 
 
 @pytest.mark.asyncio

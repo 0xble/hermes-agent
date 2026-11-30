@@ -792,7 +792,7 @@ async def test_goal_awaited_result_is_prompt_after_compression_rotation(hermes_h
     mgr._park("waiting for the build", waiting_on_session="proc_build")
     assert goals.migrate_goal_to_session("pre-compression", "post-compression", reason="compression")
     db = goals._get_session_db()
-    with patch.object(type(db), "get_compression_tip", lambda self, sid: "post-compression"):
+    with patch.object(type(db.lineage), "tip", lambda self, sid: "post-compression"):
         evt = {**_completion("proc_build"), "parent_session_id": "pre-compression"}
         assert await asyncio.wait_for(
             runner._enqueue_process_completion_notification("done", evt), timeout=2.0) is True
