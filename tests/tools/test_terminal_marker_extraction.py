@@ -25,7 +25,7 @@ def _run(env, command):
         capture_output=True, text=True, timeout=10, check=False,
     )
     result = {"output": completed.stdout, "returncode": completed.returncode}
-    env._extract_cwd_from_output(result)
+    env._parse_cwd_marker(result)
     return completed, result
 
 
@@ -52,7 +52,7 @@ def test_invalid_cwd_body_is_removed_without_replacing_previous_cwd(tmp_path, bo
     assert _split_cwd_marker(output, env._cwd_marker) == (None, "beforeafter\n")
     result = {"output": output}
 
-    env._extract_cwd_from_output(result)
+    env._parse_cwd_marker(result)
 
     assert env.cwd == str(tmp_path)
     assert result == {"output": "beforeafter\n"}
