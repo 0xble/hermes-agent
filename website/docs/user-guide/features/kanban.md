@@ -1132,7 +1132,7 @@ Built-in decomposition also inherits its root's durable session. Session lineage
 `session_id` does not replace existing subscriptions; use `notify-subscribe` and
 `notify-unsubscribe` to change where events are delivered.
 
-A chat-originated auto-subscribe is created in `notify+wake` mode: on a terminal event the destination agent both receives the passive message **and** takes a real turn, so it can read the board context and reply in its own voice. See [Delivery modes](#delivery-modes) below.
+A chat-originated auto-subscribe is created in `kanban.auto_subscribe_delivery_mode`, `notify+wake` by default: on a terminal event the destination agent both receives the passive message **and** takes a real turn, so it can read the board context and reply in its own voice. `wake` keeps only the turn (no status line in the chat), and `notify` only the message (api_server sessions keep their wake). See [Delivery modes](#delivery-modes) below.
 
 ### Output truncation in messaging
 
