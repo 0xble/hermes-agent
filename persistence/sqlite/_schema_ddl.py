@@ -597,6 +597,12 @@ CREATE INDEX IF NOT EXISTS idx_sessions_effective_activity
 CREATE INDEX IF NOT EXISTS idx_sessions_local_created_started
     ON sessions(created_source, started_at DESC)
     WHERE source = 'local';
+-- Title lineage ("<base> #N") matches with LIKE, which folds ASCII case, so the BINARY
+-- unique title index cannot serve it and every lookup scanned all sessions, including
+-- inside write transactions (next_title_in_lineage, worker session.next_title). A NOCASE
+-- index lets SQLite's LIKE optimization turn the prefix into an index range.
+CREATE INDEX IF NOT EXISTS idx_sessions_title_nocase
+    ON sessions(title COLLATE NOCASE) WHERE title IS NOT NULL;
 """
 
 
