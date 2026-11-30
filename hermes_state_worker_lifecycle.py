@@ -88,8 +88,7 @@ def worker_title_source(db, conn, session_id, payload):
 
 
 def worker_next_title(db, conn, session_id, payload):
-    from hermes_state_titles import _NUMBERED_TITLE_RE
-    from hermes_state_common import escape_like
+    from hermes_state_titles import _NUMBERED_TITLE_RE, LINEAGE_TITLES_SQL, lineage_title_params
     if set(payload) != {'base_title'} or not isinstance(payload['base_title'], str):
         raise RuntimeStoreError('invalid_params')
     title = conn.execute('SELECT title FROM sessions WHERE id=?', (session_id,)).fetchone()[0]
@@ -105,8 +104,8 @@ def worker_next_title(db, conn, session_id, payload):
         raise RuntimeStoreError('permission_denied')
     match = _NUMBERED_TITLE_RE.match(candidate)
     base = match.group(1) if match else candidate
-    rows = conn.execute("SELECT title FROM sessions WHERE title=? OR title LIKE ? ESCAPE '\\'",
-                        (base, f'{escape_like(base)} #%')).fetchall()
+    rows = conn.execute(f"SELECT title FROM sessions WHERE {LINEAGE_TITLES_SQL}",
+                        lineage_title_params(base)).fetchall()
     if not rows:
         return {'value': base}
     numbers = [int(m.group(2)) for m in (_NUMBERED_TITLE_RE.match(row['title']) for row in rows) if m]
