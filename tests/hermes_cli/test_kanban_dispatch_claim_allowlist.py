@@ -245,3 +245,18 @@ def test_kanban_create_refuses_an_installed_profile_outside_the_allowlist(kanban
     lane = json.loads(kt._handle_create({"title": "other home", "assignee": "default", "body": body,
                                          "lane": True}))
     assert lane.get("task_id"), lane
+
+
+def test_kanban_create_fails_closed_when_profiles_cannot_be_looked_up(kanban_home, monkeypatch):
+    """No profile predicate (profiles unimportable, no allowlist) refuses rather than admitting any
+    assignee (review of #1468); a deliberate lane still passes."""
+    import json
+    from tools import kanban_tools as kt
+
+    monkeypatch.setattr(kbd, "_profile_exists_fn", lambda: None)
+    body = "Done when: it ran\nProof: the run log"
+    refused = json.loads(kt._handle_create({"title": "unchecked", "assignee": "default", "body": body}))
+    assert "is not a profile this home's dispatcher runs" in refused.get("error", ""), refused
+    assert "Runnable profiles: none" in refused["error"]
+    lane = json.loads(kt._handle_create({"title": "lane", "assignee": "default", "body": body, "lane": True}))
+    assert lane.get("task_id"), lane

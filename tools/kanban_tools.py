@@ -1114,14 +1114,15 @@ def _assignee_spawnable(name: str) -> bool:
     ``kanban.dispatch_profiles`` allowlist when one is set."""
     from hermes_cli.kanban_db_dispatch import _profile_exists_fn
     spawnable = _profile_exists_fn()
-    return True if spawnable is None else bool(spawnable(name))
+    # Fail closed: when profiles cannot be looked up, refuse rather than create an unchecked card.
+    return spawnable is not None and bool(spawnable(name))
 
 
 def _spawnable_profiles() -> list:
     from hermes_cli.kanban_db_dispatch import _profile_exists_fn
     from hermes_cli.profiles import list_profile_names
     spawnable = _profile_exists_fn()
-    return [name for name in list_profile_names() if spawnable is None or spawnable(name)]
+    return [] if spawnable is None else [name for name in list_profile_names() if spawnable(name)]
 
 
 @_kanban_handler("kanban_create")
