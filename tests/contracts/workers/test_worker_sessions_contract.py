@@ -154,9 +154,9 @@ def test_next_title_is_authorized_by_the_current_title_or_a_refused_candidate(ba
     worker.set_session_title(sequence=1, title="Held", source=TitleSource.USER)
     assert worker.next_session_title(sequence=2, base_title="Held") == "Held #2"
     store.sessions.create(NewSession(session_id=SessionId("sess-third"), source="contract"))
-    store.sessions.set_title(SessionId("sess-third"), "MINE #4")
+    store.sessions.set_title(SessionId("sess-third"), "Mine #4")
     assert worker.set_session_title(sequence=3, title="Mine", source=TitleSource.USER) == WorkerTitleResult(value=True)
-    # Numbering reads every "<base> #n" title, ASCII case-insensitively on the prefix.
+    # Numbering reads every "<base> #n" title, case-sensitively on the prefix (the binary range the unique title index serves).
     assert worker.next_session_title(sequence=4, base_title="Mine") == "Mine #5"
 
 
