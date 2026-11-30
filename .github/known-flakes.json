@@ -40,5 +40,17 @@
     "owner_task": "db24f390-a559-4af8-8dfa-3b2a2f737832",
     "reason": "Hosted linux lane, Repository nightlies 46385438454 (802aef05) and 46468558283 (d47d12f7): `hermes update` in the e2e sandbox spends its subprocess budget installing dependencies and building the TUI and web UI, and later cases inherit the remainder (one got 5.9s, a `--version` probe timed out after 2.85s). Passed on the 594803d4 nightly. Upgrade/git e2e timing flakes are owned with test_truthful_outcome's.",
     "expires": "2026-12-07"
+  },
+  {
+    "test_id": "tests/e2e/core/upgrade/git/test_partial_clone.py::test_updates_land_and_the_clone_keeps_its_shape[full]",
+    "owner_task": "db24f390-a559-4af8-8dfa-3b2a2f737832",
+    "reason": "Hosted linux lane, Repository nightly 46468558283 (d47d12f7) attempt 2: `hermes --version` timed out after 1.86s, after the earlier cases spent the update subprocess budget; passed on attempt 1. Same timing cause as its [blobless] and [tree0] entries.",
+    "expires": "2026-12-07"
+  },
+  {
+    "test_id": "tests/e2e/core/upgrade/test_upgrade_path_interrupted_deps.py::test_kill_before_deps_then_retry_heals",
+    "owner_task": "db24f390-a559-4af8-8dfa-3b2a2f737832",
+    "reason": "Hosted linux lane, Repository nightly 46468558283 (d47d12f7) attempt 2: the retry `hermes update` refused with rc=2 'Another Hermes update is already running (... its owner exited but a process it started still holds the checkout)': the killed update's child had not exited yet on the slow runner. Passed on attempt 1. The owner task also decides whether the test should wait for that child or the lock should treat an orphaned child of a dead owner as stale.",
+    "expires": "2026-12-07"
   }
 ]
