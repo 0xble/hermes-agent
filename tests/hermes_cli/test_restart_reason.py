@@ -95,8 +95,10 @@ def test_gateway_mode_update_never_refuses(home, monkeypatch):
 
 
 def test_post_swap_child_argv_drops_the_reason():
+    # Lives in update_handoff: an old release's updater runs that module without restart_reason.
+    from hermes_cli.update_handoff import without_reason
     argv = ["--yes", "--reason", "ship it", "--branch", "main", "--reason=again"]
-    assert rr.without_reason(argv) == ["--yes", "--branch", "main"]
+    assert without_reason(argv) == ["--yes", "--branch", "main"]
 
 
 def test_parser_accepts_reason_and_wraps_the_handler(home):

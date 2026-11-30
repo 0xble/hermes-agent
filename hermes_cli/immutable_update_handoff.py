@@ -4,8 +4,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-from hermes_cli.restart_reason import without_reason
-from hermes_cli.update_handoff import handoff_path, post_swap_child_env, write_handoff
+from hermes_cli.update_handoff import handoff_path, post_swap_child_env, without_reason, write_handoff
 
 
 def detach_update_receipt() -> dict | None:

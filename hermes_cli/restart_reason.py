@@ -178,7 +178,7 @@ def read(home: Optional[Path] = None, *, consume: bool = False) -> Optional[dict
     """The fresh reason record, or None. ``consume`` removes it (the next gateway's boot)."""
     path = reason_path(home)
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
         return None
     if consume:
@@ -247,20 +247,6 @@ def _pending_update_reason() -> Optional[str]:
     except Exception:  # health: allow BLE001 -- a missing or unreadable record means no reason
         return None
     return _clean((found[1] if found else {}).get("reason")) or None
-
-
-def without_reason(argv: list[str]) -> list[str]:
-    """``argv`` minus ``--reason``: a post-swap child gets it from the environment, and an older
-    target release's parser would reject the flag."""
-    out, skip = [], False
-    for item in argv:
-        if skip:
-            skip = False
-        elif item == "--reason":
-            skip = True
-        elif not item.startswith("--reason="):
-            out.append(item)
-    return out
 
 
 def current() -> str:

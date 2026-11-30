@@ -70,6 +70,21 @@ def post_swap_python() -> Path:
     return Path(sys.executable)
 
 
+def without_reason(argv: list[str]) -> list[str]:
+    """``argv`` minus ``--reason``: a post-swap child gets it from the environment, and an older
+    target release's parser would reject the flag. Defined here, not in ``restart_reason``, because
+    an old release's updater runs this module from a tree that has no ``restart_reason``."""
+    out, skip = [], False
+    for item in argv:
+        if skip:
+            skip = False
+        elif item == "--reason":
+            skip = True
+        elif not item.startswith("--reason="):
+            out.append(item)
+    return out
+
+
 def post_swap_command(handoff_path: Path, argv_tail: list[str]) -> list[str]:
     """``python -m hermes_cli.main update <original flags> --post-swap <file>``.
 
@@ -77,7 +92,6 @@ def post_swap_command(handoff_path: Path, argv_tail: list[str]) -> list[str]:
     exactly as older releases expect. The takeover child this tree actually
     spawns (see :func:`continue_update_in_fresh_interpreter`) ignores the flag.
     """
-    from hermes_cli.restart_reason import without_reason
     return [str(post_swap_python()), "-m", "hermes_cli.main", "update", *without_reason(argv_tail),
             "--post-swap", str(handoff_path)]
 
