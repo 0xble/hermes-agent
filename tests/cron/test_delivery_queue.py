@@ -270,6 +270,28 @@ def test_dead_delivery_owner_becomes_unknown_and_is_not_retried(
     assert queue.get_status("exec-1")["status"] == "unknown"
 
 
+
+def test_legacy_reviewing_row_from_a_dead_gateway_is_requeued_and_delivered_once(tmp_path, monkeypatch):
+    """Reviewed cron delivery is retired; a row it left mid-review owes an ordinary delivery."""
+    import cron.delivery_queue as queue
+
+    monkeypatch.setattr(queue, "DELIVERY_DB", tmp_path / "deliveries.db")
+    queue.enqueue("exec-1", {"id": "job-1", "review": {"subject": "legacy"}}, "brief")
+    with queue._transaction() as conn:
+        conn.execute("""UPDATE deliveries SET status='reviewing', owner_process_id='old-gateway',
+                            owner_pid=999999, owner_started_at='2026-11-27T00:00:00'
+                        WHERE execution_id='exec-1'""")
+    monkeypatch.setattr(queue, "_PROCESS_ID", "replacement-gateway")
+    monkeypatch.setattr(queue, "_owner_is_live", lambda _pid, _started: False)
+
+    assert queue.recover_abandoned() == 1
+    assert queue.get_status("exec-1")["status"] == "pending"
+    send = Mock(return_value=None)
+    assert queue.drain(send) == 1
+    send.assert_called_once()
+    assert send.call_args.args[1] == "brief"
+    assert queue.get_status("exec-1")["status"] == "delivered"
+
 _DELIVERY_FROM_STATES = (
     None, "pending", "delivering", "unknown_provisional", "unknown_terminal",
     "delivered", "failed", "suppressed",
