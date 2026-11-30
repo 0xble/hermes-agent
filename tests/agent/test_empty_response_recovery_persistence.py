@@ -265,7 +265,7 @@ def test_stop_during_empty_response_recovery_keeps_the_executed_tool_call_live(r
     assert result["messages"][-1]["content"] == (
         "[No reply: this turn was interrupted before completion. Do not repeat this internal marker.]"
     )
-    assert real_loop.db.get_messages_as_conversation(real_loop.sid)[-1]["content"] == result["messages"][-1]["content"]
+    assert conversation(real_loop.db, real_loop.sid)[-1]["content"] == result["messages"][-1]["content"]
     assert result["final_response"].startswith("Operation interrupted:")
 
 

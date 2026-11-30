@@ -15,6 +15,7 @@ import io
 from pathlib import Path
 
 from run_agent import AIAgent
+from tests.fixtures.storage_seed import seed_session
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 
 
@@ -76,9 +77,7 @@ class TestProactivePruneConfig:
 
     def test_default_agent_prunes_old_result_but_protects_recent_tail(self, monkeypatch, tmp_path):
         agent = _make_agent(monkeypatch, tmp_path)
-        agent.context_compressor._session_db.create_session(
-            agent.context_compressor._session_id, source="test",
-        )
+        seed_session(agent.context_compressor._session_db, agent.context_compressor._session_id, "test")
         old_call_id = "old-call"
         messages = [
             {"role": "system", "content": "system"},

@@ -205,7 +205,7 @@ def test_cancelled_stale_worker_cannot_rearm_next_attempt_cooldown(tmp_path, fas
             assert stale_record_entered.wait(2), "first cancelled worker did not reach the record boundary"
             compressor._consecutive_timeout_failures = 1
             compressor._summary_failure_cooldown_until = 0.0
-            compressor._session_db.clear_compression_failure_cooldown(compressor._session_id)
+            compressor._session_db.messages.clear_compression_cooldown(compressor._session_id)
             agent._compress_context(live, "sys", approx_tokens=50_000)
         finally:
             first_host_returned.set()
