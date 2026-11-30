@@ -371,8 +371,13 @@ owns it.
 - **Update exemptions:** update modes that never restart need none. `update --gateway` takes the
   pending `/update` record's reason. The reason reaches the fleet restart through the environment,
   and the post-swap argv drops `--reason` so an older target parser never sees it.
-- **The reason file:** `<root>/state/gateway.restart-reason.json`, fresh for 15 minutes, written
-  before any signal, kickstart or bootout. "No reason given" never replaces a fresh real reason.
+- **The reason file:** `<root>/state/gateway.restart-reason.json`, fresh for 5 minutes, written
+  before any signal, kickstart, bootout or pause-for-update. `update` writes it again at the fleet
+  restart. A failed or refused command removes the file it wrote. "No reason given" never
+  replaces a fresh real reason, and that check runs under a sidecar lock.
+- **Programmatic restarts:** `request_restart` without a reason (`/restart`, an update pause, an
+  idle restart, a zero-cut handover) takes the recorded reason, else "no reason given". A refused
+  handover clears it, since that owner keeps serving.
 - **What the gateway does with it:** the shutdown signal handler sets `_restart_reason` from it.
   Without it, a planned restart records "no reason given", and a marker-less signal (kill,
   kickstart, crash relaunch) records "unplanned restart, no reason given". SIGUSR1 passes the

@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 REASON_RELATIVE = ("state", "gateway.restart-reason.json")
-FRESH_SECONDS = 900.0
+FRESH_SECONDS = 300.0  # the CLI writes it seconds before its signal; update refreshes it at the fleet restart
 MAX_REASON_CHARS = 240
 UNPLANNED = "unplanned restart, no reason given"
 NO_REASON = "no reason given"
@@ -90,7 +90,7 @@ def resolve(verb: str, given: Optional[str], *, interactive: Optional[bool] = No
     return NO_REASON
 
 
-def record(reason: str, verb: str, *, home: Optional[Path] = None, by: Optional[str] = None) -> None:
+def record(reason: str, verb: str, *, home: Optional[Path] = None, by: Optional[str] = None) -> Optional[dict]:
     """Write the reason file the draining gateway reads; never blocks the restart. "No reason
     given" never replaces a fresh real reason: the gateway's detached /restart helper runs the CLI
     after the requester (request-restart, update) already recorded why."""
@@ -108,11 +108,43 @@ def record(reason: str, verb: str, *, home: Optional[Path] = None, by: Optional[
                 pass
             if (_clean(reason) or NO_REASON) == NO_REASON and (fresh := read(home)) and \
                     _clean(fresh.get("reason")) not in ("", NO_REASON):
-                return
-            atomic_json_write(path, {"reason": _clean(reason) or NO_REASON, "requested_by": by or requester(),
-                                     "verb": verb, "at": time.time(), "pid": os.getpid()}, indent=None)
+                return None
+            written = {"reason": _clean(reason) or NO_REASON, "requested_by": by or requester(),
+                       "verb": verb, "at": time.time(), "pid": os.getpid()}
+            atomic_json_write(path, written, indent=None)
+            return written
     except Exception:  # health: allow BLE001 -- an unwritable home costs the reason, not the restart
         logging.getLogger(__name__).debug("Could not record the restart reason", exc_info=True)
+    return None
+
+
+def forget(written: Optional[dict], home: Optional[Path] = None) -> None:
+    """Remove the reason file if it is still the one ``written`` describes: a refused or failed
+    command must not lend its reason to a later, unrelated restart."""
+    if not written:
+        return
+    found = read(home)
+    if found and found.get("pid") == written.get("pid") and found.get("at") == written.get("at"):
+        try:
+            reason_path(home).unlink()
+        except OSError:
+            pass
+
+
+def _guarded(handler, args, written: Optional[dict]):
+    """Run ``handler``; drop the reason it was given if the command fails or is refused."""
+    try:
+        result = handler(args)
+    except SystemExit as exc:
+        if exc.code not in (None, 0):
+            forget(written)
+        raise
+    except BaseException:
+        forget(written)
+        raise
+    if result is False or (type(result) is int and result != 0):  # an exit status, not 1 == True
+        forget(written)
+    return result
 
 
 def read(home: Optional[Path] = None, *, consume: bool = False) -> Optional[dict]:
@@ -152,8 +184,8 @@ _UPDATE_NO_RESTART = ("check", "plan", "list_venv_holders", "post_swap", "no_gat
 def for_gateway_restart(handler):
     """``hermes gateway restart``: resolve the reason, write the reason file, then restart."""
     def run(args):
-        record(resolve("gateway restart", getattr(args, "reason", None)), "gateway restart")
-        return handler(args)
+        written = record(resolve("gateway restart", getattr(args, "reason", None)), "gateway restart")
+        return _guarded(handler, args, written)
     return run
 
 
@@ -165,18 +197,20 @@ def for_update(handler):
             given = getattr(args, "reason", None)
             if getattr(args, "gateway", False) and not _clean(given):
                 given = _pending_update_reason() or NO_REASON  # /update and app updates never refuse
-            os.environ.setdefault(ENV_REASON, resolve("update", given))
-            os.environ.setdefault(ENV_BY, requester())
+            # This invocation's resolved reason (an explicit --reason beats an inherited one).
+            os.environ[ENV_REASON] = resolve("update", given)
+            os.environ[ENV_BY] = requester()
             # Before any pause-for-update or drain signal, as `gateway restart` does.
-            record_from_environment()
+            return _guarded(handler, args, record_from_environment())
         return handler(args)
     return run
 
 
-def record_from_environment(verb: str = "update") -> None:
+def record_from_environment(verb: str = "update") -> Optional[dict]:
     """The fleet restart's half of :func:`for_update`: record the reason right before restarting."""
     if reason := os.environ.get(ENV_REASON):
-        record(reason, verb, by=os.environ.get(ENV_BY) or None)
+        return record(reason, verb, by=os.environ.get(ENV_BY) or None)
+    return None
 
 
 def _pending_update_reason() -> Optional[str]:

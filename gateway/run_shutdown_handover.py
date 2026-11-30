@@ -15,6 +15,11 @@ def request_restart(self, *, detached: bool = False, via_service: bool = False,
     """Request a planned handover when opt-in zero-cut mode is enabled."""
     if getattr(self, "_client_owned", False) or self._restart_task_started:
         return False
+    # /restart, an update pause or an idle restart pass none: the CLI's recorded reason, else
+    # "no reason given". Noted before the zero-cut branch too, so a handover is recorded as well.
+    from hermes_cli.restart_reason import current, note
+    self._restart_reason = reason.strip() if isinstance(reason, str) and reason.strip() else current()
+    note(self._restart_reason)
     from gateway.config import is_zero_cut_handover_enabled
     if is_zero_cut_handover_enabled(getattr(self, "config", None)):
         self._restart_task_started = True
@@ -24,18 +29,16 @@ def request_restart(self, *, detached: bool = False, via_service: bool = False,
                 from hermes_cli.gateway_handover import planned_handover
                 if await asyncio.to_thread(planned_handover) is not True:
                     logger.error("Planned restart handover refused, existing work left intact")
+                    self._restart_reason = None  # this owner keeps serving: no restart to explain
             except Exception:
                 logger.exception("Planned restart handover failed, no destructive fallback")
+                self._restart_reason = None
             finally:
                 self._restart_task_started = False
 
         # Handover keeps the original owner alive for its in-flight work; it is not a shutdown drain.
         self._restart_task = Context().run(lambda: asyncio.create_task(hand_over()))
         return True
-    # /restart, an update pause or an idle restart pass none: the CLI's recorded reason, else "no reason given".
-    from hermes_cli.restart_reason import current, note
-    self._restart_reason = reason.strip() if isinstance(reason, str) and reason.strip() else current()
-    note(self._restart_reason)
     self._restart_requested = True
     self._restart_detached = detached
     self._restart_via_service = via_service

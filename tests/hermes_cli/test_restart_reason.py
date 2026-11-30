@@ -166,3 +166,35 @@ def test_programmatic_restart_records_the_cli_reason_or_none_given(home, monkeyp
     second = runner()
     handover.request_restart(second)
     assert second._restart_reason == "rotate keys (requested by claude-code)" == rr.noted()
+
+
+def test_an_explicit_reason_beats_an_inherited_one(home, monkeypatch):
+    monkeypatch.setenv(rr.ENV_REASON, "stale parent reason")
+    rr.for_update(lambda args: None)(SimpleNamespace(reason="ship #1473", gateway=False))
+    assert rr.read()["reason"] == "ship #1473" and __import__("os").environ[rr.ENV_REASON] == "ship #1473"
+
+
+@pytest.mark.parametrize("outcome", ["raise", "exit1", "return1"])
+def test_a_failed_or_refused_command_takes_its_reason_back(home, outcome):
+    def handler(args):
+        if outcome == "raise":
+            raise RuntimeError("no service")
+        if outcome == "exit1":
+            raise SystemExit(1)
+        return 1
+
+    with pytest.raises((RuntimeError, SystemExit)) if outcome != "return1" else __import__("contextlib").nullcontext():
+        rr.for_gateway_restart(handler)(SimpleNamespace(reason="try a restart"))
+    assert rr.read() is None
+
+
+def test_a_successful_restart_keeps_its_reason_for_the_gateway(home):
+    rr.for_gateway_restart(lambda args: 0)(SimpleNamespace(reason="new skin"))
+    assert rr.read()["reason"] == "new skin"
+
+
+def test_a_failed_command_never_removes_someone_elses_reason(home):
+    written = rr.record("mine", "gateway restart", by="a")
+    rr.record("theirs", "update", by="b")
+    rr.forget(written)
+    assert rr.read()["reason"] == "theirs"
