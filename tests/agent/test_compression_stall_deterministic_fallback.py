@@ -187,7 +187,7 @@ def test_cancelled_stale_worker_cannot_rearm_next_attempt_cooldown(tmp_path, fas
             assert stale_record_finished.wait(5), "cancelled worker did not unwind"
             cooldown_during_next_summary.append((
                 compressor._summary_failure_cooldown_until > time.monotonic(),
-                compressor._session_db.get_compression_failure_cooldown(compressor._session_id) is not None,
+                compressor._session_db.messages.read_compression_cooldown(compressor._session_id, time.time()) is not None,
             ))
         else:
             # The host also writes the timeout cooldown. Let it finish before
