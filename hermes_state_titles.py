@@ -27,6 +27,18 @@ _TITLE_CONTROL_RE = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]')
 _TITLE_INVISIBLE_RE = re.compile(r'[\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff\ufffc\ufff9-\ufffb]')
 _NUMBERED_TITLE_RE = re.compile(r'^(.*?) #(\d+)$')
 
+# Lineage rows are "<base>" plus every "<base> #..." title. The " #" prefix is matched as a
+# half-open binary range so the unique title index answers it. A LIKE pattern cannot use that
+# index (LIKE folds ASCII case, the index is BINARY), so it scanned every session row, inside
+# write transactions on the title paths. The range is case-sensitive, matching the index that
+# decides what actually collides.
+LINEAGE_TITLES_SQL = "(title = ? OR (title >= ? AND title < ?))"
+
+
+def lineage_title_params(base: str) -> tuple[str, str, str]:
+    """Bound values for ``LINEAGE_TITLES_SQL``: the exact base, then the ``"<base> #"`` prefix range."""
+    return base, f"{base} #", f"{base} $"  # "$" is the code point after "#"
+
 
 def _auto_title_matches(stored: str, candidate: str) -> bool:
     """Only a stored alias can lose its suffix, never the requested subject's number."""
@@ -57,8 +69,7 @@ def next_title_in_lineage(conn, base_title: str) -> str:
     match = _NUMBERED_TITLE_RE.match(base_title)
     base = match.group(1) if match else base_title
     rows = conn.execute(
-        "SELECT title FROM sessions WHERE title = ? OR title LIKE ? ESCAPE '\\'",
-        (base, f"{_escape_like(base)} #%")).fetchall()
+        f"SELECT title FROM sessions WHERE {LINEAGE_TITLES_SQL}", lineage_title_params(base)).fetchall()
     if not rows:
         return base
     # The unnumbered original counts as #1.
@@ -252,8 +263,8 @@ class SessionTitlesMixin:
             base = match.group(1) if match else candidate
             n = int(match.group(2)) + 1 if match else 2
             rows = self._read_all(
-                "SELECT title FROM sessions WHERE id != ? AND (title = ? OR title LIKE ? ESCAPE '\\')",
-                (session_id, base, f"{_escape_like(base)} #%"))
+                f"SELECT title FROM sessions WHERE id != ? AND {LINEAGE_TITLES_SQL}",
+                (session_id, *lineage_title_params(base)))
             numbers = [int(m.group(2)) for m in (_NUMBERED_TITLE_RE.match(str(r["title"])) for r in rows) if m]
             n = max([n, *[k + 1 for k in numbers]])
             suffix = f" #{n}"
