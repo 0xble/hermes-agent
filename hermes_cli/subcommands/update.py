@@ -130,4 +130,8 @@ def build_update_parser(subparsers, *, cmd_update: Callable) -> None:
     )
     import argparse
     update_parser.add_argument("--post-swap", default=None, help=argparse.SUPPRESS)
-    update_parser.set_defaults(func=cmd_update)
+    update_parser.add_argument("--reason", default=None, help=(
+        "Why the gateways restart after this update; shown on the restart card and kept in the "
+        "lifecycle record. Asked for on a terminal, required when an agent runs the update"))
+    from hermes_cli.restart_reason import for_update
+    update_parser.set_defaults(func=for_update(cmd_update))

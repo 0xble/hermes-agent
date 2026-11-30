@@ -213,6 +213,13 @@ def _start_gateway_make_shutdown_signal_handler(runner, _signal_initiated_shutdo
             _best_effort(_planned_restart, "Planned restart marker check failed: %s"))
         _shutdown_ctx = _best_effort(_snapshot, "snapshot_shutdown_context failed: %s")
         sig_name = _shutdown_ctx["signal"] if _shutdown_ctx else None
+        # Why: the CLI's reason file, else "no reason given" (planned) or "unplanned restart, no
+        # reason given" (a bare kill, kickstart or crash relaunch). Shown on the card and exit record.
+        from hermes_cli.restart_reason import NO_REASON, UNPLANNED, card_line, note, read as _read_reason
+        recorded = None if (planned_takeover or planned_stop) else _best_effort(_read_reason, "Restart reason read failed: %s")
+        if not (planned_takeover or planned_stop or getattr(runner, "_restart_reason", None)):
+            runner._restart_reason = card_line(recorded) if recorded else (NO_REASON if planned_restart else UNPLANNED)
+        note(getattr(runner, "_restart_reason", None))
 
         if planned_takeover:
             # The replacing gateway serves this home on: telling its home chats "shutting down" is
@@ -222,13 +229,13 @@ def _start_gateway_make_shutdown_signal_handler(runner, _signal_initiated_shutdo
         elif planned_stop:
             logger.info("Received %s as a planned gateway stop — exiting cleanly", sig_name or "SIGTERM/SIGINT")
         elif planned_restart:
-            logger.info("Received %s with planned-restart marker — taking the bounded restart path",
-                        sig_name or "SIGTERM")
+            logger.info("Received %s with planned-restart marker — taking the bounded restart path: %s",
+                        sig_name or "SIGTERM", runner._restart_reason)
         else:
             # Mirrored onto the runner so _stop_impl suppresses the gateway_state=stopped persist for
             # unexpected signals; operator stops take the `planned_stop` branch and leave it False (DO persist).
             _signal_initiated_shutdown[0] = runner._signal_initiated_shutdown = True
-            logger.info("Received %s — initiating shutdown", sig_name or "SIGTERM/SIGINT")
+            logger.info("Received %s — initiating shutdown: %s", sig_name or "SIGTERM/SIGINT", runner._restart_reason)
 
         if _shutdown_ctx is not None:
             def _log_context() -> None:

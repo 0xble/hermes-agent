@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+from hermes_cli.restart_reason import without_reason
 from hermes_cli.update_handoff import handoff_path, post_swap_child_env, write_handoff
 
 
@@ -50,7 +51,7 @@ def continue_update_in_fresh_interpreter(payload: dict, *, argv_tail: list[str])
     env.pop("HERMES_INSTALL_ROOT", None)
     env["PYTHONPATH"] = str(release)
     env["VIRTUAL_ENV"] = str(release / ".venv")
-    command = [str(python), "-m", "hermes_cli.main", "update", *argv_tail,
+    command = [str(python), "-m", "hermes_cli.main", "update", *without_reason(argv_tail),
                "--post-swap", str(handoff)]
     try:
         process = subprocess.Popen(command, cwd=release, env=env)

@@ -77,7 +77,8 @@ def post_swap_command(handoff_path: Path, argv_tail: list[str]) -> list[str]:
     exactly as older releases expect. The takeover child this tree actually
     spawns (see :func:`continue_update_in_fresh_interpreter`) ignores the flag.
     """
-    return [str(post_swap_python()), "-m", "hermes_cli.main", "update", *argv_tail,
+    from hermes_cli.restart_reason import without_reason
+    return [str(post_swap_python()), "-m", "hermes_cli.main", "update", *without_reason(argv_tail),
             "--post-swap", str(handoff_path)]
 
 

@@ -1,0 +1,208 @@
+"""Why the gateway restarted: the reason ``hermes gateway restart`` / ``hermes update`` record.
+
+A person or an agent must say why (Brian, 2026-11-29): on a terminal the CLI asks, and an agent
+session (a Hermes terminal command, Claude Code) is refused without ``--reason``. Scripts,
+installers and the gateway's own spawns are recorded as "no reason given" with their process.
+
+The CLI writes one reason file before any signal, kickstart or bootout. The draining gateway puts
+it on its restart card and exit record; the next gateway records it as the prior restart, then
+removes it. A restart signal with no fresh file is an unplanned restart, no reason given.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import sys
+import time
+from pathlib import Path
+from typing import Any, Optional
+
+REASON_RELATIVE = ("state", "gateway.restart-reason.json")
+FRESH_SECONDS = 900.0
+MAX_REASON_CHARS = 240
+UNPLANNED = "unplanned restart, no reason given"
+NO_REASON = "no reason given"
+# Set in commands an agent runs: the Hermes terminal tool, Claude Code.
+AGENT_ENV = ("HERMES_SESSION_KEY", "HERMES_SESSION_ID", "CLAUDECODE")
+
+
+class ReasonRequired(SystemExit):
+    """Refusal for an agent invocation without ``--reason`` (exit status 2)."""
+
+    def __init__(self, verb: str):
+        sys.stderr.write(
+            f'hermes {verb} needs --reason "why" when an agent runs it: the reason is shown on the '
+            "restart card and kept in the gateway lifecycle record.\n")
+        super().__init__(2)
+
+
+def _home(home: Optional[Path]) -> Path:
+    if home is not None:
+        return Path(home)
+    from hermes_constants import get_default_hermes_root  # one host gateway serves every profile
+    return get_default_hermes_root()
+
+
+def reason_path(home: Optional[Path] = None) -> Path:
+    return _home(home).joinpath(*REASON_RELATIVE)
+
+
+def _clean(reason: Any) -> str:
+    text = " ".join(str(reason or "").split())
+    return text[:MAX_REASON_CHARS]
+
+
+def requester() -> str:
+    """The agent session or topic when known, else the calling process."""
+    for name in ("HERMES_RESTART_REQUESTED_BY", "HERMES_SESSION_KEY", "HERMES_SESSION_ID"):
+        if value := os.environ.get(name, "").strip():
+            return value
+    if os.environ.get("CLAUDECODE"):
+        return "claude-code"
+    try:
+        import psutil  # type: ignore
+        parent = psutil.Process(os.getppid())
+        return f"{parent.name()} (pid {parent.pid})"
+    except Exception:  # health: allow BLE001 -- identity is best-effort, never blocks the restart
+        return f"pid {os.getppid()}"
+
+
+def resolve(verb: str, given: Optional[str], *, interactive: Optional[bool] = None) -> str:
+    """The reason to record for ``verb``: ``given``, else asked on a terminal, else refused for an
+    agent, else "no reason given" for scripts and the gateway's own spawns."""
+    # The environment carries a reason across processes (the nightly runner, update's post-swap
+    # child) and to CLIs older than --reason, which ignore it instead of rejecting the flag.
+    # HERMES_RESTART_EMERGENCY ("outage: …") is the shell-guard daytime override, a reason already.
+    if reason := (_clean(given)
+                  or _clean(os.environ.get("HERMES_RESTART_REASON"))  # health: allow HX002 -- per-invocation handoff between processes, not a setting
+                  or _clean(os.environ.get("HERMES_RESTART_EMERGENCY"))):  # health: allow HX002 -- shell-guard's existing daytime override, read as the reason
+        return reason
+    if interactive is None:
+        interactive = sys.stdin.isatty() and sys.stdout.isatty()
+    if interactive:
+        while not (reason := _clean(input(f"Reason for this {verb} (shown on the restart card): "))):
+            pass
+        return reason
+    if any(os.environ.get(name) for name in AGENT_ENV):
+        raise ReasonRequired(verb)
+    return NO_REASON
+
+
+def record(reason: str, verb: str, *, home: Optional[Path] = None, by: Optional[str] = None) -> None:
+    """Write the reason file the draining gateway reads; never blocks the restart. "No reason
+    given" never replaces a fresh real reason: the gateway's detached /restart helper runs the CLI
+    after the requester (request-restart, update) already recorded why."""
+    path = reason_path(home)
+    if (_clean(reason) or NO_REASON) == NO_REASON and (fresh := read(home)) and \
+            _clean(fresh.get("reason")) not in ("", NO_REASON):
+        return
+    try:
+        from utils import atomic_json_write
+        path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_json_write(path, {"reason": _clean(reason) or NO_REASON, "requested_by": by or requester(),
+                                 "verb": verb, "at": time.time(), "pid": os.getpid()}, indent=None)
+    except Exception:  # health: allow BLE001 -- an unwritable home costs the reason, not the restart
+        logging.getLogger(__name__).debug("Could not record the restart reason", exc_info=True)
+
+
+def read(home: Optional[Path] = None, *, consume: bool = False) -> Optional[dict]:
+    """The fresh reason record, or None. ``consume`` removes it (the next gateway's boot)."""
+    path = reason_path(home)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if consume:
+        try:
+            path.unlink()
+        except OSError:
+            pass
+    if not isinstance(data, dict) or time.time() - float(data.get("at") or 0) > FRESH_SECONDS:
+        return None
+    return data
+
+
+def card_line(record_: Optional[dict]) -> str:
+    """``<reason> (requested by X)`` for the restart card and the exit record."""
+    if not record_:
+        return UNPLANNED
+    reason = _clean(record_.get("reason")) or NO_REASON
+    by = _clean(record_.get("requested_by"))
+    return f"{reason} (requested by {by})" if by else reason
+
+
+ENV_REASON = "HERMES_RESTART_REASON"
+ENV_BY = "HERMES_RESTART_REQUESTED_BY"
+# `hermes update` modes that never restart a gateway.
+_UPDATE_NO_RESTART = ("check", "plan", "list_venv_holders", "post_swap", "rollback", "no_gateway_restart")
+
+
+def for_gateway_restart(handler):
+    """``hermes gateway restart``: resolve the reason, write the reason file, then restart."""
+    def run(args):
+        record(resolve("gateway restart", getattr(args, "reason", None)), "gateway restart")
+        return handler(args)
+    return run
+
+
+def for_update(handler):
+    """``hermes update``: resolve the reason up front (refusing an agent before any work) and hand
+    it to the fleet restart through the environment, which the post-swap child inherits."""
+    def run(args):
+        if not any(getattr(args, name, None) for name in _UPDATE_NO_RESTART):
+            given = getattr(args, "reason", None)
+            if getattr(args, "gateway", False) and not _clean(given):
+                given = _pending_update_reason() or NO_REASON  # /update and app updates never refuse
+            os.environ.setdefault(ENV_REASON, resolve("update", given))
+            os.environ.setdefault(ENV_BY, requester())
+        return handler(args)
+    return run
+
+
+def record_from_environment(verb: str = "update") -> None:
+    """The fleet restart's half of :func:`for_update`: record the reason right before restarting."""
+    if reason := os.environ.get(ENV_REASON):
+        record(reason, verb, by=os.environ.get(ENV_BY) or None)
+
+
+def _pending_update_reason() -> Optional[str]:
+    try:
+        from gateway.update_notifications import read_pending
+        found = read_pending(_home(None))
+    except Exception:  # health: allow BLE001 -- a missing or unreadable record means no reason
+        return None
+    return _clean((found[1] if found else {}).get("reason")) or None
+
+
+def without_reason(argv: list[str]) -> list[str]:
+    """``argv`` minus ``--reason``: a post-swap child gets it from the environment, and an older
+    target release's parser would reject the flag."""
+    out, skip = [], False
+    for item in argv:
+        if skip:
+            skip = False
+        elif item == "--reason":
+            skip = True
+        elif not item.startswith("--reason="):
+            out.append(item)
+    return out
+
+
+def current() -> str:
+    """The card line for a restart the CLI asked for: the fresh reason, else "no reason given"."""
+    return card_line(found) if (found := read()) else NO_REASON
+
+
+_NOTED: list[Optional[str]] = [None]
+
+
+def note(line: Optional[str]) -> None:
+    """Remember this process's restart line for its exit record (``mark_exited``)."""
+    if line:
+        _NOTED[0] = line
+
+
+def noted() -> Optional[str]:
+    return _NOTED[0]

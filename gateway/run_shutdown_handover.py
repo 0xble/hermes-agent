@@ -33,6 +33,8 @@ def request_restart(self, *, detached: bool = False, via_service: bool = False,
         self._restart_task = Context().run(lambda: asyncio.create_task(hand_over()))
         return True
     self._restart_reason = reason.strip() if isinstance(reason, str) and reason.strip() else None
+    from hermes_cli.restart_reason import note
+    note(self._restart_reason)
     self._restart_requested = True
     self._restart_detached = detached
     self._restart_via_service = via_service

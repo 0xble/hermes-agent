@@ -5240,11 +5240,10 @@ def _start_gateway_make_restart_signal_handler(runner):
     def restart_signal_handler():
         # systemd's `reload` verb (ExecReload=kill -USR1) lands here too; say so, because operators
         # expect `reload` to mean an in-process config reload, not a drain-and-relaunch (#117267).
-        logger.info(
-            "SIGUSR1 received (systemctl reload / hermes gateway restart): performing a graceful "
-            "gateway restart — drain active turns, exit, supervisor relaunches. Not an in-process "
-            "config reload.")
-        runner.request_restart(detached=False, via_service=True)
+        logger.info("SIGUSR1 received (systemctl reload / hermes gateway restart): performing a graceful gateway "
+                    "restart — drain active turns, exit, supervisor relaunches. Not an in-process config reload.")
+        from hermes_cli.restart_reason import current as _restart_reason
+        runner.request_restart(detached=False, via_service=True, reason=_restart_reason())
     return restart_signal_handler
 
 

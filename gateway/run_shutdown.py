@@ -1330,8 +1330,8 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
                 return "⚠️ Hermes is restarting — your current task will be interrupted. " + guidance
             guidance = ("I'll try to resume automatically where we left off." if automatic else
                         "send any message and I'll try to pick up where we left off.")
-            return ("⚠️ Hermes is shutting down — your current task will be interrupted. "
-                    "When it is back online, " + guidance)
+            return (f"⚠️ Hermes is shutting down{f' ({reason})' if reason else ''} — your current task will be "
+                    "interrupted. When it is back online, " + guidance)
 
         restart_key = None
         if restart_source is not None:

@@ -338,6 +338,7 @@ Options:
 |--------|-------------|
 | `--all` | On `start` / `restart` / `stop`: act on **every profile's** gateway, not just the active `HERMES_HOME`. Useful if you run multiple profiles side-by-side and want to restart them all after `hermes update`. |
 | `-y`, `--yes` | On `stop` / `restart`: when the gateway is running chat turns, cron jobs or background delegations, the command lists them and asks `y/N` before interrupting them. `--yes` skips the question. With no terminal to ask on (scripts, cron) it refuses unless `--yes` is passed. `--interrupt` is an alias. |
+| `--reason` | On `restart`: why the gateway restarts. It appears on the restart card in active chats and home channels ("🔄 Restarting: <reason> (requested by <who>)") and in the gateway's lifecycle record. A terminal asks for one, and a run from an agent session (a Hermes terminal command, Claude Code) is refused without it. Scripts and Hermes's own restarts are recorded as "no reason given" with their process. `HERMES_RESTART_REASON` in the environment works the same way, for callers that must also run on older releases. A restart signal with no recorded reason (a bare `kill`, a supervisor relaunch) is reported as "unplanned restart, no reason given". |
 | `--detach` | On `restart`: when no gateway service is installed, start the replacement in the background (the way `hermes gateway ensure` starts one) instead of in the current terminal. The desktop app and the updater's recovery restart pass it so their short-lived restart call never becomes the gateway itself. Service, supervisor and Windows-task restarts are unchanged. |
 | `--no-supervise` | On `run`: inside the s6-overlay Docker image, opt out of auto-supervision and use pre-s6 foreground semantics — gateway runs as the container's main process with no auto-restart. No-op outside the s6 image. Equivalent to setting `HERMES_GATEWAY_NO_SUPERVISE=1`. |
 | `--external-supervisor` | On `run`: declare that a wrapper-provided process manager owns the foreground gateway. Use this when `sudo`, `env -i`, or another wrapper strips launchd/systemd's native environment marker. In-chat restarts and updates exit back to that manager instead of spawning a detached replacement. |
@@ -2183,7 +2184,7 @@ source-versus-bundle behavior, lazy-install policy, and maintainer commands.
 ## `hermes update`
 
 ```bash
-hermes update [--gateway] [--check] [--plan] [--no-backup] [--backup] [--yes]
+hermes update [--reason "<why>"] [--gateway] [--check] [--plan] [--no-backup] [--backup] [--yes]
 ```
 
 Updates an admitted source checkout and prepares dependencies through PM.
@@ -2199,6 +2200,7 @@ external update owner. See [Updating & Uninstalling](../getting-started/updating
 | `--set-channel CHANNEL` | Persist the update channel for this source installation without applying an update: `stable` (published releases) or `main` (every commit). Bundled applications have a fixed build channel and refuse channel changes. |
 | `--channel CHANNEL` | Select a source channel for this invocation only (`stable` or `main`); nothing is saved. |
 | `--branch NAME` | Select a source branch for this invocation; takes precedence over source channel selection. |
+| `--reason` | Why the gateways restart after this update, recorded and shown the same way as `hermes gateway restart --reason`. Required the same way, except for modes that never restart (`--check`, `--plan`, `--list-venv-holders`, `--rollback`, `--no-gateway-restart`) and `--gateway`, which takes the pending `/update` record's reason. |
 | `--gateway` | Internal mode used by the messaging `/update` command. Uses file-based IPC for prompts and progress streaming instead of reading from terminal stdin. Not a gateway restart flag. |
 | `--check` | Check whether an update is available without pulling, installing dependencies, or restarting anything. |
 | `--plan` | Print the update plan and exit without changing anything: install kind (git/Docker/Nix/apt), every running Hermes service across all profiles with its supervisor and running code version, and how each will be restarted. On image- or package-managed installs, reports the correct external update command instead. Read-only. |

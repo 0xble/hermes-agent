@@ -358,3 +358,23 @@ S3 landed before S2 (its code-SHA ledger column works without releases). S2 is *
 
 Contract tests: `tests/gateway/test_process_exit_after_stop.py`, `tests/tools/test_local_temp_dir.py`, `tests/gateway/test_multiplex_notice_egress_profile_adapter.py`, `tests/gateway/test_native_fifo_outbox_identity.py`, `tests/gateway/test_shutdown_unstarted_turn_replay.py`, `tests/gateway/test_restart_resume_pending.py`, `tests/gateway/test_resume_queued_followup.py`, `tests/gateway/test_turn_state_db_off_loop.py`, `tests/plugins/test_telegram_update_admission.py`, `tests/gateway/test_fifo_media_settlement_no_stall.py`, `tests/gateway/test_superseded_queued_rows.py`, `tests/tools/test_process_registry_shutdown_survivors.py`,
   `tests/gateway/test_progress_card_restart_cleanup.py`.
+
+## Restart reasons
+
+Brian, 2026-11-29: `hermes gateway restart` and `hermes update` say why. `hermes_cli/restart_reason.py`
+owns it.
+
+- **Who must give a reason:** `--reason`, else `HERMES_RESTART_REASON`, else the shell-guard
+  `HERMES_RESTART_EMERGENCY` value. A terminal is asked. An agent session (`HERMES_SESSION_*`,
+  `CLAUDECODE`) is refused with exit 2. Scripts and Hermes's own spawns record "no reason given"
+  with their process.
+- **Update exemptions:** update modes that never restart need none. `update --gateway` takes the
+  pending `/update` record's reason. The reason reaches the fleet restart through the environment,
+  and the post-swap argv drops `--reason` so an older target parser never sees it.
+- **The reason file:** `<root>/state/gateway.restart-reason.json`, fresh for 15 minutes, written
+  before any signal, kickstart or bootout. "No reason given" never replaces a fresh real reason.
+- **What the gateway does with it:** the shutdown signal handler sets `_restart_reason` from it.
+  Without it, a planned restart records "no reason given", and a marker-less signal (kill,
+  kickstart, crash relaunch) records "unplanned restart, no reason given". SIGUSR1 passes the
+  reason to `request_restart`. The card shows it, `mark_exited` stores `restart_reason`, and the
+  next boot's `record_startup` stores `prior_restart_reason` and removes the file.
