@@ -10,6 +10,7 @@ from hermes_cli.web_routers.sessions import manage_router
 from tests.fixtures.storage_holder import raw_holder
 from tests.fixtures.storage_seed import seed_session
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 
 
@@ -25,7 +26,7 @@ async def test_snapshot_reports_real_counters_and_absent_import_anchor(tmp_path,
     raw_holder(store)._execute_write(lambda c: c.execute('UPDATE sessions SET runtime_revision=7, runtime_generation=3'))
     app.state.session_authority = SessionAuthority(SimpleNamespace(_draining=False),
         profile_id=str(tmp_path), instance_id='snapshot-owner',
-        epoch=store.runtime.begin_epoch(instance_id='snapshot-owner'), persistence=store)
+        epoch=begin_runtime_epoch(store, instance_id='snapshot-owner'), persistence=store)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://localhost') as client:
         path = '/api/sessions/snapshot-session/mutation-snapshot'
         assert (await client.get(path)).status_code == 401

@@ -6,6 +6,7 @@ import pytest
 
 from persistence.core.errors import AuthorityRefusal
 from tests.fixtures.storage_seed import seed_session
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 _ONE_PX_PNG = bytes.fromhex(
     "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4"
@@ -16,7 +17,8 @@ _ONE_PX_PNG = bytes.fromhex(
 async def _authority(tmp_path, monkeypatch, answer):
     from gateway.config import GatewayConfig, Platform
     from gateway.session import SessionSource, SessionStore
-    from gateway.session_authority import LiveSession, initialize_session_authority
+    from gateway.session_authority import LiveSession
+    from tests.fakes.runtime_owner import initialize_session_authority
 
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
     store = SessionStore(tmp_path / 'sessions', GatewayConfig())
@@ -156,7 +158,7 @@ async def test_discarding_a_lost_image_turn_releases_its_committed_bytes(tmp_pat
     committed = store.admissions.get(admission_id=receipt.admission_id).payload[
         'attachments_v1']['media'][0]['path']
     row = store.admissions.claim(epoch=authority.epoch, session_id='s')
-    authority.epoch = store.runtime.begin_epoch(instance_id='restarted')
+    authority.epoch = begin_runtime_epoch(store, instance_id='restarted')
     store.admissions.recover(epoch=authority.epoch)
     await authority.resolve_unknown(actor, SessionRef('p', 's'), receipt.admission_id, row.generation)
     assert store.admissions.get(admission_id=receipt.admission_id).status == 'terminal'

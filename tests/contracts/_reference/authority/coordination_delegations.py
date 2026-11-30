@@ -316,7 +316,8 @@ class DelegationLedger:
             delegation_id=DelegationId(row["delegation_id"]), origin_session=row["origin_session"], state=row["state"],
             dispatched_at=row["dispatched_at"], completed_at=row["completed_at"], result=copy.deepcopy(row["result"]),
             delivery_state=DeliveryState(row["delivery_state"]), delivery_attempts=row["delivery_attempts"],
-            origin_session_id=row["origin_session_id"] or "")
+            origin_session_id=row["origin_session_id"] or "",
+            **{key: _json_object(_json_object(row["task"]).get(key)) for key in ("child_execution", "unit_execution")})
 
     def list_finished_delegations(self, *, origin_ui_session_id: str = '', parent_session_id: str = '', limit: int = 20, now: Optional[float] = None) -> tuple[FinishedDelegationRow, ...]:
         selectors = [(column, value) for column, value in (("origin_ui_session_id", origin_ui_session_id), ("parent_session_id", parent_session_id)) if value]

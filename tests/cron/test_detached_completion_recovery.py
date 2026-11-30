@@ -12,6 +12,7 @@ from persistence.authority.runtime import Reset
 from tests.cron.test_cron_recovery import _owner
 from tests.fixtures.storage_holder import raw_holder
 from tests.fixtures.storage_read import session_row
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 
 def claim_session_input(db, *, epoch, session_id):
@@ -50,7 +51,7 @@ def test_terminal_execution_reconciles_canonical_result_without_status_poll(tmp_
                 receipt = await session_cron.operation(owner, 'submit', {
                     'job_id': job['id'], 'request_id': fire, 'extra_prompt': None})
                 row = claim_session_input(db, epoch=owner.epoch, session_id=receipt['session_id'])
-                owner.epoch = db.runtime.begin_epoch(instance_id='replacement')
+                owner.epoch = begin_runtime_epoch(db, instance_id='replacement')
                 db.admissions.recover(epoch=owner.epoch)
                 result = [True, '# Output', 'CAPTURED_ONCE', None]
                 journal = _journal(job, fire, receipt, result=result)
@@ -107,7 +108,7 @@ def test_captured_completion_retires_registered_worker_in_previous_epoch(tmp_pat
                 if adopt:
                     db.worker_executions.adopt(epoch=owner.epoch, **scope)
                 journal = _journal(job, fire, receipt, result=[True, '# Output', 'CAPTURED', None])
-                owner.epoch = db.runtime.begin_epoch(instance_id='replacement')
+                owner.epoch = begin_runtime_epoch(db, instance_id='replacement')
                 db.admissions.recover(epoch=owner.epoch)
                 lost = get_session_admission(db, admission_id=row['admission_id'])
                 assert _worker_status(db) == 'unknown'
@@ -144,7 +145,7 @@ def test_status_poll_that_recovers_a_detached_completion_reports_its_result(tmp_
                                           adoption_secret='x' * 32)
                 result = [True, '# Output', 'CAPTURED', None]
                 _journal(job, fire, receipt, result=result)
-                owner.epoch = db.runtime.begin_epoch(instance_id='replacement')
+                owner.epoch = begin_runtime_epoch(db, instance_id='replacement')
                 db.admissions.recover(epoch=owner.epoch)
                 assert get_session_admission(db, admission_id=row['admission_id'])['status'] == 'unknown'
                 polled = await session_cron.operation(owner, 'status', receipt)
@@ -173,7 +174,7 @@ def test_cancel_before_submit_receipt_reaches_detached_worker(tmp_path, monkeypa
                 # The external process cannot see the owner's threading.Event.
                 assert _cancel_path(job['id'], fire).exists()
                 _journal(job, fire, receipt)
-                owner.epoch = db.runtime.begin_epoch(instance_id='replacement')
+                owner.epoch = begin_runtime_epoch(db, instance_id='replacement')
                 db.admissions.recover(epoch=owner.epoch)
                 assert json.loads(_cancel_path(job['id'], fire).read_text()) == {'cancelled': True}
             asyncio.run(probe())

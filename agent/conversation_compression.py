@@ -3374,15 +3374,19 @@ def _publish_rotated_compaction(
         watermark=(lease.watermark if _foreign_tail_ceiling is not None else None),
         watermark_ceiling=_foreign_tail_ceiling,
     )
+    from agent.conversation_compression_publication import retry_publication
     if store is not None:
+        from agent.conversation_compression_archive import adopt_one_per_uid
         from persistence.conversation.lineage import CompressionChild
         from persistence.conversation.messages import NewMessage, ReplaceResult, stamp_live
-        stamps = store.lineage.publish_compression_child(
-            old_session_id, CompressionChild(session_id=new_session_id, **child),
-            [NewMessage.from_live(message) for message in compressed], **lease_terms)
+        adopt_one_per_uid(compressed)
+        # A busy publication replays the same candidate (built once); the parent flush above stays outside it.
+        stamps = retry_publication(store.lineage.publish_compression_child, old_session_id,
+            CompressionChild(session_id=new_session_id, **child),
+            [NewMessage.from_live(message) for message in compressed], publication_seed=publication_seed,
+            **lease_terms)
         stamp_live(compressed, ReplaceResult(rows=stamps))
     else:
-        from agent.conversation_compression_publication import retry_publication
         retry_publication(agent._session_db.publish_compression_child, publication_seed=publication_seed,
             parent_session_id=old_session_id, child_session_id=new_session_id, messages=compressed, **child,
             **lease_terms)

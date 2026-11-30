@@ -11,6 +11,7 @@ from persistence.core.errors import AuthorityRefusal
 from tests.fixtures.storage_holder import raw_holder
 from tests.fixtures.storage_seed import seed_session
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 
 def test_lost_ack_reopens_owner_and_replays_same_ledger_receipt(tmp_path):
@@ -18,7 +19,7 @@ def test_lost_ack_reopens_owner_and_replays_same_ledger_receipt(tmp_path):
     db = storage_handle(tmp_path)
     seed_session(db, 'parent', 'cli')
     handle = storage_handle(tmp_path)
-    epoch = db.runtime.begin_epoch(instance_id='first')
+    epoch = begin_runtime_epoch(db, instance_id='first')
     db.worker_executions.register(epoch=epoch, execution_id='worker', session_id='parent',
                                   generation=0, kind='compute', adoption_secret='private')
     scope = dict(epoch=epoch, execution_id='worker', session_id='parent', generation=0,
@@ -39,7 +40,7 @@ def test_lost_ack_reopens_owner_and_replays_same_ledger_receipt(tmp_path):
             store._apply('delegation.dispatch', payload)
         db.close()
         db = storage_handle(tmp_path)
-        replacement = db.runtime.begin_epoch(instance_id='second')
+        replacement = begin_runtime_epoch(db, instance_id='second')
         with pytest.raises(AuthorityRefusal, match='stale_epoch'):
             store.retry_pending()
         adopted = db.worker_executions.adopt(epoch=replacement, execution_id='worker', session_id='parent',
@@ -68,7 +69,7 @@ def test_receipt_fences_wrong_session_generation_and_owner_epoch(tmp_path):
         seed_session(db, 'parent', 'cli')
         seed_session(db, 'foreign', 'cli')
         handle = storage_handle(tmp_path)
-        epoch = db.runtime.begin_epoch(instance_id='first')
+        epoch = begin_runtime_epoch(db, instance_id='first')
         db.worker_executions.register(epoch=epoch, execution_id='worker', session_id='parent',
                                       generation=0, kind='compute', adoption_secret='private')
         scope = dict(epoch=epoch, execution_id='worker', session_id='parent', generation=0,

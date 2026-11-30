@@ -21,7 +21,7 @@ from dataclasses import dataclass, field, fields
 from typing import Any, Optional
 
 from agent.agent_runtime_helpers_placeholders import hidden_interrupt_placeholder_row
-from agent.codex_responses_adapter import _summarize_user_message_for_log
+from agent.codex_responses_adapter import _summarize_user_message_for_log, extract_developer_prompt
 from agent.fast_mode import begin_turn as begin_fast_mode_turn
 from agent.message_metadata import append_message, without_persistence_fields
 from agent.message_sanitization import _repair_tool_call_arguments, _sanitize_surrogates
@@ -61,6 +61,7 @@ from agent.turn_iteration_prep import (
 )
 from agent.turn_loop_errors import handle_outer_loop_error
 from agent.turn_preflight_gate import run_preflight_gate
+from agent.turn_proactive_prune import route_change_offload
 from agent.turn_request_assembly import assemble_api_request
 from agent.turn_response_check import check_api_response
 from agent.turn_response_intake import normalize_model_response
@@ -68,6 +69,17 @@ from agent.turn_tool_round import run_tool_round
 from hermes_logging import set_session_context
 from tools.skill_provenance import set_current_write_origin
 from utils import base_url_host_matches
+from session_rules.turns import (  # noqa: F401 -- callers and tests import these names from here
+    _CODEX_ACK_CONTINUATION_NUDGE,
+    _CODEX_INCOMPLETE_NUDGE,
+    _DEGENERATE_FINAL_NUDGE,
+    _DROPPED_TOOLCALL_NUDGE_CONTENT,
+    _EMPTY_TOOL_RESPONSE_NUDGE,
+    _LEGACY_LENGTH_CONTINUATION_NETWORK_STUB,
+    _LENGTH_CONTINUATION_DROPPED_TOOLS_PREFIX,
+    _LENGTH_CONTINUATION_NETWORK_STUB,
+    _LENGTH_CONTINUATION_OUTPUT_LIMIT,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -500,9 +512,11 @@ def _print_nous_entitlement_guidance(agent, capability: str) -> bool:
 
 
 def _system_prompt_for_hooks(api_kwargs: Any, request_messages: Any) -> Any:
-    """System prompt as sent to the provider (``system`` / ``instructions`` / ``messages[0]``)
+    """System prompt as sent to the provider (``system`` / ``developer`` / ``instructions`` / ``messages[0]``)
     for observability hooks; None when the request carries none."""
     system_prompt = api_kwargs.get("system")
+    if system_prompt is None:
+        system_prompt = extract_developer_prompt(request_messages)
     if system_prompt is None:
         system_prompt = api_kwargs.get("instructions")
     if system_prompt is None and isinstance(request_messages, list) and request_messages:
@@ -1008,24 +1022,6 @@ def _stored_prompt_matches_runtime(agent, prompt: str) -> bool:
     return True
 
 
-# Named so _is_synthetic_compression_user_turn can recognize a crash-persisted nudge by
-# content (SessionDB projection strips the _length_continuation_nudge tag).
-_LENGTH_CONTINUATION_NETWORK_STUB = (
-    "[System: The previous response was cut off by a network error mid-stream — a transport "
-    "interruption, NOT a change in your capabilities. Your tools are still fully available; call "
-    "them as normal and ignore any earlier claim that you lack tool access. Continue the task "
-    "from where you left off. Do not restart or repeat prior text.]"
-)
-_LENGTH_CONTINUATION_OUTPUT_LIMIT = (
-    "[System: Your previous response was truncated by the output length limit. Continue exactly "
-    "where you left off. Do not restart or repeat prior text. Finish the answer directly.]"
-)
-# Pre-#74990 wording; kept so crash-persisted nudges from older sessions are still recognized.
-_LEGACY_LENGTH_CONTINUATION_NETWORK_STUB = (
-    "[System: The previous response was cut off by a network error mid-stream. Continue exactly "
-    "where you left off. Do not restart or repeat prior text. Finish the answer directly.]"
-)
-_LENGTH_CONTINUATION_DROPPED_TOOLS_PREFIX = "[System: Your previous tool call "
 _DROPPED_TOOL_ARGUMENTS_LARGE_THRESHOLD_CHARS = 8_000 * CHARS_PER_TOKEN
 def _get_continuation_prompt(is_partial_stub: bool, dropped_tools: Optional[list[str]] = None,
     dropped_tool_argument_chars: int = 0, dropped_tool_continuation_count: int = 0) -> str:
@@ -1042,44 +1038,6 @@ def _get_continuation_prompt(is_partial_stub: bool, dropped_tools: Optional[list
             "before it could be delivered. Re-issue the same tool call unchanged. The action was not "
             "executed. The cut was not a capability change — your tools remain fully available.]")
     return _LENGTH_CONTINUATION_NETWORK_STUB if is_partial_stub else _LENGTH_CONTINUATION_OUTPUT_LIMIT
-
-# Codex/Responses turns that returned only internal reasoning: a bare retry would be
-# byte-identical, so the model repeats it.
-_CODEX_INCOMPLETE_NUDGE = (
-    "[System: Your previous response contained only internal reasoning and never produced a "
-    "visible answer or tool call. Do not keep thinking. Produce your final answer as plain text "
-    "now (or make the tool call you were planning).]"
-)
-
-
-# Re-prompt after an acknowledgment-only Codex/Responses reply.
-_CODEX_ACK_CONTINUATION_NUDGE = (
-    "[System: Continue now. Execute the required tool calls and only send your final answer "
-    "after completing the task.]"
-)
-
-# Re-prompt after a collapsed fragment ended a turn that had done real tool work (#103483). Asks
-# for the same answer again when it WAS complete, so a false positive costs one call, never the answer.
-_DEGENERATE_FINAL_NUDGE = (
-    "[System: Your previous message ended the turn with a fragment that is not a usable answer. "
-    "If the task is unfinished, continue it and then give the complete answer. If that fragment "
-    "WAS your complete answer, send it again exactly as before.]"
-)
-
-# Re-prompt for finish_reason="tool_calls" with empty tool_calls (an interrupt mid-retry can persist it).
-_DROPPED_TOOLCALL_NUDGE_CONTENT = (
-    "Your previous turn indicated a tool call but none was included. Do not narrate a plan or "
-    "restate intent — issue the actual tool call now to continue the task."
-)
-
-# Re-prompt for an empty response after tool calls (#9400); the metadata flag does not
-# survive SessionDB projection, so it is matched by content.
-_EMPTY_TOOL_RESPONSE_NUDGE = (
-    "You just executed tool calls but returned an empty response. Please process the tool "
-    "results above and continue with the task."
-)
-
-
 
 
 # Memo for send-path tool-call argument canonicalization (re-run on every historical call
@@ -1377,7 +1335,8 @@ def _redecorate_prompt_cache_for_provider(
             # Clamp per-destination: a configured 1h regresses to 5m on
             # Qwen/Alibaba routes, whose context cache is 5m-only (#84733).
             cache_ttl=effective_cache_ttl(agent._cache_ttl, provider=agent.provider, model=agent.model,
-                                          base_url=getattr(agent, "base_url", "") or ""),
+                                          base_url=getattr(agent, "base_url", "") or "",
+                                          auto=getattr(agent, "_cache_ttl_auto", False)),
             native_anthropic=agent._use_native_cache_layout,
             static_system_prefix=static if isinstance(static, str) else None,
             session_system_prompt=agent._cached_system_prompt,
@@ -1820,6 +1779,7 @@ def _run_conversation_turn(
         if _run_phase(begin_iteration, agent, s).action == "break":
             break
         _run_phase(prepare_iteration, agent, s)
+        _run_phase(route_change_offload, agent, s)
         before_api_call = getattr(agent, "_gateway_before_api_call", None)
         if callable(before_api_call):
             before_api_call(s)
@@ -1921,6 +1881,7 @@ def run_conversation(
     from agent.proxy_request_class import bind_aux_request_turn
     from agent.turn_context import export_current_turn_boundary
     from agent.turn_finalizer import fence_result_reply, settle_held_final
+    from agent.prompt_cache_lifecycle import end_turn_prompt_cache_warming
     from agent.voice_turn_route import end_voice_turn_route
     from tools.vision_tools_history_budget import native_turn_images
 
@@ -1967,6 +1928,9 @@ def run_conversation(
             end_voice_turn_route(agent)
             from agent.turn_preflight_gate import _clear_preflight_output_state
             _clear_preflight_output_state(agent)
+            # Every turn exit (early returns included): a machine session stops warming; a chat a
+            # person types into keeps its budget of keep-alives while idle (prompt_cache_lifecycle).
+            end_turn_prompt_cache_warming(agent)
     fence_result_reply(result)
     # Joined before settle_held_final so a held transform sees the lead, unless a collapsed partial already ran it.
     from agent.primary_auth_fallback import lead_failed_turn_with_primary_auth

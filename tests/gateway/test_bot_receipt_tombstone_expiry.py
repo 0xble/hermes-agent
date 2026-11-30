@@ -17,6 +17,7 @@ from persistence_assembly import open_persistence, profile_scope
 from tests.fixtures.storage_holder import raw_holder
 from tests.fixtures.storage_seed import seed_session
 from tools.bot_live_delivery import _locked, _read, _write
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 KEY = "a" * 32
 
@@ -35,7 +36,7 @@ def _delete(db, epoch, session_id, *, days_ago):
 
 def _receipt_then_deleted(tmp_path, *, status, days_ago, **fields):
     db = open_persistence(profile_scope(home=tmp_path))
-    epoch = db.runtime.begin_epoch(instance_id="owner")
+    epoch = begin_runtime_epoch(db, instance_id="owner")
     seed_session(db, "botchat", "cli")
     admission, _ = db.admissions.admit(epoch=epoch, principal_id="owner", session_id="botchat",
                                        request_id="bot:" + KEY, payload={"text": "ping"})

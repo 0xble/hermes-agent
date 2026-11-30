@@ -10,7 +10,7 @@ import uuid
 import pytest
 
 from persistence.sqlite.authority._admission_store import admit_session_input
-from persistence.sqlite.authority._runtime_ends import begin_runtime_epoch
+from tests.fakes.runtime_owner import begin_runtime_epoch
 from persistence.sqlite.conversation._store.messages import append_message, get_messages
 from persistence.sqlite.conversation._store.sessions import create_session, delete_empty_sessions, get_session
 from tests.contracts._scopes import MEDIA_ROOT

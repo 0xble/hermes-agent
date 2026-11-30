@@ -23,7 +23,7 @@ async def test_reserved_worker_persists_while_runtime_drains(tmp_path):
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         seed_session(store, 'owned', 'cli')
-        epoch = store.runtime.begin_epoch(instance_id='owner')
+        epoch = begin_runtime_epoch(store, instance_id='owner')
         authority = SimpleNamespace(epoch=epoch, profile_id=str(tmp_path), persistence=store,
             _require_admission_open=lambda: None, logical_owner=lambda sid: sid, sessions={})
         row, _ = store.admissions.admit(epoch=epoch, principal_id='human', session_id='owned', request_id='input', payload={})

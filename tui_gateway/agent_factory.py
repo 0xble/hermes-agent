@@ -308,8 +308,8 @@ def _persist_live_session_runtime(session: dict | None) -> None:
     from persistence.conversation.sessions import ReplaceSessionConfig
     try:
         with _persistence_for(db) as persistence:
-            row = db.get_session(session_key) or {}
-            model_config = _runtime_model_config(agent, _parse_model_config(row.get("model_config")))
+            row = persistence.sessions.get(session_key)
+            model_config = _runtime_model_config(agent, row.model_config if row is not None else None)
             if not getattr(agent, "_provider_fallback_active", False):
                 # The live route is the session's own (a pick, or the restored primary), not a fallback's.
                 from agent.fallback_session_route import clear_fallback_markers

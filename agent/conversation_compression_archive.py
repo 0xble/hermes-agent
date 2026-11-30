@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from inspect import getattr_static
 import json
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from persistence.conversation.messages import HeldCoverage, HeldMessage, NewMessage, Watermark, stamp_live
 from persistence.core.identity import MessageId, SessionId
@@ -93,26 +93,42 @@ def held_message(message: dict[str, Any]) -> HeldMessage:
         own_row=bool(message.get(OWN_ROW)), retired_row=bool(message.get(RETIRED_ROW)))
 
 
+def adopt_one_per_uid(messages: list[dict[str, Any]]) -> None:
+    """Stamp each handoff dict's ``message_uid`` and keep the last position of a repeated one, in place.
+
+    A compaction commit stores one active row per uid (the newest position); the caller adopts that
+    generation before the commit stamps row state back by position, so no kept dict goes unstamped and
+    a later flush cannot re-append a dropped duplicate as a second live copy."""
+    from agent.message_metadata import stamp_message_uid
+    from persistence.sqlite.conversation._store.identity import _newest_message_uid_rows
+    for message in messages:
+        stamp_message_uid(message)
+    messages[:] = _newest_message_uid_rows(messages)
+
+
 def commit_compaction(
     session_db: Any, persistence: Any, session_id: str, compacted_messages: list[dict[str, Any]], *,
-    best_effort: bool = False, **kwargs: Any,
+    best_effort: bool = False, retry: Optional[Callable[..., Any]] = None, **kwargs: Any,
 ) -> None:
     """``archive_and_compact(session_id, compacted_messages, **kwargs)``: ``MessageRepository.compact`` on the
     storage interface handle *persistence*, which stamps each dict with the row state the commit gave it as
     the store's own writer does, else the method of *session_db*, a client of the file's owner. Held dicts
     become held records; a ``None`` ``covered_ids`` keeps the watermark path. ``best_effort``: an optional
-    rewrite (proactive prune, micro-compaction), which a client store admits non-stickily."""
+    rewrite (proactive prune, micro-compaction), which a client store admits non-stickily. ``retry(fn, *args)``
+    replays a busy publication: every attempt commits the same candidate, built once."""
+    call = retry or (lambda fn, *args, **kw: fn(*args, **kw))
     if persistence is None:
-        (optional_archive_method(session_db) if best_effort else session_db.archive_and_compact)(
-            session_id, compacted_messages, **kwargs)
+        call((optional_archive_method(session_db) if best_effort else session_db.archive_and_compact),
+             session_id, compacted_messages, **kwargs)
         return
 
     def held(key: str) -> Optional[tuple[HeldMessage, ...]]:
         messages = kwargs.get(key)
         return None if messages is None else tuple(held_message(m) for m in messages if isinstance(m, dict))
 
+    adopt_one_per_uid(compacted_messages)
     watermark, covered_ids = kwargs.get("watermark"), kwargs.get("covered_ids")
-    result = persistence.messages.compact(
+    result = call(persistence.messages.compact,
         SessionId(session_id), [NewMessage.from_live(m) for m in compacted_messages],
         watermark=None if watermark is None else Watermark(MessageId(int(watermark)) if watermark else None),
         carried_tail_count=kwargs.get("tail_count", 0), lock_holder=kwargs.get("lock_holder"),

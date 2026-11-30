@@ -12,6 +12,7 @@ from gateway.session_contract import SessionActor, SessionRef, Submission
 from gateway.config import Platform
 from tests.fixtures.storage_seed import seed_session
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 
 def _runner():
@@ -52,7 +53,7 @@ async def test_submit_persists_viewer_provenance_and_restart_accepts_it(monkeypa
     db = storage_handle(tmp_path)
     try:
         seed_session(db, sid, "telegram")
-        epoch = db.runtime.begin_epoch(instance_id="first")
+        epoch = begin_runtime_epoch(db, instance_id="first")
         _native_row(db, epoch, sid, route)
 
         authority = SessionAuthority(

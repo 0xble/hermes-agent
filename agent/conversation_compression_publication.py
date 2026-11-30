@@ -209,7 +209,9 @@ def _commit_compaction(
     commit_started_at = time.monotonic()
     split_status = "not_applicable"
     old_session_id: Optional[str] = None  # bound only once rotation begins
-    if agent._session_db:
+    from agent.agent_init_session import agent_interface
+    # A store-only agent (``persistence=`` without a ``session_db`` client, as the gateway builds them) commits too.
+    if agent._session_db or agent_interface(agent) is not None:
         split_status = "pending"
         try:
             # Pop _compaction_tail tags before the size estimate / rotation: they must not
@@ -240,8 +242,8 @@ def _commit_compaction(
                 from agent.agent_init_session import agent_store
                 from agent.conversation_compression_archive import commit_compaction
                 store = agent_store(agent)
-                retry_publication(commit_compaction, agent._session_db, store,
-                    agent.session_id, persisted, publication_seed=attempt.seed,
+                commit_compaction(agent._session_db, store, agent.session_id, persisted,
+                    retry=functools.partial(retry_publication, publication_seed=attempt.seed),
                     model_config_patch={PROACTIVE_PRUNE_REARM_MODEL_CONFIG_KEY: None},
                     watermark=_held_watermark(agent, lease.watermark, messages, verbatim_tail),
                     lock_holder=lease.holder, tail_count=tail_count, carried_messages=carried_messages,

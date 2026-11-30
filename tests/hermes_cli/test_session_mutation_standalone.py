@@ -34,7 +34,7 @@ async def test_standalone_edits_commit_with_owner_guards(tmp_path, monkeypatch):
     with open_persistence(profile_scope(home=tmp_path)) as store:
         seed_session(store, 'edit-me', 'cli')
         seed_session(store, 'busy', 'cli')
-        epoch = store.runtime.begin_epoch(instance_id='earlier-gateway')
+        epoch = begin_runtime_epoch(store, instance_id='earlier-gateway')
         store.admissions.admit(epoch=epoch, principal_id='p', session_id='busy', request_id='q',
                                payload={'text': 'hi'})
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://localhost',

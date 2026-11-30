@@ -32,6 +32,9 @@ from persistence.sqlite.conversation._store.sessions import (
 )
 from tests.persistence_sqlite.conftest import store_for
 
+# Automatic pruning runs only inside the deletion window (``run_auto_prune_and_vacuum``); open it regardless of the clock.
+pytestmark = pytest.mark.usefixtures("_open_auto_maintenance_window")
+
 IDLE_S = 6 * 3600  # mirror the TUI gateway's default session TTL
 
 

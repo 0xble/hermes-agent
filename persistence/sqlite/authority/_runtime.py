@@ -97,9 +97,14 @@ def _epoch(conn, epoch):
         raise AuthorityRefusal('stale_epoch')
 
 
-def _session(conn, session_id):
-    row = conn.execute('SELECT * FROM sessions WHERE id=?', (session_id,)).fetchone()
-    if row is None:
+def _session(conn, session_id, *, generation_only=False):
+    from ..conversation._store.retirement import retired_in
+    query = ('SELECT runtime_generation FROM sessions WHERE id=?' if generation_only
+             else 'SELECT * FROM sessions WHERE id=?')
+    row = conn.execute(query, (session_id,)).fetchone()
+    # Reclamation may lag the retirement commit. Resolve visibility on this
+    # transaction, not a separate preflight read or the physical row alone.
+    if row is None or retired_in(conn, session_id):
         raise AuthorityRefusal('not_found')
     return row
 
@@ -213,19 +218,33 @@ def _worker_assignment(conn, execution_id, session_id, generation):
     if row['session_id'] != session_id:
         raise AuthorityRefusal('permission_denied')
     if (type(generation) is not int or row['generation'] != generation
-            or _session(conn, session_id)['runtime_generation'] != generation):
+            or _session(conn, session_id, generation_only=True)['runtime_generation'] != generation):
         raise AuthorityRefusal('stale_generation')
     return row
 
 
 def _linked_worker_admission(conn, session_id, generation, owner_epoch, statuses):
-    placeholders = ','.join('?' for _ in statuses)
-    rows = conn.execute(f"""SELECT * FROM session_admissions
-        WHERE generation=? AND owner_epoch=? AND status IN ({placeholders})
-          AND (target_session_id=? OR EXISTS (
-              SELECT 1 FROM json_each(session_admissions.lineage_json) WHERE value=?
-          )) ORDER BY seq""",
-        (generation, owner_epoch, *statuses, session_id, session_id)).fetchall()
+    statuses = tuple(statuses)
+    if statuses == ('started', 'unknown'):
+        # Drive from the narrow covering partial index before fetching historical payload/lineage rows. The
+        # non-terminal set stays literal so SQLite can prove the index predicate at prepare time.
+        rows = conn.execute("""SELECT session_admissions.* FROM session_admissions AS live
+            INDEXED BY idx_session_admissions_worker_adoption
+            JOIN session_admissions ON session_admissions.seq=live.seq
+            WHERE live.status IN ('started','unknown')
+              AND session_admissions.generation=? AND session_admissions.owner_epoch=?
+              AND (session_admissions.target_session_id=? OR EXISTS (
+                  SELECT 1 FROM json_each(session_admissions.lineage_json) WHERE value=?
+              )) ORDER BY session_admissions.seq""",
+            (generation, owner_epoch, session_id, session_id)).fetchall()
+    else:
+        placeholders = ','.join('?' for _ in statuses)
+        rows = conn.execute(f"""SELECT * FROM session_admissions
+            WHERE generation=? AND owner_epoch=? AND status IN ({placeholders})
+              AND (target_session_id=? OR EXISTS (
+                  SELECT 1 FROM json_each(session_admissions.lineage_json) WHERE value=?
+              )) ORDER BY seq""",
+            (generation, owner_epoch, *statuses, session_id, session_id)).fetchall()
     if len(rows) > 1:
         raise AuthorityRefusal('admission_conflict')
     return rows[0] if rows else None

@@ -20,7 +20,7 @@ def test_queued_hosted_document_survives_native_cancel_and_is_released_at_its_ow
     from gateway.session_hosted_attachments import attested_submission_payload
     store = storage_handle(tmp_path)
     seed_session(store, 's', 'test')
-    epoch = store.runtime.begin_epoch(instance_id='current')
+    epoch = begin_runtime_epoch(store, instance_id='current')
     data = b'%PDF-1.4 quarterly report\n'
     native_ref = _document(tmp_path, 'report.pdf', data)
     native, _created = store.admissions.admit(epoch=epoch, principal_id='bot', session_id='s', request_id='native-1',

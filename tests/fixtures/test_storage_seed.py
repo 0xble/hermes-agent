@@ -1,6 +1,7 @@
 """The seed helpers write sessions, transcripts and admission settlements through the storage interface."""
 from tests.fixtures.storage_seed import seed_messages, seed_session, settle_claim
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 TOOL_CALL = {"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{}"}}
 
@@ -38,7 +39,7 @@ def test_seed_messages_appends_each_dict_in_order(tmp_path):
 def test_settle_claim_settles_the_claimed_admission(tmp_path):
     store = storage_handle(tmp_path)
     seed_session(store, "s", "cli")
-    epoch = store.runtime.begin_epoch(instance_id="test")
+    epoch = begin_runtime_epoch(store, instance_id="test")
     admitted, _ = store.admissions.admit(epoch=epoch, principal_id="owner", session_id="s", request_id="r1", payload={"text": "hi"})
     claimed = store.admissions.claim(epoch=epoch, session_id="s")
     assert claimed.admission_id == admitted.admission_id

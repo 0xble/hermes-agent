@@ -12,7 +12,8 @@ from gateway import hosted_room_driver as tasks, hosted_rooms, session_hosted_tr
 from gateway.config import GatewayConfig
 from gateway.runtime_ownership import ProfileOwnership
 from gateway.session import SessionStore
-from gateway.session_authority import admission_row, initialize_session_authority
+from gateway.session_authority import admission_row
+from tests.fakes.runtime_owner import initialize_session_authority
 from gateway.session_group_controls import _disband
 from gateway.session_hosted_member_homes import record_member_home
 from gateway.session_hosted_service import CanonicalHostedRoomService

@@ -3,7 +3,7 @@ import sqlite3
 
 from persistence.core.errors import AuthorityRefusal
 from persistence.sqlite.authority._admission_store import admit_session_input, claim_session_input, recover_session_inputs
-from persistence.sqlite.authority._runtime_ends import begin_runtime_epoch
+from tests.fakes.runtime_owner import begin_runtime_epoch
 from persistence.sqlite.conversation._store.messages import append_message, get_messages
 from persistence.sqlite.conversation._store.sessions import create_session, end_session, get_session
 from persistence.sqlite.workers import _executions

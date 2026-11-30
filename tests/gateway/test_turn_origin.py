@@ -205,7 +205,7 @@ async def bot_chat(tmp_path, monkeypatch):
     row and hands it to ``_handle_message``, which binds the turn like the turn runner and reads it."""
     from gateway import run
     from gateway.run import GatewayRunner
-    from gateway.session_authority import initialize_session_authority
+    from tests.fakes.runtime_owner import initialize_session_authority
     from gateway.session_local import create_local_session
     from gateway.session_local_title import title_new_session
     from hermes_cli.plugin_session import turn_origin

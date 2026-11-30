@@ -59,8 +59,20 @@ class OwnerRule:
 RETRY_HORIZON_S = 7 * 86400
 
 
+_NATIVE_RESTORE_PROVENANCE = ("attended_activity", "absorbed_synthetic")
+
+
 def admission_fingerprint(*, canonical_target: str, payload: Any) -> str:
     """Canonical payload identity after authorization and immutable media capture."""
+    native_input = payload.get("input") if isinstance(payload, dict) else None
+    if isinstance(native_input, dict):
+        envelope = native_input.get("native_text_v1")
+        if isinstance(envelope, dict) and any(key in envelope for key in _NATIVE_RESTORE_PROVENANCE):
+            # The native admission envelope keeps local activity and merge provenance for restore,
+            # not delivery identity, so live and retired exact retries hash without it. Other
+            # metadata, and same-named fields outside this path, stay part of the identity.
+            payload = {**payload, "input": {**native_input, "native_text_v1": {
+                key: value for key, value in envelope.items() if key not in _NATIVE_RESTORE_PROVENANCE}}}
     encoded = json.dumps(
         {"target": canonical_target, "payload": payload},
         ensure_ascii=False,

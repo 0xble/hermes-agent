@@ -3,17 +3,34 @@ from tests.fakes.runtime_owner import begin_runtime_epoch as _begin_owned_runtim
 
 import sqlite3
 from contextlib import closing
+from types import SimpleNamespace
 
 import pytest
 
-from hermes_state import SessionDB
-import hermes_state_runtime as rt
+from tests.persistence_sqlite.core._prune_db import SessionDB, _media_root
+from persistence.core.errors import AuthorityRefusal
+from persistence.sqlite.authority import _admission_store, _mutation
+from persistence.sqlite.workers import _executions
+
+
+def _mutate_runtime_session(db, **kwargs):
+    """The authority's mutation verb as the old store returned it: the receipt result."""
+    return _mutation.mutate_runtime_session(db, **kwargs, media_root=_media_root())[0]
+
+
+# The old runtime store's names, on the backend's authority verbs.
+rt = SimpleNamespace(RuntimeStoreError=AuthorityRefusal, register_worker_execution=_executions.register_worker_execution,
+                     admit_session_input=_admission_store.admit_session_input,
+                     mutate_runtime_session=_mutate_runtime_session)
+
+# The fork suite ran under this directory-wide fixture: admission open, no configured window.
+pytestmark = pytest.mark.usefixtures("_open_auto_maintenance_window")
 
 
 def _retire_without_reclaiming(db, monkeypatch, session_id):
     """Leave the committed retirement boundary as an interrupted cleaner would."""
     with monkeypatch.context() as held:
-        held.setattr("hermes_state_sessions.finish_pending_deletes", lambda *args, **kwargs: None)
+        held.setattr("persistence.sqlite.conversation._store.deletion.finish_pending_deletes", lambda *args, **kwargs: None)
         assert db.delete_session(session_id)
     assert db.get_session(session_id) is None
     assert db._read_one("SELECT id FROM sessions WHERE id=?", (session_id,)) is not None
@@ -58,8 +75,8 @@ def test_input_admission_rechecks_retirement_after_read_probe(tmp_path, monkeypa
 @pytest.mark.parametrize("operation", ["delete", "prune"])
 @pytest.mark.parametrize("blocker", ["worker", "message_trigger"])
 def test_blocked_cleanup_does_not_wedge_other_deletes(tmp_path, monkeypatch, caplog, operation, blocker):
-    import hermes_state_deletion as deletion
-    from hermes_state_mutation_retirement import RETIRED_PREFIX
+    import persistence.sqlite.conversation._store.deletion as deletion
+    from persistence.sqlite.conversation._store.retirement import RETIRED_PREFIX
     with closing(SessionDB(tmp_path / "state.db")) as db:
         epoch = _begin_owned_runtime_epoch(db, instance_id="owner")
         db.create_session("blocked", source="cli")
@@ -129,7 +146,7 @@ def test_retired_parent_rejects_child_row_publication(tmp_path, monkeypatch, pro
 
 @pytest.mark.parametrize("producer", ["local_reset", "branch", "reset"])
 def test_retirement_refuses_local_child_producers(tmp_path, monkeypatch, producer):
-    from hermes_state_local_lineage import reset_local_target
+    from persistence.sqlite.authority._local import reset_local_target
     from tests.persistence_sqlite.housekeeping.test_ledger_delete_consistency import _local_session
     with closing(SessionDB(tmp_path / "state.db")) as db:
         epoch = _begin_owned_runtime_epoch(db, instance_id="owner")
@@ -194,7 +211,7 @@ def test_large_delete_bounds_each_transaction(tmp_path, operation):
         elif operation == "prune":
             assert db.prune_sessions(older_than_days=1) == 1
         else:
-            from hermes_state_runtime import mutate_runtime_session
+            mutate_runtime_session = _mutate_runtime_session
             from tests.fakes.runtime_owner import begin_runtime_epoch
             epoch = begin_runtime_epoch(db, instance_id="delete-test")
             snap = db.get_session("large")
@@ -220,9 +237,9 @@ def test_large_delete_bounds_each_transaction(tmp_path, operation):
 
 @pytest.mark.parametrize("phase", ["retirement", "batch"])
 def test_interrupted_delete_is_invisible_and_next_prune_resumes(tmp_path, monkeypatch, phase):
-    from hermes_state_deletion import finish_pending_deletes
-    from hermes_state_runtime import RuntimeStoreError
-    from hermes_state_timeline import get_session_timeline
+    from persistence.sqlite.conversation._store.deletion import finish_pending_deletes
+    RuntimeStoreError = AuthorityRefusal
+    from persistence.sqlite.conversation._store.timeline import get_session_timeline
 
     path = tmp_path / "state.db"
     db = SessionDB(path)
@@ -282,7 +299,8 @@ def test_interrupted_delete_is_invisible_and_next_prune_resumes(tmp_path, monkey
         db.create_session("doomed", source="cli")
     with pytest.raises(RuntimeStoreError, match="not_found"):
         db.create_session("late-child", source="cli", parent_session_id="doomed")
-    from hermes_state_mutation_retirement import RETIRED_PREFIX, prune_retired_tombstones
+    from persistence.sqlite.conversation._store.retirement import RETIRED_PREFIX
+    from persistence.sqlite.housekeeping._retirement import prune_retired_tombstones
     execute_write(lambda conn: conn.execute(
         "UPDATE state_meta SET value=json_set(value, '$.expires', json('true'), '$.retired_at', 1) WHERE key=?",
         (RETIRED_PREFIX + "doomed",)))
@@ -306,7 +324,7 @@ def test_interrupted_delete_is_invisible_and_next_prune_resumes(tmp_path, monkey
 
 
 def test_tool_payload_bytes_bound_each_transaction(tmp_path):
-    from hermes_state_deletion import DELETE_BYTES
+    from persistence.sqlite.conversation._store.deletion import DELETE_BYTES
 
     db = SessionDB(tmp_path / "state.db")
     try:

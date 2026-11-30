@@ -216,7 +216,7 @@ async def test_a_queued_admission_survives_an_owner_restart_and_is_steered_by_th
         await _submit(before, 'head')
         follower = await _submit(before, 'follower')
         # Owner restart: a new epoch over the same store; both rows were still queued.
-        epoch = before.persistence.runtime.begin_epoch(instance_id='next')
+        epoch = begin_runtime_epoch(before.persistence, instance_id='next')
         before.persistence.admissions.recover(epoch=epoch)
         after = SessionAuthority(before.runner, profile_id='owned', instance_id='next', epoch=epoch,
                                  persistence=before.persistence)

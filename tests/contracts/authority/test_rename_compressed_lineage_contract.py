@@ -8,6 +8,7 @@ from persistence import CapabilityUnsupported, FenceStale, StaleFenceKind
 from persistence.authority import runtime as rt
 from persistence.authority.bindings import local_session_id
 from persistence.conversation.sessions import CANONICAL_BOT_CHAT_TITLE, END_REASON_COMPRESSION, NewSession, SessionQuery, TitleSource
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 PRINCIPAL = "principal-a"
 
@@ -19,7 +20,7 @@ def _compressed(store, root_title=None):
     store.sessions.end("chat", END_REASON_COMPRESSION)
     store.sessions.create(NewSession(session_id="chat-2", source="desktop", parent_session_id="chat"))
     store.sessions.set_auto_title("chat-2", "Plugin para sessoes", source=TitleSource.LLM)
-    return store.runtime.begin_epoch(instance_id="owner")
+    return begin_runtime_epoch(store, instance_id="owner")
 
 
 def _rename(store, epoch, sid, title, request_id, *, expected_revision=None):
@@ -106,7 +107,7 @@ def test_clearing_through_a_canonical_bot_chat_ancestor_keeps_its_name(backend, 
 
 def test_a_rotating_compress_moves_the_name_to_the_new_segment(backend, scope_a):
     store = backend.open(scope_a)
-    epoch = store.runtime.begin_epoch(instance_id="owner")
+    epoch = begin_runtime_epoch(store, instance_id="owner")
     sid = str(local_session_id(store.owner_profile, "p", "create-1"))
     store.sessions.create(NewSession(session_id=sid, source="tui"))
     route = "agent:main:local:" + sid

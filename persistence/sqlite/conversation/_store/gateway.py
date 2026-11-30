@@ -6,6 +6,7 @@ from typing import Any, Optional
 from persistence.sqlite.conversation._store.sql_common import _sql_session_last_active
 from persistence.sqlite._holder import StoreHolder
 from persistence.sqlite.conversation._store.core import _session_row_dict
+from persistence.sqlite.conversation._store.deletion import visible_session_sql
 
 
 def list_gateway_sessions(
@@ -23,9 +24,10 @@ def list_gateway_sessions(
             LEFT JOIN system_prompts sp
               ON sp.hash = sessions.system_prompt_hash
             WHERE session_key IS NOT NULL
+              AND {visible_session_sql('sessions.id')}
               AND started_at = (
                   SELECT MAX(s2.started_at) FROM sessions s2
-                  WHERE s2.session_key = sessions.session_key
+                  WHERE s2.session_key = sessions.session_key AND {visible_session_sql('s2.id')}
               )
         """
     params: list = [platform] if platform else []

@@ -40,6 +40,7 @@ from tests.contracts._reference.authority.admissions import (
 )
 from tests.contracts._reference._authority import InjectedFailure, authority_state
 from tests.contracts.conftest import require_capability, require_failpoints
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 SESSION = SessionId("sess-admit")
 PRINCIPAL = "principal-a"
@@ -51,7 +52,7 @@ def _require(backend) -> None:
 
 
 def _begin_epoch(backend, scope: ProfileScope) -> AuthorityEpoch:
-    return AuthorityEpoch(backend.open(scope).runtime.begin_epoch(instance_id="instance-contract"))
+    return AuthorityEpoch(begin_runtime_epoch(backend.open(scope), instance_id="instance-contract"))
 
 
 def _seed(backend, scope: ProfileScope, session_id: SessionId = SESSION) -> AuthorityEpoch:

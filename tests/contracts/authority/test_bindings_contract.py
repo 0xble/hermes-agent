@@ -18,6 +18,7 @@ from tests.contracts._reference._authority import InjectedFailure, authority_sta
 from tests.contracts._reference.authority.bindings import BETWEEN_ROUTE_AND_RECEIPT, BETWEEN_SESSION_AND_ROUTE
 from tests.contracts.conftest import require_capability, require_failpoints
 from tests.contracts._scopes import MEDIA_ROOT
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 CREATED_AT = "2026-09-16T10:00:00+00:00"
 
@@ -52,7 +53,7 @@ def make_binding(
 
 
 def begin(store, instance: str = "instance-a") -> int:
-    return store.runtime.begin_epoch(instance_id=instance)
+    return begin_runtime_epoch(store, instance_id=instance)
 
 
 def assert_refusal(call, reason: str) -> None:

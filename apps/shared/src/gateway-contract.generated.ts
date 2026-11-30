@@ -1996,6 +1996,27 @@ export interface BotRelayReplyParams {
   error?: string | null
   reason?: string | null
 }
+/** ``profile`` is the SENDER bot; it routes the call to that profile's connection. */
+export interface BotDeliveryListParams {
+  profile?: string | null
+}
+export interface BotDeliveryListResult {
+  sender: string
+  deliveries: BotDeliveryRow[]
+}
+/** ``tools/bot_delivery_status.py::list_sender_deliveries``. ``since`` is the receipt's last write (epoch seconds); ``waiting_on`` is set for ``waiting_on_you``, ``reason`` (+ ``error``) for ``failed`` — ``unknown_outcome`` means the target may have acted: never resend it. */
+export interface BotDeliveryRow {
+  delivery_id: string
+  target: string
+  target_handle: string
+  state: BotDeliveryState
+  since: number
+  preview: string
+  waiting_on?: string | null
+  reason?: string | null
+  error?: string | null
+}
+export type BotDeliveryState = 'queued' | 'claimed' | 'working' | 'waiting_on_you' | 'failed'
 export interface BrowserControllerRegisterParams {
   session_id: string
   controller_id: string

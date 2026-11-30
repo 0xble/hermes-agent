@@ -5,6 +5,7 @@ from __future__ import annotations
 from persistence.authority.bindings import api_generation_id, generation_request_id, local_session_id, room_session_id
 from persistence.authority.runtime import ApiGenerations, Delete, GenerationRow, LocalGenerations, PinnedIdentity, RoomGenerations
 from persistence.conversation.sessions import NewSession
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 
 def _retire_with_turn(store, epoch, session_id, *, principal_id="api", request_id="turn-1"):
@@ -18,7 +19,7 @@ def _retire_with_turn(store, epoch, session_id, *, principal_id="api", request_i
 
 def test_retired_session_reads_the_marker(backend, scope_a):
     store = backend.open(scope_a)
-    epoch = store.runtime.begin_epoch(instance_id="instance-reads")
+    epoch = begin_runtime_epoch(store, instance_id="instance-reads")
     assert store.runtime.retired_session("s-x") is False
     _retire_with_turn(store, epoch, "s-x")
     assert store.runtime.retired_session("s-x") is True
@@ -26,7 +27,7 @@ def test_retired_session_reads_the_marker(backend, scope_a):
 
 def test_first_generation_skips_retired_ids_unless_pinned(backend, scope_a):
     store = backend.open(scope_a)
-    epoch = store.runtime.begin_epoch(instance_id="instance-reads")
+    epoch = begin_runtime_epoch(store, instance_id="instance-reads")
     chain = ApiGenerations("api-conv")
     assert store.runtime.first_generation(chain) == (pick := store.runtime.first_generation(chain))
     assert (pick.generation, pick.session_id, pick.row) == (0, "api-conv", None)
@@ -59,7 +60,7 @@ def test_first_generation_derives_room_and_local_chains(backend, scope_a):
 
 def test_expiring_retirements_names_sweep_markers_only(backend, scope_a):
     store = backend.open(scope_a)
-    epoch = store.runtime.begin_epoch(instance_id="instance-reads")
+    epoch = begin_runtime_epoch(store, instance_id="instance-reads")
     _retire_with_turn(store, epoch, "s-deleted")
     store.runtime.seed_retirement("s-swept", expires=True)
     assert store.runtime.expiring_retirements(["s-deleted", "s-swept", "s-live"]) == {"s-swept"}

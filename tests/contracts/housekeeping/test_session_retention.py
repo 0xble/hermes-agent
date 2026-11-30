@@ -24,6 +24,15 @@ DAY = 86400.0
 SPILLOVER_PREFIX = "gateway.spillover.retired.v1."
 
 
+@pytest.fixture(autouse=True)
+def _open_deletion_window(monkeypatch):
+    """Automatic pruning runs only inside the deletion window (``run_auto_prune_and_vacuum``); open it regardless of the clock."""
+    import hermes_cli.maintenance_window
+
+    monkeypatch.setattr(hermes_cli.maintenance_window, "deletion_window_open", lambda: True)
+    monkeypatch.setattr(hermes_cli.maintenance_window, "deletion_window_spec", lambda: None)
+
+
 def _payload(sid, started, ended=None, end_reason=None, parent=None, source="cli"):
     return {"id": sid, "source": source, "started_at": started, "ended_at": ended, "end_reason": end_reason, "model": "model-a",
             "parent_session_id": parent, "messages": [{"role": "user", "content": "hello", "timestamp": started},

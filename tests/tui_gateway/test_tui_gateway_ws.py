@@ -10,6 +10,7 @@ import pytest
 from tui_gateway import server
 from tui_gateway import ws as ws_mod
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 
 
@@ -557,7 +558,7 @@ def test_legacy_fallback_never_writes_an_authority_owned_session(monkeypatch, tm
         seed_session(db, "owned", "tui")
         revision = session_row(db, "owned")["runtime_revision"]
         authority = SessionAuthority(SimpleNamespace(_draining=False), profile_id=str(tmp_path),
-                                     instance_id="current", persistence=storage_handle(tmp_path), epoch=db.runtime.begin_epoch(instance_id="current"))
+                                     instance_id="current", persistence=storage_handle(tmp_path), epoch=begin_runtime_epoch(db, instance_id="current"))
         authority.sessions["owned"] = LiveSession(None, "route")
         monkeypatch.setattr(server, "_profile_db", lambda *_a, **_k: contextlib.nullcontext(db))
         sent, inbound = [], [json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})]

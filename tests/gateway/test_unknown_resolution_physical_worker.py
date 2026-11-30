@@ -12,6 +12,7 @@ from hermes_cli.process_identity import worker_birth
 from persistence_assembly import open_persistence, profile_scope, store_location
 from tests.fixtures.storage_holder import raw_holder
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 
 def hello(process):
@@ -46,7 +47,7 @@ def _local_reset(store, epoch, logical, child):
 def test_resolve_unknown_retires_the_physical_worker_row(tmp_path):
     from gateway.session_worker_reservation import reserve_admission_worker
     with open_persistence(profile_scope(home=tmp_path)) as store:
-        epoch = store.runtime.begin_epoch(instance_id='owner')
+        epoch = begin_runtime_epoch(store, instance_id='owner')
         logical = _local_reset(store, epoch, 'logical', 'physical')
         store.admissions.admit(epoch=epoch, principal_id='human', session_id=logical,
                                request_id='first', payload={'text': 'first'})
@@ -65,7 +66,7 @@ def test_resolve_unknown_retires_the_physical_worker_row(tmp_path):
             child.kill()
             child.wait(timeout=5)
         # Owner restart: the started admission and its worker become unknown.
-        epoch = store.runtime.begin_epoch(instance_id='restarted')
+        epoch = begin_runtime_epoch(store, instance_id='restarted')
         store.admissions.recover(epoch=epoch)
         assert raw_holder(store)._read_one('SELECT status FROM worker_executions')[0] == 'unknown'
         settled = store.admissions.resolve_unknown(epoch=epoch, admission_id=row.admission_id,

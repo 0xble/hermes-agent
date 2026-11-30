@@ -217,10 +217,11 @@ def _lose_across_restart(authority, sid):
     and runs the real boot recovery (fence ``unknown``, then settle the unattended ones)."""
     from gateway.session_persistence import authority_persistence
     from gateway.session_unattended_unknown import settle_recovered_unattended
+    from tests.fakes.runtime_owner import begin_runtime_epoch
     store = authority.persistence
     claimed = store.admissions.claim(epoch=authority.epoch, session_id=sid)
     assert claimed and claimed.status == 'started'
-    epoch = store.runtime.begin_epoch(instance_id='owner-2')
+    epoch = begin_runtime_epoch(store, instance_id='owner-2')
     assert store.admissions.recover(epoch=epoch) == 1
     settle_recovered_unattended(authority_persistence(authority), epoch)
     [row] = store.admissions.list(session_id=sid, pending_only=False)

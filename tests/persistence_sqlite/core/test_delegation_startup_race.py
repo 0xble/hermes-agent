@@ -34,7 +34,7 @@ def test_ledger_first_open_is_not_quarantined_by_sessiondb(tmp_path, monkeypatch
     monkeypatch.setattr(ledger, "_db_path", lambda: path)
     connected, release, peer_started, peer_finished = (threading.Event() for _ in range(4))
     connect, tracked_connect = sqlite3.connect, hs._connect_tracked_db
-    startup_lock = hs.quarantine_cross_process_lock
+    startup_lock = hs._quarantine_cross_process_lock
 
     def pause(conn):
         assert path.stat().st_size == 0
@@ -66,7 +66,7 @@ def test_ledger_first_open_is_not_quarantined_by_sessiondb(tmp_path, monkeypatch
     monkeypatch.setattr(sqlite3, "connect", paused_connect)
     monkeypatch.setattr(hs, "_connect_tracked_db", paused_tracked_connect)
     # The ledger opens through the hermes_state startup lock; the store's holder takes its own binding.
-    monkeypatch.setattr(hs, "quarantine_cross_process_lock", observed_lock)
+    monkeypatch.setattr(hs, "_quarantine_cross_process_lock", observed_lock)
     monkeypatch.setattr(_holder, "quarantine_cross_process_lock", observed_lock)
 
     def open_ledger():
@@ -160,7 +160,7 @@ def test_ledger_startup_lock_failure_leaves_no_database(tmp_path, monkeypatch, m
     def unavailable(_path):
         yield False
 
-    monkeypatch.setattr(hs, "quarantine_cross_process_lock", unavailable)
+    monkeypatch.setattr(hs, "_quarantine_cross_process_lock", unavailable)
     with pytest.raises(sqlite3.OperationalError, match="startup lock not acquired"):
         ledger._connect()
     assert not (tmp_path / "state.db").exists()

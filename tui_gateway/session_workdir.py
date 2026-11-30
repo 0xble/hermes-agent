@@ -915,9 +915,8 @@ def _rewind_active_session_history(
     sessions go through the store's ``rewind_user_turn`` (the durable transcript is the authority; memory is installed
     only after the commit); a session without a key rewinds the warm history alone."""
     from session_rules.turns import (
-        history_before_user_originated_turn, user_originated_turn_view,
+        history_before_user_originated_turn, retryable_user_text, user_originated_turn_view,
     )
-    from session_rules.turns import retryable_user_text
 
     _require_transcript_owner(session)  # another surface may own the chat now: its transcript is not ours to cut
     history = _history_without_ephemeral_scaffolding(session.get("history", []))

@@ -13,7 +13,7 @@ from tests.fixtures.storage_seed import seed_session
 def test_bot_reply_recovery_uses_exact_terminal_admission(tmp_path):
     db = open_persistence(profile_scope(home=tmp_path))
     seed_session(db, 'bot', 'gui')
-    epoch = db.runtime.begin_epoch(instance_id='first')
+    epoch = begin_runtime_epoch(db, instance_id='first')
     records = []
     for key, reply, settle in [('one', 'exact first reply', True),
                                ('two', 'later reply is not first', True),
@@ -29,7 +29,7 @@ def test_bot_reply_recovery_uses_exact_terminal_admission(tmp_path):
     db.close()
     db = open_persistence(profile_scope(home=tmp_path))
     try:
-        epoch = db.runtime.begin_epoch(instance_id='restart')
+        epoch = begin_runtime_epoch(db, instance_id='restart')
         db.admissions.recover(epoch=epoch)
         authority = SimpleNamespace(db=db, persistence=db)
         assert [_result(authority, record)['message'] for record in records] == ['one', 'two', 'three']
@@ -51,7 +51,7 @@ def test_cancelled_queued_admission_is_a_terminal_cancelled_receipt_not_ambiguou
     from gateway.session_bot import recover_bot_deliveries
     db = open_persistence(profile_scope(home=tmp_path))
     seed_session(db, 'bot', 'gui')
-    epoch = db.runtime.begin_epoch(instance_id='first')
+    epoch = begin_runtime_epoch(db, instance_id='first')
     running, _ = db.admissions.admit(epoch=epoch, principal_id='owner', session_id='bot',
                                      request_id='bot:' + 'a' * 32, payload={'text': 'running'})
     queued, _ = db.admissions.admit(epoch=epoch, principal_id='owner', session_id='bot',
@@ -69,7 +69,7 @@ def test_cancelled_queued_admission_is_a_terminal_cancelled_receipt_not_ambiguou
     db.close()
     db = open_persistence(profile_scope(home=tmp_path))
     try:
-        epoch = db.runtime.begin_epoch(instance_id='restart')
+        epoch = begin_runtime_epoch(db, instance_id='restart')
         db.admissions.recover(epoch=epoch)
         authority = SimpleNamespace(db=db, persistence=db, waiters={})
         with _locked(tmp_path) as root:
@@ -94,7 +94,7 @@ def test_a_turn_stopped_mid_run_is_a_cancelled_receipt_not_a_failure(tmp_path):
     db = open_persistence(profile_scope(home=tmp_path))
     try:
         seed_session(db, 'bot', 'gui')
-        epoch = db.runtime.begin_epoch(instance_id='first')
+        epoch = begin_runtime_epoch(db, instance_id='first')
         admission, _ = db.admissions.admit(epoch=epoch, principal_id='owner', session_id='bot',
                                            request_id='bot:' + 'c' * 32, payload={'text': 'long task'})
         row = admission_row(db.admissions.claim(epoch=epoch, session_id='bot'))
@@ -116,7 +116,7 @@ def test_settled_bot_receipt_relays_empty_reply_for_a_bare_silence_marker(tmp_pa
     db = open_persistence(profile_scope(home=tmp_path))
     try:
         seed_session(db, 'bot', 'gui')
-        epoch = db.runtime.begin_epoch(instance_id='first')
+        epoch = begin_runtime_epoch(db, instance_id='first')
         records = []
         for key, reply in [('quiet', ' *NO_REPLY* '), ('prose', 'The NO_REPLY marker means do not answer.')]:
             admission, _ = db.admissions.admit(epoch=epoch, principal_id='owner', session_id='bot',
@@ -143,7 +143,7 @@ def test_owner_startup_recovery_survives_a_denied_mailbox_chmod(tmp_path, monkey
     from gateway.session_bot import recover_bot_deliveries
     db = open_persistence(profile_scope(home=tmp_path))
     seed_session(db, 'bot', 'gui')
-    epoch = db.runtime.begin_epoch(instance_id='first')
+    epoch = begin_runtime_epoch(db, instance_id='first')
     settled, _ = db.admissions.admit(epoch=epoch, principal_id='owner', session_id='bot',
                                      request_id='bot:' + 'a' * 32, payload={'text': 'done'})
     row = admission_row(db.admissions.claim(epoch=epoch, session_id='bot'))
@@ -167,7 +167,7 @@ def test_owner_startup_recovery_survives_a_denied_mailbox_chmod(tmp_path, monkey
     monkeypatch.setattr(Path, 'chmod', deny)
     db = open_persistence(profile_scope(home=tmp_path))
     try:
-        epoch = db.runtime.begin_epoch(instance_id='restart')
+        epoch = begin_runtime_epoch(db, instance_id='restart')
         db.admissions.recover(epoch=epoch)
         authority = SimpleNamespace(db=db, persistence=db, waiters={})
 

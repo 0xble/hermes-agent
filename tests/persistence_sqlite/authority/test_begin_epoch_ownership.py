@@ -4,6 +4,8 @@ The runtime epoch is the fence every write is checked against, and the owner cap
 process that does not own the profile therefore leaves the live owner permanently behind the fence, so
 ``runtime.begin_epoch`` refuses with ``ownership_conflict`` while another process holds the profile's
 ``gateway.lock``. The reference backend has no profile home and never refuses; these cases are the SQLite backend's.
+A bump this process makes is reserved first (``_reserved``): an unreserved process may not advance the epoch at all
+(``not_owner``), so only the stranger's bump below is unreserved, and it meets the live owner first.
 """
 
 from __future__ import annotations
@@ -17,6 +19,7 @@ from pathlib import Path
 
 import pytest
 
+from gateway.runtime_ownership import exclusive_maintenance
 from persistence.core.errors import AuthorityRefusal
 from tests.persistence_sqlite.conftest import profile_home, store_for
 
@@ -58,6 +61,11 @@ def _epoch_of(path: Path) -> int | None:
     return row[0] if row else None
 
 
+def _reserved(*scopes):
+    """This thread's maintenance reservation of each scope's profile home, as the gateway's boot holds its own."""
+    return exclusive_maintenance([store_for(scope).parent for scope in scopes])
+
+
 def _refused(store, instance_id: str) -> AuthorityRefusal:
     with pytest.raises(AuthorityRefusal) as exc:
         store.runtime.begin_epoch(instance_id=instance_id)
@@ -69,7 +77,8 @@ def _refused(store, instance_id: str) -> AuthorityRefusal:
 def test_a_stranger_cannot_bump_the_epoch_of_a_live_owners_store(backend, scope_a, hold_profile):
     store = backend.open(scope_a)
     path = store_for(scope_a)
-    epoch = store.runtime.begin_epoch(instance_id="owner")
+    with _reserved(scope_a):
+        epoch = store.runtime.begin_epoch(instance_id="owner")
     hold_profile(path.parent)
 
     _refused(store, "stranger")
@@ -81,7 +90,8 @@ def test_an_unpublished_holder_still_fences_the_bump(backend, scope_a, hold_prof
     """The flock decides, not the record: a holder whose record is torn or unreadable still owns it."""
     store = backend.open(scope_a)
     path = store_for(scope_a)
-    epoch = store.runtime.begin_epoch(instance_id="owner")
+    with _reserved(scope_a):
+        epoch = store.runtime.begin_epoch(instance_id="owner")
     hold_profile(path.parent)
     (path.parent / "gateway.lock").write_text("", encoding="utf-8")  # same inode, record gone
 
@@ -95,7 +105,8 @@ def test_a_record_naming_this_pid_in_another_pid_namespace_is_not_ours(backend, 
 
     store = backend.open(scope_a)
     path = store_for(scope_a)
-    epoch = store.runtime.begin_epoch(instance_id="owner")
+    with _reserved(scope_a):
+        epoch = store.runtime.begin_epoch(instance_id="owner")
     hold_profile(path.parent)
     record = {**_build_pid_record(), "pidns": "another-namespace"}
     (path.parent / "gateway.lock").write_text(json.dumps(record), encoding="utf-8")
@@ -113,7 +124,8 @@ def test_our_released_reservations_record_does_not_grant_the_bump(backend, scope
     path = store_for(scope_a)
     ownership = ProfileOwnership()
     try:
-        epoch = store.runtime.begin_epoch(instance_id="owner")
+        with _reserved(scope_a):
+            epoch = store.runtime.begin_epoch(instance_id="owner")
         ownership.reserve([path.parent])
         ours = (path.parent / "gateway.lock").read_text(encoding="utf-8")
         ownership.release(path.parent)
@@ -128,18 +140,20 @@ def test_our_released_reservations_record_does_not_grant_the_bump(backend, scope
 
 @pytest.mark.platforms("any")
 def test_the_owner_itself_may_bump_the_epoch(backend, scope_a):
-    """The holder of the profile lock is the one taking the store over: it is allowed."""
-    from gateway.runtime_ownership import ProfileOwnership
+    """The holder of the profile lock is the one taking the store over: it is allowed. The holder is this
+    process's own reservation (``process_ownership``, the gateway's), the one an epoch write accepts."""
+    from gateway.runtime_ownership import process_ownership
 
     store = backend.open(scope_a)
-    ownership = ProfileOwnership()
-    try:
+    home = store_for(scope_a).parent
+    with _reserved(scope_a):
         first = store.runtime.begin_epoch(instance_id="owner")
-        ownership.reserve([store_for(scope_a).parent])
+    process_ownership.reserve([home])
+    try:
         second = store.runtime.begin_epoch(instance_id="owner-again")
         assert second > first
     finally:
-        ownership.close()
+        process_ownership.release(home)
 
 
 def test_the_verdict_is_per_profile(backend, scope_a, scope_b, hold_profile):
@@ -152,15 +166,17 @@ def test_the_verdict_is_per_profile(backend, scope_a, scope_b, hold_profile):
         assert conn.execute("SELECT epoch FROM runtime_epoch").fetchall() == [], \
             "the refused bump must not have created the row"
 
-    assert free.runtime.begin_epoch(instance_id="owner") == 1
+    with _reserved(scope_b):
+        assert free.runtime.begin_epoch(instance_id="owner") == 1
 
 
 def test_an_unowned_store_can_be_taken_over(backend, scope_a):
-    """No live owner: the bump is the takeover (the gateway's own boot, and every test store)."""
+    """No live owner: the reserved bump is the takeover (the gateway's own boot, and every test store)."""
     store = backend.open(scope_a)
-    epoch = store.runtime.begin_epoch(instance_id="first-owner")
-    assert epoch == 1
-    assert store.runtime.begin_epoch(instance_id="replacement") > epoch
+    with _reserved(scope_a):
+        epoch = store.runtime.begin_epoch(instance_id="first-owner")
+        assert epoch == 1
+        assert store.runtime.begin_epoch(instance_id="replacement") > epoch
 
 
 def test_a_dead_owners_record_does_not_fence_the_bump(backend, scope_a):
@@ -169,8 +185,10 @@ def test_a_dead_owners_record_does_not_fence_the_bump(backend, scope_a):
 
     store = backend.open(scope_a)
     path = store_for(scope_a)
-    first = store.runtime.begin_epoch(instance_id="owner")
+    with _reserved(scope_a):
+        first = store.runtime.begin_epoch(instance_id="owner")
     record = {**_build_pid_record(), "pid": 999_999_999, "start_time": None}
     (profile_home(scope_a.name) / "gateway.lock").write_text(json.dumps(record), encoding="utf-8")
-    assert store.runtime.begin_epoch(instance_id="replacement") > first
+    with _reserved(scope_a):  # the dead record neither refuses the reservation nor fences the bump
+        assert store.runtime.begin_epoch(instance_id="replacement") > first
     assert _epoch_of(path) == first + 1

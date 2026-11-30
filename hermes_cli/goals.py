@@ -1387,7 +1387,7 @@ def load_goal(session_id: str, *, cursor=None, db=None) -> Optional[GoalState]:
 
 
 def save_goal(session_id: str, state: GoalState, *, cursor=None) -> None:
-    """Persist a goal to SessionDB. No-op if DB unavailable."""
+    """Persist a goal to the session store. No-op if the store is unavailable."""
     if not session_id:
         return
     db = _get_session_db()

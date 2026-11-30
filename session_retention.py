@@ -112,11 +112,31 @@ def collect_retired_media(store, store_home) -> None:
             store.admissions.drop_retired_candidates(gone)
 
 
+#: A prune's retired-media collection runs at most this long; the rest waits for the next pass.
+PRUNE_MEDIA_SECONDS = 2.0
+
+
+def collect_retired_media_bounded(store, store_home) -> None:
+    """:func:`collect_retired_media` under a ``PRUNE_MEDIA_SECONDS`` retention budget. On a large store the history
+    scan behind it ran for minutes; at the bound it stops, and the uncollected candidates stay durable."""
+    from persistence.sqlite.admin.prune_budget import PruneBudget, PruneBudgetExpired, prune_budget
+    try:
+        with prune_budget(PruneBudget(max_seconds=PRUNE_MEDIA_SECONDS)):
+            collect_retired_media(store, store_home)
+    except PruneBudgetExpired:
+        logger.info("Session prune media collection deferred at its %.0fs budget", PRUNE_MEDIA_SECONDS)
+
+
 def after_sessions_removed(store, store_home, removed_ids: Sequence[str], *, reason: str, primary: Optional[str] = None,
                            sessions_dir: Optional[Path] = None) -> None:
-    """The work a delete or prune runs after its write commits, in order: the plugin hook over *removed_ids*, retired-media collection (also when nothing was removed), then the transcript files of every removed id under *sessions_dir*."""
+    """The work a delete or prune runs after its write commits, in order: the plugin hook over *removed_ids*, retired-media collection (also when nothing was removed), then the transcript files of every removed id under *sessions_dir*.
+
+    After a prune the media collection gets at most ``PRUNE_MEDIA_SECONDS`` under a retention budget: its reads and writes are interrupted at that bound and never queue behind a foreground writer, and the candidates it did not finish stay for the next pass."""
     emit_session_deleted(store_home, removed_ids, reason=reason, primary=primary, sessions_dir=sessions_dir)
-    collect_retired_media(store, store_home)
+    if reason == "prune":
+        collect_retired_media_bounded(store, store_home)
+    else:
+        collect_retired_media(store, store_home)
     for session_id in removed_ids:
         remove_session_files(sessions_dir, session_id)
 
@@ -194,6 +214,13 @@ def run_auto_prune_and_vacuum(
             retention_days)
         result["skipped"] = True
         return result
+    # The active profile's ``maintenance.deletion_window`` is an invariant of automatic pruning, not only a
+    # caller convention: a call outside it returns before taking the maintenance lock or spending the throttle.
+    from hermes_cli.maintenance_window import deletion_window_open
+    if not deletion_window_open():
+        logger.debug("state.db auto-maintenance skipped: outside maintenance.deletion_window")
+        result["skipped"] = True
+        return result
     if isinstance(admin, AdminUnsupported):
         admin = None
     maintenance_lock = None
@@ -216,6 +243,9 @@ def run_auto_prune_and_vacuum(
             older_than_days=retention_days, exclude_active_write_guards=True, media_root=media_root)
         after_sessions_removed(store, store_home, outcome.deleted_ids, reason="prune", sessions_dir=sessions_dir)
         result["pruned"] = pruned = outcome.count
+        if not deletion_window_open():
+            result["deadline_reached"] = True
+            return result
         report_startup_progress(900.0, phase="state_db_auto_sweep")
         closed = store.maintenance.sweep_orphaned_sessions(
             max_idle_seconds=float(retention_days) * 86400.0,
@@ -227,7 +257,8 @@ def run_auto_prune_and_vacuum(
         # freelist ratio passed: it holds an exclusive lock for a full rewrite.
         since_vacuum = _seconds_since(now, store.state_meta.get("last_vacuum"))
         vacuum_due = since_vacuum is None or since_vacuum >= min_vacuum_interval_days * 86400
-        if admin is not None and vacuum and pruned > 0 and vacuum_due:
+        # A pass that ran to the end of the window must not start a full rewrite after it.
+        if admin is not None and vacuum and pruned > 0 and vacuum_due and deletion_window_open():
             result["freelist_ratio"] = ratio = admin.freelist_ratio()
             # VACUUM retires the store generation another writer still holds, which every agent
             # then refuses turns in: automatic maintenance only ever SKIPS while a holder exists.

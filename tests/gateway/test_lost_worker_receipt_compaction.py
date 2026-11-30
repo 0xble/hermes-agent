@@ -17,6 +17,7 @@ from persistence_assembly import open_persistence, profile_scope, store_location
 from tests.fixtures.storage_holder import raw_holder
 from tests.fixtures.storage_seed import seed_session
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 READ = dict(target='s', include_ancestors=False, include_inactive=False, repair_alternation=False,
             include_row_ids=False, include_compacted=False)
@@ -55,7 +56,7 @@ def test_lost_admission_worker_compacts_its_history_receipt(tmp_path):
     with open_persistence(profile_scope(home=tmp_path)) as db:
         seed_session(db, 's', 'cli')
         db.messages.append_batch('s', [NewMessage.from_live({'role': 'user', 'content': 'x' * 4000})])
-        epoch = db.runtime.begin_epoch(instance_id='owner')
+        epoch = begin_runtime_epoch(db, instance_id='owner')
         authority = SimpleNamespace(epoch=epoch, profile_id=str(tmp_path), _require_admission_open=lambda: None,
                                     persistence=storage_handle(tmp_path))
         db.admissions.admit(epoch=epoch, principal_id='human', session_id='s', request_id='input', payload={})
@@ -80,14 +81,14 @@ def test_lost_admission_worker_compacts_its_history_receipt(tmp_path):
 
 def test_reset_discarded_orphan_worker_compacts_its_history_receipt(tmp_path):
     with open_persistence(profile_scope(home=tmp_path)) as db:
-        epoch = db.runtime.begin_epoch(instance_id='old-owner')
+        epoch = begin_runtime_epoch(db, instance_id='old-owner')
         sid = _local_session(db, epoch)
         db.messages.append_batch(sid, [NewMessage.from_live({'role': 'user', 'content': 'x' * 4000})])
         scope = dict(epoch=epoch, execution_id='orphan', session_id=sid, generation=0)
         db.worker_executions.register(**scope, kind='compute', adoption_secret='secret')
         db.worker_executions.persist_operation(**scope, sequence=1, operation='compression.history',
                                                payload=dict(READ, target=sid))
-        epoch = db.runtime.begin_epoch(instance_id='new-owner')
+        epoch = begin_runtime_epoch(db, instance_id='new-owner')
         db.admissions.recover(epoch=epoch)  # prior owner's compute -> unknown
         assert raw_holder(db)._read_one('SELECT status FROM worker_executions')[0] == 'unknown'
         db.runtime.mutate(epoch, principal_id='human', session_id=sid, request_id='reset', expected_revision=0,

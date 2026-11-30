@@ -247,7 +247,7 @@ def test_recover_reads_each_payload_once_and_warns_about_malformed(tmp_path, mon
     assert reads == {healthy: 1, malformed: 1}
     assert "pending-bad.json" in caplog.text
     assert malformed.exists() and not healthy.exists()
-    db.append_message.assert_called_once()
+    db.messages.append.assert_called_once()
 
 
 def test_get_flush_dir_uses_get_hermes_home(tmp_path, monkeypatch):
@@ -375,7 +375,7 @@ def test_draining_follow_up_is_spooled_for_startup_recovery(tmp_path, monkeypatc
     assert event is None and text is None
     db = MagicMock()
     assert recover_pending_to_db(db) == 1
-    assert db.append_message.call_args.kwargs["content"] == "next turn"
+    assert db.messages.append.call_args.args[1].content == "next turn"
     assert list(flush_dir.glob("*.json")) == []
 
 

@@ -9,6 +9,7 @@ import pytest
 
 from persistence import ProofRejected, SessionId
 from persistence.authority import runtime as rt
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 DEPARTED, HOME, OWNER = "/mac/home", "/cloud", "owner"
 
@@ -25,7 +26,7 @@ def _import(store, epoch, home: str, sid: str, request_id: str, parent: str | No
 def test_a_binding_written_under_an_older_home_still_authorizes_its_owner(backend, scope_a):
     # CONTRACT: ``authorize_history``: a history-control record names its owner whatever home path it was written under; another subject is still refused.
     store = backend.open(scope_a)
-    epoch = store.runtime.begin_epoch(instance_id="instance-moved")
+    epoch = begin_runtime_epoch(store, instance_id="instance-moved")
     _import(store, epoch, DEPARTED, "moved", "imp")
     assert store.bindings.authorize_history(session_id=SessionId("moved"), profile_id=HOME, subject=OWNER, may_create=False, owner=None) is True
     with pytest.raises(ProofRejected):
@@ -35,7 +36,7 @@ def test_a_binding_written_under_an_older_home_still_authorizes_its_owner(backen
 def test_an_import_links_a_parent_its_owner_imported_before_the_home_moved(backend, scope_a):
     # CONTRACT: ``Import``: a parent outside the payload is linked when its binding names the child's owner, whatever home path wrote it; a parent another owner imported is detached.
     store = backend.open(scope_a)
-    epoch = store.runtime.begin_epoch(instance_id="instance-moved")
+    epoch = begin_runtime_epoch(store, instance_id="instance-moved")
     _import(store, epoch, DEPARTED, "parent", "imp-parent")
     _import(store, epoch, DEPARTED, "foreign", "imp-foreign", subject="someone-else")
     linked = _import(store, epoch, HOME, "child", "imp-child", parent="parent")

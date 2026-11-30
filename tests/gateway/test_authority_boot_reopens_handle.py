@@ -19,7 +19,7 @@ def _runner(home, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_boot_takes_the_stores_handle_for_the_scope(tmp_path, monkeypatch):
-    from gateway.session_authority import initialize_session_authority
+    from tests.fakes.runtime_owner import initialize_session_authority
     runner = _runner(tmp_path, monkeypatch)
     try:
         authority = await initialize_session_authority(runner, profile_id=str(tmp_path), instance_id='boot')
@@ -32,7 +32,7 @@ async def test_boot_takes_the_stores_handle_for_the_scope(tmp_path, monkeypatch)
 @pytest.mark.asyncio
 async def test_boot_refuses_while_the_stores_handle_cannot_open(tmp_path, monkeypatch):
     import persistence_assembly
-    from gateway.session_authority import initialize_session_authority
+    from tests.fakes.runtime_owner import initialize_session_authority
     from persistence import StoreUnavailable
 
     def refuse(*args, **kwargs):

@@ -105,7 +105,11 @@ def finish_fallback_restore(agent, was_active, held_shared_record, previous_mode
         # Local receipt metadata, never written to the shared cooldown file. A silent retry
         # still waits for primary success; clearing the episode must not announce its recovery.
         agent._shared_primary_cooldown_record = {**record, "_silent_retry": silent_retry}
-    if was_active and not held_shared_record and not silent_retry:
+    # No recovery line for a switch the user never saw (held on a wake turn), and none on a wake turn:
+    # during an outage each wake would restore, re-fail and post it again.
+    unseen = getattr(agent, "_hidden_fallback_notice", None)
+    agent._hidden_fallback_notice = None
+    if was_active and not held_shared_record and not silent_retry and not unseen and not fallback_notice_hidden(agent):
         # Notification surfaces are best-effort and must not undo a successful restore.
         with contextlib.suppress(Exception):
             agent._emit_diagnostic_status(ContextNotice(f"✅ Primary model restored: {agent.model} via {agent.provider}; "

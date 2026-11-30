@@ -16,7 +16,8 @@ from persistence.sqlite.conversation._store.sessions import create_session, end_
 from session_retention import run_auto_prune_and_vacuum
 from tests.contracts._scopes import MEDIA_ROOT
 
-pytestmark = pytest.mark.platforms("posix")  # holder scan is unavailable on Windows
+# Automatic pruning runs only inside the deletion window (``run_auto_prune_and_vacuum``); open it regardless of the clock.
+pytestmark = [pytest.mark.platforms("posix"), pytest.mark.usefixtures("_open_auto_maintenance_window")]  # holder scan is unavailable on Windows
 
 _HOLDER = (
     "import sqlite3, sys\n"

@@ -10,13 +10,14 @@ from types import SimpleNamespace
 from persistence_assembly import open_persistence, profile_scope
 from tests.fixtures.storage_seed import seed_session
 from tools.bot_live_delivery import _locked, _read, _write
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 
 def _recover_one(tmp_path, record):
     from gateway.session_bot import recover_bot_deliveries
     db = open_persistence(profile_scope(home=tmp_path))
     try:
-        db.runtime.begin_epoch(instance_id='owner')
+        begin_runtime_epoch(db, instance_id='owner')
         if record['session_id'] == 'live':
             seed_session(db, 'live', 'cli')
         with _locked(tmp_path) as root:

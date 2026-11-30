@@ -978,9 +978,16 @@ class GatewaySessionCommandsMixin:
         _checkpoint_required = _is_truthy(
             ((_load_cfg() or {}).get("compression") or {}).get("checkpoint_required"),
             default=False)
+        # The agent commits the compaction itself (in place, or the rotation's child), so it needs the store:
+        # a pinned storage interface handle (``runner._session_db = handle``) still names it.
+        store = getattr(self, "persistence", None)
+        if store is None:
+            from persistence_assembly import Persistence
+            pinned = getattr(self, "_session_db", None)
+            store = pinned if isinstance(pinned, Persistence) else None
         tmp_agent = AIAgent(**runtime_kwargs, model=model, max_iterations=4, quiet_mode=True,
                             skip_memory=not _checkpoint_required, enabled_toolsets=["memory"],
-                            session_id=session_id, persistence=getattr(self, "persistence", None))
+                            session_id=session_id, persistence=store)
         _seed_hygiene_system_prompt(tmp_agent, session_row)
         # Real platform during construction (context engines bind correctly); the stamp afterwards
         # only marks this agent as no real surface. Since #104414 Platform is not a restore-identity

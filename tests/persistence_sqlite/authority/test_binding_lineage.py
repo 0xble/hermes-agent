@@ -14,12 +14,13 @@ import sqlite3
 import pytest
 
 from tests.contracts.authority.test_bindings_contract import _kwargs, make_binding
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 
 @pytest.mark.parametrize("lineage", [[], ["ancestor", "s-bind-1"]])
 def test_binding_receipt_and_reservation_replay_keep_stored_lineage(backend, scope_a, lineage):
     store = backend.open(scope_a)
-    epoch = store.runtime.begin_epoch(instance_id="owner")
+    epoch = begin_runtime_epoch(store, instance_id="owner")
     binding = make_binding()
     stored = {"profile_id": "default", **_kwargs(binding), "lineage": lineage}
     encoded = json.dumps(stored)

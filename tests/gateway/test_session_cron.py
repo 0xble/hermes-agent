@@ -8,6 +8,7 @@ import pytest
 
 from tests.fixtures.storage_seed import seed_session
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 
 @pytest.mark.asyncio
@@ -230,7 +231,7 @@ async def test_cron_cancel_between_claim_and_execution_registration_stops_the_jo
     db = storage_handle(tmp_path)
     seed_session(db, 's', 'cron')
     authority = SessionAuthority(SimpleNamespace(_draining=False), profile_id='p', instance_id='test',
-                                 epoch=db.runtime.begin_epoch(instance_id='test'), persistence=storage_handle(tmp_path))
+                                 epoch=begin_runtime_epoch(db, instance_id='test'), persistence=storage_handle(tmp_path))
     authority.sessions['s'] = LiveSession(SimpleNamespace(platform=None, user_id='cron-owner'), 'route')
     actor = SessionActor('cron-owner', 'p', frozenset({'session:create', 'session:submit', 'session:control'}), 'ticker')
     ref = SessionRef('p', 's')
@@ -277,7 +278,7 @@ async def test_owner_execution_binds_the_scheduler_cron_identity_inside_run_job(
     db = storage_handle(tmp_path)
     seed_session(db, 's', 'cron')
     authority = SessionAuthority(SimpleNamespace(_draining=False), profile_id='p', instance_id='test',
-                                 epoch=db.runtime.begin_epoch(instance_id='test'), persistence=storage_handle(tmp_path))
+                                 epoch=begin_runtime_epoch(db, instance_id='test'), persistence=storage_handle(tmp_path))
     authority.sessions['s'] = LiveSession(SimpleNamespace(platform=None, user_id='cron-owner'), 'route')
     monkeypatch.setattr(run, '_profile_runtime_scope', lambda home: nullcontext())
     seen = {}

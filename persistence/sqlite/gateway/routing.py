@@ -724,9 +724,11 @@ class SQLiteRoutingRepository:
     ) -> str | None:
         if not platform or chat_id in (None, ""):
             return None
-        query = """
+        from ..conversation._store.deletion import visible_session_sql
+        query = f"""
             SELECT id, user_id, started_at FROM sessions
-            WHERE LOWER(source) = LOWER(?)
+            WHERE {visible_session_sql('sessions.id')}
+              AND LOWER(source) = LOWER(?)
               AND session_key IS NOT NULL
               AND chat_id = ?
               AND ended_at IS NULL

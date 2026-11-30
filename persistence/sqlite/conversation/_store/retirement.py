@@ -14,6 +14,19 @@ RETIRED_PREFIX = 'gateway.retired_session.v1.'
 VIEWER_CLOSE_PREFIX = 'gateway.viewer_close.v1:'
 
 
+# The retirement marker of ``{session_id}`` (an SQL expression) while its transcript awaits the paged
+# reclaim (``deletion.stage_delete`` adds the ``cleanup`` object; the reclaim removes it).
+PENDING_RECLAIM_SQL = (
+    "SELECT 1 FROM state_meta AS retirement WHERE retirement.key = '" + RETIRED_PREFIX + "' || {session_id} "
+    "AND CASE WHEN json_valid(retirement.value) THEN json_type(retirement.value, '$.cleanup') = 'object' "
+    "ELSE 0 END")
+
+
+def reclaim_pending(conn, session_id):
+    """True while *session_id* is retired and its transcript is still being reclaimed."""
+    return conn.execute(PENDING_RECLAIM_SQL.format(session_id='?'), (session_id,)).fetchone() is not None
+
+
 def retired_in(conn, session_id):
     return conn.execute('SELECT 1 FROM state_meta WHERE key=?', (RETIRED_PREFIX + session_id,)).fetchone() is not None
 
@@ -94,7 +107,7 @@ _LIVE_LEDGER_SQL = """SELECT 1 FROM session_admissions WHERE target_session_id=?
     UNION ALL SELECT 1 FROM worker_executions WHERE session_id=? AND status IN ('registered','running','unknown') LIMIT 1"""
 
 
-def retire_sessions(conn, session_ids, *, expiring=(), media_root):
+def retire_sessions(conn, session_ids, *, expiring=(), media_root, defer_messages=False):
     """The complete deletion fence for ids that are being deleted in this transaction.
 
     Terminal receipts alone are not enough: without the ``RETIRED_PREFIX`` marker an exact
@@ -102,9 +115,12 @@ def retire_sessions(conn, session_ids, *, expiring=(), media_root):
     accounting/constructor backfill recreates the deleted row, and the same request is then
     admitted a second time against it. Every delete path (canonical mutate, legacy
     ``delete_session*``, prunes and sweeps) must publish the whole fence, so it lives here once.
-    The marker of an id in *expiring* (a housekeeping sweep's) ages out at the retry horizon."""
+    The marker of an id in *expiring* (a housekeeping sweep's) ages out at the retry horizon.
+    With *defer_messages* the transcript rows stay for the paged reclaim (``deletion.stage_delete``),
+    which records each page's spillover pointers with that page's DELETE."""
     from persistence.sqlite.conversation._store.media import retire_spillover
-    retire_spillover(conn, session_ids)  # before the caller's DELETEs take the pointers away
+    if not defer_messages:
+        retire_spillover(conn, session_ids)  # before the caller's DELETEs take the pointers away
     retire_terminal_receipts(conn, session_ids, media_root=media_root)
     retire_mutation_receipts(conn, session_ids)
     retire_routes(conn, session_ids, expiring=expiring)
@@ -143,25 +159,25 @@ _DERIVED_LOCAL_PREFIXES = ('bot-chat:', 'a2a:')
 _DERIVED_API_SQL = ("(source='bot_room' OR (source='api_server' AND id GLOB 'api-" + '[0-9a-f]' * 16 + "'))")
 
 
-def _local_conversations(conn):
-    """``(members, derived)``: member id -> every id of its local conversation (the creation id
-    (policy, FIFO, generation), each receipt lineage segment and the current target), and the ids
-    of every derived (Bot Chat, A2A) conversation. One prefix scan, not a lookup per swept id.
-    Malformed receipts name nothing."""
-    from persistence.sqlite.conversation._store.local import POLICY_PREFIX
+def _local_conversations(conn, session_ids):
+    """``(members, derived)`` for *session_ids*: member id -> every id of its local conversation
+    (``local_conversation_ids``: the creation id, then each receipt lineage segment), and the ids
+    of every derived (Bot Chat, A2A) conversation among them. Owner lookups by primary key, never a
+    scan of every creation receipt: a receipt carries its launch request (a cron fire's whole
+    prompt), and on 2026-11-07 re-reading ~1 GB of them inside each 25-session prune transaction
+    held the write lock for 5-20 s per batch. Malformed receipts name nothing."""
+    from persistence.sqlite.conversation._store.local import POLICY_PREFIX, local_conversation_ids, local_lineage_owner
     members, derived = {}, set()
-    for (raw,) in conn.execute('SELECT value FROM state_meta WHERE key GLOB ?', (POLICY_PREFIX + '*',)):
+    for sid in session_ids:
+        ids = tuple(local_conversation_ids(conn, sid))
+        members[sid] = ids
+        saved = conn.execute('SELECT value FROM state_meta WHERE key=?',
+                             (POLICY_PREFIX + local_lineage_owner(conn, sid),)).fetchone()
         try:
-            receipt = json.loads(raw)
+            receipt = json.loads(saved[0]) if saved else None
         except (TypeError, ValueError):
-            continue
-        if not isinstance(receipt, dict):
-            continue
-        entry, lineage = receipt.get('entry'), receipt.get('lineage')
-        ids = tuple(x for x in [receipt.get('session_id'), *(lineage if isinstance(lineage, list) else []),
-                                entry.get('session_id') if isinstance(entry, dict) else None] if isinstance(x, str))
-        members.update(dict.fromkeys(ids, ids))
-        if str(receipt.get('request_id') or '').startswith(_DERIVED_LOCAL_PREFIXES):
+            receipt = None
+        if isinstance(receipt, dict) and str(receipt.get('request_id') or '').startswith(_DERIVED_LOCAL_PREFIXES):
             derived.update(ids)
     return members, derived
 
@@ -173,7 +189,19 @@ def _derived_api_sessions(conn, session_ids):
         (json.dumps(list(session_ids)),))}
 
 
-def retire_prunable(conn, session_ids, *, media_root):
+def prunable_ids(conn, session_ids):
+    """``(quiet, derived)``: the ids of *session_ids* whose whole local conversation is swept and
+    idle, and the ids whose fence is permanent (derived conversations)."""
+    swept, (conversations, derived) = set(session_ids), _local_conversations(conn, session_ids)
+
+    def removable(sid):
+        whole = conversations.get(sid, (sid,))
+        return swept.issuperset(whole) and not any(conn.execute(_LIVE_LEDGER_SQL, (x, x)).fetchone() for x in whole)
+    quiet = [sid for sid in session_ids if removable(sid)]
+    return quiet, derived | _derived_api_sessions(conn, quiet)
+
+
+def retire_prunable(conn, session_ids, *, media_root, defer_messages=False):
     """Sweep variant of :func:`retire_sessions`: fence the idle sessions and return only those ids.
     A session with live or unknown work is skipped, so one busy row cannot abort a whole
     prune/empty-session sweep (explicit deletes still refuse with ``session_busy``). A local
@@ -187,14 +215,9 @@ def retire_prunable(conn, session_ids, *, media_root):
     first unfenced id, so an aged-out marker would send the next turn back to the swept generation.
     A Bot Chat's mailbox receipts also outlive the horizon. A caller-named API id is not derived:
     its marker ages out, so the caller can use that id again, as for any other swept session."""
-    swept, (conversations, derived) = set(session_ids), _local_conversations(conn)
-
-    def removable(sid):
-        whole = conversations.get(sid, (sid,))
-        return swept.issuperset(whole) and not any(conn.execute(_LIVE_LEDGER_SQL, (x, x)).fetchone() for x in whole)
-    quiet = [sid for sid in session_ids if removable(sid)]
-    derived |= _derived_api_sessions(conn, quiet)
-    retire_sessions(conn, quiet, expiring=[sid for sid in quiet if sid not in derived], media_root=media_root)
+    quiet, derived = prunable_ids(conn, session_ids)
+    retire_sessions(conn, quiet, expiring=[sid for sid in quiet if sid not in derived], media_root=media_root,
+                    defer_messages=defer_messages)
     return quiet
 
 
@@ -216,6 +239,11 @@ def _mark_retired(conn, key, *, expires, **fields):
     # A permanent marker without ``own`` (an earlier release's, maybe another profile's shared
     # fence) stays unscoped: it is the only fence of that profile's route. An earlier release's
     # sweep marker came only from this store's own sweep, so it is replaced as written.
+    if conn.execute("SELECT 1 FROM state_meta WHERE key=? AND json_valid(value) "
+                    "AND json_type(value, '$.cleanup')='object'", (key,)).fetchone():
+        if not expires:
+            conn.execute("UPDATE state_meta SET value=json_remove(value, '$.expires') WHERE key=?", (key,))
+        return  # another sweep must not erase unfinished physical reclamation
     value = {'retired_at': time.time(), **fields}
     if expires:
         conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE '
@@ -236,8 +264,7 @@ def retire_routes(conn, session_ids, *, expiring=()):
         _mark_retired(conn, RETIRED_PREFIX + sid, expires=sid in expiring, own=True)
         conn.execute('DELETE FROM state_meta WHERE key=?', ('gateway.api.settings.v1.' + sid,))
         conn.execute('DELETE FROM state_meta WHERE key=?', (VIEWER_CLOSE_PREFIX + sid,))
-    targets = set(session_ids)
-    for row in conn.execute('SELECT scope,session_key,entry_json FROM gateway_routing').fetchall():
-        if entry_session_id(row['entry_json']) in targets:
-            conn.execute('DELETE FROM gateway_routing WHERE scope=? AND session_key=?',
-                         (row['scope'], row['session_key']))
+    # Filtered in SQL: decoding every routing entry in Python cost ~0.5 s per prune transaction.
+    conn.execute("DELETE FROM gateway_routing WHERE CASE WHEN json_valid(entry_json) "
+                 "THEN json_extract(entry_json, '$.session_id') END IN (SELECT value FROM json_each(?))",
+                 (json.dumps(list(session_ids)),))

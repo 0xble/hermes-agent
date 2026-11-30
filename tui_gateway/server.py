@@ -311,19 +311,14 @@ def _launch_home() -> Path:
     return Path(home)
 
 
-def _launch_state_db_path() -> Path:
-    """Launch profile's ``state.db`` (see :func:`_launch_home`)."""
-    return _launch_home() / "state.db"
-
-
 def _get_db():
     global _db, _db_error
     if _db is None:
-        from hermes_state_registry import acquire
+        from persistence_assembly import open_persistence, profile_scope
         try:
             # Launch home, never the context-local override (#102526); resolved at first
-            # use, not import time (#112692). See _launch_state_db_path.
-            _db, _db_error = acquire(_launch_state_db_path()), None
+            # use, not import time (#112692). See _launch_home.
+            _db, _db_error = open_persistence(profile_scope(home=_launch_home()), eager=True), None
         except Exception as exc:
             _db_error = str(exc)
             logger.warning("TUI session store unavailable — continuing without state.db features: %s", exc)
@@ -344,7 +339,7 @@ def _transfer_db_to_agent(agent, db) -> bool:
         # down the process-wide database every other session shares. Refuse it explicitly even if a caller
         # invokes the transfer incorrectly; the caller's own `owns_db` gate is the first line of defense.
         if db is _get_db():
-            logger.warning("Refused transfer of the shared launch SessionDB to a session "
+            logger.warning("Refused transfer of the shared launch store to a session "
                            "agent — the caller's owns_db gate should have prevented this.")
             return False
         agent._owns_session_db = True
@@ -356,17 +351,18 @@ def _open_profile_session_db(profile_home):
     """Open a DEDICATED handle on ``profile_home``'s ``state.db`` — FAIL CLOSED: a silent fallback to the
     launch ``state.db`` would bleed rows into the wrong profile's store exactly when the profile store is
     briefly unopenable (locked, mid-restore); callers let the error abort the build (→ ``agent_error``)."""
-    from hermes_state_registry import acquire
-    db_path = Path(profile_home) / "state.db"
+    from persistence_assembly import open_persistence, profile_scope, store_location
+    scope = profile_scope(home=Path(profile_home))
     try:
-        return acquire(db_path)
+        return open_persistence(scope, eager=True)
     except Exception as exc:
-        raise RuntimeError(f"profile session store unavailable: {db_path}: {exc}") from exc
+        raise RuntimeError(
+            f"profile session store unavailable: {store_location(scope) or scope.profile_dir}: {exc}") from exc
 
 
 @contextlib.contextmanager
 def _profile_db(params: dict | None = None, *, writer: bool = False):
-    """Yield the SessionDB for ``params['profile']`` (None when unavailable); closes dedicated
+    """Yield the store for ``params['profile']`` (None when unavailable); closes dedicated
     profile handles, leaves the launch-profile shared handle open.
 
     Foreign-profile handles are read-only unless ``writer=True``: that store belongs to ITS
@@ -654,7 +650,7 @@ def _approval_request_payload(data: dict | None) -> dict:
                 choices.append("always")
         payload["choices"] = choices + ["deny"]
     from gateway.run import _redact_approval_command  # description too: consent prompts carry MCP/vault text
-    payload.update({k: _redact_approval_command(payload[k]) for k in ("command", "description") if k in payload})
+    payload.update({k: _redact_approval_command(payload[k]) for k in ("command", "description", "path", "host", "label", "risk") if k in payload})
     return payload
 
 
@@ -1541,15 +1537,13 @@ def _stored_session_runtime_overrides(row: dict | None) -> dict:
     if room_plumbing or (_row_follows_profile(row) and not composer_profile_matches):
         return {}
     overrides: dict = {}
-    model = str(row.get("model") or model_config.get("model") or "").strip()
-    # Canonical route reader shared with CLI --resume: nested ``gateway_runtime`` (the route the messaging
-    # gateway last ran) before the TUI's top-level keys, then a routable ``billing_provider`` (#125942).
-    from hermes_state import SessionDB
-    route = SessionDB.session_gateway_runtime(row)
-    if not route.get("provider"):
-        route = {"provider": row.get("billing_provider"), "base_url": row.get("billing_base_url"),
-                 "api_mode": model_config.get("api_mode")}
-    provider, base_url, api_mode = (str(route.get(k) or "").strip() for k in ("provider", "base_url", "api_mode"))
+    # Canonical model + route readers shared with CLI --resume: the pick, not a fallback that rewrote the
+    # billing column; then nested ``gateway_runtime`` before the TUI's top-level keys, then a routable
+    # ``billing_provider`` (#125942).
+    from persistence.gateway.routing import resume_route
+    model, route = resume_route(model_config, model=row.get("model"), billing_provider=row.get("billing_provider"),
+                                billing_base_url=row.get("billing_base_url"))
+    provider, base_url, api_mode = (str(value or "").strip() for value in (route.provider, route.base_url, route.api_mode))
     service_tier = str(model_config.get("service_tier") or "").strip()
     reasoning_config = model_config.get("reasoning_config")
     from hermes_cli.runtime_provider import is_foreign_provider_endpoint
@@ -1658,22 +1652,25 @@ def _live_session_agent_db(session: dict | None):
 def _persist_live_session_system_prompt(session: dict | None) -> None:
     """Refresh the stored system prompt after a live runtime identity change."""
     live = _live_session_agent_db(session)
-    if live is None or not hasattr(live[0], "_build_system_prompt") or not hasattr(live[2], "update_system_prompt"):
+    if live is None or not hasattr(live[0], "_build_system_prompt"):
         return
     agent, session_key, db = live
-    # Re-bind the session's profile runtime scope (the build's finally reset it → root profile's SOUL.md/skills,
-    # #50233) and session context (on the RPC thread _SESSION_CWD is unset → the process TERMINAL_CWD would
-    # persist). The full scope, not HERMES_HOME alone: the external memory provider's system_prompt_block()
-    # reads its credential through get_secret, which fails closed once this process multiplexes (#112927).
-    session_tokens = _set_session_context(session_key, cwd=_session_cwd(session))
-    try:
-        with _session_profile_runtime_scope(session):
-            prompt = agent._cached_system_prompt = agent._build_system_prompt(None)
-        db.update_system_prompt(getattr(agent, "session_id", None) or session_key, prompt)
-    except Exception:
-        logger.warning("failed to persist live session system prompt for session %s", session_key, exc_info=True)
-    finally:
-        _clear_session_context(session_tokens)
+    with _persistence_for(db) as persistence:
+        if persistence is None:
+            return
+        # Re-bind the session's profile runtime scope (the build's finally reset it → root profile's SOUL.md/skills,
+        # #50233) and session context (on the RPC thread _SESSION_CWD is unset → the process TERMINAL_CWD would
+        # persist). The full scope, not HERMES_HOME alone: the external memory provider's system_prompt_block()
+        # reads its credential through get_secret, which fails closed once this process multiplexes (#112927).
+        session_tokens = _set_session_context(session_key, cwd=_session_cwd(session))
+        try:
+            with _session_profile_runtime_scope(session):
+                prompt = agent._cached_system_prompt = agent._build_system_prompt(None)
+            persistence.sessions.update_system_prompt(getattr(agent, "session_id", None) or session_key, prompt)
+        except Exception:
+            logger.warning("failed to persist live session system prompt for session %s", session_key, exc_info=True)
+        finally:
+            _clear_session_context(session_tokens)
 
 
 # Stable leading text of the model-switch marker (builder + dedup); only the newest marker is meaningful.
@@ -1723,20 +1720,21 @@ def _append_model_switch_marker(session: dict | None, *, model: str, provider: s
         db = getattr(agent, "_session_db", None) if agent is not None else None
         if db is None:
             _ensure_session_db_row(session)
-        with (contextlib.nullcontext(db) if db is not None else _session_db(session)) as db:
-            if db is not None:
+        with (contextlib.nullcontext(db) if db is not None else _session_db(session)) as db, \
+                _persistence_for(db) as persistence:
+            if persistence is not None:
                 from agent.context_compressor import _DB_PERSISTED_MARKER
+                from persistence.conversation.messages import NewMessage
                 # Same stale-key hazard as the submit row: this durable pivot must land in the session the
                 # live agent writes to, or a model switch between turns on a rotated session files the notice
                 # under a parent the conversation no longer reads from (#123545).
                 target = _submit_row_target_key(session)
                 # The in-memory strip above keeps one marker; the durable rows need the same invariant or N
                 # switches leave N active rows that all replay on resume (#65891 kept it in memory only).
-                db.deactivate_messages_by_display_kind(target, "model_switch")
+                persistence.messages.deactivate_messages_by_display_kind(target, "model_switch")
                 from agent.message_metadata import stamp_message_uid
-                entry["_row_id"] = db.append_message(
-                    session_id=target, role="user", content=marker, display_kind="model_switch",
-                    message_uid=stamp_message_uid(entry))
+                entry["_row_id"] = persistence.messages.append(target, NewMessage(
+                    role="user", content=marker, display_kind="model_switch", message_uid=stamp_message_uid(entry)))
                 entry[_DB_PERSISTED_MARKER] = True
     except Exception:
         # warning, not debug: filing the pivot in the LIVE session (#123545) means this write can now hit
@@ -2653,31 +2651,28 @@ def _hydrate_session_cwd(sid: str, key: str, session_db, profile_home: str | Non
             logger.warning("profile session store unavailable for %s — skipping cwd hydration instead of "
                            "touching the launch state.db", profile_home, exc_info=True)
     try:
-        if db is not None:
-            row = db.get_session(key) if hasattr(db, "get_session") else None
-            if row and _resumable_stored_cwd(row.get("cwd"), profile_home):
+        with _persistence_for(db) as persistence:
+            row = persistence.sessions.get(key) if persistence is not None else None
+            if row and _resumable_stored_cwd(row.cwd, profile_home):
                 # An ssh or sandbox session's stored cwd is its workspace: explicit, so the remote terminal uses it
                 # instead of the backend default (an unpicked launch dir is never persisted for them). Host backends
                 # keep main's semantics (resolved outside the sessions lock: I/O).
                 remote = not _host_cwd_is_terminal_cwd(profile_home)
                 with _sessions_lock:
                     if sid in _sessions:
-                        _sessions[sid]["cwd"] = row["cwd"]
+                        _sessions[sid]["cwd"] = row.cwd
                         if remote:
                             _sessions[sid]["explicit_cwd"] = True
                 # Lazy desktop rows already carry their explicitly chosen cwd, so they never reach the fresh-cwd
                 # branch below. Claim a generation before probing to keep an older probe from overwriting a later
                 # workspace move; complete rows do not need another probe on every resume.
-                if (not row.get("git_branch") or not row.get("git_repo_root")) and hasattr(
-                    db, "update_session_cwd"
-                ):
+                if not row.git_branch or not row.git_repo_root:
                     try:
-                        _persist_session_cwd_and_schedule_git_meta(_sessions[sid], row["cwd"], db=db)
+                        _persist_session_cwd_and_schedule_git_meta(_sessions[sid], row.cwd, db=db)
                     except Exception:
                         logger.debug("failed to enrich resumed session git metadata", exc_info=True)
-            elif (not (row and row.get("cwd")) or _is_other_profiles_cwd(row["cwd"], profile_home)) and hasattr(
-                db, "update_session_cwd"
-            ) and not _is_remote_launch_cwd(_sessions.get(sid)):
+            elif persistence is not None and (not (row and row.cwd) or _is_other_profiles_cwd(row.cwd, profile_home)) \
+                    and not _is_remote_launch_cwd(_sessions.get(sid)):
                 # A stored cwd that was set aside (Hermes's own host tree) stays as stored: only an empty row is filled,
                 # or a named profile's row holding another profile's dir (#87584), repaired to this session's own.
                 try:

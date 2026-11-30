@@ -11,13 +11,14 @@ from tests.fixtures.storage_holder import raw_holder
 from tests.fixtures.storage_read import session_row
 from tests.fixtures.storage_seed import seed_session
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 
 @pytest.mark.asyncio
 async def test_mutation_rpc_fences_retries_and_competing_viewers(tmp_path):
     with open_persistence(profile_scope(home=tmp_path)) as db:
         seed_session(db, 's', 'test')
-        epoch = db.runtime.begin_epoch(instance_id='current')
+        epoch = begin_runtime_epoch(db, instance_id='current')
         runner = SimpleNamespace(_draining=False)
         authority = SessionAuthority(runner, profile_id='owned', instance_id='current', epoch=epoch, persistence=storage_handle(tmp_path))
         authority.sessions['s'] = LiveSession(None, 'route')
@@ -56,7 +57,7 @@ async def test_pending_fanout_carries_the_revision_a_later_mutation_must_present
     """A turn bumps runtime_revision; viewers only ever see session.info, so it must carry it."""
     with open_persistence(profile_scope(home=tmp_path)) as db:
         seed_session(db, 's', 'test')
-        epoch = db.runtime.begin_epoch(instance_id='current')
+        epoch = begin_runtime_epoch(db, instance_id='current')
         runner = SimpleNamespace(_draining=False)
         authority = SessionAuthority(runner, profile_id='owned', instance_id='current', epoch=epoch, persistence=storage_handle(tmp_path))
         live = authority.sessions['s'] = LiveSession(None, 'route')
@@ -75,7 +76,7 @@ async def test_ws_mutation_refused_by_live_write_guard_is_session_busy(tmp_path,
     session_busy error frame with the row intact, never an exception that becomes an internal error."""
     with open_persistence(profile_scope(home=tmp_path)) as db:
         seed_session(db, 's', 'test')
-        epoch = db.runtime.begin_epoch(instance_id='current')
+        epoch = begin_runtime_epoch(db, instance_id='current')
         authority = SessionAuthority(SimpleNamespace(_draining=False), profile_id='owned',
                                      instance_id='current', epoch=epoch, persistence=storage_handle(tmp_path))
         authority.sessions['s'] = LiveSession(None, 'route')

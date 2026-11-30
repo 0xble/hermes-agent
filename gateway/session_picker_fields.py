@@ -22,8 +22,8 @@ def workspace_members(store, session_ids, workspace):
 
 
 def fill_picker_fields(store, items):
-    """Set the picker fields on each ``(row, root, segment, listed)``: *listed* is the segment's
-    ``list_sessions_rich`` row (its ``preview`` / ``last_active`` / branch / pin), None to read them."""
+    """Set the picker fields on each ``(row, root, segment, listed)``: *listed* is the segment's listing entry
+    (``SessionListEntry``: its ``preview`` / ``last_active`` / branch / pin), None to read them."""
     facts = store.sessions.picker_session_facts(
         [root for _, root, _, _ in items], [segment for _, _, segment, listed in items if listed is None],
         [segment for _, _, segment, _ in items])

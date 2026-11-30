@@ -15,6 +15,7 @@ from gateway.session_local import create_local_session
 from tests.fixtures.storage_read import conversation, session_row
 from tests.fixtures.storage_seed import seed_messages
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 
 @pytest.mark.asyncio
@@ -30,7 +31,7 @@ async def test_branch_through_a_middle_message_excludes_later_and_concurrent_row
                              _evict_cached_agent=lambda route: None, _cached_agent_for=lambda route: None,
                              _adapter_for_source=lambda source: None)
     authority = SessionAuthority(runner, profile_id='owned', instance_id='owner', persistence=storage_handle(db.scope.profile_dir),
-                                 epoch=db.runtime.begin_epoch(instance_id='owner'))
+                                 epoch=begin_runtime_epoch(db, instance_id='owner'))
     owner = AuthorityConnection(authority, object(), {'user_id': 'human'})
     ref = create_local_session(authority, owner.actor, dict(request_id='branch-boundary', source='cli',
                                                               cwd=str(tmp_path), model='m', toolsets=[]))

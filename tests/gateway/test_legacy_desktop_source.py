@@ -17,6 +17,7 @@ from session_rules.legacy_local import validate_legacy_row
 from tests.fixtures.storage_read import session_row
 from tests.fixtures.storage_seed import seed_messages, seed_session
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 
 def _login(user, issuer=''):
@@ -134,7 +135,7 @@ async def test_editing_ones_own_branch_leaves_another_logins_parent_alone(tmp_pa
 
     with open_persistence(profile_scope(home=tmp_path)) as store:
         authority = SessionAuthority(SimpleNamespace(_draining=False), profile_id='p', instance_id='owner',
-                                     epoch=store.runtime.begin_epoch(instance_id='owner'), persistence=storage_handle(tmp_path))
+                                     epoch=begin_runtime_epoch(store, instance_id='owner'), persistence=storage_handle(tmp_path))
         seed_session(store, 'root', 'desktop', user_id=root_owner, end_reason='compression')
         seed_session(store, 'root-tip', 'desktop', user_id=root_owner, parent_session_id='root')
         server._persist_branch(store, 'alice-branch', 'root', 'Branch', [{'role': 'user', 'content': 'hi'}],
@@ -171,7 +172,7 @@ async def test_renaming_ones_own_branch_leaves_another_logins_parent_title_alone
     alice = SessionActor(_login('alice'), 'p', caps, 'http')
     with open_persistence(profile_scope(home=tmp_path)) as store:
         authority = SessionAuthority(SimpleNamespace(_draining=False), profile_id='p', instance_id='owner',
-                                     epoch=store.runtime.begin_epoch(instance_id='owner'), persistence=storage_handle(tmp_path))
+                                     epoch=begin_runtime_epoch(store, instance_id='owner'), persistence=storage_handle(tmp_path))
         seed_session(store, 'root', 'desktop', user_id=root_owner, title='Bob title')
         seed_messages(store, 'root', {'role': 'user', 'content': 'hello'})  # a real chat, not an empty ghost that yields its name
         store.sessions.end('root', 'compression')

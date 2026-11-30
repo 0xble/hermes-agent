@@ -315,8 +315,46 @@ def _carried_tail_slots(carried: Mapping[int, int], replacement_count: int, tail
     return sum(1 for index in carried.values() if index >= replacement_count - tail_count)
 
 
+def _one_occurrence_per_uid(tail: Sequence[_StoredRow], replacement: Sequence[NewMessage], claimed: Mapping[int, int],
+                            weak: set[int]) -> tuple[list[NewMessage], list[_StoredRow]]:
+    """A reused ``message_uid`` names one logical occurrence (``prepare_carried_tail`` and ``clone_tail_survivors``).
+
+    An unclaimed tail row sharing a claimed replacement's uid is a superseded version: archived, never rewound or
+    cloned. An unclaimed replacement whose uid an unclaimed tail row holds cannot prove that row, so it is a new
+    occurrence with a fresh uid. The replacement keeps the last position of a repeated uid, and the clones are the
+    tail's newest generation per uid the replacement does not already carry. Returns ``(replacement, clones)``."""
+    unclaimed = [row for row in tail if row.id not in claimed]
+    uids = {row.message.message_uid for row in unclaimed if row.message.message_uid}
+    slots = set(claimed.values())
+    claimed_uids = {replacement[index].message_uid for index in slots}
+    weak.update(row.id for row in unclaimed if row.message.message_uid in claimed_uids)
+    renamed = [replace(message, message_uid=policy.mint_uid(), repair_target=None, db_row_snapshot=None)
+               if index not in slots and message.message_uid in uids else message
+               for index, message in enumerate(replacement)]
+    seen: set[str] = set()
+    kept: list[NewMessage] = []
+    for message in reversed(renamed):
+        uid = message.message_uid or policy.mint_uid()
+        if uid in seen:
+            continue
+        seen.add(uid)
+        kept.append(replace(message, message_uid=uid))
+    kept.reverse()
+    newest: list[_StoredRow] = []
+    tail_uids: set[str] = set()
+    for row in reversed(tail):
+        uid = row.message.message_uid
+        if uid and uid in tail_uids:
+            continue
+        if uid:
+            tail_uids.add(uid)
+        newest.append(row)
+    represented = {message.message_uid for message in kept}
+    return kept, [row for row in reversed(newest) if not row.message.message_uid or row.message.message_uid not in represented]
+
+
 def _superseded(active: Sequence[_StoredRow], replacement: Sequence[NewMessage], replacement_tail: int, carried: list[int],
-                proved: Optional[tuple[list[int], set[int]]], watermark: Optional[Watermark]) -> tuple[set[int], list[_StoredRow]]:
+                proved: Optional[tuple[list[int], set[int]]], watermark: Optional[Watermark]) -> tuple[set[int], list[_StoredRow], list[NewMessage]]:
     """The rows a compaction rewinds as superseded copies, and the rows it clones after the replacement (``_archive_named_rows`` with a holding proof, else the watermark split of ``_archive_and_compact_on_conn``). A tail row the replacement already carries is not cloned: it is rewound, or archived when its claim is weak, and the positional rewind of the carried tail's originals shrinks by the carried slots."""
     floor = None if watermark is None else int(watermark.last_active or 0)
     if proved is not None:
@@ -334,8 +372,9 @@ def _superseded(active: Sequence[_StoredRow], replacement: Sequence[NewMessage],
         bounded = [row for row in active if floor is None or row.id <= floor]
         width = below + _uncounted_merged_rows(replacement[-replacement_tail:]) if below > 0 else 0
         originals = bounded[-width:] if width > 0 else []
+    replacement, clones = _one_occurrence_per_uid(tail, replacement, claimed, weak)
     rewound = {*carried, *(row.id for row in originals), *(row.id for row in tail if row.id not in weak)}
-    return rewound, [row for row in tail if row.id not in claimed]
+    return rewound, clones, replacement
 
 
 # Fields a prune never rewrites: the row keeps its role, tool call id and stored time, and the repair's markers name no column.
@@ -396,7 +435,7 @@ class MessageCompactMixin(MessageBase):
                 self._require_session(scope, session_id)
             active = transcript.active()
             floor = None if watermark is None else int(watermark.last_active or 0)
-            superseded, tail = _superseded(active, replacement, carried_tail_count, _carried_ids(active, carried), _proved_ids(active, coverage, floor), watermark)
+            superseded, tail, replacement = _superseded(active, replacement, carried_tail_count, _carried_ids(active, carried), _proved_ids(active, coverage, floor), watermark)
             for row in active:
                 row.visibility = RowVisibility.REWOUND if row.id in superseded else RowVisibility.COMPACTION_ARCHIVED
             inserted = insert_rows(self._ns(scope), transcript, replacement)

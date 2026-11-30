@@ -28,7 +28,7 @@ def test_worker_loss_fences_same_generation_parent_result(tmp_path):
     from gateway.session_results import retain_result
     with closing(open_persistence(profile_scope(home=tmp_path))) as db:
         seed_session(db, 'owned', 'cli')
-        epoch = db.runtime.begin_epoch(instance_id='owner')
+        epoch = begin_runtime_epoch(db, instance_id='owner')
         authority = SimpleNamespace(epoch=epoch, profile_id=str(tmp_path), _require_admission_open=lambda: None,
                                     persistence=storage_handle(tmp_path))
         db.admissions.admit(epoch=epoch, principal_id='human', session_id='owned', request_id='input', payload={})
@@ -62,7 +62,7 @@ async def test_late_bootstrap_handshake_cannot_rearm_a_recovered_admission(tmp_p
     from gateway.session_worker_reservation import reserve_admission_worker
     with closing(open_persistence(profile_scope(home=tmp_path))) as db:
         seed_session(db, 'owned', 'cli')
-        epoch = db.runtime.begin_epoch(instance_id='owner')
+        epoch = begin_runtime_epoch(db, instance_id='owner')
         authority = SimpleNamespace(epoch=epoch, profile_id=str(tmp_path), _require_admission_open=lambda: None,
                                     persistence=storage_handle(tmp_path))
         lost, _ = db.admissions.admit(epoch=epoch, principal_id='human', session_id='owned', request_id='lost', payload={})
@@ -73,7 +73,7 @@ async def test_late_bootstrap_handshake_cannot_rearm_a_recovered_admission(tmp_p
         try:
             scope = reserve_admission_worker(authority, admission_id=row['admission_id'], process=child,
                                              principal_id='human', hello=hello(child))
-            restarted = db.runtime.begin_epoch(instance_id='restarted')
+            restarted = begin_runtime_epoch(db, instance_id='restarted')
             db.admissions.recover(epoch=restarted)
             owner = SimpleNamespace(epoch=restarted, profile_id=str(tmp_path), _require_admission_open=lambda: None,
                                     persistence=storage_handle(tmp_path))

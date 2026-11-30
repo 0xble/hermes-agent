@@ -51,12 +51,15 @@ class GatewayOwner:
         return asyncio.run_coroutine_threadsafe(coro, self.loop).result(30)
 
     async def _boot(self, profile):
-        from gateway.session_authority import initialize_session_authority
+        # The production initializer, under a reservation of the profile's home: an unreserved process may not
+        # begin the owner's epoch.
+        from tests.fakes.runtime_owner import initialize_session_authority
         runner = SimpleNamespace(session_store=self.store, _session_db=self.persistence, adapters={}, _draining=False,
                                  _cached_agent_for=lambda route: None, _evict_cached_agent=lambda route: None)
         runner._adapter_for_source = lambda source: runner.adapters.get(source.platform)
         runner._adapters_for_profile = lambda profile: runner.adapters  # /new and /clear send command.observe
-        return await initialize_session_authority(runner, profile_id=profile, instance_id="owner")
+        return await initialize_session_authority(runner, profile_id=profile, instance_id="owner",
+                                                  persistence=self.persistence)
 
     async def _open(self):
         from gateway.session_controls import AuthorityConnection

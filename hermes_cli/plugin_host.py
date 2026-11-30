@@ -179,15 +179,33 @@ class PluginHost:
             if self.alive:
                 return self._channel  # type: ignore[return-value]
             self._stopping = False
-            argv = self._argv()
+            home = Path(self._manager.owner_home)  # at each start: a renamed link's old name leads nowhere
+            if home != self._home or self._context_stale:
+                previous, self._home = self._home, home
+                self._context_stale = True  # built through the name: kept once this start's last check passes
+                try:
+                    self._base_context = self._build_base_context()
+                except BaseException:
+                    self._home = previous  # so the next start builds the context for the new home again
+                    raise
+            from hermes_cli.plugin_isolation import home_moved_refusal, is_launch_home
+            own = is_launch_home(self._home)  # one answer for the launcher and the child's env
+            launcher, templates = self._launcher(own)  # the launcher's .env, resolved once for the child's env too
+            # -P: the host starts in the profile home, which ``-m`` would otherwise put first on sys.path, so a
+            # ``hermes_cli/`` package there (a home a plugin's backend writes) would run instead of ours.
+            argv = [*launcher, sys.executable, "-P", "-m", _HOST_MODULE]
+            env = self._env(own, templates, launcher)
+            # Every read above went through the name: if it was repointed meanwhile, they read another directory.
+            if (moved := home_moved_refusal(self._home)) is not None:
+                raise PluginHomeMoved(moved)
+            self._context_stale = False
             # Windows holds a process's current directory open, so a host started in the profile
             # directory makes an otherwise safe profile rename fail with WinError 32 while it is
             # alive. Start it outside the profile there. POSIX renames a cwd freely, so it keeps
             # the profile home.
             cwd = Path(__file__).resolve().parents[1] if sys.platform == "win32" else self._home
-            proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                    stderr=subprocess.PIPE, env=self._env(), cwd=str(cwd),
-                                    bufsize=0)
+            proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    env=env, cwd=str(cwd), bufsize=0)
             threading.Thread(target=_pump_stderr, args=(proc, self._home.name), daemon=True,
                              name=f"plugin-host-{proc.pid}-stderr").start()
             self._generation += 1

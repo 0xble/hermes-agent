@@ -7,6 +7,7 @@ import pytest
 from tests.fixtures.storage_holder import raw_holder
 from tests.fixtures.storage_read import session_row
 from persistence.gateway.hosted_rooms import HostedTaskIdentity
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 
 @pytest.mark.parametrize('member_target', [{}, {'target': None}], ids=['missing-target', 'null-target'])
@@ -131,7 +132,7 @@ def test_room_binding_exact_retry_terminal_history_and_unknown(hosted_owner):
     args['task'] = HostedTaskIdentity('room','unknown','thread','turn2')
     rpc.submit(**args, on_terminal=callbacks.append)
     store.admissions.claim(epoch=authority.epoch, session_id=sid)
-    authority.epoch = store.runtime.begin_epoch(instance_id='cold')
+    authority.epoch = begin_runtime_epoch(store, instance_id='cold')
     store.admissions.recover(epoch=authority.epoch)
     with pytest.raises(AuthorityRefusal, match='unknown_execution') as exc:
         adapter().submit(**args, on_terminal=callbacks.append)
@@ -219,7 +220,7 @@ def test_unknown_info_is_inactive_with_hosted_not_canonical_generation(hosted_ow
     rpc.submit(**coords, prompt='lost', task=HostedTaskIdentity('room', 'lost', 'thread', 'turn'), execution_generation=17, on_terminal=lambda receipt: None)
     row = store.admissions.claim(epoch=authority.epoch, session_id=coords['session_id'])
     assert row.generation != 17
-    authority.epoch = store.runtime.begin_epoch(instance_id='cold-info')
+    authority.epoch = begin_runtime_epoch(store, instance_id='cold-info')
     store.admissions.recover(epoch=authority.epoch)
     info = rpc.info(**coords)
     assert info['active'] is False
@@ -248,7 +249,7 @@ def test_discard_requires_exact_owned_unknown_tuple_without_replay(hosted_owner,
     with pytest.raises(AuthorityRefusal, match='stale_generation'):
         rpc.discard(**coords, **exact)  # started is not unknown
     follower = rpc.submit(**coords, prompt='next', task=HostedTaskIdentity('room', 'next', 'thread', 'next'), execution_generation=18, on_terminal=callbacks.append)
-    authority.epoch = store.runtime.begin_epoch(instance_id='cold-discard')
+    authority.epoch = begin_runtime_epoch(store, instance_id='cold-discard')
     store.admissions.recover(epoch=authority.epoch)
     before = store.admissions.list(session_id=sid, pending_only=False)
     for changed in ({'expected_task_id': 'other'}, {'execution_generation': row.generation}, {'execution_generation': True}):

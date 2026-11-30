@@ -10,6 +10,7 @@ from tests.fixtures.storage_holder import raw_holder
 from tests.fixtures.storage_read import conversation, session_row
 from tests.fixtures.storage_seed import seed_messages, seed_session
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 
 def _owner(tmp_path, monkeypatch, handle):
@@ -31,7 +32,7 @@ def _owner(tmp_path, monkeypatch, handle):
                              _resolve_session_agent_runtime=lambda **k: ('frozen', {}))
     runner._adapter_for_source = lambda source: runner.adapters.get(source.platform)
     authority = SessionAuthority(runner, profile_id='owned', instance_id='owner', persistence=storage_handle(db.scope.profile_dir),
-                                 epoch=db.runtime.begin_epoch(instance_id='owner'))
+                                 epoch=begin_runtime_epoch(db, instance_id='owner'))
     owner = AuthorityConnection(authority, object(), {'user_id': 'human'})
     ref = create_local_session(authority, owner.actor, dict(request_id='m', source='gui', cwd=str(tmp_path),
                                                             model='frozen', toolsets=[]))

@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import time
 
+import pytest
+
 import hermes_startup_watchdog as sw
 from persistence.housekeeping.maintenance import PruneResult
 from persistence.sqlite import _registry
@@ -16,6 +18,9 @@ from persistence.sqlite.admin import SQLiteStoreAdmin
 from persistence.sqlite.housekeeping.maintenance import SQLiteSessionMaintenance
 from session_retention import run_auto_archive, run_auto_prune_and_vacuum
 from tests.persistence_sqlite.core._lent_store import lent_store
+
+# Automatic pruning runs only inside the deletion window (``run_auto_prune_and_vacuum``); open it regardless of the clock.
+pytestmark = pytest.mark.usefixtures("_open_auto_maintenance_window")
 
 MEDIA_ROOT = "/nonexistent/native-inputs"
 

@@ -12,6 +12,7 @@ import pytest
 
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 from persistence.gateway.hosted_rooms import HostedTaskIdentity
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 
 
@@ -112,7 +113,7 @@ class _SourceTask:
         self.homes = {'other': str(tmp_path / 'profiles' / 'other')}
         monkeypatch.setattr(gateway.run, '_load_gateway_config', lambda: {'hosted_rooms': {'profiles': self.homes}})
         self.db = db = open_persistence(profile_scope(home=tmp_path))
-        self.authority = SimpleNamespace(db=db, persistence=storage_handle(tmp_path), profile_id=str(tmp_path), epoch=db.runtime.begin_epoch(instance_id='test'))
+        self.authority = SimpleNamespace(db=db, persistence=storage_handle(tmp_path), profile_id=str(tmp_path), epoch=begin_runtime_epoch(db, instance_id='test'))
         self.service = CanonicalHostedRoomService(self.authority, None)
         self.gateway = local_authority_gateway_id()
         self.service.insert_room(room_id='room', name='Room', owner='alice', members=[

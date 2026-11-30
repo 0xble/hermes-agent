@@ -19,6 +19,7 @@ from tests.gateway.fixtures.storage_handles import close_storage_handles, storag
 from tests.waiting import wait_until
 from tools import approval, clarify_gateway
 from tools.approval_gateway_wait import _ApprovalEntry
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 OPENED, SETTLED = "on_session_prompt", "on_session_prompt_settled"
 TOKEN = "ghp_" + "Z" * 36
@@ -57,7 +58,7 @@ class Recorder:
 
 
 def register(manager, hook, callback):
-    manager._discovered = True  # no on-disk plugins in the test home
+    manager._discovered = manager._discovery_complete = True  # no on-disk plugins in the test home
     manager._hooks.setdefault(hook, []).append(callback)
 
 
@@ -76,7 +77,7 @@ def plugin():
 def owner(tmp_path):
     persistence = storage_handle(tmp_path)
     seed_session(persistence, "s", "test")
-    epoch = persistence.runtime.begin_epoch(instance_id="current")
+    epoch = begin_runtime_epoch(persistence, instance_id="current")
     authority = SessionAuthority(SimpleNamespace(_draining=False), profile_id="bot",
                                  instance_id="current", epoch=epoch, persistence=persistence)
     authority.sessions["s"] = LiveSession(None, "route")

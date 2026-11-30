@@ -89,6 +89,24 @@ class InMemoryStateMetaRepository:
         table.update(staged)
         return result
 
+    def read(self, fn: Callable[[Any], Any]) -> Any:
+        table = state_meta_table(self._backend, self._backend.scope)
+
+        class _ReadCursor:
+            def get(self, key):
+                require_key(key)
+                return table.get(key)
+
+            def execute(self, sql, params=()):
+                raise NotImplementedError("the in-memory reference has no SQL")
+
+            def set(self, *_args):
+                raise TypeError("a state_meta read snapshot does not write; use transaction()")
+
+            delete = executemany = set
+
+        return fn(_ReadCursor())
+
     def list_prefix(self, prefix: str) -> tuple[StateMetaEntry, ...]:
         scope = self._backend.scope
         require_key(prefix)

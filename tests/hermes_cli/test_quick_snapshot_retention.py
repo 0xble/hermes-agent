@@ -28,8 +28,8 @@ def test_repeated_failed_captures_are_bounded_without_losing_complete_recovery(t
     home = _home(tmp_path)
     complete = backup.create_quick_snapshot(hermes_home=home, label="pre-update", keep=1)
     assert complete
-    real_copy = backup._safe_copy_db
-    monkeypatch.setattr(backup, "_safe_copy_db", lambda src, dst: False if src.name == "state.db" else real_copy(src, dst))
+    real_copy = backup._snapshot_db
+    monkeypatch.setattr(backup, "_snapshot_db", lambda src, dst: False if src.name == "state.db" else real_copy(src, dst))
     partials = [backup.create_quick_snapshot(hermes_home=home, label="pre-update", keep=1) for _ in range(4)]
     assert all(partials)
     root = home / "state-snapshots"
@@ -103,8 +103,8 @@ def test_unusable_claimed_copy_cannot_replace_complete_generation(tmp_path, monk
     home = _home(tmp_path)
     complete = backup.create_quick_snapshot(hermes_home=home, label="pre-update", keep=1)
     assert complete
-    real_copy = backup._safe_copy_db
-    monkeypatch.setattr(backup, "_safe_copy_db", lambda src, dst: False if src.name == "executions.db" else real_copy(src, dst))
+    real_copy = backup._snapshot_db
+    monkeypatch.setattr(backup, "_snapshot_db", lambda src, dst: False if src.name == "executions.db" else real_copy(src, dst))
     newer = backup.create_quick_snapshot(hermes_home=home, label="pre-update", keep=1)
     root = home / "state-snapshots"
     claimed = root / newer / "state.db"
@@ -114,7 +114,7 @@ def test_unusable_claimed_copy_cannot_replace_complete_generation(tmp_path, monk
         conn.execute("INSERT INTO records VALUES ('replacement')")
     assert backup.verify_sqlite_integrity(claimed)["valid"]
     assert claimed.stat().st_size != (root / complete / "state.db").stat().st_size
-    monkeypatch.setattr(backup, "_safe_copy_db", lambda src, dst: False if src.name == "state.db" else real_copy(src, dst))
+    monkeypatch.setattr(backup, "_snapshot_db", lambda src, dst: False if src.name == "state.db" else real_copy(src, dst))
     latest = backup.create_quick_snapshot(hermes_home=home, label="pre-update", keep=1)
     assert latest
     assert (root / complete / "state.db").exists(), "unusable payload displaced the last complete generation"

@@ -12,6 +12,7 @@ from persistence.authority.admissions import GateRefusal
 from persistence.conversation.sessions import NewSession
 from tests.contracts.authority.test_bindings_api_contract import api_binding
 from tests.contracts.authority.test_bindings_contract import begin
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 SESSION = "sess-gate-live"
 DRAINING = GateRefusal("runtime_draining", field="owner", detail="drain started")
@@ -30,7 +31,7 @@ class DrainAfter:
 
 def _seed(store) -> int:
     store.sessions.create(NewSession(session_id=SESSION, source="contract"))
-    return store.runtime.begin_epoch(instance_id="instance-gate")
+    return begin_runtime_epoch(store, instance_id="instance-gate")
 
 
 def test_a_callable_gate_is_read_inside_the_admission_write(backend, scope_a):

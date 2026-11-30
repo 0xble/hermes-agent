@@ -11,7 +11,7 @@ import sqlite3
 
 import pytest
 
-import hermes_state_message_insert as message_insert
+from persistence.sqlite.conversation._store import message_insert
 from persistence.sqlite._holder import StoreHolder
 from persistence.sqlite._state.errors import CompressionSessionClosedError
 from persistence.sqlite.conversation._store import messages as messages_store

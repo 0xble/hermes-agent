@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 pytestmark = pytest.mark.usefixtures('authority_cwd_in_tmp')  # symbolic profile_id: a relative home
 
@@ -30,7 +31,7 @@ def _owner(home, monkeypatch, config):
                              _handle_message=None, _peek_session_state=lambda key: None)
     runner._adapter_for_source = lambda source: runner.adapters.get(source.platform)
     authority = SessionAuthority(runner, profile_id='owned', instance_id='owner', persistence=storage_handle(home),
-                                 epoch=db.runtime.begin_epoch(instance_id='owner'))
+                                 epoch=begin_runtime_epoch(db, instance_id='owner'))
     runner.session_authority = authority
     return store, runner, authority, AuthorityConnection(authority, object(), {'user_id': 'human'})
 

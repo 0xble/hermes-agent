@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import pytest
 
 from agent.prompt_cache_scope import resolve_prompt_cache_scope
-from persistence.sqlite.authority._runtime_ends import begin_runtime_epoch
+from tests.fakes.runtime_owner import begin_runtime_epoch
 from persistence.sqlite.conversation._store.compression import get_compression_lineage, get_compression_tip
 from persistence.sqlite.conversation._store.messages import (
     append_messages_batch, get_messages_as_conversation, latest_conversation_boundary, resolve_resume_session_id,

@@ -152,7 +152,7 @@ def test_compaction_reprepares_or_refuses_changed_snapshot(tmp_path, monkeypatch
 @pytest.mark.parametrize('column', list(dict.fromkeys(
     (*_OWNED_COLUMNS, 'role', 'timestamp', 'message_uid', 'tool_call_uid', 'active'))))
 def test_snapshot_fences_every_proof_column_without_retaining_payload(tmp_path, column):
-    from hermes_state_compaction_prepare import CompactionSnapshotChanged, snapshot_compaction
+    from persistence.sqlite.conversation._store.compaction_prepare import CompactionSnapshotChanged, snapshot_compaction
 
     with closing(open_persistence(profile_scope(home=tmp_path))) as store:
         db = raw_holder(store)

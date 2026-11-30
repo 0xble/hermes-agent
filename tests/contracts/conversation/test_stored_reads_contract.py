@@ -13,6 +13,7 @@ from persistence.conversation.messages import ConversationRequest, NewMessage, T
 from persistence.conversation.sessions import NewSession, SessionLineageKind, SessionOrder, SessionQuery, SessionWindow
 from persistence.core.identity import SessionId
 from session_rules.turns import SUMMARY_PREFIX
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 S = SessionId("stored-reads-s1")
 
@@ -57,11 +58,11 @@ def test_reads_inside_a_snapshot_see_one_generation(backend, scope_a):
 
 def test_a_snapshot_sees_a_write_that_leaves_the_transcript_alone(backend, scope_a):
     store, _ = _store(backend, scope_a, "q1", "a1")
-    store.runtime.begin_epoch(instance_id="before")
+    begin_runtime_epoch(store, instance_id="before")
     store.state_meta.set("stored-reads:key", "one")
     with store.messages.read_snapshot() as consistent:
         before = store.messages.display_count(S)
-        store.runtime.begin_epoch(instance_id="inside")
+        begin_runtime_epoch(store, instance_id="inside")
         assert store.messages.display_count(S) == before
         if not consistent.pinned:
             assert consistent() is False

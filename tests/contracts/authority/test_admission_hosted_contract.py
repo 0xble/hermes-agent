@@ -8,6 +8,7 @@ from persistence import AuthorityRefusal
 from persistence.authority.admissions import GateRefusal
 from persistence.conversation.sessions import NewSession
 from persistence.gateway.hosted_rooms import HostedMemberGuard, HostedOwnerClaim
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 SESSION = "room-member-session"
 MEMBERS = [{"member_id": "m1", "profile": "p1"}]
@@ -20,7 +21,7 @@ def _guard(**changes) -> HostedMemberGuard:
 
 def _seed(store) -> int:
     store.sessions.create(NewSession(session_id=SESSION, source="hosted"))
-    epoch = store.runtime.begin_epoch(instance_id="instance-hosted")
+    epoch = begin_runtime_epoch(store, instance_id="instance-hosted")
     store.hosted_rooms.create_room(placement="profile", room_id="room", name="Room", members=MEMBERS, authority_gateway_id="gw",
                                    owner=HostedOwnerClaim(epoch, "alice", rule=None), now=100.0)
     return epoch

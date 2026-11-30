@@ -9,6 +9,7 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 from tests.fixtures.storage_holder import reclaim_tombstones
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 _API_KEY = 'test-key'
 _AUTH = {'Authorization': 'Bearer ' + _API_KEY}
@@ -45,7 +46,7 @@ async def test_a_deleted_chain_continues_on_a_new_generation(api, owner, path, c
         # Past the horizon is a later process: a fresh authority over the same store.
         owner.runner.session_authority = SessionAuthority(
             owner.runner, profile_id='default', instance_id='later', persistence=owner.persistence,
-            epoch=owner.persistence.runtime.begin_epoch(instance_id='later'))
+            epoch=begin_runtime_epoch(owner.persistence, instance_id='later'))
         target = response_id if continuation == 'previous_response_id' else 'project'
         resumed = await client.post(path, json={'input': 'what number?', continuation: target},
                                     headers={**_AUTH, 'Idempotency-Key': 'fresh'})

@@ -78,7 +78,7 @@ def _open_cron_session_db(job: dict):
                     return handle
             except concurrent.futures.TimeoutError as exc:
                 # The abandoned worker may still finish; close its late result or its SQLite FDs leak.
-                # The worker is abandoned (shutdown below doesn't wait for it). If SessionDB() later completes
+                # The worker is abandoned (shutdown below doesn't wait for it). If the open later completes
                 # inside it, the future's result would be orphaned and its SQLite FDs (.db, WAL, SHM) leak until
                 # process exit. Register a done-callback that retrieves and closes any eventual late result
                 # (#72782).

@@ -17,6 +17,7 @@ from gateway.runtime_bootstrap import TicketStore
 from gateway.session_authorities import SessionAuthorities
 from persistence_assembly import open_persistence, profile_scope
 from tests.fixtures.storage_seed import seed_session
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 # Storage interface handles the tests opened; closed after each test.
 _STORAGE_HANDLES = []
@@ -83,7 +84,7 @@ async def test_queued_work_clients_adapters_and_cron_each_keep_it_up(tmp_path, m
     try:
         assert run_idle_exit.busy_reason(runner, window=0.2) is None
         seed_session(db, "s", "cli")
-        epoch = db.runtime.begin_epoch(instance_id="owner")
+        epoch = begin_runtime_epoch(db, instance_id="owner")
         row, _ = db.admissions.admit(epoch=epoch, principal_id="p", session_id="s", request_id="r",
                                      payload={"text": "queued while idle"})
         assert "admissions pending" in run_idle_exit.busy_reason(runner, window=0.2)
@@ -117,7 +118,7 @@ def test_a_profile_still_starting_leaves_the_served_ledgers_readable(tmp_path, m
     runner.session_authorities.add(starting, None, name="starting")  # as serve_profile_runtime does
     try:
         seed_session(db, "s", "cli")
-        epoch = db.runtime.begin_epoch(instance_id="owner")
+        epoch = begin_runtime_epoch(db, instance_id="owner")
         db.admissions.admit(epoch=epoch, principal_id="p", session_id="s", request_id="r",
                             payload={"text": "queued while another profile starts"})
         assert "admissions pending" in run_idle_exit.busy_reason(runner, window=0.2)

@@ -15,6 +15,7 @@ from persistence_assembly import close_stores_under
 from tests.gateway.fixtures.storage_handles import storage_handle
 from tests.gateway.test_plugin_cards import _CARD, _cards, _no_turns, _post, _serve
 from tests.gateway.test_unviewed_completion_notes import _target
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 pytestmark = pytest.mark.usefixtures('authority_cwd_in_tmp')
 
@@ -69,7 +70,7 @@ async def _two_profiles(tmp_path, monkeypatch):
     for name, home in (('default', launch), ('beta', beta)):
         handle = storage_handle(home)
         authority = SessionAuthority(runner, profile_id=str(home), instance_id='owner', persistence=handle,
-                                     epoch=handle.runtime.begin_epoch(instance_id='owner'))
+                                     epoch=begin_runtime_epoch(handle, instance_id='owner'))
         runner.session_authorities.add(home, authority, name=name)
         adapter = DiscordAdapter(PlatformConfig(enabled=True, token=f'{name}-token', typing_indicator=False))
         adapter.gateway_runner = runner

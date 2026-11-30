@@ -10,6 +10,7 @@ import pytest
 from persistence import AuthorityRefusal, FenceStale, StaleFenceKind
 from persistence.authority.runtime import Delete
 from persistence.conversation.sessions import NewSession
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 SESSION = "sess-read"
 
@@ -17,7 +18,7 @@ SESSION = "sess-read"
 def _seed(store, *session_ids: str, source: str = "contract") -> int:
     for sid in session_ids or (SESSION,):
         store.sessions.create(NewSession(session_id=sid, source=source))
-    return store.runtime.begin_epoch(instance_id="instance-read")
+    return begin_runtime_epoch(store, instance_id="instance-read")
 
 
 def _admit(store, epoch, request_id, *, session_id=SESSION, principal_id="p", payload=None):

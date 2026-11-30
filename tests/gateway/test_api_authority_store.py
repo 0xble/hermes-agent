@@ -11,6 +11,7 @@ from gateway.session_authority import SessionAuthority
 from tests.fixtures.storage_read import session_row
 from tests.fixtures.storage_seed import seed_session
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 
 @pytest.fixture
@@ -20,7 +21,7 @@ def owned_api(tmp_path, monkeypatch):
     runner = SimpleNamespace(_draining=False)
     runner.session_authority = SessionAuthority(
         runner, profile_id='default', instance_id='api-test',
-        epoch=db.runtime.begin_epoch(instance_id='api-test'), persistence=db)
+        epoch=begin_runtime_epoch(db, instance_id='api-test'), persistence=db)
     adapter = APIServerAdapter(PlatformConfig(enabled=True, extra={'key': 'owned-api-test-secret'}))
     adapter.gateway_runner = runner
     yield adapter, db

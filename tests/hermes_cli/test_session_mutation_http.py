@@ -15,7 +15,7 @@ from tests.fakes.runtime_owner import begin_runtime_epoch
 from tests.fixtures.storage_holder import raw_holder
 from tests.fixtures.storage_read import session_row
 from tests.fixtures.storage_seed import seed_session
-from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle  # noqa: F401
+from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle  # noqa: F401  (autouse fixture)
 
 
 @pytest.mark.asyncio
@@ -27,9 +27,9 @@ async def test_http_and_ws_clients_compete_for_one_revision(tmp_path, monkeypatc
     app = FastAPI()
     app.state.auth_required = False
     app.include_router(manage_router)
-    with open_persistence(profile_scope(home=tmp_path)) as db:
-        seed_session(db, 'session-fixture', 'test')
-        epoch = begin_runtime_epoch(db, instance_id='owner')
+    with open_persistence(profile_scope(home=tmp_path)) as store:
+        seed_session(store, 'session-fixture', 'test')
+        epoch = begin_runtime_epoch(store, instance_id='owner')
         authority = SessionAuthority(SimpleNamespace(_draining=False), profile_id=str(tmp_path), instance_id='owner', epoch=epoch, persistence=storage_handle(tmp_path))
         authority.sessions['session-fixture'] = LiveSession(None, 'route')
         app.state.session_authority = authority
@@ -77,8 +77,8 @@ async def test_http_and_ws_clients_compete_for_one_revision(tmp_path, monkeypatc
                 assert denied.status_code == 401
                 foreign = await client.patch('/api/sessions/session-fixture?token=fixture-token', json=body | {'profile': 'other'}, headers={'Authorization': 'Bearer fixture-token'})
                 assert foreign.status_code in (400, 403, 404)
-                assert session_row(db, 'session-fixture')['runtime_revision'] == 1
-                assert session_row(db, 'session-fixture')['title'] == 'Title'
+                assert session_row(store, 'session-fixture')['runtime_revision'] == 1
+                assert session_row(store, 'session-fixture')['title'] == 'Title'
         finally:
             server.should_exit = True
             await asyncio.wait_for(task, 10)
@@ -94,19 +94,19 @@ async def test_http_import_and_delete_keep_atomic_receipts(tmp_path, monkeypatch
     app = FastAPI()
     app.state.auth_required = False
     app.include_router(manage_router)
-    with open_persistence(profile_scope(home=tmp_path)) as db:
-        epoch = begin_runtime_epoch(db, instance_id='owner')
+    with open_persistence(profile_scope(home=tmp_path)) as store:
+        epoch = begin_runtime_epoch(store, instance_id='owner')
         authority = SessionAuthority(SimpleNamespace(_draining=False), profile_id=str(tmp_path), instance_id='owner', epoch=epoch, persistence=storage_handle(tmp_path))
         app.state.session_authority = authority
         headers = {'Authorization': 'Bearer fixture-token'}
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://localhost', headers=headers) as client:
             body = {'request_id': 'import', 'expected_revision': 0,
                     'sessions': [{'id': 'imported-session', 'source': 'cli', 'messages': [{'role': 'user', 'content': 'keep'}]}]}
-            raw_holder(db)._execute_write(lambda c: c.execute("CREATE TRIGGER fail_receipt BEFORE INSERT ON state_meta WHEN NEW.key LIKE 'gateway.mutation.%' BEGIN SELECT RAISE(ABORT, 'receipt failed'); END"))
+            raw_holder(store)._execute_write(lambda c: c.execute("CREATE TRIGGER fail_receipt BEFORE INSERT ON state_meta WHEN NEW.key LIKE 'gateway.mutation.%' BEGIN SELECT RAISE(ABORT, 'receipt failed'); END"))
             failed = await client.post('/api/sessions/import', json=body)
             assert failed.status_code == 503, failed.text
-            assert session_row(db, 'imported-session') is None
-            raw_holder(db)._execute_write(lambda c: c.execute('DROP TRIGGER fail_receipt'))
+            assert session_row(store, 'imported-session') is None
+            raw_holder(store)._execute_write(lambda c: c.execute('DROP TRIGGER fail_receipt'))
             imported = await client.post('/api/sessions/import', json=body)
             assert imported.status_code == 200, imported.text
             assert (await client.post('/api/sessions/import', json=body)).json() == imported.json()
@@ -116,7 +116,7 @@ async def test_http_import_and_delete_keep_atomic_receipts(tmp_path, monkeypatch
             assert deleted.status_code == 200, deleted.text
             assert deleted.json()['deleted_ids'] == ['imported-session']
             assert (await client.delete('/api/sessions/imported-session', params=query)).json() == deleted.json()
-            assert session_row(db, 'imported-session') is None
+            assert session_row(store, 'imported-session') is None
 
 
 @pytest.mark.asyncio
@@ -134,9 +134,9 @@ async def test_delete_reports_already_absent_only_for_rows_that_are_gone(tmp_pat
     app = FastAPI()
     app.state.auth_required = False
     app.include_router(manage_router)
-    with open_persistence(profile_scope(home=tmp_path)) as db:
-        seed_session(db, 'cold-api', 'api_server', chat_id='cold-api', session_key='agent:main:api:cold')
-        epoch = begin_runtime_epoch(db, instance_id='owner')
+    with open_persistence(profile_scope(home=tmp_path)) as store:
+        seed_session(store, 'cold-api', 'api_server', chat_id='cold-api', session_key='agent:main:api:cold')
+        epoch = begin_runtime_epoch(store, instance_id='owner')
         authority = SessionAuthority(SimpleNamespace(_draining=False), profile_id=str(tmp_path),
                                      instance_id='owner', epoch=epoch, persistence=storage_handle(tmp_path))
         login = SessionActor('basic:alice', str(tmp_path), frozenset({'session:read', 'session:control'}), 'http')
@@ -147,5 +147,5 @@ async def test_delete_reports_already_absent_only_for_rows_that_are_gone(tmp_pat
             unrestorable = await client.delete('/api/sessions/cold-api', params=query)
             gone = await client.delete('/api/sessions/never-existed', params=query)
         assert unrestorable.status_code == 404 and unrestorable.json()['detail'] == 'not_found', unrestorable.text
-        assert session_row(db, 'cold-api') is not None
+        assert session_row(store, 'cold-api') is not None
         assert gone.status_code == 200 and gone.json() == {'ok': True, 'already_absent': True}, gone.text

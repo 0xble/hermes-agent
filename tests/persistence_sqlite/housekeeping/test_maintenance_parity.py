@@ -74,20 +74,24 @@ def test_prune_refuses_open_rows_and_negative_age(seeded):
         store.maintenance.list_prune_candidates(-1)
 
 
-def test_session_projection_digest_matches_legacy_probe(seeded):
+def test_session_projection_digest_changes_with_the_legacy_probe(seeded):
+    """The TUI watcher keeps the fork's journal-based signature (its own digest shape), so the two are compared
+    by what they detect: the watcher's signature changes if and only if the projection digest does."""
     from tui_gateway.change_watcher import _session_db_content_sig
 
     store = seeded(_seed_selection)
     maintenance = store.maintenance
     digest = maintenance.session_projection_digest()
     assert digest is not None and digest[0] == SESSION_PROJECTION_FIELDS
-    assert digest == _session_db_content_sig(store.store_path)
+    watched = _session_db_content_sig(store.store_path)
+    assert watched is not None
     # The activity columns the heartbeat restamps are not part of it; a projected column is.
     store.holder()._write_sql("UPDATE sessions SET last_activity_at = ? WHERE id = 'old-a'", (NOW,))
     assert maintenance.session_projection_digest(busy_timeout_s=1.0) == digest
+    assert _session_db_content_sig(store.store_path) == watched
     store.holder()._write_sql("UPDATE sessions SET title = 'renamed' WHERE id = 'old-a'")
     changed = maintenance.session_projection_digest()
-    assert changed != digest and changed == _session_db_content_sig(store.store_path)
+    assert changed != digest and _session_db_content_sig(store.store_path) != watched
     # The read connection's own busy budget is restored after the probe.
     with store.holder()._read_ctx() as conn:
         budget = conn.execute("PRAGMA busy_timeout").fetchone()[0]

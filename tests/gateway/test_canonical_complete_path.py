@@ -14,6 +14,7 @@ from gateway.session_authority import LiveSession, SessionAuthority
 from gateway.session_controls import AuthorityConnection
 from persistence_assembly import open_persistence, profile_scope
 from tests.fixtures.storage_seed import seed_session
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 
 
@@ -31,7 +32,7 @@ def rpc(tmp_path, monkeypatch):
         cwd=str(project), terminal_json=json.dumps({**backend, 'TERMINAL_CWD': str(project)})))
     with open_persistence(profile_scope(home=tmp_path)) as db:
         seed_session(db, 's', 'test')
-        epoch = db.runtime.begin_epoch(instance_id='current')
+        epoch = begin_runtime_epoch(db, instance_id='current')
         authority = SessionAuthority(SimpleNamespace(_draining=False), profile_id=str(home),
                                      instance_id='current', persistence=db, epoch=epoch)
         authority.sessions['s'] = LiveSession(None, 'route')

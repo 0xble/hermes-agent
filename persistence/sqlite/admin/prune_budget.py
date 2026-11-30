@@ -13,7 +13,8 @@ import time
 
 _CURRENT = ContextVar("session_prune_budget", default=None)
 _UNIT_SECONDS = ContextVar("session_prune_unit_seconds", default=None)
-logger = logging.getLogger(__name__)
+# Main's state-layer name: this code logged as a ``hermes_state_*`` module there.
+logger = logging.getLogger("hermes_state")
 
 
 class PruneBudgetExpired(RuntimeError):

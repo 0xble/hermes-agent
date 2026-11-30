@@ -34,7 +34,7 @@ def _settled(tmp_path, messages, final, *, message="Message from 🤖 alpha (@al
              author: dict | None = ALPHA, interrupt=None):
     db = open_persistence(profile_scope(home=tmp_path))
     seed_session(db, "bot", "gui")
-    epoch = db.runtime.begin_epoch(instance_id="first")
+    epoch = begin_runtime_epoch(db, instance_id="first")
     admission, _ = db.admissions.admit(epoch=epoch, principal_id="owner", session_id="bot",
                                        request_id="bot:" + "a" * 32, payload={"text": message})
     row = admission_row(db.admissions.claim(epoch=epoch, session_id="bot"))

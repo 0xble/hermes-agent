@@ -113,7 +113,7 @@ def test_gateway_startup_takes_over_the_standalone_rooms(tmp_path, monkeypatch):
     source = tmp_path / "shared-state.db"
     _standalone_room(source, "old-room")
     db = storage_handle(tmp_path)
-    authority = SimpleNamespace(persistence=db, epoch=db.runtime.begin_epoch(instance_id="first"),
+    authority = SimpleNamespace(persistence=db, epoch=begin_runtime_epoch(db, instance_id="first"),
                                 profile_id=str(tmp_path), runner=None)
     runner = SimpleNamespace(session_control_server=None)
     monkeypatch.setattr(session_hosted_transport, "install_hosted_transport", lambda *args, **kwargs: None)

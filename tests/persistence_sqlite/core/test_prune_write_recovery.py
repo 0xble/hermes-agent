@@ -6,14 +6,17 @@ import time
 
 import pytest
 
-from hermes_state import SessionDB
-from hermes_state_mutation_retirement import RETIRED_PREFIX
+from tests.persistence_sqlite.core._prune_db import SessionDB
+from persistence.sqlite.conversation._store.retirement import RETIRED_PREFIX
 from tests.persistence_sqlite.core.test_prune_pass_bounds import _old_ended
+
+# The fork suite ran under this directory-wide fixture: admission open, no configured window.
+pytestmark = pytest.mark.usefixtures("_open_auto_maintenance_window")
 
 
 def test_slow_retirement_batch_shrinks_and_finishes_without_a_pass_limit(tmp_path, monkeypatch):
-    import hermes_state_mutation_retirement as retirement
-    import hermes_state as state
+    import persistence.sqlite.conversation._store.retirement as retirement
+    import hermes_state_transactions as state
     real_marker = retirement._mark_retired
     real_settle = state.settle_write_transaction
     holds = []
@@ -43,7 +46,7 @@ def test_slow_retirement_batch_shrinks_and_finishes_without_a_pass_limit(tmp_pat
 
 
 def test_minimum_retirement_defers_one_session_and_continues(tmp_path, monkeypatch, caplog):
-    import hermes_state_mutation_retirement as retirement
+    import persistence.sqlite.conversation._store.retirement as retirement
     real_retire = retirement.retire_sessions
 
     def retire(conn, ids, **kwargs):
@@ -64,7 +67,7 @@ def test_minimum_retirement_defers_one_session_and_continues(tmp_path, monkeypat
         assert cleanup["last_expired_at"] > 0
         assert "writer ceiling" in caplog.text and "stuck" in caplog.text
         monkeypatch.setattr(retirement, "retire_sessions", real_retire)
-        import hermes_state_deletion as deletion
+        import persistence.sqlite.conversation._store.deletion as deletion
         real_page, page_sizes, interrupted = deletion._delete_page, [], False
         def page(conn, sid, selected, key, marker):
             nonlocal interrupted
@@ -89,9 +92,9 @@ def test_fallback_fence_rechecks_eligibility_after_the_rolled_back_stage(tmp_pat
     """A foreground write between the rolled-back stage and the fallback fence keeps the session."""
     import os
     import sqlite3
-    import hermes_state_deletion as deletion
-    import hermes_state_mutation_retirement as retirement
-    from hermes_state_prune_budget import without_prune_budget
+    import persistence.sqlite.conversation._store.deletion as deletion
+    import persistence.sqlite.conversation._store.retirement as retirement
+    from persistence.sqlite.admin.prune_budget import without_prune_budget
     real_retire, real_stage_delete = retirement.retire_sessions, deletion.stage_delete
 
     def burn(conn):

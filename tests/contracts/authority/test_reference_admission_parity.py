@@ -13,6 +13,7 @@ from persistence.authority.admissions import AdmissionOutcome, AdmissionRecord
 from persistence.conversation.sessions import NewSession
 from tests.contracts._reference import InMemoryBackend
 from tests.contracts._scopes import profile_scope
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 
 def _plain(claimed):
@@ -31,7 +32,7 @@ def test_admission_payloads_reject_non_dict_mappings(mapping):
     session_id = SessionId("s")
     try:
         backend.open(scope).sessions.create(NewSession(session_id=session_id, source="test"))
-        epoch = backend.open(scope).runtime.begin_epoch(instance_id="owner")
+        epoch = begin_runtime_epoch(backend.open(scope), instance_id="owner")
         request = dict(epoch=epoch, principal_id="p", session_id=session_id, request_id="r")
         with pytest.raises(ValueError):
             backend.open(scope).admissions.admit(**request, payload=mapping({"input": "value"}))
@@ -53,13 +54,13 @@ def test_reference_preflight_preserves_legacy_error(case):
     scope = profile_scope("envelopes")
     try:
         backend.open(scope).sessions.create(NewSession(session_id="s", source="test"))
-        epoch = backend.open(scope).runtime.begin_epoch(instance_id="owner")
+        epoch = begin_runtime_epoch(backend.open(scope), instance_id="owner")
         args = dict(epoch=epoch, principal_id="p", session_id="s", request_id="r", payload={})
         row = backend.open(scope).admissions.admit(**args)[0]
         claimed = backend.open(scope).admissions.claim(epoch=epoch, session_id="s")
         with pytest.raises(AuthorityRefusal) as refused:
             if case.startswith("begin-"):
-                backend.open(scope).runtime.begin_epoch(instance_id={"begin-empty": "", "begin-none": None, "begin-int": 7}[case])
+                begin_runtime_epoch(backend.open(scope), instance_id={"begin-empty": "", "begin-none": None, "begin-int": 7}[case])
             elif case.startswith("result-") or case == "cancelled-outcome":
                 backend.open(scope).admissions.settle(epoch=0, admission_id=row.admission_id, generation=claimed.generation, outcome=AdmissionOutcome.CANCELLED if case == "cancelled-outcome" else AdmissionOutcome.COMPLETED, result={"n": float("nan")} if case == "result-nan" else [])
             else:
@@ -84,7 +85,7 @@ def test_reference_refusal_carries_the_legacy_reason(case, expected, reason):
     scope = profile_scope("causes")
     try:
         backend.open(scope).sessions.create(NewSession(session_id="s", source="test"))
-        epoch = backend.open(scope).runtime.begin_epoch(instance_id="owner")
+        epoch = begin_runtime_epoch(backend.open(scope), instance_id="owner")
         args = dict(epoch=epoch, principal_id="p", session_id="s", request_id="r", payload={})
         row = backend.open(scope).admissions.admit(**args)[0]
         with pytest.raises(expected) as refused:
@@ -110,7 +111,7 @@ def test_reference_list_filters_on_the_pending_flags_truthiness(pending_only, vi
     scope = profile_scope("pending")
     try:
         backend.open(scope).sessions.create(NewSession(session_id="s", source="test"))
-        epoch = backend.open(scope).runtime.begin_epoch(instance_id="owner")
+        epoch = begin_runtime_epoch(backend.open(scope), instance_id="owner")
         row = backend.open(scope).admissions.admit(epoch=epoch, principal_id="p", session_id="s", request_id="r", payload={})[0]
         terminal = backend.open(scope).admissions.cancel(epoch=epoch, admission_id=row.admission_id)
         rows = backend.open(scope).admissions.list(session_id="s", pending_only=pending_only)
@@ -141,7 +142,7 @@ def test_reference_find_preserves_filter_binding_order(field):
     scope = profile_scope("find-bind")
     try:
         backend.open(scope).sessions.create(NewSession(session_id="s", source="test"))
-        epoch = backend.open(scope).runtime.begin_epoch(instance_id="owner")
+        epoch = begin_runtime_epoch(backend.open(scope), instance_id="owner")
         row = backend.open(scope).admissions.admit(epoch=epoch, principal_id="7", session_id="s", request_id="7", payload={})[0]
         assert backend.open(scope).admissions.match(**{field: 7}) == [row]
         assert backend.open(scope).admissions.match(**{field: b"7"}) == []
@@ -161,7 +162,7 @@ def test_reference_admit_checks_intent_before_payload_and_epoch(intent, epoch):
     scope = profile_scope("intent-order")
     try:
         backend.open(scope).sessions.create(NewSession(session_id="s", source="test"))
-        backend.open(scope).runtime.begin_epoch(instance_id="owner")
+        begin_runtime_epoch(backend.open(scope), instance_id="owner")
         with pytest.raises(AuthorityRefusal) as refused:
             backend.open(scope).admissions.admit(epoch=epoch, principal_id="p", session_id="s", request_id="r", payload={"n": float("nan")}, intent=intent)
         assert type(refused.value) is AuthorityRefusal
@@ -179,7 +180,7 @@ def test_reference_settle_checks_outcome_before_result_and_epoch(outcome, epoch)
     scope = profile_scope("outcome-order")
     try:
         backend.open(scope).sessions.create(NewSession(session_id="s", source="test"))
-        current = backend.open(scope).runtime.begin_epoch(instance_id="owner")
+        current = begin_runtime_epoch(backend.open(scope), instance_id="owner")
         row = backend.open(scope).admissions.admit(epoch=current, principal_id="p", session_id="s", request_id="r", payload={})[0]
         claimed = backend.open(scope).admissions.claim(epoch=current, session_id="s")
         before = _counters(backend, scope, "s")
@@ -203,11 +204,11 @@ def test_reference_claim_keeps_worker_barriers_for_bound_identifiers(identifier,
     scope = profile_scope("worker-binding")
     try:
         backend.open(scope).sessions.create(NewSession(session_id=session_id, source="test"))
-        epoch = backend.open(scope).runtime.begin_epoch(instance_id="owner")
+        epoch = begin_runtime_epoch(backend.open(scope), instance_id="owner")
         row = backend.open(scope).admissions.admit(epoch=epoch, principal_id="p", session_id=session_id, request_id="r", payload={})[0]
         backend.open(scope).worker_executions.register(epoch=epoch, execution_id="worker", session_id=session_id, generation=0, kind=WorkerKind.COMPUTE, adoption_secret="proof")
         if unknown:
-            epoch = backend.open(scope).runtime.begin_epoch(instance_id="next-owner")
+            epoch = begin_runtime_epoch(backend.open(scope), instance_id="next-owner")
             backend.open(scope).admissions.recover(epoch=epoch)
         before = _counters(backend, scope, session_id)
         if unknown:
@@ -232,7 +233,7 @@ def test_reference_integer_subclass_uses_underlying_identifier(verb):
     backend = InMemoryBackend()
     scope = profile_scope("integer-binding")
     try:
-        epoch = backend.open(scope).runtime.begin_epoch(instance_id="owner")
+        epoch = begin_runtime_epoch(backend.open(scope), instance_id="owner")
         rows = {}
         for session_id in ("7", "8"):
             backend.open(scope).sessions.create(NewSession(session_id=session_id, source="test"))
@@ -260,7 +261,7 @@ def test_reference_float_identifiers_keep_colliding_identities_distinct(identifi
     backend = InMemoryBackend()
     scope = profile_scope("float-binding")
     try:
-        epoch = backend.open(scope).runtime.begin_epoch(instance_id="owner")
+        epoch = begin_runtime_epoch(backend.open(scope), instance_id="owner")
         rows = {}
         for session_id in (expected, neighbor):
             backend.open(scope).sessions.create(NewSession(session_id=session_id, source="test"))
@@ -288,7 +289,7 @@ def test_reference_buffer_identifiers_remain_binary(identifier, session_id, verb
     backend = InMemoryBackend()
     scope = profile_scope("buffer-binding")
     try:
-        epoch = backend.open(scope).runtime.begin_epoch(instance_id="owner")
+        epoch = begin_runtime_epoch(backend.open(scope), instance_id="owner")
         backend.open(scope).sessions.create(NewSession(session_id=session_id, source="test"))
         row = backend.open(scope).admissions.admit(epoch=epoch, principal_id=session_id, session_id=session_id, request_id=session_id, payload={})[0]
         before = _counters(backend, scope, session_id)

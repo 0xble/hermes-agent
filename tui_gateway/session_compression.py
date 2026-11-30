@@ -94,7 +94,7 @@ def _default_compression_int(key: str, fallback: int) -> int:
 # _parse_config_int, so null, booleans and garbage land on the default exactly as on a fresh build.
 _COMPRESSION_INT_KEYS = (
     ("proactive_prune_tokens", 0, 0, True),
-    ("proactive_prune_min_result_chars", 8000, 0, True),
+    ("proactive_prune_min_result_chars", 8000, 200, True),
     ("proactive_prune_min_reclaim_tokens", 4096, 0, True),
     ("protect_last_n", 20, 0, False),
     ("min_tail_user_messages", 1, 1, True),
@@ -142,7 +142,10 @@ def _apply_live_compression_config(agent: Any, cfg: dict | None) -> None:
         default = _default_compression_int(key, fallback)
         raw = compression.get(key, default)
         if strict:
-            setattr(cc, key, max(min_value, _parse_config_int(raw, default)))
+            value = _parse_config_int(raw, default)
+            if key == "proactive_prune_min_result_chars":
+                value = value or default  # the ctor's ``int(x or 8000)``: 0 is unset, not a 0-char floor
+            setattr(cc, key, max(min_value, value))
             continue
         with contextlib.suppress(TypeError, ValueError):
             setattr(cc, key, max(min_value, default if raw is None else int(raw or default) if key == "proactive_prune_min_result_chars" else int(raw)))

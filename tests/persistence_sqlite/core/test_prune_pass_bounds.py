@@ -98,7 +98,7 @@ def test_a_budgeted_pass_stops_between_transactions(store, monkeypatch):
 
 def test_a_local_reset_conversation_is_pruned_whole_even_one_session_per_transaction(store, tmp_path, monkeypatch):
     """Its segments sweep only together, so a shrunken batch must still carry the whole conversation."""
-    from persistence.sqlite.authority._runtime_ends import begin_runtime_epoch
+    from tests.fakes.runtime_owner import begin_runtime_epoch
     from tests.persistence_sqlite.authority.test_target_advance_fence import _local_session, _mutate
     real_pacer = prune_pacing.PrunePacer
     monkeypatch.setattr(prune_pacing, "PrunePacer", lambda max_size: real_pacer(max_size=1))

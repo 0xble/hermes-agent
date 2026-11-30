@@ -23,6 +23,7 @@ from tui_gateway.contracts.registry import EVENTS
 from tests.fixtures.storage_read import transcript_rows
 from tests.fixtures.storage_seed import seed_messages, seed_session
 from tests.gateway.fixtures.storage_handles import storage_handle
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 pytestmark = pytest.mark.usefixtures("authority_cwd_in_tmp")  # symbolic profile ids are relative homes
 
@@ -103,7 +104,7 @@ async def test_user_stop_is_not_relabelled_when_shutdown_starts_during_settlemen
     runner = SimpleNamespace(_draining=False, _running=True, _restart_requested=False)
     with storage_handle(tmp_path) as db:
         seed_session(db, 's', 'test')
-        epoch = db.runtime.begin_epoch(instance_id='owner')
+        epoch = begin_runtime_epoch(db, instance_id='owner')
         authority = SessionAuthority(runner, profile_id='owned', instance_id='owner', epoch=epoch,
                                      persistence=storage_handle(tmp_path))
         live = authority.sessions['s'] = LiveSession(None, 'route')
@@ -192,7 +193,7 @@ def test_managed_worker_turn_settles_with_the_cause_of_the_stop_that_reached_it(
     db = storage_handle(tmp_path)
     seed_session(db, 's', 'test')
     authority = SessionAuthority(runner, profile_id='owned', instance_id='i',
-                                 epoch=db.runtime.begin_epoch(instance_id='i'),
+                                 epoch=begin_runtime_epoch(db, instance_id='i'),
                                  persistence=open_persistence(profile_scope(home=tmp_path)))
     runner.session_authority = authority
     live = authority.sessions['s'] = LiveSession(SimpleNamespace(platform=None, user_id='human', chat_id='c', profile=None), 'route')
@@ -342,7 +343,7 @@ def _settle_on_real_store(tmp_path, cause, principal='person', payload=None):
     runner = SimpleNamespace(_draining=False, _running=True, _restart_requested=True)
     db = storage_handle(tmp_path)
     seed_session(db, 's', 'test')
-    epoch = db.runtime.begin_epoch(instance_id='owner')
+    epoch = begin_runtime_epoch(db, instance_id='owner')
     authority = SessionAuthority(runner, profile_id='owned', instance_id='owner', epoch=epoch,
                                  persistence=storage_handle(tmp_path))
     live = authority.sessions['s'] = LiveSession(None, 'route')
@@ -421,7 +422,7 @@ def _core_closed_turn(tmp_path, monkeypatch, *, principal='person', earlier_fail
     if earlier_failed:
         seed_messages(db, 's', {'role': 'user', 'content': 'earlier request'})
         seed_messages(db, 's', {'role': 'assistant', 'content': FAILED_TURN_NOTICE, 'display_kind': FAILED_TURN_DISPLAY_KIND})
-    epoch = db.runtime.begin_epoch(instance_id='owner')
+    epoch = begin_runtime_epoch(db, instance_id='owner')
     authority = SessionAuthority(runner, profile_id='owned', instance_id='owner', epoch=epoch,
                                  persistence=storage_handle(tmp_path))
     live = authority.sessions['s'] = LiveSession(None, 'route')
@@ -489,7 +490,7 @@ def test_shutdown_stop_before_the_managed_worker_spawned_carries_its_cause(tmp_p
     db = storage_handle(tmp_path)
     seed_session(db, 's', 'test')
     authority = SessionAuthority(runner, profile_id='owned', instance_id='i',
-                                 epoch=db.runtime.begin_epoch(instance_id='i'), persistence=storage_handle(tmp_path))
+                                 epoch=begin_runtime_epoch(db, instance_id='i'), persistence=storage_handle(tmp_path))
     live = authority.sessions['s'] = LiveSession(SimpleNamespace(platform=None, user_id='human', chat_id='c', profile=None), 'route')
     actor = SessionActor('human', 'owned', frozenset({'session:submit', 'session:control'}), 'cli')
     ref = SessionRef('owned', 's')
@@ -550,7 +551,7 @@ def test_a_stop_during_context_reference_expansion_never_spawns_the_worker(tmp_p
     db = storage_handle(tmp_path)
     seed_session(db, 's', 'test')
     authority = SessionAuthority(runner, profile_id='owned', instance_id='i',
-                                 epoch=db.runtime.begin_epoch(instance_id='i'), persistence=storage_handle(tmp_path))
+                                 epoch=begin_runtime_epoch(db, instance_id='i'), persistence=storage_handle(tmp_path))
     live = authority.sessions['s'] = LiveSession(SimpleNamespace(platform=None, user_id='human', chat_id='c', profile=None), 'route')
     actor = SessionActor('human', 'owned', frozenset({'session:submit', 'session:control'}), 'cli')
     ref = SessionRef('owned', 's')

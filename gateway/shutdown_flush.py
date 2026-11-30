@@ -4,7 +4,7 @@ When FTS5 corruption blocks ``INSERT INTO messages``, ``_pending_messages`` and 
 ``agent._session_messages`` are the only surviving copies; shutdown ``.clear()`` would drop them.
 All hooks write atomic JSON payloads under ``<hermes_home>/pending_messages/``:
 ``flush_pending_to_file`` / ``flush_overflow_to_file`` (queue head / FIFO tail, before clear),
-``recover_pending_to_db`` (after ``runner.start()``; replays via ``SessionDB.append_message``;
+``recover_pending_to_db`` (after ``runner.start()``; replays via ``messages.append``;
 claimed follow-ups remain spooled until their adapter accepts replay; other files delete
 on success), ``flush_agent_history_to_file`` (DB flush raised),
 ``spool_dropped_transcript_message`` / ``drain_transcript_spool``.
@@ -617,7 +617,8 @@ def _recover_one_payload(persistence, path: Path, payload: dict[str, Any], *,
         try:
             fields = transcript_append_kwargs(spooled_sid, message, fallback_ts=payload.get("ts"))
             del fields["session_id"]
-            persistence.messages.append(spooled_sid, NewMessage(**fields))
+            # The row the live writer builds (``_append_transcript_message``): one conversion for both.
+            persistence.messages.append(spooled_sid, NewMessage.from_live(fields))
         except Exception as exc:
             if is_row_rejection(exc):  # no retry can write it, so it must not hold the session back
                 _quarantine_spool_file(path, spooled_sid, exc)

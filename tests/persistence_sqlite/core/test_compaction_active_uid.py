@@ -189,7 +189,7 @@ def test_worker_handoff_duplicate_uids_adopt_one_dict_per_uid(tmp_path, rotate):
     """The worker facade adopts the owner's committed generation: a dropped duplicate dict would carry
     no row id back and be re-appended as a second active copy on the next flush."""
     from agent.runtime_session_store import RuntimeSessionStore
-    from persistence.sqlite.authority._runtime_ends import begin_runtime_epoch
+    from tests.fakes.runtime_owner import begin_runtime_epoch
     from persistence.sqlite.workers._executions import register_worker_execution
     from persistence.sqlite.workers._receipt import mutate_worker_execution
 

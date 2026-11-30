@@ -9,6 +9,7 @@ from persistence_assembly import open_persistence, profile_scope
 from tests.fixtures.storage_holder import raw_holder
 from tests.fixtures.storage_seed import seed_messages, seed_session
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 
 def test_adopted_hidden_bot_chat_is_canonical_but_not_recent(tmp_path, monkeypatch):
@@ -26,7 +27,7 @@ def test_adopted_hidden_bot_chat_is_canonical_but_not_recent(tmp_path, monkeypat
                    'origin': {'platform': 'local', 'chat_id': sid, 'user_id': actor.subject}},
             policy={'source': 'cli', 'request_json': '{}', 'model': None, 'cwd': None},
             created_source=created_surface('cli'), legacy_session_id=sid)
-        db.bindings.reserve(epoch=db.runtime.begin_epoch(instance_id='fixture'), binding=binding, owner=None)
+        db.bindings.reserve(epoch=begin_runtime_epoch(db, instance_id='fixture'), binding=binding, owner=None)
         authority = SimpleNamespace(profile_id=str(tmp_path), persistence=storage_handle(tmp_path))
         before = raw_holder(db)._conn.total_changes
         row = _profiles(authority, actor, tmp_path, {})['profiles'][0]

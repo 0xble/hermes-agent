@@ -13,6 +13,7 @@ import pytest
 from gateway.session_policy import build_policy, rebind_launch_key
 from persistence.core.errors import AuthorityRefusal
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 _CFG = {'platform_toolsets': {'cli': ['terminal']}}
 
@@ -130,7 +131,7 @@ async def test_the_frame_carries_the_field_and_the_gateway_logs_it(tmp_path, cap
     detail = "unknown or invalid toolset name: 'gone_plugin'"
     db = open_persistence(profile_scope(home=tmp_path))
     try:
-        epoch = db.runtime.begin_epoch(instance_id='test')
+        epoch = begin_runtime_epoch(db, instance_id='test')
         authority = SessionAuthority(SimpleNamespace(), profile_id='test', instance_id='test',
                                      persistence=storage_handle(db.scope.profile_dir), epoch=epoch)
 
@@ -162,7 +163,7 @@ async def test_a_bare_refusal_does_not_warn(tmp_path, caplog):
 
     db = open_persistence(profile_scope(home=tmp_path))
     try:
-        epoch = db.runtime.begin_epoch(instance_id='test')
+        epoch = begin_runtime_epoch(db, instance_id='test')
         authority = SessionAuthority(SimpleNamespace(), profile_id='test', instance_id='test',
                                      persistence=storage_handle(db.scope.profile_dir), epoch=epoch)
 

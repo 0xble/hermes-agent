@@ -19,7 +19,7 @@ def test_canonical_busy_notification_backs_off_without_consuming_work(monkeypatc
     with open_persistence(profile_scope(home=tmp_path)) as db:
         key = "notification-owner"
         seed_session(db, key, "desktop")
-        epoch = db.runtime.begin_epoch(instance_id="gateway")
+        epoch = begin_runtime_epoch(db, instance_id="gateway")
         db.admissions.admit(epoch=epoch, principal_id="owner", session_id=key,
                             request_id="busy", payload={"text": "running"})
         db.admissions.claim(epoch=epoch, session_id=key)

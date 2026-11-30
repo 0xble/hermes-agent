@@ -703,6 +703,17 @@ def _write_guard_cache_atomic(cache_file: Path, content: str) -> None:
             pass
 
 
+@pytest.fixture(autouse=True)
+def _loop_thread_guard_cleared():
+    """Unregister the gateway loop thread after each test. A test (or a runner start it drives) that registers
+    its own thread with ``hermes_loop_guard.set_loop_thread`` and returns without clearing it would make every
+    later test on that thread trip the loop guard."""
+    yield
+    guard = sys.modules.get("hermes_loop_guard")
+    if guard is not None:
+        guard._reset_for_tests()
+
+
 # ---------------------------------------------------------------------------
 # Canonical session-authority fixtures shared by several test files.
 #

@@ -11,8 +11,9 @@ from gateway import run, session_cron
 from gateway.config import GatewayConfig
 from gateway.session import SessionStore
 from gateway.session_authority import SessionAuthority
+from tests.fakes.runtime_owner import begin_runtime_epoch
 from tests.fixtures.storage_seed import seed_messages
-from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
+from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle  # noqa: F401  (autouse fixture)
 
 
 def cron_owner(home, monkeypatch):
@@ -25,7 +26,7 @@ def cron_owner(home, monkeypatch):
     runner = SimpleNamespace(_draining=False, session_store=SessionStore(home / 'sessions', GatewayConfig()),
                              adapters={})
     authority = SessionAuthority(runner, profile_id=str(home), instance_id='test', persistence=persistence,
-                                 epoch=persistence.runtime.begin_epoch(instance_id='test'))
+                                 epoch=begin_runtime_epoch(persistence, instance_id='test'))
     monkeypatch.setattr(authority, '_schedule', lambda ref: None)
     runner.session_authority = authority
     return authority

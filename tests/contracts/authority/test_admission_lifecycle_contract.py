@@ -10,6 +10,7 @@ from persistence.conversation.messages import NewMessage
 from persistence.conversation.sessions import NewSession
 from persistence.workers.executions import WorkerExecutionId, WorkerKind
 from tests.contracts.conftest import require_capability
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 SESSION = "sess-life"
 PRINCIPAL = "principal-life"
@@ -18,7 +19,7 @@ PRINCIPAL = "principal-life"
 def _seed(store, *session_ids: str) -> int:
     for sid in session_ids or (SESSION,):
         store.sessions.create(NewSession(session_id=sid, source="contract"))
-    return store.runtime.begin_epoch(instance_id="instance-life")
+    return begin_runtime_epoch(store, instance_id="instance-life")
 
 
 def _admit(store, epoch: int, request_id: str, *, session_id: str = SESSION, principal_id: str = PRINCIPAL, payload=None):
@@ -202,7 +203,7 @@ def test_nothing_moves_behind_an_unknown_row(backend, scope_a):
     _admit(store, epoch, "r1", principal_id="local:a")
     store.admissions.claim(epoch=epoch, session_id=SESSION)
     _admit(store, epoch, "r2", principal_id="local:a", payload={"local_automation_v1": {"target": "x"}})
-    rotated = store.runtime.begin_epoch(instance_id="next")
+    rotated = begin_runtime_epoch(store, instance_id="next")
     assert store.admissions.recover(epoch=rotated) == 1
     assert store.admissions.rehome_queued(epoch=rotated, old_session_id=SESSION, new_session_id="sess-new", principal_prefix="local:") == []
     assert store.admissions.retarget_local_automation(epoch=rotated, session_id=SESSION, principal_id="local:a", old_targets=["x"], new_target="sess-new") == []
@@ -215,7 +216,7 @@ def test_recover_interrupts_foreign_in_flight_steers(backend, scope_a):
     steered = _admit(store, epoch, "r2")
     claimed = store.admissions.claim(epoch=epoch, session_id=SESSION)
     store.admissions.steer(epoch=epoch, admission_id=steered.admission_id, generation=claimed.generation)
-    rotated = store.runtime.begin_epoch(instance_id="next")
+    rotated = begin_runtime_epoch(store, instance_id="next")
     assert store.admissions.recover(epoch=rotated) == 1
     assert store.admissions.get(admission_id=steered.admission_id).outcome == "interrupted"
 
@@ -257,7 +258,7 @@ def test_resolve_unknown_of_another_owner_writes_the_notice(backend, scope_a):
     epoch = _seed(store)
     record = _admit(store, epoch, "r1")
     claimed = store.admissions.claim(epoch=epoch, session_id=SESSION)
-    rotated = store.runtime.begin_epoch(instance_id="next")
+    rotated = begin_runtime_epoch(store, instance_id="next")
     store.admissions.recover(epoch=rotated)
     resolved = store.admissions.resolve_unknown(epoch=rotated, admission_id=record.admission_id, generation=claimed.generation,
                                                 notice="An automated delivery was interrupted.", captured=CapturedResult("completed", {"result": {}}))

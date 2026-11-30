@@ -105,7 +105,8 @@ def _installed_location(package: Package, lockfile: Lockfile, target: str, *,
                         roots: tuple[Path, ...] | None = None, heal: bool = True,
                         root_facts: dict[Path, Facts] | None = None):
     """Prefer the current pin. An explicit read may retain a prior PM install. ``heal=False``
-    keeps the lookup read-only (scripts/tool_store_pins.py asks it about a store it must not touch)."""
+    keeps the lookup read-only (scripts/tool_store_pins.py asks it about a store it must not touch).
+    ``root_facts`` maps each root to its already-read facts, for a caller looking up many packages."""
     if roots is None:
         active = _active_install_store.get()
         roots = ((active.root,) if active is not None else ()) + (paths.store_root(), paths.writable_store_root())

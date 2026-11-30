@@ -13,6 +13,7 @@ from persistence_assembly import open_persistence, profile_scope
 from tests.fixtures.storage_holder import raw_holder
 from tests.fixtures.storage_read import transcript_rows
 from tests.fixtures.storage_seed import seed_session
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 PNG = base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl2nL8AAAAASUVORK5CYII=')
 
@@ -25,7 +26,7 @@ async def test_upload_is_authorized_private_staging_not_legacy_execution(tmp_pat
     with open_persistence(profile_scope(home=home)) as db:
         seed_session(db, 's', 'test')
         authority = SessionAuthority(SimpleNamespace(_draining=False), profile_id=str(home),
-            instance_id='current', epoch=db.runtime.begin_epoch(instance_id='current'), persistence=storage_handle(home))
+            instance_id='current', epoch=begin_runtime_epoch(db, instance_id='current'), persistence=storage_handle(home))
         owner = AuthorityConnection(authority, SimpleNamespace(write=lambda frame: None), {'user_id': 'owner'})
         live = authority.sessions['s'] = LiveSession(SimpleNamespace(platform=Platform.LOCAL,
             user_id=owner.actor.subject), 'route')

@@ -20,6 +20,7 @@ from tests.gateway.fixtures.storage_handles import close_storage_handles, storag
 from tests.gateway.test_session_prompt_hooks import OPENED, SETTLED, Recorder, _Peer, register
 from tools import approval
 from tools.approval_gateway_wait import _ApprovalEntry
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 
 class _HomeRecorder(Recorder):
@@ -42,7 +43,7 @@ def profiles(tmp_path):
         home.mkdir()
         persistence = storage_handle(home)
         seed_session(persistence, "s", "test")  # the same session id in both profiles
-        epoch = persistence.runtime.begin_epoch(instance_id=name)
+        epoch = begin_runtime_epoch(persistence, instance_id=name)
         authority = SessionAuthority(runner, profile_id=str(home), instance_id=name, epoch=epoch,
                                      persistence=persistence)
         authority.sessions["s"] = LiveSession(None, f"route-{name}")

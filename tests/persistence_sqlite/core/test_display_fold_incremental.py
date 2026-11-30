@@ -14,7 +14,8 @@ from agent.context_compressor import (
     HISTORICAL_TASK_HEADING, MODEL_ONLY_DISPLAY_METADATA_KEY, SUMMARY_PREFIX,
     _MERGED_PRIOR_CONTEXT_HEADER, _MERGED_SUMMARY_DELIMITER, _SUMMARY_END_MARKER,
 )
-from persistence.sqlite.conversation._store import messages as message_store
+from persistence.sqlite.conversation._store import display_fold, messages as message_store
+from persistence.sqlite.conversation._store.display_fold import _begin_display_fold, _display_fold_plan
 from persistence.sqlite.conversation._store.messages import (
     _clone_message_rows,
     _display_identity,
@@ -125,14 +126,14 @@ def test_alias_only_repair_requires_stored_alias_expansion(tmp_path):
                                  (alias, row_id))
 
             db._execute_write(corrupt)
-            plan = db._display_fold_plan("s")
+            plan = _display_fold_plan(db, "s")
             assert plan is not None
             assert len(plan.repair_keys) == 1
             if not expand_aliases:
                 plan.aliases.clear()  # Negative control: canonical keys match neither stored alias.
 
             def incremental(conn):
-                selection = db._begin_display_fold(conn, plan)
+                selection = _begin_display_fold(db, conn, plan)
                 assert type(selection).__name__ == "_AffectedFold"
                 _reconcile_display_orders(db, conn, "s", selection)
 
@@ -167,23 +168,23 @@ def test_randomized_incremental_equals_full_fold(tmp_path, monkeypatch, caplog, 
             carried = copy.deepcopy(live[-5:])
             compacted = [{"role": "user", "content": "summary", "_compressed_summary": True}, *carried]
             if mode == "no_plan":
-                monkeypatch.setattr(db, "_display_fold_plan", lambda _sid: None)
+                monkeypatch.setattr(message_store, "_display_fold_plan", lambda _holder, _sid: None)
             elif mode == "missing_index":
                 db._write_sql("DROP INDEX idx_messages_display_identity")
             elif mode == "missing_backfill":
                 db._write_sql("DROP INDEX idx_messages_display_backfill")
             if mode == "replacement":
-                original_plan = db._display_fold_plan
+                original_plan = display_fold._display_fold_plan  # never a previous seed's patch
 
-                def replaced(sid):
-                    plan = original_plan(sid)
+                def replaced(holder, sid):
+                    plan = original_plan(holder, sid)
                     with db._lock:
                         old = db._conn
                         db._conn = db._open_writer_conn()
                         old.close()
                     return plan
 
-                monkeypatch.setattr(db, "_display_fold_plan", replaced)
+                monkeypatch.setattr(message_store, "_display_fold_plan", replaced)
             reconcile = message_store._reconcile_display_orders
             attempts = []
             if mode == "retry":
@@ -198,7 +199,7 @@ def test_randomized_incremental_equals_full_fold(tmp_path, monkeypatch, caplog, 
                 monkeypatch.setattr(message_store, "_reconcile_display_orders", retry_after_fold)
             with monkeypatch.context() as local:
                 if mode == "guard_unavailable":
-                    import hermes_state_display_fold as fold
+                    fold = display_fold
                     original_freshness = fold._freshness
 
                     def unavailable(conn):

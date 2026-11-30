@@ -8,6 +8,7 @@ from gateway.session_controls import AuthorityConnection
 from persistence_assembly import open_persistence, profile_scope
 from tests.fixtures.storage_seed import seed_session
 from tui_gateway.contracts.registry import CANONICAL_METHODS, METHODS, ContractViolation, validate_params
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 
 @pytest.mark.asyncio
@@ -16,7 +17,7 @@ async def test_canonical_resume_rejects_unknown_keys_and_validates_real_snapshot
     viewer = None
     try:
         seed_session(db, 's', 'test')
-        epoch = db.runtime.begin_epoch(instance_id='test')
+        epoch = begin_runtime_epoch(db, instance_id='test')
         authority = SessionAuthority(SimpleNamespace(), profile_id='test', instance_id='test', epoch=epoch,
                                      persistence=db)
         authority.sessions['s'] = LiveSession(None, 'route')
@@ -60,7 +61,7 @@ async def test_canonical_result_validation_catches_a_handler_contract_violation(
     db = open_persistence(profile_scope(home=tmp_path))
     try:
         authority = SessionAuthority(SimpleNamespace(), profile_id='test', instance_id='test', persistence=db,
-                                     epoch=db.runtime.begin_epoch(instance_id='test'))
+                                     epoch=begin_runtime_epoch(db, instance_id='test'))
         viewer = AuthorityConnection(authority, object(), {'user_id': 'human'})
 
         async def broken_ping(ref, params):

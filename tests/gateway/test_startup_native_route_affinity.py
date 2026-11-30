@@ -20,7 +20,8 @@ async def test_recovered_route_read_off_loop_and_egress_primed_on_loop(tmp_path,
     from gateway.platforms.event import MessageEvent
     from gateway.run import GatewayRunner
     from gateway.run_runtime import recover_profile_native_sessions
-    from gateway.session_authority import SessionAuthority, initialize_session_authority
+    from gateway.session_authority import SessionAuthority
+    from tests.fakes.runtime_owner import initialize_session_authority
     from gateway.session_ingress_context import native_callback, register_transport_home
     from hermes_constants import get_hermes_home
     from tests.gateway.test_command_bypass_active_session import _StubAdapter

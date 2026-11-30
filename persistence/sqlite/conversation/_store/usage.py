@@ -135,7 +135,14 @@ def _update_token_counts_in_transaction(
     billing_mode: Optional[str]=None, api_call_count: int=0, absolute: bool=False, task: str="",
     prompt_cache_clock: Optional[str]=None,
 ) -> None:
+    # A provider-billed call (``cost_status`` "actual" with the amount in ``estimated_cost_usd`` and no
+    # separate actual) is billed money: the per-model row records it in its actual bucket too, and a
+    # sessions row whose actual bucket already holds an amount adds it there, so COALESCE readers see it.
+    billed_delta = (estimated_cost_usd if (cost_status == "actual" and actual_cost_usd is None
+                                           and not absolute) else None)
     usage = {k: v for k, v in locals().items() if k in _MODEL_USAGE_FIELDS}
+    if billed_delta is not None:
+        usage["actual_cost_usd"] = billed_delta
     sql = _TOKEN_UPDATE_ABSOLUTE_SQL if absolute else _TOKEN_UPDATE_DELTA_SQL
     has_usage = bool(input_tokens or output_tokens or cache_read_tokens or cache_write_tokens or reasoning_tokens
                      or api_call_count or estimated_cost_usd)
@@ -159,9 +166,11 @@ def _update_token_counts_in_transaction(
     record_model_usage = (not absolute) and has_usage
 
     row = conn.execute(
-        "SELECT model, billing_provider, api_call_count FROM sessions WHERE id = ?", (session_id,),
+        "SELECT model, billing_provider, api_call_count, actual_cost_usd FROM sessions WHERE id = ?", (session_id,),
     ).fetchone()
     existing = dict(row) if row is not None else {}
+    if billed_delta is not None and existing.get("actual_cost_usd") is not None:
+        params = params[:6] + (billed_delta, billed_delta) + params[8:]
     # create_session records the requested route before any API call. If that fails
     # and fallback succeeds, the first accounted usage is the authoritative route;
     # after that keep the row as is (one row cannot represent mixed usage).

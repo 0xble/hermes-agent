@@ -191,6 +191,117 @@ def test_failed_automatic_backup_preserves_previous_archive(tmp_path, monkeypatc
     assert list(tmp_path.glob(".*.partial")) == []
 
 
+@pytest.mark.platforms("posix")  # directory fsync is a no-op on Windows
+def test_quick_snapshot_files_are_synced_before_publish(tmp_path, monkeypatch) -> None:
+    """Update auto-restore trusts a published snapshot: its files must be durable before it appears."""
+    home = tmp_path / ".hermes"
+    (home / "cron").mkdir(parents=True)
+    (home / "config.yaml").write_text("model: {}\n", encoding="utf-8")
+    (home / "cron" / "jobs.json").write_text('{"jobs": []}\n', encoding="utf-8")
+    synced: set[int] = set()
+    synced_after_publish: set[int] = set()
+    unsynced_at_publish: list[str] = []
+    published: list[str] = []
+    real_fsync, real_replace = os.fsync, os.replace
+
+    def spy_fsync(fd):
+        (synced_after_publish if published else synced).add(os.fstat(fd).st_ino)
+        return real_fsync(fd)
+
+    def spy_replace(src, dst):
+        src_path = Path(src)
+        if src_path.name.endswith(".partial"):
+            for path in (src_path, *src_path.rglob("*")):
+                if path.stat().st_ino not in synced:
+                    unsynced_at_publish.append(path.relative_to(src_path).as_posix() or ".")
+            published.append(src_path.name)
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(os, "fsync", spy_fsync)
+    monkeypatch.setattr(os, "replace", spy_replace)
+    snapshot_id = create_quick_snapshot(hermes_home=home)
+
+    assert snapshot_id is not None
+    assert unsynced_at_publish == []
+    # The new entry in state-snapshots/, and state-snapshots/ itself on a first snapshot.
+    assert {(home / "state-snapshots").stat().st_ino, home.stat().st_ino} <= synced_after_publish
+
+
+def test_quick_snapshot_is_not_published_when_sync_fails(tmp_path, monkeypatch) -> None:
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    (home / "config.yaml").write_text("model: {}\n", encoding="utf-8")
+
+    def failing_fsync(fd):
+        raise OSError(5, "Input/output error")
+
+    monkeypatch.setattr(os, "fsync", failing_fsync)
+    with pytest.raises(OSError):
+        create_quick_snapshot(hermes_home=home)
+
+    assert list_quick_snapshots(hermes_home=home) == []
+    assert list((home / "state-snapshots").iterdir()) == []
+
+
+@pytest.mark.platforms("windows")  # copy2 keeps the read-only attribute; the sync opens O_RDWR
+def test_quick_snapshot_captures_read_only_source_files(tmp_path) -> None:
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    config = home / "config.yaml"
+    config.write_text("model: {}\n", encoding="utf-8")
+    os.chmod(config, stat.S_IREAD)
+    try:
+        snapshot_id = create_quick_snapshot(hermes_home=home)
+    finally:
+        os.chmod(config, stat.S_IREAD | stat.S_IWRITE)
+
+    assert snapshot_id is not None
+    copied = home / "state-snapshots" / snapshot_id / "config.yaml"
+    assert copied.read_text(encoding="utf-8") == "model: {}\n"
+
+
+@pytest.mark.platforms("posix")  # directory fsync is skipped on Windows
+def test_quick_snapshot_is_not_published_when_only_a_directory_sync_fails(tmp_path, monkeypatch) -> None:
+    """File bytes synced but a staged directory entry not: the snapshot could lose names on a crash."""
+    home = tmp_path / ".hermes"
+    (home / "cron").mkdir(parents=True)
+    (home / "config.yaml").write_text("model: {}\n", encoding="utf-8")
+    (home / "cron" / "jobs.json").write_text('{"jobs": []}\n', encoding="utf-8")
+    real_fsync = os.fsync
+
+    def dir_fsync_fails(fd):
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise OSError(errno.EIO, "Input/output error")
+        return real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", dir_fsync_fails)
+    with pytest.raises(OSError):
+        create_quick_snapshot(hermes_home=home)
+
+    assert list_quick_snapshots(hermes_home=home) == []
+    assert list((home / "state-snapshots").iterdir()) == []
+
+
+@pytest.mark.platforms("posix")
+def test_quick_snapshot_publishes_where_directories_cannot_be_fsynced(tmp_path, monkeypatch) -> None:
+    """EINVAL from a directory fsync means the filesystem has no such operation, not lost data."""
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    (home / "config.yaml").write_text("model: {}\n", encoding="utf-8")
+    real_fsync = os.fsync
+
+    def dir_fsync_unsupported(fd):
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise OSError(errno.EINVAL, "Invalid argument")
+        return real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", dir_fsync_unsupported)
+    snapshot_id = create_quick_snapshot(hermes_home=home)
+
+    assert snapshot_id is not None
+    assert (home / "state-snapshots" / snapshot_id / "config.yaml").is_file()
+
+
 #: Cap below the database so it is skipped for SIZE — a standing property of the file,
 #: not a transient failure. This is what a real install looks like: a 32 GB state.db
 #: against a 1 GiB cap, on every run, forever.

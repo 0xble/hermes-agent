@@ -197,9 +197,11 @@ class SQLiteCoordinationRepository(DeliveryObligationVerbs, SubagentLedgerVerbs)
     def try_acquire_compression_lock(self, *, session_id: SessionId, holder: str, ttl_seconds: float = COMPRESSION_LOCK_TTL_SECONDS) -> bool:
         if not session_id:
             return False
-        now = time.time()
-        expires_at = now + ttl_seconds
         def _do(conn):
+            # The lease runs from the write, not from before the writer wait: a TTL started while queued
+            # would expire early.
+            now = time.time()
+            expires_at = now + ttl_seconds
             return _claim_lease_row(
                 conn, "compression_locks", "session_id", session_id, holder, now, expires_at,
                 lambda h, e: e < now or holder_process_is_dead(h))
@@ -224,12 +226,17 @@ class SQLiteCoordinationRepository(DeliveryObligationVerbs, SubagentLedgerVerbs)
         its TTL revives its still-unclaimed row; a reclaim cannot interleave because SQLite serialises writes."""
         if not session_id or not holder:
             return False
-        expires_at = time.time() + ttl_seconds
+        def _refresh(conn):
+            # Extended from the write, not from before the writer wait.
+            rowcount = conn.execute(
+                "UPDATE compression_locks SET expires_at = ? WHERE session_id = ? AND holder = ?",
+                (time.time() + ttl_seconds, session_id, holder)).rowcount
+            if rowcount is None or rowcount < 0:
+                rowcount = conn.execute("SELECT changes()").fetchone()[0]
+            return rowcount > 0
         try:
             with translated():
-                return self._store.holder()._write_rowcount(
-                    "UPDATE compression_locks SET expires_at = ? WHERE session_id = ? AND holder = ?",
-                    (expires_at, session_id, holder)) > 0
+                return self._store.holder()._execute_write(_refresh, session_ids=(session_id,), skip_result=True)
         except StoreReplaced:
             raise
         except _LOCK_FAILURES as exc:
@@ -690,14 +697,18 @@ class SQLiteCoordinationRepository(DeliveryObligationVerbs, SubagentLedgerVerbs)
         def _read(conn):
             return conn.execute("""SELECT origin_session, state, dispatched_at, completed_at,
                           result_json, delivery_state, delivery_attempts,
-                          origin_session_id
+                          origin_session_id, task_json
                    FROM async_delegations WHERE delegation_id=?""", (delegation_id,)).fetchone()
         with translated():
             row = self._ledger_read(_read)
-        return None if row is None else DelegationRecord(
+        if row is None:
+            return None
+        task = _json_object(row[8])
+        return DelegationRecord(
             delegation_id=delegation_id, origin_session=row[0], state=row[1], dispatched_at=row[2],
             completed_at=row[3], result=json.loads(row[4]) if row[4] else None,
-            delivery_state=DeliveryState(row[5]), delivery_attempts=row[6], origin_session_id=row[7] or "")
+            delivery_state=DeliveryState(row[5]), delivery_attempts=row[6], origin_session_id=row[7] or "",
+            **{key: task[key] if isinstance(task.get(key), dict) else {} for key in ("child_execution", "unit_execution")})
 
     # A session's delegations finished inside the failure window, newest first; the caller expands failed
     # tasks.

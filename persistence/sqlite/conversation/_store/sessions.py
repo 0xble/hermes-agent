@@ -28,6 +28,7 @@ from persistence.sqlite.conversation._store.core import (
 from persistence.sqlite.conversation._store.messages import _bump_conversation_generation, _display_messages_from_conn, _is_explicit_fork_child_row
 from persistence.sqlite.conversation._store.portability import _compact_session_cols
 from persistence.sqlite.conversation._store.write_guards import _guarded_ids
+from persistence.sqlite.conversation._store.deletion import visible_session_sql
 
 
 logger = logging.getLogger("hermes_state")
@@ -135,8 +136,9 @@ def _session_filter_where(
     """Shared ``sessions s`` WHERE builder so counts line up with listed rows. ``exclude_children``
     hides sub-agent runs and compression continuations but keeps branch/reset children
     (``_LISTABLE_CHILD_SQL``); ``include_subagents`` re-admits the sub-agent runs only
-    (``sessions.show_subagents``). Clause order is part of the SQL text contract."""
-    where: list[str] = []
+    (``sessions.show_subagents``). Clause order is part of the SQL text contract. A retired session
+    awaiting its paged reclaim is already deleted and never listed."""
+    where: list[str] = [visible_session_sql("s.id")]
     params: list[Any] = []
     if exclude_children and include_subagents:
         where.append(f"({_LISTABLE_CHILD_SQL} OR {_delegate_from_json('s.model_config')} IS NOT NULL)")
@@ -674,7 +676,7 @@ def clear_system_prompt_if_unchanged(
         row = conn.execute(
             "SELECT COALESCE(sp.prompt, s.system_prompt), COALESCE(tp.prompt, s.tool_names) "
             "FROM sessions s LEFT JOIN system_prompts sp ON sp.hash = s.system_prompt_hash "
-            "LEFT JOIN system_prompts tp ON tp.hash = s.tool_names WHERE s.id = ?",
+            f"LEFT JOIN system_prompts tp ON tp.hash = s.tool_names WHERE s.id = ? AND {visible_session_sql('s.id')}",
             (session_id,),
         ).fetchone()
         if row is None or tuple(row) != (expected_prompt, expected_tool_names):
@@ -721,10 +723,17 @@ def update_session_model(
         # The nested route names its model: the first accounted call may later rewrite the model
         # column to a fallback, and resume must still pair this provider with this model.
         patch.update(route, gateway_runtime={**route, "model": model or None})
-    _write_model_config_patch(holder,
-        session_id, patch, "UPDATE sessions SET model = ?, model_config = ? WHERE id = ?",
-        lambda merged: (model, merged, session_id),
-    )
+
+    def _do(conn):
+        from agent.fallback_session_route import clear_fallback_markers
+        merged = _merge_model_config_json(holder, conn, session_id, patch)
+        if merged is _MODEL_CONFIG_ROW_MISSING:
+            return
+        # An explicit pick owns the route, even when it names the model a fallback used (#152333).
+        config = clear_fallback_markers(_parse_model_config(merged))
+        conn.execute("UPDATE sessions SET model = ?, model_config = ? WHERE id = ?",
+                     (model, json.dumps(config) if config else None, session_id))
+    holder._execute_write(_do, session_ids=(session_id,))
 
 
 def _write_model_config_patch(
@@ -810,13 +819,14 @@ def session_yolo_enabled(session_meta: Optional[dict[str, Any]]) -> bool:
 
 
 def get_session(holder: StoreHolder, session_id: str) -> Optional[dict[str, Any]]:
-    """Get a session by ID (drains queued token deltas first so cost readers see exact totals)."""
+    """Get a session by ID (drains queued token deltas first so cost readers see exact totals). A retired
+    session awaiting its paged reclaim reads as gone."""
     holder.flush_for_read()
     row = holder._read_one(
         "SELECT s.*, COALESCE(sp.prompt, s.system_prompt) AS _system_prompt_resolved, "
         "COALESCE(tp.prompt, s.tool_names) AS _tool_names_resolved "
         "FROM sessions s LEFT JOIN system_prompts sp ON sp.hash = s.system_prompt_hash "
-        "LEFT JOIN system_prompts tp ON tp.hash = s.tool_names WHERE s.id = ?",
+        f"LEFT JOIN system_prompts tp ON tp.hash = s.tool_names WHERE s.id = ? AND {visible_session_sql('s.id')}",
         (session_id,),
     )
     return _session_row_dict(row) if row else None
@@ -826,7 +836,7 @@ def get_session_list_row(holder: StoreHolder, session_id: str) -> Optional[dict[
     """Picker columns only: the live listing skips ``get_session``'s prompt/tool JOIN and flush."""
     row = holder._read_one(
         "SELECT id, source, title, started_at, ended_at, message_count, model, hidden, archived "
-        "FROM sessions WHERE id = ?",
+        f"FROM sessions WHERE id = ? AND {visible_session_sql('sessions.id')}",
         (session_id,),
     )
     return dict(row) if row else None
@@ -861,7 +871,8 @@ def resolve_session_id(holder: StoreHolder, session_id_or_prefix: str) -> Option
     if exact:
         return exact["id"]
     matches = holder._read_all(
-        "SELECT id FROM sessions WHERE id LIKE ? ESCAPE '\\' ORDER BY started_at DESC LIMIT 2",
+        f"SELECT id FROM sessions WHERE {visible_session_sql('sessions.id')} AND id LIKE ? ESCAPE '\\' "
+        "ORDER BY started_at DESC LIMIT 2",
         (f"{_escape_like(session_id_or_prefix)}%",),
     )
     return matches[0]["id"] if len(matches) == 1 else None
@@ -1137,6 +1148,7 @@ def list_recent_sessions_bounded(
     lineage_limit = max(candidate_limit, min(int(lineage_limit), 8192))
 
     candidate_clauses = [
+        visible_session_sql("s.id"),
         "s.archived = 0",
         "s.hidden = 0",
         f"{_delegate_from_json('s.model_config')} IS NULL",
@@ -1529,7 +1541,9 @@ def search_sessions(
     so ``hermes -c``/``--resume`` picks its last session. ``source`` may be one label or several.
     ``local_created_sources`` restricts ``source='local'`` rows before LIMIT/OFFSET, and
     ``skip_launch_stubs`` drops empty launch stubs (launch_stub_filter_sql) before it too."""
-    where_clauses = [launch_stub_filter_sql(holder)] if skip_launch_stubs else []
+    where_clauses = [visible_session_sql("s.id")]
+    if skip_launch_stubs:
+        where_clauses.append(launch_stub_filter_sql(holder))
     params: list = []
     if source:
         sources = [source] if isinstance(source, str) else list(source)
@@ -1571,7 +1585,8 @@ def session_count(
 
 def session_count_ge(holder: StoreHolder, n: int = 1) -> bool:
     """At least N sessions exist (archived included); LIMIT short-circuits session_count()'s scan."""
-    return len(holder._read_all("SELECT 1 FROM sessions LIMIT ?", (n,))) >= n
+    return len(holder._read_all(f"SELECT 1 FROM sessions WHERE {visible_session_sql('sessions.id')} LIMIT ?",
+                                (n,))) >= n
 
 
 def session_count_by_source(
@@ -1616,7 +1631,8 @@ def get_session_delete_targets(holder: StoreHolder, session_id: str) -> list[str
     """Rows :meth:`delete_session` would remove: the session, then its recursive delegate children
     (branch/compression children are orphaned, not deleted)."""
     with holder._read_ctx() as conn:
-        if not conn.execute("SELECT 1 FROM sessions WHERE id = ? LIMIT 1", (session_id,)).fetchone():
+        if not conn.execute(f"SELECT 1 FROM sessions WHERE {visible_session_sql('sessions.id')} AND id = ? LIMIT 1",
+                            (session_id,)).fetchone():
             return []
         # Use the borrowed read connection, never self._conn: handing the shared writer connection to a
         # helper here executes on it without self._lock — the same unsynchronized-read class as
@@ -1685,22 +1701,35 @@ def delete_session(
     callers that operate on a single physical session keep the historic contract. Routing
     through :meth:`delete_sessions` keeps the chain-aware guard/counting semantics in one
     place; its return value counts the *requested* ids that existed, so ``> 0`` is exactly
-    "the session was found"."""
-    if include_compression_chain:
+    "the session was found". With expected ids or snapshots the chain is expanded here instead, so
+    those fences are checked against the whole chain before anything is retired.
+
+    The write retires every target and stages its transcript (``deletion.stage_delete``): from that
+    commit on the sessions read as gone. Their messages are then reclaimed in bounded pages
+    (``deletion.finish_pending_deletes``), which also resumes any earlier interrupted delete."""
+    from persistence.sqlite.conversation._store.deletion import finish_pending_deletes, stage_delete
+    if include_compression_chain and expected_delete_ids is None and expected_display_messages is None:
         return delete_sessions(holder,
             [session_id], sessions_dir=sessions_dir,
             exclude_active_write_guards=exclude_active_write_guards,
             include_compression_chain=True, media_root=media_root,
         )[1]
+    finish_pending_deletes(holder)
     removed_ids: list[str] = []
     expected_ids = set(expected_delete_ids) if expected_delete_ids is not None else None
     def _do(conn):
-        if conn.execute("SELECT 1 FROM sessions WHERE id = ? LIMIT 1", (session_id,)).fetchone() is None:
+        # A row whose reclaim is already pending is another delete's: not found. A legacy row recreated
+        # beside a finished fence is visible and deleted again (re-retiring also upgrades a sweep marker).
+        if conn.execute(f"SELECT 1 FROM sessions WHERE id = ? AND {visible_session_sql('sessions.id')} LIMIT 1",
+                        (session_id,)).fetchone() is None:
             return False
         # A local reset/compression conversation deletes whole from any segment: the listed row
         # is its latest segment, and a lone segment delete strands the owner's policy and FIFO.
         from persistence.sqlite.conversation._store.local import owned_lineage_ids
         scope = owned_lineage_ids(conn, session_id)
+        if include_compression_chain:
+            scope = list(dict.fromkeys(sid for root in _expand_compression_lineage(holder, conn, [session_id])
+                                       for sid in owned_lineage_ids(conn, root)))
         target_ids = (
             [*scope, *_collect_delegate_child_ids(conn, scope)]
             if exclude_active_write_guards or expected_ids is not None else None
@@ -1718,16 +1747,14 @@ def delete_session(
         ):
             return False
         from persistence.sqlite.conversation._store.retirement import retire_sessions
-        retire_sessions(conn, scope, media_root=media_root)
-        delegate_ids = _delete_delegate_children(conn, scope, media_root=media_root)
-        for sid in scope:  # orphan remaining children (branches) so FK is satisfied
-            conn.execute("UPDATE sessions SET parent_session_id = NULL WHERE parent_session_id = ?", (sid,))
-            conn.execute("DELETE FROM messages WHERE session_id = ?", (sid,))
-        conn.executemany("DELETE FROM sessions WHERE id = ?", [(sid,) for sid in scope])
-        _delete_unreferenced_system_prompts(conn)
-        removed_ids.extend([session_id, *sorted(set(scope) - {session_id}), *sorted(delegate_ids)])
+        delegate_ids = _collect_delegate_child_ids(conn, scope)
+        targets = [session_id, *sorted(set(scope) - {session_id}), *sorted(delegate_ids)]
+        retire_sessions(conn, targets, media_root=media_root, defer_messages=True)
+        stage_delete(conn, targets, sessions_dir)
+        removed_ids[:] = targets
         return True
     holder._execute_write(_do, session_ids=(session_id,), skip_result=False)
+    finish_pending_deletes(holder, required_ids=removed_ids)
     return tuple(removed_ids)
 
 
@@ -1803,14 +1830,20 @@ def delete_sessions(
     via :meth:`_expand_compression_lineage` — the dashboard rows carry chain-tip ids, so
     without the expansion a "deleted" conversation resurfaces as the previous chain link on
     the next list reload (#57543). The returned count still reflects the *requested* rows,
-    not the expanded chain links, so the caller's toast matches the user's selection."""
+    not the expanded chain links, so the caller's toast matches the user's selection.
+
+    Retires atomically, then reclaims messages in bounded transactions (see :func:`delete_session`)."""
+    from persistence.sqlite.conversation._store.deletion import finish_pending_deletes, stage_delete
     unique_ids = list({sid for sid in session_ids or () if isinstance(sid, str) and sid})
+    finish_pending_deletes(holder)
     if not unique_ids:
         return 0, ()
     removed_ids: list[str] = []
     def _do(conn):
+        # A row whose reclaim is already pending was deleted by a concurrent delete: skipped, counted there.
         existing = [row["id"] for chunk in _id_chunks(unique_ids) for row in conn.execute(
-            f"SELECT id FROM sessions WHERE id IN ({_session_ids_placeholders(chunk)})", chunk,
+            f"SELECT id FROM sessions WHERE id IN ({_session_ids_placeholders(chunk)}) "
+            f"AND {visible_session_sql('sessions.id')}", chunk,
         ).fetchall()]
         if not existing:
             return 0
@@ -1853,22 +1886,16 @@ def delete_sessions(
                 return 0
             expanded = expand(existing)
         from persistence.sqlite.conversation._store.retirement import retire_sessions
-        retire_sessions(conn, expanded, media_root=media_root)
-        delegate_ids = _delete_delegate_children(conn, expanded, media_root=media_root)
-        for chunk in _id_chunks(expanded):
-            ph = _session_ids_placeholders(chunk)
-            conn.execute(  # orphan children whose parent is in the kill list (FK)
-                f"UPDATE sessions SET parent_session_id = NULL WHERE parent_session_id IN ({ph})", chunk,
-            )
-            conn.execute(f"DELETE FROM messages WHERE session_id IN ({ph})", chunk)
-            conn.execute(f"DELETE FROM sessions WHERE id IN ({ph})", chunk)
-        _delete_unreferenced_system_prompts(conn)
-        removed_ids.extend([*expanded, *delegate_ids])
+        targets = [*expanded, *_collect_delegate_child_ids(conn, expanded)]
+        retire_sessions(conn, targets, media_root=media_root, defer_messages=True)
+        stage_delete(conn, targets, sessions_dir)
+        removed_ids[:] = targets
         # Count the ids the CALLER asked for, not the expanded chain links —
         # the dashboard toast should say "3 deleted" when the user selected
         # 3 rows, however many physical links those rows had.
         return len(existing)
     count = holder._execute_write(_do, session_ids=(unique_ids,), skip_result=0)
+    finish_pending_deletes(holder, required_ids=removed_ids)
     return count, tuple(removed_ids)
 
 

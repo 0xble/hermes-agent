@@ -5,7 +5,7 @@ import threading
 
 import pytest
 
-from hermes_state_compaction_prepare import UNRESOLVED_SNAPSHOT_THRESHOLD
+from persistence.sqlite.conversation._store.compaction_prepare import UNRESOLVED_SNAPSHOT_THRESHOLD
 from persistence.sqlite.conversation._store import coverage
 from persistence.sqlite.conversation._store.messages import (
     append_message,
@@ -98,15 +98,15 @@ def test_compaction_prepares_in_lock_without_reader(compaction_db, monkeypatch):
 
 @pytest.mark.parametrize('persistent', [False, True])
 def test_compaction_retries_read_ioerr_then_falls_back(compaction_db, monkeypatch, persistent):
+    from persistence.sqlite import _holder
     from persistence.sqlite._holder import _READ_ONLY_IOERR_RETRY_ATTEMPTS
-    from persistence.sqlite._state import health
 
     db = compaction_db
     original = coverage._proved_coverage
     preparations = []
     readers = []
     classified = []
-    note_error = health.note_storage_error
+    note_error = _holder.note_storage_error
 
     def classify(path, exc):
         classified.append(exc)
@@ -122,7 +122,7 @@ def test_compaction_retries_read_ioerr_then_falls_back(compaction_db, monkeypatc
         return original(*args)
 
     monkeypatch.setattr(coverage, '_proved_coverage', prepare)
-    monkeypatch.setattr(health, 'note_storage_error', classify)
+    monkeypatch.setattr(_holder, 'note_storage_error', classify)  # the holder's own binding
     assert compact(db) == 1
     expected = [False] * (_READ_ONLY_IOERR_RETRY_ATTEMPTS + 1) + [True] if persistent else [False, False]
     assert preparations == expected

@@ -562,6 +562,18 @@ def _reset_foreground_exit_fence():
 
 
 @pytest.fixture(autouse=True)
+def _gateway_home_follows_the_test(_hermetic_environment, monkeypatch):
+    """Point ``gateway.run._hermes_home`` at this test's home. It is read once when ``gateway.run`` is first
+    imported; a module collected earlier imports it under the launch home, and the default gateway home
+    (``_gateway_config_home``: config reads, ``session_local.profile_env_scope``'s ``.env`` scope) would then
+    read the real home. Only when ``gateway.run`` is already loaded; monkeypatch restores it on teardown."""
+    run = sys.modules.get("gateway.run")
+    if run is not None and hasattr(run, "_hermes_home"):
+        from hermes_constants import get_hermes_home
+        monkeypatch.setattr(run, "_hermes_home", get_hermes_home())
+
+
+@pytest.fixture(autouse=True)
 def _neutralize_kanban_memory_guard(request, monkeypatch):
     """Pin the kanban dispatcher's memory guard to "no data" for every test.
 
@@ -580,6 +592,9 @@ def _neutralize_kanban_memory_guard(request, monkeypatch):
     except Exception:
         return
     monkeypatch.setattr(_kbd_mod, "_system_memory_sample", dict, raising=False)
+    # A fresh spawned-worker registry per test: a test that fakes ``Popen`` in ``_default_spawn``
+    # registers its stand-in process, and a later test's tick would ``poll()`` it.
+    monkeypatch.setattr(_kbd_mod, "_live_worker_procs", {}, raising=False)
 
 
 @pytest.fixture(autouse=True)
@@ -611,7 +626,7 @@ def monkeypatch(_close_leaked_session_dbs, monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _close_leaked_session_dbs(tmp_path):
-    """Close every SessionDB a test constructed but forgot to close.
+    """Close every store holder a test constructed but forgot to close.
 
     Root cause of OOM incident 20260816: ~40 files under tests/hermes_cli/
     built store handles directly and never called ``close()``. Each open
@@ -656,7 +671,8 @@ def _close_leaked_session_dbs(tmp_path):
     wait = getattr(sys.modules.get("agent.title_generator"), "wait_for_title_upgrades", None)
     if wait is not None:
         wait()
-    registry = getattr(sys.modules.get("hermes_state_guard"), "_test_instance_registry", ())
+    # A store holder registers in persistence.sqlite._state.guard; not loaded means none was built.
+    registry = getattr(sys.modules.get("persistence.sqlite._state.guard"), "_test_instance_registry", ())
     for db in list(registry):
         if getattr(db, "_shared_registry_owned", False) and getattr(db, "_reference", None) is None:
             continue
@@ -672,7 +688,7 @@ def _close_leaked_session_dbs(tmp_path):
     # generations below this test's tmp_path, preserving module/session fixture
     # handles outside it. Skipping all registry-owned DBs left one generation
     # per test alive until the worker hit its file-descriptor limit.
-    close_shared = getattr(sys.modules.get("hermes_state_registry"), "close_all_under", None)
+    close_shared = getattr(sys.modules.get("persistence.sqlite._registry"), "close_all_under", None)
     if close_shared is not None:
         close_shared(tmp_path)
 

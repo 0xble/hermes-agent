@@ -437,7 +437,8 @@ def run_elsewhere_verdict(home: str | Path) -> GatewayDiscovery | None:
     return GatewayDiscovery("inaccessible", reason_code="profile_runs_elsewhere", detail=elsewhere.message()[:500])
 
 
-def _observe_replacing_stale(home: Path, deadline: float, replaced: set[Path]) -> GatewayDiscovery:
+def _observe_replacing_stale(home: Path, deadline: float, replaced: set[Path],
+                             *, client_lease_token: str | None = None) -> GatewayDiscovery:
     """Discovery, except that a gateway an older Hermes left on this home is stopped once (like
     ``hermes gateway stop``) and reported as retiring; a refusal keeps ``incompatible`` + its remedy.
     A profile a plugin runs elsewhere is refused before discovery, so ``ensure`` neither starts it
@@ -445,7 +446,8 @@ def _observe_replacing_stale(home: Path, deadline: float, replaced: set[Path]) -
     from hermes_cli.gateway_runtime_service import remaining
     if (refused := run_elsewhere_verdict(home)) is not None:
         return refused
-    observed = discover_gateway_endpoint(home, timeout=remaining(deadline))
+    kwargs = {"client_lease_token": client_lease_token} if client_lease_token is not None else {}
+    observed = discover_gateway_endpoint(home, timeout=remaining(deadline), **kwargs)
     if observed.state != "incompatible" or observed.reason_code != "runtime_protocol":
         return observed
     if home in replaced:
@@ -520,11 +522,14 @@ def ensure_gateway_runtime(profile_home: str | Path, *, timeout: float | None = 
             # Poll BEFORE discovering: an exit observed first, then "absent", cannot be a child that
             # published its owner a moment later. A winning racer shows up as starting/ready instead.
             status = child.poll() if child is not None else None
+            own_child = live_client_child(child, client_lease, status)
             # The home as given too: resolving a link can lead out of the root, past its marker.
-            observed = run_elsewhere_verdict(profile_home) or _observe_replacing_stale(home, deadline, replaced)
+            observed = run_elsewhere_verdict(profile_home) or _observe_replacing_stale(
+                home, deadline, replaced, **own_child)
             if observed.reason_code == "control_timeout":
                 continue  # the probe used its whole budget; the next one raises unless extended
-            if observed.state == "draining" and observed.reason_code in _RETIRING:
+            wait_for_exit, finite_owner = retirement_wait(observed, finite_owner, retiring=retiring)
+            if wait_for_exit:
                 retiring, requested, child = True, False, None
                 waiting.clear()
                 time.sleep(min(0.1, remaining(deadline)))

@@ -109,7 +109,7 @@ def _jobs(home):
 async def _serve(home):
     from gateway.config import GatewayConfig
     from gateway.run import GatewayRunner
-    from gateway.session_authority import initialize_session_authority
+    from tests.fakes.runtime_owner import initialize_session_authority
 
     runner = GatewayRunner(GatewayConfig(sessions_dir=home / 'sessions'))
     db = open_persistence(profile_scope(home=home), eager=True)

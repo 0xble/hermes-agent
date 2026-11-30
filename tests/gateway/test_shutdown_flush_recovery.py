@@ -226,7 +226,7 @@ def test_a_replayed_row_is_the_row_the_live_writer_writes(flush_dir, make_store)
     assert [row.pop("timestamp") for row in replayed] == [0, 100, 999]
     assert [row.pop("timestamp") for row in written] == [0, None, None]
     assert replayed == written
-    assert replayed[0]["tool_calls"] == tool_calls
+    assert list(replayed[0]["tool_calls"]) == tool_calls  # NewMessage holds them as a tuple
     assert replayed[0]["api_content"] == "exact bytes sent to the API"
     assert (replayed[1]["tool_call_id"], replayed[1]["tool_name"]) == ("call-1", "send_payment")
     assert (replayed[2]["reasoning"], replayed[2]["platform_message_id"]) == (None, "tg-7")

@@ -14,7 +14,7 @@ def worker_store(holder, scope, outbox):
 def setup_store(persistence, tmp_path):
     """``(holder, RuntimeSessionStore, scope)`` for a compute worker on session ``owned`` (cwd ``/reserved``,
     profile ``fixture``) beside a ``foreign`` session."""
-    from persistence.sqlite.authority._runtime_ends import begin_runtime_epoch
+    from tests.fakes.runtime_owner import begin_runtime_epoch
     from persistence.sqlite.conversation._store.sessions import create_session
     from persistence.sqlite.workers._executions import register_worker_execution
 
@@ -30,7 +30,7 @@ def setup_store(persistence, tmp_path):
 @pytest.fixture
 def worker(backend, scope_a, tmp_path):
     """``(backend store, RuntimeSessionStore)`` for a registered compute worker execution on session ``owned``."""
-    from persistence.sqlite.authority._runtime_ends import begin_runtime_epoch
+    from tests.fakes.runtime_owner import begin_runtime_epoch
     from persistence.sqlite.conversation._store.sessions import create_session
     from persistence.sqlite.workers._executions import register_worker_execution
 

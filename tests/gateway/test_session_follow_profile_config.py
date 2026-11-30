@@ -14,6 +14,8 @@ from persistence_assembly import store_location
 from tests.fakes.runtime_owner import begin_runtime_epoch as _begin_owned_runtime_epoch
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle  # noqa: F401  (closes the handles)
 
+pytestmark = pytest.mark.usefixtures('authority_cwd_in_tmp')  # symbolic profile_id: a relative home
+
 
 def _profile(home, model, port, key):
     (home / "config.yaml").write_text(json.dumps({'model': {

@@ -11,6 +11,7 @@ from agent.runtime_session_store import RuntimeSessionStore
 from persistence_assembly import open_persistence, profile_scope
 from run_agent import AIAgent
 from tests.fixtures.storage_seed import seed_session
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 PLUGIN = '''
 import json
@@ -90,7 +91,7 @@ def test_conversation_id_survives_compression_rotation(path, source, tmp_path, p
             "handler", "post_tool_call", "pre_tool_call", "tool_execution", "tool_request"]
         assert {cid for kind, _, cid in probe if kind in _GETS_CONVERSATION_ID} == {root}
         # A managed worker reads the same rows through its RuntimeSessionStore and must agree.
-        scope = dict(epoch=db.runtime.begin_epoch(instance_id="fixture"), execution_id="w",
+        scope = dict(epoch=begin_runtime_epoch(db, instance_id="fixture"), execution_id="w",
                      session_id=agent.session_id, generation=0)
         db.worker_executions.register(**scope, kind="compute", adoption_secret="secret")
         store = RuntimeSessionStore(lambda method, **p: db.worker_executions.persist_operation(**p), scope,

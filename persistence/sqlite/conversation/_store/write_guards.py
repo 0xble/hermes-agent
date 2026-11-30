@@ -25,3 +25,14 @@ def _write_guards_reject(holder: StoreHolder, conn, sid: str, **kwargs) -> bool:
     except (SessionCompressionInProgressError, SessionTurnLeaseLostError):
         return True
     return False
+
+
+def _holds_guard_readonly(holder: StoreHolder, conn, sid: str) -> bool:
+    """True when ``sid`` has a compression lock or turn lease whose holder is not provably dead.
+    Never deletes: expiry alone is not proof the holder is gone (a starved refresher renews it)."""
+    from persistence.sqlite.conversation._store.compression import _session_turn_lease_key_on_conn
+    from process_identity import holder_process_is_dead
+    rows = [conn.execute("SELECT holder FROM compression_locks WHERE session_id = ?", (sid,)).fetchone(),
+            conn.execute("SELECT holder FROM session_turn_leases WHERE conversation_id = ?",
+                         (_session_turn_lease_key_on_conn(holder, conn, sid),)).fetchone()]
+    return any(row is not None and not holder_process_is_dead(row["holder"]) for row in rows)

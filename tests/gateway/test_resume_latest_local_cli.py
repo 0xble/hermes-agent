@@ -20,6 +20,7 @@ from tests.fixtures.storage_read import session_row
 from tests.fixtures.storage_seed import seed_messages, seed_session
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 from pathlib import Path
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 pytestmark = pytest.mark.usefixtures('authority_cwd_in_tmp')  # symbolic profile_id: a relative home
 
@@ -41,7 +42,7 @@ def _owner(home, monkeypatch):
     runner._adapter_for_source = lambda source: runner.adapters.get(source.platform)
     persistence = storage_handle(home)
     authority = SessionAuthority(runner, profile_id='owned', instance_id='owner', persistence=persistence,
-                                 epoch=persistence.runtime.begin_epoch(instance_id='owner'))
+                                 epoch=begin_runtime_epoch(persistence, instance_id='owner'))
     runner.session_authority = authority
     return store, authority, AuthorityConnection(authority, object(), {'user_id': 'human'})
 

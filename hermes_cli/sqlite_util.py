@@ -88,7 +88,8 @@ def open_shared_state_db(
     from hermes_constants import mkdir_under_hermes_home
     from hermes_state import (
         _connect_tracked_db, _secure_state_db_files,
-        has_invalid_sqlite_header_preopen, quarantine_cross_process_lock,
+        _has_invalid_sqlite_header_preopen as has_invalid_sqlite_header_preopen,
+        _quarantine_cross_process_lock as quarantine_cross_process_lock,
     )
 
     from hermes_state_repair import preflight_db_writability

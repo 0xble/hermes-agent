@@ -157,6 +157,9 @@ def _prune_filter_where(*, archived: Optional[bool] = None, include_pinned: bool
         raise TypeError("SessionMaintenanceMixin._prune_filter_where() got an unexpected "
                         f"keyword argument {min(unknown)!r}")
     clauses = [] if include_open else ["s.ended_at IS NOT NULL"]
+    # A retired session still awaiting its paged reclaim is already deleted: never a candidate again.
+    from ..conversation._store.deletion import visible_session_sql
+    clauses.append(visible_session_sql("s.id"))
     if lineage_tips_only:
         clauses.append("COALESCE(s.end_reason, '') <> 'compression'")
         # Bulk archive is housekeeping, like the idle sweep: it never retires the canonical Bot Chat (archiving
@@ -235,12 +238,148 @@ def _prune_conversation_groups(holder, candidate_ids: list[str]) -> list[list[st
     """*candidate_ids* in order, each local reset/compression conversation's candidates moved together
     to its first one: ``retire_prunable`` sweeps such a conversation only when every segment is in the
     same transaction, so a batch boundary between them would keep it forever once batches shrink."""
+    from persistence.sqlite.admin.prune_budget import check_prune_budget, prune_sql
     from ..conversation._store.local import local_conversation_ids
     groups: dict[str, list[str]] = {}
-    with holder._read_ctx() as conn:
+    with holder._read_ctx() as conn, prune_sql(conn):
         for sid in candidate_ids:
+            check_prune_budget()
             groups.setdefault(local_conversation_ids(conn, sid)[0], []).append(sid)
     return list(groups.values())
+
+
+def _finish_prune_maintenance(holder) -> None:
+    """Pay the FTS merge cadence the pass's writes deferred, once, while the pass still has time."""
+    from persistence.sqlite._schema import _try_incremental_merge_fts
+    from persistence.sqlite.admin.prune_budget import PruneBudgetExpired, current_budget
+    try:
+        current_budget().check()
+    except PruneBudgetExpired:
+        return
+    _try_incremental_merge_fts(holder)
+
+
+def _prune_tombstones_paged(holder) -> None:
+    """Reclaim expired deletion tombstones in units of at most ``PrunePacer`` rows per prefix. A prune
+    pass advances that retry horizon even when no session row matches its age window."""
+    from persistence.sqlite.admin.prune_budget import run_prune_write
+    from persistence.sqlite.admin.prune_pacing import PrunePacer
+    from ..conversation._store.retirement import RETIRED_PREFIX
+    from ..conversation._store.terminal import ADMISSION_PREFIX, WORKER_PREFIX
+    from ..gateway._routes import ROUTE_FENCE_PREFIX
+    pacer = PrunePacer(max_size=100)
+    prefixes = (ADMISSION_PREFIX, WORKER_PREFIX, RETIRED_PREFIX, ROUTE_FENCE_PREFIX)
+    while True:
+        limit = [pacer.size]
+
+        def prune():
+            return holder._execute_write(lambda conn: prune_retired_tombstones(conn, limit=limit[0]), skip_result={})
+
+        def shrink():
+            changed = pacer.shrink()
+            limit[0] = pacer.size
+            return changed
+
+        started = time.monotonic()
+        reclaimed = run_prune_write(prune, shrink=shrink, label="retired tombstones", skip_result={}) or {}
+        if not reclaimed or all(reclaimed.get(prefix, 0) < limit[0] for prefix in prefixes):
+            return
+        pacer.pause(time.monotonic() - started)
+
+
+def _prune_sessions_pass(holder, older_than_days, source, filters, exclude_active_write_guards, media_root,
+                         deleted_ids, within_deletion_window) -> int:
+    """One prune pass under the caller's budget; appends each fenced id to *deleted_ids*."""
+    from hermes_cli.maintenance_window import deletion_window_open
+    from persistence.sqlite.admin.prune_budget import run_prune_write
+    from persistence.sqlite.admin.prune_pacing import PrunePacer
+    from ..conversation._store.deletion import (
+        defer_retirement, delete_unreferenced_prompts_paged, finish_pending_deletes, stage_delete,
+    )
+    from ..conversation._store.write_guards import _holds_guard_readonly
+    finish_pending_deletes(holder)
+    where, where_params = _prune_where(older_than_days, source, filters, whole_lineages=True)
+    # Select outside the write transaction: selecting and deleting every victim inside one BEGIN IMMEDIATE
+    # let a large FTS cascade hold every foreground writer out for minutes. Each short transaction rechecks
+    # the full predicate and the active guards, so a concurrent change is a harmless no-op and the callback
+    # stays idempotent under _execute_write's whole-callback retry.
+    candidates = [str(row["id"]) for row in holder._read_all(
+        f"SELECT s.id FROM sessions s WHERE {where} ORDER BY s.started_at DESC", where_params)]
+    _prune_tombstones_paged(holder)
+    removed_count = 0
+    groups = _prune_conversation_groups(holder, candidates)
+    pacer, position, held = PrunePacer(max_size=25), 0, [0.0]
+    while position < len(groups):
+        if within_deletion_window and not deletion_window_open():
+            logger.info("session prune stopped: maintenance.deletion_window closed with %d candidate(s) "
+                        "left for the next run", sum(map(len, groups[position:])))
+            break
+        batch_start = position
+        requested: list[str] = []
+
+        def _select(conn, requested):
+            ph = _placeholders(requested)
+            session_ids = [str(row["id"]) for row in conn.execute(
+                f"SELECT s.id FROM sessions s WHERE {where} AND s.id IN ({ph})", (*where_params, *requested)).fetchall()]
+            if exclude_active_write_guards:
+                # UNION, not UNION ALL: a parent_session_id cycle would otherwise recurse
+                # forever while this transaction holds the write lock.
+                lineage_rows = conn.execute(
+                    f"WITH RECURSIVE lineage(root, id) AS (SELECT id, id FROM sessions WHERE id IN ({ph}) "
+                    f"UNION SELECT lineage.root, child.id FROM sessions child "
+                    f"JOIN lineage ON child.parent_session_id = lineage.id) SELECT root, id FROM lineage",
+                    requested).fetchall()
+                # Reclaim stale guards only on rows this transaction may delete (the victims). Descendants
+                # outside the batch are probed read-only: an expired lease can still belong to a live holder
+                # whose refresher was starved.
+                victims = set(session_ids)
+                guarded = _guarded_ids(holder, conn, victims) | {
+                    str(row["id"]) for row in lineage_rows
+                    if str(row["id"]) not in victims and _holds_guard_readonly(holder, conn, str(row["id"]))}
+                guarded_roots = {str(row["root"]) for row in lineage_rows if str(row["id"]) in guarded}
+                session_ids = [sid for sid in session_ids if sid not in guarded_roots]
+            return session_ids
+
+        def _batch(conn, requested):
+            session_ids = retire_prunable(conn, sorted(_select(conn, requested)), media_root=media_root,
+                                          defer_messages=True)
+            if session_ids:
+                stage_delete(conn, session_ids)
+            return session_ids
+
+        def _do(conn):
+            started = time.monotonic()
+            try:
+                return _batch(conn, requested)
+            finally:
+                held[0] = time.monotonic() - started
+
+        def attempt():
+            nonlocal requested, position
+            position, requested = batch_start, []
+            while position < len(groups) and (not requested or len(requested) + len(groups[position]) <= pacer.size):
+                requested += groups[position]
+                position += 1
+            return holder._execute_write(_do, skip_result=[]) or []
+
+        def shrink():
+            # A local conversation is one indivisible group: a single group cannot shrink further.
+            return pacer.shrink(len(requested)) if position - batch_start > 1 else False
+
+        def defer():
+            return defer_retirement(holder, lambda conn: _select(conn, requested), None, media_root=media_root,
+                                    label=lambda: requested or groups[batch_start])
+
+        batch_removed = run_prune_write(attempt, shrink=shrink, defer=defer,
+                                        label=lambda: requested or groups[batch_start]) or []
+        removed_count += len(batch_removed)
+        deleted_ids.extend(batch_removed)
+        finish_pending_deletes(holder, required_ids=batch_removed)
+        if position < len(groups):
+            pacer.pause(held[0])
+    if removed_count:
+        delete_unreferenced_prompts_paged(holder)
+    return removed_count
 
 
 class SQLiteSessionMaintenance(SessionPortability):
@@ -255,73 +394,47 @@ class SQLiteSessionMaintenance(SessionPortability):
                        criteria: PruneCriteria = PruneCriteria(), exclude_active_write_guards: bool = False,
                        media_root: str, within_deletion_window: bool = False,
                        max_seconds: Optional[float] = None) -> PruneResult:
-        """Delete the ended rows the whole-lineage selection matches, in short paced transactions.
+        """Delete the ended rows the whole-lineage selection matches, in short bounded writer units.
 
         Candidates are selected on a reader, newest first (a continuation is deleted no later than its
         compression ancestor), and grouped by local conversation, whose segments ``retire_prunable``
         sweeps only together. Each batch rechecks the full predicate and the write guards in its own
-        transaction, so a concurrent change becomes a no-op and foreground writers get the lock between
-        batches (``PrunePacer`` sizes the next batch by this one's hold and pauses at least as long).
-        ``within_deletion_window`` refuses to start outside ``maintenance.deletion_window`` and stops
-        between transactions once it closes; ``max_seconds`` stops between transactions after that
-        long. The rest is left for the next run. One pass per store runs at a time in this process."""
+        transaction, retires the survivors and stages their transcripts; the messages are then reclaimed
+        in bounded pages (``deletion.finish_pending_deletes``), resuming any earlier interrupted delete
+        first. Every write runs under the pass's ``PruneBudget``: it never queues behind a foreground
+        writer, its SQL is interrupted at the unit's writer ceiling (a batch shrinks, a minimal unit is
+        deferred with a durable attempt record), and ``PrunePacer`` pauses at least as long as each unit
+        held the lock. ``within_deletion_window`` refuses to start outside ``maintenance.deletion_window``
+        and stops inside SQLite VM work and between units once it closes; ``max_seconds`` caps the pass
+        the same way. An interrupted page rolls back and resumes next run. One pass per store runs at a
+        time in this process."""
         from hermes_cli.maintenance_window import deletion_window_open
-        from persistence.sqlite.admin.prune_pacing import DeletionWindowClosedError, PrunePacer, prune_pass
+        from persistence.sqlite.admin.prune_budget import (
+            PruneBudget, PruneBudgetExpired, PruneWriteContended, prune_budget, validate_max_seconds,
+        )
+        from persistence.sqlite.admin.prune_pacing import DeletionWindowClosedError, prune_pass
         filters = asdict(criteria)
         if filters.get("include_open"):
             # Deletion is not reversible, so the ended-session guard is structural here: the
             # archive-only escape hatch must never reach the delete path.
             raise ValueError("prune_sessions() never deletes open sessions: include_open is archive-only")
+        validate_max_seconds(max_seconds)
         if within_deletion_window and not deletion_window_open():
             raise DeletionWindowClosedError("session prune refused: maintenance.deletion_window is closed")
-        deadline = None if max_seconds is None else time.monotonic() + float(max_seconds)
-        where, where_params = _prune_where(older_than_days, source, filters, whole_lineages=True)
         removed_ids: list[str] = []
         with translated():
             holder = self._store.holder()
-            with prune_pass(holder.db_path):
-                # Every prune pass also reclaims expired deletion tombstones, even when nothing matches.
-                holder._execute_write(prune_retired_tombstones)
-                candidates = [str(row["id"]) for row in holder._read_all(
-                    f"SELECT s.id FROM sessions s WHERE {where} ORDER BY s.started_at DESC", where_params)]
-                groups = _prune_conversation_groups(holder, candidates)
-                pacer, position = PrunePacer(max_size=25), 0
-                while position < len(groups):
-                    if within_deletion_window and not deletion_window_open():
-                        logger.info("session prune stopped: maintenance.deletion_window closed with %d candidate(s) "
-                                    "left for the next run", sum(map(len, groups[position:])))
-                        break
-                    if deadline is not None and time.monotonic() >= deadline:
-                        logger.info("session prune stopped at its %.0fs budget with %d candidate(s) left for the "
-                                    "next run", max_seconds, sum(map(len, groups[position:])))
-                        break
-                    requested: list[str] = []
-                    while position < len(groups) and (not requested or len(requested) + len(groups[position]) <= pacer.size):
-                        requested += groups[position]
-                        position += 1
-
-                    def _do(conn, requested=requested):
-                        ph = _placeholders(requested)
-                        session_ids = {row["id"] for row in conn.execute(
-                            f"SELECT s.id FROM sessions s WHERE {where} AND s.id IN ({ph})",
-                            (*where_params, *requested)).fetchall()}
-                        if exclude_active_write_guards:
-                            session_ids -= _guarded_ids(holder, conn, session_ids)
-                        session_ids = retire_prunable(conn, sorted(session_ids), media_root=media_root)
-                        for chunk in _id_chunks(session_ids):
-                            chunk_ph = _placeholders(chunk)
-                            conn.execute(f"UPDATE sessions SET parent_session_id = NULL "
-                                         f"WHERE parent_session_id IN ({chunk_ph})", chunk)
-                            conn.execute(f"DELETE FROM messages WHERE session_id IN ({chunk_ph})", chunk)
-                            conn.execute(f"DELETE FROM sessions WHERE id IN ({chunk_ph})", chunk)
-                        return list(session_ids)
-
-                    started = time.monotonic()
-                    removed_ids.extend(holder._execute_write(_do))
-                    if position < len(groups):
-                        pacer.pause(time.monotonic() - started)
-                if removed_ids:
-                    holder._execute_write(_delete_unreferenced_system_prompts)
+            budget = PruneBudget(within_deletion_window, max_seconds, db_path=holder.db_path,
+                                 window_already_admitted=within_deletion_window)
+            try:
+                with prune_pass(holder.db_path), prune_budget(budget):
+                    _prune_sessions_pass(holder, older_than_days, source, filters, exclude_active_write_guards,
+                                         media_root, removed_ids, within_deletion_window)
+                    _finish_prune_maintenance(holder)
+            except (PruneBudgetExpired, PruneWriteContended) as exc:
+                # A deadline, or a read or write outside the retry runner that met a foreground
+                # writer: the committed fences stand and the next pass resumes the rest.
+                logger.info("%s", exc)
         return PruneResult(count=len(removed_ids), deleted_ids=tuple(SessionId(sid) for sid in removed_ids))
 
     def prune_empty_ghost_sessions(self, *, media_root: str) -> tuple[SessionId, ...]:

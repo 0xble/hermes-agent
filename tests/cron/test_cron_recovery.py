@@ -9,6 +9,7 @@ from gateway.session import SessionStore
 from gateway.session_authority import SessionAuthority
 from gateway.config import GatewayConfig
 from persistence_assembly import open_persistence, profile_scope
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 
 def test_lost_ack_reconciles_frozen_delivery_once(tmp_path, monkeypatch):
@@ -20,7 +21,7 @@ def test_lost_ack_reconciles_frozen_delivery_once(tmp_path, monkeypatch):
         db = open_persistence(profile_scope(home=tmp_path))
         runner = SimpleNamespace(_draining=False, session_store=SessionStore(tmp_path / 'sessions', GatewayConfig()), adapters={})
         authority = SessionAuthority(runner, profile_id=str(tmp_path), instance_id='test', persistence=db,
-                                     epoch=db.runtime.begin_epoch(instance_id='test'))
+                                     epoch=begin_runtime_epoch(db, instance_id='test'))
         monkeypatch.setattr(authority, '_schedule', lambda ref: None)
         runner.session_authority = authority
         async def probe():
@@ -46,7 +47,7 @@ def test_lost_ack_reconciles_frozen_delivery_once(tmp_path, monkeypatch):
                 unknown = dict(params, request_id='unknown')
                 accepted = await session_cron.operation(authority, 'submit', unknown)
                 db.admissions.claim(epoch=authority.epoch, session_id=accepted['session_id'])
-                authority.epoch = db.runtime.begin_epoch(instance_id='restart')
+                authority.epoch = begin_runtime_epoch(db, instance_id='restart')
                 db.admissions.recover(epoch=authority.epoch)
                 unknown_journal = scheduler_authority.journal_path(job['id'], 'unknown')
                 unknown_journal.write_text(json.dumps({'params': unknown, 'receipt': None}))
@@ -74,7 +75,7 @@ def _owner(tmp_path, monkeypatch):
     db = open_persistence(profile_scope(home=tmp_path))
     runner = SimpleNamespace(_draining=False, session_store=SessionStore(tmp_path / 'sessions', GatewayConfig()), adapters={})
     authority = SessionAuthority(runner, profile_id=str(tmp_path), instance_id='test', persistence=db,
-                                 epoch=db.runtime.begin_epoch(instance_id='test'))
+                                 epoch=begin_runtime_epoch(db, instance_id='test'))
     monkeypatch.setattr(authority, '_schedule', lambda ref: None)
     runner.session_authority = authority
     return authority, db

@@ -13,6 +13,7 @@ from gateway.session_authority import LiveSession, SessionAuthority
 from gateway.session_contract import SessionActor, SessionRef, Submission
 from gateway.config import Platform
 from persistence.core.errors import AuthorityRefusal
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 
 def _runner():
@@ -47,7 +48,7 @@ async def test_client_cannot_submit_private_operator_provenance(tmp_path):
     db = storage_handle(tmp_path)
     try:
         seed_session(db, sid, "telegram")
-        epoch = db.runtime.begin_epoch(instance_id="first")
+        epoch = begin_runtime_epoch(db, instance_id="first")
         authority = SessionAuthority(
             _runner(), profile_id="default", instance_id="first", epoch=epoch,
             persistence=storage_handle(tmp_path))
@@ -88,7 +89,7 @@ async def test_recovery_rejects_mismatched_operator_provenance(monkeypatch, tmp_
     db = storage_handle(tmp_path)
     try:
         seed_session(db, sid, "telegram")
-        epoch = db.runtime.begin_epoch(instance_id="first")
+        epoch = begin_runtime_epoch(db, instance_id="first")
         _native_row(db, epoch, sid, route)
         db.admissions.admit(
             epoch=epoch, principal_id="authenticated-viewer", session_id=sid,
@@ -126,7 +127,7 @@ async def test_native_route_failure_still_blocks_recovery(monkeypatch, tmp_path)
     db = storage_handle(tmp_path)
     try:
         seed_session(db, sid, "telegram")
-        epoch = db.runtime.begin_epoch(instance_id="first")
+        epoch = begin_runtime_epoch(db, instance_id="first")
         _native_row(db, epoch, sid, "telegram:default:chat")
 
         async def reject_route(runner, payload, target, available_source, adapter):

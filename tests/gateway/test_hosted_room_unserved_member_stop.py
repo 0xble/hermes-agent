@@ -11,6 +11,7 @@ from gateway import hosted_room_driver as tasks
 from gateway.runtime_ownership import ProfileOwnership
 from persistence.gateway.hosted_rooms import HostedTaskIdentity, RoomStopPendingError
 from persistence_assembly import open_persistence, profile_scope
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 
 
@@ -28,7 +29,7 @@ def deferred(tmp_path, monkeypatch):
         db = open_persistence(profile_scope(home=root))
         dbs.append(db)
         authority = SimpleNamespace(db=db, persistence=db, profile_id=str(root),
-                                    epoch=db.runtime.begin_epoch(instance_id='test'))
+                                    epoch=begin_runtime_epoch(db, instance_id='test'))
         service = CanonicalHostedRoomService(authority, None)
         roster = {'default': root, 'two': member_home}
         monkeypatch.setattr(service, 'profile_homes', lambda: dict(roster))

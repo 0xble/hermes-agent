@@ -114,10 +114,19 @@ def fence_shared_routes(conn, namespace, session_ids, *, expiring=()):
                          (row['scope'], row['session_key']))
 
 
-def _reclaim_expired(conn, prefix, cutoff):
-    """Drop the sweep (``expires``) markers under *prefix* retired before *cutoff*."""
-    conn.execute(f"DELETE FROM state_meta WHERE key GLOB ? AND {_EXPIRED} AND json_extract(value, '$.expires')",
-                 (prefix + '*', cutoff))
+def _reclaim_expired(conn, prefix, cutoff, limit=None):
+    """Drop at most *limit* (all when None) of the sweep (``expires``) markers under *prefix* retired
+    before *cutoff*; returns how many. A marker still carrying unfinished physical cleanup stays: it is
+    the visibility fence of a transcript a later delete or prune pass is still reclaiming."""
+    params = (prefix + '*', cutoff)
+    sql = (f"SELECT key FROM state_meta WHERE key GLOB ? AND {_EXPIRED} AND json_extract(value, '$.expires') "
+           "AND json_type(value, '$.cleanup') IS NULL")
+    if limit is not None:
+        sql += " LIMIT ?"
+        params += (limit,)
+    keys = conn.execute(sql, params).fetchall()
+    conn.executemany("DELETE FROM state_meta WHERE key=?", keys)
+    return len(keys)
 
 
 # ── peers and orphans ─────────────────────────────────────────────────────────
@@ -176,7 +185,13 @@ _PEER_SELECT_HEAD = """
 # ordinary way: a reset-boundary row ended after this row's last activity blocks recovery (the NOT
 # EXISTS below). ``pending``/``failed``/NULL handoffs are untouched.
 _HANDOFF_OWNED_ROW_SQL = "(s.handoff_state = 'completed')"
+# A retired session awaiting its paged reclaim is deleted: never a peer to recover. Spelled out, not
+# imported from ``deletion``, because that module imports this one's retirement prefix lazily.
+_VISIBLE_PEER_SQL = ("NOT EXISTS (SELECT 1 FROM state_meta AS retirement "
+                     f"WHERE retirement.key = '{RETIRED_PREFIX}' || s.id AND CASE WHEN json_valid(retirement.value) "
+                     "THEN json_type(retirement.value, '$.cleanup') = 'object' ELSE 0 END)")
 _PEER_BY_KEY_SQL = f"""{_PEER_SELECT_HEAD}                  AND s.session_key = ?
+                  AND {_VISIBLE_PEER_SQL}
                   AND s.source = ?
                   {_DELEGATE_CHILD_EXCLUSION_SQL}
                   AND (s.ended_at IS NULL OR s.end_reason IN ({_RECOVERABLE_END_REASONS_SQL})
@@ -195,6 +210,7 @@ _PEER_BY_KEY_SQL = f"""{_PEER_SELECT_HEAD}                  AND s.session_key = 
                 LIMIT 1
                 """
 _PEER_BY_TUPLE_SQL = f"""{_PEER_SELECT_HEAD}                  AND s.source = ?
+                  AND {_VISIBLE_PEER_SQL}
                   AND COALESCE(s.user_id, '') = COALESCE(?, '')
                   AND COALESCE(s.chat_id, '') = COALESCE(?, '')
                   AND COALESCE(s.chat_type, '') = COALESCE(?, '')

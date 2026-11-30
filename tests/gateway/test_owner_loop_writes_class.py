@@ -14,6 +14,7 @@ from tests.fixtures.storage_read import session_row
 from tests.waiting import async_wait_until
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 from pathlib import Path
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 pytestmark = pytest.mark.usefixtures("authority_cwd_in_tmp")  # symbolic profile ids are relative homes
 
@@ -33,7 +34,7 @@ def _owner(tmp_path, monkeypatch, handle):
                              _resolve_session_agent_runtime=lambda **k: ('frozen', {}))
     runner._adapter_for_source = lambda source: runner.adapters.get(source.platform)
     authority = SessionAuthority(runner, profile_id='owned', instance_id='owner', persistence=storage_handle(Path(store_location(db.scope)).parent),
-                                 epoch=db.runtime.begin_epoch(instance_id='owner'))
+                                 epoch=begin_runtime_epoch(db, instance_id='owner'))
     return store, authority, AuthorityConnection(authority, object(), {'user_id': 'human'})
 
 
@@ -120,7 +121,7 @@ async def _native_register(authority, owner, tmp_path, db):
 
 
 async def _initialize(authority, owner, tmp_path, db):
-    from gateway.session_authority import initialize_session_authority
+    from tests.fakes.runtime_owner import initialize_session_authority
     authority.runner.session_authority = None
     authority.runner._session_db = db
     await initialize_session_authority(authority.runner, profile_id='owned', instance_id='second')
@@ -150,7 +151,7 @@ async def _first_read_adoption(authority, owner, tmp_path, db):
     runner.session_store, runner._session_db, runner.adapters = store, store.persistence, {}
     runner._adapter_for_source = lambda source: runner.adapters.get(source.platform)
     cold = SessionAuthority(runner, profile_id='owned', instance_id='cold', persistence=store.persistence,
-                            epoch=store.persistence.runtime.begin_epoch(instance_id='cold'))
+                            epoch=begin_runtime_epoch(store.persistence, instance_id='cold'))
     reader = AuthorityConnection(cold, object(), {'user_id': 'human'})
     try:
         reply = await reader.dispatch({'id': 1, 'method': 'session.resume', 'params': {'session_id': ref.session_id}})

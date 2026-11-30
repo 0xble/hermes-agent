@@ -7,6 +7,7 @@ from persistence.authority.runtime import parse_mutation
 from persistence_assembly import open_persistence, profile_scope
 from tests.fixtures.storage_read import session_row
 from tests.fixtures.storage_seed import seed_messages, seed_session
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 
 def _acp_local_session(db, epoch, cwd):
@@ -30,7 +31,7 @@ def _acp_local_session(db, epoch, cwd):
 def test_reset_child_maps_to_its_owner_while_legacy_reset_histories_stay_independent(tmp_path):
     path = tmp_path
     with open_persistence(profile_scope(home=tmp_path)) as db:
-        epoch = db.runtime.begin_epoch(instance_id='owner')
+        epoch = begin_runtime_epoch(db, instance_id='owner')
 
         sid = _acp_local_session(db, epoch, tmp_path)
         seed_messages(db, sid, {'role': 'user', 'content': 'before reset'})

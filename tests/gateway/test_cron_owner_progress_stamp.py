@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import cron.executions as executions_mod
 from tests.waiting import wait_until
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 
 def test_owner_progress_reaches_the_firers_ledger_row(tmp_path, monkeypatch):
@@ -36,7 +37,7 @@ def test_owner_progress_reaches_the_firers_ledger_row(tmp_path, monkeypatch):
     runner = SimpleNamespace(_draining=False, session_store=SessionStore(tmp_path / 'sessions', GatewayConfig()),
                              adapters={})
     authority = SessionAuthority(runner, profile_id=str(tmp_path), instance_id='test', persistence=store,
-                                 epoch=store.runtime.begin_epoch(instance_id='test'))
+                                 epoch=begin_runtime_epoch(store, instance_id='test'))
     runner.session_authority = authority
     admitted = threading.Event()
     monkeypatch.setattr(authority, '_schedule', lambda ref: admitted.set())
@@ -100,9 +101,9 @@ def test_owner_cron_run_binds_its_claim_fence(tmp_path, monkeypatch):
     store = storage_handle(tmp_path)
     runner = SimpleNamespace(_draining=False, session_store=SessionStore(tmp_path / 'sessions', GatewayConfig()),
                              adapters={})
-    store.runtime.begin_epoch(instance_id='test')
+    begin_runtime_epoch(store, instance_id='test')
     authority = SessionAuthority(runner, profile_id=str(tmp_path), instance_id='test', persistence=store,
-                                 epoch=store.runtime.begin_epoch(instance_id='test'))  # epoch 2
+                                 epoch=begin_runtime_epoch(store, instance_id='test'))  # epoch 2
     runner.session_authority = authority
     admitted = threading.Event()
     monkeypatch.setattr(authority, '_schedule', lambda ref: admitted.set())

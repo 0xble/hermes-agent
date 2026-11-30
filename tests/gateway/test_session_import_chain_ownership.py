@@ -11,6 +11,7 @@ from tests.fixtures.storage_holder import raw_holder
 from tests.fixtures.storage_read import session_row
 from tests.fixtures.storage_seed import seed_session
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 
 _CAPS = frozenset({'session:read', 'session:control', 'session:create'})
@@ -20,7 +21,7 @@ _CAPS = frozenset({'session:read', 'session:control', 'session:create'})
 async def test_foreign_compressed_root_survives_import_and_delete_of_a_child(tmp_path):
     with open_persistence(profile_scope(home=tmp_path)) as db:
         authority = SessionAuthority(SimpleNamespace(_draining=False), profile_id='p', instance_id='owner',
-                                     epoch=db.runtime.begin_epoch(instance_id='owner'), persistence=storage_handle(tmp_path))
+                                     epoch=begin_runtime_epoch(db, instance_id='owner'), persistence=storage_handle(tmp_path))
         attacker, victim = (SessionActor(name, 'p', _CAPS, name) for name in ('attacker', 'victim'))
 
         async def mutate(actor, sid, request_id, operation, payload):

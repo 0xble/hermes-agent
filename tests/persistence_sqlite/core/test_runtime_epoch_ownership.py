@@ -139,7 +139,7 @@ def test_dashboard_offline_maintenance_initializes_epoch(tmp_path, monkeypatch):
 
 def test_backup_restore_stages_epoch_floor_without_advancing_it(tmp_path):
     import sqlite3
-    from hermes_cli.backup_restore import _restore_epoch_source
+    from persistence.sqlite.admin._backup import _restore_epoch_source
 
     source, destination = tmp_path / 'snapshot.db', tmp_path / 'state.db'
     for path, epoch in ((source, 35), (destination, 36)):

@@ -2,7 +2,7 @@
 import pytest
 
 from agent.runtime_session_store import WorkerPersistenceError
-from persistence.sqlite.authority._runtime_ends import begin_runtime_epoch
+from tests.fakes.runtime_owner import begin_runtime_epoch
 from persistence.sqlite.conversation._store.compression import (
     get_compression_failure_cooldown_row, record_compression_failure_cooldown, set_compression_fallback_streak,
     set_compression_ineffective_count, set_compression_recovery_deadline,

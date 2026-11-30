@@ -37,7 +37,7 @@ async def test_overflowed_subscriber_is_detached_and_told_to_resume(tmp_path):
 
     with storage_handle(tmp_path) as db:
         seed_session(db, 's', 'test')
-        epoch = db.runtime.begin_epoch(instance_id='owner')
+        epoch = begin_runtime_epoch(db, instance_id='owner')
         authority = SessionAuthority(SimpleNamespace(_draining=False), profile_id='owned', instance_id='owner', epoch=epoch, persistence=storage_handle(tmp_path))
         live = authority.sessions['s'] = LiveSession(None, 'route')
         ref = SessionRef('owned', 's')

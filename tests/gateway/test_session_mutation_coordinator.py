@@ -15,7 +15,7 @@ from tests.gateway.fixtures.storage_handles import close_storage_handles, storag
 async def test_metadata_mutation_publishes_once_while_work_is_queued(tmp_path):
     with open_persistence(profile_scope(home=tmp_path)) as db:
         seed_session(db, 's', 'test')
-        epoch = db.runtime.begin_epoch(instance_id='owner')
+        epoch = _begin_owned_runtime_epoch(db, instance_id='owner')
 
         authority = SessionAuthority(SimpleNamespace(_draining=False), profile_id='owned', instance_id='owner', epoch=epoch, persistence=storage_handle(tmp_path))
         live = authority.sessions['s'] = LiveSession(None, 'route')
@@ -42,7 +42,7 @@ async def test_rewind_refuses_live_task_even_before_admission_claim(tmp_path):
     with open_persistence(profile_scope(home=tmp_path)) as db:
         seed_session(db, 's', 'test')
         seed_messages(db, 's', {'role': 'user', 'content': 'keep'})
-        epoch = db.runtime.begin_epoch(instance_id='owner')
+        epoch = _begin_owned_runtime_epoch(db, instance_id='owner')
 
         authority = SessionAuthority(SimpleNamespace(_draining=False, _evict_cached_agent=lambda route: None),
                                      profile_id='owned', instance_id='owner', epoch=epoch, persistence=storage_handle(tmp_path))

@@ -95,7 +95,9 @@ def mutate_runtime_session(holder, *, epoch: int, principal_id: str, session_id:
             gone = SessionGone(tuple(affected) or (session_id,), 'archive')
         conn.executemany('UPDATE sessions SET runtime_revision=runtime_revision+1 WHERE id=?',
                          [(target,) for target in affected])
-        updated = conn.execute('SELECT * FROM sessions WHERE id=?', (session_id,)).fetchone()
+        # A delete's row may still be present while its transcript awaits the paged reclaim: it is gone.
+        updated = None if operation == 'delete' else conn.execute(
+            'SELECT * FROM sessions WHERE id=?', (session_id,)).fetchone()
         result = {'session_id': session_id, 'revision': updated['runtime_revision'] if updated else expected_revision + 1,
                   'execution_generation': updated['runtime_generation'] if updated else expected_generation,
                   'operation': operation, **projection}
@@ -104,8 +106,15 @@ def mutate_runtime_session(holder, *, epoch: int, principal_id: str, session_id:
         return result, gone, False
     from .runtime_privacy import execute_owned_write, mutation_owners, resolve_mutation_owners
     owners = mutation_owners(holder, session_id, operation, payload, prepared)
-    return execute_owned_write(holder, write, owners,
-                               resolve=lambda conn: resolve_mutation_owners(conn, owners, operation, payload))
+    outcome = execute_owned_write(holder, write, owners,
+                                  resolve=lambda conn: resolve_mutation_owners(conn, owners, operation, payload))
+    if operation == 'delete' and not prepare_only:
+        # The commit retired and staged the targets; reclaim their messages in bounded pages (also on an
+        # exact retry, which resumes a reclaim an interrupted first attempt left).
+        from ..conversation._store.deletion import finish_pending_deletes
+        result = outcome[0] if isinstance(outcome, tuple) else None
+        finish_pending_deletes(holder, required_ids=(result or {}).get('deleted_ids') or ())
+    return outcome
 
 
 def apply_action(holder, conn, session_id, operation, payload, *, prepared=None, media_root=None, owner=None):

@@ -31,7 +31,7 @@ def test_bridge_publishes_committed_completion_and_rejects_another_principal(tmp
                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         seed_session(handle, 'parent', 'cli')
-        epoch = handle.runtime.begin_epoch(instance_id='owner')
+        epoch = begin_runtime_epoch(handle, instance_id='owner')
         authority = SimpleNamespace(epoch=epoch, profile_id='profile', _require_admission_open=lambda: None,
                                     persistence=handle)
         actor = SimpleNamespace(profile_id='profile', subject='alice', capabilities={'worker:adopt'})

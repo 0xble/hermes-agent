@@ -126,7 +126,9 @@ def _edit_reinserted_with_its_uid(store):
     store.messages.append(SID, NewMessage("assistant", "v1 draft"))
     uid = store.messages.read_conversation(SID)[-1].message_uid
     store.messages.append_batch(SID, [NewMessage("assistant", "v2 edited", message_uid=uid)])
-    return [SUMMARY, NewMessage("assistant", "v2 edited", message_uid=uid)], [SUMMARY_TEXT, "v2 edited", "v1 draft"]
+    # A reused uid names one logical occurrence: the handoff owns the active edit, and the original
+    # payload stays visible in compacted history (the display check below), never a second live row.
+    return [SUMMARY, NewMessage("assistant", "v2 edited", message_uid=uid)], [SUMMARY_TEXT, "v2 edited"]
 
 
 def _row_shortened_after_row_addressed_load(store):

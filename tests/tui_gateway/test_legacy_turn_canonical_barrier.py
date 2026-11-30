@@ -11,6 +11,7 @@ from persistence_assembly import open_persistence, profile_scope
 from tests.fixtures.storage_read import conversation
 from tests.fixtures.storage_seed import seed_session
 from tui_gateway import owner_forward, server
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 pytestmark = pytest.mark.usefixtures("without_write_stall_sampler")
 
@@ -43,13 +44,13 @@ def test_legacy_submit_refuses_while_canonical_ledger_holds_work(monkeypatch, tm
     created = server.handle_request({"id": "c", "method": "session.create", "params": {"source": "desktop"}})
     sid, key = created["result"]["session_id"], created["result"]["stored_session_id"]
     seed_session(db, key, "cli")
-    first = db.runtime.begin_epoch(instance_id="gateway-1")
+    first = begin_runtime_epoch(db, instance_id="gateway-1")
     db.admissions.admit(epoch=first, principal_id="owner", session_id=key, request_id="r1",
                         payload={"text": "lost?"})
     epoch = first
     if ledger == "unknown":
         db.admissions.claim(epoch=first, session_id=key)
-        epoch = db.runtime.begin_epoch(instance_id="gateway-2")
+        epoch = begin_runtime_epoch(db, instance_id="gateway-2")
         db.admissions.recover(epoch=epoch)
 
     def submit():

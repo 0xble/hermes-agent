@@ -103,8 +103,13 @@ def _chat_params(request_id: str = "req-chat", *, model: str = "m-2", revision: 
 
 
 def test_begin_epoch_is_one_write(store):
+    from pathlib import Path
+
+    from gateway.runtime_ownership import exclusive_maintenance
     _seed(store)
-    assert_one_write(store, lambda: store.runtime.begin_epoch(instance_id="owner-b"))
+    # The bump is the store's takeover: only a reserved process may make it (begin_runtime_epoch refuses not_owner).
+    with exclusive_maintenance([Path(store.store_path).parent]):
+        assert_one_write(store, lambda: store.runtime.begin_epoch(instance_id="owner-b"))
 
 
 # ── chat picks ────────────────────────────────────────────────────────────────

@@ -19,6 +19,7 @@ from gateway.session_contract import SessionActor, SessionRef, Submission
 from persistence.conversation.messages import ConversationRequest
 
 from run_agent import AIAgent
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 ACTOR = SessionActor('human', 'owned', frozenset({'session:submit', 'session:control'}), 'cli')
 REF = SessionRef('owned', 's')
@@ -96,7 +97,7 @@ async def test_authority_completion_publishes_the_turn_receipt(tmp_path, monkeyp
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
     db = storage_handle(tmp_path)
     seed_session(db, 's', 'test')
-    epoch = db.runtime.begin_epoch(instance_id='current')
+    epoch = begin_runtime_epoch(db, instance_id='current')
     runner = SimpleNamespace(_draining=False, config=SimpleNamespace(multiplex_profiles=False),
                              _adapter_for_source=lambda source: None)
     authority = SessionAuthority(runner, profile_id='owned', instance_id='current', epoch=epoch,

@@ -326,7 +326,7 @@ async def test_a_reconnect_superseded_while_connecting_never_publishes(monkeypat
     stale.disconnect = AsyncMock()
     replacement = {"config": PlatformConfig(enabled=True, token="new"), "attempts": 0, "next_retry": 0}
 
-    async def connect_then_superseded(adapter, platform, *, is_reconnect):
+    async def connect_then_superseded(adapter, platform, *, is_reconnect, predecessor=None):
         runner._failed_platforms[platform] = replacement  # the reconcile's new slot for this platform
         return True
 

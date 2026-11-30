@@ -147,6 +147,7 @@ _NOT_TRIGGERED_HERE = {
     40: "matches ttl_hours 1; v25's trigger is 24",
     52: "browser migration only moves AGENT_BROWSER_* values; fixture has none",
     54: "model alias migration only runs when presets or retired delegation routes exist",
+    55: "drops only the template's commented cache_ttl line; a dumped bare 5m is a user pin",
 }
 
 

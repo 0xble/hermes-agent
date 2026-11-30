@@ -22,15 +22,17 @@ def retire_media(conn, payload, request_id='', *, media_root):
                      (key, json.dumps(reference)))
 
 
-def retire_spillover(conn, session_ids):
+def retire_spillover(conn, session_ids, *, message_ids=None):
     """Record the archives (spillover and prune originals) the doomed sessions' messages point at, inside
-    the delete transaction (the pointers vanish with the rows), as durable candidates (#126351)."""
+    the delete transaction (the pointers vanish with the rows), as durable candidates (#126351).
+    *message_ids* limits it to those rows: a paged transcript delete records each page with its DELETE."""
     from persistence.sqlite.conversation._store.sql_common import _id_chunks, _placeholders
     from persistence.sqlite.conversation._store.rules import SPILLOVER_SQL_FILTER
     from session_rules.media import retirement_candidates_in_text
+    page = f" AND id IN ({_placeholders(message_ids)})" if message_ids is not None else ""
     for chunk in _id_chunks(list(session_ids)):
         for content, api_content in conn.execute(
                 f"SELECT content, api_content FROM messages WHERE session_id IN ({_placeholders(chunk)})"
-                f" AND {SPILLOVER_SQL_FILTER}", chunk).fetchall():
+                f" AND {SPILLOVER_SQL_FILTER}{page}", [*chunk, *(message_ids or ())]).fetchall():
             conn.executemany('INSERT OR IGNORE INTO state_meta(key,value) VALUES(?,?)',
                              [(SPILLOVER_PREFIX + n, json.dumps(n)) for n in retirement_candidates_in_text(content, api_content)])

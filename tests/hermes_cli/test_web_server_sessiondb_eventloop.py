@@ -17,6 +17,7 @@ from tests.gateway.fixtures.storage_handles import close_storage_handles, storag
 import hermes_cli.web_models as _web_models
 import hermes_cli.web_routers.sessions as _rt_sessions
 import hermes_cli.web_server_sessions as _web_server_sessions
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 
 def test_bulk_delete_sessiondb_work_runs_off_event_loop(monkeypatch):
@@ -143,7 +144,7 @@ def test_session_rename_runs_writer_open_and_update_off_event_loop(monkeypatch, 
     persistence = storage_handle(tmp_path)
     seed_session(persistence, "sess-1", "cli")
     authority = SessionAuthority(SimpleNamespace(_draining=False), profile_id="p", instance_id="owner",
-                                 epoch=persistence.runtime.begin_epoch(instance_id="owner"),
+                                 epoch=begin_runtime_epoch(persistence, instance_id="owner"),
                                  persistence=persistence)
     authority.sessions["sess-1"] = LiveSession(None, "route")
     actor = SessionActor("owner", "p", frozenset({"session:read", "session:control"}), "http")

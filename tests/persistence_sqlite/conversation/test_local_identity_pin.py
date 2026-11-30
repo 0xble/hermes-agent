@@ -8,6 +8,7 @@ from persistence.sqlite._state import keys as hermes_state_keys
 from persistence import SessionId
 from persistence.authority.bindings import local_session_id
 from tests.contracts.authority.test_bindings_contract import assert_refusal, make_binding
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 IDENTITIES = [
     ("default", "user-1", "req-1"),
@@ -26,7 +27,7 @@ def test_the_gateway_id_is_the_legacy_local_identity():
 
 def test_the_backend_lineage_check_accepts_the_gateway_id_and_no_other(backend, scope_a):
     store = backend.open(scope_a)
-    epoch = store.runtime.begin_epoch(instance_id="identity-pin")
+    epoch = begin_runtime_epoch(store, instance_id="identity-pin")
     sid = local_session_id("default", "user-1", "req-pin")
     store.bindings.reserve(epoch=epoch, binding=make_binding(sid, route="route-pin", request_id="req-pin"), owner=None)
     assert store.bindings.validate_lineage(store.bindings.receipt(sid)) == sid

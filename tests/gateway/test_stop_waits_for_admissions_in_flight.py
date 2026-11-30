@@ -10,7 +10,8 @@ import pytest
 from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.platforms.event import MessageEvent
 from gateway.run import GatewayRunner
-from gateway.session_authority import SessionAuthority, initialize_session_authority
+from gateway.session_authority import SessionAuthority
+from tests.fakes.runtime_owner import initialize_session_authority
 from persistence_assembly import close_stores_under, store_location
 from tests.waiting import async_wait_until
 

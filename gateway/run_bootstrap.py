@@ -868,17 +868,6 @@ def _record_process_exit_state(runner) -> None:
         )
 
 
-async def _recover_gateway_start_config(resolved_config, config):
-    """Recover the interrupted core before constructing the runtime and its stores."""
-    from gateway.run import asyncio
-    from gateway.run_startup import recover_left_core_at_gateway_start
-    from gateway.zero_cut_standby import is_standby
-    if not is_standby():
-        if await asyncio.to_thread(recover_left_core_at_gateway_start) and config is None:
-            return _reload_config_keeping_multiplex_verdict(resolved_config)
-    return resolved_config
-
-
 async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace: bool = False,
                                  verbosity: Optional[int] = 0, force: bool = False, idle_exit: bool = False,
                                  client_owned: bool = False) -> bool:
@@ -936,7 +925,6 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
     # Config verdicts come before the duplicate-instance guard: `--replace` must not stop a healthy
     # gateway for a launch that cannot start.
     resolved_config = config if config is not None else load_gateway_config_for_runner()
-    resolved_config = await _recover_gateway_start_config(resolved_config, config)
     from gateway.run_client_owned import config_for_owner
     resolved_config = config_for_owner(resolved_config, client_owned)
     # The first turn's prompt needs the host toolchain probe (five subprocess calls); start it now
@@ -991,9 +979,12 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
     _planned_stop_watcher_stop = None
     try:
         _facade_configure_logging(verbosity)
-        # A clone or another installer's lock leaves the ready platforms serving and starts when it lands.
+        # A platform plugin owed to the credentials this profile has installs beside the start, never
+        # long ahead of it: one landing within the head start is in the runner's config; a slower one
+        # (a clone, another installer's lock) leaves the ready platforms serving and starts when it lands.
+        # A zero-cut standby installs nothing: the serving slot owns the home until promotion.
         from gateway.run_platform_reconcile import recover_plugins_for_start, start_recovered_platforms
-        _recovered, _plugin_recovery = await recover_plugins_for_start()
+        _recovered, _plugin_recovery = (False, None) if is_standby() else await recover_plugins_for_start()
         if _recovered and config is None:
             resolved_config = _reload_config_keeping_multiplex_verdict(resolved_config)
 

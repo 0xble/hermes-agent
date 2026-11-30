@@ -100,7 +100,7 @@ async def test_stale_owner_cannot_stamp_a_new_epoch_claim_unknown(tmp_path, monk
     monkeypatch.setattr(authority, '_schedule', lambda ref: None)
     with db:
         receipt = await authority.submit(ACTOR, Submission('work', REF, {'text': 'work'}, 'queue'))
-        new_epoch = store.runtime.begin_epoch(instance_id='new-owner')
+        new_epoch = begin_runtime_epoch(store, instance_id='new-owner')
         row = admission_row(store.admissions.claim(epoch=new_epoch, session_id='s'))
         with pytest.raises(AuthorityRefusal):
             await recover_failed_settlement(authority, row)

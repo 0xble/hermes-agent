@@ -23,7 +23,9 @@ def insert_session_row_in_transaction(
     from persistence.sqlite.conversation._store.retirement import RETIRED_PREFIX
     # A delayed constructor/accounting backfill must not recreate a deleted session
     # beside its durable tombstone (the exact delete retry would then report a stale
-    # success while a fresh delete collides with the existing marker).
+    # success while a fresh delete collides with the existing marker). The id is bound to SQLite before
+    # its fence key is derived, so an unsupported identifier keeps the store's own binding refusal.
+    conn.execute('SELECT 1 FROM sessions WHERE id=?', (session_id,))
     if any(conn.execute('SELECT 1 FROM state_meta WHERE key=?', (RETIRED_PREFIX + sid,)).fetchone()
            for sid in (session_id, parent_session_id) if sid):
         raise AuthorityRefusal('not_found')

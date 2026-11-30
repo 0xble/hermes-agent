@@ -6,6 +6,7 @@ Reported by @GodsBoy and @ahrazzle on #106742; fix shape by @dialapus.
 import time
 from dataclasses import asdict
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -13,7 +14,7 @@ from persistence.core.errors import AuthorityRefusal
 from persistence.sqlite.authority._admission_store import (
     admit_session_input, claim_session_input, get_session_admission, list_session_admissions, settle_session_input,
 )
-from persistence.sqlite.authority._runtime_ends import begin_runtime_epoch
+from tests.fakes.runtime_owner import begin_runtime_epoch
 from persistence.sqlite.conversation._store.sessions import (
     create_session, delete_empty_sessions, delete_session, delete_session_if_empty, delete_sessions,
     discard_unadmitted_session, get_session,
@@ -300,8 +301,12 @@ def test_pending_and_idle_probes_do_not_scan_finished_history(db, monkeypatch):
     db._conn.set_progress_handler(None, 0)
 
 # Fork cases relocated from tests/hermes_state/test_ledger_delete_consistency.py.
+@pytest.mark.usefixtures("_open_auto_maintenance_window")  # the fork suite ran under it: the window open
 def test_startup_repair_latches_after_a_refusal_and_warns_once(monkeypatch, caplog, tmp_path):
+    import logging
+
     import cli
+    import hermes_state_runtime as rt
     import hermes_cli.config
     import hermes_constants
 

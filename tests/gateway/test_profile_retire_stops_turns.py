@@ -49,7 +49,7 @@ class _Agent:
 def _authority(tmp_path, agent):
     db = storage_handle(tmp_path)
     seed_session(db, 's', 'test')
-    epoch = db.runtime.begin_epoch(instance_id='owner')
+    epoch = begin_runtime_epoch(db, instance_id='owner')
     runner = SimpleNamespace(_draining=False, config=SimpleNamespace(multiplex_profiles=False),
                              _adapter_for_source=lambda source: None, _running_agents={})
     authority = SessionAuthority(runner, profile_id='owned', instance_id='owner', epoch=epoch,

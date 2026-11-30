@@ -9,10 +9,14 @@ from __future__ import annotations
 import json
 from typing import Any
 
+import pytest
+
 from persistence.authority.bindings import NewSessionBinding, local_session_id
 from persistence.core.identity import SessionId
 from tests.persistence_sqlite.authority._admission_support import begin_epoch
-from tests.persistence_sqlite.authority.test_runtime_picks import assert_one_write, build_seed
+from tests.persistence_sqlite.authority._support import counted_transactions, dump, outcome
+from tests.persistence_sqlite.authority.test_runtime_picks import (
+    InjectedFailure, assert_one_write, build_seed, failing_after_first_write)
 
 PROFILE = "default"
 PRINCIPAL = "user-1"
@@ -139,6 +143,17 @@ def _handed_off(db: Any) -> None:
 
 
 def test_release_handed_off_receipts_is_one_write(store):
+    """One atomic write, preceded by the fork's reader scan (``_local.release_handed_off_receipts``): the scan over
+    every receipt runs on a reader so a gateway start never holds the writer for it, and the writer re-checks only
+    the candidates. So the call is one write and one read, not upstream's one write alone."""
     _lineage_seed(store)
     build_seed(store, _handed_off)
-    assert_one_write(store, lambda: store.bindings.release_handed_off_receipts(epoch=1, lanes=frozenset({"telegram"})))
+    call = lambda: store.bindings.release_handed_off_receipts(epoch=1, lanes=frozenset({"telegram"}))  # noqa: E731
+    holder = store.holder()
+    before = dump(store.store_path)
+    with failing_after_first_write(holder), pytest.raises(InjectedFailure):
+        call()
+    assert dump(store.store_path) == before
+    with counted_transactions(holder) as counts:
+        assert outcome(call)[0] == "ok"
+    assert counts == {"write": 1, "read": 1}

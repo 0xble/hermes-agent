@@ -11,6 +11,7 @@ from persistence.authority.runtime import Delete
 from persistence.conversation.messages import NewMessage
 from persistence.conversation.sessions import NewSession
 from session_rules.media import HOSTED_DOCUMENT_LINE
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 SESSION = "sess-media"
 ROOT = "/contract-media/native-inputs"
@@ -23,7 +24,7 @@ def _ref(name: str, digest: str = DIGEST) -> dict[str, str]:
 
 def _seed(store) -> int:
     store.sessions.create(NewSession(session_id=SESSION, source="contract"))
-    return store.runtime.begin_epoch(instance_id="instance-media")
+    return begin_runtime_epoch(store, instance_id="instance-media")
 
 
 def _admit(store, epoch, request_id, payload):

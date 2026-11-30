@@ -767,7 +767,7 @@ def _cmd_retry(rid, params, session, name, arg):
         return _err(rid, 4001, "no active session to retry")
     if busy := _busy_error(rid, session, "retry"):
         return busy
-    cc = _tools_mod("agent.context_compressor")
+    cc = _tools_mod("session_rules.turns")
     from session_rules.turns import retryable_user_text
     with session["history_lock"]:
         if busy := _busy_error(rid, session, "retry"):

@@ -6,6 +6,8 @@ paths must do so too, while producing the same fold and keeping payload pages sm
 
 import pytest
 
+from persistence.sqlite.conversation._store import display_fold as folding
+from persistence.sqlite.conversation._store.display_fold import _begin_display_fold, _display_fold_plan
 from persistence.sqlite.conversation._store.messages import (
     _insert_message_rows,
     _reconcile_display_orders,
@@ -70,14 +72,14 @@ def test_writer_backlog_uses_bounded_steps_and_matches_full_fold(tmp_path, plann
             for i in range(601)])
         # An old writer or payload invalidation can leave a large NULL backlog.
         db._write_sql("UPDATE messages SET display_identity=NULL, display_order=NULL WHERE session_id='s'")
-        plan = db._display_fold_plan("s") if planned else None
+        plan = _display_fold_plan(db, "s") if planned else None
         if planned:
             assert plan is not None
         rows = lambda: [tuple(r) for r in db._conn.execute(
             "SELECT id, display_identity, display_order FROM messages ORDER BY id")]
         db._conn.execute("BEGIN IMMEDIATE")
         try:
-            selection = db._begin_display_fold(db._conn, plan)
+            selection = _begin_display_fold(db, db._conn, plan)
             counting = _Connection(db._conn)
             _reconcile_display_orders(db, counting, "s", selection)
             result = rows()
@@ -96,15 +98,13 @@ def test_writer_backlog_uses_bounded_steps_and_matches_full_fold(tmp_path, plann
 
 
 def test_new_rows_keep_inserted_display_identity_without_writer_decode(tmp_path, monkeypatch):
-    import hermes_state_display_fold as folding
-
     with _open(tmp_path / "new-row") as store:
         db = raw_holder(store)
         create_session(db, "s", source="test")
         append_messages_batch(db, "s", [
             {"role": "assistant", "content": f"old {i}", "timestamp": 1.7e9 + i}
             for i in range(8)])
-        plan = db._display_fold_plan("s")
+        plan = _display_fold_plan(db, "s")
         assert plan is not None
         decoded = []
         original = folding._stale_payload_rows
@@ -116,7 +116,7 @@ def test_new_rows_keep_inserted_display_identity_without_writer_decode(tmp_path,
         monkeypatch.setattr(folding, "_stale_payload_rows", observed)
         db._conn.execute("BEGIN IMMEDIATE")
         try:
-            selection = db._begin_display_fold(db._conn, plan)
+            selection = _begin_display_fold(db, db._conn, plan)
             _insert_message_rows(db, db._conn, "s", [
                 {"role": "assistant", "content": "new", "timestamp": 1.8e9}])
             new_id = db._conn.execute("SELECT MAX(id) FROM messages WHERE session_id = 's'").fetchone()[0]
@@ -131,8 +131,6 @@ def test_new_rows_keep_inserted_display_identity_without_writer_decode(tmp_path,
 
 @pytest.mark.parametrize("named", [False, True])
 def test_archive_payload_repair_pages_stay_bounded(tmp_path, monkeypatch, named):
-    import hermes_state_display_fold as folding
-
     with _open(tmp_path / "archive") as store:
         db = raw_holder(store)
         create_session(db, "s", source="test")
@@ -166,7 +164,7 @@ def test_archive_payload_repair_pages_stay_bounded(tmp_path, monkeypatch, named)
 
 
 def test_payload_budget_makes_progress_with_oversized_and_sparse_rows(tmp_path):
-    from hermes_state_display_fold import _payload_page, _stale_payload_rows, _PAYLOAD_PAGE_BYTES
+    from persistence.sqlite.conversation._store.display_fold import _payload_page, _stale_payload_rows, _PAYLOAD_PAGE_BYTES
 
     contents = ["small", "\x00" * 1_200_000, "b" * 400_000, "c" * 400_000, "d" * 400_000]
     with _open(tmp_path / "payload") as store:

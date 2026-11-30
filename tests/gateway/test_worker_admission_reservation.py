@@ -12,6 +12,7 @@ import pytest
 from tests.fixtures.storage_holder import raw_holder
 from tests.fixtures.storage_seed import seed_session
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 
 def hello(process):
@@ -27,7 +28,7 @@ def test_started_admission_binds_only_exact_owned_process_and_principal(tmp_path
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         seed_session(db, 'owned', 'cli')
-        epoch = db.runtime.begin_epoch(instance_id='owner')
+        epoch = begin_runtime_epoch(db, instance_id='owner')
         authority = SimpleNamespace(epoch=epoch, profile_id=str(tmp_path), _require_admission_open=lambda: None,
                                     persistence=db)
         admitted, _created = db.admissions.admit(epoch=epoch, principal_id='human', session_id='owned', request_id='input', payload={})
@@ -65,7 +66,7 @@ async def test_reserved_process_uses_existing_authenticated_adoption_and_persist
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         seed_session(db, 'owned', 'cli')
-        epoch = db.runtime.begin_epoch(instance_id='owner')
+        epoch = begin_runtime_epoch(db, instance_id='owner')
         authority = SimpleNamespace(epoch=epoch, profile_id=str(tmp_path), _require_admission_open=lambda: None,
                                     wake_after_worker=lambda session_id: None, persistence=db)
         admitted, _created = db.admissions.admit(epoch=epoch, principal_id='human', session_id='owned', request_id='input', payload={})
@@ -110,7 +111,7 @@ async def test_input_queued_behind_a_live_worker_is_released_then_runs_when_it_f
     runner = SimpleNamespace(_draining=False, config=SimpleNamespace(multiplex_profiles=False),
                              _adapter_for_source=lambda source: None)
     authority = SessionAuthority(runner, profile_id='p', instance_id='owner',
-                                 epoch=db.runtime.begin_epoch(instance_id='owner'), persistence=db)
+                                 epoch=begin_runtime_epoch(db, instance_id='owner'), persistence=db)
     source = SessionSource(platform=Platform.TELEGRAM, chat_id='chat', user_id='human')
     authority.sessions['owned'] = LiveSession(source, 'route')
     ran = []
@@ -174,7 +175,7 @@ def test_reservation_survives_a_clock_step_on_macos(tmp_path, stale_psutil_boot_
         stale_psutil_boot_reference(drift)
         assert psutil.Process(process.pid).create_time() != frame['birth']  # the step is real
         seed_session(db, 'owned', 'cli')
-        epoch = db.runtime.begin_epoch(instance_id='owner')
+        epoch = begin_runtime_epoch(db, instance_id='owner')
         authority = SimpleNamespace(epoch=epoch, profile_id=str(tmp_path), _require_admission_open=lambda: None,
                                     persistence=db)
         admitted, _created = db.admissions.admit(epoch=epoch, principal_id='human', session_id='owned', request_id='input', payload={})
@@ -234,7 +235,7 @@ def test_reservation_survives_a_boot_time_reanchor_on_linux(tmp_path, monkeypatc
         monkeypatch.setattr(psutil._pslinux, 'boot_time', lambda: boot + 3600)
         assert psutil.Process(process.pid).create_time() != reported  # the re-anchor is real
         seed_session(db, 'owned', 'cli')
-        epoch = db.runtime.begin_epoch(instance_id='owner')
+        epoch = begin_runtime_epoch(db, instance_id='owner')
         authority = SimpleNamespace(epoch=epoch, profile_id=str(tmp_path), _require_admission_open=lambda: None,
                                     persistence=db)
         admitted, _created = db.admissions.admit(epoch=epoch, principal_id='human', session_id='owned', request_id='input', payload={})

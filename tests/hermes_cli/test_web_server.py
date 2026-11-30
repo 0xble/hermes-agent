@@ -13,6 +13,13 @@ from types import SimpleNamespace
 from unittest.mock import patch, MagicMock
 
 import pytest
+from persistence.conversation.messages import NewMessage
+from persistence.conversation.sessions import SessionLineageKind
+from persistence_assembly import open_persistence, open_persistence_reader, profile_scope
+from tests.fixtures.storage_holder import drift_probe_seam, holder_type, raw_holder
+from tests.fixtures.storage_read import session_row, transcript_rows
+from tests.fixtures.storage_seed import seed_messages, seed_session
+from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle  # noqa: F401  (autouse fixture)
 import hermes_yaml as yaml
 
 from hermes_cli.config import (
@@ -228,18 +235,40 @@ def mutation_owner(monkeypatch, _isolate_hermes_home):
     from gateway.session_authority import SessionAuthority
     from hermes_constants import get_hermes_home
     from hermes_cli.web_server import app
-    from persistence_assembly import open_persistence, profile_scope
     from tests.fakes.runtime_owner import begin_runtime_epoch
 
     home = get_hermes_home()
-    store = open_persistence(profile_scope(home=home))
+    persistence = storage_handle(home)
     authority = SessionAuthority(SimpleNamespace(_draining=False), profile_id=str(home),
-        instance_id='test-owner', persistence=store, epoch=begin_runtime_epoch(store, instance_id='test-owner'))
+        instance_id='test-owner', epoch=begin_runtime_epoch(persistence, instance_id='test-owner'), persistence=persistence)
     monkeypatch.setattr(app.state, 'session_authority', authority, raising=False)
-    try:
-        yield authority
-    finally:
-        store.close()
+    yield authority
+
+
+def _seeded_store(home):
+    with open_persistence(profile_scope(home=home)) as seed:
+        seed_session(seed, "kept", "cli")
+    return home / "state.db"
+
+
+def _writable_opens(monkeypatch) -> list:
+    """Every writable acquisition a browse could escalate to: a writable admin handle or the shared writer."""
+    import persistence_assembly
+
+    opens, real_admin, real_writer = [], persistence_assembly.open_store_admin, persistence_assembly.open_persistence
+
+    def admin(target, *, read_only=True, **kwargs):
+        if not read_only:
+            opens.append(("admin", target))
+        return real_admin(target, read_only=read_only, **kwargs)
+
+    def writer(*args, **kwargs):
+        opens.append(("writer", args))
+        return real_writer(*args, **kwargs)
+
+    monkeypatch.setattr(persistence_assembly, "open_store_admin", admin)
+    monkeypatch.setattr(persistence_assembly, "open_persistence", writer)
+    return opens
 
 
 class TestWebServerEndpoints:
@@ -247,17 +276,13 @@ class TestWebServerEndpoints:
 
     @pytest.fixture(autouse=True)
     def _setup_test_client(self, monkeypatch, _isolate_hermes_home):
-        """Create a TestClient and isolate the state DB under the test HERMES_HOME."""
+        """Create a TestClient; the state DB lives under the test HERMES_HOME."""
         try:
             from starlette.testclient import TestClient
         except ImportError:
             pytest.skip("fastapi/starlette not installed")
 
-        import hermes_state
-        from hermes_constants import get_hermes_home
         from hermes_cli.web_server import app, _SESSION_HEADER_NAME, _SESSION_TOKEN
-
-        monkeypatch.setattr(hermes_state, "DEFAULT_DB_PATH", get_hermes_home() / "state.db")
 
         self.client = TestClient(app)
         self.client.headers[_SESSION_HEADER_NAME] = _SESSION_TOKEN
@@ -268,9 +293,6 @@ class TestWebServerEndpoints:
         import sqlite3
 
         from hermes_constants import get_hermes_home
-        from persistence_assembly import open_persistence, profile_scope
-        from tests.fixtures.storage_holder import raw_holder
-        from tests.fixtures.storage_seed import seed_messages, seed_session
 
         _web_server_sessions._last_auto_archive_check.clear()
         db_path = get_hermes_home() / "state.db"
@@ -329,7 +351,6 @@ class TestWebServerEndpoints:
         from persistence.sqlite._backend import translated
 
         def boom(*_args, **_kwargs):
-            # The store raises its SQLite failures as the contract's error family.
             with translated():
                 raise sqlite3.OperationalError("disk I/O error")
 
@@ -339,9 +360,11 @@ class TestWebServerEndpoints:
     def test_get_sessions_non_transient_operational_error_is_500(self, monkeypatch):
         import sqlite3
 
+        from persistence.sqlite._backend import translated
 
         def boom(*_args, **_kwargs):
-            raise sqlite3.OperationalError("no such table: sessions")
+            with translated():
+                raise sqlite3.OperationalError("no such table: sessions")
 
         monkeypatch.setattr(_web_server_sessions, "_open_session_db_for_profile", boom)
         assert self.client.get("/api/sessions?limit=1&offset=0").status_code == 500
@@ -351,10 +374,6 @@ class TestWebServerEndpoints:
         from hermes_cli import web_server
         from hermes_cli.config import load_config, save_config
         from hermes_constants import get_hermes_home
-        from persistence_assembly import open_persistence, open_persistence_reader, profile_scope
-        from tests.fixtures.storage_holder import raw_holder
-        from tests.fixtures.storage_read import session_row
-        from tests.fixtures.storage_seed import seed_session
 
         db_path = get_hermes_home() / "state.db"
         seed = open_persistence(profile_scope(home=db_path.parent))
@@ -407,25 +426,22 @@ class TestWebServerEndpoints:
     def test_startup_eager_reconcile_is_read_only_on_a_healthy_store(self, monkeypatch):
         """A current-schema store gets NO writable open from the dashboard (#107688).
 
-        The gateway owns the writer; a second writable SessionDB from the
+        The gateway owns the writer; a second writable store from the
         dashboard (close-time checkpoint, possible FTS rebuild) is the
         two-writer corruption vector. Only the stale-schema heal may write.
         """
-        import hermes_state
-        from hermes_constants import get_hermes_home
-        from hermes_state import SessionDB
+        open_persistence(profile_scope(), eager=True).close()
 
-        SessionDB(db_path=get_hermes_home() / "state.db").close()
-
-        writable_opens = []
-        real_init = SessionDB.__init__
+        holder_cls = holder_type()
+        writable_opens = _writable_opens(monkeypatch)
+        real_init = holder_cls.__init__
 
         def spy(self, *args, **kwargs):
             if not kwargs.get("read_only"):
                 writable_opens.append(kwargs)
             return real_init(self, *args, **kwargs)
 
-        monkeypatch.setattr(hermes_state.SessionDB, "__init__", spy)
+        monkeypatch.setattr(holder_cls, "__init__", spy)
         _web_server_lifecycle._eager_reconcile_own_session_db()
 
         assert writable_opens == []
@@ -434,27 +450,25 @@ class TestWebServerEndpoints:
         """A store the eager reconcile cannot open must not break startup."""
         import sqlite3 as sqlite3_module
 
-        import hermes_state
-
+        open_persistence(profile_scope(), eager=True).close()
+        hits = []
 
         def boom(*args, **kwargs):
+            hits.append(1)
             raise sqlite3_module.OperationalError("database is locked")
 
-        monkeypatch.setattr(hermes_state, "SessionDB", boom)
+        monkeypatch.setattr(*drift_probe_seam(), boom)
         # Must swallow — reads report unavailable until owner recovery.
         _web_server_lifecycle._eager_reconcile_own_session_db()
+        assert hits == [1]
 
     def test_failed_schema_probes_never_escalate_reads(self, monkeypatch):
         from fastapi import HTTPException
         from hermes_constants import get_hermes_home
-        from persistence_assembly import open_persistence, profile_scope
-        from tests.fixtures.storage_holder import drift_probe_seam
-        from tests.fixtures.storage_seed import seed_session
 
         db_path = get_hermes_home() / "state.db"
-        seed = open_persistence(profile_scope(home=db_path.parent))
-        seed_session(seed, "unfixable", "cli")
-        seed.close()
+        with open_persistence(profile_scope(home=db_path.parent)) as seed:
+            seed_session(seed, "unfixable", "cli")
         monkeypatch.setattr(*drift_probe_seam(), lambda _conn, _home: "no such column: not_a_real_column")
         before = db_path.read_bytes()
         for _ in range(2):
@@ -469,54 +483,30 @@ class TestWebServerEndpoints:
         """Unscoped SQLITE_CORRUPT must not escalate a dashboard read to writes."""
         import sqlite3
 
-        import persistence_assembly
-        from persistence.sqlite._backend import translated
-
-        db_path = tmp_path / "state.db"
-        db_path.write_bytes(b"not-empty")
-        opens = []
-
-        def corrupt_open(*_args, **_kwargs):
-            opens.append(True)
-            with translated():
-                raise sqlite3.DatabaseError("database disk image is malformed")
-
-        def writable_open(*_args, **_kwargs):
-            opens.append(False)
-            raise AssertionError("a dashboard read must not open the store writable")
-
-        monkeypatch.setattr(persistence_assembly, "open_persistence_reader", corrupt_open)
-        monkeypatch.setattr(persistence_assembly, "open_persistence", writable_open)
-        monkeypatch.setattr(persistence_assembly, "open_store_admin", writable_open)
-
         from fastapi import HTTPException
+
+        def corrupt_probe(_conn, _home):
+            raise sqlite3.DatabaseError("database disk image is malformed")
+
+        db_path = _seeded_store(tmp_path)
+        monkeypatch.setattr(*drift_probe_seam(), corrupt_probe)
+        writable = _writable_opens(monkeypatch)
         with pytest.raises(HTTPException, match="corrupt"):
             _web_server_sessions._open_session_db_at_path(db_path, read_only=True)
-
-        assert opens == [True]
+        assert writable == []
 
     def test_decode_error_never_triggers_writable_heal(self, tmp_path, monkeypatch):
-        import persistence_assembly
         from fastapi import HTTPException
 
-        db_path = tmp_path / "state.db"
-        db_path.write_bytes(b"not-empty")
-        opens = []
-
-        def corrupt_open(*_args, **_kwargs):
-            opens.append(True)
+        def undecodable_probe(_conn, _home):
             raise UnicodeDecodeError("utf-8", b"\x81", 0, 1, "invalid start byte")
 
-        def writable_open(*_args, **_kwargs):
-            opens.append(False)
-            raise AssertionError("a dashboard read must not open the store writable")
-
-        monkeypatch.setattr(persistence_assembly, "open_persistence_reader", corrupt_open)
-        monkeypatch.setattr(persistence_assembly, "open_persistence", writable_open)
-        monkeypatch.setattr(persistence_assembly, "open_store_admin", writable_open)
+        db_path = _seeded_store(tmp_path)
+        monkeypatch.setattr(*drift_probe_seam(), undecodable_probe)
+        writable = _writable_opens(monkeypatch)
         with pytest.raises(HTTPException, match="corrupt"):
             _web_server_sessions._open_session_db_at_path(db_path, read_only=True)
-        assert opens == [True]
+        assert writable == []
 
     def test_get_sessions_zero_byte_store_is_not_quarantined(self):
         from hermes_constants import get_hermes_home
@@ -900,8 +890,6 @@ CONFIG_SCHEMA = ProviderConfigSchema(
 
 
     def test_import_sessions_endpoint_imports_exported_json(self, mutation_owner):
-        from tests.fixtures.storage_read import session_row, transcript_rows
-
         payload = {
             "id": "imported-web-session",
             "source": "cli",
@@ -921,14 +909,17 @@ CONFIG_SCHEMA = ProviderConfigSchema(
         assert data["imported"] == 1
         assert data["skipped"] == 0
 
-        store = mutation_owner.persistence
-        session = session_row(store, "imported-web-session")
-        assert session["title"] == "Imported from dashboard"
-        assert session["message_count"] == 2
-        assert [m["content"] for m in transcript_rows(store, "imported-web-session")] == [
-            "hello",
-            "hi",
-        ]
+        db = open_persistence(profile_scope())
+        try:
+            session = session_row(db, "imported-web-session")
+            assert session["title"] == "Imported from dashboard"
+            assert session["message_count"] == 2
+            assert [m["content"] for m in transcript_rows(db, "imported-web-session")] == [
+                "hello",
+                "hi",
+            ]
+        finally:
+            db.close()
 
         duplicate = self.client.post("/api/sessions/import", json={"sessions": [payload], "request_id": "import-second", "expected_revision": data["revision"]})
         assert duplicate.status_code == 200
@@ -947,12 +938,7 @@ CONFIG_SCHEMA = ProviderConfigSchema(
         """Regression for the #39140 CTE salvage: a corrupted parent chain
         that loops (a -> b -> a) must terminate (UNION dedup) instead of
         recursing forever like UNION ALL would."""
-        from hermes_constants import get_hermes_home
-        from persistence_assembly import open_persistence, profile_scope
-        from tests.fixtures.storage_holder import raw_holder
-        from tests.fixtures.storage_seed import seed_session
-
-        db = open_persistence(profile_scope(home=get_hermes_home()))
+        db = open_persistence(profile_scope())
         try:
             seed_session(db, "cyc-a", "cli")
             seed_session(db, "cyc-b", "cli", parent_session_id="cyc-a")
@@ -971,23 +957,18 @@ CONFIG_SCHEMA = ProviderConfigSchema(
         subagent run (``_delegate_from``) or a /branch fork (``_branched_from``) is its own conversation and
         never listed as a continuation, so following it parks the user's chat in a hidden row; only
         compression continuations are followed."""
-        from hermes_constants import get_hermes_home
-        from persistence_assembly import open_persistence, profile_scope
-        from tests.fixtures.storage_holder import raw_holder
-        from tests.fixtures.storage_seed import seed_session
-
-        db = open_persistence(profile_scope(home=get_hermes_home()))
+        db = open_persistence(profile_scope())
         try:
             seed_session(db, "primary", "tui")
             seed_session(db, "primary-sub", "tui", parent_session_id="primary",
-                         model_config={"_delegate_from": "primary"})
+                         lineage_kind=SessionLineageKind.DELEGATE)
             seed_session(db, "primary-fork", "tui", parent_session_id="primary",
-                         model_config={"_branched_from": "primary"})
+                         lineage_kind=SessionLineageKind.BRANCH)
             db.sessions.end("primary", "ws_orphan_reap")
             assert self.client.get("/api/sessions/primary/latest-descendant").json()["session_id"] == "primary"
 
-            raw_holder(db)._execute_write(
-                lambda conn: conn.execute("UPDATE sessions SET end_reason='compression' WHERE id='primary'"))
+            raw_holder(db)._execute_write(lambda conn: conn.execute(
+                "UPDATE sessions SET end_reason='compression' WHERE id='primary'"))
             seed_session(db, "primary-cont", "tui", parent_session_id="primary")
         finally:
             db.close()
@@ -2120,13 +2101,11 @@ CONFIG_SCHEMA = ProviderConfigSchema(
 
 
     def test_get_sessions_positive_limit_still_works(self):
-        from hermes_state import SessionDB
-
-        db = SessionDB()
+        db = open_persistence(profile_scope())
         try:
             for i in range(5):
-                db.create_session(session_id=f"pos-limit-{i}", source="cli")
-                db.append_message(session_id=f"pos-limit-{i}", role="user", content="hi")
+                seed_session(db, f"pos-limit-{i}", "cli")
+                seed_messages(db, f"pos-limit-{i}", {"role": "user", "content": "hi"})
         finally:
             db.close()
 
@@ -2144,13 +2123,11 @@ CONFIG_SCHEMA = ProviderConfigSchema(
 
 
     def test_profiles_sessions_positive_limit_still_works(self):
-        from hermes_state import SessionDB
-
-        db = SessionDB()
+        db = open_persistence(profile_scope())
         try:
             for i in range(5):
-                db.create_session(session_id=f"pos-plimit-{i}", source="cli")
-                db.append_message(session_id=f"pos-plimit-{i}", role="user", content="hi")
+                seed_session(db, f"pos-plimit-{i}", "cli")
+                seed_messages(db, f"pos-plimit-{i}", {"role": "user", "content": "hi"})
         finally:
             db.close()
 
@@ -2163,11 +2140,7 @@ CONFIG_SCHEMA = ProviderConfigSchema(
     def test_profiles_sessions_pages_past_500_rows(self):
         """The aggregate route must not strand rows after its old 500-row
         per-profile source cap (issue #88438)."""
-        from hermes_constants import get_hermes_home
-        from persistence_assembly import open_persistence, profile_scope
-        from tests.fixtures.storage_seed import seed_messages, seed_session
-
-        db = open_persistence(profile_scope(home=get_hermes_home()))
+        db = open_persistence(profile_scope())
         try:
             for i in range(501):
                 sid = f"archived-page-{i:03d}"
@@ -2189,15 +2162,11 @@ CONFIG_SCHEMA = ProviderConfigSchema(
     def test_get_session_messages_rejects_negative_limit(self):
         """limit=-1 previously bypassed the documented 500-row clamp because
         min(-1, 500) == -1, which SQLite treats as 'no limit'."""
-        from hermes_state import SessionDB
-
-        db = SessionDB()
+        db = open_persistence(profile_scope())
         try:
-            db.create_session(session_id="neg-limit-messages", source="cli")
+            seed_session(db, "neg-limit-messages", "cli")
             for i in range(60):
-                db.append_message(
-                    session_id="neg-limit-messages", role="user", content=f"msg {i}"
-                )
+                seed_messages(db, "neg-limit-messages", {"role": "user", "content": f"msg {i}"})
         finally:
             db.close()
 
@@ -2209,13 +2178,11 @@ CONFIG_SCHEMA = ProviderConfigSchema(
         """A limit above the documented 500-row cap is silently clamped
         (existing ``min(limit, 500)`` behaviour), not rejected — the request
         still succeeds."""
-        from hermes_state import SessionDB
-
-        db = SessionDB()
+        db = open_persistence(profile_scope())
         try:
-            db.create_session(session_id="many-messages", source="cli")
+            seed_session(db, "many-messages", "cli")
             for i in range(60):
-                db.append_message(session_id="many-messages", role="user", content=f"msg {i}")
+                seed_messages(db, "many-messages", {"role": "user", "content": f"msg {i}"})
         finally:
             db.close()
 
@@ -2229,12 +2196,7 @@ CONFIG_SCHEMA = ProviderConfigSchema(
         Guards the #80680 contract — display reads opt into compacted history
         explicitly; the dashboard default view stays as it was.
         """
-        from hermes_constants import get_hermes_home
-        from persistence_assembly import open_persistence, profile_scope
-        from persistence.conversation.messages import NewMessage
-        from tests.fixtures.storage_seed import seed_session
-
-        db = open_persistence(profile_scope(home=get_hermes_home()))
+        db = open_persistence(profile_scope())
         try:
             seed_session(db, "compacted-default", "cli")
             db.messages.append_batch(
@@ -2264,12 +2226,7 @@ CONFIG_SCHEMA = ProviderConfigSchema(
         """include_compacted=true returns the full display history: archived
         (active=0, compacted=1) rows plus live rows, in insertion order.
         """
-        from hermes_constants import get_hermes_home
-        from persistence_assembly import open_persistence, profile_scope
-        from persistence.conversation.messages import NewMessage
-        from tests.fixtures.storage_seed import seed_session
-
-        db = open_persistence(profile_scope(home=get_hermes_home()))
+        db = open_persistence(profile_scope())
         try:
             seed_session(db, "compacted-visible", "cli")
             db.messages.append_batch(
@@ -2305,11 +2262,6 @@ CONFIG_SCHEMA = ProviderConfigSchema(
             _MERGED_SUMMARY_DELIMITER,
             _SUMMARY_END_MARKER,
         )
-        from hermes_constants import get_hermes_home
-        from persistence_assembly import open_persistence, profile_scope
-        from persistence.conversation.messages import NewMessage
-        from tests.fixtures.storage_read import transcript_rows
-        from tests.fixtures.storage_seed import seed_messages, seed_session
 
         handoff = (
             f"{SUMMARY_PREFIX}\n{HISTORICAL_TASK_HEADING}\nold task\n\n"
@@ -2321,20 +2273,17 @@ CONFIG_SCHEMA = ProviderConfigSchema(
             "real completed answer\n\n"
             f"{_MERGED_SUMMARY_DELIMITER}\n\n{handoff}"
         )
-        db = open_persistence(profile_scope(home=get_hermes_home()))
+        db = open_persistence(profile_scope())
         try:
             seed_session(db, "compacted-carrier-display", "desktop")
-            seed_messages(db, "compacted-carrier-display",
-                          {"role": "user", "content": "REAL ASK", "timestamp": 123.0})
+            seed_messages(db, "compacted-carrier-display", {"role": "user", "content": "REAL ASK", "timestamp": 123.0})
             db.messages.compact(
                 "compacted-carrier-display",
                 [NewMessage.from_live({"role": "user", "content": carrier, "timestamp": 123.0})],
             )
-            seed_messages(
-                db, "compacted-carrier-display",
-                {"role": "user", "content": handoff, "timestamp": 124.0},
-                {"role": "assistant", "content": assistant_carrier, "timestamp": 125.0},
-            )
+            seed_messages(db, "compacted-carrier-display",
+                          {"role": "user", "content": handoff, "timestamp": 124.0},
+                          {"role": "assistant", "content": assistant_carrier, "timestamp": 125.0})
             active_id = transcript_rows(db, "compacted-carrier-display")[0]["id"]
         finally:
             db.close()
@@ -2360,12 +2309,7 @@ CONFIG_SCHEMA = ProviderConfigSchema(
         order=latest + include_compacted=true) pages back from the newest
         message and returns the window in chronological order.
         """
-        from hermes_constants import get_hermes_home
-        from persistence_assembly import open_persistence, profile_scope
-        from persistence.conversation.messages import NewMessage
-        from tests.fixtures.storage_seed import seed_session
-
-        db = open_persistence(profile_scope(home=get_hermes_home()))
+        db = open_persistence(profile_scope())
         try:
             seed_session(db, "compacted-latest", "cli")
             db.messages.append_batch(
@@ -2399,12 +2343,7 @@ CONFIG_SCHEMA = ProviderConfigSchema(
 
     def test_get_session_messages_omitted_limit_defaults_to_500(self):
         """The dashboard must never load an entire unbounded transcript."""
-        from hermes_constants import get_hermes_home
-        from persistence_assembly import open_persistence, profile_scope
-        from persistence.conversation.messages import NewMessage
-        from tests.fixtures.storage_seed import seed_session
-
-        db = open_persistence(profile_scope(home=get_hermes_home()))
+        db = open_persistence(profile_scope())
         try:
             seed_session(db, "default-limit-messages", "cli")
             db.messages.append_batch(
@@ -2450,13 +2389,7 @@ CONFIG_SCHEMA = ProviderConfigSchema(
         ]
 
     def test_export_session_streams_bounded_message_pages(self, monkeypatch):
-        from hermes_constants import get_hermes_home
-        from persistence_assembly import open_persistence, profile_scope
-        from persistence.conversation.messages import NewMessage, TranscriptView
-        from persistence.sqlite.conversation.messages import SQLiteMessageRepository
-        from tests.fixtures.storage_seed import seed_session
-
-        db = open_persistence(profile_scope(home=get_hermes_home()))
+        db = open_persistence(profile_scope())
         try:
             seed_session(db, "stream-export", "cli")
             db.messages.append_batch(
@@ -2468,13 +2401,12 @@ CONFIG_SCHEMA = ProviderConfigSchema(
             )
         finally:
             db.close()
+        from persistence.sqlite.conversation.messages import SQLiteMessageRepository
+        calls, original_read_transcript = [], SQLiteMessageRepository.read_transcript
 
-        calls = []
-        original_read_transcript = SQLiteMessageRepository.read_transcript
-
-        def tracked_read_transcript(self, session_id, request, *args, **kwargs):
-            calls.append((request.limit, request.after_id, request.view is TranscriptView.ALL))
-            return original_read_transcript(self, session_id, request, *args, **kwargs)
+        def tracked_read_transcript(self, session_id, request):
+            calls.append((request.limit, request.after_id, request.view.value == "all"))
+            return original_read_transcript(self, session_id, request)
 
         monkeypatch.setattr(SQLiteMessageRepository, "read_transcript", tracked_read_transcript)
         response = self.client.get("/api/sessions/stream-export/export")
@@ -2698,11 +2630,7 @@ class TestNewEndpoints:
         except ImportError:
             pytest.skip("fastapi/starlette not installed")
 
-        import hermes_state
-        from hermes_constants import get_hermes_home
         from hermes_cli.web_server import app, _SESSION_HEADER_NAME, _SESSION_TOKEN
-
-        monkeypatch.setattr(hermes_state, "DEFAULT_DB_PATH", get_hermes_home() / "state.db")
 
         self.client = TestClient(app)
         self.client.headers[_SESSION_HEADER_NAME] = _SESSION_TOKEN
@@ -3014,24 +2942,16 @@ class TestNewEndpoints:
 
 
     def test_analytics_usage_includes_skill_breakdown(self):
-        from hermes_constants import get_hermes_home
-        from persistence_assembly import open_persistence, profile_scope
-        from tests.fixtures.storage_seed import seed_messages, seed_session, seed_usage
+        from persistence.conversation.usage import TokenCounts, UsageDelta
 
-        db = open_persistence(profile_scope(home=get_hermes_home()))
+        db = open_persistence(profile_scope())
         try:
-            seed_session(
-                db,
+            seed_session(db, "skills-analytics-test", "cli", model="anthropic/claude-sonnet-4")
+            db.usage.queue_usage(
                 "skills-analytics-test",
-                "cli",
-                model="anthropic/claude-sonnet-4",
+                UsageDelta(tokens=TokenCounts(input_tokens=120, output_tokens=45)),
             )
-            seed_usage(
-                db,
-                "skills-analytics-test",
-                input_tokens=120,
-                output_tokens=45,
-            )
+            db.usage.flush_usage()
             seed_messages(db, "skills-analytics-test", {
                 "role": "assistant",
                 "content": "Loading and updating skills.",
@@ -3077,18 +2997,13 @@ class TestNewEndpoints:
         from datetime import datetime
         from zoneinfo import ZoneInfo
 
-        from hermes_constants import get_hermes_home
-        from persistence_assembly import open_persistence, profile_scope
-        from tests.fixtures.storage_holder import raw_holder
-        from tests.fixtures.storage_seed import seed_session
-
-        db = open_persistence(profile_scope(home=get_hermes_home()))
+        db = open_persistence(profile_scope())
         try:
             for i, local in enumerate(local_starts):
-                seed_session(db, f"day-bucket-{i}", "cli")
-                raw_holder(db)._execute_write(lambda conn, i=i, local=local: conn.execute(
-                    "UPDATE sessions SET started_at = ? WHERE id = ?",
-                    (local.replace(tzinfo=ZoneInfo(tz_name)).timestamp(), f"day-bucket-{i}")))
+                sid = seed_session(db, f"day-bucket-{i}", "cli")
+                started_at = local.replace(tzinfo=ZoneInfo(tz_name)).timestamp()
+                raw_holder(db)._execute_write(lambda conn: conn.execute(
+                    "UPDATE sessions SET started_at = ? WHERE id = ?", (started_at, sid)))
         finally:
             db.close()
         original_tz = os.environ.get("TZ")
@@ -3921,85 +3836,6 @@ class TestGatewayUpdatedAtContract:
 # ---------------------------------------------------------------------------
 
 
-class TestNormaliseThemeDefinition:
-    """Tests for _normalise_theme_definition() — parses YAML theme files."""
-
-
-    def test_rejects_non_dict(self):
-        from hermes_cli.web_server_dashboard import _normalise_theme_definition
-        assert _normalise_theme_definition("string") is None
-        assert _normalise_theme_definition(None) is None
-        assert _normalise_theme_definition([1, 2, 3]) is None
-
-    def test_loose_colors_shorthand(self):
-        """Bare hex strings under `colors` parse as {hex, alpha=1.0}."""
-        from hermes_cli.web_server_dashboard import _normalise_theme_definition
-        result = _normalise_theme_definition({
-            "name": "loose",
-            "colors": {"background": "#000000", "midground": "#ffffff"},
-        })
-        assert result is not None
-        assert result["palette"]["background"] == {"hex": "#000000", "alpha": 1.0}
-        assert result["palette"]["midground"] == {"hex": "#ffffff", "alpha": 1.0}
-        # foreground falls back to default (transparent white)
-        assert result["palette"]["foreground"]["hex"] == "#ffffff"
-        assert result["palette"]["foreground"]["alpha"] == 0.0
-
-
-class TestDiscoverUserThemes:
-    """Tests for _discover_user_themes() — scans ~/.hermes/dashboard-themes/."""
-
-    def test_returns_empty_when_dir_missing(self, tmp_path, monkeypatch):
-        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-        assert _web_server_dashboard._discover_user_themes() == []
-
-    def test_loads_and_normalises_yaml(self, tmp_path, monkeypatch):
-        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-        themes_dir = tmp_path / "dashboard-themes"
-        themes_dir.mkdir()
-        (themes_dir / "ocean.yaml").write_text(
-            "name: ocean\n"
-            "label: Ocean\n"
-            "palette:\n"
-            "  background:\n"
-            "    hex: \"#0a1628\"\n"
-            "    alpha: 1.0\n"
-            "layout:\n"
-            "  density: spacious\n"
-        )
-        results = _web_server_dashboard._discover_user_themes()
-        assert len(results) == 1
-        assert results[0]["name"] == "ocean"
-        assert results[0]["label"] == "Ocean"
-        assert results[0]["palette"]["background"]["hex"] == "#0a1628"
-        assert results[0]["layout"]["density"] == "spacious"
-        # defaults filled in
-        assert "fontSans" in results[0]["typography"]
-
-
-    def test_ignores_transient_profile_override(self, tmp_path, monkeypatch):
-        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-        themes_dir = tmp_path / "dashboard-themes"
-        themes_dir.mkdir()
-        (themes_dir / "mine.yaml").write_text("name: mine\n", encoding="utf-8")
-
-        other = tmp_path / "other-profile"
-        other.mkdir()
-
-        from hermes_constants import (
-            reset_hermes_home_override,
-            set_hermes_home_override,
-        )
-
-        token = set_hermes_home_override(str(other))
-        try:
-            results = _web_server_dashboard._discover_user_themes()
-        finally:
-            reset_hermes_home_override(token)
-
-        assert [r["name"] for r in results] == ["mine"]
-
-
 class TestThemeBootstrapCSS:
     """Tests for _render_active_theme_bootstrap_css() and its injection
     into index.html via _serve_index() — the critical-CSS shim that kills
@@ -4119,40 +3955,29 @@ class TestDeleteSessionEndpoint:
         except ImportError:
             pytest.skip("fastapi/starlette not installed")
 
-        import hermes_state
-        from hermes_constants import get_hermes_home
         from hermes_cli.web_server import app, _SESSION_HEADER_NAME, _SESSION_TOKEN
-
-        monkeypatch.setattr(
-            hermes_state, "DEFAULT_DB_PATH", get_hermes_home() / "state.db"
-        )
 
         self.auth_client = TestClient(app)
         self.auth_client.headers[_SESSION_HEADER_NAME] = _SESSION_TOKEN
 
     def _seed(self, ids):
-        from hermes_state import SessionDB
-
-        db = SessionDB()
+        db = open_persistence(profile_scope())
         try:
             for sid in ids:
-                db.create_session(session_id=sid, source="cli")
+                seed_session(db, sid, "cli")
         finally:
             db.close()
 
     def _exists(self, sid) -> bool:
-        from hermes_state import SessionDB
-
-        db = SessionDB()
+        db = open_persistence(profile_scope())
         try:
-            return db.get_session(sid) is not None
+            return session_row(db, sid) is not None
         finally:
             db.close()
 
 
     def test_delete_absent_session_is_idempotent(self, mutation_owner):
         from gateway.session_authority import LiveSession
-        from tests.fixtures.storage_read import session_row
         self._seed(['delete-retry'])
         mutation_owner.sessions['delete-retry'] = LiveSession(None, 'route')
         row = session_row(mutation_owner.persistence, 'delete-retry')
@@ -4167,7 +3992,6 @@ class TestDeleteSessionEndpoint:
 
     def _canonical_delete(self, owner, sid, **query):
         from gateway.session_authority import LiveSession
-        from tests.fixtures.storage_read import session_row
         owner.sessions[sid] = LiveSession(None, 'route')
         row = session_row(owner.persistence, sid)
         params = dict(request_id=f'scrub-{sid}', expected_revision=row['runtime_revision'],
@@ -4202,24 +4026,20 @@ class TestDeleteSessionEndpoint:
         assert (sessions_dir / "session_disk-scrub-neighbour.json").exists()
 
     def test_delete_named_profile_session_scrubs_profile_disk(self, monkeypatch):
-        from types import SimpleNamespace
         from gateway.session_authority import SessionAuthority
         from hermes_cli import profiles as profiles_mod
         from hermes_cli.web_server import app
-        from persistence_assembly import open_persistence, profile_scope
         from tests.fakes.runtime_owner import begin_runtime_epoch
-        from tests.fixtures.storage_read import session_row
-        from tests.fixtures.storage_seed import seed_session
 
         profile_home = profiles_mod.get_profile_dir("worker")
         profile_home.mkdir(parents=True)
         (profile_home / "config.yaml").touch()  # identity marker: bare dirs are not profiles
         sessions_dir = profile_home / "sessions"
         sessions_dir.mkdir(parents=True, exist_ok=True)
-        db = open_persistence(profile_scope(home=profile_home))
+        db = storage_handle(profile_home)
         # ?profile= is served by that home's own authority.
         owner = SessionAuthority(SimpleNamespace(_draining=False), profile_id=str(profile_home),
-            instance_id='worker-owner', persistence=db, epoch=begin_runtime_epoch(db, instance_id='worker-owner'))
+            instance_id='worker-owner', epoch=begin_runtime_epoch(db, instance_id='worker-owner'), persistence=db)
         monkeypatch.setattr(app.state, 'session_authority', owner, raising=False)
         try:
             seed_session(db, "profile-scrub", "cli")
@@ -4243,8 +4063,7 @@ class TestDeleteSessionEndpoint:
         sid = f"guarded-{guard}"
         self._seed([sid])
         if guard == "turn_lease":
-            assert mutation_owner.persistence.coordination.try_acquire_turn_lease(
-                session_id=sid, holder="foreign-turn")
+            assert mutation_owner.persistence.coordination.try_acquire_turn_lease(session_id=sid, holder="foreign-turn")
         else:
             assert mutation_owner.persistence.coordination.try_acquire_compression_lock(
                 session_id=sid, holder="foreign-compressor")
@@ -4267,7 +4086,7 @@ class TestBulkDeleteSessionsEndpoint:
     1. Route-ordering: ``/api/sessions/bulk-delete`` must shadow the
        templated ``/api/sessions/{session_id}`` route below it (see
        the block comment in ``hermes_cli/web_server.py``).
-    2. Behaviour parity with :meth:`SessionDB.delete_sessions` — real
+    2. Behaviour parity with ``SessionRepository.delete_many``: real
        deleted count, archive/active sessions deleted on explicit
        selection.
     3. The 500-ID payload cap is enforced.
@@ -4281,32 +4100,22 @@ class TestBulkDeleteSessionsEndpoint:
         except ImportError:
             pytest.skip("fastapi/starlette not installed")
 
-        import hermes_state
-        from hermes_constants import get_hermes_home
         from hermes_cli.web_server import app, _SESSION_HEADER_NAME, _SESSION_TOKEN
-
-        monkeypatch.setattr(
-            hermes_state, "DEFAULT_DB_PATH", get_hermes_home() / "state.db"
-        )
 
         self.client = TestClient(app)
         self.auth_client = TestClient(app)
         self.auth_client.headers[_SESSION_HEADER_NAME] = _SESSION_TOKEN
 
     def _seed(self, ids):
-        from hermes_state import SessionDB
-
-        db = SessionDB()
+        db = open_persistence(profile_scope())
         try:
             for sid in ids:
-                db.create_session(session_id=sid, source="cli")
+                seed_session(db, sid, "cli")
         finally:
             db.close()
 
 
     def test_deletes_listed_sessions_only(self):
-        from hermes_state import SessionDB
-
         self._seed(["a", "b", "c"])
         resp = self.auth_client.post(
             "/api/sessions/bulk-delete", json={"ids": ["a", "b"]}
@@ -4314,11 +4123,11 @@ class TestBulkDeleteSessionsEndpoint:
         assert resp.status_code == 200
         assert resp.json() == {"ok": True, "deleted": 2, "skipped_active": []}
 
-        db = SessionDB()
+        db = open_persistence(profile_scope())
         try:
-            assert db.get_session("a") is None
-            assert db.get_session("b") is None
-            assert db.get_session("c") is not None
+            assert session_row(db, "a") is None
+            assert session_row(db, "b") is None
+            assert session_row(db, "c") is not None
         finally:
             db.close()
 
@@ -4335,7 +4144,7 @@ class TestDeleteEmptySessionsEndpoint:
        above them. A regression here would route ``DELETE /api/sessions/
        empty`` to the single-session handler with ``session_id="empty"``
        (which 404s instead of bulk-deleting).
-    2. Behaviour parity with :meth:`SessionDB.delete_empty_sessions`:
+    2. Behaviour parity with ``SessionRepository.delete_empty``:
        active sessions and archived sessions are both preserved.
     3. Auth gating: both routes require the session token like every
        other ``/api/*`` endpoint (issue #19533 contract).
@@ -4348,15 +4157,7 @@ class TestDeleteEmptySessionsEndpoint:
         except ImportError:
             pytest.skip("fastapi/starlette not installed")
 
-        import hermes_state
-        from hermes_constants import get_hermes_home
         from hermes_cli.web_server import app, _SESSION_HEADER_NAME, _SESSION_TOKEN
-
-        # Pin the SessionDB to the isolated HERMES_HOME so each test
-        # starts with a clean state.db.
-        monkeypatch.setattr(
-            hermes_state, "DEFAULT_DB_PATH", get_hermes_home() / "state.db"
-        )
 
         self.client = TestClient(app)
         self.auth_client = TestClient(app)
@@ -4370,11 +4171,7 @@ class TestDeleteEmptySessionsEndpoint:
         * ``live``    — un-ended, empty → must survive (active)
         * ``archived``— ended, empty, archived → must survive
         """
-        from hermes_constants import get_hermes_home
-        from persistence_assembly import open_persistence, profile_scope
-        from tests.fixtures.storage_seed import seed_messages, seed_session
-
-        db = open_persistence(profile_scope(home=get_hermes_home()))
+        db = open_persistence(profile_scope())
         try:
             seed_session(db, "empty1", "cli", end_reason="done")
             seed_session(db, "empty2", "cli", end_reason="done")
@@ -4405,16 +4202,12 @@ class TestDeleteEmptySessionsEndpoint:
         """DELETE returns the deleted count and removes only the
         empty-ended-unarchived rows — same shape contract as the
         DB-level method's unit tests."""
-        from hermes_constants import get_hermes_home
-        from persistence_assembly import open_persistence, profile_scope
-        from tests.fixtures.storage_read import session_row
-
         self._seed()
         resp = self.auth_client.delete("/api/sessions/empty")
         assert resp.status_code == 200
         assert resp.json() == {"ok": True, "deleted": 2}
 
-        db = open_persistence(profile_scope(home=get_hermes_home()))
+        db = open_persistence(profile_scope())
         try:
             assert session_row(db, "empty1") is None
             assert session_row(db, "empty2") is None
@@ -4465,11 +4258,7 @@ class TestPluginAPIAuth:
         except ImportError:
             pytest.skip("fastapi/starlette not installed")
 
-        import hermes_state
-        from hermes_constants import get_hermes_home
         from hermes_cli.web_server import app, _SESSION_HEADER_NAME, _SESSION_TOKEN
-
-        monkeypatch.setattr(hermes_state, "DEFAULT_DB_PATH", get_hermes_home() / "state.db")
 
         self.client = TestClient(app)
         self.auth_client = TestClient(app)
@@ -5356,11 +5145,8 @@ class TestDashboardComponentHealth:
         except ImportError:
             pytest.skip("fastapi/starlette not installed")
 
-        import hermes_state
-        from hermes_constants import get_hermes_home
         import hermes_cli.web_server as ws
 
-        monkeypatch.setattr(hermes_state, "DEFAULT_DB_PATH", get_hermes_home() / "state.db")
         # Fresh state holder per test so counters don't leak across tests.
         monkeypatch.setattr(ws, "DASHBOARD_HEALTH", ws.DashboardHealth())
         self.ws = ws
@@ -5423,30 +5209,24 @@ class TestSessionPatchUnread:
         except ImportError:
             pytest.skip("fastapi/starlette not installed")
 
-        import hermes_state
-        from hermes_constants import get_hermes_home
         from hermes_cli.web_server import app, _SESSION_HEADER_NAME, _SESSION_TOKEN
-
-        monkeypatch.setattr(
-            hermes_state, "DEFAULT_DB_PATH", get_hermes_home() / "state.db"
-        )
 
         self.owner = mutation_owner
         self.client = TestClient(app)
         self.auth_client = TestClient(app)
         self.auth_client.headers[_SESSION_HEADER_NAME] = _SESSION_TOKEN
 
-        from tests.fixtures.storage_seed import seed_messages, seed_session
-
-        store = mutation_owner.persistence
-        seed_session(store, "s1", "cli")
-        seed_messages(store, "s1", {"role": "user", "content": "hi"})
-        store.sessions.set_read("s1")  # start read, like a conversation you opened
+        db = open_persistence(profile_scope())
+        try:
+            seed_session(db, "s1", "cli")
+            seed_messages(db, "s1", {"role": "user", "content": "hi"})
+            db.sessions.set_read("s1")  # start read, like a conversation you opened
+        finally:
+            db.close()
 
     def _patch(self, payload):
         from uuid import uuid4
         from gateway.session_authority import LiveSession
-        from tests.fixtures.storage_read import session_row
         self.owner.sessions.setdefault('s1', LiveSession(None, 'route'))
         row = session_row(self.owner.persistence, 's1')
         return self.auth_client.patch('/api/sessions/s1', json={

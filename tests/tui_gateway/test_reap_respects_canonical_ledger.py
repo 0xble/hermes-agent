@@ -42,7 +42,7 @@ def _session(tmp_path, monkeypatch, source, session_id):
 def test_reap_leaves_row_open_while_the_ledger_holds_its_turn(tmp_path, monkeypatch, source, claimed):
     sid = f'{source}-live'
     home, db, session, agent = _session(tmp_path, monkeypatch, source, sid)
-    epoch = db.runtime.begin_epoch(instance_id='gateway')
+    epoch = begin_runtime_epoch(db, instance_id='gateway')
     db.admissions.admit(epoch=epoch, principal_id='owner', session_id=sid, request_id='r1',
                         payload={'text': 'long turn'})
     if claimed:
@@ -61,7 +61,7 @@ def test_reap_leaves_row_open_while_the_ledger_holds_its_turn(tmp_path, monkeypa
 
 def test_reap_still_ends_an_idle_row(tmp_path, monkeypatch):
     home, db, session, _agent = _session(tmp_path, monkeypatch, 'tui', 'tui-idle')
-    epoch = db.runtime.begin_epoch(instance_id='gateway')
+    epoch = begin_runtime_epoch(db, instance_id='gateway')
     seed_session(db, 'other', 'tui')
     db.admissions.admit(epoch=epoch, principal_id='owner', session_id='other', request_id='r1',
                         payload={'text': 'another session'})

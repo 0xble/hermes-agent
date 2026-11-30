@@ -651,14 +651,14 @@ def _definition_fingerprint(kind: str, raw: Optional[str]) -> str:
 
 def _read_rows(read, *, cursor=None):
     """``read(conn)`` on the caller's control-transaction cursor when it holds one, so the read sees the
-    snapshot that transaction commits against; otherwise in one state-meta transaction of its own, which
-    gives the read a single consistent snapshot (``read`` runs again on a retry, so it only reads)."""
+    snapshot that transaction commits against; otherwise on one read snapshot of its own, which takes no
+    write lock (``read`` runs again on a retried read error, so it only reads)."""
     if cursor is not None:
         return read(cursor)
     db = _db()
     if db is None:
         raise LookupError("session store unavailable")
-    return db.state_meta.transaction(read)
+    return db.state_meta.read(read)
 
 
 def _wake_session_matches(stamped_sid: str, session_id: str, *, cursor=None) -> bool:

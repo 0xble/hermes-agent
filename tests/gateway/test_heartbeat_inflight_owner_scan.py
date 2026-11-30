@@ -29,7 +29,7 @@ async def test_inflight_heartbeat_on_the_logical_owner_blocks_another(tmp_path, 
         'root', CompressionChild(session_id='tip', source='telegram', model='offline', model_config={},
                                  system_prompt='offline'),
         [NewMessage.from_live({'role': 'user', 'content': 'retained'})], require_compression_lease=False)
-    epoch = store.runtime.begin_epoch(instance_id='test')
+    epoch = begin_runtime_epoch(store, instance_id='test')
     store.admissions.admit(epoch=epoch, principal_id='automation:route', session_id='root',
                            request_id='hb-1', payload={'text': 'check', **envelope})
     save_heartbeat('tip', HeartbeatState(prompt='check', interval_seconds=60, created_at=1))

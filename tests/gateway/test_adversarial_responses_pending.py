@@ -81,7 +81,7 @@ async def test_unknown_retry_recovers_admission_after_pointer_commit_loss(api, o
             task = owner.sessions[row['target_session_id']].task
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
-            owner.epoch = owner.persistence.runtime.begin_epoch(instance_id='restarted')
+            owner.epoch = begin_runtime_epoch(owner.persistence, instance_id='restarted')
             owner.persistence.admissions.recover(epoch=owner.epoch)
             owner._pause(SessionRef(owner.profile_id, row['target_session_id']), 'unknown_execution')
             assert (await first).status == 409

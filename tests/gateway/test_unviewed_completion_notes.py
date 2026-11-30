@@ -162,7 +162,7 @@ async def _restart(tmp_path, monkeypatch, old):
     """A real owner restart over the same state.db: new runner, new epoch, local sessions recovered."""
     from gateway.config import GatewayConfig
     from gateway.run import GatewayRunner
-    from gateway.session_authority import initialize_session_authority
+    from tests.fakes.runtime_owner import initialize_session_authority
     from persistence_assembly import open_persistence, profile_scope
     home = old.persistence.scope.profile_dir
     close_stores_under(home)

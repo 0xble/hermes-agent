@@ -7,6 +7,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from persistence.sqlite.conversation._store import display_fold, messages as message_store
 from persistence.sqlite.conversation._store.messages import (
     append_message,
     append_messages_batch,
@@ -34,20 +35,20 @@ def test_compaction_reports_phase_times_and_existing_row_amplification(tmp_path,
         # This row belongs to BOTH cursors, so enumeration counts must not be mistaken for unique rows.
         db._write_sql("UPDATE messages SET display_order = NULL WHERE id = ?", (historical_ids[1],))
         visible_rows = []
-        original_index = db._visible_display_index
+        original_index = display_fold._visible_display_index
 
-        def observe_index(conn, session_id):
+        def observe_index(holder, conn, session_id):
             visible_rows.extend(conn.execute(
                 "SELECT id, display_identity, display_order FROM messages "
                 "WHERE session_id = ? AND (active = 1 OR compacted = 1) ORDER BY id", (session_id,)))
-            indexed = original_index(conn, session_id)
+            indexed = original_index(holder, conn, session_id)
             assert indexed == [tuple(row) for row in visible_rows]
             return indexed
 
-        monkeypatch.setattr(db, "_visible_display_index", observe_index)
+        monkeypatch.setattr(display_fold, "_visible_display_index", observe_index)
         # Keep the full-index fallback diagnostics covered. Eligible incremental
         # enumeration and its fixed work bound are exercised by the closure suite.
-        monkeypatch.setattr(db, "_begin_display_fold", lambda conn, plan: plan)
+        monkeypatch.setattr(message_store, "_begin_display_fold", lambda holder, conn, plan: plan)
         for i in range(12):
             append_message(db, "topic", "user" if i % 2 == 0 else "assistant", f"amplification original {i}")
         history = get_messages_as_conversation(db, "topic", include_row_ids=True)

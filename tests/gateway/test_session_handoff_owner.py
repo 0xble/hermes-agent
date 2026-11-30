@@ -6,6 +6,7 @@ import asyncio
 import pytest
 
 from tests.gateway.test_owner_loop_writes_class import _local, _owner
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 
 def _telegram_home(tmp_path, monkeypatch, home_channel=True):
@@ -119,7 +120,7 @@ async def test_handoff_waits_for_durable_work_the_owner_has_no_task_for(tmp_path
     store.admissions.admit(epoch=authority.epoch, principal_id=owner.actor.subject,
                            session_id=ref.session_id, request_id='lost', payload={'text': 'pending work'})
     store.admissions.claim(epoch=authority.epoch, session_id=ref.session_id)
-    authority.epoch = store.runtime.begin_epoch(instance_id='restarted')
+    authority.epoch = begin_runtime_epoch(store, instance_id='restarted')
     store.admissions.recover(epoch=authority.epoch)
     with pytest.raises(RuntimeError, match='/discard'):
         await _handoff(authority.runner, authority, ref.session_id, _source())

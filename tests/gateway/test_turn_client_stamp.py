@@ -33,7 +33,8 @@ def _peer():
 async def _authority(home, monkeypatch, answer):
     from gateway.config import GatewayConfig, Platform
     from gateway.session import SessionSource, SessionStore
-    from gateway.session_authority import LiveSession, initialize_session_authority
+    from gateway.session_authority import LiveSession
+    from tests.fakes.runtime_owner import initialize_session_authority
 
     home.mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv('HERMES_HOME', str(home))

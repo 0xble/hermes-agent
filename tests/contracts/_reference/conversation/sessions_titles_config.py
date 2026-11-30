@@ -389,6 +389,16 @@ class SessionTitlesConfigMixin:
         if row is not None:
             row["system_prompt"] = system_prompt
 
+    def clear_system_prompt_if_unchanged(self, session_id: SessionId, *, expected_prompt: str,
+                                         expected_tool_names: Optional[str]) -> bool:
+        scope = self._backend.scope
+        with self._flags_lock:
+            row = self._table(scope).get(session_id)
+            if row is None or (row["system_prompt"], row["tool_pin"]) != (expected_prompt, expected_tool_names):
+                return False
+            row["system_prompt"] = None
+            return True
+
     # ── prompt refresh epochs ─────────────────────────────────────────────
     # ``None`` keys the profile-wide epoch, a session id that session's own.
 

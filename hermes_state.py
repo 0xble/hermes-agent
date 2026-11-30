@@ -60,12 +60,12 @@ def _secure_state_db_files(db_path, *, create_main=False):
             pass
 
 
-def has_invalid_sqlite_header_preopen(path, *, probe_bytes=100, force=False):
+def _has_invalid_sqlite_header_preopen(path, *, probe_bytes=100, force=False):
     from persistence.sqlite._state.dbfile import has_invalid_sqlite_header_preopen as invalid
     return invalid(path, probe_bytes=probe_bytes, force=force)
 
 
-def quarantine_cross_process_lock(path, timeout=5.0):
+def _quarantine_cross_process_lock(path, timeout=5.0):
     from persistence.sqlite._state.dbfile import quarantine_cross_process_lock as quarantine
     return quarantine(path, timeout=timeout)
 

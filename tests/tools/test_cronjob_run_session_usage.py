@@ -10,6 +10,7 @@ from persistence.conversation.sessions import NewSession
 from persistence.conversation.usage import UsageDelta
 from persistence_assembly import open_persistence, profile_scope
 from tools.cronjob_tools import _run_session_usage
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 
 def _calls(store, session_id, count):
@@ -29,7 +30,7 @@ def fired(home):
     """Job ``job-1`` fired twice: execution ``exec-1`` ran ``run-1`` and compressed into ``run-2``; ``exec-2`` ran ``other``."""
     store = open_persistence(profile_scope(home=home), eager=True)
     try:
-        epoch = store.runtime.begin_epoch(instance_id="test")
+        epoch = begin_runtime_epoch(store, instance_id="test")
         store.sessions.create(NewSession(session_id="run-1", source="cron", model="model-a"))
         store.sessions.create(NewSession(session_id="other", source="cron", model="model-other"))
         for session_id, execution in (("run-1", "exec-1"), ("other", "exec-2")):

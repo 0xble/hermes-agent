@@ -16,6 +16,7 @@ from persistence.conversation.messages import NewMessage
 from persistence.conversation.sessions import CANONICAL_BOT_CHAT_TITLE, SessionQuery, SessionWindow, TitleSource
 from persistence_assembly import open_persistence, profile_scope
 from tests.fixtures.storage_seed import seed_messages, seed_session
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 
 @pytest.fixture
@@ -32,7 +33,7 @@ def _compressed(db: Any, root_title: str | None = None) -> int:
         "chat", CompressionChild(session_id="chat-2", source="desktop"),
         [NewMessage.from_live({"role": "user", "content": "hi"})], require_compression_lease=False)
     db.sessions.set_auto_title("chat-2", "Plugin para sessoes", source=TitleSource.LLM)
-    return db.runtime.begin_epoch(instance_id="owner")
+    return begin_runtime_epoch(db, instance_id="owner")
 
 
 def mutate(db: Any, epoch: int, sid: str, title: str, request_id: str, expected_revision: int) -> dict:

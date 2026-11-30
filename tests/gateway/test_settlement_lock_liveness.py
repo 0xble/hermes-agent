@@ -12,6 +12,7 @@ from gateway.session_contract import SessionActor, Submission
 from tests.gateway.fixtures.storage_handles import close_storage_handles
 from tests.gateway.test_session_authority_cancel_settlement import ACTOR, REF, _authority, _submit
 from tests.waiting import async_wait_until
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 # The competing writer holds the lock until the test has watched the loop run (``go``); this is
 # only the ceiling after which a stalled loop gets it back and the test fails instead of hanging.
@@ -172,7 +173,7 @@ async def test_submit_claim_and_discard_behind_a_held_writer_leave_the_loop_free
                                                'execution_generation': row['generation'],
                                                'admission_id': row['admission_id']}
         # The owner restarts mid-turn; the operator discards the now-unknown turn.
-        authority.epoch = authority.persistence.runtime.begin_epoch(instance_id='restart')
+        authority.epoch = begin_runtime_epoch(authority.persistence, instance_id='restart')
         authority.persistence.admissions.recover(epoch=authority.epoch)
         live.event_stream.execution = {}
         resolved = await _loop_stays_free(

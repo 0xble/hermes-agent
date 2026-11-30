@@ -6,6 +6,7 @@ The fixture keeps the SQLite store under another file name in the profile folder
 import pytest
 
 import persistence_assembly
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 
 @pytest.fixture
@@ -111,7 +112,7 @@ def test_a_manual_cron_runs_usage_line_reads_the_profiles_store(store_elsewhere)
     from persistence_assembly import open_persistence, profile_scope
     from tools.cronjob_tools import _run_session_usage
     with open_persistence(profile_scope(home=_home()), eager=True) as store:
-        epoch = store.runtime.begin_epoch(instance_id="test")
+        epoch = begin_runtime_epoch(store, instance_id="test")
         store.sessions.create(NewSession(session_id="run-1", source="cron", model="model-a"))
         store.admissions.admit(epoch=epoch, principal_id="cron-owner", session_id="run-1",
                                request_id="cron:job-1:exec-1", payload={"text": "go"})

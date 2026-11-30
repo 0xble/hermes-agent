@@ -7,6 +7,7 @@ import pytest
 
 from tests.fixtures.storage_seed import seed_session
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 
 def _claim_after_read(authority, session_id):
@@ -46,7 +47,7 @@ def _cron(hosted_owner, tmp_path, monkeypatch):
     seed_session(db, 's', 'cron')
     authority = SessionAuthority(SimpleNamespace(_draining=False), profile_id='p', instance_id='t',
                                  persistence=db,
-                                 epoch=db.runtime.begin_epoch(instance_id='t'))
+                                 epoch=begin_runtime_epoch(db, instance_id='t'))
     authority.sessions['s'] = LiveSession(SimpleNamespace(platform=None, user_id='cron-owner'), 'route')
     authority._schedule = lambda ref: None
     actor = SessionActor('cron-owner', 'p', frozenset({'session:create', 'session:submit', 'session:control'}), 'ticker')

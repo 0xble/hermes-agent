@@ -51,7 +51,7 @@ def test_owner_binds_reservation_to_verified_descendant_of_the_handle_only(tmp_p
         assert real != launcher.pid and launcher.pid in [p.pid for p in psutil.Process(real).parents()]
         with closing(open_persistence(profile_scope(home=tmp_path))) as db:
             seed_session(db, 'owned', 'cli')
-            epoch = db.runtime.begin_epoch(instance_id='owner')
+            epoch = begin_runtime_epoch(db, instance_id='owner')
             authority = SimpleNamespace(epoch=epoch, profile_id=str(tmp_path), _require_admission_open=lambda: None,
                                         persistence=storage_handle(tmp_path))
             admitted, _ = db.admissions.admit(epoch=epoch, principal_id='human', session_id='owned', request_id='input', payload={})

@@ -11,7 +11,8 @@ import time
 from contextlib import contextmanager
 from contextvars import ContextVar
 
-logger = logging.getLogger(__name__)
+# Main's state-layer name: this code logged as a ``hermes_state_*`` module there.
+logger = logging.getLogger("hermes_state")
 
 _metrics: ContextVar[dict | None] = ContextVar("compaction_publication_metrics", default=None)
 

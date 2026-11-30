@@ -10,6 +10,7 @@ import pytest
 
 from hermes_cli.gateway_client import GatewayClientError
 from tests.fixtures.storage_read import session_row
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 pytestmark = pytest.mark.usefixtures("authority_cwd_in_tmp")  # symbolic profile ids are relative homes
 
@@ -38,7 +39,7 @@ class _Owner:
                                  _resolve_session_agent_runtime=lambda **k: ('frozen', {}))
         runner._adapter_for_source = lambda source: runner.adapters.get(source.platform)
         authority = SessionAuthority(runner, profile_id='owned', instance_id='owner', persistence=self.db,
-                                     epoch=self.db.runtime.begin_epoch(instance_id='owner'))
+                                     epoch=begin_runtime_epoch(self.db, instance_id='owner'))
         self.connection = AuthorityConnection(authority, object(), {'user_id': 'human'})
         self.sid = create_local_session(authority, self.connection.actor, dict(
             request_id='m', source='cli', cwd=str(tmp_path), model='frozen', toolsets=[])).session_id

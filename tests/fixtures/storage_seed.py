@@ -65,9 +65,11 @@ def settle_claim(store, claimed, outcome="completed", result=None):
 def seed_admission(store, session_id, request_id, status="queued", outcome=None, *, principal_id="seed"):
     """Admit *request_id* on the existing session *session_id* under a new epoch and bring it to *status*: ``queued``
     as admitted, ``started`` claimed, ``terminal`` settled with *outcome*, ``unknown`` claimed and then marked by a
-    later epoch's boot recovery. The session holds no other queued, started or unknown admission. Returns the
-    admission id."""
-    epoch = store.runtime.begin_epoch(instance_id=f"seed:{request_id}")
+    later epoch's boot recovery. The session holds no other queued, started or unknown admission. Each epoch is begun
+    under a reservation of the store's home (``tests.fakes.runtime_owner``): an unreserved process may not advance it.
+    Returns the admission id."""
+    from tests.fakes.runtime_owner import begin_runtime_epoch
+    epoch = begin_runtime_epoch(store, instance_id=f"seed:{request_id}")
     record, _created = store.admissions.admit(epoch=epoch, principal_id=principal_id, session_id=session_id,
                                                request_id=request_id, payload={"text": request_id})
     if status != "queued":
@@ -75,7 +77,7 @@ def seed_admission(store, session_id, request_id, status="queued", outcome=None,
         if status == "terminal":
             settle_claim(store, claimed, outcome)
         elif status == "unknown":
-            store.admissions.recover(epoch=store.runtime.begin_epoch(instance_id=f"seed:{request_id}:recover"))
+            store.admissions.recover(epoch=begin_runtime_epoch(store, instance_id=f"seed:{request_id}:recover"))
     return record.admission_id
 
 

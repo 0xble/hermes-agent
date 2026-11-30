@@ -415,12 +415,22 @@ def recover_session_inputs(holder, *, epoch: int) -> int:
         _epoch(conn, epoch)
         from ..workers._runtime_workers import retire_stale_children
         retire_stale_children(conn, epoch)
-        conn.execute("UPDATE worker_executions SET status='unknown' WHERE status IN ('registered','running') AND owner_epoch!=?", (epoch,))
+        conn.execute(_RECOVER_WORKERS_SQL, (epoch,))
         # A steer handed to a lost claim may or may not have reached its agent: never replayed.
-        conn.execute("UPDATE session_admissions SET outcome='interrupted' WHERE status='terminal' AND outcome=? "
-                     "AND owner_epoch!=?", (STEERING, epoch))
-        return conn.execute("UPDATE session_admissions SET status='unknown' WHERE status='started' AND owner_epoch!=?", (epoch,)).rowcount
+        conn.execute(_RECOVER_STEERS_SQL, (epoch,))
+        return conn.execute(_RECOVER_STARTED_SQL, (epoch,)).rowcount
     return holder._execute_write(write)
+
+
+# Restart recovery runs inside the writer at every start: each statement keeps the literal status predicate
+# of a partial in-flight index (``idx_worker_executions_live``, the steering and started admission indexes),
+# so SQLite proves the index at prepare time and settled history is never scanned. A bound status list
+# cannot prove a partial index's WHERE.
+_RECOVER_WORKERS_SQL = ("UPDATE worker_executions SET status='unknown' WHERE status != 'terminal' "
+                        "AND status IN ('registered','running') AND owner_epoch!=?")
+_RECOVER_STEERS_SQL = (f"UPDATE session_admissions SET outcome='interrupted' WHERE status = 'terminal' "
+                       f"AND outcome = '{STEERING}' AND owner_epoch!=?")
+_RECOVER_STARTED_SQL = "UPDATE session_admissions SET status='unknown' WHERE status = 'started' AND owner_epoch!=?"
 
 
 _PAUSE_TOLD = 'pause_notice:'

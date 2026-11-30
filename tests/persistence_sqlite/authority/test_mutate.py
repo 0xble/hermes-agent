@@ -12,10 +12,14 @@ import pytest
 
 from persistence.authority import runtime as rt
 from persistence.authority.bindings import local_session_id
-from tests.persistence_sqlite.authority._support import counted_transactions
+from tests.persistence_sqlite.authority._support import counted_transactions, dump, outcome
 from tests.persistence_sqlite.authority.test_binding_local import make_binding, reserved
 from tests.persistence_sqlite.authority.test_binding_local import seed as seed_store
-from tests.persistence_sqlite.authority.test_runtime_picks import assert_one_write
+from tests.persistence_sqlite.authority.test_runtime_picks import (
+    InjectedFailure,
+    assert_one_write,
+    failing_after_first_write,
+)
 
 PRINCIPAL = "user-1"
 LOCAL = str(local_session_id("default", PRINCIPAL, "req-1"))
@@ -97,7 +101,34 @@ def test_each_command_is_one_write_that_rolls_back_whole(store, frozen):
     assert_one_write(store, lambda: mutate(store, rt.Sidebar(archived=True, pinned=True), session_id="s-tip"))
     assert_one_write(store, lambda: mutate(store, rt.Rewind(second), session_id="s-plain", expected_generation=0))
     assert_one_write(store, lambda: mutate(store, rt.Reset(), session_id=LOCAL, expected_generation=0))
-    assert_one_write(store, lambda: mutate(store, rt.Delete(), session_id="s-plain", request_id="del", expected_revision=1, expected_generation=1))
+    _assert_delete_commits_in_one_write_then_reclaims(
+        store, lambda: mutate(store, rt.Delete(), session_id="s-plain", request_id="del", expected_revision=1, expected_generation=1))
+
+
+def _assert_delete_commits_in_one_write_then_reclaims(store: Any, call: Any) -> None:
+    """The delete is paged: retiring the session and staging its rows commit in one owned write (a failure after
+    its first mutating statement leaves every table as it was), and reclaiming the staged rows follows in separate
+    writes after that commit."""
+    holder = store.holder()
+    before = dump(store.store_path)
+    with failing_after_first_write(holder), pytest.raises(InjectedFailure):
+        call()
+    assert dump(store.store_path) == before
+    writes: list[str] = []
+    write = holder._execute_write
+
+    def recorded(fn: Any, *args: Any, **kwargs: Any) -> Any:
+        writes.append(getattr(fn, "__qualname__", ""))
+        return write(fn, *args, **kwargs)
+
+    holder._execute_write = recorded
+    try:
+        assert outcome(call)[0] == "ok"
+    finally:
+        del holder._execute_write
+    owned = [i for i, name in enumerate(writes) if name.startswith("execute_owned_write.")]
+    assert owned == [0], writes  # the delete's commit: exactly one write, the first
+    assert len(writes) > 1, writes  # the reclaim: separate writes after the commit
 
 
 def test_prepare_and_prepared_commit_are_one_write_each(store, frozen):

@@ -7,6 +7,7 @@ import pytest
 
 from tests.fixtures.storage_holder import raw_holder
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 
 @pytest.mark.asyncio
@@ -16,7 +17,7 @@ async def test_canonical_send_and_stop_retain_driver_evidence(tmp_path, monkeypa
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
     with storage_handle(tmp_path) as db:
         authority = SimpleNamespace(db=db, persistence=storage_handle(tmp_path), profile_id=str(tmp_path),
-                                    epoch=db.runtime.begin_epoch(instance_id='test'))
+                                    epoch=begin_runtime_epoch(db, instance_id='test'))
         service = CanonicalHostedRoomService(authority, asyncio.get_running_loop())
         service.create_room(room_id='room', name='Room', owner='alice', members=[
             {'member_id': 'one', 'profile': 'default', 'handle': 'one'},

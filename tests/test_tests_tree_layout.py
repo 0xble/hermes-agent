@@ -30,8 +30,13 @@ TESTS_ROOT = REPO_ROOT / "tests"
 # plumbing (env filtering, live-system guard, platform gating), not tests.
 # "drills": live cross-process Telegram handover harnesses, which intentionally
 # do not mirror a production package.
+# "contracts": the storage contract suites, run against every backend of the
+# contracts in persistence/ through one fixture registry.
+# "neutral": the backend-neutral helper modules (session_rules and the modules
+# beside it that import no application package).
+# "persistence_sqlite": the SQLite backend, persistence/sqlite/.
 _NON_MIRROR_DIRS = {
-    "compat", "installation", "_fixtures", "drills",
+    "compat", "installation", "_fixtures", "drills", "contracts", "neutral", "persistence_sqlite",
     "ci", "conformance", "dashboard", "desktop", "docker", "e2e", "evals",
     "fakes", "fixtures", "install", "integration", "manual",
     "monitoring", "perf_guards", "scripts", "secret_sources",

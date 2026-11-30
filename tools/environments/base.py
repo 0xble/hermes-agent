@@ -591,8 +591,9 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
 
     def _shell_state_paths(self) -> list[str]:
         """Snapshot files this command reads, in source order; the first is the one it writes: the
-        task's own (``_task_snapshot_path``), then its delegation ancestors', then the env's own."""
-        chain = [self._task_snapshot_path(t) for t in _shell_state_chain.get()]
+        task's own (``_task_snapshot_path``), then its delegation ancestors' (each from the environment
+        that owns it, ``_shell_state_snapshot_paths``), then the env's own: the wrapper's order."""
+        chain = self._shell_state_snapshot_paths()
         return [*chain, self._snapshot_path] if chain else [self._snapshot_path]
 
     def _wrap_command(self, command: str, cwd: str, *, cwd_fallback: bool = False) -> str:

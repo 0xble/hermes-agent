@@ -10,6 +10,7 @@ import pytest
 from tests.fixtures.storage_read import session_row
 from tests.fixtures.storage_seed import seed_messages, seed_session
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle  # noqa: F401
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 
 class _SessionsCompressionEndpoints:
@@ -95,7 +96,7 @@ class TestDeleteSessionCompressionChain(_SessionsCompressionEndpoints):
             # The dashboard never opens a second writer: DELETE admits through the owner.
             authority = SessionAuthority(
                 SimpleNamespace(_draining=False), profile_id=str(get_hermes_home()),
-                instance_id="owner", epoch=db.runtime.begin_epoch(instance_id="owner"),
+                instance_id="owner", epoch=begin_runtime_epoch(db, instance_id="owner"),
                 persistence=storage_handle(get_hermes_home()))
             authority.sessions["conv_tip"] = LiveSession(None, "route")
             monkeypatch.setattr(app.state, "session_authority", authority, raising=False)

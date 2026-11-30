@@ -208,6 +208,11 @@ def _rewrite_explains(holder: StoreHolder, row, held: dict[str, Any]) -> bool:
         return True
     if not _copy_of_current_row(row, held):
         return False
+    if role == "tool":
+        # Tool-result pruning replaces the payload rather than wrapping it.
+        # Keep replay-sidecar checks above: the ownership digest deliberately
+        # excludes API-content and Codex reasoning backfills.
+        return True
     stored_text = _text_of(stored)
     return bool(stored_text.strip()) and _holds_as_block(stored_text, _text_of(content))
 
@@ -300,12 +305,16 @@ def _resolve_carried_row_ids(
     return list(dict.fromkeys(resolved))
 
 
-def _matching_active_ids(holder: StoreHolder, conn, session_id: str, message: dict[str, Any]) -> list[int]:
-    """Active row ids whose stored role and content equal *message*. Empty when it was never persisted."""
+def _matching_active_ids(holder: StoreHolder, conn, session_id: str, message: dict[str, Any],
+                         content_index: dict | None = None) -> list[int]:
+    """Active row ids whose stored role and content equal *message*. Empty when it was never persisted.
+    *content_index*: ``{(role, stored content): [ids]}`` of the active rows, read once for many dicts."""
     content = message.get("content")
     if not isinstance(content, str):
         return []
     stored = _encode_content(_loaded_view_content(message.get("role", "unknown"), content))
+    if content_index is not None:
+        return content_index.get((message.get("role"), stored), [])
     return [int(row["id"]) for row in conn.execute(
         "SELECT id FROM messages WHERE session_id = ? AND active = 1 AND role = ? AND content = ?",
         (session_id, message.get("role"), stored)).fetchall()]
@@ -422,8 +431,14 @@ def _proved_coverage(
     from persistence.sqlite.conversation._store.rules import ABSORBED_ROW_IDS
     from session_rules.turns import MERGED_DURABLE_ROWS, OWN_ROW, RETIRED_DURABLE_ROWS, RETIRED_ROW
 
+    from persistence.sqlite.conversation._store.compaction_prepare import UNRESOLVED_SNAPSHOT_THRESHOLD
+
     proved = [int(row_id) for row_id in covered_ids if isinstance(row_id, int) and row_id > 0]
     merged_away: set[int] = set()
+    # Many unresolved dicts read the active content once (the snapshot reader prepares this proof), not
+    # one indexed content match per dict.
+    content_index = None
+    index_content = len(unresolved_held or ()) > UNRESOLVED_SNAPSHOT_THRESHOLD
     for message in unresolved_held or ():
         if not isinstance(message, dict):
             continue
@@ -447,7 +462,14 @@ def _proved_coverage(
         run = _merged_user_run(holder, conn, session_id, message, watermark)
         if message.get(MERGED_DURABLE_ROWS) and not run:
             return None
-        matches = [] if run else _matching_active_ids(holder, conn, session_id, message)
+        if not run and index_content and content_index is None:
+            content_index = {}
+            for row in conn.execute(
+                    "SELECT id, role, content FROM messages WHERE session_id = ? AND active = 1",
+                    (session_id,)).fetchall():
+                if row["role"] is not None:
+                    content_index.setdefault((row["role"], row["content"]), []).append(int(row["id"]))
+        matches = [] if run else _matching_active_ids(holder, conn, session_id, message, content_index)
         if len(matches) > 1 or (
                 message.get(_DB_PERSISTED_MARKER) and len(matches) != 1 and not run):
             return None

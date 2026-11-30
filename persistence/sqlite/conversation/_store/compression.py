@@ -10,7 +10,8 @@ from typing import Any, Optional
 from persistence.sqlite._state.common import _BOUNDARY_END_REASONS, _ended_by_compression, is_automatic_end_reason
 from persistence.sqlite._schema_ddl import _RESET_CHILD_SQL, _sql_json_extract
 from persistence.sqlite.conversation._store.core import _session_row_dict
-from persistence.sqlite.conversation._store.messages import _carry_parent_timestamps, _clone_message_rows, _execute_transcript_write, _insert_message_rows, _is_explicit_fork_child_row, _tail_rows_after_watermark
+from persistence.sqlite.conversation._store.identity import _compaction_messages, _newest_message_uid_rows
+from persistence.sqlite.conversation._store.messages import _carry_parent_timestamps, _execute_transcript_write, _insert_message_rows, _is_explicit_fork_child_row, _tail_rows_after_watermark, clone_tail_survivors
 from persistence.sqlite.conversation._store.sql_common import (
     _COMPRESSION_LOCK_ROW_SQL as _LOCK_ROW_SQL, _ENDED_ROW_SQL, _non_continuation_child_sql, _sql_session_last_active,
 )
@@ -299,7 +300,15 @@ def _publish_child_session_row(holder: StoreHolder, conn, parent, *, parent_sess
     """INSERT the compression child's ``sessions`` row copied from *parent*. Same contract as
     _insert_session_row's compression-fork backfill: the child stays on the parent's profile and keeps
     gateway routing/origin columns; no owner on either side -> this store's profile."""
+    from persistence.core.errors import AuthorityRefusal
+    from persistence.sqlite.conversation._store.retirement import reclaim_pending
     from persistence.sqlite.conversation._store.sessions import _own_profile_name, _parse_model_config
+    # Compression, branch and reset all publish here. A retained physical parent is not authority to
+    # publish while its retired transcript still awaits the paged reclaim: resolve
+    # the parent on this transaction, not the caller's earlier read.
+    parent = conn.execute('SELECT * FROM sessions WHERE id=?', (parent_session_id,)).fetchone()
+    if parent is None or reclaim_pending(conn, parent_session_id):
+        raise AuthorityRefusal('not_found')
     # Pin/archive and the conversation keys are compression-lineage state; canonical branch/reset
     # verbs also publish through here, and their child is its own conversation.
     continuation = not any(k in (model_config or {}) for k in ("_branched_from", "_reset_from"))
@@ -364,13 +373,16 @@ def publish_compression_child(
     See #75316.
     ``None`` = unbounded (no internal flush happened). See #47202.
     """
-    return _execute_transcript_write(holder, lambda conn: _publish_compression_child_on_conn(holder,
+    result = _execute_transcript_write(holder, lambda conn: _publish_compression_child_on_conn(holder,
         conn, parent_session_id=parent_session_id, child_session_id=child_session_id, source=source,
         messages=messages, model=model, model_config=model_config, system_prompt=system_prompt,
         cwd=cwd, profile_name=profile_name, compression_lock_holder=compression_lock_holder,
         require_compression_lease=require_compression_lease, require_lease_refresh=require_lease_refresh,
         lease_ttl_seconds=lease_ttl_seconds, watermark=watermark, watermark_ceiling=watermark_ceiling), messages,
         session_id=child_session_id, session_ids=(parent_session_id, child_session_id), skip_result=WITHHELD)
+    # The caller adopts the committed handoff in memory: one dict per message_uid, as stored.
+    messages[:] = _newest_message_uid_rows(messages)
+    return result
 
 
 def _publish_compression_child_on_conn(
@@ -426,20 +438,21 @@ def _publish_compression_child_on_conn(
     # `now`, breaking their _display_dedupe_key identity with the parent's durable originals
     # and duplicating them in the lineage display read (#59661).
     _carry_parent_timestamps(holder, conn, parent_session_id, messages)
-    total_messages, total_tool_calls = _insert_message_rows(holder, conn, child_session_id, messages)
+    total_messages, total_tool_calls = _insert_message_rows(
+        holder, conn, child_session_id, _compaction_messages(messages))
     if watermark is not None:
-        # Clone the parent's concurrent tail into the child after the handoff;
-        # originals stay in the closed parent for lineage recovery.
+        # Clone the parent's concurrent tail into the child after the handoff (its newest generation per
+        # message_uid the handoff did not already carry); originals stay in the closed parent for lineage recovery.
         bounded = watermark_ceiling is not None
-        tail_ids, tail_tool_calls = _tail_rows_after_watermark(holder,
+        tail_ids, _ = _tail_rows_after_watermark(holder,
             conn, "SELECT id, tool_calls FROM messages "
             "WHERE session_id = ? AND active = 1 AND id > ?"
             f"{' AND id <= ?' if bounded else ''} ORDER BY id",
             [parent_session_id, int(watermark), *([int(watermark_ceiling)] if bounded else [])])
         if tail_ids:
-            _clone_message_rows(holder, conn, tail_ids, session_id=child_session_id)
-            total_messages += len(tail_ids)
-            total_tool_calls += tail_tool_calls
+            cloned, cloned_tools = clone_tail_survivors(holder, conn, tail_ids, session_id=child_session_id)
+            total_messages += cloned
+            total_tool_calls += cloned_tools
     conn.execute(
         "UPDATE sessions SET message_count = ?, tool_call_count = ? WHERE id = ?",
         (total_messages, total_tool_calls, child_session_id))

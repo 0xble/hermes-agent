@@ -17,7 +17,7 @@ async def test_room_owner_survives_service_restart_and_foreign_actor_cannot_clai
     from gateway.session_hosted_service import CanonicalHostedRoomService
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
     db = open_persistence(profile_scope(home=tmp_path))
-    authority = SimpleNamespace(db=db, persistence=storage_handle(tmp_path), profile_id=str(tmp_path), epoch=db.runtime.begin_epoch(instance_id='test'))
+    authority = SimpleNamespace(db=db, persistence=storage_handle(tmp_path), profile_id=str(tmp_path), epoch=begin_runtime_epoch(db, instance_id='test'))
     try:
         from tui_gateway import hosted_room_service
         def forbidden_legacy(*args):
@@ -69,7 +69,7 @@ def test_hosted_dequeue_checks_exact_task_member_and_frozen_input(tmp_path, monk
     from tui_gateway.hosted_room_driver import HostedRoomBinding
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
     with open_persistence(profile_scope(home=tmp_path)) as db:
-        authority = SimpleNamespace(db=db, persistence=storage_handle(tmp_path), profile_id=str(tmp_path), epoch=db.runtime.begin_epoch(instance_id='test'))
+        authority = SimpleNamespace(db=db, persistence=storage_handle(tmp_path), profile_id=str(tmp_path), epoch=begin_runtime_epoch(db, instance_id='test'))
         service = CanonicalHostedRoomService(authority, None)
         gateway = local_authority_gateway_id()
         service.insert_room(room_id='room', name='Room', owner='alice', members=[
@@ -104,7 +104,7 @@ async def test_service_does_not_plan_or_run_historical_unowned_rooms(tmp_path, m
     from gateway.hosted_rooms import create_room, local_authority_gateway_id
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
     with open_persistence(profile_scope(home=tmp_path)) as db:
-        authority = SimpleNamespace(db=db, persistence=storage_handle(tmp_path), profile_id=str(tmp_path), epoch=db.runtime.begin_epoch(instance_id='test'))
+        authority = SimpleNamespace(db=db, persistence=storage_handle(tmp_path), profile_id=str(tmp_path), epoch=begin_runtime_epoch(db, instance_id='test'))
         service = CanonicalHostedRoomService(authority, asyncio.get_running_loop())
         members = [{'member_id': 'one', 'profile': 'default', 'handle': 'one'},
                    {'member_id': 'two', 'profile': 'other', 'handle': 'two'}]
@@ -130,7 +130,7 @@ def test_rejected_create_never_leaves_owner_only_reservation(tmp_path, monkeypat
                {'member_id': 'two', 'profile': 'two', 'handle': 'two'}]
     with open_persistence(profile_scope(home=tmp_path)) as db:
         authority = SimpleNamespace(db=db, persistence=storage_handle(tmp_path), profile_id=str(tmp_path), instance_id='owner', events={},
-                                    epoch=db.runtime.begin_epoch(instance_id='test'))
+                                    epoch=begin_runtime_epoch(db, instance_id='test'))
         service = authority.hosted_room_service = CanonicalHostedRoomService(authority, None)
         if driver:
             monkeypatch.setattr(service.runtime, 'status', lambda: {'running': True, 'stopping': False})

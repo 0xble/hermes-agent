@@ -66,7 +66,7 @@ async def test_only_process_and_delegation_notices_name_their_producer(tmp_path,
     from gateway.config import GatewayConfig
     from gateway.run import GatewayRunner
     from gateway.session import build_session_context
-    from gateway.session_authority import initialize_session_authority
+    from tests.fakes.runtime_owner import initialize_session_authority
     from gateway.session_automation import admit_route_wake
     from gateway.session_contract import SessionActor, Submission
     from gateway.session_local import create_local_session
@@ -303,7 +303,7 @@ async def test_a_pre_upgrade_local_watch_match_retry_is_acknowledged_and_runs_on
     from gateway.platforms.event import MessageEvent
     from gateway.run import GatewayRunner
     from gateway.session import build_session_context
-    from gateway.session_authority import initialize_session_authority
+    from tests.fakes.runtime_owner import initialize_session_authority
     from gateway.session_contract import SessionActor
     from gateway.session_local import create_local_session
     from hermes_cli.plugin_session import turn_origin

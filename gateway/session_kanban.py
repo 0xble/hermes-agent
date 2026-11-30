@@ -48,21 +48,8 @@ def build_kanban_policy(connection, params, config):
     except (ValueError, OSError, sqlite3.Error) as exc:
         raise AuthorityRefusal('invalid_kanban_claim') from exc
     cwd = task.workspace_path
-    from hermes_cli.model_alias_runtime import ModelAliasError, card_launch_route
-    from gateway.session_policy import build_policy
-    try:
-        launch, alias = card_launch_route(task.model_override, task.provider_override, task.reasoning_effort, config)
-    except ModelAliasError as exc:
-        _block_unresolved_alias(path, task, str(exc))
-        raise AuthorityRefusal('invalid_kanban_claim', field='model_override', detail=str(exc)) from exc
     private = {}
-    params_policy = {'source': 'cli', 'cwd': cwd, **launch}
-    policy = build_policy(params_policy, config, private_secrets=private)
-    if alias is not None and (alias.base_url or alias.api_key):
-        policy = _pin_alias_credential(policy, private, task.model_override[1:], config)
-    if policy.model is None:
-        from gateway.run import _resolve_gateway_model
-        policy = replace(policy, model=_resolve_gateway_model(policy.config()))
+    policy = kanban_launch_policy(task, cwd, config, private, path=path)
     context = dict(params, workspace=cwd, branch=task.branch_name, tenant=task.tenant,
         profile=task.assignee, workspaces_root=str(kb.workspaces_root(board=board).resolve()),
         skills=skills, goal_mode=task.goal_mode, goal_max_turns=task.goal_max_turns,
@@ -73,6 +60,34 @@ def build_kanban_policy(connection, params, config):
     request.update(source='kanban', board=board, task_id=task.id, run_id=task.current_run_id)
     return replace(policy, source='kanban', platform='cli', toolsets=tuple(sorted(set(policy.toolsets) | {'kanban'})),
                    request_json=json.dumps(request, sort_keys=True), kanban_json=json.dumps(context)), private
+
+
+def kanban_launch_policy(task, cwd, config, private=None, *, path=None):
+    """The launch policy a claimed card runs, its model resolved by ``task_model`` (shared with the
+    dispatcher's pre-spawn refusal). Refuses ``invalid_params`` (field ``model``) only when nothing
+    can name one, before a receipt or a worker exists. A card pinned to ``@<alias>`` runs the alias's
+    live route; an alias the owner no longer defines blocks the card on its board ``path`` (when
+    given) and refuses ``invalid_kanban_claim``."""
+    from gateway.session_policy import build_policy
+    from hermes_cli.kanban_worker_preflight import missing_model_detail, task_model
+    from hermes_cli.model_alias_runtime import ModelAliasError, card_launch_route
+    private = {} if private is None else private
+    try:
+        launch, alias = card_launch_route(task.model_override, task.provider_override, task.reasoning_effort, config)
+    except ModelAliasError as exc:
+        if path is not None:
+            _block_unresolved_alias(path, task, str(exc))
+        raise AuthorityRefusal('invalid_kanban_claim', field='model_override', detail=str(exc)) from exc
+    policy = build_policy({'source': 'cli', 'cwd': cwd, **launch}, config, private_secrets=private)
+    if alias is not None and (alias.base_url or alias.api_key):
+        policy = _pin_alias_credential(policy, private, task.model_override[1:], config)
+    if policy.model is None:
+        model, unresolved = task_model(task, config)
+        if unresolved:
+            from hermes_constants import get_hermes_home
+            raise AuthorityRefusal('invalid_params', field='model', detail=missing_model_detail(task.assignee, get_hermes_home()))
+        policy = replace(policy, model=model)
+    return policy
 
 
 def _block_unresolved_alias(path, task, reason):

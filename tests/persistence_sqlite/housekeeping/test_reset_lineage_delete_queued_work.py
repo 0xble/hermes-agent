@@ -11,7 +11,7 @@ import pytest
 from persistence.core.errors import AuthorityRefusal
 from persistence.housekeeping.maintenance import PruneCriteria
 from persistence.sqlite.authority._admission_store import admit_session_input, get_session_admission
-from persistence.sqlite.authority._runtime_ends import begin_runtime_epoch
+from tests.fakes.runtime_owner import begin_runtime_epoch
 from persistence.sqlite.conversation._store.local import POLICY_PREFIX
 from persistence.sqlite.conversation._store.messages import append_message
 from persistence.sqlite.conversation._store.sessions import (

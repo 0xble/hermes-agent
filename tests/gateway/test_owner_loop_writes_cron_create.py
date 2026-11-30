@@ -26,7 +26,7 @@ def test_cron_submit_creation_commit_waits_off_the_owner_loop(tmp_path, monkeypa
         runner = SimpleNamespace(_draining=False, session_store=SessionStore(tmp_path / 'sessions', GatewayConfig()),
                                  adapters={})
         authority = SessionAuthority(runner, profile_id=str(tmp_path), instance_id='test', persistence=db,
-                                     epoch=db.runtime.begin_epoch(instance_id='test'))
+                                     epoch=begin_runtime_epoch(db, instance_id='test'))
         monkeypatch.setattr(authority, '_schedule', lambda ref: None)
         runner.session_authority = authority
 

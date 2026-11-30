@@ -3,6 +3,7 @@ own ``get_meta``, ``set_meta`` and ``list_meta_prefix``."""
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from typing import Any, Callable, Optional
 
 from persistence.housekeeping.state_meta import StateMetaEntry
@@ -52,6 +53,35 @@ class SQLiteStateMetaRepository:
         with translated():
             return holder._execute_write(lambda conn: fn(_Cursor(holder, conn)))
 
+    def read(self, fn: Callable[[Any], Any]) -> Any:
+        holder = self._store.holder()
+
+        @contextmanager
+        def independent_reader():
+            # A pooled read-only connection of its own: never the writer connection under the write lock.
+            conn = holder._checkout_read_conn(independent=True)
+            if conn is None:  # the read pool is at its ceiling: the ordinary read path
+                with holder._read_ctx() as fallback:
+                    yield fallback
+                return
+            try:
+                yield conn
+            finally:
+                holder._return_read_conn(conn)
+
+        def snapshot(conn):
+            began = not conn.in_transaction
+            if began:
+                conn.execute("BEGIN")  # one snapshot for every statement fn runs
+            try:
+                return fn(_ReadCursor(conn))
+            finally:
+                if began and conn.in_transaction:
+                    conn.execute("ROLLBACK")
+
+        with translated():
+            return holder._read_retrying_ioerr(snapshot, read_context=independent_reader)
+
     def list_prefix(self, prefix: str) -> tuple[StateMetaEntry, ...]:
         if not prefix:
             raise ValueError("state_meta prefix must be non-empty")
@@ -86,6 +116,27 @@ class _Cursor:
 
     def executemany(self, sql: str, rows: Any) -> Any:
         return self._conn.executemany(sql, rows)
+
+
+class _ReadCursor:
+    """``StateMetaCursor`` over a read snapshot: reads only."""
+
+    def __init__(self, conn: Any) -> None:
+        self._conn = conn
+
+    def get(self, key: str) -> Optional[str]:
+        if not key:
+            raise ValueError("state_meta key must be non-empty")
+        row = self._conn.execute("SELECT value FROM state_meta WHERE key=?", (key,)).fetchone()
+        return row[0] if row else None
+
+    def execute(self, sql: str, params: Any = ()) -> Any:
+        return self._conn.execute(sql, params)
+
+    def _refuse(self, *_args: Any) -> None:
+        raise TypeError("a state_meta read snapshot does not write; use transaction()")
+
+    set = delete = executemany = _refuse
 
 
 register_repository("state_meta", SQLiteStateMetaRepository)

@@ -9,10 +9,13 @@ import threading
 
 import pytest
 
-from hermes_state import SessionDB
-from hermes_state_mutation_retirement import RETIRED_PREFIX, retire_prunable
-from hermes_state_deletion import stage_delete
+from tests.persistence_sqlite.core._prune_db import SessionDB, _media_root
+from persistence.sqlite.conversation._store.retirement import RETIRED_PREFIX, retire_prunable
+from persistence.sqlite.conversation._store.deletion import stage_delete
 from tests.persistence_sqlite.core.test_prune_pass_bounds import _old_ended
+
+# The fork suite ran under this directory-wide fixture: admission open, no configured window.
+pytestmark = pytest.mark.usefixtures("_open_auto_maintenance_window")
 
 
 def _slow_delete(db):
@@ -50,7 +53,7 @@ def test_admitted_prune_has_no_expired_fallback_deadline(tmp_path, monkeypatch, 
 def test_invalid_window_is_normalized_once_for_prune_deadline(monkeypatch, caplog):
     import hermes_time
     import hermes_cli.maintenance_window as window
-    from hermes_state_prune_budget import PruneBudget
+    from persistence.sqlite.admin.prune_budget import PruneBudget
 
     monkeypatch.setattr(window, "deletion_window_spec", lambda: "not-a-window")
     monkeypatch.setattr(window, "deletion_window_open",
@@ -73,7 +76,7 @@ def test_window_end_interrupts_inflight_cleanup_and_next_pass_resumes(tmp_path, 
         _old_ended(db, "old")
         if pending:
             def stage(conn):
-                retire_prunable(conn, ["old"], defer_messages=True)
+                retire_prunable(conn, ["old"], defer_messages=True, media_root=_media_root())
                 stage_delete(conn, ["old"])
             db._execute_write(stage)
         _slow_delete(db)
@@ -122,15 +125,15 @@ def test_one_expensive_statement_releases_writer_without_waiting_for_pass_end(tm
         # The design bound for this path, not a guess: the interrupted unit runs at most one unit
         # ceiling, then the fallback that records the attempt gets one transaction. Far below the
         # 30 s pass deadline this test rules out waiting for.
-        from hermes_state_prune_budget import PruneBudget
+        from persistence.sqlite.admin.prune_budget import PruneBudget
         assert time.monotonic() - started < PruneBudget.MIN_UNIT_CEILING_SECONDS + PruneBudget.TRANSACTION_SECONDS
         assert db._read_one("SELECT count(*) FROM messages WHERE session_id='old'")[0] == 1
         db.set_meta("foreground", "ok")
 
 
 def test_transcript_dump_sweep_stops_between_unlinks_and_resumes(tmp_path, monkeypatch):
-    import hermes_state_prune_budget as budgets
-    from hermes_state_deletion import remove_session_files
+    import persistence.sqlite.admin.prune_budget as budgets
+    from persistence.sqlite.conversation._store.deletion import remove_session_files
     dumps_dir = tmp_path / "transcripts"
     dumps_dir.mkdir()
     sid = "literal[1]"
@@ -186,7 +189,7 @@ def test_prune_yields_to_foreground_writer_instead_of_waiting_for_it(tmp_path, l
         thread = threading.Thread(target=foreground)
         thread.start()
         assert held.wait(2)
-        from hermes_state_prune_budget import PruneBudget
+        from persistence.sqlite.admin.prune_budget import PruneBudget
         real_pause = PruneBudget.pause
         def pause(budget, seconds):
             yielded.set()

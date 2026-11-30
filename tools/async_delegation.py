@@ -487,9 +487,10 @@ def _submit_record(record: dict[str, Any], max_async_children: int) -> Optional[
             result = run_with_notify_lease(lease, record["runner"]) or {}
             status = record["classify"](result)
         except Exception as exc:
+            from storage_user_copy import error_type_name
             logger.exception(f"Async delegation{label} %s crashed", delegation_id)
             result = record["crash_result"](
-                f"{type(exc).__name__}: {exc}", round(time.time() - record["dispatched_at"], 2)
+                f"{error_type_name(exc)}: {exc}", round(time.time() - record["dispatched_at"], 2)
             )
         finally:
             try:

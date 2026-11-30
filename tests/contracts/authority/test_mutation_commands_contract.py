@@ -9,6 +9,7 @@ from persistence.authority import runtime as rt
 from persistence.authority.bindings import local_session_id
 from persistence.conversation.messages import NewMessage
 from persistence.conversation.sessions import NewSession
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 VALID = [
     ("model", {"model": "gpt", "provider": "openai", "reasoning": "high"}, rt.ModelPick("gpt", provider="openai", reasoning="high")),
@@ -75,7 +76,7 @@ def _commit(store, epoch, sid, command, values, *, request_id="req", expected_ge
 
 def test_model_commits_the_prepared_policy_and_supersedes_a_deferred_pick(backend, scope_a):
     store = backend.open(scope_a)
-    epoch = store.runtime.begin_epoch(instance_id="instance-cmd")
+    epoch = begin_runtime_epoch(store, instance_id="instance-cmd")
     sid = _local(store)
     key, digest = rt.mutation_receipt_key("p", sid, "d", operation="model", payload={"model": "old"}, expected_revision=0)
     store.runtime.defer_model_pick(epoch, key=key, digest=digest, session_id=sid, pick=rt.DeferredPick("model", "p", "d", {"model": "old"}))
@@ -87,7 +88,7 @@ def test_model_commits_the_prepared_policy_and_supersedes_a_deferred_pick(backen
 
 def test_prepared_commits_refuse_without_a_snapshot_or_after_it_moved(backend, scope_a):
     store = backend.open(scope_a)
-    epoch = store.runtime.begin_epoch(instance_id="instance-cmd")
+    epoch = begin_runtime_epoch(store, instance_id="instance-cmd")
     sid = _local(store)
     with pytest.raises(AuthorityRefusal, match="^runtime_coordination_required$"):
         store.runtime.mutate(epoch, principal_id="p", session_id=sid, request_id="r", expected_revision=0, command=rt.EditPolicy("ask"), owner=None)
@@ -102,7 +103,7 @@ def test_prepared_commits_refuse_without_a_snapshot_or_after_it_moved(backend, s
 
 def test_workspace_editor_mcp_and_edit_policy_projections(backend, scope_a):
     store = backend.open(scope_a)
-    epoch = store.runtime.begin_epoch(instance_id="instance-cmd")
+    epoch = begin_runtime_epoch(store, instance_id="instance-cmd")
     sid = _local(store)
     base = store.runtime.prepare_mutation(epoch, principal_id="p", session_id=sid, request_id="w", expected_revision=0, command=rt.Workspace("/v")).receipt["policy"]
     moved = _commit(store, epoch, sid, rt.Workspace("/v"), {"policy": {**base, "cwd": "/v"}, "git": {"branch": "main", "root": ""}}, request_id="w")
@@ -118,7 +119,7 @@ def test_workspace_editor_mcp_and_edit_policy_projections(backend, scope_a):
 
 def test_a_history_claim_on_a_row_without_claimable_history_refuses(backend, scope_a):
     store = backend.open(scope_a)
-    epoch = store.runtime.begin_epoch(instance_id="instance-cmd")
+    epoch = begin_runtime_epoch(store, instance_id="instance-cmd")
     claim = rt.ClaimHistory(rt.HistoryActor("default", "user-1", None, True))
     store.sessions.create(NewSession(session_id="s-routed", source="cli", session_key="agent:main:cli:dm:c", chat_id="c"))
     store.sessions.create(NewSession(session_id="s-gateway", source="telegram"))
@@ -134,7 +135,7 @@ def test_a_history_claim_on_a_row_without_claimable_history_refuses(backend, sco
 
 def test_a_history_claim_ignores_the_desktop_nous_account_label(backend, scope_a):
     store = backend.open(scope_a)
-    epoch = store.runtime.begin_epoch(instance_id="instance-cmd")
+    epoch = begin_runtime_epoch(store, instance_id="instance-cmd")
     claim = rt.ClaimHistory(rt.HistoryActor("default", "user-1", None, True))
     store.sessions.create(NewSession(session_id="s-nous", source="desktop", user_id="nous:alice"))
     store.sessions.create(NewSession(session_id="s-bob", source="desktop", user_id="bob"))
@@ -148,7 +149,7 @@ def test_a_history_claim_ignores_the_desktop_nous_account_label(backend, scope_a
 
 def test_rewind_takes_back_the_transcript_from_the_user_row(backend, scope_a):
     store = backend.open(scope_a)
-    epoch = store.runtime.begin_epoch(instance_id="instance-cmd")
+    epoch = begin_runtime_epoch(store, instance_id="instance-cmd")
     store.sessions.create(NewSession(session_id="s-rw", source="cli"))
     first = store.messages.append("s-rw", NewMessage(role="user", content="one"))
     store.messages.append("s-rw", NewMessage(role="assistant", content="reply"))
@@ -172,7 +173,7 @@ def test_rewind_takes_back_the_transcript_from_the_user_row(backend, scope_a):
 def test_a_rewind_receipt_carries_the_typed_text_of_a_withheld_prompt(backend, scope_a):
     # CONTRACT: the receipt's target_message content swaps the withheld placeholder for display_metadata's withheld_prompt, so /retry resends and /undo restores what the user typed; the stored row keeps the placeholder.
     store = backend.open(scope_a)
-    epoch = store.runtime.begin_epoch(instance_id="instance-cmd")
+    epoch = begin_runtime_epoch(store, instance_id="instance-cmd")
     store.sessions.create(NewSession(session_id="s-held", source="cli"))
     placeholder = "[Message withheld: a pre_llm_call policy hook blocked it.]"
     target = store.messages.append("s-held", NewMessage(role="user", content=placeholder, display_metadata={"withheld_prompt": "the typed ask"}))
@@ -186,7 +187,7 @@ def test_a_rewind_receipt_carries_the_typed_text_of_a_withheld_prompt(backend, s
 
 def test_import_creates_absent_rows_and_refuses_a_deleted_id(backend, scope_a):
     store = backend.open(scope_a)
-    epoch = store.runtime.begin_epoch(instance_id="instance-cmd")
+    epoch = begin_runtime_epoch(store, instance_id="instance-cmd")
     store.sessions.create(NewSession(session_id="s-exists", source="cli"))
     payload = ({"id": "s-new", "source": "import", "messages": [{"role": "user", "content": "hi"}]}, {"id": "s-exists", "source": "import", "messages": []})
     outcome = store.runtime.mutate(epoch, principal_id="p", session_id="s-new", request_id="imp", expected_revision=0, command=rt.Import(payload), owner=None)
@@ -205,7 +206,7 @@ def test_import_creates_absent_rows_and_refuses_a_deleted_id(backend, scope_a):
 
 def test_reset_branch_and_compress_run_their_fences_first(backend, scope_a):
     store = backend.open(scope_a)
-    epoch = store.runtime.begin_epoch(instance_id="instance-cmd")
+    epoch = begin_runtime_epoch(store, instance_id="instance-cmd")
     store.sessions.create(NewSession(session_id="s-plain", source="cli"))
     for command in (rt.Reset(), rt.Branch()):
         with pytest.raises(AuthorityRefusal, match="^runtime_coordination_required$"):

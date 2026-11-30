@@ -72,7 +72,7 @@ def test_route_retirement_rolls_back_with_receipt_and_rejects_stale_mirror(tmp_p
         if session_row(db, sid) is None:
             seed_session(db, sid, 'telegram')
         serialized = json.dumps(entry.to_dict())
-        epoch = db.runtime.begin_epoch(instance_id='owner')
+        epoch = _begin_owned_runtime_epoch(db, instance_id='owner')
 
         args = dict(principal_id='human', session_id=sid, request_id='delete',
                     expected_revision=0, expected_generation=0, command=Delete())

@@ -310,7 +310,8 @@ async def _profiles(tmp_path, monkeypatch):
     (session ids are unique only per profile), and a host-scoped socket that reaches both."""
     from gateway.config import GatewayConfig, Platform
     from gateway.session import SessionSource, SessionStore
-    from gateway.session_authority import LiveSession, initialize_session_authority
+    from gateway.session_authority import LiveSession
+    from tests.fakes.runtime_owner import initialize_session_authority
     from gateway.session_controls import AuthorityConnection
     from tests.fixtures.storage_seed import seed_session
     monkeypatch.setattr(Path, 'home', lambda: tmp_path)

@@ -1,11 +1,14 @@
 """Pure identity derivations the canonical store and the gateway both need.
 
-stdlib-only on purpose: the store must not import ``gateway/`` to compute a digest or parse a key
-(the gateway imports the store, so the reverse edge is a latent cycle).
+It imports only the stdlib and the authority vocabulary on purpose: the store must not import
+``gateway/`` to compute a digest or parse a key (the gateway imports the store, so the reverse edge
+is a latent cycle). ``admission_fingerprint`` is re-exported from the vocabulary, its one owner.
 """
 import hashlib
 import json
 import re
+
+from persistence.authority.vocabulary import admission_fingerprint  # noqa: F401  (re-exported)
 
 # The profile scheduler's principal admits every cron fire under ``cron:<job>:<execution>``
 # (``gateway/session_cron.py``). That request id is the pre-image of the run's ``local-*`` session
@@ -57,26 +60,6 @@ def legacy_cron_run_job(session_id):
     """The job id a pre-unified ``cron_{job_id}_{YYYYmmdd_HHMMSS}`` run session names, else None."""
     match = _LEGACY_CRON_RUN_ID.match(str(session_id or ''))
     return match.group(1) if match else None
-
-
-def admission_fingerprint(*, canonical_target: str, payload: dict) -> str:
-    """Canonical payload identity after authorization and immutable media capture."""
-    native_input = payload.get('input')
-    if isinstance(native_input, dict):
-        envelope = native_input.get('native_text_v1')
-        if isinstance(envelope, dict) and any(
-                key in envelope for key in ('attended_activity', 'absorbed_synthetic')):
-            # The native admission envelope retains local activity/merge provenance for restore,
-            # not delivery identity. Normalize here for both live and retired exact retries.
-            # Other metadata and similarly named fields outside this path remain semantic.
-            payload = {**payload, 'input': {**native_input, 'native_text_v1': {
-                key: value for key, value in envelope.items()
-                if key not in ('attended_activity', 'absorbed_synthetic')}}}
-    encoded = json.dumps(
-        {'target': canonical_target, 'payload': payload}, ensure_ascii=False,
-        sort_keys=True, separators=(',', ':'), allow_nan=False,
-    ).encode('utf-8', errors='surrogatepass')
-    return hashlib.sha256(encoded).hexdigest()
 
 
 def local_identity(profile_id, principal_id, request_id):

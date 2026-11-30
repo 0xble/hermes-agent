@@ -8,6 +8,7 @@ import pytest
 
 from tests.gateway.fixtures.local_recovery_probe import child_env
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 
 @pytest.mark.platforms("posix")
@@ -58,7 +59,7 @@ async def test_shell_exec_refusal_names_a_sandboxed_terminal_backend(tmp_path, m
         cwd=str(work), terminal_json=json.dumps(terminal)))
     with open_persistence(profile_scope(home=tmp_path)) as db:
         seed_session(db, 's', 'test')
-        epoch = db.runtime.begin_epoch(instance_id='current')
+        epoch = begin_runtime_epoch(db, instance_id='current')
         authority = SessionAuthority(SimpleNamespace(_draining=False), profile_id=str(tmp_path / 'home'),
                                      instance_id='current', persistence=storage_handle(db.scope.profile_dir), epoch=epoch)
         authority.sessions['s'] = LiveSession(None, 'route')

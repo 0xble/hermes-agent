@@ -40,7 +40,7 @@ def test_renewed_local_member_turn_defers_when_its_owner_socket_disappears(
         **config, 'hosted_rooms': {'profiles': {'other': str(target)}}})
     with open_persistence(profile_scope(home=source)) as db:
         authority = SimpleNamespace(profile_id=str(source), db=db, persistence=db,
-                                    epoch=db.runtime.begin_epoch(instance_id='source'))
+                                    epoch=begin_runtime_epoch(db, instance_id='source'))
         service = CanonicalHostedRoomService(authority, loop)
         service.insert_room(room_id='local', name='Local group chat', owner='alice', members=[
             {'member_id': 'host', 'profile': 'default', 'handle': 'host'},

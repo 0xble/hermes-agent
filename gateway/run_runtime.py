@@ -77,9 +77,18 @@ def open_profile_store(runner, home):
 
     Callers run it in a worker: a first open runs the schema / FTS setup, about a second per store
     on a loaded host, and run on the loop it froze every connected client for the whole
-    multi-profile boot. Later opens of the same path are cache hits."""
-    from gateway.run import _profile_runtime_scope
+    multi-profile boot. Later opens of the same path are cache hits. A pending open is not a broken
+    store: the session store's open joins one already in flight rather than reporting its backoff."""
+    from gateway.run import _profile_runtime_scope, _SESSION_DB_UNPINNED
+    from gateway.session import SessionStore
+    from gateway.session_persistence import _DB_UNPINNED
     with _profile_runtime_scope(home, hydrate_secrets=False):
+        store = getattr(runner, 'session_store', None)
+        pinned = getattr(runner, '_session_db_pinned', _SESSION_DB_UNPINNED)
+        if isinstance(store, SessionStore) and pinned is _SESSION_DB_UNPINNED:
+            if store._pinned_db() is _DB_UNPINNED:
+                return store._open_persistence_for_active_scope(wait_for_open=True)
+            return store._scoped_persistence()
         return getattr(runner, 'persistence', None)
 
 
@@ -864,15 +873,16 @@ async def settle_gateway_runtime(runner, budget=None, reason=None):
                            getattr(authority, 'profile_id', '?'))
     # Work settled above. ACP has no per-session destroy,
     # so the stop is the end of every ACP session nobody is viewing (#118216).
-    from gateway.session_acp_lifecycle import end_idle_acp_sessions
     for authority in _authorities(runner):
         try:
+            from gateway.session_acp_lifecycle import end_idle_acp_sessions
             await end_idle_acp_sessions(authority, deadline)
         except TimeoutError:
             logger.warning('ACP shutdown cleanup for %s exceeded the settle budget',
                            getattr(authority, 'profile_id', '?'))
         except Exception:
-            # Best-effort bookkeeping: a store that cannot answer must not abort the stop sequence.
+            # Best-effort bookkeeping: a store that cannot answer, or a module that no longer imports
+            # (its tree replaced under this process), must not abort the stop sequence.
             logger.warning('ACP sessions of %s not ended at shutdown',
                            getattr(authority, 'profile_id', '?'), exc_info=True)
     from gateway.run_api import stop_gateway_api

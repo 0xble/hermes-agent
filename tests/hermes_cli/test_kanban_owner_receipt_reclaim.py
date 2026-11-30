@@ -36,6 +36,7 @@ from hermes_cli import kanban_owner_recovery
 from hermes_cli.process_identity import worker_birth
 from persistence_assembly import open_persistence, profile_scope
 from tests.fixtures.storage_holder import raw_holder
+from tests.fakes.runtime_owner import begin_runtime_epoch
 from tests.fixtures.storage_seed import seed_admission, seed_session
 from hermes_cli.kanban_owner_recovery import (
     bound_interpreter_gone,
@@ -304,7 +305,7 @@ def test_a_timed_out_managed_run_is_booked_timed_out_not_left_for_the_crash_swee
             interpreter.kill()  # _watch_submitter: the interpreter exits with its worker
             interpreter.wait()
             # The owner settles the lost turn: its next boot marks the started admission unknown.
-            board.store.admissions.recover(epoch=board.store.runtime.begin_epoch(instance_id="owner-reboot"))
+            board.store.admissions.recover(epoch=begin_runtime_epoch(board.store, instance_id="owner-reboot"))
 
         assert kbd.enforce_max_runtime(board.conn, signal_fn=sigterm_ends_the_attempt) == ["t_slow"]
         outcome = board.conn.execute("SELECT outcome FROM task_runs WHERE id = ?", (run,)).fetchone()[0]

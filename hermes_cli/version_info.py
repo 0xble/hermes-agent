@@ -265,15 +265,17 @@ def _git_version_info(repo_dir: Path, *, include_untracked: bool = False, revisi
         status_command = ["git", "--no-optional-locks", "status", "--porcelain"]
         if not include_untracked:
             status_command.append("-uno")
-        dirty_result = subprocess.run(
-            status_command,
-            capture_output=True,
-            text=True, encoding="utf-8", errors="replace",
-            timeout=3,
-            cwd=str(repo_dir),
-            check=False,
-        )
-        dirty = revision == "HEAD" and dirty_result.returncode == 0 and bool((dirty_result.stdout or "").strip())
+        dirty = False
+        if not _git_unusable(repo_dir):
+            dirty_result = subprocess.run(
+                status_command,
+                capture_output=True,
+                text=True, encoding="utf-8", errors="replace",
+                timeout=3,
+                cwd=str(repo_dir),
+                check=False,
+            )
+            dirty = revision == "HEAD" and dirty_result.returncode == 0 and bool((dirty_result.stdout or "").strip())
     except (OSError, subprocess.SubprocessError):
         dirty = False
 

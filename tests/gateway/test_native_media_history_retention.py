@@ -24,7 +24,7 @@ def _settled_native_document(tmp_path, monkeypatch, note):
     db = storage_handle(tmp_path)
     seed_session(db, 's', 'telegram')
     seed_messages(db, 's', {'role': 'user', 'content': note(retained)})
-    epoch = db.runtime.begin_epoch(instance_id='owner')
+    epoch = begin_runtime_epoch(db, instance_id='owner')
     row, _created = db.admissions.admit(epoch=epoch, principal_id='p', session_id='s', request_id='m1',
                                         payload={'text': 'page 3?', 'native_text_v1': {'media': media}})
     claim = db.admissions.claim(epoch=epoch, session_id='s')

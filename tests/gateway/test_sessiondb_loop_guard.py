@@ -100,6 +100,7 @@ def test_raise_mode_refuses_on_the_loop_thread_and_allows_workers(tmp_path):
 
 def test_a_backend_repository_call_on_the_loop_is_flagged_at_its_caller(tmp_path, recording):
     from persistence import ProfileScope
+    from gateway.runtime_ownership import exclusive_maintenance
     from persistence.sqlite import SQLiteBackend
     scope = ProfileScope(profile_dir=tmp_path, name='default')
     backend = SQLiteBackend({scope.hermes_home_key: tmp_path / 'state.db'})
@@ -107,7 +108,9 @@ def test_a_backend_repository_call_on_the_loop_is_flagged_at_its_caller(tmp_path
 
     async def repository_calls_on_loop():
         assert store.sessions.get('missing') is None
-        store.runtime.begin_epoch(instance_id='owner')
+        # The epoch bump needs a reservation of the home; the bump itself stays this coroutine's call.
+        with exclusive_maintenance([tmp_path]):
+            store.runtime.begin_epoch(instance_id='owner')
     try:
         asyncio.run(repository_calls_on_loop())
         records = recording.recorded()

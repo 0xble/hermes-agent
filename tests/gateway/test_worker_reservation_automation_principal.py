@@ -28,7 +28,7 @@ def reserved(tmp_path):
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         seed_session(db, 'owned', 'cli')
-        epoch = db.runtime.begin_epoch(instance_id='owner')
+        epoch = begin_runtime_epoch(db, instance_id='owner')
         authority = SimpleNamespace(persistence=db, epoch=epoch, profile_id=str(tmp_path),
                                     _require_admission_open=lambda: None, wake_after_worker=lambda session_id: None)
         admitted, _ = db.admissions.admit(epoch=epoch, principal_id=AUTOMATION, session_id='owned',

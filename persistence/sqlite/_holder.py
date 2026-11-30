@@ -50,7 +50,7 @@ from persistence.sqlite._state import holders as _state_holders
 from persistence.sqlite._state import lockguard as _lockguard
 from persistence.sqlite._state.lockowners import log_write_lock_holders
 from persistence.sqlite._state.write import (
-    WriterMutexTimeout, storage_write_in_progress, write_site, writer_mutex_until,
+    WriterMutexTimeout, storage_write_in_progress, write_site,
 )
 from hermes_loop_guard import LoopGuardedLock, check as check_loop_thread, on_loop_thread
 from persistence.sqlite._state.dbfile import (
@@ -762,7 +762,9 @@ class StoreHolder:
         if pooled_only:
             yield None
             return
-        with self._lock:
+        from persistence.sqlite.admin.publication import state_lock
+        # A degraded read queues on the writer mutex: under a publication or a retention pass that wait is bounded.
+        with state_lock(self._lock, db_path=self.db_path):
             if self._conn is None:  # close() raced a still-unwinding reader
                 if not reopen:
                     raise sqlite3.ProgrammingError(f"SessionDB for {self.db_path} is closed")
@@ -902,11 +904,17 @@ class StoreHolder:
         from hermes_state_write_stalls import current_observation
         # The long-hold warning reports through the active write observation; without the retired
         # stall sampler none is active, so log it directly.
+        from persistence.sqlite.admin.prune_budget import run_prune_write
         token = current_observation.set(_DIRECT_WARNINGS)
         try:
             with storage_write_in_progress():
-                return self._execute_write_unmarked(fn, patience_s, session_id=session_id, input_rows=input_rows,
-                                                    session_ids=session_ids, skip_result=skip_result)
+                # Inside a retention pass every write is a bounded unit: a contended, interrupted or
+                # over-budget attempt rolls back and is retried, shrunk or deferred (no-op otherwise).
+                return run_prune_write(
+                    lambda: self._execute_write_unmarked(fn, patience_s, session_id=session_id,
+                                                         input_rows=input_rows, session_ids=session_ids,
+                                                         skip_result=skip_result),
+                    label=getattr(fn, "__qualname__", "maintenance"), skip_result=skip_result)
         finally:
             current_observation.reset(token)
 
@@ -924,6 +932,10 @@ class StoreHolder:
         if patience_s is None:
             patience_s = self._WRITE_PATIENCE_S
         deadline = time.monotonic() + patience_s
+        from persistence.sqlite.admin.prune_budget import current_budget, prune_sql, write_patience
+        from persistence.sqlite.admin.publication import state_lock
+        bounded = current_budget() is not None
+        patience_s, deadline = write_patience(patience_s, deadline)
         compression_deadline: Optional[float] = None  # set on the first compression-busy collision
         # One retry for SQLITE_IOERR raised by BEGIN IMMEDIATE itself (callback not run: nothing
         # replayed). Once fn has started, an IOERR leaves settlement unknown and must propagate.
@@ -958,8 +970,12 @@ class StoreHolder:
                 acquisition_started = time.monotonic()
                 # Privacy admission is held through COMMIT, so entering incognito cannot race
                 # between the check and the disk write; rollback cannot unwrite WAL bytes.
-                with writer_mutex_until(self._lock, deadline, db=self, site=write_site(fn)), \
-                        write_admission(session_ids) as admitted:
+                # A retention pass spins on the in-process mutex in paced, deadline-checked yields
+                # instead of queueing behind a foreground writer, and a compaction's publication waits
+                # only its own patience for it; any other writer waits its write patience (``state_lock``).
+                mutex = state_lock(self._lock, db_path=self.db_path, deadline=deadline, db=self,
+                                   site=write_site(fn), patience_s=patience_s)
+                with mutex, write_admission(session_ids) as admitted:
                     if not admitted:
                         return cast(T, skip_result)
                     if generation_clean:
@@ -971,15 +987,21 @@ class StoreHolder:
                     if self._conn is None:  # close() raced this writer
                         self._reopen_after_close_locked(context="write")
                     conn = cast(sqlite3.Connection, self._conn)  # reopen succeeded under the writer guard
-                    conn.execute("BEGIN IMMEDIATE")
-                    fn_started = True
-                    # Commits or rolls back; warns (callback, pid, bounded target, row count) when
-                    # acquisition or the hold crosses _WRITE_LOCK_WARN_S.
-                    result = settle_write_transaction(conn, fn, clock=time, logger=logger,
-                        warn_s=self._WRITE_LOCK_WARN_S, acquire_s=time.monotonic() - acquisition_started,
-                        session_id=session_id, input_rows=input_rows)
-                # Success — periodic best-effort checkpoint + FTS merge.
+                    # A retention pass's write never queues behind a foreground writer and its SQL is
+                    # interrupted at the unit's writer budget (no-op outside a pass).
+                    with prune_sql(conn, write=True):
+                        conn.execute("BEGIN IMMEDIATE")
+                        fn_started = True
+                        # Commits or rolls back; warns (callback, pid, bounded target, row count) when
+                        # acquisition or the hold crosses _WRITE_LOCK_WARN_S.
+                        result = settle_write_transaction(conn, fn, clock=time, logger=logger,
+                            warn_s=self._WRITE_LOCK_WARN_S, acquire_s=time.monotonic() - acquisition_started,
+                            session_id=session_id, input_rows=input_rows)
+                # Success — periodic best-effort checkpoint + FTS merge. A retention pass pays the
+                # FTS cadence once at its end, while it still has time (finish_prune_maintenance).
                 self._write_count += 1
+                if bounded:
+                    return result
                 if self._write_count % self._CHECKPOINT_EVERY_N_WRITES == 0:
                     self._try_wal_checkpoint()
                 if self._write_count % self._FTS_MERGE_EVERY_N_WRITES == 0:
@@ -988,7 +1010,9 @@ class StoreHolder:
             except WriterMutexTimeout:
                 # No transaction began; preserve local contention attribution and never replay it.
                 raise
-            except (SessionCompressionInProgressError, CompressionInProgress):
+            except (SessionCompressionInProgressError, CompressionInProgress) as exc:
+                from persistence.sqlite.admin.publication import raise_if_nonretryable_contention
+                raise_if_nonretryable_contention(exc)  # a lost compaction lease cannot come back by waiting
                 # Transient (see _COMPRESSION_BUSY_WAIT_S): a steer landing mid-compression must not abort.
                 # A live foreign compression lock is transient: the compressor publishes in a couple of
                 # seconds. Without any wait, a steer that lands mid-compression aborts the user's turn as
@@ -1005,6 +1029,10 @@ class StoreHolder:
                     continue
                 raise
             except sqlite3.Error as exc:
+                # A publication's expired mutex patience and a lost compaction lease are terminal, not a
+                # live foreign writer: never retried.
+                from persistence.sqlite.admin.publication import raise_if_nonretryable_contention
+                raise_if_nonretryable_contention(exc)
                 # 'no more rows' is a transient engine error on contended WAL appends (some builds
                 # raise it as InterfaceError, a sibling of DatabaseError): retry like locked/busy.
                 if _is_no_more_rows(exc) and self._sleep_before_write_retry(deadline, patience_s):
@@ -1095,7 +1123,9 @@ class StoreHolder:
         for attempt in range(_READ_ONLY_IOERR_RETRY_ATTEMPTS + 1):
             try:
                 with (read_context or self._read_ctx)() as conn:
-                    return fn(conn)
+                    from persistence.sqlite.admin.prune_budget import prune_sql
+                    with prune_sql(conn):  # a retention pass interrupts its reads at its deadline
+                        return fn(conn)
             except sqlite3.OperationalError as exc:
                 if attempt >= _READ_ONLY_IOERR_RETRY_ATTEMPTS or _DISK_IO_ERROR_MARKER not in str(exc).lower():
                     note_storage_error(self.db_path, exc)
@@ -1451,13 +1481,13 @@ class StoreHolder:
         return None
 
     @contextmanager
-    def _maintenance_conn(self) -> Iterator[Optional[sqlite3.Connection]]:
+    def _maintenance_conn(self, *, blocking: bool = False) -> Iterator[Optional[sqlite3.Connection]]:
         """Borrow the holder's maintenance connection without holding the writer lock.
 
-        A concurrent periodic pass skips this run. Close takes the same maintenance
-        lock before the writer lock, so it cannot retire an in-use connection.
+        A concurrent periodic pass skips this run unless *blocking*. Close takes the same
+        maintenance lock before the writer lock, so it cannot retire an in-use connection.
         """
-        if not self._maintenance_lock.acquire(blocking=False):
+        if not self._maintenance_lock.acquire(blocking=blocking):
             yield None
             return
         try:
@@ -1796,7 +1826,15 @@ class StoreHolder:
         for session_id, kwargs in batch:
             key = None
             if not kwargs.get("absolute"):
-                key = (session_id, *(kwargs.get(f) for f in self._TOKEN_DELTA_ROUTE_FIELDS))
+                # Cost presence is part of the write shape. A billed delta infers its actual
+                # amount from estimated_cost_usd only when actual_cost_usd is absent; merging
+                # it with an explicit actual write would erase that provenance and make batching
+                # differ from sequential application. ``is not None`` keeps explicit zero distinct
+                # from an omitted field.
+                cost_shape = tuple(
+                    field for field in self._TOKEN_DELTA_COST_FIELDS if kwargs.get(field) is not None
+                )
+                key = (session_id, *(kwargs.get(f) for f in self._TOKEN_DELTA_ROUTE_FIELDS), cost_shape)
             if groups and key is not None and groups[-1][0] == key:
                 merged = groups[-1][2]
                 for f in self._TOKEN_DELTA_SUM_FIELDS:

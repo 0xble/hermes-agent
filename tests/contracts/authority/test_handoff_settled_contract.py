@@ -11,6 +11,7 @@ from persistence import SessionId
 from persistence.authority.coordination import HandoffState, HandoffStatus
 from persistence.conversation.sessions import NewSession
 from persistence.core.errors import AuthorityRefusal, HandoffUnsettled
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 SID = SessionId("handoff-settled")
 
@@ -23,7 +24,7 @@ def _store(backend, scope, *session_ids: str):
 
 
 def _begin(store, instance: str = "instance-a") -> int:
-    return store.runtime.begin_epoch(instance_id=instance)
+    return begin_runtime_epoch(store, instance_id=instance)
 
 
 def _admit(store, epoch: int, session_id: str, request_id: str = "req-1") -> None:

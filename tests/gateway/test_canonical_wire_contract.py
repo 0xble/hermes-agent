@@ -9,13 +9,14 @@ from gateway.session_group_controls import GROUP_METHODS
 from persistence_assembly import open_persistence, profile_scope
 from tests.fixtures.storage_seed import seed_session
 from tui_gateway.contracts.registry import CANONICAL_METHODS, METHODS
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 
 @pytest.fixture
 def owner(tmp_path):
     with open_persistence(profile_scope(home=tmp_path)) as db:
         seed_session(db, 's', 'test')
-        epoch = db.runtime.begin_epoch(instance_id='current')
+        epoch = begin_runtime_epoch(db, instance_id='current')
         authority = SessionAuthority(SimpleNamespace(_draining=False), profile_id='owned',
                                      instance_id='current', epoch=epoch, persistence=db)
         authority.sessions['s'] = LiveSession(None, 'route')

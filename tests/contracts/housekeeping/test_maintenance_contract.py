@@ -17,6 +17,7 @@ from persistence.conversation.sessions import CANONICAL_BOT_CHAT_TITLE, END_REAS
 from persistence.housekeeping.maintenance import IMPORT_MAX_SESSIONS, SESSION_PROJECTION_FIELDS, ImportResult, PruneCriteria, TreeServeFacts
 
 from tests.contracts._scopes import MEDIA_ROOT
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 
 _BASE = datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC).timestamp()
@@ -474,7 +475,7 @@ def test_retained_tree_is_live_reads_sessions_inside_the_tree(backend, scope_a, 
     assert store_a.maintenance.retained_tree_is_live(str(tmp_path / "elsewhere")) is False
     # CONTRACT: pending_only asks only for pending admissions: none at first, then the empty row's queued admission keeps the tree.
     assert store_a.maintenance.retained_tree_is_live(str(tree), pending_only=True) is False
-    epoch = store_a.runtime.begin_epoch(instance_id="tree-test")
+    epoch = begin_runtime_epoch(store_a, instance_id="tree-test")
     store_a.admissions.admit(epoch=epoch, principal_id="human", session_id="rt-empty", request_id="req", payload={"input": "work"})
     assert store_a.maintenance.retained_tree_is_live(str(tree), pending_only=True) is True
 

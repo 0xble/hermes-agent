@@ -10,7 +10,7 @@ from persistence.sqlite.authority._admission_store import (
     admit_session_input, claim_session_input, get_session_admission, recover_session_inputs, settle_session_input,
 )
 from persistence.sqlite.authority._mutation import mutate_runtime_session
-from persistence.sqlite.authority._runtime_ends import begin_runtime_epoch
+from tests.fakes.runtime_owner import begin_runtime_epoch
 from persistence.sqlite.authority._runtime_retirement import delete_in_transaction, retired_session
 from persistence.sqlite.conversation._store.messages import append_message, get_messages
 from persistence.sqlite.conversation._store.retirement import RETIRED_PREFIX, retire_terminal_receipts

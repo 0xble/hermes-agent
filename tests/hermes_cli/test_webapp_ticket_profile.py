@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import pytest
 from fastapi.testclient import TestClient
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 _TOKEN = "b" * 43
 
@@ -36,7 +37,7 @@ def two_profiles(monkeypatch, tmp_path):
     for name, home in (("default", launch), ("beta", beta)):
         store = storage_handle(home)
         authorities[name] = SessionAuthority(runner, profile_id=str(home), instance_id="ticket-profile", persistence=store,
-                                             epoch=store.runtime.begin_epoch(instance_id="ticket-profile"))
+                                             epoch=begin_runtime_epoch(store, instance_id="ticket-profile"))
         registry.add(home, authorities[name], name=name)
     runner.session_authority = authorities["default"]
     monkeypatch.setattr(server.app.state, "session_authority", authorities["default"], raising=False)

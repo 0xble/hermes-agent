@@ -16,7 +16,7 @@ from tests.fixtures.storage_seed import seed_session
 
 
 def _authority(db, persistence):
-    epoch = db.runtime.begin_epoch(instance_id='current')
+    epoch = begin_runtime_epoch(db, instance_id='current')
     return SessionAuthority(SimpleNamespace(_draining=False), profile_id='owned',
                             instance_id='current', epoch=epoch, persistence=persistence)
 

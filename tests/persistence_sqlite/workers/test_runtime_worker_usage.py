@@ -1,7 +1,7 @@
 import sqlite3
 import pytest
 from persistence.core.errors import AuthorityRefusal
-from persistence.sqlite.authority._runtime_ends import begin_runtime_epoch
+from tests.fakes.runtime_owner import begin_runtime_epoch
 from persistence.sqlite.conversation._store.sessions import create_session, get_session
 from persistence.sqlite.conversation._store.usage import auxiliary_usage_by_task, update_token_counts
 from persistence.sqlite.workers._executions import register_worker_execution

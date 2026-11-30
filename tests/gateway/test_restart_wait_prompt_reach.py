@@ -101,7 +101,7 @@ async def test_restart_wait_commits_new_input_queued_and_never_claims_it(tmp_pat
                              session_runtime_descriptor={"state": "draining", "drain_reason": "restart_wait"},
                              _adapter_for_source=lambda source: None, _handle_message=handle)
     authority = SessionAuthority(runner, profile_id="p", instance_id="owner",
-                                 epoch=db.runtime.begin_epoch(instance_id="owner"), persistence=storage_handle(tmp_path))
+                                 epoch=begin_runtime_epoch(db, instance_id="owner"), persistence=storage_handle(tmp_path))
     authority.sessions["s"] = LiveSession(SessionSource(platform=Platform.TELEGRAM, chat_id="c", user_id="human"), "route")
     actor = SessionActor("human", "p", frozenset({"session:submit"}), "t")
     try:
@@ -176,7 +176,7 @@ async def test_restart_wait_ws_serves_the_parked_turn_and_refuses_every_other_ve
     runner = SimpleNamespace(_draining=True, _running=True,
                              session_runtime_descriptor={"state": "draining", "drain_reason": "restart_wait"})
     authority = SessionAuthority(runner, profile_id="p", instance_id="owner",
-                                 epoch=db.runtime.begin_epoch(instance_id="owner"), persistence=storage_handle(tmp_path))
+                                 epoch=begin_runtime_epoch(db, instance_id="owner"), persistence=storage_handle(tmp_path))
     authority.sessions["s"] = LiveSession(None, "route")
     viewer = AuthorityConnection(authority, object(), {"user_id": "human"}, operator=True)
 
@@ -220,7 +220,7 @@ async def test_restart_wait_queues_only_interactive_input(tmp_path, monkeypatch)
                              session_runtime_descriptor={"state": "draining", "drain_reason": "restart_wait"},
                              _adapter_for_source=lambda source: None, _handle_message=None)
     authority = SessionAuthority(runner, profile_id="p", instance_id="owner",
-                                 epoch=db.runtime.begin_epoch(instance_id="owner"), persistence=storage_handle(tmp_path))
+                                 epoch=begin_runtime_epoch(db, instance_id="owner"), persistence=storage_handle(tmp_path))
     authority.sessions["s"] = LiveSession(SessionSource(platform=Platform.TELEGRAM, chat_id="c", user_id="peer"), "route")
     peer = SessionActor("peer", "p", frozenset({"session:submit"}), "t")
     try:
@@ -332,7 +332,7 @@ async def test_restart_wait_lets_a_webapp_tab_dial_back_in_to_answer_the_parked_
     db = storage_handle(tmp_path)
     seed_session(db, "s", "test")
     authority = SessionAuthority(runner, profile_id=str(tmp_path / ".hermes"), instance_id="owner",
-                                 epoch=db.runtime.begin_epoch(instance_id="owner"), persistence=storage_handle(tmp_path))
+                                 epoch=begin_runtime_epoch(db, instance_id="owner"), persistence=storage_handle(tmp_path))
     authority.sessions["s"] = LiveSession(None, "route")
     monkeypatch.setattr(web.app.state, "session_authority", authority, raising=False)
     monkeypatch.setattr(tui_server, "_WS_ORPHAN_REAP_GRACE_S", 0)

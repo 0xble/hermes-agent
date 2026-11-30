@@ -12,6 +12,7 @@ import pytest
 from tests.waiting import async_wait_until
 from tests.fixtures.storage_read import session_row
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 
 def _owner(tmp_path, monkeypatch, handle):
@@ -32,7 +33,7 @@ def _owner(tmp_path, monkeypatch, handle):
                              _handle_message=handle, _resolve_session_agent_runtime=lambda **k: ('frozen', {}))
     runner._adapter_for_source = lambda source: runner.adapters.get(source.platform)
     authority = SessionAuthority(runner, profile_id='owned', instance_id='owner', persistence=storage_handle(db.scope.profile_dir),
-                                 epoch=db.runtime.begin_epoch(instance_id='owner'))
+                                 epoch=begin_runtime_epoch(db, instance_id='owner'))
     owner = AuthorityConnection(authority, object(), {'user_id': 'human'})
     start = tmp_path / 'project-a'
     start.mkdir()

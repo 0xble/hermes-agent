@@ -11,6 +11,7 @@ from gateway.config import PlatformConfig
 from gateway.platforms.webhook import WebhookAdapter
 from tests.gateway.fixtures.webhook_route_authority import mount_authority
 from tests.fixtures.storage_holder import raw_holder
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 
 @pytest.mark.asyncio
@@ -174,7 +175,7 @@ async def test_fenced_webhook_retry_only_observes_existing_receipt(fence):
         if fence == 'draining':
             authority.runner._draining = True
         else:
-            authority.persistence.runtime.begin_epoch(instance_id='replacement-owner')
+            begin_runtime_epoch(authority.persistence, instance_id='replacement-owner')
 
         schedules = []
         authority._schedule = schedules.append

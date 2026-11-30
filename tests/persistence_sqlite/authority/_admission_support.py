@@ -49,7 +49,9 @@ class BackendSeed:
 
 
 def begin_epoch(db, instance_id):
-    return db.store.runtime.begin_epoch(instance_id=instance_id)
+    """Begin an epoch under a reservation of the store's home: an unreserved process may not advance it."""
+    from tests.fakes.runtime_owner import begin_runtime_epoch
+    return begin_runtime_epoch(db.store, instance_id=instance_id)
 
 
 def recover(db, epoch):

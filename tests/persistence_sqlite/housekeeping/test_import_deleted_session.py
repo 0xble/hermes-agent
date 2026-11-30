@@ -11,7 +11,7 @@ import pytest
 from hermes_cli.session_export import to_legacy_export_dict
 from persistence.core.errors import AuthorityRefusal
 from persistence.sqlite.authority._mutation import mutate_runtime_session
-from persistence.sqlite.authority._runtime_ends import begin_runtime_epoch
+from tests.fakes.runtime_owner import begin_runtime_epoch
 from persistence.sqlite.conversation._store.messages import append_message
 from persistence.sqlite.conversation._store.sessions import create_session, end_session, get_session
 from persistence.sqlite.housekeeping._retirement import prune_retired_tombstones

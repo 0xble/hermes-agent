@@ -4,15 +4,18 @@ import logging
 
 import pytest
 
-from hermes_state import SessionDB
+from tests.persistence_sqlite.core._prune_db import SessionDB, _media_root
 from tests.module_clock import install_module_clock
+
+# The fork suite ran under this directory-wide fixture: admission open, no configured window.
+pytestmark = pytest.mark.usefixtures("_open_auto_maintenance_window")
 
 
 @pytest.mark.parametrize("operation", ["single", "bulk", "runtime", "prune"])
 def test_three_thousand_message_delete_uses_operation_pacing(tmp_path, monkeypatch, operation):
-    import hermes_state_deletion as deletion
-    import hermes_state_media as media
-    import hermes_state_prune_budget as budgets
+    import persistence.sqlite.conversation._store.deletion as deletion
+    import persistence.sqlite.conversation._store.media as media
+    import persistence.sqlite.admin.prune_budget as budgets
     from tests.persistence_sqlite.core.test_prune_pass_bounds import _old_ended
 
     with closing(SessionDB(tmp_path / "state.db")) as db:
@@ -47,13 +50,14 @@ def test_three_thousand_message_delete_uses_operation_pacing(tmp_path, monkeypat
         elif operation == "bulk":
             assert db.delete_sessions(["large"]) == 1
         elif operation == "runtime":
-            from hermes_state_runtime import mutate_runtime_session
+            from persistence.sqlite.authority._mutation import mutate_runtime_session
             from tests.fakes.runtime_owner import begin_runtime_epoch
             epoch = begin_runtime_epoch(db, instance_id="delete-test")
             snap = db.get_session("large")
-            result = mutate_runtime_session(db, epoch=epoch, principal_id="human", session_id="large",
-                request_id="delete", operation="delete", payload={},
-                expected_revision=snap["runtime_revision"], expected_generation=snap["runtime_generation"])
+            result, _gone, _replayed = mutate_runtime_session(db, epoch=epoch, principal_id="human",
+                session_id="large", request_id="delete", operation="delete", payload={},
+                expected_revision=snap["runtime_revision"], expected_generation=snap["runtime_generation"],
+                media_root=_media_root())
             assert result["deleted_ids"] == ["large"]
         else:
             assert db.prune_sessions() == 1
@@ -91,8 +95,8 @@ def test_three_thousand_message_delete_uses_operation_pacing(tmp_path, monkeypat
 def test_delete_page_byte_limit_follows_budget(monkeypatch, retention, expected):
     from contextlib import nullcontext
     from types import SimpleNamespace
-    from hermes_state_deletion import _page_ids
-    from hermes_state_prune_budget import PruneBudget, prune_budget
+    from persistence.sqlite.conversation._store.deletion import _page_ids
+    from persistence.sqlite.admin.prune_budget import PruneBudget, prune_budget
 
     db = SimpleNamespace(_read_all=lambda sql, params: [(i, 10000) for i in range(params[1])])
     with prune_budget(PruneBudget()) if retention else nullcontext():
@@ -102,8 +106,8 @@ def test_delete_page_byte_limit_follows_budget(monkeypatch, retention, expected)
 
 
 def test_unbounded_foreign_writer_retries_warn_every_thirty_seconds(tmp_path, monkeypatch, caplog):
-    import hermes_state_prune_budget as budgets
-    import hermes_state_lockowners as owners
+    import persistence.sqlite.admin.prune_budget as budgets
+    import persistence.sqlite._state.lockowners as owners
 
     clock = install_module_clock(monkeypatch, budgets, now=0)
     attempts, warnings = [], []
@@ -129,13 +133,15 @@ def test_unbounded_foreign_writer_retries_warn_every_thirty_seconds(tmp_path, mo
 
 @pytest.mark.parametrize("exhausted", [False, True])
 def test_prune_merges_fts_once_at_end_only_with_remaining_budget(tmp_path, monkeypatch, exhausted):
-    import hermes_state_prune_budget as budgets
+    import persistence.sqlite.admin.prune_budget as budgets
+    import persistence.sqlite._schema as schema
+    import persistence.sqlite.housekeeping.maintenance as maintenance
     from tests.persistence_sqlite.core.test_prune_pass_bounds import _old_ended
 
     with closing(SessionDB(tmp_path / "state.db")) as db:
         _old_ended(db, "old")
         clock = install_module_clock(monkeypatch, budgets, now=0)
-        real_pass, real_merge = db._prune_sessions_pass, db._merge_fts_incrementally
+        real_pass, real_merge = maintenance._prune_sessions_pass, schema._merge_fts_incrementally
         merges = []
 
         def prune(*args):
@@ -145,14 +151,14 @@ def test_prune_merges_fts_once_at_end_only_with_remaining_budget(tmp_path, monke
                 clock.now = 10
             return result
 
-        def merge(**kwargs):
+        def merge(holder, **kwargs):
             assert budgets.current_budget() is not None
             assert db.get_session("old") is None
             merges.append(kwargs)
-            return real_merge(**kwargs)
+            return real_merge(holder, **kwargs)
 
-        monkeypatch.setattr(db, "_prune_sessions_pass", prune)
-        monkeypatch.setattr(db, "_merge_fts_incrementally", merge)
+        monkeypatch.setattr(maintenance, "_prune_sessions_pass", prune)
+        monkeypatch.setattr(schema, "_merge_fts_incrementally", merge)
         assert db.prune_sessions(max_seconds=10) == 1
         assert merges == ([] if exhausted else [dict(max_pages=db._FTS_MERGE_MAX_PAGES_PER_INDEX, max_commands=1)])
         assert budgets.current_budget() is None
@@ -160,11 +166,13 @@ def test_prune_merges_fts_once_at_end_only_with_remaining_budget(tmp_path, monke
 
 def test_final_fts_merge_sql_obeys_remaining_pass_budget(tmp_path, monkeypatch):
     import sqlite3
+    import persistence.sqlite._schema as schema
+    import persistence.sqlite.housekeeping.maintenance as maintenance
 
     with closing(SessionDB(tmp_path / "state.db")) as db:
         interrupted = []
 
-        def expensive_probe(table, *, conn):
+        def expensive_probe(conn, table):
             try:
                 conn.execute("WITH RECURSIVE work(n) AS (SELECT 1 UNION ALL "
                              "SELECT n+1 FROM work WHERE n < 50000000) SELECT sum(n) FROM work").fetchone()
@@ -174,8 +182,8 @@ def test_final_fts_merge_sql_obeys_remaining_pass_budget(tmp_path, monkeypatch):
             return True
 
         with monkeypatch.context() as patch:
-            patch.setattr(db, "_fts_table_exists", expensive_probe)
-            patch.setattr(db, "_prune_sessions_pass", lambda *args: 0)
+            patch.setattr(schema, "_fts_table_queryable", expensive_probe)
+            patch.setattr(maintenance, "_prune_sessions_pass", lambda *args: 0)
             assert db.prune_sessions(max_seconds=0.05) == 0
         assert interrupted == ["interrupted"]
         with db._maintenance_conn() as conn:

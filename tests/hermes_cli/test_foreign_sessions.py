@@ -21,6 +21,7 @@ from hermes_cli.foreign_sessions import (
     parse_codex_session,
 )
 import itertools
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 
 # ── fixture builders ─────────────────────────────────────────────────────
@@ -126,7 +127,7 @@ def gateway(tmp_path, monkeypatch):
     persistence = storage_handle(tmp_path)
 
     authority = SessionAuthority(SimpleNamespace(_draining=False), profile_id="p", instance_id="owner",
-                                 epoch=persistence.runtime.begin_epoch(instance_id="owner"), persistence=persistence)
+                                 epoch=begin_runtime_epoch(persistence, instance_id="owner"), persistence=persistence)
     actor = SessionActor("owner", "p", frozenset({"session:read", "session:control", "session:create"}), "cli")
     calls = _route_store(monkeypatch, lambda params: asyncio.run(
         mutate_session(authority, actor, SessionRef("p", params["session_id"]), params)))

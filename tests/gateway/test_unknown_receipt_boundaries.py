@@ -14,6 +14,7 @@ from persistence.conversation.messages import NewMessage
 from persistence.core.errors import AuthorityRefusal
 from persistence_assembly import store_location
 from tests.fixtures.storage_read import conversation
+from tests.fakes.runtime_owner import begin_runtime_epoch
 from tests.fixtures.storage_seed import seed_messages, seed_session
 
 
@@ -40,7 +41,7 @@ async def test_discard_closure_failure_keeps_unknown_fence_and_retry_is_exact(ow
     seed_messages(owner.persistence, target, {'role': 'user', 'content': 'LOST'})
     owner.persistence.admissions.admit(epoch=owner.epoch, principal_id='human', session_id='s',
                                        request_id='next', payload={'text': 'FOLLOWER'})
-    owner.epoch = owner.persistence.runtime.begin_epoch(instance_id='restart')
+    owner.epoch = begin_runtime_epoch(owner.persistence, instance_id='restart')
     owner.persistence.admissions.recover(epoch=owner.epoch)
     monkeypatch.setattr(owner, '_schedule', lambda ref: None)
     close = admission_store_operation('close_discarded_turn')
@@ -87,7 +88,7 @@ async def test_discard_closes_turn_lost_while_parked_on_a_tool(owner, monkeypatc
     seed_messages(owner.persistence, 's', {'role': 'user', 'content': 'LOST'},
                   {'role': 'assistant', 'content': '', 'tool_calls': [{'id': 'call_gate', 'type': 'function',
                    'function': {'name': 'clarify', 'arguments': '{}'}}]})
-    owner.epoch = owner.persistence.runtime.begin_epoch(instance_id='restart')
+    owner.epoch = begin_runtime_epoch(owner.persistence, instance_id='restart')
     owner.persistence.admissions.recover(epoch=owner.epoch)
     monkeypatch.setattr(owner, '_schedule', lambda ref: None)
     await owner.resolve_unknown(actor, ref, first.admission_id, claim.generation)

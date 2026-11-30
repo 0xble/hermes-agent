@@ -38,7 +38,7 @@ async def test_recovery_skips_structurally_corrupt_canonical_neighbor(tmp_path):
     db = open_persistence(profile_scope(home=tmp_path))
     try:
         seed_session(db, "bot", "gui")
-        epoch = db.runtime.begin_epoch(instance_id="owner")
+        epoch = begin_runtime_epoch(db, instance_id="owner")
         healthy = _settled_admission(db, epoch, "healthy", "hello", "recovered")
         damaged = _settled_admission(db, epoch, "damaged", "bad", "should-not-be-read")
 
@@ -90,7 +90,7 @@ async def test_recovery_does_not_hide_real_admission_lookup_failure(tmp_path, ca
     db = open_persistence(profile_scope(home=tmp_path))
     try:
         seed_session(db, "bot", "gui")
-        db.runtime.begin_epoch(instance_id="owner")
+        begin_runtime_epoch(db, instance_id="owner")
         key = "c" * 32
         with _locked(tmp_path) as root:
             _write(

@@ -77,6 +77,10 @@ class RuntimeMetaMixin:
         epoch = self._state().snapshot["epoch"]
         return epoch or None
 
+    def epoch_holder(self) -> tuple[int, str] | None:
+        authority = self._state().snapshot
+        return (int(authority["epoch"]), str(authority["instance_id"])) if authority["epoch"] else None
+
     def has_mutation_receipt(self, principal_id: str, session_id: str, request_id: str) -> bool:
         for value in (principal_id, session_id, request_id):
             rows.text(value)

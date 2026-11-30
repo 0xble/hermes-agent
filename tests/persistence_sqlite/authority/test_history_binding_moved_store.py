@@ -10,6 +10,7 @@ from persistence.authority import runtime as rt
 from persistence.sqlite.authority._binding_history import BINDING_PREFIX
 from session_rules.legacy_local import bindings_agree, binding_names
 from tests.fixtures.storage_seed import seed_session
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 
 def _bound(profile, subject='owner'):
@@ -35,7 +36,7 @@ def test_import_links_a_parent_its_owner_imported_before_the_home_moved(store, t
     seed_session(store, 'parent', 'cli')
     store.state_meta.set(BINDING_PREFIX + 'parent', _bound(tmp_path / 'mac' / 'home'))
     actor = rt.HistoryActor(str(tmp_path / 'cloud'), 'owner', None, False)
-    epoch = store.runtime.begin_epoch(instance_id='owner')
+    epoch = begin_runtime_epoch(store, instance_id='owner')
     outcome = store.runtime.mutate(
         epoch, principal_id='owner', session_id='child', request_id='import', expected_revision=0,
         command=rt.Import(({'id': 'child', 'source': 'cli', 'parent_session_id': 'parent', 'messages': []},)),

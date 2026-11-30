@@ -42,7 +42,7 @@ def test_equal_bytes_under_different_basenames_are_fully_released(tmp_path, monk
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
     db = storage_handle(tmp_path)
     seed_session(db, 's', 'test')
-    epoch = db.runtime.begin_epoch(instance_id='current')
+    epoch = begin_runtime_epoch(db, instance_id='current')
     rows = []
     for name in ('a.png', 'b.png'):
         media = capture_native_media([_staged(name, 64)])

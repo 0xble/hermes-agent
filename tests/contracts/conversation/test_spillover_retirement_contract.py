@@ -13,6 +13,7 @@ from persistence.conversation.messages import NewMessage
 from persistence.conversation.sessions import NewSession, SessionLineageKind
 from persistence.housekeeping.maintenance import PruneCriteria
 from tests.contracts._scopes import MEDIA_ROOT
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 PREFIX = "gateway.spillover.retired.v1."
 
@@ -78,7 +79,7 @@ def test_a_prune_records_the_archives_of_the_ended_sessions_it_removes(backend, 
 def test_a_runtime_delete_records_the_archives_of_its_targets(backend, scope_a):
     store = backend.open(scope_a)
     _session(store, "sp-x", NewMessage(role="user", content="spillover/mut.txt"))
-    epoch = store.runtime.begin_epoch(instance_id="instance-spillover")
+    epoch = begin_runtime_epoch(store, instance_id="instance-spillover")
     row = store.sessions.get(SessionId("sp-x"))
     outcome = store.runtime.mutate(epoch, principal_id="p", session_id="sp-x", request_id="req-del", expected_revision=row.runtime_revision,
                                    expected_generation=row.runtime_generation, command=Delete(), media_root=MEDIA_ROOT, owner=None)

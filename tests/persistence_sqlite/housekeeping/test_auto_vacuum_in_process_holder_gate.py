@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import shutil
 
+import pytest
+
 from persistence.sqlite import SQLiteBackend
 from persistence.sqlite import _registry as registry
 from persistence.sqlite._holder import StoreHolder
@@ -20,6 +22,9 @@ from persistence.sqlite.conversation._store.messages import append_message
 from persistence.sqlite.conversation._store.sessions import create_session, end_session
 from session_retention import run_auto_prune_and_vacuum
 from tests.contracts._scopes import MEDIA_ROOT
+
+# Automatic pruning runs only inside the deletion window (``run_auto_prune_and_vacuum``); open it regardless of the clock.
+pytestmark = pytest.mark.usefixtures("_open_auto_maintenance_window")
 
 
 def _seed(path):

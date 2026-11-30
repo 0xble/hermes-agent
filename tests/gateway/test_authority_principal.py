@@ -8,6 +8,7 @@ from gateway.session_authority import LiveSession, SessionAuthority
 from gateway.session_controls import AuthorityConnection
 from persistence_assembly import open_persistence, profile_scope
 from tests.fixtures.storage_seed import seed_session
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 
 @pytest.mark.asyncio
@@ -15,7 +16,7 @@ from tests.fixtures.storage_seed import seed_session
 async def test_connection_preserves_server_grant(tmp_path, binding):
     with open_persistence(profile_scope(home=tmp_path)) as db:
         seed_session(db, 's', 'test')
-        epoch = db.runtime.begin_epoch(instance_id='current')
+        epoch = begin_runtime_epoch(db, instance_id='current')
         authority = SessionAuthority(SimpleNamespace(_draining=False), profile_id='owned',
                                      instance_id='current', epoch=epoch, persistence=storage_handle(tmp_path))
         authority.sessions['s'] = LiveSession(None, 'route')
@@ -45,7 +46,7 @@ async def test_question_response_does_not_grant_execution_control(tmp_path):
 
     with open_persistence(profile_scope(home=tmp_path)) as db:
         seed_session(db, 's', 'test')
-        epoch = db.runtime.begin_epoch(instance_id='current')
+        epoch = begin_runtime_epoch(db, instance_id='current')
         authority = SessionAuthority(SimpleNamespace(_draining=False), profile_id='owned',
                                      instance_id='current', epoch=epoch, persistence=storage_handle(tmp_path))
         authority.sessions['s'] = LiveSession(None, 'route')

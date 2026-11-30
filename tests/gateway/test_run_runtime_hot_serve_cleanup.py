@@ -13,6 +13,7 @@ import sys
 from tools.bot_live_delivery import _locked, _write
 from tests.fixtures.storage_seed import seed_session
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 
 class _Registry:
@@ -40,7 +41,7 @@ async def test_failed_hot_serve_retires_session_and_bot_recovery_tasks(monkeypat
 
     db = storage_handle(home)
     seed_session(db, "s", "gui")
-    epoch = db.runtime.begin_epoch(instance_id="hot-serve")
+    epoch = begin_runtime_epoch(db, instance_id="hot-serve")
     admission, _created = db.admissions.admit(
         epoch=epoch,
         principal_id="owner",

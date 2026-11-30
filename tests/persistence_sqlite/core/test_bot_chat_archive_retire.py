@@ -11,6 +11,7 @@ from persistence_assembly import open_persistence, profile_scope
 from session_retention import archive_sessions
 from tests.fixtures.storage_read import session_row
 from tests.fixtures.storage_seed import seed_messages, seed_session
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 
 def _sidebar(db, epoch, session_id, *, expected_revision=0, **fields):
@@ -22,7 +23,7 @@ def _sidebar(db, epoch, session_id, *, expected_revision=0, **fields):
 def test_sidebar_archive_mutation_retires_canonical_bot_chat(tmp_path, reaped):
     db = open_persistence(profile_scope(home=tmp_path))
     try:
-        epoch = db.runtime.begin_epoch(instance_id='owner')
+        epoch = begin_runtime_epoch(db, instance_id='owner')
         seed_session(db, 'canon', 'desktop')
         assert db.sessions.set_title('canon', CANONICAL_BOT_CHAT_TITLE)
         assert db.sessions.set_hidden('canon', True)
@@ -85,7 +86,7 @@ def test_archive_of_visible_reaped_bot_chat_retires_the_name(tmp_path, writer):
     poll and clicks keep landing in it."""
     db = open_persistence(profile_scope(home=tmp_path))
     try:
-        epoch = db.runtime.begin_epoch(instance_id='owner')
+        epoch = begin_runtime_epoch(db, instance_id='owner')
         seed_session(db, 'canon', 'gateway_botmode')
         assert db.sessions.set_title('canon', CANONICAL_BOT_CHAT_TITLE)
         db.sessions.end('canon', 'ws_orphan_reap')

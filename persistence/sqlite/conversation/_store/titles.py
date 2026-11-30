@@ -14,6 +14,7 @@ from persistence.sqlite.conversation._store.compression import _compression_tip_
 from persistence.sqlite.conversation._store.core import (
     CANONICAL_BOT_CHAT_TITLE, MAX_TITLE_LENGTH, _auto_title_collides, _session_row_dict, auto_title_holders,
 )
+from persistence.sqlite.conversation._store.deletion import visible_session_sql
 from persistence.sqlite.conversation._store.rules import _sanitize_surrogates
 from persistence.sqlite.conversation._store.sessions import _EMPTY_SESSION_WHERE, _LINEAGE_CTE_SQL, get_session
 from persistence.sqlite.conversation._store.sql_common import (
@@ -239,13 +240,15 @@ def set_auto_title(holder: StoreHolder, session_id: str, title: str, *, source: 
 
 def get_session_title(holder: StoreHolder, session_id: str) -> Optional[str]:
     """Get the title for a session, or None."""
-    row = holder._read_one("SELECT title FROM sessions WHERE id = ?", (session_id,))
+    row = holder._read_one(f"SELECT title FROM sessions WHERE {visible_session_sql('sessions.id')} AND id = ?",
+                           (session_id,))
     return row["title"] if row else None
 
 
 def get_session_title_source(holder: StoreHolder, session_id: str) -> Optional[str]:
     """Get the provenance of a session's title, or None when untitled."""
-    row = holder._read_one("SELECT title, title_source FROM sessions WHERE id = ?", (session_id,))
+    row = holder._read_one(f"SELECT title, title_source FROM sessions WHERE {visible_session_sql('sessions.id')} "
+                           "AND id = ?", (session_id,))
     return row["title_source"] if row and row["title"] is not None else None
 
 
@@ -298,7 +301,7 @@ def get_session_by_title(holder: StoreHolder, title: str) -> Optional[dict[str, 
     row = holder._read_one(
         "SELECT s.*, COALESCE(sp.prompt, s.system_prompt) AS _system_prompt_resolved "
         "FROM sessions s LEFT JOIN system_prompts sp ON sp.hash = s.system_prompt_hash "
-        "WHERE s.title = ?", (title,))
+        f"WHERE {visible_session_sql('s.id')} AND s.title = ?", (title,))
     if not row:
         return None
     session = _session_row_dict(row)
@@ -327,7 +330,7 @@ def resolve_session_by_title(holder: StoreHolder, title: str) -> Optional[str]:
     # Escape LIKE wildcards so "%"/"_" in titles cannot false-match.
     numbered = holder._read_all(
         "SELECT id, title, started_at FROM sessions "
-        "WHERE title LIKE ? ESCAPE '\\' ORDER BY started_at DESC",
+        f"WHERE {visible_session_sql('sessions.id')} AND title LIKE ? ESCAPE '\\' ORDER BY started_at DESC",
         (f"{_escape_like(title)} #%",))
     return numbered[0]["id"] if numbered else (exact["id"] if exact else None)
 

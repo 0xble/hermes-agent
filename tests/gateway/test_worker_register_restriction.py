@@ -30,7 +30,7 @@ async def test_worker_register_requires_the_owners_launched_worker(tmp_path, mon
     runner = SimpleNamespace(_draining=False, config=SimpleNamespace(multiplex_profiles=False),
                              _adapter_for_source=lambda source: None)
     authority = SessionAuthority(runner, profile_id='p', instance_id='owner',
-                                 epoch=db.runtime.begin_epoch(instance_id='owner'), persistence=db)
+                                 epoch=begin_runtime_epoch(db, instance_id='owner'), persistence=db)
     authority.sessions['owned'] = LiveSession(SimpleNamespace(platform=Platform.TELEGRAM, user_id='human'), 'route')
     ref = SessionRef('p', 'owned')
     child = subprocess.Popen([sys.executable, '-c', 'import sys; sys.stdin.read()'], stdin=subprocess.PIPE,  # noqa: ASYNC220 -- Popen returns immediately

@@ -48,14 +48,15 @@ def _now_iso() -> str:
 
 
 def _proc_fields(path: str, wanted: dict[str, str]) -> dict[str, int]:
-    """``{dst: int}`` for each ``src: dst`` key found in a ``Key: value`` /proc file."""
+    """``{dst: int}`` for each ``src: dst`` key found in a ``Key: value`` or ``key value``
+    (``/proc/vmstat``, cgroup ``memory.events``) file."""
     found: dict[str, int] = {}
     try:
         with open(path, encoding="utf-8-sig") as fh:
             for line in fh:
-                key = line.split(":", 1)[0]
+                key, *values = line.replace(":", " ", 1).split() or [""]
                 if key in wanted:
-                    found[wanted[key]] = int(line.split()[1])
+                    found[wanted[key]] = int(values[0])
                     if len(found) == len(wanted):
                         break
     except (OSError, ValueError, IndexError):
@@ -284,7 +285,10 @@ def _suspected_oom(mem: dict[str, Any]) -> bool:
 
 def detect_unclean_exit(home: Optional[Path] = None) -> Optional[dict[str, Any]]:
     """Evidence dict when the previous life died uncleanly, else ``None``. Read-only."""
-    sentinel = _read_json(get_lifecycle_sentinel_path(home))
+    return _unclean_exit_evidence(_read_json(get_lifecycle_sentinel_path(home)), home)
+
+
+def _unclean_exit_evidence(sentinel: Optional[dict[str, Any]], home: Optional[Path]) -> Optional[dict[str, Any]]:
     if not sentinel or sentinel.get("phase") != "running":
         return None
     from process_identity import persistent_record_pidns_checkable
@@ -306,6 +310,7 @@ def detect_unclean_exit(home: Optional[Path] = None) -> Optional[dict[str, Any]]
 
         hb = _read_json(get_loop_heartbeat_path(home)) or {}
     except Exception:
+        logger.debug("Heartbeat unreadable for unclean-exit evidence", exc_info=True)
         hb = {}
     if hb:
         evidence["last_heartbeat_at"] = hb.get("updated_at")
@@ -314,6 +319,11 @@ def detect_unclean_exit(home: Optional[Path] = None) -> Optional[dict[str, Any]]
         evidence["last_heartbeat_mem"] = mem
         if _suspected_oom(mem):
             evidence["suspected_oom"] = True
+    try:  # optional enrichment: a failure here must never cost the unclean-exit verdict
+        if scope := _oom_kill_scope(_heartbeat_oom_baseline(sentinel, hb)):
+            evidence["oom_kill_seen"], evidence["oom_kill_scope"] = True, scope
+    except Exception:
+        logger.debug("OOM-kill enrichment failed", exc_info=True)
     return evidence
 
 
@@ -475,9 +485,11 @@ def _warn_unclean_exit(evidence: dict[str, Any]) -> None:
     logger.warning(
         "Previous gateway life (pid=%s, started_at=%s) exited UNCLEANLY (no exit path ran — SIGKILL / OOM / "
         "VM death, or a process kill issued by the agent or one of its descendants, e.g. a pkill/taskkill of "
-        "the host interpreter image; see #113667). last_heartbeat_at=%s last_mem=%s suspected_oom=%s",
+        "the host interpreter image; see #113667). last_heartbeat_at=%s last_mem=%s suspected_oom=%s "
+        "oom_kill_seen=%s oom_kill_scope=%s",
         evidence.get("prior_pid"), evidence.get("prior_started_at"), evidence.get("last_heartbeat_at"),
         evidence.get("last_heartbeat_mem"), evidence.get("suspected_oom", False),
+        evidence.get("oom_kill_seen", False), evidence.get("oom_kill_scope"),
     )
 
 
@@ -504,7 +516,10 @@ def _report_watchdog_exit(sentinel: dict[str, Any], home: Optional[Path]) -> dic
 def record_startup(
     home: Optional[Path] = None, *, defer_integrity_check: bool = True,
 ) -> Optional[dict[str, Any]]:
-    """Detect an unclean prior life, preserve the journal-mode startup ordering, and claim.
+    """Boot entry point: report any unclean previous exit (evidence dict, also persisted
+    to ``gateway-exit-diag.log`` and logged at WARNING), or carry a watchdog exit's reason and
+    host memory pressure into the claim as ``prior_*`` (see ``_report_watchdog_exit``), then
+    claim the sentinel. Never raises. The journal mode orders the scan against the claim:
 
     Rollback journal (DELETE / unreadable header): the scan runs synchronously before this
     process claims the sentinel or opens any SessionDB writer, under a startup lease, and the
@@ -521,18 +536,19 @@ def record_startup(
     record is written before a daemon worker owns a copy of the evidence and runs the scan; the
     worker appends the completed verdict when finished.  A WAL reader never blocks writers; it
     only pins its snapshot, so checkpoints cannot reset ``state.db-wal`` until it ends
-    (``maintenance/gateway-loop-statedb-guard.md``).  Never raises.
+    (``maintenance/gateway-loop-statedb-guard.md``).
     """
     evidence: Optional[dict[str, Any]] = None
     watchdog_exit: dict[str, Any] = {}
     wal_mode: Optional[bool] = None
     try:
         home = _process_hermes_home() if home is None else home
-        evidence = detect_unclean_exit(home)
+        sentinel = _read_json(get_lifecycle_sentinel_path(home)) or {}  # one read for both verdicts
+        evidence = _unclean_exit_evidence(sentinel, home)
         if evidence is not None:
             _warn_unclean_exit(evidence)
         else:  # a watchdog's exit stamp is the only record of why the gateway restarted
-            watchdog_exit = _report_watchdog_exit(_read_json(get_lifecycle_sentinel_path(home)) or {}, home)
+            watchdog_exit = _report_watchdog_exit(sentinel, home)
     except Exception:
         logger.debug("Unclean-exit detection failed", exc_info=True)
     if evidence is not None:
@@ -570,6 +586,8 @@ def record_startup(
             claim["prior_unclean_exit"] = True
             if evidence.get("suspected_oom"):
                 claim["prior_suspected_oom"] = True
+            if evidence.get("oom_kill_seen"):
+                claim["prior_oom_kill_seen"], claim["prior_oom_kill_scope"] = True, evidence.get("oom_kill_scope")
         claim.update(watchdog_exit)
         _write_sentinel(claim, home)
     except Exception:
@@ -614,8 +632,10 @@ def run_deferred_integrity_check(
     on-disk mode decides, not config; an undeterminable mode is skipped too.
     """
     try:
-        path = _home_path(home, "state.db")
-        mode = _state_db_journal_mode(path) if path.exists() else "wal"
+        from persistence_assembly import profile_scope, store_location
+
+        path = store_location(profile_scope(home=_home_path(home)))
+        mode = _state_db_journal_mode(path) if path is not None and path.exists() else "wal"
         if mode != "wal":
             verdict = (f"skipped: rollback-journal store (journal_mode={mode or 'unknown'}), "
                        "scan would block live writes")

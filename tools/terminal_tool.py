@@ -182,6 +182,9 @@ from tools.environments.base import EnvironmentConnectionError
 # Tool description for LLM
 TERMINAL_TOOL_DESCRIPTION = """Run shell commands on the OS/shell/backend named in your environment section. The cwd and env persist between calls: activate a virtualenv or export once. Output is truncated, full text saved to a file; never pipe through head/tail just to shorten output.
 
+Persist: background=true, persist_on_release=true keeps the job alive across agent lifecycle cleanup (session end, /new, compression, error recovery, stop-on-max-iterations). Use ONLY for long-running jobs the user explicitly wants to outlive the conversation; the user can still stop it on purpose.
+Survive restart: background=true, survive_restart=true is only for bounded idempotent local non-PTY work (gates, tests, builds). It uses a file-backed wrapper and reports one completion after a gateway restart. Never use it for external writes; an explicit operator kill uses the dedicated process kill path.
+
 Foreground (default) returns when done, even with a high timeout; to wait a fixed time, sleep in the foreground, never a background or polling loop. Never use a standalone foreground sleep or timer to wait for another process; use the process wait action or run the actual command with its timeout. Health-check background servers separately; use process_manage for jobs. Trust the result's "cwd" after a cd."""
 
 # Appended by model_tools._rewrite_terminal only when the session has the tools they name: a

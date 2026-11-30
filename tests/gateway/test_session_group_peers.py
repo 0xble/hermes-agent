@@ -25,6 +25,7 @@ from persistence_assembly import open_persistence, profile_scope
 from tests.fixtures.storage_holder import raw_holder
 from tui_gateway.contracts import groups_bot_relay as contract
 from tui_gateway.contracts.registry import CANONICAL_METHODS
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 
 @pytest.fixture
@@ -39,7 +40,7 @@ def gateway(tmp_path, monkeypatch):
     adapter._run_idempotency_store.close()
     adapter._run_idempotency_store = RunIdempotencyStore(str(tmp_path / 'runs.db'))
     authority = SimpleNamespace(profile_id=str(home), instance_id='owner', db=db, persistence=db, events={},
-                                sessions={}, epoch=db.runtime.begin_epoch(instance_id='owner'),
+                                sessions={}, epoch=begin_runtime_epoch(db, instance_id='owner'),
                                 runner=SimpleNamespace(adapters={Platform.API_SERVER: adapter}))
     service = authority.hosted_room_service = CanonicalHostedRoomService(authority, None)
     service.runtime.status = lambda: {'running': True, 'stopping': False}
@@ -151,7 +152,7 @@ async def test_home_without_room_link_can_register_and_run_a_lent_member(gateway
     home.mkdir()
     with open_persistence(profile_scope(home=home)) as db:
         authority = SimpleNamespace(profile_id=str(home), instance_id='home', db=db, persistence=db, events={},
-                                    sessions={}, epoch=db.runtime.begin_epoch(instance_id='home'))
+                                    sessions={}, epoch=begin_runtime_epoch(db, instance_id='home'))
         with _profile_runtime_scope(home):
             service = authority.hosted_room_service = CanonicalHostedRoomService(authority, None)
         service.runtime.status = lambda: {'running': True, 'stopping': False}

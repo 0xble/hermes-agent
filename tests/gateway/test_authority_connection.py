@@ -10,6 +10,7 @@ from gateway.session_contract import CANONICAL_GATEWAY_PROTOCOL
 from gateway.session_controls import AuthorityConnection
 from tests.fixtures.storage_seed import seed_session
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 
 @pytest.mark.asyncio
@@ -17,7 +18,7 @@ async def test_repeated_resume_and_close_preserve_only_live_memberships(tmp_path
     db = storage_handle(tmp_path)
     try:
         seed_session(db, 's', 'test')
-        epoch = db.runtime.begin_epoch(instance_id='test')
+        epoch = begin_runtime_epoch(db, instance_id='test')
         authority = SessionAuthority(SimpleNamespace(), profile_id='test',
                                      instance_id='test', epoch=epoch, persistence=db)
         authority.sessions['s'] = LiveSession(None, 'route')
@@ -50,7 +51,7 @@ async def test_close_after_a_subscribed_session_was_deleted_releases_every_membe
     try:
         for sid in ('doomed', 'kept'):
             seed_session(db, sid, 'test')
-        epoch = db.runtime.begin_epoch(instance_id='test')
+        epoch = begin_runtime_epoch(db, instance_id='test')
         store = SimpleNamespace(_routing_persistence=storage_handle(tmp_path), retire_runtime_sessions=lambda ids: None)
         runner = SimpleNamespace(_draining=False, session_store=store, _evict_cached_agent=lambda route: None)
         authority = SessionAuthority(runner, profile_id='test', instance_id='test', epoch=epoch,
@@ -85,7 +86,7 @@ async def test_detach_releases_only_the_paired_subscription_without_stopping_exe
     try:
         for sid in ('a', 'b'):
             seed_session(db, sid, 'test')
-        epoch = db.runtime.begin_epoch(instance_id='test')
+        epoch = begin_runtime_epoch(db, instance_id='test')
         authority = SessionAuthority(SimpleNamespace(), profile_id='test',
                                      instance_id='test', epoch=epoch, persistence=db)
         for sid in ('a', 'b'):
@@ -131,7 +132,7 @@ async def test_stale_or_mismatched_pair_reports_detached_false_and_keeps_the_liv
     try:
         for sid in ('s', 'other'):
             seed_session(db, sid, 'test')
-        epoch = db.runtime.begin_epoch(instance_id='test')
+        epoch = begin_runtime_epoch(db, instance_id='test')
         authority = SessionAuthority(SimpleNamespace(), profile_id='test',
                                      instance_id='test', epoch=epoch, persistence=db)
         for sid in ('s', 'other'):
@@ -179,7 +180,7 @@ async def test_a_sqlite_failure_keeps_the_wire_error_and_logs_its_cause(tmp_path
     """Storage failures retain their client contract while leaving an operator diagnostic."""
     db = storage_handle(tmp_path)
     try:
-        epoch = db.runtime.begin_epoch(instance_id='test')
+        epoch = begin_runtime_epoch(db, instance_id='test')
         authority = SessionAuthority(SimpleNamespace(), profile_id='test', instance_id='test',
                                      persistence=db, epoch=epoch)
 
@@ -208,7 +209,7 @@ async def test_a_retrying_client_cannot_flood_the_log_with_storage_failures(tmp_
     once per method and error class, and a client-sized ``session_id`` is never copied whole."""
     db = storage_handle(tmp_path)
     try:
-        epoch = db.runtime.begin_epoch(instance_id='test')
+        epoch = begin_runtime_epoch(db, instance_id='test')
         authority = SessionAuthority(SimpleNamespace(), profile_id='test', instance_id='test',
                                      persistence=db, epoch=epoch)
 

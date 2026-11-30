@@ -3,7 +3,7 @@ import pytest
 from persistence.core.errors import AuthorityRefusal
 from persistence.sqlite.authority._admission_store import admit_session_input
 from persistence.sqlite.authority._mutation import mutate_runtime_session
-from persistence.sqlite.authority._runtime_ends import begin_runtime_epoch
+from tests.fakes.runtime_owner import begin_runtime_epoch
 from persistence.sqlite.conversation._store.messages import (
     append_message, append_messages_batch, archive_and_compact, get_messages, message_count, rewind_to_message,
 )

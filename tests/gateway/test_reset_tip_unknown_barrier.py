@@ -17,16 +17,17 @@ from persistence_assembly import open_persistence, profile_scope
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 from tests.gateway.restart_test_helpers import make_restart_runner, make_restart_source
 from tests.gateway.test_unknown_resolution_physical_worker import _local_reset
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 
 def _unknown_after_reset(tmp_path, runner):
     db = open_persistence(profile_scope(home=tmp_path))
-    epoch = db.runtime.begin_epoch(instance_id='crashed')
+    epoch = begin_runtime_epoch(db, instance_id='crashed')
     logical = _local_reset(db, epoch, 'logical', 'physical')
     db.admissions.admit(epoch=epoch, principal_id='human', session_id=logical,
                         request_id='turn', payload={'text': 'turn'})
     db.admissions.claim(epoch=epoch, session_id=logical)
-    epoch = db.runtime.begin_epoch(instance_id='restarted')
+    epoch = begin_runtime_epoch(db, instance_id='restarted')
     db.admissions.recover(epoch=epoch)  # the crashed turn is now 'unknown'
     return db, SessionAuthority(runner, profile_id='profile', instance_id='restarted', epoch=epoch,
                                 persistence=storage_handle(tmp_path))

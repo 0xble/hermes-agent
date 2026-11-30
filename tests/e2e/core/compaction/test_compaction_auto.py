@@ -33,6 +33,7 @@ from tests.e2e.core.compaction._helpers import (
 )
 from tests.fixtures.storage_read import conversation
 from tests.fixtures.storage_seed import ensure_session, seed_messages
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 
 @pytest.mark.parametrize("seed", SEEDS)
@@ -85,7 +86,7 @@ def test_preflight_rejection_archives_input_without_growing_model_history(
     history = conversation(sc.db, sc.session_id)
     store = None
     if worker_backed:
-        scope = dict(epoch=sc.db.runtime.begin_epoch(instance_id='owner'), execution_id='worker',
+        scope = dict(epoch=begin_runtime_epoch(sc.db, instance_id='owner'), execution_id='worker',
                      session_id=sc.session_id, generation=0)
         sc.db.worker_executions.register(**scope, kind='compute', adoption_secret='fixture')
         store = RuntimeSessionStore(

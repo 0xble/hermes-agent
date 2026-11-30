@@ -83,7 +83,7 @@ async def test_busy_voice_note_steers_with_transcript_folds_and_acks(tmp_path, m
         assert sent, 'no busy ack'
         assert _admitted(authority) == []  # steered text is inside the run, never replayed
     finally:
-        authority.persistence.close()
+        runner.session_store.close_all_db_handles()
 
 
 @pytest.mark.asyncio
@@ -105,7 +105,7 @@ async def test_busy_voice_note_interrupts_at_once_in_interrupt_mode(tmp_path, mo
         assert agent.interrupts == [((f'[User sent audio: {voice}]',), {})], agent.interrupts
         assert sent, 'no busy ack'
     finally:
-        authority.persistence.close()
+        runner.session_store.close_all_db_handles()
 
 
 def _goal_turn(runner, source, turn, agent):
@@ -154,7 +154,7 @@ async def _queued_behind(tmp_path, monkeypatch, opener, message_id, *, publish_p
         task.cancel()
         return _admitted(authority), agent.steers, agent.interrupts, sent
     finally:
-        authority.persistence.close()
+        runner.session_store.close_all_db_handles()
 
 
 @pytest.mark.asyncio
@@ -204,7 +204,7 @@ async def test_agent_origin_text_behind_machine_turn_does_not_preempt(tmp_path, 
         assert not await runner._hm_busy_preempt(event, source, runner._session_key_for_source(source))
         assert agent.interrupts == []
     finally:
-        authority.persistence.close()
+        runner.session_store.close_all_db_handles()
 
 
 @pytest.mark.asyncio
@@ -220,7 +220,7 @@ async def test_relay_event_behind_machine_turn_does_not_preempt(tmp_path, monkey
         assert not await runner._hm_busy_preempt(event, source, runner._session_key_for_source(source))
         assert agent.interrupts == []
     finally:
-        authority.persistence.close()
+        runner.session_store.close_all_db_handles()
 
 
 @pytest.mark.asyncio
@@ -441,7 +441,7 @@ async def test_preemption_after_the_machine_agent_finished_does_not_interrupt_th
         assert finished._interrupt_requested is False
         assert finished.run_first_iteration() is True and finished.api_calls == 1
     finally:
-        authority.persistence.close()
+        runner.session_store.close_all_db_handles()
 
 
 @pytest.mark.asyncio

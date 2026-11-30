@@ -10,6 +10,7 @@ from persistence.authority.runtime import Archive, Delete, Rename, SessionGone, 
 from persistence.conversation.sessions import CANONICAL_BOT_CHAT_TITLE, END_REASON_COMPRESSION, NewSession
 from tests.contracts._reference._authority import InjectedFailure, authority_state
 from tests.contracts.conftest import require_failpoints
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 PRINCIPAL = "principal-a"
 
@@ -28,30 +29,30 @@ def _mutate(store, epoch, session_id, command, *, request_id="req-1", expected_r
 def test_begin_epoch_is_monotonic_and_current_epoch_reads_it(backend, scope_a):
     store = backend.open(scope_a)
     assert store.runtime.current_epoch() is None
-    first = store.runtime.begin_epoch(instance_id="instance-a")
-    second = store.runtime.begin_epoch(instance_id="instance-b")
+    first = begin_runtime_epoch(store, instance_id="instance-a")
+    second = begin_runtime_epoch(store, instance_id="instance-b")
     assert (first, second) == (1, 2) and store.runtime.current_epoch() == 2
     for bad in ("", "x" * 1025, 7):
         with pytest.raises(AuthorityRefusal, match="^invalid_params$"):
-            store.runtime.begin_epoch(instance_id=bad)  # type: ignore[arg-type]
+            begin_runtime_epoch(store, instance_id=bad)  # type: ignore[arg-type]
 
 
 def test_epochs_are_scope_local(backend, scope_a, scope_b):
     store_a, store_b = backend.open(scope_a), backend.open(scope_b)
-    store_a.runtime.begin_epoch(instance_id="a")
+    begin_runtime_epoch(store_a, instance_id="a")
     assert store_b.runtime.current_epoch() is None
 
 
 def test_begin_epoch_on_a_store_without_a_profile_home_never_refuses(backend, scope_a):
     # CONTRACT: the ownership check reads the profile home; a store without one has no owner to fence out, so every bump is granted.
     first, second = backend.open(scope_a), backend.open(scope_a)
-    epochs = [first.runtime.begin_epoch(instance_id="instance-a"), second.runtime.begin_epoch(instance_id="instance-b"), first.runtime.begin_epoch(instance_id="instance-a")]
+    epochs = [begin_runtime_epoch(first, instance_id="instance-a"), begin_runtime_epoch(second, instance_id="instance-b"), begin_runtime_epoch(first, instance_id="instance-a")]
     assert epochs == [1, 2, 3] and first.runtime.current_epoch() == second.runtime.current_epoch() == 3
 
 
 def test_sidebar_flags_cover_the_compression_lineage_and_bump_each_revision(backend, scope_a):
     store = backend.open(scope_a)
-    epoch = store.runtime.begin_epoch(instance_id="instance-a")
+    epoch = begin_runtime_epoch(store, instance_id="instance-a")
     _seed(store, "s-root")
     store.sessions.end("s-root", END_REASON_COMPRESSION)
     _seed(store, "s-tip", parent="s-root")
@@ -71,7 +72,7 @@ def test_sidebar_flags_cover_the_compression_lineage_and_bump_each_revision(back
 
 def test_rename_and_archive_commands(backend, scope_a):
     store = backend.open(scope_a)
-    epoch = store.runtime.begin_epoch(instance_id="instance-a")
+    epoch = begin_runtime_epoch(store, instance_id="instance-a")
     _seed(store, "s-name")
     renamed = _mutate(store, epoch, "s-name", Rename("Planning"))
     assert renamed.result["title"] == store.sessions.get("s-name").title == "Planning"
@@ -83,7 +84,7 @@ def test_rename_and_archive_commands(backend, scope_a):
 
 def test_archive_commands_retire_the_canonical_bot_chat(backend, scope_a):
     store = backend.open(scope_a)
-    epoch = store.runtime.begin_epoch(instance_id="instance-a")
+    epoch = begin_runtime_epoch(store, instance_id="instance-a")
     for sid, command in (("s-bc-sidebar", Sidebar(archived=True)), ("s-bc-archive", Archive(True))):
         _seed(store, sid)
         store.sessions.set_title(sid, CANONICAL_BOT_CHAT_TITLE)
@@ -98,7 +99,7 @@ def test_archive_commands_retire_the_canonical_bot_chat(backend, scope_a):
 
 def test_fence_order_epoch_then_replay_then_existence_revision_generation_guard(backend, scope_a):
     store = backend.open(scope_a)
-    epoch = store.runtime.begin_epoch(instance_id="instance-a")
+    epoch = begin_runtime_epoch(store, instance_id="instance-a")
     _seed(store, "s-order")
     first = _mutate(store, epoch, "s-order", Sidebar(pinned=True))
     # CONTRACT: an exact retry replays its receipt even though its revision is now stale, and owes no event.
@@ -130,7 +131,7 @@ def test_fence_order_epoch_then_replay_then_existence_revision_generation_guard(
 
 def test_input_shape_refusals_come_before_the_store(backend, scope_a):
     store = backend.open(scope_a)
-    epoch = store.runtime.begin_epoch(instance_id="instance-a")
+    epoch = begin_runtime_epoch(store, instance_id="instance-a")
     _seed(store, "s-shape")
     for kwargs in ({"principal_id": ""}, {"request_id": "x" * 1025}, {"expected_revision": -1}, {"expected_revision": True}, {"expected_generation": -1}):
         call = {"principal_id": PRINCIPAL, "session_id": "s-shape", "request_id": "r", "expected_revision": 0, "command": Sidebar(pinned=True), "owner": None, **kwargs}
@@ -146,7 +147,7 @@ def test_input_shape_refusals_come_before_the_store(backend, scope_a):
 
 def test_mutation_receipts_carry_a_versioned_key_and_are_found_by_key_alone(backend, scope_a):
     store = backend.open(scope_a)
-    epoch = store.runtime.begin_epoch(instance_id="instance-a")
+    epoch = begin_runtime_epoch(store, instance_id="instance-a")
     _seed(store, "s-key")
     _mutate(store, epoch, "s-key", Sidebar(pinned=True), request_id="req-key")
     key, digest = mutation_receipt_key(PRINCIPAL, "s-key", "req-key", operation="sidebar", payload={"pinned": True}, expected_revision=0)
@@ -163,7 +164,7 @@ def test_crash_before_the_receipt_restores_every_table(backend, scope_a):
 
     require_failpoints(backend)
     store = backend.open(scope_a)
-    epoch = store.runtime.begin_epoch(instance_id="instance-a")
+    epoch = begin_runtime_epoch(store, instance_id="instance-a")
     _seed(store, "s-crash")
     authority_state(backend, scope_a).failpoints.arm(RECEIPT_FAILPOINT)
     with pytest.raises(InjectedFailure):
@@ -176,7 +177,7 @@ def test_crash_before_the_receipt_restores_every_table(backend, scope_a):
 
 def test_delete_retires_the_conversation_and_names_the_ids(backend, scope_a):
     store = backend.open(scope_a)
-    epoch = store.runtime.begin_epoch(instance_id="instance-a")
+    epoch = begin_runtime_epoch(store, instance_id="instance-a")
     _seed(store, "s-del")
     store.admissions.admit(epoch=epoch, principal_id="p", session_id="s-del", request_id="q", payload={"text": "q"})
     row = store.sessions.get("s-del")
@@ -196,7 +197,7 @@ def test_delete_retires_the_conversation_and_names_the_ids(backend, scope_a):
 
 def test_end_unless_ledger_busy_refuses_while_work_is_pending(backend, scope_a):
     store = backend.open(scope_a)
-    epoch = store.runtime.begin_epoch(instance_id="instance-a")
+    epoch = begin_runtime_epoch(store, instance_id="instance-a")
     _seed(store, "s-view")
     record, _ = store.admissions.admit(epoch=epoch, principal_id="p", session_id="s-view", request_id="q", payload={"text": "q"})
     assert store.runtime.end_unless_ledger_busy("s-view", session_key=None, end_reason="tui_close") is False
@@ -225,7 +226,7 @@ def _end(store, session_id, settled, epoch, **overrides):
 
 def test_end_after_settlement_ends_only_a_settled_quiet_session(backend, scope_a):
     store = backend.open(scope_a)
-    epoch = store.runtime.begin_epoch(instance_id="instance-a")
+    epoch = begin_runtime_epoch(store, instance_id="instance-a")
     _seed(store, "s-hook")
     settled = _settled_turn(store, "s-hook", epoch)
     assert _end(store, "s-none", settled, epoch) is False
@@ -242,10 +243,10 @@ def test_end_after_settlement_ends_only_a_settled_quiet_session(backend, scope_a
 def test_end_after_settlement_answers_false_on_a_stale_epoch(backend, scope_a):
     # The epoch fence is part of the conditional write: a stale epoch is a miss, not a refusal.
     store = backend.open(scope_a)
-    epoch = store.runtime.begin_epoch(instance_id="instance-a")
+    epoch = begin_runtime_epoch(store, instance_id="instance-a")
     _seed(store, "s-hook-fence")
     settled = _settled_turn(store, "s-hook-fence", epoch)
-    newer = store.runtime.begin_epoch(instance_id="instance-b")
+    newer = begin_runtime_epoch(store, instance_id="instance-b")
     assert _end(store, "s-hook-fence", settled, epoch) is False
     # CONTRACT: the admission's own epoch is admission_epoch, so a settlement under the old epoch ends under the new one.
     assert _end(store, "s-hook-fence", settled, newer) is True

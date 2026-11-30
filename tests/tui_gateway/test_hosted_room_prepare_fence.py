@@ -13,6 +13,7 @@ from tests.tui_gateway.test_hosted_room_peer_recovery import _peer_service
 from tests.tui_gateway.test_hosted_room_service import _FakePeerClient, _FakeRPC
 from tests.tui_gateway.test_hosted_room_approval_lifetime import (
     close_storage_handles, pending_approval as pending_approval_fixture)
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 pending_approval = pending_approval_fixture
 
@@ -80,7 +81,7 @@ def preparation(tmp_path, monkeypatch, nested):
         seeded = _peer_service(db, peer)
         route = seeded.peer_routes[("room-1", "member-peer")]
         authority = SimpleNamespace(db=db, persistence=db, profile_id=str(tmp_path),
-                                    epoch=db.runtime.begin_epoch(instance_id="test"))
+                                    epoch=begin_runtime_epoch(db, instance_id="test"))
         service = CanonicalHostedRoomService(authority, None)
         service.local_profiles = lambda: ("default",)
         service.peer_clients[("room-1", "member-peer")] = peer

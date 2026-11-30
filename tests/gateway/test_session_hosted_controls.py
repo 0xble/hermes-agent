@@ -19,7 +19,7 @@ def test_unknown_discard_is_exact_and_never_requeues(tmp_path, monkeypatch):
     class Service(CanonicalHostedRoomService):
         pass
     with open_persistence(profile_scope(home=tmp_path)) as db:
-        authority = SimpleNamespace(db=db, persistence=storage_handle(tmp_path), profile_id=str(tmp_path), epoch=db.runtime.begin_epoch(instance_id='test'))
+        authority = SimpleNamespace(db=db, persistence=storage_handle(tmp_path), profile_id=str(tmp_path), epoch=begin_runtime_epoch(db, instance_id='test'))
         service = Service(authority, None)
         gateway = local_authority_gateway_id()
         service.insert_room(room_id='room', name='Room', owner='alice', members=[

@@ -481,21 +481,11 @@ def mark_completion_delivered(delegation_id: str) -> bool:
 
 def claim_completion_delivery(delegation_id: str, claim_id: str) -> bool:
     """Claim one pending completion across competing consumers/processes."""
-    from tools.async_delegation import _CLAIM_LEASE_S, _DB_LOCK, _transaction, time, worker_ledger
+    from tools.async_delegation import _DB_LOCK, _ledger, worker_ledger
     if remote := worker_ledger():
         return remote.claim(delegation_id, claim_id)
-    now = time.time()
-    with _DB_LOCK, _transaction() as conn:
-        row = conn.execute(
-            "SELECT delivery_state FROM async_delegations WHERE delegation_id=?", (delegation_id,)).fetchone()
-        if row is None:
-            return True  # legacy event created before durable dispatch
-        cur = conn.execute("""UPDATE async_delegations SET delivery_claim=?, delivery_claimed_at=?,
-                      delivery_attempts=delivery_attempts+1, updated_at=?
-               WHERE delegation_id=? AND delivery_state='pending'
-                 AND (delivery_claim IS NULL OR delivery_claimed_at < ?)""",
-            (claim_id, now, now, delegation_id, now - _CLAIM_LEASE_S))
-        return cur.rowcount == 1
+    with _DB_LOCK, _ledger() as store:
+        return store.coordination.claim_delivery(delegation_id=delegation_id, claim_id=claim_id)
 
 
 def _hold_unresolved(evt: dict[str, Any], meta: dict[str, Any], exc: BaseException) -> None:

@@ -143,6 +143,8 @@ class TestSessionDbInitTimeout:
         assert error is None
         assert final_response == "ok"
         assert observed_homes == [profile_home]
+        assert mock_agent_cls.call_args.kwargs["session_db"] is fake_db
+        assert mock_agent_cls.call_args.kwargs["persistence"] is fake_db
 
     def test_run_job_does_not_hang_when_sessiondb_init_wedges(self, tmp_path, monkeypatch):
         """run_job fails before agent construction after 3 bounded init attempts."""
@@ -393,16 +395,21 @@ class TestSessionDbEarlyReturnCleanup:
 
 
 
-@pytest.mark.parametrize("wrong_store", [False, True], ids=["unavailable", "noncanonical"])
-def test_owner_store_failure_never_runs_unpersisted_agent(tmp_path, monkeypatch, wrong_store):
+@pytest.mark.parametrize("failure", ["unavailable", "noncanonical", "closed-owner"])
+def test_owner_store_failure_never_runs_unpersisted_agent(tmp_path, monkeypatch, failure):
     """An acquisition failure stops before constructing an unpersisted agent."""
     from persistence_assembly import profile_scope
 
+    wrong_store = failure != "unavailable"
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     owner_db = MagicMock()
-    # The owner's canonical handle: a borrow serving another store generation is refused.
+    # The owner's canonical handle: a borrow opened after the owner's store closed, or serving another
+    # store generation (its file was replaced), holds a store of its own and is refused.
     owner_persistence = MagicMock(scope=profile_scope(home=tmp_path))
-    owner_persistence.serves_same_store.return_value = False
+    if failure == "closed-owner":
+        owner_persistence.serves_same_store.side_effect = RuntimeError("persistence handle used after close")
+    else:
+        owner_persistence.serves_same_store.return_value = False
     other_db = MagicMock()
     job = {"id": "owner-db", "name": "test", "prompt": "hello"}
     with patch("cron.scheduler._hermes_home", tmp_path), \
@@ -426,3 +433,43 @@ def test_owner_store_failure_never_runs_unpersisted_agent(tmp_path, monkeypatch,
     owner_db.close.assert_not_called()
     owner_persistence.close.assert_not_called()
     assert other_db.close.call_count == (3 if wrong_store else 0)
+
+
+@pytest.mark.parametrize("replaced", [False, True])
+def test_a_store_replaced_under_the_owner_refuses_the_run(tmp_path, monkeypatch, replaced):
+    """A handle opened after state.db was replaced serves another generation, where the run's writes would miss
+    the owner's accepted-work record, so cron refuses it; an unreplaced store serves the run."""
+    import os
+    from types import SimpleNamespace
+
+    from cron.scheduler_session_store import CronSessionStoreUnavailable, _open_cron_session_db
+    from gateway import session_cron
+    from persistence.sqlite._holder import StoreHolder
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_holder import raw_holder
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("HERMES_CRON_SESSION_DB_TIMEOUT", "0")
+    job = {"id": "owner-db", "name": "test", "prompt": "hello"}
+    with open_persistence(profile_scope(home=tmp_path), eager=True) as persistence:
+        owner = SimpleNamespace(db=MagicMock(), persistence=persistence)
+        token = session_cron.bind_execution(owner, "owner-session", job["id"], "owner-fire")
+        try:
+            persistence.state_meta.set("who", "original")
+            if replaced:
+                donor = StoreHolder(tmp_path / "donor" / "state.db")
+                donor.set_meta("who", "replacement")
+                donor.close()
+                held = raw_holder(persistence)
+                with held._lock:
+                    held._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                os.replace(tmp_path / "donor" / "state.db", tmp_path / "state.db")
+                # The fork retries the borrow, then reports the store unavailable with the refusal as its cause.
+                with pytest.raises(CronSessionStoreUnavailable) as refused:
+                    _open_cron_session_db(job)
+                assert "canonical owner store" in str(refused.value.__cause__)
+            else:
+                with _open_cron_session_db(job) as store:
+                    assert store.state_meta.get("who") == "original"
+        finally:
+            session_cron._execution.reset(token)

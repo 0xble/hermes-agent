@@ -2,8 +2,8 @@
 
 
 from __future__ import annotations
-import hashlib
 import json
+import sqlite3
 import time
 from typing import Any, Optional
 from session_rules.turns import (
@@ -13,17 +13,26 @@ from session_rules.turns import (
 )
 from persistence.sqlite._state.common import _ended_by_compression, _json_or
 from hermes_state_incognito import WITHHELD
+from hermes_state_write_metrics import add_write_rows, current_write_metrics, timed_write_phase, write_phase
 from persistence.sqlite._holder import StoreHolder
 from persistence.sqlite._schema_ddl import (
     _MERGE_DISPLAY_META, _RESET_END_REASONS, _RESET_END_REASONS_SQL, _legacy_reset_child_sql, _sql_json_extract,
 )
 from persistence.sqlite.conversation._store.sql_common import _COMPRESSION_LOCK_ROW_SQL, _ENDED_ROW_SQL, _in_one_read, _placeholders
-from functools import partial
+from functools import partial, wraps
 from persistence.sqlite.conversation._store.compaction_display import later_tool_copy_ids, not_a_later_tool_copy_sql
 from persistence.sqlite.conversation._store.core import REACTIONS_METADATA_KEY, _CONTENT_JSON_PREFIX, _CONVERSATION_ROW_COLUMNS
+from persistence.sqlite.conversation._store.deletion import visible_session_sql
+
+# A retired session awaiting its paged reclaim is deleted: its remaining rows are never read back.
+_VISIBLE_MESSAGE_SQL = visible_session_sql("session_id")
+from persistence.sqlite.conversation._store.display_fold import (
+    _begin_display_fold, _display_fold_plan, _reconcile_display_orders, _seed_display_removals,
+)
 from persistence.sqlite.conversation._store.identity import (
-    _absorbed_uids_json, _restore_identity_columns, _stable_tool_key, _tool_call_uid_map, _tool_call_uid_or_none,
-    _tool_call_uids_json, _uid_list,
+    _absorbed_uids_json, _carried_tail_slots as _uid_carried_tail_slots, _compaction_messages,
+    _newest_message_uid_rows, _restore_identity_columns, _stable_tool_key, _tool_call_uid_map,
+    _tool_call_uid_or_none, _tool_call_uids_json, _uid_list, _unrepresented_tail_rows, display_identity,
 )
 from persistence.sqlite.conversation._store.messages_sql import (
     DISPLAY_VISIBLE_SQL, _ACTIVE_IDS_SQL, _ARCHIVE_ACTIVE_SQL, _BUMP_GENERATION_SQL, _DELETE_COMPRESSION_LOCK_SQL,
@@ -144,6 +153,11 @@ def _check_transcript_write_guards(holder: StoreHolder, conn, session_id: str, c
     from persistence.sqlite._state.errors import SessionCompressionInProgressError
     from persistence.sqlite._state.errors import CompressionSessionClosedError, SessionTurnLeaseLostError
     from persistence.sqlite.conversation._store.compression import _session_turn_lease_key_on_conn
+    from persistence.sqlite.conversation._store.retirement import reclaim_pending
+    if reclaim_pending(conn, session_id):
+        # A retired transcript awaiting its paged reclaim accepts no row: the reclaim must converge. Worded as
+        # the session-row foreign key's own refusal, so it classifies as the row being gone (SessionRowMissing).
+        raise sqlite3.IntegrityError(f"FOREIGN KEY constraint failed: session {session_id!r} was deleted")
     # NOTE (#75316 redesign): appends do NOT check compression_locks. The lock's job is to stop two
     # COMPRESSIONS colliding, not to fence ordinary transcript writes. Concurrent appends during a
     # compression are safe by construction: archive_and_compact() commits against a watermark captured
@@ -433,9 +447,13 @@ def _execute_transcript_write(holder: StoreHolder, fn, messages: list[dict[str, 
                 else:
                     msg[key] = value
 
+    # The retry wrapper keeps the real callback's name for the long-hold warning's attribution, and the
+    # warning names the session and how many caller rows the write carries.
+    @wraps(fn)
     def _attempt(conn):
         _restore()
         return fn(conn)
+    kwargs.setdefault('input_rows', len(messages))
     try:
         return holder._execute_write(_attempt, **kwargs)
     except BaseException:
@@ -605,47 +623,16 @@ def _carry_parent_timestamps(holder: StoreHolder, conn, parent_session_id: str, 
         return  # Best-effort: a failed carry falls back to the publish-time stamp, never breaks publish.
 
 
+@timed_write_phase("insert_incl_fts")
 def _insert_message_rows(holder: StoreHolder, conn, session_id: str, messages: list[dict[str, Any]], *,
                          prune_checkpoints: bool = True) -> tuple[int, int]:
     """Insert *messages* as fresh active rows in the caller's txn -> ``(inserted, tool_call_count)``.
     Never touches sessions.* counters (callers reconcile differently); reasoning kept for assistant rows.
     A caller that re-archives some rows afterwards passes ``prune_checkpoints=False`` and prunes once they
-    are archived again (:meth:`_prune_shadowed_checkpoints`)."""
-    now_ts = time.time()
-    inserted = tool_calls_total = 0
-    batch_tool_index: dict[str, str] = {}
-    if messages:
-        from persistence.sqlite._schema import _disable_fts_automerge_for_writer
-        _disable_fts_automerge_for_writer(holder, conn.cursor())
-    for msg in messages:
-        role = msg.get("role", "unknown")
-        tool_calls = _parse_tool_calls(msg.get("tool_calls"))
-        message_timestamp = _coerce_timestamp(msg.get("timestamp"), now_ts)
-        # The durable per-message id: kept when the dict carries one (a copy of an already-stored
-        # message), minted and stamped on the dict otherwise. Stamped BEFORE the bind so the row and
-        # the live dict never disagree. Tool calls get their per-occurrence ids the same way.
-        stamp_message_uid(msg)
-        _stamp_tool_call_uids(msg, tool_calls, batch_tool_index)
-        cur = conn.execute(_INSERT_MESSAGE_SQL, _message_row_params(holder,
-            session_id, role, msg, tool_calls, message_timestamp, keep_reasoning=role == "assistant"))
-        # Keep the caller's live row aligned with the durable identity. Rows created without an explicit
-        # timestamp (notably mid-turn steers) may be carried through several compaction generations; if
-        # the generated timestamp exists only in SQLite, every copy receives a new identity and renders
-        # as another logical message.
-        msg["timestamp"] = message_timestamp
-        if cur.lastrowid is not None:
-            msg["_row_id"] = cur.lastrowid
-        inserted += 1
-        tool_calls_total += _tool_calls_count(tool_calls)
-        now_ts = max(now_ts, message_timestamp) + 1e-6
-    if prune_checkpoints:
-        _prune_shadowed_checkpoints(holder, conn, session_id, messages)
-    # Every inserter (flush, compaction clone, replace, rotation handoff, import) gets the new rows' own
-    # stored-row digest, so a later re-flush of these dicts takes the versioned rewrite path instead of the
-    # legacy one. One batched SELECT; hash the STORED rows (column affinity rewrites bind values).
-    from persistence.sqlite.conversation._store.transcript_repair import stamp_inserted_row_snapshots
-    stamp_inserted_row_snapshots(conn, session_id, messages)
-    return inserted, tool_calls_total
+    are archived again (:meth:`_prune_shadowed_checkpoints`). Rows go in bounded pages
+    (:mod:`message_insert`), all inside the caller's one transaction."""
+    from persistence.sqlite.conversation._store.message_insert import insert_message_rows
+    return insert_message_rows(holder, conn, session_id, messages, prune_checkpoints=prune_checkpoints)
 
 
 def _prune_shadowed_checkpoints(holder: StoreHolder, conn, session_id: str, live_messages: list[dict[str, Any]]) -> None:
@@ -792,6 +779,7 @@ def _tail_rows_after_watermark(holder: StoreHolder, conn, sql: str, params) -> t
     return [int(r["id"]) for r in rows], sum(_tool_calls_len(r["tool_calls"]) for r in rows)
 
 
+@timed_write_phase("clone_incl_fts")
 def _clone_message_rows(holder: StoreHolder, conn, tail_ids: list[int], *, session_id: Optional[str] = None) -> None:
     """Pure-SQL clone of *tail_ids* as fresh live rows (new id/display order, active=1, compacted=0;
     message payload columns stay byte-exact and FTS triggers index the clones), into *session_id* when given."""
@@ -801,17 +789,72 @@ def _clone_message_rows(holder: StoreHolder, conn, tail_ids: list[int], *, sessi
     # still display-visible (the source may just have become rewind-only).
     skip = ("id", "active", "compacted", "display_order") + (("session_id",) if retarget else ())
     col_list = ", ".join(c for c in _message_column_names(holder, conn) if c not in skip)
-    conn.execute(
+    cursor = conn.execute(
         f"INSERT INTO messages ({col_list}, {'session_id, ' if retarget else ''}active, compacted) "
         f"SELECT {col_list}, {'?, ' if retarget else ''}1, 0 FROM messages "
         f"WHERE id IN ({_placeholders(tail_ids)}) ORDER BY id",
         [session_id, *tail_ids] if retarget else tail_ids)
+    add_write_rows("cloned", cursor.rowcount)
+
+
+def prepare_carried_tail(holder: StoreHolder, conn, tail_ids: list[int], messages: list[dict[str, Any]]):
+    """Keep UID deduplication from mistaking a stale version for the current tail.
+
+    A rewritten fragment that cannot prove the current stored version is a separate
+    compaction occurrence. Its old UID cannot suppress the concurrent current row.
+    Proven carries retain their UID and consume the existing row exactly once.
+    """
+    from persistence.sqlite.conversation._store.coverage import _carried_tail_ids
+    carried, weak = _carried_tail_ids(holder, conn, tail_ids, messages)
+    unclaimed = [row_id for row_id in tail_ids if row_id not in carried]
+    rows = conn.execute(
+        f"SELECT id, message_uid FROM messages WHERE id IN ({_placeholders(unclaimed)})", unclaimed,
+    ).fetchall() if unclaimed else []
+    uids = {row[1] for row in rows if row[1]}
+    claimed_slots = set(carried.values())
+    claimed_uids = {messages[index].get(MESSAGE_UID) for index in claimed_slots}
+    # A superseded physical version is display history, never a second active occurrence.
+    weak.update(row[0] for row in rows if row[1] in claimed_uids)
+    for index, message in enumerate(messages):
+        if index not in claimed_slots and message.get(MESSAGE_UID) in uids:
+            for key in (MESSAGE_UID, "_row_id", DB_ROW_SNAPSHOT):
+                message.pop(key, None)
+            stamp_message_uid(message)
+    return carried, weak
+
+
+def archive_message_rows(conn, session_id: str, rewind_ids: list[int], *, exclude_rewound: bool = False) -> None:
+    """Keep rewound rows out of display history and archive the remaining active generation."""
+    with write_phase("archive_mark_inactive"):
+        archive_sql, archive_params = _ARCHIVE_ACTIVE_SQL, [session_id]
+        if rewind_ids:
+            placeholders = _placeholders(rewind_ids)
+            cursor = conn.execute(
+                "UPDATE messages SET active = 0, compacted = 0 "
+                f"WHERE session_id = ? AND id IN ({placeholders})", [session_id, *rewind_ids])
+            add_write_rows("rewound", cursor.rowcount)
+            if exclude_rewound:
+                archive_sql += f" AND id NOT IN ({placeholders})"
+                archive_params += rewind_ids
+        cursor = conn.execute(archive_sql, archive_params)
+        add_write_rows("archived", cursor.rowcount)
+
+
+def clone_tail_survivors(holder: StoreHolder, conn, tail_ids: list[int], *,
+                         session_id: Optional[str] = None) -> tuple[int, int]:
+    """Clone the concurrent tail's newest generation per ``message_uid`` that the compaction handoff did
+    not already insert into the target, returning ``(cloned, tool_calls)`` for the session counters."""
+    rows = _unrepresented_tail_rows(conn, tail_ids, session_id) if tail_ids else []
+    if not rows:
+        return 0, 0
+    _clone_message_rows(holder, conn, [int(row["id"]) for row in rows], session_id=session_id)
+    return len(rows), sum(_tool_calls_len(row["tool_calls"]) for row in rows)
 
 
 def _archive_named_rows(
     holder: StoreHolder, conn, session_id: str, compacted_messages: list[dict[str, Any]], covered: list[int], *,
     tail_count: int, carried_messages: Optional[list[dict[str, Any]]], patched_model_config: Any,
-    patch: bool, merged_away: set[int],
+    patch: bool, merged_away: set[int], fold_plan: Any = None,
 ) -> int:
     """Archive *covered* as summarized and clone every other active row after the new set.
 
@@ -819,51 +862,40 @@ def _archive_named_rows(
     in *covered*. They take the concurrent-append path: rewind the original, insert the
     compacted transcript, then clone them so they stay live and searchable once each.
     """
-    from persistence.sqlite.conversation._store.coverage import (
-        _carried_tail_ids, _carried_tail_slots, _resolve_carried_row_ids, _tail_originals,
-    )
-    active_ids = [int(row["id"]) for row in conn.execute(_ACTIVE_IDS_SQL, (session_id,)).fetchall()]
-    covered_set = set(covered)
-    carried_ids = _resolve_carried_row_ids(holder, conn, session_id, carried_messages or [])
-    covered_set.update(carried_ids)
-    unseen = [row_id for row_id in active_ids if row_id not in covered_set]
-    covered_active = [row_id for row_id in active_ids if row_id in covered_set]
-    # An unseen row the compacted set already carries is superseded by that copy, not cloned (#137197).
-    carried_unseen, weak_claims = _carried_tail_ids(holder, conn, unseen, compacted_messages)
-    clone_ids = [row_id for row_id in unseen if row_id not in carried_unseen]
-    tail_below = tail_count - _carried_tail_slots(carried_unseen, len(compacted_messages), tail_count)
-    rewind_ids = list(carried_ids)
-    if tail_below > 0:
-        rewind_ids += _tail_originals(covered_active, tail_below, merged_away)
-    # A weak claim (a rewritten carry naming the row) is archived as compacted history, never rewound out of display.
-    rewind_ids += [row_id for row_id in unseen if row_id not in weak_claims]
-    rewind_ids = list(dict.fromkeys(rewind_ids))
-    if rewind_ids:
-        placeholders = _placeholders(rewind_ids)
-        conn.execute(
-            "UPDATE messages SET active = 0, compacted = 0 "
-            f"WHERE session_id = ? AND id IN ({placeholders})",
-            [session_id, *rewind_ids])
-    conn.execute(_ARCHIVE_ACTIVE_SQL, (session_id,))
+    from persistence.sqlite.conversation._store.coverage import _resolve_carried_row_ids, _tail_originals
+    with write_phase("archive_enumerate"):
+        active_ids = [int(row["id"]) for row in conn.execute(_ACTIVE_IDS_SQL, (session_id,)).fetchall()]
+        covered_set = set(covered)
+        carried_ids = _resolve_carried_row_ids(holder, conn, session_id, carried_messages or [])
+        covered_set.update(carried_ids)
+        unseen = [row_id for row_id in active_ids if row_id not in covered_set]
+        covered_active = [row_id for row_id in active_ids if row_id in covered_set]
+        rewind_ids = list(carried_ids)
+        # Tail slots carried from unseen (concurrent) rows never consume a positional rewind below them.
+        tail_below = tail_count - _uid_carried_tail_slots(conn, unseen, compacted_messages, tail_count)
+        if tail_below > 0:
+            rewind_ids += _tail_originals(covered_active, tail_below, merged_away)
+        rewind_ids += unseen
+        rewind_ids = list(dict.fromkeys(rewind_ids))
+    _seed_display_removals(holder, conn, session_id, fold_plan, rewind_ids)
+    archive_message_rows(conn, session_id, rewind_ids)
     # Same identity carry as publish_compression_child (#59661): carried tail copies keep the
     # durable row's timestamp so display dedupe still collapses generations. Donors are active-only;
     # the rewound/archived originals above never donate, so this is a no-op for a clean compaction.
-    _carry_parent_timestamps(holder, conn, session_id, compacted_messages)
-    inserted, tool_calls_total = _insert_message_rows(holder, conn, session_id, compacted_messages)
-    if clone_ids:
-        _ids, unseen_tool_calls = _tail_rows_after_watermark(holder,
-            conn,
-            f"SELECT id, tool_calls FROM messages WHERE id IN ({_placeholders(clone_ids)}) ORDER BY id",
-            tuple(clone_ids))
-        _clone_message_rows(holder, conn, clone_ids)
-        inserted += len(clone_ids)
+    with write_phase("archive_timestamp_carry"):
+        _carry_parent_timestamps(holder, conn, session_id, compacted_messages)
+    inserted, tool_calls_total = _insert_message_rows(holder, conn, session_id, _compaction_messages(compacted_messages))
+    if unseen:
+        cloned, unseen_tool_calls = clone_tail_survivors(holder, conn, unseen)
+        inserted += cloned
         tool_calls_total += unseen_tool_calls
     # A carried copy whose stored identity was computed differently lands in its own
     # display_order group and would project twice; re-fold before publishing (#122167).
-    _reconcile_display_orders(holder, conn, session_id)
-    conn.execute(
-        f"{_SET_COUNTERS_SQL}{', model_config = ?' if patch else ''} WHERE id = ?",
-        (inserted, tool_calls_total, *((patched_model_config,) if patch else ()), session_id))
+    _reconcile_display_orders(holder, conn, session_id, fold_plan)
+    with write_phase("session_counters"):
+        conn.execute(
+            f"{_SET_COUNTERS_SQL}{', model_config = ?' if patch else ''} WHERE id = ?",
+            (inserted, tool_calls_total, *((patched_model_config,) if patch else ()), session_id))
     return inserted
 
 
@@ -882,25 +914,31 @@ def archive_and_compact(holder: StoreHolder, session_id: str, compacted_messages
     compacted set by a pure-SQL clone (fresh ids); ``None`` archives everything. *covered_ids*: the
     rows the compressor actually held. When proved, only those are summarized; every other active
     row is cloned after the new set, so a gap below the newest held id is not archived unseen.
-    ``None`` keeps the watermark path. *unresolved_held*: held dicts with no row id, matched inside
-    the transaction. *lock_holder*: verified
+    ``None`` keeps the watermark path. *unresolved_held*: held dicts with no row id, matched in a read-only
+    snapshot before the writer transaction. *lock_holder*: verified
     in-txn so a reclaimed lease fails instead of clobbering the winner. *tail_count*: the LAST N compacted
     rows are the verbatim carried tail; *carried_messages* names exact durable originals carried forward
     verbatim when they are not a contiguous suffix (micro-compaction's prefix + marker + suffix shape).
-    They are resolved inside this transaction by row id when present, else by unique durable identity +
+    They are resolved by row id when present, else by unique durable identity +
     timestamp. Those originals and the clones' originals are superseded duplicates and get rewind flags
     (``active=0, compacted=0``) so search doesn't return each carried message once per compaction.
     ``held_for_cas``: the caller's held message dicts for the lease-less staleness gate — re-verified
-    against the live rows INSIDE this transaction (see :meth:`held_row_mismatches`), so a rewrite that
+    against a read-only snapshot (see :meth:`held_row_mismatches`), fenced by a freshness check
+    INSIDE this transaction, so a rewrite that
     lands after the caller's precheck aborts the commit as :class:`HeldRowRewrittenError` before any
     row is archived (#124102). The lease path leaves it ``None``: its lease rules out an overlapping
     rewrite, and the turn's own writes are the ones a CAS here would misread.
     ``model_config_patch`` merges in the same txn (``None`` removes a key).
 
     *held_messages*: the history a LEASE-LESS caller (proactive prune, micro-compaction) rewrote. Checked
-    in the transaction: an active summary row it does not hold means another compaction committed
+    in the fenced snapshot: an active summary row it does not hold means another compaction committed
     after it loaded that history, so publishing would put a stale generation beside the winner (the
     whole pre-compaction transcript re-inserted). Raises ``StaleHeldHistory`` and writes nothing.
+
+    Writer-lock hold: the display re-fold is planned on a reader snapshot before each attempt
+    (:func:`_display_fold_plan`) and applied to the affected groups only, and an expensive coverage
+    proof is prepared on a snapshot too (``compaction_prepare``); both are revalidated inside the
+    transaction, so the hold does not scale with the session's compacted history.
 
     Concurrent-append safety (#75316): when *watermark* is provided (the value of
     :meth:`get_active_message_watermark` captured at compression START), rows that arrived during the
@@ -911,17 +949,33 @@ def archive_and_compact(holder: StoreHolder, session_id: str, compacted_messages
     rows fresh ids; consumers that reference durable row ids re-resolve by content (see 3e8ab0610).
     A tail row that *compacted_messages* already carries (the compressor held it, and it was flushed
     above the watermark or left unnamed) is not cloned: the carried copy is its one live row and the
-    original takes rewind flags (#137197).
+    original takes rewind flags (#137197). Each ``message_uid`` stays active once: the handoff keeps
+    the last position of a repeated uid, and a tail row whose uid the handoff already inserted is not cloned.
     """
     from persistence.sqlite.conversation._store.compaction_prepare import execute_prepared_compaction
     proof_options = {'covered_ids': covered_ids, 'unresolved_held': unresolved_held, 'watermark': watermark,
                      'held_messages': held_messages, 'held_for_cas': held_for_cas}
-    return execute_prepared_compaction(holder, lambda prepared: _execute_transcript_write(
-        holder, lambda conn: _archive_and_compact_on_conn(holder,
-            conn, session_id, compacted_messages, model_config_patch=model_config_patch,
-            lock_holder=lock_holder, tail_count=tail_count, carried_messages=carried_messages,
-            prepared=prepared, **proof_options),
-        compacted_messages, session_id=session_id, skip_result=WITHHELD), session_id, proof_options)
+
+    def write(prepared):
+        # Planned before every attempt, outside the writer lock; the transaction proves it still holds.
+        fold_plan = _display_fold_plan(holder, session_id)
+
+        def commit(conn):
+            metrics = current_write_metrics.get()
+            if metrics is not None and prepared is not None:
+                metrics.add_time('compaction_prepare', prepared.elapsed_s)
+            return _archive_and_compact_on_conn(holder,
+                conn, session_id, compacted_messages, model_config_patch=model_config_patch,
+                lock_holder=lock_holder, tail_count=tail_count, carried_messages=carried_messages,
+                prepared=prepared, fold_plan=fold_plan, **proof_options)
+        commit.__qualname__ = "archive_and_compact"
+        return _execute_transcript_write(holder, commit, compacted_messages, session_id=session_id,
+                                         skip_result=WITHHELD)
+
+    inserted = execute_prepared_compaction(holder, write, session_id, proof_options)
+    # The caller adopts the committed generation in memory: one dict per message_uid, as stored.
+    compacted_messages[:] = _newest_message_uid_rows(compacted_messages)
+    return inserted
 
 
 def _archive_and_compact_on_conn(
@@ -932,84 +986,83 @@ def _archive_and_compact_on_conn(
         covered_ids: Optional[list[int]] = None,
         unresolved_held: Optional[list[dict[str, Any]]] = None,
         held_for_cas: Optional[list[dict[str, Any]]] = None,
-        held_messages: Optional[list[dict[str, Any]]] = None, prepared=None) -> int:
+        held_messages: Optional[list[dict[str, Any]]] = None, prepared=None, fold_plan=None) -> int:
     """:meth:`archive_and_compact` on the caller's write transaction (never commits). The owner
     and the worker/canonical-mutation verbs share this one body so they cannot drift.
 
     *held_messages*: the history a LEASE-LESS caller (proactive prune, micro-compaction) rewrote. An
     active summary row it does not hold means another compaction committed after it loaded that
     history; raises ``StaleHeldHistory`` before any row moves. *prepared*: the proof a snapshot reader
-    computed before this transaction (``compaction_prepare``), used once its freshness token still holds."""
-    from persistence.sqlite._state.errors import SessionCompressionInProgressError
+    computed before this transaction (``compaction_prepare``), used once its freshness token still holds.
+    *fold_plan*: the display fold planned off the lock (:func:`_display_fold_plan`); ``None`` folds the
+    whole session here."""
+    from persistence.sqlite._state.errors import CompressionLeaseLostError
     from persistence.sqlite.conversation._store.compaction_prepare import compaction_proof
     from persistence.sqlite.conversation._store.coverage import (
-        _carried_tail_ids, _carried_tail_slots, _resolve_carried_row_ids, _uncounted_merged_rows,
+        _carried_tail_slots, _resolve_carried_row_ids, _uncounted_merged_rows,
     )
     from persistence.sqlite.conversation._store.sessions import _merge_model_config_json
-    if lock_holder is not None:
-        lock_row = conn.execute(_COMPRESSION_LOCK_ROW_SQL, (session_id,)).fetchone()
-        if lock_row is None or lock_row["holder"] != lock_holder or float(lock_row["expires_at"]) <= time.time():
-            raise SessionCompressionInProgressError(
-                f"Compression lease for {session_id!r} lost before commit; refusing to publish a stale compaction")
-    patch = model_config_patch is not None
-    # on_missing="raise": never commit against a vanished session row (caller keeps the original).
-    patched_model_config = _merge_model_config_json(holder,
-        conn, session_id, model_config_patch, on_missing="raise") if patch else None
-    # Held-history and CAS gates, then the coverage proof (#124102): prepared on a snapshot reader
-    # and revalidated here, or computed on this connection, before any row moves.
-    proved = compaction_proof(holder, conn, session_id, prepared, covered_ids, unresolved_held, watermark,
-                              held_messages, held_for_cas)
+    with write_phase("compaction_prepare"):
+        if lock_holder is not None:
+            lock_row = conn.execute(_COMPRESSION_LOCK_ROW_SQL, (session_id,)).fetchone()
+            if lock_row is None or lock_row["holder"] != lock_holder or float(lock_row["expires_at"]) <= time.time():
+                raise CompressionLeaseLostError(
+                    f"Compression lease for {session_id!r} lost before commit; refusing to publish a stale compaction")
+        # Held-history and CAS gates, then the coverage proof (#124102): prepared on a snapshot reader
+        # and revalidated here, or computed on this connection, before any row moves.
+        proved = compaction_proof(holder, conn, session_id, prepared, covered_ids, unresolved_held, watermark,
+                                  held_messages, held_for_cas)
+        patch = model_config_patch is not None
+        # on_missing="raise": never commit against a vanished session row (caller keeps the original).
+        patched_model_config = _merge_model_config_json(holder,
+            conn, session_id, model_config_patch, on_missing="raise") if patch else None
+    affected_fold = _begin_display_fold(holder, conn, fold_plan)
     if proved is not None:
         return _archive_named_rows(holder,
             conn, session_id, compacted_messages, proved[0], tail_count=tail_count,
             carried_messages=carried_messages, patched_model_config=patched_model_config, patch=patch,
-            merged_away=proved[1])
-    tail_ids: list[int] = [] if watermark is None else [int(row["id"]) for row in conn.execute(
-        "SELECT id FROM messages WHERE session_id = ? AND active = 1 AND id > ? ORDER BY id",
-        (session_id, int(watermark))).fetchall()]
-    # A concurrent-tail row the compacted set already carries is superseded by that copy, not
-    # cloned beside it (#137197); its carried dict then has no original below the watermark.
-    carried_tail, weak_claims = _carried_tail_ids(holder, conn, tail_ids, compacted_messages)
-    clone_ids = [row_id for row_id in tail_ids if row_id not in carried_tail]
-    _ids, tail_tool_calls = ([], 0) if not clone_ids else _tail_rows_after_watermark(holder,
-        conn, f"SELECT id, tool_calls FROM messages WHERE id IN ({_placeholders(clone_ids)}) ORDER BY id",
-        tuple(clone_ids))
-    tail_below = tail_count - _carried_tail_slots(carried_tail, len(compacted_messages), tail_count)
-    # Rewind targets sit AT/BELOW the watermark (all the compressor saw); unbounded, a
-    # concurrent append would steal a LIMIT slot.
-    rewind_ids: list[int] = _resolve_carried_row_ids(holder,
-        conn, session_id, carried_messages or [])
-    if tail_below > 0:
-        bound = watermark is not None
-        rewind_ids += [int(row["id"]) for row in conn.execute(
-            f"SELECT id FROM messages WHERE session_id = ? AND active = 1{' AND id <= ?' if bound else ''} "
-            "ORDER BY id DESC LIMIT ?",
-            (session_id, *((int(watermark),) if bound else ()),
-             int(tail_below) + _uncounted_merged_rows(compacted_messages[-int(tail_count):]))).fetchall()]
-    # A weak claim (a rewritten carry naming the row) is archived as compacted history, never rewound out of display.
-    rewind_ids += [row_id for row_id in tail_ids if row_id not in weak_claims]
-    rewind_ids = list(dict.fromkeys(rewind_ids))
-    if rewind_ids:
-        placeholders = _placeholders(rewind_ids)
-        conn.execute("UPDATE messages SET active = 0, compacted = 0 "
-            f"WHERE session_id = ? AND id IN ({placeholders})", [session_id, *rewind_ids])
-        conn.execute(f"{_ARCHIVE_ACTIVE_SQL} AND id NOT IN ({placeholders})", [session_id, *rewind_ids])
-    else:
-        conn.execute(_ARCHIVE_ACTIVE_SQL, (session_id,))
+            merged_away=proved[1], fold_plan=affected_fold)
+    with write_phase("archive_enumerate"):
+        tail_ids: list[int] = [] if watermark is None else [int(row["id"]) for row in conn.execute(
+            "SELECT id FROM messages WHERE session_id = ? AND active = 1 AND id > ? ORDER BY id",
+            (session_id, int(watermark))).fetchall()]
+        # A concurrent-tail row the compacted set already carries is superseded by that copy, not
+        # cloned beside it (#137197); its carried dict then has no original below the watermark.
+        carried, weak = prepare_carried_tail(holder, conn, tail_ids, compacted_messages)
+        # Rewind targets sit AT/BELOW the watermark (all the compressor saw); unbounded, a
+        # concurrent append would steal a LIMIT slot.
+        rewind_ids: list[int] = _resolve_carried_row_ids(holder, conn, session_id, carried_messages or [])
+        # A carried tail slot whose original is a concurrent (above-watermark) row is not a
+        # positional rewind below the watermark.
+        tail_below = tail_count - _carried_tail_slots(carried, len(compacted_messages), tail_count)
+        if tail_below > 0:
+            bound = watermark is not None
+            rewind_ids += [int(row["id"]) for row in conn.execute(
+                f"SELECT id FROM messages WHERE session_id = ? AND active = 1{' AND id <= ?' if bound else ''} "
+                "ORDER BY id DESC LIMIT ?",
+                (session_id, *((int(watermark),) if bound else ()),
+                 int(tail_below) + _uncounted_merged_rows(compacted_messages[-int(tail_count):]))).fetchall()]
+        # A weak claim (a rewritten carry naming the row) is archived as compacted history, never rewound out of display.
+        rewind_ids += [row_id for row_id in tail_ids if row_id not in weak]
+        rewind_ids = list(dict.fromkeys(rewind_ids))
+    _seed_display_removals(holder, conn, session_id, affected_fold, rewind_ids)
+    archive_message_rows(conn, session_id, rewind_ids, exclude_rewound=True)
     # Same identity carry as publish_compression_child (#59661): carried tail copies keep the
     # durable row's timestamp so display dedupe still collapses generations. Donors are active-only;
     # the rewound/archived originals above never donate, so this is a no-op for a clean compaction.
-    _carry_parent_timestamps(holder, conn, session_id, compacted_messages)
-    inserted, tool_calls_total = _insert_message_rows(holder, conn, session_id, compacted_messages)
-    if clone_ids:
-        _clone_message_rows(holder, conn, clone_ids)
-        inserted += len(clone_ids)
+    with write_phase("archive_timestamp_carry"):
+        _carry_parent_timestamps(holder, conn, session_id, compacted_messages)
+    inserted, tool_calls_total = _insert_message_rows(holder, conn, session_id, _compaction_messages(compacted_messages))
+    if tail_ids:
+        cloned, tail_tool_calls = clone_tail_survivors(holder, conn, tail_ids)
+        inserted += cloned
         tool_calls_total += tail_tool_calls
     # A carried copy whose stored identity was computed differently lands in its own
     # display_order group and would project twice; re-fold before publishing (#122167).
-    _reconcile_display_orders(holder, conn, session_id)
-    conn.execute(f"{_SET_COUNTERS_SQL}{', model_config = ?' if patch else ''} WHERE id = ?",
-        (inserted, tool_calls_total, *((patched_model_config,) if patch else ()), session_id))
+    _reconcile_display_orders(holder, conn, session_id, affected_fold)
+    with write_phase("session_counters"):
+        conn.execute(f"{_SET_COUNTERS_SQL}{', model_config = ?' if patch else ''} WHERE id = ?",
+            (inserted, tool_calls_total, *((patched_model_config,) if patch else ()), session_id))
     return inserted
 
 
@@ -1031,11 +1084,12 @@ def set_user_message_content(holder: StoreHolder, session_id: str, row_id: int, 
         return 0
     if display_metadata is None:
         return holder._write_rowcount(
-            "UPDATE messages SET content = ? WHERE id = ? AND session_id = ? AND role = 'user' AND active = 1",
+            f"UPDATE messages SET content = ? WHERE {_VISIBLE_MESSAGE_SQL} AND id = ? AND session_id = ? "
+            "AND role = 'user' AND active = 1",
             (_encode_content(content), row_id, session_id))
     return holder._write_rowcount(
         f"UPDATE messages SET content = ?, api_content = NULL, display_metadata = {_MERGE_DISPLAY_META} "
-        "WHERE id = ? AND session_id = ? AND role = 'user' AND active = 1",
+        f"WHERE {_VISIBLE_MESSAGE_SQL} AND id = ? AND session_id = ? AND role = 'user' AND active = 1",
         (_encode_content(content), _encode_display_metadata(display_metadata), row_id, session_id))
 
 
@@ -1108,7 +1162,7 @@ def _is_model_only_row(holder: StoreHolder, row) -> bool:
 
 def _display_identity(key: tuple[Any, ...]) -> bytes:
     """Fixed-width durable identity for indexed display-generation lookup."""
-    return hashlib.sha256(repr(key).encode("utf-8", "surrogatepass")).digest()
+    return display_identity(key)
 
 
 def _fold_summary_carrier(row, key: Any, first_by_uid: dict) -> Any:
@@ -1190,45 +1244,6 @@ def _dedupe_display_generations(holder: StoreHolder, rows, *, drop_removed: bool
     return [seen[key] for key in keys]
 
 
-def _reconcile_display_orders(holder: StoreHolder, conn, session_id: str) -> None:
-    """Re-fold split display generations by the recomputed display key.
-
-    A compaction generation that computed the display identity differently (or cloned
-    without inheriting it) leaves one logical message in two ``display_order`` groups,
-    and ``GROUP BY display_order`` then projects it twice (#122167). Folding by the same
-    recomputed key :meth:`_dedupe_display_generations` uses keeps every display projection
-    on one definition of a logical message; the live copy wins its group via the read
-    path's ``ORDER BY candidate.active DESC, candidate.id DESC``. Writes only on drift."""
-    first_id: dict[bytes, int] = {}
-    uid_identity: dict[str, bytes] = {}  # message_uid -> its first copy's identity (the carrier rule)
-    last_id = 0
-    while True:
-        rows = conn.execute(
-            "SELECT id, role, content, timestamp, tool_call_id, tool_calls, tool_name, "
-            "display_kind, display_metadata, display_order, display_identity, message_uid, _compressed_summary "
-            "FROM messages INDEXED BY idx_messages_session_id "
-            "WHERE session_id = ? AND id > ? AND (active = 1 OR compacted = 1) "
-            "ORDER BY id LIMIT 1000",
-            (session_id, last_id))
-        batch_start = last_id
-        updates = []
-        for row in rows:
-            last_id = row["id"]
-            identity = _fold_summary_carrier(
-                row, _display_identity(_display_dedupe_key(holder, row)), uid_identity)
-            # A row already holding this identity keeps its stored slot (an in-place prune changes a
-            # row's content, not its place); otherwise the slot is the identity's first row.
-            kept = row["display_order"] if row["display_identity"] == identity else None
-            order = first_id.setdefault(identity, last_id if kept is None else kept)
-            if order != row["display_order"] or identity != row["display_identity"]:
-                updates.append((order, identity, last_id))
-        rows.close()
-        if last_id == batch_start:
-            break
-        conn.executemany(
-            "UPDATE messages SET display_order = ?, display_identity = ? WHERE id = ?", updates)
-
-
 def _ensure_display_order(holder: StoreHolder, session_id: str) -> bool:
     """Backfill one legacy session once, preserving the pre-index display identity exactly."""
     with holder._read_ctx() as conn:
@@ -1265,7 +1280,7 @@ def _legacy_display_page(holder: StoreHolder, session_id: str, *, active_clause:
             rows = conn.execute(
                 "SELECT id, role, content, timestamp, tool_call_id, tool_calls, tool_name, active, "
                 f"display_kind, display_metadata FROM messages {index_hint} "
-                f"WHERE session_id = ?{active_clause} ORDER BY id ASC",
+                f"WHERE {_VISIBLE_MESSAGE_SQL} AND session_id = ?{active_clause} ORDER BY id ASC",
                 (session_id,))
             for row in rows:
                 if _is_model_only_row(holder, row):
@@ -1327,7 +1342,7 @@ def _display_rows_from_conn(conn, session_id: str, *, limit: Optional[int] = Non
     return conn.execute(
         f"""WITH page AS (
                    SELECT display_order FROM messages
-                   WHERE session_id = ? AND (active = 1 OR compacted = 1){DISPLAY_VISIBLE_SQL}{not_a_later_tool_copy_sql("messages")}{keyset}
+                   WHERE {_VISIBLE_MESSAGE_SQL} AND session_id = ? AND (active = 1 OR compacted = 1){DISPLAY_VISIBLE_SQL}{not_a_later_tool_copy_sql("messages")}{keyset}
                    GROUP BY display_order ORDER BY display_order {direction}
                    LIMIT ? OFFSET ?
                )
@@ -1349,8 +1364,8 @@ def display_message_count(holder: StoreHolder, session_id: str) -> int:
     ``_display_rows_from_conn``'s set. Unindexed legacy rows count as one group (the read
     backfills them), so the count is zero exactly when the read paints nothing."""
     row = holder._read_one(
-        "SELECT COUNT(*) FROM (SELECT DISTINCT display_order FROM messages WHERE session_id = ?"
-        f"{_DISPLAY_ACTIVE_CLAUSE}{DISPLAY_VISIBLE_SQL}{not_a_later_tool_copy_sql('messages')})", (session_id,))
+        f"SELECT COUNT(*) FROM (SELECT DISTINCT display_order FROM messages WHERE {_VISIBLE_MESSAGE_SQL} "
+        f"AND session_id = ?{_DISPLAY_ACTIVE_CLAUSE}{DISPLAY_VISIBLE_SQL}{not_a_later_tool_copy_sql('messages')})", (session_id,))
     return int(row[0])
 
 
@@ -1395,7 +1410,8 @@ def get_messages(holder: StoreHolder, session_id: str, include_inactive: bool = 
         # (display_order is per-segment and not comparable across segments, so the per-segment
         # display_order paging below does not apply across a lineage.)
         display = include_compacted and not include_inactive  # removed rows too: see drop_removed
-        sql = f"SELECT * FROM messages WHERE session_id IN ({_placeholders(session_ids)}){active_clause} ORDER BY id ASC"
+        sql = (f"SELECT * FROM messages WHERE {_VISIBLE_MESSAGE_SQL} AND session_id IN ({_placeholders(session_ids)})"
+               f"{active_clause} ORDER BY id ASC")
         rows = _dedupe_display_generations(holder, _display_set(holder, sql, session_ids) if display
                                            else holder._read_all(sql, session_ids), drop_removed=display)
         rows = rows[::-1][offset:][:limit][::-1] if latest else rows[offset:][:limit]
@@ -1410,7 +1426,7 @@ def get_messages(holder: StoreHolder, session_id: str, include_inactive: bool = 
         rows = _legacy_display_page(holder,
             session_id, active_clause=active_clause, limit=limit, offset=offset, latest=latest)
     else:
-        sql = (f"SELECT * FROM messages WHERE session_id = ?{active_clause}"
+        sql = (f"SELECT * FROM messages WHERE {_VISIBLE_MESSAGE_SQL} AND session_id = ?{active_clause}"
             f"{' AND id > ?' if after_id is not None else ''} ORDER BY id {'DESC' if latest else 'ASC'}")
         params: list = [session_id] if after_id is None else [session_id, after_id]
         if limit is not None or offset:
@@ -1506,8 +1522,14 @@ def _fetch_conversation_rows(holder: StoreHolder, session_ids: list[str], active
     sql = (f"SELECT {'session_id, ' if with_session_id or with_compacted else ''}{'compacted, display_order, ' if with_compacted else ''}"
            f"{_CONVERSATION_ROW_COLUMNS} "
            f"FROM messages WHERE session_id IN ({_placeholders(session_ids)})"
-           f"{_DISPLAY_ACTIVE_CLAUSE if with_compacted else active_clause} ORDER BY id")
+           f"{_DISPLAY_ACTIVE_CLAUSE if with_compacted else active_clause} ORDER BY {_replay_order(active_clause, with_compacted)}")
     return _display_set(holder, sql, session_ids) if with_compacted else holder._read_all(sql, tuple(session_ids))
+
+
+def _replay_order(active_clause: str, with_compacted: bool = False) -> str:
+    """The live replay read orders by ``+id``: SQLite then filters on the active-rows index instead of walking
+    the session's whole id range, archived generations included, so replay work tracks the live context."""
+    return "+id" if active_clause == " AND active = 1" and not with_compacted else "id"
 
 
 _REMOVED_IDENTITIES_SQL = (
@@ -1552,16 +1574,23 @@ def get_messages_as_conversation(holder: StoreHolder, session_id: str, include_a
         _active_clause(include_inactive, include_compacted), with_session_id=False, with_compacted=display)
     if include_compacted:
         rows = _dedupe_display_generations(holder, rows, drop_removed=display)
+    elif repair_alternation and not include_inactive and not include_ancestors:
+        # Live replay of an already-corrupt session names each logical message once (read-only).
+        # Lineage reads keep their by-design rotation copies for the ancestor dedupe below.
+        rows = _newest_message_uid_rows(rows)
     return _rows_to_conversation(holder, rows, session_id=session_id, include_ancestors=include_ancestors,
         repair_alternation=repair_alternation, include_row_ids=include_row_ids,
-        include_summary_markers=repair_alternation)
+        include_summary_markers=repair_alternation, display=display)
 
 
 def live_conversation_on(holder: StoreHolder, conn, session_id: str) -> list[dict[str, Any]]:
     """``get_messages_as_conversation(session_id, repair_alternation=True)`` read on the caller's own connection
     (*conn*, already held), taking no store lock and no pooled reader."""
+    active = _active_clause(False, False)
     rows = conn.execute(f"SELECT {_CONVERSATION_ROW_COLUMNS} FROM messages WHERE session_id = ?"
-                        f"{_active_clause(False, False)} ORDER BY id", (session_id,)).fetchall()
+                        f"{active} ORDER BY {_replay_order(active)}", (session_id,)).fetchall()
+    # The live replay read's rule: an already-corrupt session names each message_uid once.
+    rows = _newest_message_uid_rows(rows)
     return _rows_to_conversation(holder, rows, session_id=session_id, include_ancestors=False,
                                  repair_alternation=True, include_row_ids=False, include_summary_markers=True)
 
@@ -1603,10 +1632,23 @@ def _dedupe_replayed_user(holder: StoreHolder, messages, msg, exact_user_clones)
     return not prefer_current, exact_clone_key
 
 
+def _display_summary_carrier(message: dict[str, Any]) -> dict[str, Any]:
+    """A folded assistant carrier represents the original reply, not its synthetic handoff.
+
+    Keep the wrapper in model replay. Display reads share this projection after UID folding,
+    so the original reply is neither duplicated nor hidden as an all-synthetic summary.
+    """
+    from session_rules.turns import _is_context_summary_message, _strip_context_summary_handoff_message
+    if message.get("role") == "assistant" and _is_context_summary_message(message):
+        return _strip_context_summary_handoff_message(message) or message
+    return message
+
+
 def _rows_to_conversation(holder: StoreHolder, rows, *, session_id: str, include_ancestors: bool, repair_alternation: bool,  # health: allow CC -- one pass decodes, dedupes and repairs
                           include_row_ids: bool = False,
-                          include_summary_markers: bool = False) -> list[dict[str, Any]]:
-    """Decode fetched rows (ordered by id, pre-filtered) into OpenAI format, stable key order. Every dict is
+                          include_summary_markers: bool = False, display: bool = False) -> list[dict[str, Any]]:
+    """Decode fetched rows (ordered by id, pre-filtered) into OpenAI format, stable key order. *display*: a
+    display projection, where a folded assistant summary carrier shows the reply it carries. Every dict is
     stamped ``_DB_PERSISTED_MARKER_KEY`` (born durable) so an identity-losing handoff never re-appends the
     transcript on flush. Unaddressed live-replay projections also carry the stored-row CAS digest: if a later rewrite
     loses its physical ``_row_id``, logical ``message_uid`` can recover the row without guessing by
@@ -1680,6 +1722,8 @@ def _rows_to_conversation(holder: StoreHolder, rows, *, session_id: str, include
             unindexed_tool_owners.clear()
             if tool_uid := resolve_tool_call_uid(tool_uid_index, row["tool_call_id"]):
                 msg[TOOL_CALL_UID] = tool_uid
+        if display:
+            msg = _display_summary_carrier(msg)
         if include_ancestors:
             skip, exact_clone_key = _dedupe_replayed_user(holder, messages, msg, exact_user_clones)
             if skip:
@@ -1717,13 +1761,13 @@ def get_resume_conversations(holder: StoreHolder, session_id: str) -> tuple[list
     # first-turn ``session_meta`` marker (tools/model/platform bookkeeping) is transcript logging,
     # never LLM input: a resuming surface that fed it to the agent would count it in the history
     # and send a prefix the previous process never sent.
-    model_history = _rows_to_conversation(holder,
-        [r for r in rows if r["session_id"] == session_id and r["active"] and r["role"] != "session_meta"],
+    model_history = _rows_to_conversation(holder, _newest_message_uid_rows(
+        [r for r in rows if r["session_id"] == session_id and r["active"] and r["role"] != "session_meta"]),
         session_id=session_id,
         include_ancestors=False, repair_alternation=True, include_row_ids=True, include_summary_markers=True)
     display_history = _rows_to_conversation(holder,
         _dedupe_display_generations(holder, rows, drop_removed=True), session_id=session_id,
-        include_ancestors=True, repair_alternation=False, include_row_ids=True)
+        include_ancestors=True, repair_alternation=False, include_row_ids=True, display=True)
     return model_history, display_history
 
 

@@ -10,6 +10,7 @@ from session_rules.automation import FOLDED_COMPLETION_TEXT
 from persistence.authority.vocabulary import ADMISSION_QUEUE_MAX
 from persistence.conversation.messages import NewMessage
 from persistence.conversation.sessions import NewSession
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 SESSION = "sess-extra"
 GATE = GateRefusal("runtime_draining", field="owner", detail="drain started")
@@ -18,7 +19,7 @@ GATE = GateRefusal("runtime_draining", field="owner", detail="drain started")
 def _seed(store, *session_ids: str) -> int:
     for sid in session_ids or (SESSION,):
         store.sessions.create(NewSession(session_id=sid, source="contract"))
-    return store.runtime.begin_epoch(instance_id="instance-extra")
+    return begin_runtime_epoch(store, instance_id="instance-extra")
 
 
 def _admit(store, epoch: int, request_id: str, *, session_id: str = SESSION, principal_id: str = "p", **extras):

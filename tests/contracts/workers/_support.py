@@ -15,6 +15,7 @@ from persistence.conversation.sessions import NewSession
 from persistence.core.errors import AuthorityRefusal
 from persistence.workers.executions import WorkerExecutionId, WorkerExecutionRecord, WorkerKind
 from tests.contracts.conftest import require_capability
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 SESSION = SessionId("sess-worker")
 EXECUTION = WorkerExecutionId("exec-1")
@@ -26,7 +27,7 @@ def require_workers(backend: Any) -> None:
 
 
 def begin_epoch(backend: Any, scope: Any) -> AuthorityEpoch:
-    return AuthorityEpoch(backend.open(scope).runtime.begin_epoch(instance_id="instance-contract"))
+    return AuthorityEpoch(begin_runtime_epoch(backend.open(scope), instance_id="instance-contract"))
 
 
 def seed(backend: Any, scope: Any, session_id: SessionId = SESSION, *, source: str = "contract", **fields: Any) -> AuthorityEpoch:

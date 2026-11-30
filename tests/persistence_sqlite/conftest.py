@@ -68,7 +68,7 @@ def _open_auto_maintenance_window(monkeypatch):
 def worker(tmp_path):
     """A registered compute worker execution on session ``owned`` of the store under ``tmp_path``:
     ``(holder, RuntimeSessionStore)``, the holder being that store's raw holder."""
-    from persistence.sqlite.authority._runtime_ends import begin_runtime_epoch
+    from tests.fakes.runtime_owner import begin_runtime_epoch
     from persistence.sqlite.conversation._store.sessions import create_session
     from persistence.sqlite.workers._executions import register_worker_execution
     from persistence_assembly import open_persistence, profile_scope

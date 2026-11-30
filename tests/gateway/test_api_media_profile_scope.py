@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 from tests.fixtures.storage_seed import seed_session
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 PNG = base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII=')
 
@@ -52,7 +53,7 @@ async def test_restart_recovery_keeps_every_profiles_held_images_and_collects_ea
     for name, home in (('default', launch), ('beta', beta)):
         db = storage_handle(home)
         authorities[name] = SessionAuthority(runner, profile_id=str(home), instance_id='first', persistence=db,
-                                             epoch=db.runtime.begin_epoch(instance_id='first'))
+                                             epoch=begin_runtime_epoch(db, instance_id='first'))
         registry.add(home, authorities[name], name=name)
     runner.session_authority = authorities['default']
     adapter = APIServerAdapter(PlatformConfig(enabled=True))

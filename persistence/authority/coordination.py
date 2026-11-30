@@ -17,7 +17,7 @@ import random
 import re
 import time
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, Callable, Literal, Optional, Protocol, runtime_checkable
 
@@ -325,7 +325,9 @@ class DeliveryState(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class DelegationRecord:
-    """One ledger row; ``result`` is the stored payload, which the caller redacts, ``origin_session_id`` is ``""`` when unset."""
+    """One ledger row; ``result`` is the stored payload, which the caller redacts, ``origin_session_id`` is ``""`` when unset.
+    ``child_execution`` and ``unit_execution`` are the task's per-child and per-unit checkpoints (``{}`` when the task
+    holds none), which a resume reads."""
 
     delegation_id: DelegationId
     origin_session: str
@@ -336,6 +338,8 @@ class DelegationRecord:
     delivery_state: DeliveryState
     delivery_attempts: int
     origin_session_id: str
+    child_execution: Mapping[str, JsonValue] = field(default_factory=dict)
+    unit_execution: Mapping[str, JsonValue] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if not self.delegation_id:

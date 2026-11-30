@@ -23,7 +23,7 @@ def test_worker_tool_frames_publish_the_in_process_payload(tmp_path):
     db = open_persistence(profile_scope(home=tmp_path))
     try:
         seed_session(db, 's', 'cli')
-        epoch = db.runtime.begin_epoch(instance_id='owner')
+        epoch = begin_runtime_epoch(db, instance_id='owner')
         runner = SimpleNamespace(_draining=False, config=SimpleNamespace(multiplex_profiles=False))
         authority = SessionAuthority(runner, profile_id='owned', instance_id='owner', epoch=epoch,
                                      persistence=storage_handle(tmp_path))

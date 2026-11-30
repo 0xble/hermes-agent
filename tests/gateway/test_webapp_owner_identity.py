@@ -16,6 +16,7 @@ from gateway.session_persistence import owner_rule
 from persistence_assembly import open_persistence, profile_scope
 from tests.fixtures.storage_holder import history_binding_key, hosted_owner_key, raw_holder
 from tests.fixtures.storage_seed import seed_session
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 MEMBERS = [{'member_id': 'one', 'profile': 'default', 'handle': 'one'},
            {'member_id': 'two', 'profile': 'two', 'handle': 'two'}]
@@ -32,7 +33,7 @@ def authority(tmp_path, monkeypatch):
     from gateway.session_hosted_service import CanonicalHostedRoomService
     with open_persistence(profile_scope(home=tmp_path)) as db:
         authority = SimpleNamespace(persistence=db, profile_id=str(tmp_path), instance_id='owner', events={},
-                                    epoch=db.runtime.begin_epoch(instance_id='test'))
+                                    epoch=begin_runtime_epoch(db, instance_id='test'))
         authority.hosted_room_service = CanonicalHostedRoomService(authority, None)
         yield authority
 
@@ -122,7 +123,7 @@ def test_an_old_chat_a_webapp_tab_edited_is_adopted_by_the_owner(store):
     from persistence.authority.bindings import NewSessionBinding
     from persistence.core.errors import AuthorityRefusal
     _bind(store, 'legacy-web', WEBAPP_LOGIN, 'cli')
-    epoch = store.persistence.runtime.begin_epoch(instance_id='test')
+    epoch = begin_runtime_epoch(store.persistence, instance_id='test')
 
     def adopt(subject):
         stamp = '2026-10-06T10:58:32'

@@ -69,7 +69,9 @@ def _turn(agent, shown, kind=None):
     kwargs = {"persist_user_display_kind": kind} if kind else {}
     result = agent.run_conversation("check in", conversation_history=[], **kwargs)
     assert result.get("final_response") == "ok"
-    return [line for line in shown if "Model fallback" in line or "Primary model restored" in line]
+    # A switch line names the backup it now uses (the fork's shared-outage wording, "<primary> is
+    # rate-limited ...; using <backup> via <provider>", or the generic "Model fallback" one).
+    return [line for line in shown if "using backup-model" in line or "Primary model restored" in line]
 
 
 def test_wake_turns_stay_quiet_and_the_next_user_turn_discloses_the_fallback(agent_and_notices):
@@ -91,4 +93,5 @@ def test_wake_turn_after_cooldown_posts_no_restore_or_switch_chatter(agent_and_n
     # A user turn retrying the primary sees the switch it causes, and no restore line for a switch
     # it never saw.
     notices = _turn(agent, shown)
-    assert len(notices) == 1 and notices[0].startswith("⚠️ Model fallback")
+    assert len(notices) == 1 and notices[0].startswith("⚠️ ") and "primary-model" in notices[0]
+    assert "Primary model restored" not in notices[0]

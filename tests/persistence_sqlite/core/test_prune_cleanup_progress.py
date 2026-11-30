@@ -6,10 +6,13 @@ from types import SimpleNamespace
 
 import pytest
 
-from hermes_state import SessionDB
-from hermes_state_deletion import stage_delete
-from hermes_state_mutation_retirement import RETIRED_PREFIX, retire_prunable
+from tests.persistence_sqlite.core._prune_db import SessionDB, _media_root
+from persistence.sqlite.conversation._store.deletion import stage_delete
+from persistence.sqlite.conversation._store.retirement import RETIRED_PREFIX, retire_prunable
 from tests.persistence_sqlite.core.test_prune_pass_bounds import _old_ended
+
+# The fork suite ran under this directory-wide fixture: admission open, no configured window.
+pytestmark = pytest.mark.usefixtures("_open_auto_maintenance_window")
 
 
 @pytest.mark.parametrize("held_s", [None, 0.3])
@@ -23,8 +26,8 @@ def test_default_prune_finishes_an_indivisible_three_mb_message(tmp_path, monkey
         db._execute_write(lambda conn: conn.execute(
             "UPDATE sessions SET started_at=?,ended_at=?,last_activity_at=? WHERE id='oversized'", (at, at, at)))
         if held_s is not None:
-            import hermes_state_deletion as deletion
-            import hermes_state_prune_budget as budgets
+            import persistence.sqlite.conversation._store.deletion as deletion
+            import persistence.sqlite.admin.prune_budget as budgets
             delete_page, offset = deletion._delete_page, 0
             # Observe the same 300 ms hold on every host. Real FTS deletion stays
             # enabled; extra CPU work cannot reliably fit a bounded wall deadline.
@@ -59,7 +62,7 @@ def test_expiring_pending_marker_defers_once_per_pass_and_retries_first(tmp_path
                 "UPDATE messages SET content=? WHERE session_id='stuck'", ("stuckneedle " * 262144,)))
         db.append_messages_batch("stuck", [{"role": "user", "content": "also pending", "timestamp": 1.0}] * 20)
         def stage(conn):
-            retire_prunable(conn, ["stuck"], defer_messages=True)
+            retire_prunable(conn, ["stuck"], defer_messages=True, media_root=_media_root())
             stage_delete(conn, ["stuck"])
             conn.execute("""CREATE TRIGGER stuck_delete BEFORE DELETE ON messages
                 WHEN OLD.session_id='stuck' BEGIN
@@ -91,7 +94,7 @@ def test_expiring_pending_marker_defers_once_per_pass_and_retries_first(tmp_path
 
 
 def test_finite_prune_collects_retired_spillover_even_without_new_victims(tmp_path, monkeypatch):
-    from hermes_state_media import PREFIX, SPILLOVER_PREFIX
+    from persistence.sqlite.conversation._store.media import PREFIX, SPILLOVER_PREFIX
     import gateway.session_ingress_media as media
     root = (tmp_path / "media").resolve()
     monkeypatch.setattr(media, "_media_root", lambda: root)
@@ -124,8 +127,8 @@ def test_finite_prune_collects_retired_spillover_even_without_new_victims(tmp_pa
 
 def test_media_collection_expires_without_losing_candidates_or_holding_writer(tmp_path, monkeypatch):
     import gateway.session_ingress_media as media
-    from hermes_state_media import PREFIX
-    from hermes_state_prune_budget import current_budget
+    from persistence.sqlite.conversation._store.media import PREFIX
+    from persistence.sqlite.admin.prune_budget import current_budget
     root = (tmp_path / "media").resolve()
     native = root / ("b" * 64) / "image.png"
     native.parent.mkdir(parents=True)
@@ -137,7 +140,8 @@ def test_media_collection_expires_without_losing_candidates_or_holding_writer(tm
         conn.execute("WITH RECURSIVE work(n) AS (SELECT 1 UNION ALL "
                      "SELECT n+1 FROM work WHERE n < 50000000) SELECT sum(n) FROM work").fetchone()
         return set()
-    monkeypatch.setattr(media, "_history_mentions", expensive_history)
+    import persistence.sqlite.authority._admission_media as admission_media
+    monkeypatch.setattr(admission_media, "_history_mentions", expensive_history)
     with closing(SessionDB(tmp_path / "state.db")) as db:
         db.set_meta(PREFIX + "native", json.dumps({"path": str(native), "sha256": "b" * 64, "size": 7}))
         assert db.prune_sessions(max_seconds=60) == 0

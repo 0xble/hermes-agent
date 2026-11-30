@@ -2273,7 +2273,7 @@ class ProcessRegistry(ProcessReadersMixin, ProcessTerminationMixin, ProcessCheck
             if remaining is not None and remaining <= 0:
                 return {"status": "deadline", "session_id": session_id}
             session.env_ref.execute(
-                f"kill {session.pid} 2>/dev/null",
+                f"kill {session.pid} 2>/dev/null", cwd="/",
                 timeout=remaining if remaining is not None else 5,
             )
         elif session.detached and session.pid_scope == "host" and session.pid:

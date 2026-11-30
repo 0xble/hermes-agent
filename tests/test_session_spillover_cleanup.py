@@ -23,6 +23,7 @@ from tools.tool_result_storage import (
     cleanup_spillover_cache,
     referenced_spillover_names,
 )
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 THREE_DAYS_S = 3 * 86400
 
@@ -182,7 +183,7 @@ def test_canonical_delete_retires_the_spill_for_collection(_home):
     try:
         _aged_session(db, "s_web", "web.txt")
         spill = _spill(_home, "web.txt")
-        epoch = db.runtime.begin_epoch(instance_id="owner")
+        epoch = begin_runtime_epoch(db, instance_id="owner")
         db.runtime.mutate(epoch, principal_id="human", session_id="s_web", request_id="del",
                           expected_revision=0, expected_generation=0, command=parse_mutation("delete", {}), owner=None)
         assert spill.exists()  # the transaction only records the candidate

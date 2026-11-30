@@ -4,14 +4,18 @@ earlier tool result already carries the content verbatim. Content digests need n
 so a same-size rewrite in one coarse mtime tick (or on a host whose clock disagrees with its
 filesystem) is never mistaken for "unchanged". ``mark_context_loss_boundary`` calls
 ``advance_skill_view_dedup_generation`` when compaction or committed pruning removes tool results,
-which forgets the task's served views so the next view returns the full content again.
+which forgets the task's served views so the next view returns the full content again. Each entry also
+keeps the tool call that served it, so a view the model received as anything but that whole result (a
+spill preview, a guardrail reference stub) is released by that call (``release_replaced_skill_view``); a
+notice appended after the whole result keeps it.
 """
 
 import hashlib
 import json
 import threading
 
-_skill_view_tracker: dict[str, dict[tuple, tuple[str, str, int]]] = {}
+# (resolved name, file_path) -> (view digest, serving tool call id, result length, result digest).
+_skill_view_tracker: dict[str, dict[tuple, tuple[str, str, int, str]]] = {}
 _skill_view_tracker_lock = threading.Lock()
 _SKILL_VIEW_DEDUP_CAP = 200
 _SKILL_VIEW_DEDUP_TASK_CAP = 512
@@ -61,7 +65,7 @@ def dedup_skill_view(task_id, name, file_path, payload: dict, result: str) -> st
         _skill_view_tracker[task] = cache
         while len(_skill_view_tracker) > _SKILL_VIEW_DEDUP_TASK_CAP:
             del _skill_view_tracker[next(iter(_skill_view_tracker))]
-        if cache.get(key) == digest:
+        if (entry := cache.get(key)) and entry[0] == digest:
             pointer = {
                 "success": True, "status": "unchanged", "name": resolved,
                 "file": file_path or "SKILL.md", "dedup": True, "content_returned": False,
@@ -71,7 +75,7 @@ def dedup_skill_view(task_id, name, file_path, payload: dict, result: str) -> st
                 pointer["path"] = payload["path"]
             return json.dumps(pointer, ensure_ascii=False)
         cache.pop(key, None)
-        cache[key] = digest
+        cache[key] = (digest, _approval_tool_call_id.get(), len(result), _digest(result))
         while len(cache) > _SKILL_VIEW_DEDUP_CAP:
             del cache[next(iter(cache))]
     return None
@@ -85,11 +89,11 @@ def release_replaced_skill_view(task_id, tool_call_id, delivered) -> None:
         return
     with _skill_view_tracker_lock:
         cache = _skill_view_tracker.get(str(task_id)) or {}
-        key = next((key for key, (_, call_id, _) in cache.items() if call_id == tool_call_id), None)
+        key = next((key for key, entry in cache.items() if entry[1] == tool_call_id), None)
         if key is None:
             return
-        digest, _, length = cache[key]
-        if not isinstance(delivered, str) or _digest(delivered[:length]) != digest:
+        _, _, length, result_digest = cache[key]
+        if not isinstance(delivered, str) or _digest(delivered[:length]) != result_digest:
             del cache[key]
 
 

@@ -2533,7 +2533,7 @@ def run_job(
     job_id = job["id"]
     job_name = str(job.get("name") or job.get("prompt") or job_id or "cron job")
     job.pop("_script_failed", None)
-    # no_agent short-circuits BEFORE importing run_agent / opening SessionDB.
+    # no_agent short-circuits BEFORE importing run_agent / opening the store.
     if job.get("no_agent"):
         return _run_no_agent_job(job, job_id, job_name, cancel_event)
     # Malformed jobs need no agent admission. Pause in the firing context so its
@@ -2588,8 +2588,12 @@ def run_job(
             return _merge_script_failure(setup.blocked, script_error, job=job)
         model = setup.model
 
+        # A detached child's store is the owner's client (``RuntimeSessionStore``): it takes the agent's
+        # calls itself and is no storage interface handle, so only an owner-side handle is the persistence.
+        from persistence_assembly import Persistence
         agent = _construct_cron_agent(AIAgent, job, _cfg, setup, workdir=scope.workdir, session_id=_cron_session_id,
-                                      session_db=_session_db, persistence=_session_db)
+                                      session_db=_session_db,
+                                      persistence=_session_db if isinstance(_session_db, Persistence) else None)
         _audit = _FireAudit(job, job_id, model)
 
         result = _run_agent_with_watchdog(

@@ -20,7 +20,7 @@ def _authority(tmp_path, monkeypatch, platform=None):
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
     persistence = storage_handle(tmp_path)
     seed_session(persistence, 's', 'test')
-    epoch = persistence.runtime.begin_epoch(instance_id='current')
+    epoch = begin_runtime_epoch(persistence, instance_id='current')
     runner = SimpleNamespace(_draining=False, config=SimpleNamespace(multiplex_profiles=False),
                              _adapter_for_source=lambda source: None)
     authority = SessionAuthority(runner, profile_id='owned', instance_id='current', epoch=epoch,

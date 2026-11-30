@@ -18,6 +18,7 @@ from tests.gateway.test_prompt_queued_controls import Turn, _call, _completions,
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 from tests.gateway.test_session_authority_cancel_settlement import ACTOR, REF, _authority, _submit
 from tests.waiting import async_wait_until, wait_until
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 pytestmark = pytest.mark.usefixtures("authority_cwd_in_tmp")  # symbolic profile ids are relative homes
 
@@ -188,7 +189,7 @@ def _runner_authority(tmp_path, monkeypatch):
     vars(runner).update(_draining=False, _restart_requested=True, config=SimpleNamespace(multiplex_profiles=False),
                         _adapter_for_source=lambda source: None)
     authority = SessionAuthority(runner, profile_id='owned', instance_id='current',
-                                 epoch=db.runtime.begin_epoch(instance_id='current'), persistence=storage_handle(tmp_path))
+                                 epoch=begin_runtime_epoch(db, instance_id='current'), persistence=storage_handle(tmp_path))
     authority.sessions['s'] = LiveSession(SimpleNamespace(platform=None, user_id='human'), 'route')
     return db, authority, runner
 
@@ -373,7 +374,7 @@ def test_an_owner_restart_mid_transfer_settles_the_steered_admission_interrupted
         follow = store.admissions.find(principal_id='human', session_id='s', request_id='follow-up')
         store.admissions.steer(epoch=authority.epoch, admission_id=follow.admission_id,
                                generation=running.generation)
-        epoch = store.runtime.begin_epoch(instance_id='next')
+        epoch = begin_runtime_epoch(store, instance_id='next')
         store.admissions.recover(epoch=epoch)
     assert _ledger(authority.persistence) == [('running', 'unknown', None), ('follow-up', 'terminal', 'interrupted')]
 

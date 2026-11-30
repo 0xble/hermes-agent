@@ -162,6 +162,23 @@ def isolated_source_completion(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _file_logging_restored():
+    """Tear down the file logging a test set up (``setup_logging(hermes_home=<its home>)``), so a later test
+    in the process does not keep writing into that test's home. Logging already set up before the test is
+    left as it was."""
+    import sys
+
+    logs = sys.modules.get("hermes_logging")
+    before = list(getattr(logs, "_queued_file_handlers", ()))
+    yield
+    logs = sys.modules.get("hermes_logging")
+    if logs is None or list(getattr(logs, "_queued_file_handlers", ())) == before:
+        return
+    logs._reset_queued_handlers()
+    logs._logging_initialized = False
+
+
+@pytest.fixture(autouse=True)
 def _reset_prompt_toolkit_output_cache():
     """Clear prompt_toolkit's cached AppSession output around each CLI test.
 

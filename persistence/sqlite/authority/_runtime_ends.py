@@ -58,13 +58,18 @@ def begin_runtime_epoch(holder, *, instance_id: str, successor: bool = False) ->
     The bump is the takeover of the store, and the owner captures the epoch once at boot:
     a bump from a process that does not own the profile leaves the live owner permanently
     behind the fence, and every write on that store then fails with ``stale_epoch`` until
-    the owner restarts (#142330). The ownership is therefore verified here, not assumed."""
+    the owner restarts (#142330). The ownership is therefore verified here, not assumed:
+    another process's lock refuses ``ownership_conflict``, and a caller without this process's
+    gateway reservation or this thread's maintenance reservation of the exact home refuses
+    ``not_owner`` (an offline caller reserves first; an unreserved store is not writable).
+    ``successor`` allows a reserved zero-cut promotion beside its predecessor, not an unowned
+    begin. A store with no profile directory has no owner and never refuses."""
     _text(instance_id)
     home = _profile_home_of(holder)
     if home is not None:
         # Gateway slots (zero-cut handover): each slot holds its own runtime lock, so the slot-aware probe
         # decides; a promoting ``successor`` begins beside its predecessor, which still holds the sibling slot.
-        from gateway.runtime_ownership import assert_runtime_epoch_owner, foreign_runtime_owner, held_in_process
+        from gateway.runtime_ownership import foreign_runtime_owner
         if foreign_runtime_owner(home, successor=successor):
             raise AuthorityRefusal('ownership_conflict', field='runtime_epoch',
                                    detail=f'another process owns the gateway runtime of {home}')
@@ -74,10 +79,11 @@ def begin_runtime_epoch(holder, *, instance_id: str, successor: bool = False) ->
         conn.execute('''INSERT INTO runtime_epoch(singleton,epoch,instance_id) VALUES(1,1,?)
             ON CONFLICT(singleton) DO UPDATE SET epoch=runtime_epoch.epoch+1, instance_id=excluded.instance_id''', (instance_id,))
         return conn.execute('SELECT epoch FROM runtime_epoch WHERE singleton=1').fetchone()[0]
-    if home is None or not (successor or held_in_process(home)):
+    if home is None:
         return holder._execute_write(write)
-    # A reservation this process holds (always, for a promotion) is pinned through the write: a release
-    # mid-write cannot slip in between the ownership check and the bump.
+    from gateway.runtime_ownership import assert_runtime_epoch_owner
+    # The reservation is pinned through the write: a release mid-write cannot slip in between the
+    # ownership check and the bump. Without one this refuses ``not_owner`` and nothing is written.
     with assert_runtime_epoch_owner(holder.db_path):
         return holder._execute_write(write)
 

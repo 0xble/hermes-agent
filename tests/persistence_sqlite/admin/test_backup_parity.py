@@ -30,6 +30,7 @@ from tests.waiting import wait_until
 from tests.persistence_sqlite.admin._main_reference import (
     _count_session_rows, _has_ledger_rows, _pre_runtime_snapshot, _safe_restore_db,
 )
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 _DUMPED = ("sessions", "messages", "runtime_epoch")
 
@@ -47,7 +48,7 @@ def _store_seed(path: Path, *, sessions: int = 2, epochs: int = 0) -> Path:
             seed_messages(store, sid, *({"role": "user" if turn % 2 == 0 else "assistant",
                                          "content": f"payload {number} {turn}"} for turn in range(3)))
         for _ in range(epochs):
-            store.runtime.begin_epoch(instance_id="owner")
+            begin_runtime_epoch(store, instance_id="owner")
     finally:
         backend.close()
     return path

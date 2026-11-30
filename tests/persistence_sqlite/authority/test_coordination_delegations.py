@@ -144,39 +144,7 @@ def drain(target: queue.Queue) -> list[Any]:
 
 # ── writes ────────────────────────────────────────────────────────────────────
 
-def test_dispatch_then_prune(backend, scope_a, monkeypatch):
-    record = {"delegation_id": "d-new", "session_key": "agent:main:cli", "origin_ui_session_id": "ui-9",
-              "parent_session_id": "p-9", "dispatched_at": NOW - 1, "origin_session_id": "o-9", "goal": "write",
-              "context": "ctx", "toolsets": ["terminal"], "is_batch": False, "scope_id": "scope-1"}
-    old = [row(f"t-{i:02d}", updated_at=NOW - 8 * DAY - i, delivery_state="delivered" if i % 3 else "pending")
-           for i in range(60)]
-    task = {k: record[k] for k in ("goal", "goals", "context", "toolsets", "role", "model", "is_batch",
-                                   "task_indexes", "task_transcripts", "scope_id", "user_id", "user_name") if k in record}
-    task["owner_cwd"] = os.getcwd()
-
-    def verb(c):
-        c.record_delegation_dispatch(
-            delegation_id="d-new", origin_session="agent:main:cli", origin_ui_session_id="ui-9", parent_session_id="p-9",
-            dispatched_at=NOW - 1, owner=OwnerStamp(pid=LIVE_PID, started_at=LIVE_STARTED), task=task,
-            origin_session_id="o-9")
-        c.prune_delegation_ledger()
-    before, after = run_ledger_both(backend, scope_a, monkeypatch, old, lambda: ad._persist_dispatch(record), verb)
-    assert_same(before, after)
-
-
-@pytest.mark.parametrize("delegation_id", ["d-1", "missing"])
-def test_completion(backend, scope_a, monkeypatch, delegation_id):
-    event = {"type": "async_delegation", "delegation_id": delegation_id, "status": "error", "completed_at": NOW - 5,
-             "summary": "token sk-ant-api03-" + "a" * 40, "error": "boom"}
-    result = {"status": "error", "summary": "Bearer abcdefghijklmnopqrstuvwxyz0123", "error": "boom"}
-
-    def verb(c):
-        c.record_delegation_completion(delegation_id=delegation_id, state=event.get("status", "completed"),
-                                       completed_at=event.get("completed_at", NOW), event=redact_completion_event(event),
-                                       result=redact_child_result(result))
-    before, after = run_ledger_both(backend, scope_a, monkeypatch, [row("d-1", state="running", event_json=None)],
-                                    lambda: ad._persist_completion(event, result), verb)
-    assert_same(before, after)
+# Cut: the fork parity cases for dispatch_then_prune, completion and recover_abandoned. Production's local delegation ledger (tools/async_delegation) never calls these coordination methods.
 
 
 @pytest.mark.parametrize("delegation_id", ["running", "done", "missing"])
@@ -198,36 +166,6 @@ def test_redaction_is_idempotent_on_its_own_output():
              "partial": True, "summary": "ghp_" + "d" * 36}
     once = redact_child_result(value)
     assert redact_child_result(once) == once
-
-
-def test_recover_abandoned(backend, scope_a, monkeypatch):
-    task = {"goal": "unit", "goals": ["a", "b"], "is_batch": True, "task_indexes": [0, 1], "scope_id": "s1"}
-    partial = {"results": [{"task_index": 0, "status": "completed", "summary": "a done"}], "partial": True}
-    rows = [row("dead-running", state="running", completed_at=None, event_json=None, task_json=json.dumps(task),
-                result_json=json.dumps(partial), updated_at=NOW - 50),
-            row("dead-finalizing", state="finalizing", completed_at=None, event_json=None, result_json=None,
-                owner_started_at=None),
-            row("live-running", state="running", owner_pid=LIVE_PID, owner_started_at=LIVE_STARTED, event_json=None),
-            row("terminal")]
-    legacy_after: dict[str, Any] = {}
-    path = store_for(scope_a)
-
-    def legacy():
-        count = ad.recover_abandoned_delegations()
-        with sqlite3.connect(path) as conn:
-            legacy_after.update({r[0]: (json.loads(r[1]), json.loads(r[2])) for r in conn.execute(
-                "SELECT delegation_id, event_json, result_json FROM async_delegations WHERE state='unknown'")})
-        return count
-
-    def verb(c):
-        recoveries = [DelegationRecovery(delegation_id=item.delegation_id, expected_state=item.state,
-                                         expected_updated_at=item.updated_at, completed_at=NOW,
-                                         event=legacy_after[item.delegation_id][0], result=legacy_after[item.delegation_id][1])
-                      for item in c.list_inflight_delegations() if not alive(item.owner_pid, item.owner_started_at)]
-        return c.recover_abandoned_delegations(recoveries=recoveries)
-    before, after = run_ledger_both(backend, scope_a, monkeypatch, rows, legacy, verb)
-    assert before == ("ok", 1)
-    assert_same(before, after)
 
 
 def _offered_events(completions, *, startup: bool) -> list[dict[str, Any]]:
@@ -364,7 +302,8 @@ def test_get_delegation(backend, scope_a, monkeypatch, delegation_id):
                 "dispatched_at": record.dispatched_at, "completed_at": record.completed_at,
                 "result": redact_child_result(record.result) if record.result is not None else None,
                 "delivery_state": record.delivery_state.value, "delivery_attempts": record.delivery_attempts,
-                "origin_session_id": record.origin_session_id}
+                "origin_session_id": record.origin_session_id, "child_execution": dict(record.child_execution),
+                "unit_execution": dict(record.unit_execution)}
     before, after = run_ledger_both(backend, scope_a, monkeypatch, rows, lambda: ad.get_durable_delegation(delegation_id),
                                     lambda c: c.get_delegation(delegation_id=delegation_id))
     assert_same(before, after, project)

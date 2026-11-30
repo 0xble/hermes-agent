@@ -64,6 +64,13 @@ class StateMetaRepository(Protocol):
         """Run ``fn(cursor)`` inside one write and return its result: every read and write through ``cursor`` commits together, or none does when ``fn`` raises. ``fn`` may run again when the write retries, so it must have no other effect. A ``set`` of a key that names an incognito session is skipped, as ``set`` skips it."""
         ...
 
+    def read(self, fn: Callable[[StateMetaCursor], Any]) -> Any:
+        """Run ``fn(cursor)`` on one read snapshot and return its result, without taking the store's write lock:
+        every read through ``cursor`` sees the same committed state, and its ``set``/``delete``/``executemany``
+        refuse with ``TypeError``. ``fn`` may run again when a transient read error is retried, so it must have
+        no other effect. A caller already inside ``transaction`` reads on that transaction's cursor instead."""
+        ...
+
     def list_prefix(self, prefix: str) -> tuple[StateMetaEntry, ...]:
         """Every key in this scope that starts with ``prefix`` (wildcard characters are literal; ASCII letters match either case, every other character only itself), with its value, in the order the keys were first stored (``set`` on a stored key keeps its place); an unmatched prefix reads an empty tuple. Empty ``prefix`` raises ``ValueError`` before any store access: this is a bounded read, never an enumeration. Read-only assemblies serve this read."""
         ...

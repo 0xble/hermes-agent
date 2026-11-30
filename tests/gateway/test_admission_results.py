@@ -13,7 +13,7 @@ def test_result_survives_restart_without_reexecuting(tmp_path):
     from gateway.session_results import retain_result, admission_result
     db = storage_handle(tmp_path)
     seed_session(db, 'api-session', 'api_server')
-    epoch = db.runtime.begin_epoch(instance_id='first')
+    epoch = begin_runtime_epoch(db, instance_id='first')
     admitted, _ = db.admissions.admit(epoch=epoch, principal_id='api', session_id='api-session',
                                       request_id='retry', payload={'text': 'hello'})
     row = admission_row(db.admissions.claim(epoch=epoch, session_id='api-session'))
@@ -23,7 +23,7 @@ def test_result_survives_restart_without_reexecuting(tmp_path):
     db.close()
     db = storage_handle(tmp_path)
     try:
-        epoch = db.runtime.begin_epoch(instance_id='second')
+        epoch = begin_runtime_epoch(db, instance_id='second')
         db.admissions.recover(epoch=epoch)
         retried, _ = db.admissions.admit(epoch=epoch, principal_id='api', session_id='api-session',
                                          request_id='retry', payload={'text': 'hello'})
@@ -40,7 +40,7 @@ def test_stale_result_cannot_overwrite_settled_or_unknown_claim(tmp_path):
     store = storage_handle(tmp_path)
     try:
         seed_session(store, 'api-session', 'api_server')
-        epoch = store.runtime.begin_epoch(instance_id='first')
+        epoch = begin_runtime_epoch(store, instance_id='first')
         store.admissions.admit(epoch=epoch, principal_id='api', session_id='api-session',
                                request_id='one', payload={'text': 'hello'})
         row = admission_row(store.admissions.claim(epoch=epoch, session_id='api-session'))
@@ -48,7 +48,7 @@ def test_stale_result_cannot_overwrite_settled_or_unknown_claim(tmp_path):
         with pytest.raises(AuthorityRefusal, match='stale_generation'):
             retain_result(store, epoch=epoch, row=row, result={'final_response': 'late'})
         assert admission_result(store, row['admission_id']) == {'final_response': 'first'}
-        newer = store.runtime.begin_epoch(instance_id='second')
+        newer = begin_runtime_epoch(store, instance_id='second')
         with pytest.raises(AuthorityRefusal, match='stale_epoch'):
             retain_result(store, epoch=epoch, row=row, result={})
         assert newer != epoch
@@ -91,7 +91,7 @@ async def test_a_turn_that_failed_before_running_settles_failed_on_every_surface
     runner = SimpleNamespace(_draining=False, config=SimpleNamespace(multiplex_profiles=False),
                              _adapter_for_source=lambda source: None, _handle_message=handle)
     authority = SessionAuthority(runner, profile_id='p', instance_id='owner',
-                                 epoch=db.runtime.begin_epoch(instance_id='owner'), persistence=db)
+                                 epoch=begin_runtime_epoch(db, instance_id='owner'), persistence=db)
     authority.sessions['s'] = LiveSession(source, 'route')
     frames = []
     authority.sessions['s'].event_stream.observers.add(frames.append)
@@ -134,7 +134,7 @@ async def test_a_finite_prompt_answered_without_running_settles_failed(tmp_path,
     runner = SimpleNamespace(_draining=False, config=SimpleNamespace(multiplex_profiles=False),
                              _adapter_for_source=lambda source: None, _handle_message=handle)
     authority = SessionAuthority(runner, profile_id='p', instance_id='owner',
-                                 epoch=db.runtime.begin_epoch(instance_id='owner'), persistence=db)
+                                 epoch=begin_runtime_epoch(db, instance_id='owner'), persistence=db)
     authority.sessions['s'] = LiveSession(SessionSource(platform=Platform.TELEGRAM, chat_id='c', user_id='human'), 'route')
     try:
         receipt = await authority.submit(SessionActor('human', 'p', frozenset({'session:submit'}), 't'),

@@ -8,13 +8,14 @@ from persistence import AuthorityRefusal, FenceStale, StaleFenceKind
 from persistence.authority.bindings import local_session_id
 from persistence.authority.runtime import ChatPickParams, DeferredPick, ReasoningPick, SessionRuntimeState, Sidebar, chat_pick_key, mutation_receipt_key
 from persistence.conversation.sessions import NewSession
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 SESSION = "s-pick"
 
 
 def _seed(store, session_id: str = SESSION) -> int:
     store.sessions.create(NewSession(session_id=session_id, source="cli"))
-    return store.runtime.begin_epoch(instance_id="instance-pick")
+    return begin_runtime_epoch(store, instance_id="instance-pick")
 
 
 def _defer(store, epoch, request_id, operation, payload, session_id=SESSION):
@@ -131,7 +132,7 @@ def _local(store, request_id: str = "create-1") -> str:
 
 def test_prepare_mutation_returns_the_local_snapshot_or_the_replay(backend, scope_a):
     store = backend.open(scope_a)
-    epoch = store.runtime.begin_epoch(instance_id="instance-pick")
+    epoch = begin_runtime_epoch(store, instance_id="instance-pick")
     sid = _local(store)
     snapshot = store.runtime.prepare_mutation(epoch, principal_id="p", session_id=sid, request_id="r", expected_revision=0, command=ReasoningPick("high"))
     assert (snapshot.target, snapshot.target_revision, snapshot.receipt["policy"]["model"]) == (sid, 0, "m1")
@@ -151,7 +152,7 @@ def test_prepare_mutation_returns_the_local_snapshot_or_the_replay(backend, scop
 
 def test_commit_refreshed_policy_compares_the_policy_and_the_generation(backend, scope_a):
     store = backend.open(scope_a)
-    epoch = store.runtime.begin_epoch(instance_id="instance-pick")
+    epoch = begin_runtime_epoch(store, instance_id="instance-pick")
     sid = _local(store)
     old = {"model": "m1", "config_json": "{}", "cwd": "/w"}
     new = {**old, "model": "m2"}
@@ -173,7 +174,7 @@ def test_policy_picks_read_committed_non_deferred_receipts_and_the_receipt_picks
     from persistence.authority.runtime import LocalSnapshot, PreparedMutation
 
     store = backend.open(scope_a)
-    epoch = store.runtime.begin_epoch(instance_id="instance-pick")
+    epoch = begin_runtime_epoch(store, instance_id="instance-pick")
     sid = _local(store)
     assert store.runtime.policy_picks(sid) == set()
     _defer(store, epoch, "deferred", "model", {"model": "gpt"}, session_id=sid)

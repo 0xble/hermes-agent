@@ -88,7 +88,7 @@ async def test_keyed_local_injection_stays_inside_the_plugins_own_profile(tmp_pa
         contexts[name] = _context(home)
         handle = storage_handle(home)
         authorities[name] = SessionAuthority(runner, profile_id=str(home), instance_id="owner", persistence=handle,
-                                             epoch=handle.runtime.begin_epoch(instance_id="owner"))
+                                             epoch=begin_runtime_epoch(handle, instance_id="owner"))
         runner.session_authorities.add(home, authorities[name], name=name)
     runner.session_authority = authorities["default"]
     try:
