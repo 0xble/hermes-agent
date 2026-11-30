@@ -154,7 +154,7 @@ def test_wait_controls_serialize_with_snapshot_publication(tmp_path, monkeypatch
 
     handle = open_persistence(profile_scope(home=tmp_path))
     monkeypatch.setattr(goals, "_get_session_db", lambda: handle)
-    db = raw_holder(handle)
+    raw_holder(handle)
     try:
         manager = goals.GoalManager("wait-control-lock")
         manager.set("original task")

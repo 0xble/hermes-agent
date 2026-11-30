@@ -111,7 +111,7 @@ def test_superseded_snapshot_adopts_durable_winner(tmp_path, monkeypatch):
     from hermes_cli.lifecycle_snapshot import commit_and_publish_snapshot
     handle = open_persistence(profile_scope(home=tmp_path))
     monkeypatch.setattr(goals, "_get_session_db", lambda: handle)
-    db = raw_holder(handle)
+    raw_holder(handle)
     try:
         manager = goals.GoalManager("snapshot-winner")
         staged = deepcopy(manager.set("original task"))
@@ -136,7 +136,7 @@ def test_superseded_goal_evaluation_suppresses_stale_preserved_notice(tmp_path, 
 
     handle = open_persistence(profile_scope(home=tmp_path))
     monkeypatch.setattr(goals, "_get_session_db", lambda: handle)
-    db = raw_holder(handle)
+    raw_holder(handle)
     manager = goals.GoalManager("superseded-notice")
     manager.set("finish the task")
     monkeypatch.setattr(goals, "judge_goal", lambda *args, **kwargs: ("done", "finished", False, None, False))

@@ -1,7 +1,7 @@
 import pytest
 
 from gateway.config import Platform
-from gateway.platforms.event import MessageEvent, turn_origin_for_event
+from gateway.platforms.event import MessageEvent, MessageType, turn_origin_for_event
 from gateway.session import SessionSource
 from gateway.session_context import clear_session_vars, get_session_env, set_session_vars
 
@@ -188,7 +188,6 @@ import pytest
 import pytest_asyncio
 
 from gateway.config import GatewayConfig
-from gateway.platforms.event import MessageEvent, MessageType
 from gateway.session import build_session_context
 from gateway.session_contract import SessionActor
 from tests.gateway.test_queued_followup_processing_hooks import HookRecordingAdapter, _install_fake_agent, _make_runner

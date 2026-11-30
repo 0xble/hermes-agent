@@ -13,6 +13,7 @@ import time
 import pytest
 
 from tests.gateway.fixtures.local_recovery_probe import daemon, rpc, websocket
+from tests.process_scan import children_matching
 from tests.waiting import async_wait_until, process_alive
 
 

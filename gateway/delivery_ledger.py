@@ -385,7 +385,7 @@ def record_crash_left_reply(*, obligation_id: str, session_key: str, platform: s
         ledger.record_crash_left_reply(
             obligation_id=obligation_id, session_key=session_key, platform=platform, chat_id=chat_id,
             thread_id=thread_id, content=content, since=since, adapter_profile=adapter_profile,
-            resume=_resume(None, resume_turn_id, supervisor_checkin), part=part, boundary=boundary)
+            resume=_resume(None, resume_turn_id, False), part=part, boundary=boundary)
 
 
 def recorded_contents_since(session_key: str, since: float) -> dict[str, int]:
