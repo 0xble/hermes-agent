@@ -348,3 +348,46 @@ class TestNotificationPollerLoopKanbanWiring:
         assert any(tid in text for text in submits), submits
         assert session["_kanban_pending"] == []
         assert session["running"] is True
+
+
+class TestWakeOnlyTuiSubscriptions:
+    """A wake-only ("wake") subscription still runs the agent turn but shows no status line in the
+    TUI (review of #1469: the TUI poller ignored delivery_mode)."""
+
+    def _wake_sub_task(self):
+        conn = kbc.connect()
+        try:
+            tid = kb.create_task(conn, title="quiet tui", assignee="worker")
+            kbn.add_notify_sub(conn, task_id=tid, platform="tui", chat_id=SESSION_KEY, delivery_mode="wake")
+            return tid
+        finally:
+            conn.close()
+
+    def test_wake_only_events_are_collected_as_quiet(self):
+        from tui_gateway.session_notifications import _QuietKanbanText
+        tid = self._wake_sub_task()
+        _complete(tid, summary="shipped quietly")
+        [text] = _collect_kanban_notifications(_session())
+        assert isinstance(text, _QuietKanbanText) and tid in text
+
+    def test_a_quiet_event_queues_the_turn_without_a_status_line(self):
+        from tui_gateway import server as sn  # split modules run with server's globals
+        tid = self._wake_sub_task()
+        _complete(tid, summary="shipped quietly")
+        session = _session()
+        emitted = []
+        with patch.object(sn, "_emit", lambda *a, **k: emitted.append(a)), \
+                patch.object(sn, "_notif_claim_turn", lambda s: False):
+            sn._notif_poll_kanban_scoped("sid-1", session)
+        assert emitted == []  # deliberate break: drop the quiet skip and a status.update appears
+        assert len(session["_kanban_pending"]) == 1 and tid in session["_kanban_pending"][0]
+
+    def test_a_notify_subscription_still_shows_its_status_line(self):
+        from tui_gateway import server as sn  # split modules run with server's globals
+        tid = _create_subscribed_task()
+        _complete(tid, summary="shipped loudly")
+        emitted = []
+        with patch.object(sn, "_emit", lambda *a, **k: emitted.append(a)), \
+                patch.object(sn, "_notif_claim_turn", lambda s: False):
+            sn._notif_poll_kanban_scoped("sid-1", _session())
+        assert [e[0] for e in emitted] == ["status.update"]

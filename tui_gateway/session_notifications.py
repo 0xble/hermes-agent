@@ -566,6 +566,10 @@ def _kb_reclaim_stray_subs(_kbn, slug: str, session_key: str, stray: tuple) -> b
         return False
 
 
+class _QuietKanbanText(str):
+    """A wake-only subscription's event: the agent turn still runs, but no status line is shown."""
+
+
 def _kb_poll_board(_kb, slug: str, session_key: str, stray: tuple = (), unreclaimed: list | None = None) -> list:
     """Claim + format this session's unseen events on one board. One poller per live session: the board is not opened
     writable unless it has a subscription owned by this exact session (a failed read-only probe — locked/corrupt DB —
@@ -598,10 +602,12 @@ def _kb_poll_board(_kb, slug: str, session_key: str, stray: tuple = (), unreclai
             task = _kb.get_task(conn, sub["task_id"])
             from gateway.kanban_watchers_notifier import diagnostic_event
             from gateway.warning_notifications import DiagnosticText
+            quiet = (sub.get("delivery_mode") or "") == "wake"
             for ev in events:
                 text = _format_kanban_event_text(sub, task, ev, slug)
                 if text:
-                    texts.append(DiagnosticText(text) if diagnostic_event(ev) else text)
+                    text = DiagnosticText(text) if diagnostic_event(ev) else text
+                    texts.append(_QuietKanbanText(text) if quiet else text)
             # Unsubscribe only on archive: ``done`` is reversible in review/controller flows, so keeping the sub lets a
             # later reopen notify the same session. The claimed cursor prevents replay.
             if task and getattr(task, "status", "") == "archived":
@@ -657,6 +663,8 @@ def _notif_poll_kanban_scoped(sid: str, session: dict) -> None:
         texts = []
     for text in texts:
         from gateway.warning_notifications import DiagnosticText, render_notification
+        if isinstance(text, _QuietKanbanText):
+            continue  # wake-only: the agent turn below still runs
         render_notification(lambda: _emit("status.update", sid, {"kind": "process", "text": text}),
                             platform="tui", diagnostic=isinstance(text, DiagnosticText))
     if texts:

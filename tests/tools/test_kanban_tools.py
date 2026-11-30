@@ -1502,3 +1502,20 @@ def test_auto_subscription_uses_the_configured_delivery_mode(monkeypatch, worker
     assert d["subscribed"] is True, d
     [sub] = _sub_index(_list_subs_for_task(d["task_id"]))
     assert sub["delivery_mode"] == expected
+
+
+@pytest.mark.parametrize(("configured", "expected"), [("wake", "wake"), ("notify+wake", None)])
+def test_tui_auto_subscription_takes_a_configured_wake(monkeypatch, worker_env, configured, expected):
+    """A TUI target defaults to no mode (notify plus turn); a configured wake applies there too
+    (review of #1469)."""
+    from tools import kanban_tools as kt
+    monkeypatch.setattr(kt, "load_config", lambda: {"kanban": {"auto_subscribe_delivery_mode": configured}})
+    for name in ("HERMES_SESSION_PLATFORM", "HERMES_SESSION_CHAT_ID", "HERMES_SESSION_THREAD_ID",
+                 "HERMES_SESSION_USER_ID", "HERMES_SESSION_ID"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HERMES_SESSION_KEY", "tui-session-quiet")
+    d = json.loads(kt._handle_create({"title": "quiet tui card", "assignee": "peer"}))
+    assert d["subscribed"] is True, d
+    [sub] = _sub_index(_list_subs_for_task(d["task_id"]))
+    assert sub["platform"] == "tui"
+    assert (sub["delivery_mode"] if expected else sub["delivery_mode"] in (None, "notify")) == (expected or True)
