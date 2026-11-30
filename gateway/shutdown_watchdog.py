@@ -43,6 +43,12 @@ DEFAULT_LOOP_WATCHDOG_TIMEOUT_S = 10.0
 # the loop it monitors) is fixed at the root by the off-loop heartbeat write + two-witness probe (#90502),
 # so the default stays tight for genuine wedges.
 DEFAULT_LOOP_WATCHDOG_MAX_STRIKES = 3
+# Past the leash nothing may keep the process alive. The snapshot reads counters under locks a
+# wedged stop can hold (cron ``_running_lock``), and the ledger, status and foreground-kill steps
+# touch files and locks. On 2026-11-29 a 58s leash expired with no dump and no exit, and the old
+# gateway refused all work for 5 minutes until an operator SIGKILLed it.
+WATCHDOG_SNAPSHOT_TIMEOUT_S = 5.0
+WATCHDOG_EXIT_CEILING_S = 20.0
 _HEARTBEAT_RELATIVE = ("state", "gateway.heartbeat")
 _WATCHDOG_DUMP_RELATIVE = ("logs", "gateway-shutdown-watchdog.log")
 
@@ -353,6 +359,41 @@ def _format_loop_thread_section(loop_thread_id: int) -> str:
     return "--- monitored gateway loop thread stack ---\n" + stack
 
 
+def _arm_exit_ceiling(exit_code: int) -> None:
+    """Last resort once the leash has expired: ``os._exit`` after ``WATCHDOG_EXIT_CEILING_S`` from a
+    thread of its own, whatever the dump, ledger or foreground-kill steps are still waiting on."""
+    exit_now, wait_s = os._exit, WATCHDOG_EXIT_CEILING_S  # bound at arm time, as the leash is
+
+    def _ceiling() -> None:
+        time.sleep(wait_s)
+        exit_now(exit_code)
+    try:
+        threading.Thread(target=_ceiling, daemon=True, name="gateway-shutdown-exit-ceiling").start()
+    except Exception:  # health: allow BLE001 -- no ceiling (e.g. thread exhaustion) means exit now, unbounded steps never run
+        exit_now(exit_code)
+
+
+def _bounded_snapshot(snapshot_fn: Optional[Callable[[], dict[str, Any]]]) -> Optional[dict[str, Any]]:
+    """``snapshot_fn()``, or a timeout note when a lock it reads stays held past the bound."""
+    if snapshot_fn is None:
+        return None
+    result: list[Any] = [{"snapshot_error": f"timed out after {WATCHDOG_SNAPSHOT_TIMEOUT_S:.0f}s "
+                                            "(a lock the snapshot reads is held)"}]
+
+    def _take() -> None:
+        try:
+            result[0] = snapshot_fn()
+        except Exception as exc:  # health: allow BLE001 -- a hard-exit diagnostic path must never raise
+            result[0] = {"snapshot_error": repr(exc)}
+    worker = threading.Thread(target=_take, daemon=True, name="gateway-shutdown-watchdog-snapshot")
+    try:
+        worker.start()
+    except Exception as exc:  # health: allow BLE001 -- a snapshot that cannot start never stops the exit
+        return {"snapshot_error": f"snapshot thread did not start: {exc!r}"}
+    worker.join(WATCHDOG_SNAPSHOT_TIMEOUT_S)
+    return result[0]
+
+
 def arm_shutdown_watchdog(
     delay_s: float, *, done_event: Optional[threading.Event] = None,
     snapshot_fn: Optional[Callable[[], dict[str, Any]]] = None, exit_code: int = 1,
@@ -372,10 +413,8 @@ def arm_shutdown_watchdog(
                 return
         if done.is_set():
             return
-        try:
-            snapshot = snapshot_fn() if snapshot_fn is not None else None
-        except Exception as exc:
-            snapshot = {"snapshot_error": repr(exc)}
+        _arm_exit_ceiling(exit_code)
+        snapshot = _bounded_snapshot(snapshot_fn)
         target = dump_path if dump_path is not None else get_shutdown_watchdog_dump_path()
         _write_watchdog_dump(target, delay_s=delay, snapshot=snapshot)
         with contextlib.suppress(Exception):
