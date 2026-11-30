@@ -61,7 +61,17 @@ def restart_all_verb_scope(owner):
 
 
 def profile_lifecycle(command: str, args) -> bool:
-    """True when a named-profile command was handled (including an unconfirmed request)."""
+    """True when a named-profile command was handled (including an unconfirmed request). A handled
+    restart only unserves and re-serves the profile inside the host gateway: no gateway process
+    restarts, so the reason file this CLI just wrote must not linger for a later restart."""
+    handled = _profile_lifecycle(command, args)
+    if handled and command == "restart":
+        from hermes_cli.restart_reason import discard_own
+        discard_own()
+    return handled
+
+
+def _profile_lifecycle(command: str, args) -> bool:
     from hermes_cli import gateway as gw
     from gateway.control_socket import request_unserve_profile, request_serve_profile_hot
 

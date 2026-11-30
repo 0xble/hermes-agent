@@ -98,14 +98,9 @@ def record(reason: str, verb: str, *, home: Optional[Path] = None, by: Optional[
     try:
         from utils import atomic_json_write
         path.parent.mkdir(parents=True, exist_ok=True)
-        # The read-then-write runs under a sidecar lock so a concurrent real reason is never lost
-        # (POSIX; Windows writes unlocked).
+        # The read-then-write runs under a sidecar lock so a concurrent real reason is never lost.
         with open(path.with_name(path.name + ".lock"), "a", encoding="utf-8") as lock:
-            try:
-                import fcntl
-                fcntl.flock(lock, fcntl.LOCK_EX)
-            except ImportError:
-                pass
+            _lock_exclusive(lock)
             if (_clean(reason) or NO_REASON) == NO_REASON and (fresh := read(home)) and \
                     _clean(fresh.get("reason")) not in ("", NO_REASON):
                 return None
@@ -116,6 +111,21 @@ def record(reason: str, verb: str, *, home: Optional[Path] = None, by: Optional[
     except Exception:  # health: allow BLE001 -- an unwritable home costs the reason, not the restart
         logging.getLogger(__name__).debug("Could not record the restart reason", exc_info=True)
     return None
+
+
+def _lock_exclusive(handle) -> None:
+    """Block until ``handle`` holds an exclusive lock: ``flock`` on POSIX, ``msvcrt`` on Windows."""
+    try:
+        import fcntl
+    except ImportError:
+        import msvcrt
+        handle.seek(0)
+        try:
+            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)  # retries for about 10s
+        except OSError:
+            pass  # still contended: record unlocked rather than lose the reason
+        return
+    fcntl.flock(handle, fcntl.LOCK_EX)
 
 
 def forget(written: Optional[dict], home: Optional[Path] = None) -> None:
@@ -129,6 +139,13 @@ def forget(written: Optional[dict], home: Optional[Path] = None) -> None:
             reason_path(home).unlink()
         except OSError:
             pass
+
+
+def discard_own(home: Optional[Path] = None) -> None:
+    """Remove the reason file if this process wrote it (a restart that restarts no gateway)."""
+    found = read(home)
+    if found and found.get("pid") == os.getpid():
+        forget(found, home)
 
 
 def _guarded(handler, args, written: Optional[dict]):

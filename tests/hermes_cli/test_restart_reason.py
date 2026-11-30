@@ -198,3 +198,19 @@ def test_a_failed_command_never_removes_someone_elses_reason(home):
     rr.record("theirs", "update", by="b")
     rr.forget(written)
     assert rr.read()["reason"] == "theirs"
+
+
+def test_a_named_profile_hot_restart_leaves_no_reason_behind(home, monkeypatch):
+    # `-p work gateway restart` unserves and re-serves the profile in the host gateway: no gateway
+    # process restarts, so the reason must not wait around for a later, unrelated host restart.
+    from hermes_cli import gateway_profile_lifecycle as lifecycle
+    monkeypatch.setattr(lifecycle, "_profile_lifecycle", lambda command, args: True)
+    rr.record("reload work profile", "gateway restart", by="me")
+    assert lifecycle.profile_lifecycle("restart", SimpleNamespace()) is True
+    assert rr.read() is None
+    rr.record("theirs", "update", by="other")
+    data = json.loads(rr.reason_path().read_text())
+    data["pid"] = data["pid"] + 1  # another process's reason survives
+    rr.reason_path().write_text(json.dumps(data))
+    lifecycle.profile_lifecycle("restart", SimpleNamespace())
+    assert rr.read()["reason"] == "theirs"
