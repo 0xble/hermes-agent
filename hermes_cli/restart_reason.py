@@ -95,14 +95,22 @@ def record(reason: str, verb: str, *, home: Optional[Path] = None, by: Optional[
     given" never replaces a fresh real reason: the gateway's detached /restart helper runs the CLI
     after the requester (request-restart, update) already recorded why."""
     path = reason_path(home)
-    if (_clean(reason) or NO_REASON) == NO_REASON and (fresh := read(home)) and \
-            _clean(fresh.get("reason")) not in ("", NO_REASON):
-        return
     try:
         from utils import atomic_json_write
         path.parent.mkdir(parents=True, exist_ok=True)
-        atomic_json_write(path, {"reason": _clean(reason) or NO_REASON, "requested_by": by or requester(),
-                                 "verb": verb, "at": time.time(), "pid": os.getpid()}, indent=None)
+        # The read-then-write runs under a sidecar lock so a concurrent real reason is never lost
+        # (POSIX; Windows writes unlocked).
+        with open(path.with_name(path.name + ".lock"), "a") as lock:
+            try:
+                import fcntl
+                fcntl.flock(lock, fcntl.LOCK_EX)
+            except ImportError:
+                pass
+            if (_clean(reason) or NO_REASON) == NO_REASON and (fresh := read(home)) and \
+                    _clean(fresh.get("reason")) not in ("", NO_REASON):
+                return
+            atomic_json_write(path, {"reason": _clean(reason) or NO_REASON, "requested_by": by or requester(),
+                                     "verb": verb, "at": time.time(), "pid": os.getpid()}, indent=None)
     except Exception:  # health: allow BLE001 -- an unwritable home costs the reason, not the restart
         logging.getLogger(__name__).debug("Could not record the restart reason", exc_info=True)
 
@@ -136,7 +144,9 @@ def card_line(record_: Optional[dict]) -> str:
 ENV_REASON = "HERMES_RESTART_REASON"
 ENV_BY = "HERMES_RESTART_REQUESTED_BY"
 # `hermes update` modes that never restart a gateway.
-_UPDATE_NO_RESTART = ("check", "plan", "list_venv_holders", "post_swap", "rollback", "no_gateway_restart")
+# (`--rollback` restarts the fleet onto the previous release, so it needs a reason too.)
+_UPDATE_NO_RESTART = ("check", "plan", "list_venv_holders", "post_swap", "no_gateway_restart",
+                      "install_id", "set_channel")
 
 
 def for_gateway_restart(handler):
@@ -157,6 +167,8 @@ def for_update(handler):
                 given = _pending_update_reason() or NO_REASON  # /update and app updates never refuse
             os.environ.setdefault(ENV_REASON, resolve("update", given))
             os.environ.setdefault(ENV_BY, requester())
+            # Before any pause-for-update or drain signal, as `gateway restart` does.
+            record_from_environment()
         return handler(args)
     return run
 

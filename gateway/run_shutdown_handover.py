@@ -32,8 +32,9 @@ def request_restart(self, *, detached: bool = False, via_service: bool = False,
         # Handover keeps the original owner alive for its in-flight work; it is not a shutdown drain.
         self._restart_task = Context().run(lambda: asyncio.create_task(hand_over()))
         return True
-    self._restart_reason = reason.strip() if isinstance(reason, str) and reason.strip() else None
-    from hermes_cli.restart_reason import note
+    # /restart, an update pause or an idle restart pass none: the CLI's recorded reason, else "no reason given".
+    from hermes_cli.restart_reason import current, note
+    self._restart_reason = reason.strip() if isinstance(reason, str) and reason.strip() else current()
     note(self._restart_reason)
     self._restart_requested = True
     self._restart_detached = detached

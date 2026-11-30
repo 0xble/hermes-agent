@@ -72,15 +72,15 @@ def test_gateway_restart_records_before_it_restarts(home):
     assert seen[0]["reason"] == "rotate the Telegram token" and seen[0]["verb"] == "gateway restart"
 
 
-def test_update_hands_its_reason_to_the_fleet_restart(home, monkeypatch):
-    calls = []
-    rr.for_update(lambda args: calls.append(args))(SimpleNamespace(reason="ship #1465", gateway=False))
-    assert calls and rr.read() is None  # nothing restarts yet: no reason file
-    rr.record_from_environment()
-    assert rr.read()["reason"] == "ship #1465"
+def test_update_records_its_reason_before_any_pause_or_restart(home, monkeypatch):
+    seen = []
+    rr.for_update(lambda args: seen.append(rr.read()))(SimpleNamespace(reason="ship #1465", gateway=False))
+    assert seen[0]["reason"] == "ship #1465" and seen[0]["verb"] == "update"
+    assert __import__("os").environ[rr.ENV_REASON] == "ship #1465"  # the post-swap child inherits it
 
 
-@pytest.mark.parametrize("mode", ["check", "plan", "list_venv_holders", "post_swap", "rollback", "no_gateway_restart"])
+@pytest.mark.parametrize("mode", ["check", "plan", "list_venv_holders", "post_swap", "no_gateway_restart",
+                                  "install_id", "set_channel"])
 def test_update_modes_that_never_restart_need_no_reason(home, monkeypatch, mode):
     monkeypatch.setenv("CLAUDECODE", "1")
     rr.for_update(lambda args: None)(SimpleNamespace(reason=None, gateway=False, **{mode: True}))
@@ -141,3 +141,28 @@ def test_a_daytime_emergency_override_is_its_own_reason(home, monkeypatch):
     monkeypatch.setenv("CLAUDECODE", "1")
     monkeypatch.setenv("HERMES_RESTART_EMERGENCY", "outage: Telegram loops not firing")
     assert rr.resolve("gateway restart", None, interactive=False) == "outage: Telegram loops not firing"
+
+
+def test_rollback_restarts_the_fleet_so_it_needs_a_reason(home, monkeypatch):
+    monkeypatch.setenv("CLAUDECODE", "1")
+    with pytest.raises(SystemExit):
+        rr.for_update(lambda args: None)(SimpleNamespace(reason=None, gateway=False, rollback=True))
+
+
+def test_programmatic_restart_records_the_cli_reason_or_none_given(home, monkeypatch):
+    # /restart, an update pause and an idle restart call request_restart without a reason.
+    from gateway import drain_control, run_shutdown_handover as handover
+    monkeypatch.setattr(drain_control, "open_restart_wait", lambda runner: None)
+    monkeypatch.setattr(handover.asyncio, "create_task", lambda coro: coro.close())
+
+    def runner():
+        return SimpleNamespace(_client_owned=False, _restart_task_started=False, config=None,
+                               _mark_api_runs_shutdown_requested=lambda: None)
+
+    first = runner()
+    assert handover.request_restart(first) is True
+    assert first._restart_reason == rr.NO_REASON == rr.noted()
+    rr.record("rotate keys", "gateway restart", by="claude-code")
+    second = runner()
+    handover.request_restart(second)
+    assert second._restart_reason == "rotate keys (requested by claude-code)" == rr.noted()
