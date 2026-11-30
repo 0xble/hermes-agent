@@ -25,6 +25,7 @@ class Owner:
         from gateway.session_contract import SessionRef
         from gateway.session_controls import AuthorityConnection
         from persistence_assembly import open_persistence, profile_scope
+        from tests.fakes.runtime_owner import begin_runtime_epoch
         from tests.fixtures.storage_seed import seed_session
         self.loop, self.events, self.running = asyncio.get_running_loop(), asyncio.Queue(), threading.Event()
         self.blocked, self.reattached = threading.Event(), threading.Event()
@@ -32,7 +33,7 @@ class Owner:
         self.running.set()
         self.store = open_persistence(profile_scope(home=db_path.parent))
         seed_session(self.store, "s", "test")
-        self.epoch = self.store.runtime.begin_epoch(instance_id="owner")
+        self.epoch = begin_runtime_epoch(self.store, instance_id="owner")
         self.authority = SessionAuthority(SimpleNamespace(_draining=False), profile_id="owned",
                                           instance_id="owner", epoch=self.epoch, persistence=self.store)
         self.live = self.authority.sessions["s"] = LiveSession(None, "route")

@@ -125,11 +125,12 @@ def test_worker_store_persists_and_restores_the_tools_prefix_pin(tmp_path):
     from persistence_assembly import open_persistence, profile_scope
     from tests.fixtures.storage_read import session_row
     from tests.fixtures.storage_seed import seed_session
+    from tests.fakes.runtime_owner import begin_runtime_epoch
     from tools.mcp_tool_agent import persist_agent_tool_names
     db = open_persistence(profile_scope(home=tmp_path))
     try:
         seed_session(db, 'owned', 'cli', system_prompt='prefix')
-        epoch = db.runtime.begin_epoch(instance_id='fixture')
+        epoch = begin_runtime_epoch(db, instance_id='fixture')
         scope = dict(epoch=epoch, execution_id='worker', session_id='owned', generation=0)
         db.worker_executions.register(**scope, kind='compute', adoption_secret='test-secret')
         store = RuntimeSessionStore(lambda method, **p: db.worker_executions.persist_operation(**p), scope,
