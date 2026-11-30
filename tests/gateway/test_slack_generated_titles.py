@@ -395,3 +395,14 @@ async def test_bot_root_with_blocks_gains_title_through_slack_http(adapter, chan
         assert update.response["ok"] is True
     finally:
         server.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("configured,expected", [({}, "noun"), ({"style": "verb_first"}, "verb_first"),
+                                                 ({"style": "bogus"}, "noun")])
+async def test_unowned_sessions_follow_configured_title_style(adapter, monkeypatch, configured, expected):
+    from agent import title_generator
+    monkeypatch.setattr(title_generator, "_title_config", lambda: configured)
+    source = SessionSource(platform=Platform.SLACK, chat_id="C123", chat_type="group",
+                           thread_id="171234.0001", scope_id="T123", user_id="UOWNER")
+    assert attach(adapter, source)._title_style == expected
