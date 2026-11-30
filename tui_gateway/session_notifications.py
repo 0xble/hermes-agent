@@ -608,7 +608,11 @@ def _kb_poll_board(_kb, slug: str, session_key: str, stray: tuple = (), unreclai
     writable unless it has a subscription owned by this exact session (a failed read-only probe — locked/corrupt DB —
     falls through so delivery is preserved). A board whose stray-subscription reclaim failed lands in ``unreclaimed``.
     ``defer_wake``: the session cannot take a turn now, so a wake-only subscription's events stay unclaimed on the
-    board (they show nothing and only wake a turn) until it can."""
+    board (they show nothing and only wake a turn) until it can.
+
+    Delivery is at most once, the same contract as the gateway notifier's claim: the cursor moves here, before the
+    turn is admitted. A live refusal rewinds it (``_kb_release_quiet``); a process that dies between this claim and
+    the turn's admission loses that topic wake, while the card's own state stays on the board."""
     from hermes_cli import kanban_db_connect as _kbc
     from hermes_cli import kanban_db_notify as _kbn
     if stray and not _kb_reclaim_stray_subs(_kbn, slug, session_key, stray) and unreclaimed is not None:
