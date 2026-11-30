@@ -10,6 +10,7 @@ import hermes_state_search_runtime as runtime
 from hermes_state import SessionDB
 from hermes_state_gateway import _ROUTING_BY_KEY_SQL
 from hermes_state_titles import LINEAGE_TITLES_SQL, lineage_title_params, next_title_in_lineage
+from tests.waiting import wait_until
 
 
 @pytest.fixture
@@ -128,9 +129,7 @@ def test_released_search_slot_admits_the_next_search(monkeypatch):
     holders = [threading.Thread(target=hold) for _ in range(runtime._MAX_ACTIVE_SEARCHES)]
     for t in holders:
         t.start()
-    deadline = time.monotonic() + 2
-    while queue.active < runtime._MAX_ACTIVE_SEARCHES and time.monotonic() < deadline:
-        time.sleep(0.01)
+    wait_until(lambda: queue.active == runtime._MAX_ACTIVE_SEARCHES, timeout=2, what="search slots filled")
 
     def waiter():
         with runtime.search_operation(db, caller="test"):
@@ -138,8 +137,8 @@ def test_released_search_slot_admits_the_next_search(monkeypatch):
 
     t = threading.Thread(target=waiter)
     t.start()
-    time.sleep(0.1)
-    assert not done
+    wait_until(lambda: queue.waiters, timeout=2, what="search queued")
+    assert not done and queue.active == runtime._MAX_ACTIVE_SEARCHES
     gate.set()
     t.join(3)
     for h in holders:
