@@ -314,6 +314,10 @@ def _fleet(monkeypatch, tmp_path, *, current, labels, located,
     monkeypatch.setattr(
         gw, "wait_for_launchd_gateway_supervision", fake_verify_current
     )
+    # ``located`` pids are fake, but on a host (the hosted macOS runner) where they name live
+    # processes, the drain-timeout path reads their real identity and leaves the "busy" sibling
+    # running instead of kickstarting it. No fake gateway has an identity.
+    monkeypatch.setattr("hermes_cli.update_cmd_fleet._signalled_identity", lambda pid: None)
     return rec
 
 
