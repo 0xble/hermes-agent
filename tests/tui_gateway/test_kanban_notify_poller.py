@@ -470,6 +470,26 @@ class TestWakeOnlyTuiSubscriptions:
         assert event == "status.update" and tid in payload["text"] and "NO_REPLY" not in payload["text"]
         assert len(session["_kanban_pending"]) == 1 and tid in session["_kanban_pending"][0]
 
+    def test_a_failed_rewind_line_shows_even_with_warning_notifications_suppressed(self, monkeypatch):
+        """Review of #1469: the last-resort line went through the diagnostic gate, so with
+        suppress_warning_notifications on a failed card showed neither its wake nor its line."""
+        import threading
+        from hermes_cli import kanban_db_notify
+        from gateway import warning_notifications
+        from tui_gateway import server as sn
+        monkeypatch.setattr(warning_notifications, "warning_notifications_enabled", lambda *args, **kwargs: False)
+        tid = self._wake_sub_task()
+        _complete(tid, summary="shipped quietly")
+        session = {**_session(), "history_lock": threading.Lock()}
+        emitted = []
+        with patch.object(sn, "_emit", lambda *a, **k: emitted.append(a)), \
+                patch.object(sn, "_notif_claim_turn", lambda s: True), \
+                patch.object(sn, "_notif_submit", lambda *a, **k: False), \
+                patch.object(kanban_db_notify, "rewind_notify_cursor", lambda *a, **k: False):
+            sn._notif_poll_kanban_scoped("sid-1", session)
+        # Deliberate break: route it through the diagnostic gate and nothing is emitted.
+        assert [e[0] for e in emitted] == ["status.update"] and tid in emitted[0][2]["text"]
+
     def test_the_quiet_submit_marks_its_turn_as_a_wake(self):
         """The turn is marked by its submit (``quiet_wake``), never recognized by the prompt's text."""
         import threading

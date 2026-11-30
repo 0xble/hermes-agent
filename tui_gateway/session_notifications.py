@@ -766,8 +766,10 @@ def _kb_release_quiet(sid: str, session: dict, quiet: list) -> None:
     from gateway.warning_notifications import render_notification
     for text in kept:
         line = text.plain or str(text)
+        # The last resort: its wake may be lost with this session, so the line shows even when
+        # warning notifications are suppressed (a failed card must stay visible).
         render_notification(lambda line=line: _emit("status.update", sid, {"kind": "process", "text": line}),
-                            platform="tui")
+                            platform="tui", diagnostic=False)
         text.claim = None  # shown: never rewound or shown again
     if kept:
         with session["history_lock"]:
