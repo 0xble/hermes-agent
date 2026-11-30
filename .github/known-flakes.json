@@ -10,5 +10,35 @@
     "owner_task": "a774db04-d115-4cfa-a5d4-ee4d3a7ff0c9",
     "reason": "Hosted macos-26 native lane, Repository nightly 45945910884 attempt 2: the reader can see the daemon ack file before the writer fills it. Fix in https://github.com/0xble/hermes-agent/pull/1420.",
     "expires": "2026-12-04"
+  },
+  {
+    "test_id": "tests/cron/test_hard_wall_real_path.py::test_detached_non_enqueue_resolves_provisional_status[normal-origin-not_configured]",
+    "owner_task": "d2120796-5d37-44bc-982c-b01c8f963178",
+    "reason": "Hosted macos-26 native lane, Repository nightly 46468558283 (d47d12f7) attempts 1 and 2: exit 124, the 10s synthetic wall expired with empty output, the same startup-inside-the-wall cause as the sibling entry. Passes 13/13 locally on macOS (3 runs). Fix in https://github.com/0xble/hermes-agent/pull/1417.",
+    "expires": "2026-12-04"
+  },
+  {
+    "test_id": "tests/e2e/core/upgrade/git/test_partial_clone.py::test_updates_land_and_the_clone_keeps_its_shape[blobless]",
+    "owner_task": "db24f390-a559-4af8-8dfa-3b2a2f737832",
+    "reason": "Hosted linux lane, Repository nightlies 46385438454 (802aef05) and 46468558283 (d47d12f7): `hermes update` in the e2e sandbox spends its subprocess budget installing dependencies and building the TUI and web UI, and later cases inherit the remainder (one got 5.9s, a `--version` probe timed out after 2.85s). Passed on the 594803d4 nightly. Upgrade/git e2e timing flakes are owned with test_truthful_outcome's.",
+    "expires": "2026-12-07"
+  },
+  {
+    "test_id": "tests/e2e/core/upgrade/git/test_partial_clone.py::test_updates_land_and_the_clone_keeps_its_shape[tree0]",
+    "owner_task": "db24f390-a559-4af8-8dfa-3b2a2f737832",
+    "reason": "Hosted linux lane, Repository nightlies 46385438454 (802aef05) and 46468558283 (d47d12f7): `hermes update` in the e2e sandbox spends its subprocess budget installing dependencies and building the TUI and web UI, and later cases inherit the remainder (one got 5.9s, a `--version` probe timed out after 2.85s). Passed on the 594803d4 nightly. Upgrade/git e2e timing flakes are owned with test_truthful_outcome's.",
+    "expires": "2026-12-07"
+  },
+  {
+    "test_id": "tests/e2e/core/upgrade/git/test_shallow_install.py::test_second_update_after_the_unshallowing_update_succeeds",
+    "owner_task": "db24f390-a559-4af8-8dfa-3b2a2f737832",
+    "reason": "Hosted linux lane, Repository nightlies 46385438454 (802aef05) and 46468558283 (d47d12f7): `hermes update` in the e2e sandbox spends its subprocess budget installing dependencies and building the TUI and web UI, and later cases inherit the remainder (one got 5.9s, a `--version` probe timed out after 2.85s). Passed on the 594803d4 nightly. Upgrade/git e2e timing flakes are owned with test_truthful_outcome's.",
+    "expires": "2026-12-07"
+  },
+  {
+    "test_id": "tests/e2e/core/upgrade/git/test_shallow_install.py::test_stale_depth1_install_updates_without_fetching_the_whole_history",
+    "owner_task": "db24f390-a559-4af8-8dfa-3b2a2f737832",
+    "reason": "Hosted linux lane, Repository nightlies 46385438454 (802aef05) and 46468558283 (d47d12f7): `hermes update` in the e2e sandbox spends its subprocess budget installing dependencies and building the TUI and web UI, and later cases inherit the remainder (one got 5.9s, a `--version` probe timed out after 2.85s). Passed on the 594803d4 nightly. Upgrade/git e2e timing flakes are owned with test_truthful_outcome's.",
+    "expires": "2026-12-07"
   }
 ]
