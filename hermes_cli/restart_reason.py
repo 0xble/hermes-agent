@@ -137,12 +137,16 @@ def forget(written: Optional[dict], home: Optional[Path] = None) -> None:
     command must not lend its reason to a later, unrelated restart."""
     if not written:
         return
-    found = read(home)
-    if found and found.get("pid") == written.get("pid") and found.get("at") == written.get("at"):
-        try:
-            reason_path(home).unlink()
-        except OSError:
-            pass
+    path = reason_path(home)
+    try:
+        # Compare and unlink under the writers' lock, so a newer record never goes with it.
+        with open(path.with_name(path.name + ".lock"), "a", encoding="utf-8") as lock:
+            _lock_exclusive(lock)
+            found = read(home)
+            if found and found.get("pid") == written.get("pid") and found.get("at") == written.get("at"):
+                path.unlink()
+    except OSError:
+        pass
 
 
 _WRITTEN: list[Optional[dict]] = [None]
