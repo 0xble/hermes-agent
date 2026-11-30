@@ -621,48 +621,29 @@ def release_completion_delivery(delegation_id: str, claim_id: str) -> bool:
     counted at claim time; once the budget is exhausted the row converges to
     terminal ``dropped`` (only pending rows replay on restart)."""
     from tools.async_delegation import (
-        _DB_LOCK, _MAX_DELIVERY_ATTEMPTS, _outbox_event_id_from_claim, _transaction,
-        _update_outbox_delivery, time, worker_ledger,
+        _DB_LOCK, _ledger, _outbox_event_id_from_claim, _update_outbox_delivery, worker_ledger,
     )
     event_id = _outbox_event_id_from_claim(claim_id)
     if event_id:
         return _update_outbox_delivery(event_id, claim_id, "release")
     if remote := worker_ledger():
         return remote.release(delegation_id, claim_id)
-    now = time.time()
-    with _DB_LOCK, _transaction() as conn:
-        capped = conn.execute("""UPDATE async_delegations SET delivery_state='dropped',
-                      delivery_claim=NULL, delivery_claimed_at=NULL, updated_at=?
-               WHERE delegation_id=? AND delivery_state='pending'
-                 AND delivery_claim=? AND delivery_attempts>=?""",
-            (now, delegation_id, claim_id, _MAX_DELIVERY_ATTEMPTS))
-        if capped.rowcount == 1:
-            logger.warning("Async delegation %s exhausted its %d delivery attempts; "
-                           "marking terminally dropped (result remains queryable).",
-                           delegation_id, _MAX_DELIVERY_ATTEMPTS)
-            return True
-        cur = conn.execute("""UPDATE async_delegations SET delivery_claim=NULL,
-                      delivery_claimed_at=NULL, updated_at=?
-               WHERE delegation_id=? AND delivery_state='pending'
-                 AND delivery_claim=?""", (now, delegation_id, claim_id))
-        return cur.rowcount == 1
+    with _DB_LOCK, _ledger() as store:
+        return store.coordination.release_delivery(delegation_id=delegation_id, claim_id=claim_id)
 
 
 def defer_completion_delivery(delegation_id: str, claim_id: str) -> bool:
     """Return an unadmitted completion to pending without spending a delivery attempt."""
     from tools.async_delegation import (
-        _outbox_event_id_from_claim, _update_delivery, _update_outbox_delivery, time, worker_ledger,
+        _DB_LOCK, _ledger, _outbox_event_id_from_claim, _update_outbox_delivery, worker_ledger,
     )
     event_id = _outbox_event_id_from_claim(claim_id)
     if event_id:
         return _update_outbox_delivery(event_id, claim_id, "defer")
     if remote := worker_ledger():
         return remote.defer(delegation_id, claim_id)
-    return _update_delivery("""UPDATE async_delegations SET delivery_claim=NULL,
-                  delivery_claimed_at=NULL, delivery_attempts=MAX(0, delivery_attempts-1),
-                  updated_at=?
-           WHERE delegation_id=? AND delivery_state='pending' AND delivery_claim=?""",
-        (time.time(), delegation_id, claim_id))
+    with _DB_LOCK, _ledger() as store:
+        return store.coordination.defer_delivery(delegation_id=delegation_id, claim_id=claim_id)
 
 
 def drop_completion_delivery(delegation_id: str, claim_id: str) -> bool:
@@ -671,35 +652,29 @@ def drop_completion_delivery(delegation_id: str, claim_id: str) -> bool:
     ``dropped`` — not ``delivered`` — keeps the ack honest; not ``pending`` keeps
     restart recovery from replaying it into a fail-closed drop forever."""
     from tools.async_delegation import (
-        _outbox_event_id_from_claim, _update_delivery, _update_outbox_delivery, time, worker_ledger,
+        _DB_LOCK, _ledger, _outbox_event_id_from_claim, _update_outbox_delivery, worker_ledger,
     )
     event_id = _outbox_event_id_from_claim(claim_id)
     if event_id:
         return _update_outbox_delivery(event_id, claim_id, "drop")
     if remote := worker_ledger():
         return remote.drop(delegation_id, claim_id)
-    return _update_delivery("""UPDATE async_delegations SET delivery_state='dropped',
-                  updated_at=?, delivery_claim=NULL,
-                  delivery_claimed_at=NULL
-           WHERE delegation_id=? AND delivery_state='pending'
-             AND delivery_claim=?""", (time.time(), delegation_id, claim_id))
+    with _DB_LOCK, _ledger() as store:
+        return store.coordination.drop_delivery(delegation_id=delegation_id, claim_id=claim_id)
 
 
 def complete_completion_delivery(delegation_id: str, claim_id: str) -> bool:
     """Acknowledge acceptance for the consumer holding this claim."""
     from tools.async_delegation import (
-        _outbox_event_id_from_claim, _update_delivery, _update_outbox_delivery, time, worker_ledger,
+        _DB_LOCK, _ledger, _outbox_event_id_from_claim, _update_outbox_delivery, worker_ledger,
     )
     event_id = _outbox_event_id_from_claim(claim_id)
     if event_id:
         return _update_outbox_delivery(event_id, claim_id, "complete")
     if remote := worker_ledger():
         return remote.ack(delegation_id, claim_id)
-    now = time.time()
-    return _update_delivery("""UPDATE async_delegations SET delivery_state='delivered',
-                  delivered_at=?, updated_at=?, delivery_claim=NULL, delivery_claimed_at=NULL
-           WHERE delegation_id=? AND delivery_state='pending'
-             AND delivery_claim=?""", (now, now, delegation_id, claim_id))
+    with _DB_LOCK, _ledger() as store:
+        return store.coordination.complete_delivery(delegation_id=delegation_id, claim_id=claim_id)
 
 
 def requeue_admitted_completion(delegation_id: str, target_queue, claim_id: str = "") -> bool:

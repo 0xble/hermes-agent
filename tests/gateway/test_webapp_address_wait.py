@@ -477,7 +477,7 @@ def test_bootstrap_listener_and_runner_aborts_before_keepalive_and_runner_start(
             wait_for_shutdown=shutdown_event.wait,
         )
         verdict, ws_preload, unclean = await run_bootstrap._start_gateway_listener_and_runner(
-            runner, [signal_initiated], idle_exit=False
+            runner, [signal_initiated], idle_exit=False, client_owned=False
         )
         assert (verdict, ws_preload, unclean) == (expected_verdict, None, None)
         assert stop_calls == [(False, False, False)]
@@ -525,6 +525,6 @@ def test_only_a_supervised_gateway_waits_for_the_address(monkeypatch, tmp_path, 
         session_authorities=[],
         session_control_server=GatewayControlServer(home),
     )
-    asyncio.run(run_bootstrap._start_gateway_listener_and_runner(runner, [False], idle_exit=idle_exit))
+    asyncio.run(run_bootstrap._start_gateway_listener_and_runner(runner, [False], idle_exit=idle_exit, client_owned=False))
     assert len(binds) == webapp_binds
     assert runner.webapp_status["state"] == state

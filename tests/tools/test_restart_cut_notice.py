@@ -10,6 +10,7 @@ from tools.process_registry_notifications import _format_async_delegation
 
 @pytest.fixture(autouse=True)
 def ledger(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setattr(ad, "_db_path", lambda: tmp_path / "state.db")
 
 

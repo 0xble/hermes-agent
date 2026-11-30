@@ -31,6 +31,7 @@ def test_only_the_shared_producer_restart_token_is_trusted(reason):
 @pytest.mark.parametrize("restart", [False, True])
 @pytest.mark.parametrize("batch", [False, True])
 async def test_real_shutdown_offers_resume_for_every_lifecycle_cut_except_user_stop(monkeypatch, tmp_path, phase, restart, batch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setattr(ad, "_db_path", lambda: tmp_path / "state.db")
     monkeypatch.setattr(process_registry, "completion_queue", queue.Queue())
     monkeypatch.setattr(process_registry, "kill_all", lambda **_kwargs: 0)

@@ -16,6 +16,7 @@ from tools import delegation_resume as dr
 
 @pytest.fixture(autouse=True)
 def _ledger(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setattr(ad, "_db_path", lambda: tmp_path / "state.db")
 
 
@@ -67,6 +68,23 @@ def _runner():
     runner._classify_completion_target = AsyncMock(return_value="deliver")
     runner._completion_delivery_ready = AsyncMock(return_value=True)
     return runner
+
+
+def _store_over(get_session, *, tip=None):
+    """A session store whose persistence handle answers session reads and lineage tips from fixtures."""
+    from types import SimpleNamespace
+
+    def _row(value):
+        return None if value is None else SimpleNamespace(
+            id=value.get("id", ""), ended_at=value.get("ended_at"), end_reason=value.get("end_reason"),
+            model_config={}, source="")
+
+    async def _get(session_id):
+        return _row(get_session(session_id))
+
+    lineage = SimpleNamespace(tip=tip) if tip is not None else SimpleNamespace()
+    return SimpleNamespace(persistence=SimpleNamespace(
+        aio=SimpleNamespace(sessions=SimpleNamespace(get=_get), lineage=lineage)))
 
 
 @pytest.mark.asyncio
@@ -306,7 +324,7 @@ async def test_undeliverable_result_with_gone_parent_is_sent_once_without_model_
     (action,) = dr.sweep_retries(now=1_800_000_100.0)
     runner = _runner()
     parent = None if end_reason == "missing" else {"id": "parent-1", "ended_at": 1.0, "end_reason": end_reason}
-    runner._session_db = SimpleNamespace(get_session=AsyncMock(return_value=parent))
+    runner.session_store = _store_over(lambda _sid: parent)
     runner._classify_completion_target = GatewayRunner._classify_completion_target.__get__(runner)
     await runner._deliver_delegation_retry_action(action)
     runner._is_user_authorized_for_source.assert_called_once()
@@ -328,8 +346,7 @@ async def test_undeliverable_result_with_routable_parent_uses_real_classifier_qu
     sessions = {"parent-1": {"id": "parent-1", "ended_at": None if not end_reason else 1.0,
                              "end_reason": "compression" if end_reason == "compression_live" else end_reason},
                 "tip-1": {"id": "tip-1", "ended_at": None}}
-    runner._session_db = SimpleNamespace(get_session=AsyncMock(side_effect=lambda sid: sessions.get(sid)),
-                                         get_compression_tip=AsyncMock(return_value="tip-1"))
+    runner.session_store = _store_over(sessions.get, tip=AsyncMock(return_value="tip-1"))
     runner._classify_completion_target = GatewayRunner._classify_completion_target.__get__(runner)
     await runner._deliver_delegation_retry_action(action)
     runner._deliver_platform_notice.assert_not_awaited()
@@ -356,12 +373,9 @@ async def test_undeliverable_result_after_compressed_parent_settles_or_retries(m
     if tip_end == "missing_tip":
         sessions.pop("tip-1")
     runner = _runner()
-    runner._session_db = SimpleNamespace(
-        get_session=AsyncMock(side_effect=lambda sid: sessions.get(sid)),
-        get_compression_tip=AsyncMock(
-            return_value="parent-1" if tip_end == "rotation" else "tip-1",
-            side_effect=RuntimeError("DB unavailable") if tip_end == "db_unavailable" else None),
-    )
+    runner.session_store = _store_over(sessions.get, tip=AsyncMock(
+        return_value="parent-1" if tip_end == "rotation" else "tip-1",
+        side_effect=RuntimeError("DB unavailable") if tip_end == "db_unavailable" else None))
     runner._classify_completion_target = GatewayRunner._classify_completion_target.__get__(runner)
     await runner._deliver_delegation_retry_action(action)
     sends = runner._deliver_platform_notice.await_count
@@ -391,9 +405,7 @@ async def test_async_completion_with_ended_compression_tip_still_waits_for_live_
     runner = _runner()
     sessions = {"parent-1": {"ended_at": 1.0, "end_reason": "compression"},
                 "tip-1": {"ended_at": 2.0, "end_reason": tip_end}}
-    runner._session_db = SimpleNamespace(
-        get_session=AsyncMock(side_effect=lambda sid: sessions.get(sid)),
-        get_compression_tip=AsyncMock(return_value="tip-1"))
+    runner.session_store = _store_over(sessions.get, tip=AsyncMock(return_value="tip-1"))
     runner._classify_completion_target = GatewayRunner._classify_completion_target.__get__(runner)
     runner._completion_delivery_ready = GatewayRunner._completion_delivery_ready.__get__(runner)
     claim = await runner._preflight_completion_delivery({
