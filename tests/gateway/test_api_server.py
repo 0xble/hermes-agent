@@ -32,7 +32,7 @@ from gateway.platforms.api_server import (
     _admit_api_agent_request,
     _api_request_profile,
     _IdempotencyCache,
-    _derive_chat_session_id,,
+    _derive_chat_session_id,
     _request_relay_metadata,
     cors_middleware,
     security_headers_middleware,

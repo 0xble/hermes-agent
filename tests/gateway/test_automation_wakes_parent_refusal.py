@@ -10,7 +10,7 @@ from persistence import AuthorityRefusal
 @pytest.mark.parametrize("value", [False, "yes", 1, None])
 def test_a_wakes_parent_flag_other_than_true_is_an_invalid_params_refusal(monkeypatch, value):
     monkeypatch.setattr(session_automation, "_local_automation_owner",
-                        lambda *_a: (SimpleNamespace(session_id="parent"), None))
+                        lambda *_a, **_k: (SimpleNamespace(session_id="parent"), None))
     event = SimpleNamespace(metadata={"completion_wakes_parent": value})
     entry = SimpleNamespace(session_key="route", session_id="parent")
     with pytest.raises(AuthorityRefusal) as refused:
