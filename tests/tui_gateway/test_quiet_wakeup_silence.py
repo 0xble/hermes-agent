@@ -278,23 +278,30 @@ def test_cli_streaming_tts_never_speaks_a_wakeup_marker(monkeypatch):
 
 
 def test_tui_hides_no_reply_on_a_wake_only_kanban_turn(monkeypatch):
-    """A wake-only Kanban event's guidance asks for exactly NO_REPLY: that reply is neither streamed
-    nor shown in message.complete, while a real reply and a typed NO_REPLY stay visible (review of #1469)."""
+    """The poller's wake-only Kanban turn (marked ``quiet_wake`` by its submit) is told to reply exactly
+    NO_REPLY: that reply is neither streamed nor shown in message.complete, while a real reply, a typed
+    NO_REPLY, and a typed message quoting the wake guidance stay visible (review of #1469)."""
     from agent.i18n import t
-    from tui_gateway.session_notifications import is_quiet_kanban_prompt
     wake = f"Kanban t_1 done: shipped\n\n{t('gateway.kanban.wake.guidance')}"
-    assert is_quiet_kanban_prompt(wake) and not is_quiet_kanban_prompt("NO_REPLY please")
     monkeypatch.setattr(srv, "_get_usage", lambda _agent: {})
     monkeypatch.setattr(srv, "render_message", lambda _text, _cols: None)
     monkeypatch.setattr(srv, "_clear_inflight_turn", lambda _session: None)
     monkeypatch.setattr(srv, "_session_live_title", lambda _s, _k: "Scratch")
     session = {"pending_title": None, "session_key": "k", "history_lock": contextlib.nullcontext(),
                "agent": SimpleNamespace(_session_title_hint="Scratch")}
-    payload, raw, status = srv._complete_turn_payload(session, _turn({"final_response": "NO_REPLY"}, wake), None, 80)
-    assert (status, payload["text"], raw) == ("complete", "", "NO_REPLY")  # deliberate break: drop the kanban check
-    payload, _, _ = srv._complete_turn_payload(session, _turn({"final_response": "Card t_1 needs you."}, wake), None, 80)
+    def quiet(result, prompt):
+        st = _turn(result, prompt)
+        st.quiet_wake = True
+        return st
+
+    payload, raw, status = srv._complete_turn_payload(session, quiet({"final_response": "NO_REPLY"}, wake), None, 80)
+    assert (status, payload["text"], raw) == ("complete", "", "NO_REPLY")  # deliberate break: drop the quiet_wake check
+    payload, _, _ = srv._complete_turn_payload(session, quiet({"final_response": "Card t_1 needs you."}, wake), None, 80)
     assert payload["text"] == "Card t_1 needs you."
     payload, _, _ = srv._complete_turn_payload(session, _turn({"final_response": "NO_REPLY"}, "say NO_REPLY"), None, 80)
+    assert payload["text"] == "NO_REPLY"
+    # A typed message that quotes the guidance is the user's turn, not a wake: its NO_REPLY shows.
+    payload, _, _ = srv._complete_turn_payload(session, _turn({"final_response": "NO_REPLY"}, wake), None, 80)
     assert payload["text"] == "NO_REPLY"
 
     events = []
@@ -310,6 +317,7 @@ def test_tui_hides_no_reply_on_a_wake_only_kanban_turn(monkeypatch):
 
     agent = SimpleNamespace(_session_title_hint="Scratch", run_conversation=run_conversation)
     live = {"pending_title": None, "session_key": "k", "history_lock": contextlib.nullcontext(), "agent": agent}
-    st = srv._TurnRun(agent=agent, one_turn_restore=None, terminal_callback=None, receipt_committed=True)
+    st = srv._TurnRun(agent=agent, one_turn_restore=None, terminal_callback=None, receipt_committed=True,
+                      quiet_wake=True)
     srv._invoke_agent("sid", live, st, wake, wake, None, [], None, None)
     assert [p["text"] for e, p in events if e == "message.delta"] == []

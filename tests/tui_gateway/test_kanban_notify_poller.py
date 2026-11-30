@@ -431,16 +431,36 @@ class TestWakeOnlyTuiSubscriptions:
         [again] = _collect_kanban_notifications(_session())
         assert tid in again
 
-    def test_a_quiet_event_whose_rewind_fails_stays_queued_in_memory(self):
+    def test_a_quiet_event_whose_rewind_fails_shows_its_status_line_and_stays_queued(self):
+        """Its only other copy is this session's memory: the status line is shown now, so a session
+        that closes before the next poll cannot lose a blocked or failed card unseen (review of #1469)."""
         import threading
         from hermes_cli import kanban_db_notify
         from tui_gateway import server as sn
         tid = self._wake_sub_task()
         _complete(tid, summary="shipped quietly")
         session = {**_session(), "history_lock": threading.Lock()}
-        with patch.object(sn, "_emit", lambda *a, **k: None), \
+        emitted = []
+        with patch.object(sn, "_emit", lambda *a, **k: emitted.append(a)), \
                 patch.object(sn, "_notif_claim_turn", lambda s: True), \
                 patch.object(sn, "_notif_submit", lambda *a, **k: False), \
                 patch.object(kanban_db_notify, "rewind_notify_cursor", lambda *a, **k: False):
             sn._notif_poll_kanban_scoped("sid-1", session)
+        # Deliberate break: skip the fallback status line and nothing is emitted.
+        [(event, _sid, payload)] = emitted
+        assert event == "status.update" and tid in payload["text"] and "NO_REPLY" not in payload["text"]
         assert len(session["_kanban_pending"]) == 1 and tid in session["_kanban_pending"][0]
+
+    def test_the_quiet_submit_marks_its_turn_as_a_wake(self):
+        """The turn is marked by its submit (``quiet_wake``), never recognized by the prompt's text."""
+        import threading
+        from tui_gateway import server as sn
+        tid = self._wake_sub_task()
+        _complete(tid, summary="shipped quietly")
+        session = {**_session(), "history_lock": threading.Lock()}
+        calls = []
+        with patch.object(sn, "_emit", lambda *a, **k: None), \
+                patch.object(sn, "_notif_claim_turn", lambda s: True), \
+                patch.object(sn, "_notif_submit", lambda *a, **k: (calls.append(k), True)[1]):
+            sn._notif_poll_kanban_scoped("sid-1", session)
+        assert [call.get("quiet_wake") for call in calls] == [True]

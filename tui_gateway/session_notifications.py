@@ -570,16 +570,11 @@ class _QuietKanbanText(str):
     """A wake-only subscription's event: the agent turn still runs, but no status line is shown.
 
     ``claim`` is the board cursor claim it came from (``slug, sub_ident, old, new``): a refused
-    turn rewinds it in the board, so the event outlives this session's memory."""
+    turn rewinds it in the board, so the event outlives this session's memory. ``plain`` is the
+    event's own status text, without the wake guidance."""
 
     claim = None
-
-
-def is_quiet_kanban_prompt(prompt) -> bool:
-    """Whether a turn's prompt carries a wake-only Kanban event, whose bare silence marker is
-    the agent's intended reply and stays hidden like a quiet wakeup's."""
-    from agent.i18n import t
-    return isinstance(prompt, str) and t("gateway.kanban.wake.guidance") in prompt
+    plain = ""
 
 
 def _kb_rewind_quiet_claims(quiet: list) -> list:
@@ -647,8 +642,9 @@ def _kb_poll_board(_kb, slug: str, session_key: str, stray: tuple = (), unreclai
                     if quiet:
                         # The woken agent needs the same guidance the gateway notifier's wake carries.
                         from agent.i18n import t
+                        plain = text
                         text = _QuietKanbanText(f"{text}\n\n{t('gateway.kanban.wake.guidance')}")
-                        text.claim = (slug, sub_ident, _old, _new)
+                        text.claim, text.plain = (slug, sub_ident, _old, _new), str(plain)
                     texts.append(text)
             # Unsubscribe only on archive: ``done`` is reversible in review/controller flows, so keeping the sub lets a
             # later reopen notify the same session. The claimed cursor prevents replay.
@@ -720,16 +716,22 @@ def _notif_poll_kanban_scoped(sid: str, session: dict) -> None:
         diagnostic = split and isinstance(pending[0], DiagnosticText)
         batch = [text for text in pending if not split or isinstance(text, DiagnosticText) == diagnostic]
         session["_kanban_pending"] = [text for text in pending if split and isinstance(text, DiagnosticText) != diagnostic]
+    quiet = [text for text in batch if isinstance(text, _QuietKanbanText)]
     accepted = False
     with contextlib.suppress(Exception):
         accepted = _notif_submit(f"__notif__{int(time.time() * 1000)}", sid, session, "\n".join(batch),
-                                 "kanban notification dispatch failed",
+                                 "kanban notification dispatch failed", **({"quiet_wake": True} if quiet else {}),
                                  **({"display_metadata": {"notification_category": "diagnostic"}} if diagnostic else {}))
-    quiet = [text for text in batch if isinstance(text, _QuietKanbanText)]
     if not accepted and quiet:
         # A wake-only event has no status line to fall back on. Rewind its board cursor so it is
-        # claimed again even if this session closes; keep in memory only what could not rewind.
+        # claimed again even if this session closes. One whose rewind did not land would live only
+        # in this session's memory: show its status line now, so closing cannot lose it unseen.
         kept = _kb_rewind_quiet_claims(quiet)
+        for text in kept:
+            from gateway.warning_notifications import render_notification
+            line = text.plain or str(text)
+            render_notification(lambda line=line: _emit("status.update", sid, {"kind": "process", "text": line}),
+                                platform="tui")
         if kept:
             with session["history_lock"]:
                 session["_kanban_pending"] = kept + (session.get("_kanban_pending") or [])

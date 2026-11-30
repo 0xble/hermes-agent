@@ -33,13 +33,14 @@ def _bot_mode_delivery_text(response: Any, *, successful: bool) -> Any:
     return "" if is_intentional_silence_response(delivered) else delivered
 
 
-def _silence_hidden_turn(session: dict, prompt: Any) -> bool:
+def _silence_hidden_turn(session: dict, prompt: Any, st: Any = None) -> bool:
     """Whether a successful bare silence marker stays invisible for this turn: every Bot Chat turn,
-    heartbeat or /loop wakeups, whose prompt asks for ``[SILENT]`` when nothing changed, and
-    wake-only Kanban events, whose guidance asks for ``NO_REPLY``."""
+    heartbeat or /loop wakeups, whose prompt asks for ``[SILENT]`` when nothing changed, and the
+    poller's wake-only Kanban turn (``st.quiet_wake``), whose guidance asks for ``NO_REPLY``. That
+    one is marked by its submit, never by its text: a typed message quoting the guidance is not."""
     from hermes_cli.loops import is_quiet_wakeup_prompt
-    from tui_gateway.session_notifications import is_quiet_kanban_prompt
-    return is_quiet_wakeup_prompt(prompt) or is_quiet_kanban_prompt(prompt) or _is_bot_mode_session(session)
+    return (is_quiet_wakeup_prompt(prompt) or bool(getattr(st, "quiet_wake", False))
+            or _is_bot_mode_session(session))
 
 
 def _is_bot_mode_session(session: dict) -> bool:
@@ -471,7 +472,7 @@ def _after_complete_turn(sid: str, session: dict, st: _TurnRun, raw: Any) -> Non
     if st.tts_queue is None and isinstance(raw, str) and raw.strip() and _voice_tts_enabled():
         from gateway.copy_blocks import strip_copy_blocks
         spoken = (_bot_mode_delivery_text(raw, successful=True)
-                  if _silence_hidden_turn(session, getattr(st, "prompt_text", "")) else raw)
+                  if _silence_hidden_turn(session, getattr(st, "prompt_text", ""), st) else raw)
         spoken = strip_copy_blocks(spoken)  # paste-ready text is read, not spoken
         try:
             if spoken.strip():
@@ -570,6 +571,7 @@ class _TurnRun:
     prompt_text: str = ""
     marker_key: str = ""
     receipt_attempted: bool = False
+    quiet_wake: bool = False  # the Kanban poller's wake-only turn: its bare NO_REPLY stays hidden
 
 
 def _adopt_out_of_band_turns(session: dict) -> None:
@@ -887,7 +889,7 @@ def _invoke_agent(
     st.compression_count = getattr(getattr(agent, "context_compressor", None), "compression_count", None)
     # Bot Chat and quiet wakeups withhold bare and closing markers before display or speech.
     from gateway.response_filters import SilenceMarkerStreamHold
-    hold = SilenceMarkerStreamHold() if _silence_hidden_turn(session, prompt) else None
+    hold = SilenceMarkerStreamHold() if _silence_hidden_turn(session, prompt, st) else None
     loop_hold = {"text": "", "seen": ""}
     from gateway.copy_blocks import CopyMarkerStreamFilter
     copy_filter = CopyMarkerStreamFilter()
@@ -1093,7 +1095,7 @@ def _complete_turn_payload(session: dict, st: _TurnRun, status_note: str | None,
     # The receipt binds the stored model text, not the filtered delivery copy.
     receipt = _persisted_turn_receipt(st, raw, status)
     delivered = raw
-    if _silence_hidden_turn(session, st.prompt_text):
+    if _silence_hidden_turn(session, st.prompt_text, st):
         delivered = _bot_mode_delivery_text(raw, successful=status == "complete")
     # Every surface keeps model text for bookkeeping; only delivery hides markers.
     from gateway.copy_blocks import render_copy_blocks_inline
@@ -1279,7 +1281,7 @@ def _run_prompt_submit(
     terminal_callback: Callable[[dict[str, Any]], None] | None = None,
     user_turn: bool = False, turn_author: dict | None = None, queue_token: str | None = None,
     turn_origin: str | None = None,
-    report_ownership_refusal: bool = True) -> bool:
+    report_ownership_refusal: bool = True, quiet_wake: bool = False) -> bool:
     # Every dispatch binds the session's own row (session_key, real source) before the turn writes:
     # the synthesized turns that enter here directly (crash auto-continue, queued-prompt drain,
     # wake-ups) bypass prompt.submit's persist, and a row-less turn is otherwise materialized by
@@ -1331,7 +1333,7 @@ def _run_prompt_submit(
         runtime_session_token = _current_runtime_session_record.set(session)
         st = _TurnRun(
             session["agent"], session.pop("one_turn_model_restore", None), terminal_callback,
-            receipt_committed=terminal_callback is None)
+            receipt_committed=terminal_callback is None, quiet_wake=quiet_wake)
         st.marker_key = _record_turn_marker(session, text, auto_continue=terminal_callback is None,
             notification_category=(display_metadata or {}).get("notification_category"))
         goal_followup = None
