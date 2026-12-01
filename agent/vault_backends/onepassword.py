@@ -153,9 +153,18 @@ class OnePasswordLoginBackend(LoginBackend):
             self.prefix = f"op@{alias}:"
             self.needs_unlock = False  # service-account only; there is nothing to prompt for
             self.browser_account = str(self.cfg.get("browser_account") or "").strip().lower()
-        from agent.secret_scope import get_secret
+        from agent.secret_scope import current_secret_scope_home, get_secret, load_env_file
         self._token_env = str(self.cfg.get("service_account_token_env") or _DEFAULT_TOKEN_ENV)
-        self._service_token = get_secret(self._token_env, "") or ""
+        token = get_secret(self._token_env)
+        if token is None and (scope_home := current_secret_scope_home()):
+            # A routed turn or detached worker cannot fall back to the launch environment.
+            # Read only this vault's configured token from its owning profile's bootstrap
+            # file, without adding the token to the shared scope or subprocess environment.
+            from agent.safe_worker_policy import worker_config_snapshot
+
+            if worker_config_snapshot() is None:
+                token = load_env_file(Path(scope_home) / ".op.env").get(self._token_env)
+        self._service_token = token or ""
         # A get_meta call authorizes the browser page, then the same thread's immediately
         # following secret read consumes this item metadata. It is never a general-purpose cache.
         self._fill_metadata = threading.local()
