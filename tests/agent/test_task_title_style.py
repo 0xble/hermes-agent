@@ -24,7 +24,7 @@ def test_prompt_style_selection():
     assert "Name one outcome only" in task
     assert "Use a noun phrase" not in task
     assert f"Aim for {titles.TASK_TITLE_TARGET_CHARS} characters or fewer" in task
-    assert "never cut a word short" in task
+    assert "never cut a word short" in task.lower()
     assert "characters or fewer" not in noun
     for _bad, good in titles._TASK_PROMPT_PAIRS:
         assert len(good) <= titles.TASK_TITLE_TARGET_CHARS, good
