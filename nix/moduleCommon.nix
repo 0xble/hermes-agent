@@ -427,9 +427,9 @@ let
         example = literalExpression ''
           [
             (pkgs.fetchFromGitHub {
-              owner = "stephenschoettler";
-              repo = "hermes-lcm";
-              name = "hermes-lcm";
+              owner = "example-owner";
+              repo = "example-plugin";
+              name = "example-plugin";
               rev = "v0.7.0";
               hash = "sha256-...";
             })
