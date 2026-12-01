@@ -91,6 +91,23 @@ def test_expired_occurrence_skips_and_alerts_owner_once(store, monkeypatch, path
         assert send.call_count == 1
 
 
+@pytest.mark.usefixtures("store")
+@pytest.mark.parametrize("failure_lane,thread", [("telegram:123:456", "456"), (None, "789")])
+def test_missed_window_routes_notice_to_failure_owner(failure_lane, thread):
+    job = recurring(16 * 3600)
+    job.update(origin={"platform": "telegram", "chat_id": "123", "thread_id": "789"},
+               deliver="telegram:123:555", failure_deliver=failure_lane)
+    jobs.save_jobs([job])
+    assert jobs.get_due_jobs() == []
+    with patch("cron.scheduler_delivery._deliver_standalone") as send:
+        assert scheduler.drain_delivery_queue({}, None) == 1
+        send.assert_called_once()
+        target, content = send.call_args.args[:2]
+        assert str(target.chat_id) == "123" and str(target.thread_id) == thread
+        assert job["next_run_at"] in content
+        assert scheduler.drain_delivery_queue({}, None) == 0
+
+
 @pytest.mark.parametrize("age, limit, manual", [(299, 300, False), (300, 300, False),
                                                  (0, 0, False), (16 * 3600, None, False),
                                                  (16 * 3600, 0, True)])
