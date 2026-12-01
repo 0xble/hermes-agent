@@ -27,7 +27,8 @@ class TurnSessionTitlesMixin:
             )
             # Local CLI/TUI sessions keep noun titles. Messaging adapters share
             # the task-title default regardless of whether they rename a thread.
-            agent._title_style = "noun" if ctx.source.platform == Platform.LOCAL else "verb_first"
+            platform = getattr(getattr(ctx, "source", None), "platform", Platform.LOCAL)
+            agent._title_style = "noun" if platform == Platform.LOCAL else "verb_first"
             session_id = getattr(agent, "session_id", None)
             runner = self._runner
             session_key = getattr(ctx, "session_key", None)
