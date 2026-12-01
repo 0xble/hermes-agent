@@ -4,6 +4,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from gateway.config import Platform
 from gateway.run_turn_progress import local_viewer_turn
 
 logger = logging.getLogger("gateway.run")  # log-record parity with the origin module
@@ -24,7 +25,9 @@ class TurnSessionTitlesMixin:
             agent._title_failure_callback = lambda task, exc: logger.debug(
                 "Gateway auto-title failure suppressed (not user-visible): %s: %s", task, exc,
             )
-            agent._title_style = "noun"
+            # Local CLI/TUI sessions keep noun titles. Messaging adapters share
+            # the task-title default regardless of whether they rename a thread.
+            agent._title_style = "noun" if ctx.source.platform == Platform.LOCAL else "verb_first"
             session_id = getattr(agent, "session_id", None)
             runner = self._runner
             session_key = getattr(ctx, "session_key", None)
