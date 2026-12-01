@@ -799,13 +799,13 @@ The NixOS module supports declarative plugin installation — no imperative `her
 
 ### Directory Plugins (`extraPlugins`)
 
-For plugins that are just a source tree with `plugin.yaml` + `__init__.py` (e.g., [hermes-lcm](https://github.com/stephenschoettler/hermes-lcm)):
+For plugins that are just a source tree with `plugin.yaml` + `__init__.py` (e.g., `example-plugin`):
 
 ```nix
 services.hermes-agent.extraPlugins = [
   (pkgs.fetchFromGitHub {
-    owner = "stephenschoettler";
-    repo = "hermes-lcm";
+    owner = "example-owner";
+    repo = "example-plugin";
     rev = "v0.7.0";
     hash = "sha256-...";
   })
@@ -919,7 +919,7 @@ Plugins still need to be enabled in `config.yaml`. Add them via the declarative 
 
 ```nix
 services.hermes-agent.settings.plugins.enabled = [
-  "hermes-lcm"
+  "example-plugin"
   "rtk-rewrite"
 ];
 ```
