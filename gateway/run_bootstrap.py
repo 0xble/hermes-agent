@@ -510,6 +510,7 @@ async def _start_gateway_shutdown_tail(
         logger.warning("Cron ticker did not exit within %.0fs of shutdown — an in-flight "
                        "delivery may have been dropped.", _CRON_SHUTDOWN_DRAIN_TIMEOUT)
     await _await_thread_exit(housekeeping_thread, timeout=_HOUSEKEEPING_SHUTDOWN_DRAIN_TIMEOUT)
+    logger.info("Shutdown phase: cron and housekeeping threads stopped")
 
     # Stop the planned-stop watcher (daemon=True so this is belt-and-suspenders).
     _planned_stop_watcher_stop.set()
@@ -521,6 +522,7 @@ async def _start_gateway_shutdown_tail(
         await _shutdown_mcp_servers_nonblocking(config=getattr(runner, "config", None))
     except Exception:
         logger.warning("MCP shutdown failed; connections may be left open", exc_info=True)
+    logger.info("Shutdown phase: MCP phase ended; process exit follows")
 
     # The failure verdict comes AFTER the cooperative teardown: returning early here leaked the
     # cron ticker + housekeeping threads (and open MCP connections) for embedded callers (#12175).
