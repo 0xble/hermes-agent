@@ -723,7 +723,12 @@ Release adoption preserves published fork history with a merge commit. The maint
 branch must allow merges while retaining its required App-bound local CI, strict checks,
 admin enforcement, and prohibition on force pushes. Conflict resolution and review happen
 on a candidate branch before normal protected landing. Unattended sync disables rerere
-so unreviewed remembered resolutions cannot silently resolve a new release conflict.
+so unreviewed remembered resolutions cannot silently resolve a new release conflict. Resolve
+release conflicts with recorded patches in the candidate PR, keeping upstream behavior plus each
+patch's intent and its regression test, fix failing gates under the normal reviewed path, and
+land the reviewed candidate without asking. Activation is the one exception: Brian's standing
+rule applies, so notify once when a landed release is ready and update or restart Hermes only on
+his explicit go.
 
 ## Active patch record: routine restart resume note
 
