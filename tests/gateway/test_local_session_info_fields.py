@@ -50,5 +50,6 @@ def test_local_viewer_title_republishes_session_info(monkeypatch):
     monkeypatch.setattr(session_local, 'local_session_info', lambda authority, ref: {'title': 'Auto'})
     agent = SimpleNamespace(session_id='s')
     turn._attach_session_title_callback(agent, turn._ctx)
+    assert agent._title_style == 'noun'
     agent._on_session_title('Auto', 'llm')
     assert published == [('session.info', {'title': 'Auto'})]

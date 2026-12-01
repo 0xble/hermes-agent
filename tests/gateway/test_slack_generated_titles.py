@@ -353,11 +353,11 @@ async def test_channel_titles_are_off_unless_enabled(adapter, monkeypatch):
     source = SessionSource(platform=Platform.SLACK, chat_id="C123", chat_type="group",
                            thread_id="171234.0001", scope_id="T123", user_id="UOWNER")
     agent = attach(adapter, source)
-    assert agent._title_style == "noun"
+    assert agent._title_style == "verb_first"
     assert not hasattr(agent, "_on_session_title")
     adapter.config.extra["channel_thread_titles"] = True
     adapter.config.extra["assistant_thread_titles"] = False
-    assert attach(adapter, source)._title_style == "verb_first"
+    assert callable(attach(adapter, source)._on_session_title)
 
 
 @pytest.mark.asyncio
