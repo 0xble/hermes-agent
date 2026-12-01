@@ -1229,6 +1229,12 @@ def _browser_eval(expression: str, task_id: Optional[str] = None) -> str:
 
 
 def _camofox_eval(expression: str, task_id: Optional[str] = None) -> str:
+    from tools.browser_camofox import task_server
+    with task_server(task_id):
+        return _camofox_eval_pinned(expression, task_id)
+
+
+def _camofox_eval_pinned(expression: str, task_id: Optional[str] = None) -> str:
     """Evaluate JS via Camofox's /tabs/{tab_id}/evaluate endpoint (if available)."""
     import requests
     from tools.browser_camofox import (_get_session, _post, _tab_error, _NO_SESSION_ERROR,
