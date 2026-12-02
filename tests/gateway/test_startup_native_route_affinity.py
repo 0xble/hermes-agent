@@ -2,7 +2,7 @@
 
 Main rebuilds each queued route from the session's newest verified native admission
 (``recovered_native_source``, a store read per route) and warms the receiving adapter's egress
-caches before any recovered turn replies (``_prime_recovered_egress``). The read belongs with the
+caches after validation and before any recovered turn replies. The read belongs with the
 rest of the binding scan in the worker thread (#148023: a slow store must not park the loop past the
 startup watchdog); priming mutates adapter state, so it must run on the owner loop, before the
 authority schedules any recovered turn.
@@ -75,10 +75,10 @@ async def test_recovered_route_read_off_loop_and_egress_primed_on_loop(tmp_path,
         outcome = await recover_profile_native_sessions(runner, recovered)
         assert list(outcome.values()) == ['ready'], outcome
         kinds = [kind for kind, _, _ in events]
-        assert kinds == ['route_read', 'prime', 'validate', 'schedule'], events
+        assert kinds == ['route_read', 'validate', 'prime', 'schedule'], events
         threads = {kind: thread for kind, _, thread in events}
         assert threads['route_read'] != loop_thread, 'the verified-route admission read ran on the event loop'
         assert threads['prime'] == loop_thread, 'adapter egress caches were primed off the owner loop'
-        assert events[1][1] == '42', 'priming used a source other than the recovered route'
+        assert events[2][1] == '42', 'priming used a source other than the recovered route'
     finally:
         runner.session_store.close_all_db_handles()

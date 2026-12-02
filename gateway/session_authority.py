@@ -732,8 +732,8 @@ class SessionAuthority:
             try:
                 if counts[sid] != 1:
                     raise AuthorityRefusal('admission_conflict')
-                rows = [admission_row(row) for row in authority_persistence(self).admissions.list(
-                    session_id=sid, pending_only=False)]
+                records = authority_persistence(self).admissions.list(session_id=sid, pending_only=False)
+                rows = [admission_row(record) for record in records]
                 native = [row for row in rows if 'native_text_v1' in row['payload']]
                 if not native:
                     raise AuthorityRefusal('not_found')
@@ -759,12 +759,14 @@ class SessionAuthority:
                             self, SessionRef(self.profile_id, sid), row, source=source)
                 self._require_admission_open()
                 self.sessions.setdefault(sid, LiveSession(source, route))
-                if any(row['status'] == 'unknown' for row in rows):
-                    raise AuthorityRefusal('unknown_execution')
+                # No inbound traffic has warmed this adapter after restart. Prime from the
+                # validated source before either a pause notice or a recovered turn can reply.
                 prime = getattr(adapter, 'prime_routing_cache', None)
                 if callable(prime):
                     from gateway.platforms.event import MessageEvent
                     prime(MessageEvent(text='', source=source))
+                if any(record.status == 'unknown' for record in records):
+                    raise AuthorityRefusal('unknown_execution')
                 # Recover audio only after all route checks, before the replay can prepare it.
                 if prefetch := getattr(self.runner, '_prefetch_admitted_voice', None):
                     from gateway.session_envelope import restore_native

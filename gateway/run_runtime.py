@@ -705,8 +705,8 @@ def _native_recovery_bindings(runner, authority):
     (``logical_owner``) and the newest native admission that names the route's verified receiving
     bot (``recovered_native_source``). It runs in a worker thread -- a large or slow profile store
     must not park the loop past the startup watchdog, whose exit 75 restarts into the same pass
-    (#148023). Only reads happen here; the sources it restores are fresh copies, and the adapter
-    egress caches are primed on the loop (``_prime_recovered_egress``).
+    (#148023). Only reads happen here; the authority primes adapter egress caches on the loop
+    after it validates each queued route.
     """
     from gateway.session_authorities import owner_scope
     from gateway.session_native_recovery_routes import recovered_native_source
@@ -723,19 +723,6 @@ def _native_recovery_bindings(runner, authority):
     return pending, bindings
 
 
-def _prime_recovered_egress(bindings):
-    """Warm a Relay's per-chat egress routing for every session recovery may run. Those caches fill
-    only on live inbound, so after a restart a recovered turn's reply would leave without the
-    scope/user discriminators the connector requires (or on the primary's platform) and be declined.
-    Adapter state: called on the owner loop, never from the binding worker."""
-    from gateway.platforms.event import MessageEvent
-    for _sid, origin, adapter in bindings:
-        prime = getattr(adapter, 'prime_routing_cache', None)
-        if callable(prime):
-            # Verified provenance restores the relay marker too, but no live inbound warmed this chat.
-            prime(MessageEvent(text='', source=origin))
-
-
 async def recover_profile_native_sessions(runner, authority):
     """Bind one authority's queued native rows to the adapters connected now."""
     from gateway.session_authorities import owner_scope
@@ -744,7 +731,6 @@ async def recover_profile_native_sessions(runner, authority):
     # Recovery still performs per-session validation reads; egress priming, live-session
     # publication and task creation stay on the owner loop, under the same scope as the scan.
     with owner_scope(authority):
-        _prime_recovered_egress(bindings)
         outcome = await authority.recover_native_sessions(bindings)
         outcome.update(dict.fromkeys(recover_detached_sessions(authority, pending - set(outcome)), 'detached'))
     for sid, verdict in outcome.items():
