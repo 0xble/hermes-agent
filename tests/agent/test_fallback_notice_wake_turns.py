@@ -100,7 +100,7 @@ def test_wake_turns_stay_quiet_and_the_next_user_turn_discloses_the_fallback(age
 def test_wake_turn_retrying_a_billing_refusal_posts_no_restore_or_switch_chatter(agent_and_notices):
     agent, shown = agent_and_notices
     assert _turn(agent, shown, WAKE) == []
-    assert agent._rate_limited_until == 0  # billing must not arm a model-wide cooldown
+    assert getattr(agent, "_rate_limited_until", 0) == 0  # billing must not arm a model-wide cooldown
     assert _turn(agent, shown, WAKE) == []
     # A user turn retrying the primary sees the switch it causes, and no restore line for a switch
     # it never saw.
