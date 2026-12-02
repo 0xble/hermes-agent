@@ -134,32 +134,25 @@ def test_a_claim_stages_only_its_own_suite(tmp_path, subdir, suite):
     assert not list((tmp_path / "repo").rglob("*.deb"))
 
 
-@pytest.mark.parametrize("claim", ["rc.1-v0.21.5", CANARY_CLAIM])
-def test_the_candidate_workflow_stages_each_claim_into_its_channel(tmp_path, claim):
-    """The Termux candidate job's own arguments, for a stable attempt and a canary claim.
-
-    Stable Release passes its claim tag as the pool prefix and derives the suite from the payload
-    tag (deb_version.py --channel); for a canary the claim *is* the payload tag.
-    """
-    from ruamel.yaml import YAML
+@pytest.mark.parametrize(("claim", "payload", "channel"), [
+    ("rc.1-v0.21.5", "v0.21.5", "stable"),
+    (CANARY_CLAIM, CANARY_CLAIM, "canary"),
+])
+def test_a_candidate_claim_stages_into_its_payload_channel(tmp_path, claim, payload, channel):
+    """Keep candidate staging coverage without depending on an upstream-only release workflow."""
     from scripts.termux.deb_version import channel_for_tag
 
-    jobs = YAML(typ="base").load((REPO_ROOT / ".github/workflows/desktop-bundled-release.yml")
-                                 .read_text(encoding="utf-8"))["jobs"]
-    steps = [step for job in jobs.values() for step in job.get("steps", [])]
-    stage_step = next(step for step in steps if "scripts/termux/stage_apt_repo.py" in step.get("run", ""))
-    derive = next(step for step in steps if step.get("name") == "Derive the channel from the tag")
-    assert 'deb_version.py --channel "$TAG"' in derive["run"]
-    assert '--suite "hermes-$CHANNEL"' in stage_step["run"]
-    assert '--pool-subdir "$RELEASE_CLAIM_TAG"' in stage_step["run"]
-    assert stage_step["env"]["RELEASE_CLAIM_TAG"] == "${{ inputs.claim-tag }}"
-    payload = "v0.21.5" if claim.startswith("rc.") else claim
+    assert channel_for_tag(payload) == channel
     pool = tmp_path / "pool-in"
     pool.mkdir()
-    make_deb(pool / "hermes-agent_0.21.5_aarch64.deb", "hermes-agent", "0.21.5-1")
+    filename = "hermes-agent_0.21.5_aarch64.deb"
+    make_deb(pool / filename, "hermes-agent", "0.21.5-1")
     suite = f"hermes-{channel_for_tag(payload)}"
-    assert _stage(pool, tmp_path / "repo", suite, pool_subdir=claim) == 3
-    assert {key.split("/")[1] for key in _pool_keys(tmp_path / "repo", suite)} == {claim}
+    repo = tmp_path / "repo"
+    assert _stage(pool, repo, suite, pool_subdir=claim) == 3
+    assert _pool_keys(repo, suite) == {f"pool/{claim}/h/{filename}"}
+    assert (repo / "pool" / claim / "h" / filename).read_bytes() == (pool / filename).read_bytes()
+    assert {path.name for path in (repo / "dists").iterdir()} == {suite}
 
 
 def test_canary_versions_below_stable():
