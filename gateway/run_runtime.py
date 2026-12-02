@@ -403,7 +403,15 @@ def stop_authority_turns(authority, *, in_process=False, reason=None):
         if agent is None or agent is _AGENT_PENDING_SENTINEL:
             authority.pending_stops[sid] = generation
         else:
-            request_hard_interrupt(agent, 'Profile stopping', tool_reason='gateway shutdown', interrupt_source="system")
+            try:
+                request_hard_interrupt(agent, 'Profile stopping', tool_reason='gateway shutdown', interrupt_source="system")
+            except RuntimeStoreError as exc:
+                if exc.reason != 'managed_worker_lost':
+                    raise
+                # An adopted managed worker whose process already exited has no turn left to stop;
+                # its own supervision settles the admission.
+                logger.debug('adopted managed worker already closed; nothing to interrupt')
+                continue
         signalled += 1
     return signalled
 
@@ -899,7 +907,10 @@ async def settle_gateway_runtime(runner, budget=None, reason=None):
         store.revoke()
     handle = getattr(runner, 'session_api', None)
     if handle is not None:
-        await stop_gateway_api(handle)
+        # The listener owns no durable settlement. Give it only the unused authority deadline, then
+        # cancel it so adapter teardown retains the reserved tail.
+        remaining = max(0.0, deadline - asyncio.get_running_loop().time())
+        await stop_gateway_api(handle, remaining)
     logger.info('Shutdown phase: authority settlement done after %.2fs (budget=%s, tasks=%d)',
                 asyncio.get_running_loop().time() - started,
                 'none' if budget is None else '%.0fs' % budget, len(tasks))
