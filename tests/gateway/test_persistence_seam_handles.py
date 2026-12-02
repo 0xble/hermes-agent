@@ -52,8 +52,11 @@ def test_session_store_owns_a_handle_per_path_that_the_runner_borrows(tmp_path, 
     from gateway.session import SessionStore
 
     store = SessionStore(tmp_path / "sessions", GatewayConfig())
-    before = len(connects)
     launch = store.persistence
+    assert launch is not None
+    assert launch.scope.profile_dir == get_hermes_home().resolve()
+    assert (launch.scope.profile_dir / "state.db").exists()
+    before = len(connects)
     assert store.persistence is launch and connects[before:] == []
     other = tmp_path / "other"
     other.mkdir()
@@ -64,9 +67,10 @@ def test_session_store_owns_a_handle_per_path_that_the_runner_borrows(tmp_path, 
 
     runner = _Runner()
     runner.session_store = store
+    before = len(connects)
     assert runner.persistence is secondary
     secondary.ready()  # the runner closes none it borrowed
-    assert (other / "state.db").exists()  # and the count above would see an open
+    assert connects[before:] == []  # borrowing must not open a second connection
     store.close_all_db_handles()
     with pytest.raises(RuntimeError):
         secondary.ready()
