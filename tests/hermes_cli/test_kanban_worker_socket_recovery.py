@@ -95,8 +95,11 @@ def clock(monkeypatch):
 def _worker_env(monkeypatch, tmp_path):
     monkeypatch.delenv("HERMES_TUI_GATEWAY_URL", raising=False)
     from gateway import session_kanban
-    monkeypatch.setattr(session_kanban, "worker_result",
-                        lambda *_: {"exit_code": 0, "last_output": "card closed"})
+
+    def result(*_, require_bound=False):
+        return {} if require_bound else {"exit_code": 0, "last_output": "card closed"}
+
+    monkeypatch.setattr(session_kanban, "worker_result", result)
     return tmp_path
 
 
@@ -204,10 +207,9 @@ async def test_connecting_is_not_an_answer(monkeypatch, _worker_env, clock):
     gateway_client.GatewayClientError("Gateway connection failed; no local fallback"),
     GUE("Gateway starting: deadline", "starting", "deadline"),
     GUE("Gateway inaccessible: invalid_control_peer", "inaccessible", "invalid_control_peer"),
-    gateway_client.GatewayRPCError("runtime_draining"),
-], ids=["refused", "starting", "control-reset", "draining"])
+], ids=["refused", "starting", "control-reset"])
 async def test_an_owner_silent_for_the_whole_budget_fails_the_worker(monkeypatch, _worker_env, clock, fault):
-    # Every restart shape still ends at OWNER_WAIT_S when it never clears.
+    # A transport failure without a drain verdict still ends at OWNER_WAIT_S.
     owner = _Owner(connects=[None], receipts=["pending", _disconnect()], after=fault)
 
     with pytest.raises(gateway_client.GatewayClientError, match=rf"owner silent for 1[89]\ds: {fault}"):
@@ -215,6 +217,25 @@ async def test_an_owner_silent_for_the_whole_budget_fails_the_worker(monkeypatch
     assert clock.now >= kanban_worker_client.OWNER_WAIT_S
     # Jittered exponential backoff (capped at 8-16 s) between dials, not one dial a second.
     assert 3 < owner.dials < 40 and owner.calls.count("kanban.run") == 1
+
+
+@pytest.mark.asyncio
+async def test_a_drain_answer_before_timeout_extends_the_same_attempt(monkeypatch, _worker_env, clock):
+    budget = kanban_worker_client.OWNER_WAIT_S
+
+    def drain():
+        clock.now = budget - 1
+        return gateway_client.GatewayRPCError("runtime_draining")
+
+    def successor_starting():
+        clock.now = budget + 5
+        return ConnectionRefusedError(61, "refused")
+
+    owner = _Owner(connects=[None, drain, successor_starting, None],
+                   receipts=["pending", _disconnect(), "terminal"])
+
+    assert await _run(owner, monkeypatch, _worker_env) == 0
+    assert owner.dials == 4 and owner.calls.count("kanban.run") == 1
 
 
 @pytest.mark.asyncio

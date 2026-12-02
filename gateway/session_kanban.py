@@ -365,7 +365,7 @@ def _record_worker_result(context, code, last_output):
                  'last_output': last_output}, run_id=context['run_id'])
 
 
-def record_worker_loss(policy, reason, *, pid=None, bound=False, restart=False):
+def record_worker_loss(policy, reason, *, pid=None, bound=False, restart=False, drain_stop=False):
     """Append a run-scoped ``worker_lost`` event for this attempt to the card's board.
 
     Dropped when the card has moved past the run (it says nothing about the current attempt).
@@ -382,9 +382,9 @@ def record_worker_loss(policy, reason, *, pid=None, bound=False, restart=False):
         from hermes_cli import kanban_db as kb
         run_id = int(context['run_id'])
         with connect_closing(Path(context['db'])) as conn, kb.write_txn(conn):
-            row = conn.execute('SELECT status, current_run_id FROM tasks WHERE id=?',
+            row = conn.execute('SELECT status, current_run_id, claim_lock FROM tasks WHERE id=?',
                                (context['task_id'],)).fetchone()
-            if row is None or row[0] != 'running' or row[1] != run_id:
+            if row is None or tuple(row) != ('running', run_id, context['claim_lock']):
                 return
             if restart and conn.execute("SELECT 1 FROM task_events WHERE task_id=? AND run_id=? AND kind='worker_lost'",
                                         (context['task_id'], run_id)).fetchone():
@@ -392,7 +392,8 @@ def record_worker_loss(policy, reason, *, pid=None, bound=False, restart=False):
             kb._append_event(conn, context['task_id'], 'worker_lost',
                              {'reason': str(reason)[:200], 'claim_lock': context['claim_lock'],
                               'run_id': run_id, 'pid': pid, 'bound': bool(bound),
-                              **({'restart': True} if restart else {})},
+                              **({'restart': True} if restart else {}),
+                              **({'drain_stop': True} if drain_stop else {})},
                              run_id=run_id)
     except Exception:
         import logging

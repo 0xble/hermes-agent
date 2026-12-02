@@ -8,27 +8,34 @@ Real GatewayRunner, adapter, SessionAuthority, drain and ``execute_admission`` o
 the agent turn is a stand-in that marks the turn active like ``_hmwa_prepare_turn`` does.
 """
 import asyncio
+from types import SimpleNamespace
 
 import pytest
+
+from gateway.config import GatewayConfig, Platform
 
 from tests.gateway.test_shared_busy_receive_loop import Adapter
 from tests.waiting import async_wait_until
 
 
 @pytest.mark.asyncio
-async def test_busy_followup_keeps_its_marker_until_the_reply_is_ledgered(monkeypatch):
-    from gateway.config import GatewayConfig, Platform
+@pytest.mark.parametrize(('platform', 'expected_ids'), [
+    (Platform.TELEGRAM, ('sent-1', 'sent-2')),
+    (Platform.SLACK, ('1700000000.000001', '1700000000.000002')),
+])
+async def test_delivery_handoff_preserves_marker_and_assistant_identity(monkeypatch, platform, expected_ids):
+    from gateway.outbound_reply import stamp_gateway_assistant_entry
     from gateway.platforms.event import MessageEvent
     from gateway.run import GatewayRunner
     from tests.fakes.runtime_owner import initialize_session_authority
     from gateway.session_results import execution_result
 
-    monkeypatch.setenv('TELEGRAM_ALLOWED_USERS', 'fixture-user')
+    monkeypatch.setenv(f'{platform.value.upper()}_ALLOWED_USERS', 'fixture-user')
     runner = GatewayRunner(GatewayConfig())
-    adapter = Adapter()
+    adapter = Adapter(platform)
     adapter.gateway_runner = runner  # as GatewayRunner._create_adapter binds every adapter
-    runner.adapters = {Platform.TELEGRAM: adapter}
-    _authority = await initialize_session_authority(runner, profile_id='default', instance_id='owner')
+    runner.adapters = {platform: adapter}
+    authority = await initialize_session_authority(runner, profile_id='default', instance_id='owner')
     runner._wire_adapter_handlers(adapter)
     source = adapter.build_source(chat_id='busy-chat', chat_type='dm', user_id='fixture-user')
     key = runner.session_store._generate_session_key(source)
@@ -39,8 +46,13 @@ async def test_busy_followup_keeps_its_marker_until_the_reply_is_ledgered(monkey
         adapter.turn_started[event.text].set()
         if event.text == 'one':
             await gate.wait()
-        execution_result.get()['result'] = {'final_response': 'reply to ' + event.text, 'messages': []}
-        return 'reply to ' + event.text
+        reply = {'role': 'assistant', 'content': 'reply to ' + event.text}
+        stamp_gateway_assistant_entry(reply, event)
+        await runner.async_session_store.append_to_transcript(runner.session_store._entries[key].session_id, reply)
+        captured = execution_result.get()
+        assert captured is not None
+        captured['result'] = {'final_response': reply['content'], 'messages': [reply]}
+        return reply['content']
     monkeypatch.setattr(runner, '_handle_message_with_agent', turn)
 
     marker_at_ledger = {}
@@ -61,3 +73,28 @@ async def test_busy_followup_keeps_its_marker_until_the_reply_is_ledgered(monkey
     assert marker_at_ledger['reply to one'] is not None
     assert marker_at_ledger['reply to two'] is not None, 'the busy follow-up released its marker before the ledger write'
     await async_wait_until(lambda: runner.session_store._entries[key].active_turn_token is None, timeout=5)
+    await asyncio.gather(*tuple(getattr(runner.session_store, '_outbound_stamp_tasks', ())))
+    rows = authority.db.get_messages(runner.session_store._entries[key].session_id)
+    assert [(row['content'], row.get('platform_message_id')) for row in rows if row['role'] == 'assistant'] == [
+        ('reply to one', expected_ids[0]), ('reply to two', expected_ids[1]),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_unsettled_reply_identity_stays_with_the_owed_answer():
+    from gateway.outbound_reply import reply_uid_for_final
+    from gateway.session_ingress import _hand_over_turn_marker, retain_unsettled_delivery
+
+    execution = SimpleNamespace(_transcript_message_uid='assistant-row')
+    waiter = SimpleNamespace()
+    delivery = (object(), execution, 'route', 'captured answer', None)
+    authority = SimpleNamespace(marker_adopters={'turn': waiter}, waiter_replies={'turn': delivery})
+
+    await _hand_over_turn_marker(authority, 'turn', execution)
+    assert reply_uid_for_final(waiter, {}) == 'assistant-row'
+
+    # A failed settlement gives the waiter a pause notice instead of the answer.
+    retain_unsettled_delivery(authority, 'turn')
+    assert reply_uid_for_final(waiter, {}) is None
+    retained_event = authority.unsettled_deliveries['turn'][1]
+    assert reply_uid_for_final(retained_event, {}) == 'assistant-row'

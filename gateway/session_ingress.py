@@ -123,6 +123,9 @@ async def _await_native_reply(authority, event, receipt, accepted):
     try:
         return await asyncio.shield(waiter)
     except RuntimeStoreError as exc:
+        # A refusal can send a notice, but that notice is not the persisted answer.
+        if hasattr(event, '_transcript_message_uid'):
+            del event._transcript_message_uid
         if internal_input(event):
             log_internal_refusal(authority.runner, event.source, exc.reason, exc.field)
             return None
@@ -199,7 +202,7 @@ def _marker_adopters(authority):
     return adopters
 
 
-_MARKER_FIELDS = ('_gateway_active_turn_session_key', '_gateway_active_turn_token')
+_MARKER_FIELDS = ('_gateway_active_turn_session_key', '_gateway_active_turn_token', '_transcript_message_uid')
 
 
 async def _hand_over_turn_marker(authority, admission_id, event):
@@ -228,6 +231,7 @@ def _move_marker(source, target):
     for name in ('_reply_latency_receipt', '_terminal_reply_latency_receipt'):
         if hasattr(source, name):
             setattr(target, name, getattr(source, name))
+    # The UID follows the owed answer, including when settlement takes it back from the waiter.
     for name in _MARKER_FIELDS:
         if hasattr(source, name):
             setattr(target, name, getattr(source, name))

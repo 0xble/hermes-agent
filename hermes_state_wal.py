@@ -762,3 +762,49 @@ def apply_database_pragmas(conn: sqlite3.Connection, *, db_label: str = "state.d
     # Last: sizing pragmas cannot change durability (see _apply_synchronous_pragma).
     if (raw_synchronous := cfg_get(cfg, "database", "synchronous", default=None)) is not None:
         _apply_synchronous_pragma(conn, raw_synchronous, db_label=db_label)
+
+
+# PASSIVE stops at the oldest open read snapshot. Warn when it leaves substantial lag
+# (about 1 GiB at 4 KiB pages), without assuming the cause.
+CHECKPOINT_LAG_WARN_PAGES = 262144
+
+
+def note_checkpoint_lag(db: Any, behind_pages: int) -> None:
+    """Warn (once a minute per db) that a PASSIVE checkpoint left ``behind_pages`` frames un-checkpointed."""
+    if behind_pages < CHECKPOINT_LAG_WARN_PAGES:
+        return
+    now = time.monotonic()
+    if now - getattr(db, "_checkpoint_lag_logged_at", float("-inf")) < 60.0:
+        return
+    db._checkpoint_lag_logged_at = now
+    from hermes_state_search_runtime import active_searches
+
+    logger.warning(
+        "WAL checkpoint (PASSIVE) left %d pages behind: check for a pinned read snapshot "
+        "(read pool: %d idle connections, search slots held: %d)",
+        behind_pages, db._read_pool.qsize(), active_searches(db))
+
+
+def try_passive_checkpoint(db: Any) -> None:
+    """Attempt a checkpoint without blocking on the maintenance connection."""
+    try:
+        with db._maintenance_conn(blocking=False, checkpoint=True) as conn:
+            if conn is None:
+                return
+            db._checkpoint_deferred = False
+            result = conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+            if result and result[1] > 0:
+                logger.debug("WAL checkpoint: %d/%d pages checkpointed", result[2], result[1])
+                note_checkpoint_lag(db, result[1] - result[2])
+    except Exception:
+        logger.warning("WAL checkpoint (PASSIVE) failed", exc_info=True)
+
+
+def defer_checkpoint(db: Any) -> bool:
+    """A non-blocking checkpoint found the maintenance connection busy: flag it for the holder to run on release.
+
+    The flag is set before the retry so a holder releasing in between still sees it. Returns True when the retry won
+    the lock (the holder had already released), so the caller proceeds instead of dropping the checkpoint.
+    """
+    db._checkpoint_deferred = True
+    return db._checkpoint_lock.acquire(blocking=False)

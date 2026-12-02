@@ -81,7 +81,7 @@ from hermes_state_api_content import SessionApiContentMixin
 from hermes_state_coverage import SessionCoverageMixin
 from hermes_state_rewind import SessionRewindMixin
 from hermes_state_wal import (
-    _WAL_INCOMPAT_MARKERS, _on_disk_journal_mode, apply_database_pragmas, apply_wal_with_fallback,
+    _WAL_INCOMPAT_MARKERS, _on_disk_journal_mode, apply_database_pragmas, apply_wal_with_fallback, defer_checkpoint, try_passive_checkpoint,
 )
 from hermes_state_repair import _claim_repair_attempt, preflight_db_writability, repair_state_db_schema
 from hermes_state_titles import SessionTitlesMixin
@@ -735,6 +735,7 @@ class SessionDB(
         # Periodic checkpoints run on their own connection, outside self._lock (see _try_wal_checkpoint).
         # Lock order: _checkpoint_lock before self._lock.
         self._checkpoint_lock = threading.Lock()
+        self._checkpoint_deferred = False
         self._checkpoint_conn: Optional[sqlite3.Connection] = None
         self._checkpoint_conn_writer: Any = None  # the writer connection it was opened beside
         self._db_corrupt, self._db_corrupt_reason = False, ""  # sticky quarantine (StateDbCorruptError)
@@ -1698,32 +1699,26 @@ class SessionDB(
         in this process's writes, but on macOS ``checkpoint_fullfsync`` makes it wait for the whole
         device's dirty data: under the writer lock, a busy disk stalled every Hermes writer (and the
         loop-thread waits behind them) for the checkpoint's duration. The fullfsync barrier itself is
-        unchanged. One checkpoint runs at a time; a concurrent request skips to the next period.
+        unchanged. An FTS maintenance holder services a deferred checkpoint when it releases the connection.
         """
         if self._quarantine_reason() is not None:
             return
-        try:
-            with self._maintenance_conn(blocking=False) as conn:
-                if conn is None:
-                    return  # closed underneath the timer, or another maintenance pass is running
-                result = conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
-                if result and result[1] > 0:
-                    logger.debug("WAL checkpoint: %d/%d pages checkpointed", result[2], result[1])
-        except Exception as exc:
-            logger.warning("WAL checkpoint (PASSIVE) failed: %s", exc)
+        try_passive_checkpoint(self)
 
     @contextmanager
-    def _maintenance_conn(self, *, blocking: bool = True) -> Iterator[Optional[sqlite3.Connection]]:
+    def _maintenance_conn(self, *, blocking: bool = True, checkpoint: bool = False) -> Iterator[Optional[sqlite3.Connection]]:
         """The dedicated maintenance connection (periodic checkpoint, incremental FTS merge), held
         exclusively for the block and used WITHOUT ``self._lock``. Yields None when the handle is
         closed or read-only, or when *blocking* is False and another maintenance pass holds it."""
-        if not self._checkpoint_lock.acquire(blocking=blocking):
+        if not (self._checkpoint_lock.acquire(blocking=blocking) or (checkpoint and defer_checkpoint(self))):
             yield None
             return
         try:
             yield self._checkpoint_conn_for_current_writer()
         finally:
             self._checkpoint_lock.release()
+            if not checkpoint and self._checkpoint_deferred:
+                self._try_wal_checkpoint()
 
     def _checkpoint_conn_for_current_writer(self) -> Optional[sqlite3.Connection]:
         """The checkpoint connection beside the live writer, (re)opened when the writer was replaced.

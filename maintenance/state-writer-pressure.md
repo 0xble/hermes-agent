@@ -1,0 +1,34 @@
+# State writer pressure
+
+Fork patch identity: `state-writer-pressure`.
+
+## Required behavior
+
+- A write that waited at least `WRITER_PRESSURE_WAIT_S` (10 s) for the in-process state.db writer
+  marks the writer convoyed, whether it acquired the mutex or timed out.
+  A short-budget retention or activity write yielding early does not count as a convoy.
+  The kanban dispatcher spawns no new workers until the mark is `WRITER_PRESSURE_HOLD_S` (120 s) old
+  (`_tick_spawn_budget`, `DispatchResult.writer_pressure`). Ready cards stay queued. Extra workers
+  cannot drain a convoy on one writer, and each waiter past its patience exits unsaved.
+- The periodic PASSIVE checkpoint no longer drops its turn when another maintenance pass (an FTS
+  merge, which runs for seconds on a large store) holds the maintenance connection. The holder runs
+  the deferred checkpoint when it releases the connection.
+- A checkpoint that leaves `hermes_state_wal.CHECKPOINT_LAG_WARN_PAGES` (262144, about 1 GiB at 4 KiB pages) frames
+  behind logs one WARNING per minute with the read pool and search slots. PASSIVE can leave frames
+  behind under an open read snapshot or concurrent writes. Pool occupancy alone does not prove a pin.
+
+## Alerts
+
+`monitor-hermes-release-reliability` (0xble/scripts `src/hermes/monitor-release-reliability.py`)
+prints `state-db-wal-over-2gb` when `state.db-wal` exceeds 2 GiB, and `state-db-writer-wait-<N>s`
+when `gateway.error.log` shows a measured writer acquisition of 10 s or more in the last 20 minutes.
+
+## Evidence
+
+On 2026-11-29 about 10 concurrent kanban workers plus cron queued on one writer. Callbacks held it
+0.1 s while waits reached 31 s, and 25 `WriterMutexTimeout` errors killed workers between 4:25 PM and
+4:46 PM PT. `state.db-wal` grew from 2.2 GB to 4.36 GB over the same period.
+
+## Verification
+
+Contract tests: `tests/hermes_cli/test_writer_pressure.py`.

@@ -15,17 +15,14 @@ Contract tests: `tests/hermes_cli/test_kanban_host_cap.py`, `tests/hermes_cli/te
   are not charged. This replaces the memory-derived default (MemTotal / 512 MiB clamped to [2, 8],
   uncapped where memory was unreadable). The memory-pressure guard still holds spawns back on a
   Linux host short of memory.
-- A card attempt that its profile owner stops or restarts under is re-queued without a charge
-  against `max_retries` / `kanban.failure_limit`, for up to `OWNER_RESTART_LIMIT` (3) such runs in
-  a row, and the next one is charged. The evidence is the owner's own: its Stop control ending the
-  turn makes the worker exit `KANBAN_OWNER_STOP_EXIT_CODE` (79), never an EOF or a malformed
-  control frame. A worker the owner Stopped for its restart or shutdown (`stop_cause`), and an
-  in-flight card admission that boot recovery settles `interrupted`, are recorded as `worker_lost`
-  with `restart`, before the admission settles. The crash sweep, the TTL reclaim and the runtime
-  timeout all honor it and mark the run `owner_restart`. The first loss recorded for a run keeps
-  its verdict, and a loss during a drain that the owner did not cause is charged. A user's Stop,
-  a worker crash, a plain timeout, and rate-limit, billing or terminal provider exits keep their
-  existing accounting.
+- A gateway-enforced Stop is reclaimed as infrastructure without charging the ticket's retry
+  budget. Evidence is the system Stop exit code (79) or an exact-run `worker_lost` record from the
+  owner's latched Stop. A matching terminal worker result takes precedence. An EOF or malformed
+  frame can still be a real crash while a Stop is pending. Boot-recovered losses without explicit
+  Stop evidence retain the existing `OWNER_RESTART_LIMIT`. A user's Stop and an unknown receipt
+  alone do not qualify. A structured drain refusal extends the submitter's wait for the same
+  attempt (it does not prove what happened to the attempt). On a silence timeout, as on an unknown
+  receipt, the client first reads any exact bound worker result.
 - A startup MCP discovery timeout is an infrastructure loss when the owner's record matches the
   run, claim and bound interpreter. A submitter that times out waiting for a silent owner only
   qualifies if the dispatcher can prove the owner never admitted that run. The run is recorded
