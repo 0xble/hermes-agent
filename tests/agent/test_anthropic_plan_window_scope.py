@@ -274,11 +274,16 @@ def test_api_key_aux_chain_moves_past_a_refused_anthropic_client(monkeypatch):
     rows = [("anthropic", SimpleNamespace(auth_type="api_key")), ("next", SimpleNamespace(auth_type="api_key"))]
     monkeypatch.setattr("hermes_cli.auth_plugin_providers.canonical_registry_rows", lambda: rows)
     monkeypatch.setattr("hermes_cli.auth.is_provider_explicitly_configured", lambda pid: True)
-    monkeypatch.setattr(aux, "_is_provider_unhealthy", lambda pid: False)
+    monkeypatch.setattr(aux, "_is_provider_unhealthy", lambda pid, *, model: False)
     served = MagicMock()
     for anthropic_result, expected in (((served, "claude-haiku"), (served, "claude-haiku")), ((None, None), (None, None))):
         monkeypatch.setattr(aux, "_try_anthropic", lambda result=anthropic_result: result)
         reached = []
-        monkeypatch.setattr(aux, "_get_aux_model_for_provider", lambda pid: reached.append(pid))
+
+        def model_for(pid):
+            reached.append(pid)
+            return "claude-haiku" if pid == "anthropic" else None
+
+        monkeypatch.setattr(aux, "_get_aux_model_for_provider", model_for)
         assert aux._resolve_api_key_provider() == expected
-        assert reached == ([] if anthropic_result[0] else ["next"])
+        assert reached == (["anthropic"] if anthropic_result[0] else ["anthropic", "next"])
