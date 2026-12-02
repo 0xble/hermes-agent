@@ -31,7 +31,7 @@ def conn(tmp_path, monkeypatch):
     c.close()
 
 
-def _ready(conn, title, assignee="demo", age=3600):
+def _ready(conn, title, assignee: str | None = "demo", age=3600):
     tid = kb.create_task(conn, title=title, assignee=assignee)
     conn.execute("UPDATE tasks SET status='ready' WHERE id=?", (tid,))
     conn.execute("UPDATE task_events SET created_at=? WHERE task_id=?", (int(time.time()) - age, tid))
@@ -105,9 +105,55 @@ def test_parent_not_done(conn):
     assert r["reason"] == "parent_not_done" and parent in r["detail"]
 
 
-def test_nonspawnable_and_unassigned(conn):
+def test_nonspawnable(conn):
     ghost = _ready(conn, "g", assignee="ghost")
     assert _reason(conn, ghost, max_in_progress=9)["reason"] == "nonspawnable"
+
+
+def test_unassigned(conn):
+    tid = _ready(conn, "u", assignee=None)
+    assert _reason(conn, tid, max_in_progress=9, default_assignee=None)["reason"] == "unassigned"
+
+
+def test_default_assignee_makes_unassigned_eligible(conn):
+    tid = _ready(conn, "u", assignee=None)
+    assert _reason(conn, tid, max_in_progress=9, default_assignee="demo")["reason"] == "eligible"
+
+
+def test_board_cap(conn):
+    _running(conn, "other", 2)
+    tid = _ready(conn, "a")
+    r = _reason(conn, tid, max_spawn=2, max_in_progress=99)
+    assert r["reason"] == "board_cap" and "2/2" in r["detail"]
+
+
+def test_spawn_budget_exhausted_within_tick(conn):
+    tids = [_ready(conn, f"b{i}", assignee=f"p{i}") for i in range(3)]
+    adm = kba.ready_admission(conn, max_in_progress=2)
+    reasons = sorted(adm[t]["reason"] for t in tids)
+    assert reasons == ["eligible", "eligible", "spawn_budget"]
+
+
+def test_memory_pressure_critical_holds_all(conn, monkeypatch):
+    monkeypatch.setattr(kbd, "_memory_pressure_level", lambda sample=None: "critical")
+    tid = _ready(conn, "a")
+    r = _reason(conn, tid, max_in_progress=9)
+    assert r["reason"] == "memory_pressure" and "critical" in r["detail"]
+
+
+def test_memory_pressure_elevated_allows_one(conn, monkeypatch):
+    monkeypatch.setattr(kbd, "_memory_pressure_level", lambda sample=None: "elevated")
+    tids = [_ready(conn, f"m{i}", assignee=f"p{i}") for i in range(2)]
+    adm = kba.ready_admission(conn, max_in_progress=9)
+    assert sorted(adm[t]["reason"] for t in tids) == ["eligible", "spawn_budget"]
+
+
+def test_writer_pressure(conn, monkeypatch):
+    import hermes_state_write
+
+    monkeypatch.setattr(hermes_state_write, "writer_pressure_remaining_s", lambda: 30.0)
+    tid = _ready(conn, "a")
+    assert _reason(conn, tid, max_in_progress=9)["reason"] == "writer_pressure"
 
 
 def test_oldest_eligible_skips_held_cards(conn):
@@ -166,3 +212,32 @@ def test_cli_json_and_text(conn, capsys, monkeypatch):
     cli._cmd_diagnostics(ns)
     out = capsys.readouterr().out
     assert f"oldest eligible ready: {a}" in out and "admission: eligible" in out
+
+
+def test_cli_oldest_eligible_falls_back_to_task_created_at(conn, capsys, monkeypatch):
+    from hermes_cli import kanban as cli
+
+    a = _ready(conn, "a", assignee="x1", age=100)
+    b = _ready(conn, "b", assignee="x2", age=100)
+    # b lost its events (truncated history) but was created long ago.
+    conn.execute("DELETE FROM task_events WHERE task_id=?", (b,))
+    conn.execute("UPDATE tasks SET created_at=? WHERE id=?", (int(time.time()) - 50_000, b))
+    conn.commit()
+    monkeypatch.setattr(kba, "configured_ready_admission",
+                        lambda c, board=None: kba.ready_admission(c, max_in_progress=9))
+    assert cli._cmd_diagnostics(argparse.Namespace(task=None, severity=None, json=True)) == 0
+    rows = json.loads(capsys.readouterr().out)
+    assert [r for r in rows if r["task_id"] is None][0]["oldest_eligible"] == b
+
+
+def test_cli_severity_filter_names_no_omitted_card(conn, capsys, monkeypatch):
+    from hermes_cli import kanban as cli
+
+    a = _ready(conn, "a", assignee="x1", age=100)
+    monkeypatch.setattr(kba, "configured_ready_admission",
+                        lambda c, board=None: kba.ready_admission(c, max_in_progress=9))
+    assert cli._cmd_diagnostics(argparse.Namespace(task=None, severity="critical", json=True)) == 0
+    rows = json.loads(capsys.readouterr().out)
+    assert [r["task_id"] for r in rows] == [a, None]
+    assert rows[0]["admission"]["reason"] == "eligible"
+    assert "oldest_eligible" not in rows[0]

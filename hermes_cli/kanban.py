@@ -653,8 +653,10 @@ def _cmd_diagnostics(args: argparse.Namespace) -> int:
         if admission:
             marks = ",".join("?" * len(admission))
             for r in conn.execute(
-                f"SELECT task_id, MAX(created_at) AS ts FROM task_events WHERE task_id IN ({marks}) "
-                "AND kind IN ('created','promoted','reclaimed','unblocked') GROUP BY task_id",
+                f"SELECT t.id AS task_id, COALESCE(MAX(e.created_at), t.created_at) AS ts "
+                f"FROM tasks t LEFT JOIN task_events e ON e.task_id = t.id "
+                "AND e.kind IN ('created','promoted','reclaimed','unblocked') "
+                f"WHERE t.id IN ({marks}) GROUP BY t.id",
                 tuple(admission),
             ):
                 ready_since[r["task_id"]] = int(r["ts"] or 0)
@@ -688,8 +690,15 @@ def _cmd_diagnostics(args: argparse.Namespace) -> int:
         sev = getattr(args, "severity", None)
         if sev:
             floor = kd.SEVERITY_ORDER.index(sev)
-            diags_by_task = {tid: kept for tid, dl in diags_by_task.items()
-                             if (kept := [d for d in dl if kd.SEVERITY_ORDER.index(d.severity) >= floor])}
+            filtered: dict[str, list] = {}
+            for tid, dl in diags_by_task.items():
+                if tid in admission:
+                    filtered[tid] = dl
+                    continue
+                kept = [d for d in dl if kd.SEVERITY_ORDER.index(d.severity) >= floor]
+                if kept:
+                    filtered[tid] = kept
+            diags_by_task = filtered
 
         # Map task_id → title/status/assignee for the table output.
         meta: dict[str, dict] = {}
@@ -716,13 +725,13 @@ def _cmd_diagnostics(args: argparse.Namespace) -> int:
         return 0
 
     print(f"kanban.dispatch_profiles: {allowlist}")
+    if oldest_eligible:
+        print(f"oldest eligible ready: {oldest_eligible}")
     if not diags_by_task:
         print("No active diagnostics on this board.")
         return 0
 
     total = sum(len(dl) for dl in diags_by_task.values())
-    if oldest_eligible:
-        print(f"oldest eligible ready: {oldest_eligible}")
     print(f"{total} active diagnostic(s) across {len(diags_by_task)} task(s):\n")
     for tid, dl in diags_by_task.items():
         m = meta.get(tid, {})
