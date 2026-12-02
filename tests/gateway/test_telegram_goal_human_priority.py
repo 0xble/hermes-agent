@@ -12,6 +12,7 @@ from gateway.platforms.event import MessageEvent, is_goal_continuation_event
 from gateway.run import GatewayRunner
 from gateway.session_context import scoped_turn_actor
 from hermes_state_runtime import list_session_admissions
+from plugins.platforms.telegram.adapter import TelegramAdapter
 
 from tests.fakes.runtime_owner import initialize_session_authority
 from tests.waiting import async_wait_until
@@ -19,12 +20,15 @@ from tests.waiting import async_wait_until
 
 @pytest_asyncio.fixture
 async def topic(tmp_path, monkeypatch):
+    # Shutdown bookkeeping uses the home cached when gateway.run was imported.
+    monkeypatch.setattr('gateway.run._hermes_home', tmp_path)
     monkeypatch.setenv('TELEGRAM_ALLOWED_USERS', '123')
     runner = GatewayRunner(GatewayConfig(sessions_dir=tmp_path / 'sessions'))
-    adapter = runner._create_adapter(Platform.TELEGRAM, PlatformConfig(
+    # Test ingress, not optional-package discovery or lazy installation.
+    adapter = TelegramAdapter(PlatformConfig(
         enabled=True, token='fixture', typing_indicator=False,
     ))
-    assert adapter is not None
+    monkeypatch.setattr(adapter, 'gateway_runner', runner)
     runner.adapters[Platform.TELEGRAM] = adapter
     authority = await initialize_session_authority(runner, profile_id='default', instance_id='goal-priority')
     runner._wire_adapter_handlers(adapter)
