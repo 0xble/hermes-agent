@@ -24,6 +24,9 @@ from pathlib import Path
 import psutil
 import pytest
 
+from hermes_cli._startup_fast import is_container_startup_environment
+from hermes_cli.gateway_migrate_backends import _container_cgroup
+from hermes_cli.gateway_migrate_backends_apply import EXIT_UNSUPPORTED
 from tests.hermes_cli.live_gateway import REPO_ROOT, free_port, home_env, write_config
 from tests.waiting import wait_until
 
@@ -138,11 +141,23 @@ def test_the_dry_run_changes_no_file_unit_config_or_process(scratch):
     assert old.poll() is None and psutil.Process(old.pid).create_time() == born
     assert (_status(port) or {}).get("ok")
     assert text.stdout.startswith("Backend migration plan (dry run — nothing changed)"), text.stdout + text.stderr
-    assert f"a process started by hand, pid {old.pid} on 127.0.0.1:{port}" in text.stdout
-    plan = json.loads(as_json.stdout)
-    assert plan["applied"] is False and plan["dry_run"] is True and plan["plan"]["old_backend"]["pid"] == old.pid
-    # 0, or 3 where this host's own user systemd cannot be driven from a test child (a gateway preflight blocker)
-    assert text.returncode == as_json.returncode and text.returncode in (0, 3)
+    result = json.loads(as_json.stdout)
+    assert result["applied"] is False and result["dry_run"] is True
+    assert text.returncode == as_json.returncode
+    plan = result["plan"]
+    if is_container_startup_environment() or _container_cgroup(old.pid):
+        # A process started by hand inside CI's container gets manual container instructions,
+        # not a host-service migration. Exercise that real classification without mocking /proc.
+        assert text.returncode == EXIT_UNSUPPORTED
+        assert "container cannot be migrated automatically" in text.stdout
+        (entry,) = plan["unsupported"]
+        assert entry["supervisor"] == "container"
+        assert any(f"webapp.host: 127.0.0.1, webapp.port: {port}" in step for step in entry["steps"])
+    else:
+        assert f"a process started by hand, pid {old.pid} on 127.0.0.1:{port}" in text.stdout
+        assert plan["old_backend"]["pid"] == old.pid
+        # An unavailable user systemd can block preflight, but cannot change the scratch home.
+        assert text.returncode in (0, 3)
     assert all(r.returncode in (0, 3, 6) for r in every), [r.stdout + r.stderr for r in every]
 
 

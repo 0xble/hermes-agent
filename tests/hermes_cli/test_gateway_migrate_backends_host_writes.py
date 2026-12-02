@@ -511,9 +511,15 @@ def test_the_staged_copy_is_made_in_the_guarded_backup_folder_and_renamed_into_p
     it is missing), never beside the file in the home, and the same inode is then renamed over the file: the
     publish is one rename on one filesystem, not a copy."""
     import hashlib
+    import hermes_constants
+
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    # Exercise an unmanaged home whose config writer enforces local file modes.
+    monkeypatch.setattr(hermes_constants, "get_managed_system", lambda: None)
+    monkeypatch.setattr(hermes_constants, "_container_or_chmod_skipped", lambda: False)
     target = tmp_path / name
     target.write_text("OPENAI_API_KEY=x\n" if name == ".env" else "model:\n  default: m\n", encoding="utf-8")
+    target.chmod(0o644)
     seen: dict = {}
     real_publish = host_module._publish
 

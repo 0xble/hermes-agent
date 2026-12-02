@@ -48,6 +48,13 @@ def no_gateway_unit(tmp_path, monkeypatch):
     monkeypatch.setattr(gw, "get_launchd_plist_path", lambda: tmp_path / "absent" / "gw.plist")
 
 
+@pytest.fixture
+def systemd_host(monkeypatch):
+    # The fake manager below is available even when the CI container has no systemd.
+    monkeypatch.setattr(gw, "supports_systemd_services", lambda: True)
+    monkeypatch.setattr(gw, "_running_under_s6", lambda: False)
+
+
 class FirstMoveHost(TemplateHost):
     """The old backend's unit starts it with *old_env*; the gateway's side is read for real, through *systemctl*."""
 
@@ -75,7 +82,8 @@ def _installed(home) -> str:
 
 
 def test_a_gateway_unit_not_installed_yet_starts_with_the_manager_and_what_install_writes(home, monkeypatch,
-                                                                                         no_gateway_unit):
+                                                                                         no_gateway_unit,
+                                                                                         systemd_host):
     monkeypatch.setattr(backends_host, "_systemctl", FakeSystemctl("SOMEVAR=same\nPATH=/usr/bin\n"))
 
     env, why = SystemHost(home).gateway_environment()
@@ -134,7 +142,7 @@ def test_a_launchagent_not_installed_yet_starts_with_what_install_writes(home, m
     assert why is None and env["HERMES_HOME"] == _installed(home) and env["HERMES_SUPERVISED_CHILD"] == "1"
 
 
-def test_an_installed_gateway_unit_is_still_read_from_systemd(home, monkeypatch, tmp_path):
+def test_an_installed_gateway_unit_is_still_read_from_systemd(home, monkeypatch, tmp_path, systemd_host):
     unit = tmp_path / "gw.service"
     unit.write_text("[Service]\n", encoding="utf-8")
     monkeypatch.setattr(gw, "get_systemd_unit_path", lambda system=False: unit)
