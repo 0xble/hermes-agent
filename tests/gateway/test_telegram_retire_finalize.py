@@ -13,7 +13,6 @@ from gateway.config import GatewayConfig, Platform
 from gateway.session import SessionSource, SessionStore
 from persistence.conversation.messages import NewMessage
 from persistence_assembly import open_persistence, profile_scope
-from tests.fixtures.storage_holder import raw_holder
 from tests.fixtures.storage_seed import seed_session
 
 
@@ -21,20 +20,21 @@ from tests.fixtures.storage_seed import seed_session
 def runtime(tmp_path, monkeypatch, request):
     thread_id = getattr(request, "param", "17")
     db = open_persistence(profile_scope(home=tmp_path))
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     store = SessionStore(tmp_path / "sessions", GatewayConfig())
     store._db = db
     source = SessionSource(platform=Platform.TELEGRAM, chat_id="101", thread_id=thread_id, chat_type="dm", user_id="101")
     entry = store.get_or_create_session(source)
     db.routing.bind_topic(chat_id="101", thread_id=thread_id, user_id="101",
                            session_key=entry.session_key, session_id=entry.session_id)
-    db.messages.append(entry.session_id, NewMessage.from_live({"role": "user", "content": "Keep this transcript."}))
+    db.messages.append(entry.session_id, NewMessage(role="user", content="Keep this transcript."))
     bot = SimpleNamespace(get_me=AsyncMock(return_value=SimpleNamespace(username="bot")),
                           send_message=AsyncMock(), delete_forum_topic=AsyncMock())
     adapter = SimpleNamespace(_bot=bot, send=AsyncMock(), _dm_topics={"101:Retired": "17"})
     async def admit(event):
         event._gateway_accepted = True
     adapter.handle_message = AsyncMock(side_effect=admit)
-    runner = SimpleNamespace(persistence=db, _session_db=db, session_store=store,
+    runner = SimpleNamespace(persistence=db, session_store=store,
                              _session_key_for_source=store._generate_session_key,
                              _delivery_adapter_for=lambda _: adapter,
                              _is_session_running=lambda _: False,
@@ -55,6 +55,7 @@ def runtime(tmp_path, monkeypatch, request):
     monkeypatch.setattr("hermes_platform.resolver.locate_command", lambda _: SimpleNamespace(command=("telegram",)))
     monkeypatch.setattr(work, "cli", AsyncMock(return_value=[]))
     yield SimpleNamespace(db=db, runner=runner, source=source, state=state, adapter=adapter, bot=bot, entry=entry)
+    store.close_all_db_handles()
     db.close()
 
 
@@ -73,7 +74,7 @@ async def test_restart_finalizes_absent_topic_with_partial_bindings(runtime, par
     assert state is not None and state["phase"] == "done"
     assert r.db.routing.get_topic_binding(chat_id="101", thread_id="17") is None
     assert r.runner.session_store.peek_session_id(r.entry.session_key) is None
-    assert not raw_holder(r.db)._read_all("SELECT * FROM gateway_routing WHERE session_key = ?", (r.entry.session_key,))
+    assert r.db.routing.load_routing_entry(r.entry.session_key) is None
     assert r.db.sessions.get(r.entry.session_id).session_key is None
     assert r.db.messages.read_transcript(r.entry.session_id) == before
     r.bot.send_message.assert_not_awaited()
@@ -110,8 +111,8 @@ async def test_absent_recovery_preserves_ambiguous_or_unsettled_topics(runtime, 
     await retire.save(r.runner, r.source, r.state)
     await retire.resume_all(r.runner)
     if block == "active_successor":
-        # The delivered handoff task carries the loop to its busy destination, whose own loop is
-        # never overwritten, so the absent topic now finalizes.
+        # Old control handoffs are dropped and neither read nor replayed.
+        work.receipt.assert_not_awaited()
         assert (await retire.load(r.runner, r.source))["phase"] == "done"
         assert json.loads(r.db.state_meta.get("loop:next"))["prompt"] == "Independent successor work"
         assert json.loads(r.db.state_meta.get(f"loop:{r.entry.session_id}"))["status"] == "cleared"
@@ -253,18 +254,43 @@ async def test_pool_exhaustion_defers_cancelled_goal_before_absent_finalization(
 
 
 @pytest.mark.asyncio
+async def test_retirement_ignores_legacy_control_owner_without_touching_destination(runtime):
+    r = runtime
+    source_key = f"goal:{r.entry.session_id}"
+    r.db.state_meta.set(source_key, json.dumps({"status": "paused", "goal": "Old topic work"}))
+    seed_session(r.db, "next", "telegram")
+    next_goal = json.dumps({"status": "active", "goal": "Unrelated work"})
+    r.db.state_meta.set("goal:next", next_goal)
+    r.state.update(phase="pending", reason="Retire old topic", owners={"goal": "Other topic"}, handoffs={
+        "goal": {"item": {"id": "goal", "kind": "goal"}, "destination": {"session_id": "next"}},
+    })
+    await retire.save(r.runner, r.source, r.state)
+
+    await retire.advance(r.runner, r.source)
+
+    final = await retire.load(r.runner, r.source)
+    assert final is not None and final["phase"] == "done"
+    assert not final["handoffs"] and not final.get("owners")
+    assert json.loads(r.db.state_meta.get(source_key))["status"] == "cleared"
+    assert r.db.state_meta.get("goal:next") == next_goal
+    r.adapter.send.assert_not_awaited()
+    r.bot.delete_forum_topic.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("kind", ["goal", "loop"])
 @pytest.mark.parametrize("present", [False, True])
-async def test_real_inventory_cancels_active_control_on_topic_retirement(runtime, monkeypatch, kind, present, caplog):
+@pytest.mark.parametrize("status", ["active", "paused"])
+async def test_retirement_clears_source_controls_without_handoff(runtime, monkeypatch, kind, present, status):
     r = runtime
     from hermes_cli.goals import GoalManager
     from hermes_cli.loops import LoopManager
     manager = GoalManager if kind == "goal" else LoopManager
     clear = manager.clear
     cleared = []
-    def observed_clear(self):
+    def observed_clear(self, **kwargs):
         cleared.append(self)
-        return clear(self)
+        return clear(self, **kwargs)
     monkeypatch.setattr(manager, "clear", observed_clear)
     r.state.update(phase="pending", reason="User explicitly stopped work.")
     if present:
@@ -278,39 +304,24 @@ async def test_real_inventory_cancels_active_control_on_topic_retirement(runtime
             deleted = True
             return True
 
-        async def cli(*args, **kwargs):
-            return [] if deleted else [{"id": "17"}]
+        async def cli(_runner, _source, *args, **kwargs):
+            return [] if deleted or args[0] != "telegram" else [{"id": "17"}]
 
         r.bot.delete_forum_topic.side_effect = delete
         monkeypatch.setattr(work, "cli", AsyncMock(side_effect=cli))
     if kind == "goal":
         from hermes_cli import goals
-        goals.save_goal(r.entry.session_id, goals.GoalState(goal="Retire this work", status="active"))
+        goals.save_goal(r.entry.session_id, goals.GoalState(goal="Retire this work", status=status))
     else:
         from hermes_cli import loops
-        loops.save_loop(r.entry.session_id, loops.LoopState(prompt="Retire this loop", status="active"))
+        loops.save_loop(r.entry.session_id, loops.LoopState(prompt="Retire this loop", status=status))
     seed_session(r.db, "unrelated", "telegram")
     unrelated = {"goal": "Keep working elsewhere", "status": "active"}
     r.db.state_meta.set("goal:unrelated", json.dumps(unrelated))
     await retire.save(r.runner, r.source, r.state)
 
-    with caplog.at_level("INFO", logger=work.__name__):
-        await retire.advance(r.runner, r.source)
-        if present:
-            prepared = await retire.load(r.runner, r.source)
-            assert prepared is not None
-            assert prepared["phase"] == "waiting"
-            assert [item["id"] for item in prepared["preparation"]["items"]] == [kind]
-            assert json.loads(r.db.state_meta.get(f"{kind}:{r.entry.session_id}"))["status"] == "active"
-            assert not cleared
-            event = r.adapter.handle_message.await_args.args[0]
-            assert kind in event.text and "Choosing delete clears unowned source goals and loops" in event.text
-            # Merely observing a queued wake is not a model owner decision.
-            await retire.advance(r.runner, r.source)
-            assert not cleared
-            assert r.adapter.handle_message.await_count == 1
-            await retire.request(r.runner, r.source, generation=prepared["generation"])
-            await retire.advance(r.runner, r.source)
+    await retire.advance(r.runner, r.source)
+    r.adapter.handle_message.assert_not_awaited()
 
     final = await retire.load(r.runner, r.source)
     assert final is not None and final["phase"] == "done"
@@ -320,42 +331,9 @@ async def test_real_inventory_cancels_active_control_on_topic_retirement(runtime
     record = json.loads(r.db.state_meta.get(f"{kind}:{r.entry.session_id}"))
     assert record["status"] == "cleared"
     assert len(cleared) == 1
-    cancellation, = final["cancelled_controls"].values()
-    assert cancellation["kind"] == kind and cancellation["action"] == "clear"
-    assert f"{kind}:{cancellation['control_id']}" in final["cancelled_controls"]
-    assert f"cleared {kind}" in caplog.text
+    assert not final.get("cancelled_controls") and not final["handoffs"]
     assert json.loads(r.db.state_meta.get("goal:unrelated")) == unrelated
     assert await work.inventory(r.runner, r.source, final) == []
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["goal", "loop"])
-async def test_preparation_owner_choice_preserves_active_control_without_cancellation(runtime, monkeypatch, kind):
-    r = runtime
-    from hermes_cli import goals, loops
-    manager = goals.GoalManager if kind == "goal" else loops.LoopManager
-    monkeypatch.setattr(manager, "clear", lambda _: pytest.fail("Owner choice must transfer, not cancel"))
-    record = {"status": "active", "goal" if kind == "goal" else "prompt": "Keep the standing commitment"}
-    r.db.state_meta.set(f"{kind}:{r.entry.session_id}", json.dumps(record))
-    r.state.update(phase="pending", reason="The topic is finished.")
-    await retire.save(r.runner, r.source, r.state)
-    assert not await work.prepare(r.runner, r.source, r.state)
-    assert [item["id"] for item in r.state["preparation"]["items"]] == [kind]
-    assert json.loads(r.db.state_meta.get(f"{kind}:{r.entry.session_id}")) == record
-
-    seed_session(r.db, "next", "telegram")
-    dest = {"session_id": "next", "session_key": "next-key", "thread_id": "18", "title": "Service Operations"}
-    monkeypatch.setattr(work, "destination", AsyncMock(return_value=dest))
-    monkeypatch.setattr(work, "receipt", AsyncMock(return_value={"receipt_id": "accepted"}))
-    await retire.request(r.runner, r.source, generation=r.state["generation"], owners={kind: dest["title"]})
-    decided = await retire.load(r.runner, r.source)
-    assert decided is not None
-    assert await work.prepare(r.runner, r.source, decided)
-    successor = json.loads(r.db.state_meta.get(f"{kind}:next"))
-    assert successor["status"] == "active"
-    assert successor["goal" if kind == "goal" else "prompt"] == "Keep the standing commitment"
-    assert decided["handoffs"][kind]["moved"]
-    assert not decided.get("cancelled_controls")
 
 
 @pytest.mark.asyncio
@@ -390,55 +368,6 @@ async def test_absent_finalization_fences_before_clearing_real_control(runtime, 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["goal", "loop"])
-async def test_control_replacement_preserves_each_cancellation_receipt(runtime, kind):
-    r = runtime
-    from hermes_cli import goals, loops
-    r.state.update(phase="pending", reason="Topic deletion selected.")
-    await retire.save(r.runner, r.source, r.state)
-    previous = {}
-    for title in ("Original work", "Replacement work"):
-        if kind == "goal":
-            goals.save_goal(r.entry.session_id, goals.GoalState(goal=title))
-        else:
-            loops.save_loop(r.entry.session_id, loops.LoopState(prompt=title))
-        before = r.db.state_meta.get(f"{kind}:{r.entry.session_id}")
-        control_id = json.loads(before)["mutation_id"]
-        items = await work.inventory(r.runner, r.source, r.state)
-        assert not await work.reconcile_controls(r.runner, r.source, r.state, items, confirmed_absent=True)
-        stored = await retire.load(r.runner, r.source)
-        assert stored is not None
-        receipts = stored["cancelled_controls"]
-        assert receipts[f"{kind}:{control_id}"]["before"] == before
-        assert all(receipts[key] == value for key, value in previous.items())
-        assert len(receipts) == len(previous) + 1
-        previous = dict(receipts)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("new_kind", ["goal", "loop"])
-async def test_new_control_blocks_all_clears_in_the_same_transaction(runtime, monkeypatch, new_kind):
-    r = runtime
-    from hermes_cli import goals, loops
-    for manager in (goals.GoalManager, loops.LoopManager):
-        monkeypatch.setattr(manager, "clear", lambda _: pytest.fail("All blockers must be checked before clearing"))
-    kind = "loop" if new_kind == "goal" else "goal"
-    record = {"status": "active", "goal" if kind == "goal" else "prompt": "Original control"}
-    r.db.state_meta.set(f"{kind}:{r.entry.session_id}", json.dumps(record))
-    r.state.update(phase="pending", reason="Topic deletion selected.")
-    await retire.save(r.runner, r.source, r.state)
-    items = await work.inventory(r.runner, r.source, r.state)
-    new_record = {"status": "active", "goal" if new_kind == "goal" else "prompt": "New undecided control"}
-    r.db.state_meta.set(f"{new_kind}:{r.entry.session_id}", json.dumps(new_record))
-    with pytest.raises(work.WorkInProgress, match="new source control"):
-        await work.reconcile_controls(r.runner, r.source, r.state, items, confirmed_absent=True)
-    assert json.loads(r.db.state_meta.get(f"{kind}:{r.entry.session_id}")) == record
-    assert json.loads(r.db.state_meta.get(f"{new_kind}:{r.entry.session_id}")) == new_record
-    stored = await retire.load(r.runner, r.source)
-    assert stored is not None and not stored.get("cancelled_controls")
-
-
-@pytest.mark.asyncio
 async def test_real_inventory_treats_cancelled_goal_as_terminal(runtime):
     r = runtime
     r.db.state_meta.set(f"goal:{r.entry.session_id}", json.dumps({"status": "cancelled", "goal": "Already stopped"}))
@@ -452,7 +381,7 @@ async def test_real_inbox_blocks_control_clear_until_work_settles(runtime, monke
     r = runtime
     record = {"status": "active", "goal" if kind == "goal" else "prompt": "Keep working until safe to retire"}
     r.db.state_meta.set(f"{kind}:{r.entry.session_id}", json.dumps(record))
-    r.state.update(phase="pending", reason="Topic deletion selected.", prepared_controls={kind: record})
+    r.state.update(phase="pending", reason="Topic deletion selected.")
     await retire.save(r.runner, r.source, r.state)
     monkeypatch.setattr(work, "locate_command", lambda _: SimpleNamespace(command=("tasks",)))
     settled, inbox_reads = False, 0
@@ -486,7 +415,7 @@ async def test_real_inbox_blocks_control_clear_until_work_settles(runtime, monke
         assert await work.prepare(r.runner, r.source, pending)
     await retire.advance(r.runner, r.source)
     final = await retire.load(r.runner, r.source)
-    assert final is not None and final["phase"] == "done" and final["cancelled_controls"]
+    assert final is not None and final["phase"] == "done" and not final.get("cancelled_controls")
     assert json.loads(r.db.state_meta.get(f"{kind}:{r.entry.session_id}"))["status"] == "cleared"
     assert r.db.routing.get_topic_binding(chat_id="101", thread_id="17") is None
     assert r.runner.session_store.peek_session_id(r.entry.session_key) is None
@@ -507,45 +436,6 @@ async def test_real_inventory_keeps_running_process_as_blocking_work(runtime, mo
     assert (await retire.load(r.runner, r.source))["phase"] != "done"
     assert r.db.routing.get_topic_binding(chat_id="101", thread_id="17") is not None
     r.bot.delete_forum_topic.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("kind,field,value", [
-    ("goal", "max_turns", 3), ("loop", "until", "The service is healthy"),
-    ("cron", "prompt", "Watch a different service"),
-])
-async def test_real_definition_change_rewakes_preparation_without_title_change(runtime, monkeypatch, kind, field, value):
-    r = runtime
-    from cron import jobs
-    record = {"status": "active", "goal" if kind == "goal" else "prompt": "Watch Service",
-              "gates": [{"command": "true", "attempts": 0}]}
-    if kind == "cron":
-        record.update(id="watch", name="Watch Service", deliver="telegram:101:17")
-        monkeypatch.setattr(jobs, "list_jobs", lambda **_: [dict(record)])
-
-    async def prepare():
-        if kind != "cron":
-            r.db.state_meta.set(f"{kind}:{r.entry.session_id}", json.dumps(record))
-        state = await retire.load(r.runner, r.source)
-        assert not await work.prepare(r.runner, r.source, state)
-        return await retire.load(r.runner, r.source)
-
-    r.state["phase"] = "pending"
-    await retire.save(r.runner, r.source, r.state)
-    first = await prepare()
-    assert first is not None and r.adapter.handle_message.await_count == 1
-    record["gates"][0]["attempts"] = 1
-    record.update(turns_used=2, ticks_fired=2, next_run=24, last_output_tail="New runtime output")
-    await prepare()
-    assert r.adapter.handle_message.await_count == 1
-    record[field] = value
-    changed = await prepare()
-    assert changed is not None and r.adapter.handle_message.await_count == 2
-    assert changed["preparation"]["items"][0]["title"] == first["preparation"]["items"][0]["title"]
-    assert changed["preparation"]["items"][0]["record"][field] == value
-    await prepare()
-    assert r.adapter.handle_message.await_count == 2
-    r.adapter.send.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -570,22 +460,6 @@ async def test_real_inventory_claim_blocks_cancellation_and_finalization(runtime
 
 
 @pytest.mark.asyncio
-async def test_control_cancellation_does_not_discard_inflight_loop_tick(runtime):
-    r = runtime
-    from hermes_cli import loops
-    loops.save_loop(r.entry.session_id, loops.LoopState(prompt="Still executing", status="active",
-                                                       awaiting_response=True, ticks_fired=1))
-    r.state.update(phase="pending", reason="User stopped work.")
-    await retire.save(r.runner, r.source, r.state)
-    items = await work.inventory(r.runner, r.source, r.state)
-    with pytest.raises(work.WorkInProgress):
-        await work.reconcile_controls(r.runner, r.source, r.state, items, confirmed_absent=True)
-    record = json.loads(r.db.state_meta.get(f"loop:{r.entry.session_id}"))
-    assert record["status"] == "active" and record["awaiting_response"]
-    assert "cancelled_controls" not in (await retire.load(r.runner, r.source))
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("block", ["inventory", "merge", "handoff"])
 async def test_waiting_absent_topic_keeps_unsettled_work(runtime, monkeypatch, block):
     r = runtime
@@ -593,7 +467,7 @@ async def test_waiting_absent_topic_keeps_unsettled_work(runtime, monkeypatch, b
     prepare = AsyncMock(return_value=False)
     monkeypatch.setattr(work, "prepare", prepare)
     if block == "inventory":
-        monkeypatch.setattr(work, "inventory", AsyncMock(return_value=[{"id": "goal", "kind": "goal"}]))
+        monkeypatch.setattr(work, "inventory", AsyncMock(return_value=[{"id": "task:t1", "kind": "task"}]))
     elif block == "merge":
         r.state["target"] = "Successor"
     else:
@@ -654,10 +528,10 @@ async def test_waiting_closing_evidence_skips_passive_finalization(runtime, monk
 def test_partial_unbind_refuses_rebound_persistent_route(runtime):
     r = runtime
     seed_session(r.db, "new-owner", "telegram")
-    r.db.routing.upsert_routing_entry(r.entry.session_key, json.dumps({"session_id": "new-owner"}), routing_scope="other-scope")
+    r.db.routing.replace_routing_entries({r.entry.session_key: json.dumps({"session_id": "new-owner"})}, routing_scope="other-scope")
     assert not r.db.routing.unbind_session_peer(r.entry.session_key, r.entry.session_id)
     assert r.db.sessions.get(r.entry.session_id).session_key == r.entry.session_key
-    assert r.db.routing.load_routing_entries(routing_scope="other-scope").get(r.entry.session_key) is not None
+    assert r.db.routing.load_routing_entry(r.entry.session_key, routing_scope="other-scope") is not None
     assert r.db.messages.read_transcript(r.entry.session_id)
 
 

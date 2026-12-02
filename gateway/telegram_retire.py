@@ -17,6 +17,7 @@ from dataclasses import asdict
 from gateway.config import Platform
 from gateway.session import SessionSource
 from gateway.telegram_topic_sessions import TopicRequestError
+from gateway.wake import WakeNotAccepted, WakeSuperseded
 
 logger = logging.getLogger(__name__)
 PREFIX = "telegram_retire:"
@@ -27,7 +28,33 @@ _TRANSIENT_MARKERS = (
     "rate_limited", "flood_wait", '"retryable":true', "timed out", "timeouterror", "emaxconnsession"
 )
 _TRANSIENT_RETRY_LIMIT = 6
+# Automatic recovery must stay inside the original closing attempt's window. A failure
+# recorded before the resend existed cannot turn into a delete after a deploy.
+_AUTO_RETRY_FRESHNESS_SECONDS = 24 * 60 * 60
+# Telegram can keep answering for a topic it just deleted. Read the exact topic back with backoff
+# before calling a delete unconfirmed (2026-11-26: 375507 and 426261 were deleted, then reported failed).
 _DELETE_VERIFY_DELAYS = (2, 5, 10, 20, 30)
+
+
+class DeleteReadbackUnavailable(TopicRequestError):
+    """Exact readback is unavailable; do not proceed with deletion or recovery."""
+
+
+class DeleteUnconfirmed(RuntimeError):
+    """The delete was dispatched but the exact-topic readback has not shown it gone yet."""
+
+
+async def _confirm_deleted(bot, source, runner):
+    for delay in (0, *_DELETE_VERIFY_DELAYS):
+        if delay:
+            await asyncio.sleep(delay)
+        try:
+            if await _probe_deleted(bot, source, runner=runner, read_only=True):
+                return True
+        except Exception as exc:
+            if _transient_delay(exc) is None:
+                raise
+    return False
 # A failed retirement is still a standing user request. Housekeeping re-runs it with the saved
 # decisions on a doubling backoff (2026-10-30: 28 topics sat "failed" after faults that had cleared
 # or been fixed, because only a new user request ever retried one). Exhausted retries stay failed.
@@ -40,6 +67,9 @@ _RESUME_CONCURRENCY = 4
 
 def _transient_delay(exc) -> float | None:
     """Seconds to wait before retrying a transient failure, or None when it is not transient."""
+    if isinstance(exc, WakeNotAccepted):
+        # Admission did not run the turn; leave the saved preparation waiting for capacity.
+        return 30.0 if not exc.permanent and not isinstance(exc, WakeSuperseded) else None
     text = str(exc).lower().replace("\\", "").replace(" ", "")
     if not (isinstance(exc, asyncio.TimeoutError) or any(marker in text for marker in _TRANSIENT_MARKERS)):
         return None
@@ -61,8 +91,65 @@ def _schedule_retry(runner, source, delay: float) -> None:
     task.add_done_callback(tasks.discard)
 
 
+async def _retry_preparation_refusal(runner, source, state, exc, delay):
+    """Only the current waiting generation can spend a preparation retry."""
+    def transition(current):
+        if (not current or current["generation"] != state["generation"] or current["phase"] != "waiting"
+                or current["session_id"] != state["session_id"]
+                or current.get("preparation_retry_at", 0) > time.time()):
+            return None
+        attempts = int(current.get("transient_retries") or 0)
+        if attempts < _TRANSIENT_RETRY_LIMIT:
+            current.update(transient_retries=attempts + 1, preparation_retry_at=time.time() + delay)
+        else:
+            current.update(phase="failed", error=str(exc), failed_at=time.time(), preparation_retry_exhausted=True)
+        return current
+
+    updated = await _update_state(runner, source, transition)
+    if not updated:
+        return
+    if updated["phase"] == "waiting":
+        _schedule_retry(runner, source, delay)
+        return
+    logger.warning("Topic retirement preparation for %s exhausted its retries: %s", updated["session_key"], exc)
+    await _post_failure_notice(runner, source, updated, " Ask here to retry or cancel it.")
+
+
+
+
+
+async def record_preparation_refusal(runner, event, limit_message):
+    from gateway.telegram_retire_prepare import forget_refused_preparation
+    metadata = event.metadata
+    source = event.source
+    generation = metadata["retirement_generation"]
+    try:
+        state = await _current(runner, source, generation)
+        if (state and state["phase"] == "waiting" and state["session_id"] == metadata.get("gateway_session_id")):
+            await _retry_preparation_refusal(runner, source, state, limit_message, 30.0)
+    except RetirementSuperseded:
+        pass  # A newer decision owns the topic.
+    finally:
+        forget_refused_preparation(runner, event)
+
+
 def state_key(source):
     return f"{PREFIX}{source.profile or 'default'}:{source.chat_id}:{source.thread_id}"
+
+
+def _drop_legacy_control_handoffs(state):
+    """Old approvals and receipts for controls have no meaning on resume."""
+    kinds = {"goal", "loop"}
+    for kind in kinds:
+        state.get("owners", {}).pop(kind, None)
+    for key, handoff in list(state.get("handoffs", {}).items()):
+        if key in kinds or handoff.get("item", {}).get("kind") in kinds:
+            del state["handoffs"][key]
+    for field in ("prepared_controls", "cancelled_controls"):
+        state.pop(field, None)
+    if preparation := state.get("preparation"):
+        preparation["items"] = [item for item in preparation.get("items", []) if item.get("kind") not in kinds]
+    return state
 
 
 def topic_store(runner):
@@ -77,30 +164,64 @@ async def load(runner, source):
     if store is None:
         return None
     raw = await store.aio.state_meta.get(state_key(source))
-    return json.loads(raw) if isinstance(raw, str) and raw else None
+    return _drop_legacy_control_handoffs(json.loads(raw)) if isinstance(raw, str) and raw else None
 
 
 class RetirementSuperseded(Exception):
     """A control request fenced an older executor generation."""
 
 
+async def _update_state(runner, source, update, *, effect=None):
+    """Check the routed writer epoch and transition the topic in one SQLite transaction."""
+    from gateway.session_authorities import active_authority
+    store = await asyncio.to_thread(topic_store, runner)
+    key = state_key(source)
+    authority = active_authority(runner)
+    epoch = authority.epoch if authority is not None else None
+    if authority is None and getattr(runner, "session_authorities", None) is not None:
+        raise RetirementSuperseded
+
+    def write(conn):
+        owner = conn.execute("SELECT epoch FROM runtime_epoch WHERE singleton = 1").fetchone()
+        if (owner is None and authority is not None) or (
+            owner is not None and (type(epoch) is not int or owner[0] != epoch)
+        ):
+            raise RetirementSuperseded
+        raw = conn.get(key)
+        state = update(json.loads(raw) if raw else None)
+        if state is not None:
+            if effect is not None:
+                effect(conn, state)
+            conn.set(key, json.dumps(state))
+        return state
+
+    return await store.aio.state_meta.transaction(write)
+
+
 async def save(runner, source, state, *, force=False, expected_generation="", retry_of=""):
-    locks = getattr(runner, "_telegram_retire_state_locks", None)
-    if locks is None:
-        locks = runner._telegram_retire_state_locks = {}
-    async with locks.setdefault(state_key(source), asyncio.Lock()):
-        current = await load(runner, source)
+    def transition(current):
         if expected_generation and (not current or current["generation"] != expected_generation
                                     or current["phase"] not in {"pending", "waiting"}):
             raise TopicRequestError("Retirement preparation was superseded. No topic was changed.")
         if not force and current and current["generation"] != state["generation"]:
             raise RetirementSuperseded
-        # An automatic retry replaces only the failed generation it read, never a cancel or a
-        # user retry that landed while it was being requested.
         if retry_of and (not current or current["generation"] != retry_of or current["phase"] != "failed"
-                         or current.get("user_active_at")):
+                         or current.get("user_active_at") or not _retryable(current)):
             raise RetirementSuperseded
-        await topic_store(runner).aio.state_meta.set(state_key(source), json.dumps(state))
+        return state
+
+    await _update_state(runner, source, transition)
+
+
+def _carry_closing_attempt(state, previous):
+    if previous.get("closing_attempt"):
+        state["closing_attempt"] = previous["closing_attempt"]
+
+
+def _obligation_owners(owners):
+    if not isinstance(owners, dict):
+        return owners  # validate_decision reports malformed requests.
+    return {key: value for key, value in owners.items() if key not in {"goal", "loop"}}
 
 
 async def request(runner, source, *, target=None, now=False, cancel=False, owners=None, reason="", generation="", context="",
@@ -111,6 +232,7 @@ async def request(runner, source, *, target=None, now=False, cancel=False, owner
         raise TopicRequestError("Session storage is unavailable. The topic was not changed.")
     existing = await load(runner, source)
     from gateway.telegram_retire_prepare import save_decision, validate_decision
+    owners = _obligation_owners(owners)
     validate_decision(existing, owners, generation)
     target = target.strip() if target is not None else None
     reason, context = reason.strip(), context.strip()
@@ -183,6 +305,7 @@ async def request(runner, source, *, target=None, now=False, cancel=False, owner
             state["handoff_generation"] = previous.get("handoff_generation", previous["generation"])
         if auto_retries:
             state["auto_retries"] = auto_retries
+            _carry_closing_attempt(state, previous)
     await save_decision(runner, source, state, previous, generation, retry_of)
     if now:
         adapter = runner._delivery_adapter_for(source)
@@ -245,10 +368,14 @@ async def _current(runner, source, generation):
     return state if state and state["generation"] == generation and state["phase"] not in {"cancelled", "done"} else None
 
 
+def _has_telegram_cli():
+    from hermes_platform.resolver import locate_command
+    return bool(locate_command("telegram").command)
+
+
 async def _probe_deleted(bot, source, *, runner=None, read_only=False):
     from gateway.telegram_retire_work import cli
-    from hermes_platform.resolver import locate_command
-    if runner is not None and locate_command("telegram").command:
+    if runner is not None and _has_telegram_cli():
         topics = await cli(runner, source, "telegram", "--agent", "topic", "list",
                            await _cli_peer(bot, source), "--id", str(source.thread_id))
         if not isinstance(topics, list):
@@ -256,32 +383,8 @@ async def _probe_deleted(bot, source, *, runner=None, read_only=False):
         return not topics
     if read_only:
         return False
-    # The Bot API has no getForumTopic. A thread-strict send is the documented
-    # absence probe. Never retry or fall back to the chat root.
-    try:
-        await bot.send_message(chat_id=int(source.chat_id), message_thread_id=int(source.thread_id), text=NOTICE)
-    except Exception as exc:
-        if "message thread not found" in str(exc).lower() or "topic_deleted" in str(exc).lower():
-            return True
-        raise
-    return False
-
-
-async def _confirm_deleted(bot, source, runner):
-    if await _probe_deleted(bot, source, runner=runner):
-        return True
-    from hermes_platform.resolver import locate_command
-    if not locate_command("telegram").command:
-        return False
-    for delay in _DELETE_VERIFY_DELAYS:
-        await asyncio.sleep(delay)
-        try:
-            if await _probe_deleted(bot, source, runner=runner, read_only=True):
-                return True
-        except Exception as exc:
-            if _transient_delay(exc) is None:
-                raise
-    return False
+    # The Bot API has no exact, quiet topic lookup. Never post to test for absence.
+    raise DeleteReadbackUnavailable("Telegram CLI is required to reconcile topic deletion.")
 
 
 async def _cli_peer(bot, source):
@@ -292,8 +395,39 @@ async def _cli_peer(bot, source):
     return "@" + me.username if me.username else str(me.id)
 
 
+def _clear_source_controls(conn, state):
+    from hermes_cli.goals import GoalManager
+    from hermes_cli.loops import LoopManager
+
+    sid = state["session_id"]
+    terminal = {"cleared", "done", "completed", "stopped", "cancelled"}
+    for kind, manager in (("goal", GoalManager), ("loop", LoopManager)):
+        key = f"{kind}:{sid}"
+        raw = conn.get(key)
+        if not raw or json.loads(raw).get("status") in terminal:
+            continue
+        control = manager(sid, cursor=conn)
+        if isinstance(control, GoalManager):
+            control.clear(reason="Telegram topic retired", authority="telegram_topic_retire")
+        else:
+            control.clear()
+        after = conn.get(key)
+        if after and json.loads(after).get("status") not in terminal:
+            raise RuntimeError(f"Source {kind} did not clear during retirement finalization")
+
+
 async def _unbind(runner, source, state):
     profile = source.profile or "default"
+    if await asyncio.to_thread(runner.session_store.peek_session_id, state["session_key"]) not in {None, state["session_id"]}:
+        raise RetirementSuperseded
+
+    def current_for_cleanup(current):
+        if (not current or current["generation"] != state["generation"]
+                or current["session_id"] != state["session_id"] or current["phase"] != state["phase"]):
+            raise RetirementSuperseded
+        return _drop_legacy_control_handoffs(current)
+
+    await _update_state(runner, source, current_for_cleanup, effect=_clear_source_controls)
     from gateway.telegram_retire_prepare import redirect_owner
     await redirect_owner(runner, source, state)
     store = topic_store(runner)
@@ -330,13 +464,12 @@ async def _finalize_absent(runner, source, state, bot):
             record.get("item", {}).get("kind") == "context" for record in state["handoffs"].values())):
         return True
     await settle_handoffs(runner, source, state)
-    from gateway.telegram_retire_work import reconcile_controls
     items = await inventory(runner, source, state)
     current = await _current(runner, source, generation)
     if (not current or current["phase"] not in {"failed", "pending", "waiting"} or runner._is_session_running(key)
             or await asyncio.to_thread(runner.session_store.peek_session_id, key) not in {None, state["session_id"]}):
         return True
-    if await reconcile_controls(runner, source, current, items, confirmed_absent=True):
+    if items:
         return True
     # This records observed absence, not a claim that a closing send succeeded.
     # Historical errors and any real closing receipt remain unchanged.
@@ -373,6 +506,57 @@ async def _recover_retirement(runner, source, state, bot):
         return True
 
 
+async def _close_for_deletion(runner, source, state, adapter):
+    """Persist exact-topic closing authority before the caller may delete the topic."""
+    generation = state["generation"]
+    if state.get("closing_attempt"):
+        # Only an interrupted send (cancellation or restart: no result came back) reaches
+        # here, and this lock proves no send is in flight. The next advance() resends at once
+        # and deletes only after a fresh confirmed receipt, so the worst case is one repeated
+        # note. A returned-but-unconfirmed send, or
+        # an interruption too old to be this executor's own, stays a person's call.
+        if (state.get("closing_delivery_unconfirmed") or time.time() - float(state["closing_attempt"])
+                > _AUTO_RETRY_FRESHNESS_SECONDS):
+            raise RuntimeError("Closing delivery is unresolved. Cancel retirement before retrying.")
+        logger.info("Resending the interrupted closing note for %s", state["session_key"])
+    # An interrupted resend does not extend the original approval window.
+    state.setdefault("closing_attempt", time.time())
+    await save(runner, source, state)
+    from gateway.telegram_retire_prepare import closing_note
+    state = await _current(runner, source, generation)
+    if not state:
+        return None
+    try:
+        # Thread-strict: a gone topic refuses rather than falling back to the chat root, so
+        # a retry can never repeat the note outside the topic.
+        result = await adapter.send(
+            str(source.chat_id), closing_note(state),
+            metadata={"thread_id": str(source.thread_id), "telegram_topic_retire_closing": True},
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        # A send that raised may have reached the chat (a lost response). Not interrupted.
+        await _mark_closing_unconfirmed(runner, source, generation)
+        raise
+    state = await _current(runner, source, generation)
+    if not state:
+        return None
+    if not confirmed(result, source):
+        # A result came back, so this was not an interruption. The note may already be
+        # visible (thread fallback, partial chunks, held/deferred, no message ID): never
+        # resend it automatically and never let it authorize deletion.
+        await _mark_closing_unconfirmed(runner, source, generation)
+        raise RuntimeError("Closing reply was not fully acknowledged in this topic. The topic was kept.")
+    state["closing_receipt"] = {
+        "generation": generation, "message_id": str(result.message_id),
+        "chat_id": str(source.chat_id), "thread_id": str(source.thread_id), "delivered_at": time.time(),
+    }
+    state["phase"] = "deleting"
+    await save(runner, source, state)
+    return state
+
+
 async def advance(runner, source):
     """Resume persisted retirement only after the active turn relinquishes its lane."""
     from gateway.telegram_retire_work import HandoffPending
@@ -398,6 +582,8 @@ async def advance(runner, source):
         if not state:
             return
         generation = state["generation"]
+        if state["phase"] == "waiting" and time.time() < state.get("preparation_retry_at", 0):
+            return
         bot = getattr(adapter, "_bot", None)
         try:
             if await _recover_retirement(runner, source, state, bot):
@@ -412,15 +598,15 @@ async def advance(runner, source):
                         or receipt.get("chat_id") != str(source.chat_id)
                         or receipt.get("thread_id") != str(source.thread_id)):
                     raise RuntimeError("Missing exact-topic confirmed closing receipt")
-                passive = state["phase"] == "delete_unresolved"
-                if await _probe_deleted(bot, source, runner=runner, read_only=passive):
+                if await _probe_deleted(bot, source, runner=runner, read_only=True):
                     state = await _current(runner, source, generation)
                     if state:
                         await _unbind(runner, source, state)
-                    return
-                if passive:
-                    return
-                raise RuntimeError("The previous delete was not confirmed.")
+                elif state["phase"] == "deleting":
+                    raise DeleteUnconfirmed("The previous delete was not confirmed")
+                return
+            if not _has_telegram_cli():
+                raise DeleteReadbackUnavailable("Telegram CLI is required for deletion readback; the topic was kept.")
             from gateway.telegram_retire_work import prepare
             # Inventory happens here, after the turn, not when retirement was requested.
             if await asyncio.to_thread(runner.session_store.peek_session_id, key) != state["session_id"]:
@@ -430,23 +616,9 @@ async def advance(runner, source):
             state = await _current(runner, source, generation)
             if not state:
                 return
-            if state.get("closing_attempt"):
-                raise RuntimeError("Closing delivery is unresolved. Cancel retirement before retrying.")
-            state["closing_attempt"] = time.time()
-            await save(runner, source, state)
-            from gateway.telegram_retire_prepare import closing_note
-            result = await adapter.send(str(source.chat_id), closing_note(state), metadata={"thread_id": str(source.thread_id)})
-            state = await _current(runner, source, generation)
+            state = await _close_for_deletion(runner, source, state, adapter)
             if not state:
                 return
-            if not confirmed(result, source):
-                raise RuntimeError("Closing reply was not fully acknowledged in this topic. The topic was kept.")
-            state["closing_receipt"] = {
-                "generation": generation, "message_id": str(result.message_id),
-                "chat_id": str(source.chat_id), "thread_id": str(source.thread_id), "delivered_at": time.time(),
-            }
-            state["phase"] = "deleting"
-            await save(runner, source, state)
             # Cancellation changes the generation before this check. No await
             # separates the final fence from initiating the destructive request.
             if not await _current(runner, source, generation):
@@ -457,18 +629,29 @@ async def advance(runner, source):
             except Exception:
                 # A lost response can mean the topic is already gone. Reconcile
                 # the exact thread before invoking the user-CLI fallback once.
-                if not await _probe_deleted(bot, source, runner=runner):
-                    from gateway.telegram_retire_work import cli
-                    peer = await _cli_peer(bot, source)
-                    await cli(runner, source, "telegram", "--agent", "--yes", "topic", "delete",
-                              str(peer), str(source.thread_id))
+                if await _probe_deleted(bot, source, runner=runner):
+                    await _unbind(runner, source, state)
+                    return
+                from gateway.telegram_retire_work import cli
+                peer = await _cli_peer(bot, source)
+                await cli(runner, source, "telegram", "--agent", "--yes", "topic", "delete",
+                          str(peer), str(source.thread_id))
             if not await _confirm_deleted(bot, source, runner):
-                raise RuntimeError("Telegram still accepts messages in the topic after deletion")
+                raise DeleteUnconfirmed("Telegram still accepts messages in the topic after deletion")
             await _unbind(runner, source, state)
         except asyncio.CancelledError:
             raise
         except RetirementSuperseded:
             return
+        except DeleteUnconfirmed as exc:
+            # The delete was dispatched and the readback is only lagging. Never post into a topic that
+            # may be gone (it falls back to the chat root) or fail it: housekeeping keeps reading it back.
+            current = await _current(runner, source, generation)
+            if current:
+                current["phase"] = "delete_unresolved"
+                current["error"] = str(exc)
+                await save(runner, source, current)
+            logger.warning("Topic deletion for %s is not yet confirmed; reconciling read-only: %s", key, exc)
         except HandoffPending:
             # The receipt is durable. Housekeeping rechecks it without
             # repeating the handoff or treating a busy destination as failure.
@@ -476,7 +659,7 @@ async def advance(runner, source):
             if current:
                 current["phase"] = "pending"
                 await save(runner, source, current)
-        except Exception as exc:
+        except Exception as exc:  # health: allow BLE001 -- terminal boundary of the retire executor, _record_failure logs the traceback
             if state and state["phase"] == "delete_unresolved":
                 # A deleted topic cannot receive another user retry. Quietly
                 # reconcile read-only evidence without replaying sends/deletes.
@@ -484,6 +667,12 @@ async def advance(runner, source):
                 return
             current = await _current(runner, source, generation)
             delay = _transient_delay(exc)
+            if current and current["phase"] == "waiting" and isinstance(exc, WakeNotAccepted) and delay is not None:
+                try:
+                    await _retry_preparation_refusal(runner, source, current, exc, delay)
+                except RetirementSuperseded:
+                    pass
+                return
             if (current and delay is not None and current["phase"] not in {"deleting", "delete_unresolved"}
                     and not current.get("closing_attempt")
                     and int(current.get("transient_retries") or 0) < _TRANSIENT_RETRY_LIMIT):
@@ -494,32 +683,90 @@ async def advance(runner, source):
                             key, current["transient_retries"], delay, exc)
                 _schedule_retry(runner, source, delay)
                 return
-            logger.warning("Topic retirement failed for %s: %s", key, exc, exc_info=True)
-            if current:
-                current["phase"] = "delete_unresolved" if current["phase"] in {"deleting", "delete_unresolved"} else "failed"
-                current["error"] = str(exc)
-                current["failed_at"] = time.time()
-                await save(runner, source, current)
-                retries = int(current.get("auto_retries") or 0)
-                retryable = current["phase"] == "failed" and _retryable(current) and await asyncio.to_thread(
-                    runner.session_store.peek_session_id, current["session_key"]) == current["session_id"]
-                if retryable and 0 < retries < _AUTO_RETRY_LIMIT:
-                    return  # An automatic retry failing again stays quiet until the retries run out.
-                if retryable and retries < _AUTO_RETRY_LIMIT:
-                    recovery = (" I'll retry it automatically unless you keep working here. "
-                                "Ask here to cancel it.")
-                elif retryable:
-                    recovery = f" {retries} automatic retries also failed. Ask here to retry or cancel it."
-                else:
-                    recovery = " Ask here to retry or cancel it."
-                await adapter.send(str(source.chat_id), f"Topic retirement failed: {exc}{recovery}",
-                                   metadata={"thread_id": str(source.thread_id)})
+            await _record_failure(runner, source, generation, exc)
+
+
+async def _record_failure(runner, source, generation, exc):
+    def transition(current):
+        if not current or current["generation"] != generation or current["phase"] not in {
+                "pending", "waiting", "deleting"}:
+            return None  # A decision or another executor already settled this attempt.
+        current.update(phase="delete_unresolved" if current["phase"] == "deleting" else "failed",
+                       error=str(exc), failed_at=time.time())
+        if isinstance(exc, DeleteReadbackUnavailable):
+            current["delete_readback_unavailable"] = True
+        return current
+
+    try:
+        current = await _update_state(runner, source, transition)
+    except RetirementSuperseded:
+        return
+    if not current:
+        return
+    logger.warning("Topic retirement failed for %s: %s", current["session_key"], exc, exc_info=True)
+    retries = int(current.get("auto_retries") or 0)
+    retryable = current["phase"] == "failed" and _retryable(current) and await asyncio.to_thread(
+        runner.session_store.peek_session_id, current["session_key"]) == current["session_id"]
+    if retryable and 0 < retries < _AUTO_RETRY_LIMIT:
+        return  # An automatic retry failing again stays quiet until the retries run out.
+    if retryable and retries < _AUTO_RETRY_LIMIT:
+        recovery = " I'll retry it automatically unless you keep working here. Ask here to cancel it."
+    elif retryable:
+        recovery = f" {retries} automatic retries also failed. Ask here to retry or cancel it."
+    else:
+        recovery = " Ask here to retry or cancel it."
+    await _post_failure_notice(runner, source, current, recovery)
+
+
+async def _post_failure_notice(runner, source, state, recovery):
+    adapter = runner._delivery_adapter_for(source)
+    if adapter is None:
+        return
+
+    def claim(current):
+        if (not current or current["generation"] != state["generation"] or current["phase"] != state["phase"]
+                or current.get("failure_notice_claimed")):
+            return None
+        # Claim before sending: a crash or lost reply cannot justify another post.
+        current["failure_notice_claimed"] = True
+        return current
+
+    try:
+        claimed = await _update_state(runner, source, claim)
+    except RetirementSuperseded:
+        return
+    if claimed:
+        await adapter.send(str(source.chat_id), f"Topic retirement failed: {claimed['error']}{recovery}",
+                           metadata={"thread_id": str(source.thread_id), "telegram_topic_retire_closing": True})
+
+
+
 
 
 def _retryable(state):
-    """Only failures recorded by this executor retry, and never one whose closing note may already
-    be in the topic: that unresolved send is a person's call."""
-    return bool(state.get("failed_at")) and not state.get("closing_attempt") and not state.get("closing_receipt")
+    """Fresh failures retry automatically. A confirmed closing note never does (the topic may be
+    deleting), nor does a closing send that returned unconfirmed (it may already be visible), nor a
+    closing attempt that failed outside the freshness window."""
+    failed_at = float(state.get("failed_at") or 0.0)
+    # Before closing_delivery_unconfirmed existed, a returned-but-unconfirmed send failed with this text.
+    legacy_unconfirmed = str(state.get("error") or "").startswith("Closing reply was not fully acknowledged")
+    if (not failed_at or state.get("preparation_retry_exhausted") or state.get("delete_readback_unavailable")
+            or state.get("closing_receipt") or state.get("closing_delivery_unconfirmed")
+            or legacy_unconfirmed):
+        return False
+    # Only a closing attempt can lead to a delete on resume: an old one is not today's approval (374814).
+    if state.get("closing_attempt"):
+        oldest = min(float(state["closing_attempt"]), failed_at)
+        if time.time() - oldest > _AUTO_RETRY_FRESHNESS_SECONDS:
+            return False
+    return True
+
+
+async def _mark_closing_unconfirmed(runner, source, generation):
+    current = await _current(runner, source, generation)
+    if current:
+        current["closing_delivery_unconfirmed"] = True
+        await save(runner, source, current)
 
 
 async def _auto_retry(runner, source, generation):

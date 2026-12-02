@@ -235,13 +235,14 @@ class AdmissionWritesMixin:
                     marked += 1
             return marked
 
-    def resolve_unknown(self, *, epoch: int, admission_id: str, generation: int, notice: str | None = None, captured: CapturedResult | None = None) -> AdmissionRecord:
+    def resolve_unknown(self, *, epoch: int, admission_id: str, generation: int, notice: str | None = None, captured: CapturedResult | None = None, require_unknown: bool = False) -> AdmissionRecord:
         state = self._state()
         with state.transaction() as staged:
             authority = staged.authority
             state.require_epoch(authority, epoch)
             row = rows.admission(authority, admission_id)
-            if (type(generation) is int and row["generation"] == generation and row["status"] == "terminal"
+            if (not require_unknown and type(generation) is int and row["generation"] == generation
+                    and row["status"] == "terminal"
                     and (row["outcome"] == "interrupted" or rows._result_key(admission_id) in authority["meta"])):
                 return rows.record(row)
             if type(generation) is not int or row["status"] != "unknown" or row["generation"] != generation:

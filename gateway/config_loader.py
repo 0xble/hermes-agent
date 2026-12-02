@@ -107,6 +107,7 @@ _TOPLEVEL_BRIDGE: tuple = (
         "reset_triggers", "always_log_local", "write_sessions_json", "loop_watchdog",
         "loop_watchdog_probe_interval_s", "loop_watchdog_probe_timeout_s", "loop_watchdog_max_strikes",
         "filter_silence_narration", "restart_resume_policy", "auto_resume_on_boot",
+        "auto_discard_lost_chat_turns",
     ),
     ("unauthorized_dm_behavior", "unauthorized_dm_behavior", "presence", None, _dm_behavior_choice),
     *_presence("unauthorized_dm_decline_message"),

@@ -4,10 +4,15 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import json
+import logging
+import time
 
 from gateway.platforms.base import MessageEvent, MessageType
 from gateway.wake import admit_internal_event
 from gateway.telegram_topic_sessions import TopicRequestError
+
+logger = logging.getLogger(__name__)
+_REWAKE_SECONDS = 300
 
 
 def validate_decision(existing, owners, generation):
@@ -18,17 +23,13 @@ def validate_decision(existing, owners, generation):
     if owners is not None and (not isinstance(owners, dict)
                                or any(not isinstance(k, str) or not isinstance(v, str) or not v.strip()
                                       for k, v in owners.items())):
-        raise TopicRequestError("Retirement owners must map item IDs to live topic titles.")
+        raise TopicRequestError("Retirement owners must map open obligation IDs to live topic titles. Goals and loops are cleared, not assigned.")
 
 
 async def save_decision(runner, source, state, previous, generation, retry_of):
     """A queued wake alone is not a model owner decision; its fenced reply is."""
     from gateway.telegram_retire import save
     decided = bool(generation and previous.get("preparation"))
-    if decided:
-        state["prepared_controls"] = {item["id"]: item["record"]
-                                      for item in previous["preparation"]["items"]
-                                      if item["kind"] in {"goal", "loop"}}
     if state is not previous or decided:
         await save(runner, source, state, force=True, expected_generation=generation, retry_of=retry_of)
 
@@ -54,7 +55,12 @@ async def queue_preparation(runner, source, state: dict, items: list[dict], *, b
     admitted = getattr(runner, "_telegram_retire_preparations", None)
     if admitted is None:
         admitted = runner._telegram_retire_preparations = {}
-    if admitted.get(key) == fingerprint:
+    stamps = getattr(runner, "_telegram_retire_prepared_at", None)
+    if stamps is None:
+        stamps = runner._telegram_retire_prepared_at = {}
+    # An admitted wake can still be refused when its turn starts (max_concurrent_sessions), which
+    # drops it silently. An idle session is woken again once the admission is stale.
+    if admitted.get(key) == fingerprint and time.time() - stamps.get(key, 0.0) < _REWAKE_SECONDS:
         return False
     state.update(phase="waiting", questions=[], preparation={"items": items, "busy": busy})
     await save(runner, source, state)
@@ -68,11 +74,9 @@ async def queue_preparation(runner, source, state: dict, items: list[dict], *, b
         "similarity or recency. Merge into the existing live topic that owns the same lasting subject. "
         "Delete when the work is complete and nothing lasting remains. Preserve useful unfinished work: "
         "hand each item to an existing live topic: the merge target by default, or a verified existing owner. "
-        "Never create a new topic during retirement: work whose destination already runs its own goal or loop "
-        "arrives there as a task. "
-        "Do not use an Inbox or generic retirement queue. Choosing delete clears unowned source goals and loops "
-        "at finalization; use owners to keep them in a verified live topic. Preserve standing commitments "
-        "with owners rather than leaving them unowned. Never overwrite destination goals/loops. "
+        "Never create a new topic or use an Inbox or generic retirement queue. "
+        "Retirement clears source goals and loops in place, including paused ones. Do not give them owners. "
+        "Preserve durable tasks, delivery crons, tickets and other unfinished obligations. "
         "Stop only proven disposable machinery whose purpose has ended, using "
         "its normal control path. Settle completed execution claims normally, never transfer tokens. "
         "If claims are still executing, wait silently and do not requeue retirement just to poll them. "
@@ -97,9 +101,28 @@ async def queue_preparation(runner, source, state: dict, items: list[dict], *, b
                   "gateway_session_strict": True, "retirement_generation": state["generation"]},
     )
     adapter = runner._delivery_adapter_for(source)
-    await admit_internal_event(adapter, event)
-    admitted[key] = fingerprint
+    # Recorded before admission so a cap refusal in the turn task (which can run before this
+    # coroutine resumes) always clears it afterwards; a refused admission clears it here.
+    admitted[key], stamps[key] = fingerprint, time.time()
+    try:
+        await admit_internal_event(adapter, event)
+    except BaseException:
+        admitted.pop(key, None)
+        stamps.pop(key, None)
+        raise
     return False
+
+
+def forget_refused_preparation(runner, event) -> None:
+    """A preparation wake the session cap refused never ran: drop its dedupe so the next pass re-wakes."""
+    metadata = getattr(event, "metadata", None) or {}
+    generation, session_id = metadata.get("retirement_generation"), metadata.get("gateway_session_id")
+    if not generation or not session_id:
+        return
+    key = (session_id, generation)
+    for name in ("_telegram_retire_preparations", "_telegram_retire_prepared_at"):
+        (getattr(runner, name, None) or {}).pop(key, None)
+    logger.info("Retirement preparation for %s was refused by the session cap; it will be re-woken", session_id)
 
 
 def closing_note(state: dict) -> str:

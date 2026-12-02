@@ -658,6 +658,12 @@ def test_resolve_unknown_is_the_only_exit_and_requires_the_exact_generation(back
         epoch=rotated, admission_id=record.admission_id, generation=claimed.generation)
     assert resolved.status == AdmissionStatus.TERMINAL
     assert resolved.outcome == AdmissionOutcome.INTERRUPTED
+    with pytest.raises(FenceStale) as already_resolved:
+        store_a.admissions.resolve_unknown(epoch=rotated, admission_id=record.admission_id,
+                                           generation=claimed.generation, require_unknown=True)
+    assert already_resolved.value.kind is StaleFenceKind.STALE_GENERATION
+    assert store_a.admissions.resolve_unknown(epoch=rotated, admission_id=record.admission_id,
+                                              generation=claimed.generation) == resolved
     # The barrier cleared: the queue claims again.
     reclaimed = store_a.admissions.claim(epoch=rotated, session_id=SESSION)
     assert reclaimed is not None and reclaimed.admission_id == fresh.admission_id

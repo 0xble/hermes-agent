@@ -748,9 +748,15 @@ def retirement_inventory(session_key: str, session_id: str) -> list[dict[str, An
     """Live work and undelivered results owned by one exact gateway conversation."""
     from tools.async_delegation import _DB_LOCK, _json_object, _transaction
     with _DB_LOCK, _transaction() as conn:
-        rows = conn.execute("""SELECT delegation_id, state, task_json FROM async_delegations
+        # A saved result alone is not an undelivered event. Preserve both the
+        # main completion queue and the separate event outbox when handing off.
+        rows = conn.execute("""SELECT d.delegation_id, state, task_json FROM async_delegations d
             WHERE (origin_session=? OR parent_session_id=?)
-              AND (state IN ('queued','admitted','running','stalling','finalizing') OR delivery_state='pending')""",
+              AND (state IN ('queued','admitted','running','stalling','finalizing')
+                   OR (delivery_state='pending' AND event_json IS NOT NULL)
+                   OR EXISTS (SELECT 1 FROM async_delegation_events e
+                              WHERE e.delegation_id=d.delegation_id
+                                AND e.delivery_state='pending' AND e.event_json IS NOT NULL))""",
             (session_key, session_id)).fetchall()
     return [{"delegation_id": row[0], "state": row[1],
              "goal": _json_object(row[2]).get("goal") or "Background delegation"} for row in rows]

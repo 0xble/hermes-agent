@@ -756,13 +756,16 @@ class GatewayConfig:
     missed_inbound_recovery_enabled: bool = field(default_factory=_missed_inbound_recovery_default)
     loaded_from_home: bool = field(default=False, compare=False, repr=False)
 
+    # Opt in to automatically resolving lost ordinary messaging turns without replay.
+    auto_discard_lost_chat_turns: bool = False
+
     # Scalar fields serialized verbatim by ``to_dict`` (in output order).
     _SCALAR_DICT_FIELDS = (
         "write_sessions_json", "always_log_local", "filter_silence_narration", "stt_enabled",
         "stt_echo_transcripts", "group_sessions_per_user", "thread_sessions_per_user",
         "max_concurrent_sessions", "restart_replay_concurrency", "background_turn_concurrency",
         "multiplex_profiles",
-        "on_all_adapters_down",
+        "on_all_adapters_down", "auto_discard_lost_chat_turns",
         "room_link_url", "systemd_watchdog_seconds", "loop_watchdog",
         "loop_watchdog_probe_interval_s", "loop_watchdog_probe_timeout_s",
         "loop_watchdog_max_strikes", "unauthorized_dm_behavior", "restart_resume_policy",
@@ -937,6 +940,7 @@ class GatewayConfig:
             loop_watchdog_probe_timeout_s=bounded_float("loop_watchdog_probe_timeout_s", DEFAULT_LOOP_WATCHDOG_TIMEOUT_S, 1.0, 600.0),
             loop_watchdog_max_strikes=max_strikes,
             on_all_adapters_down=on_all_adapters_down,
+            auto_discard_lost_chat_turns=_coerce_bool(pick("auto_discard_lost_chat_turns"), False),
             max_concurrent_sessions=max_concurrent_sessions,
             restart_replay_concurrency=restart_replay_concurrency,
             background_turn_concurrency=background_turn_concurrency,

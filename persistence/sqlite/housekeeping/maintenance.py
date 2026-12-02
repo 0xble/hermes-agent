@@ -315,14 +315,14 @@ def _prune_tombstones_paged(holder) -> None:
 def _ensure_routing_session_index(holder) -> None:
     """Only a window-bound pass may build the index, within the minimum-unit write ceiling."""
     from persistence.sqlite._state.common import ROUTING_ENTRY_SESSION_INDEX_DDL
-    from persistence.sqlite.admin.prune_budget import PruneBudget, run_prune_write
+    from persistence.sqlite.admin.prune_budget import run_prune_write
 
     if holder._read_one("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?",
                         ("idx_gateway_routing_entry_session",)):
         return
     run_prune_write(
         lambda: holder._execute_write(lambda conn: conn.execute(ROUTING_ENTRY_SESSION_INDEX_DDL), skip_result=None),
-        minimum_seconds=lambda: PruneBudget.MIN_UNIT_CEILING_SECONDS, label="routing session index",
+        label="routing session index",
     )
 
 

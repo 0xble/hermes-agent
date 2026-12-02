@@ -2157,8 +2157,8 @@ DEFAULT_CONFIG = {
     "hosted_rooms": {"discussion": {"max_rounds": 3, "max_messages": 10}},
     "gateway": {  # Gateway settings (messaging platforms: Telegram, Discord, Slack, ...).
         "zero_cut_handover": {"enabled": False},
-        # Answer messages that arrived while a platform was disconnected (Slack DMs and @-mentions).
-        "missed_inbound_recovery": {"enabled": True},
+        "missed_inbound_recovery": {"enabled": True},  # Slack DMs and @-mentions missed while offline.
+        "auto_discard_lost_chat_turns": False,
         "unmanaged_idle_exit_seconds": 600,  # client-auto-started gateway only; 0 disables
         "guardian": {
             "enabled": False,
