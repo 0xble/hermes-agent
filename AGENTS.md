@@ -62,14 +62,14 @@ otherwise).
 
 ## Development Environment
 
-`source ./activate` (`activate.fish`, `activate.ps1`) provisions and activates the PM environment; pick an isolated `HERMES_HOME`/`HERMES_RUNTIME_DIR` first
-(`website/docs/reference/package-management.md#developer-workflow`). Tests need the separate test
-environment in `CONTRIBUTING.md`. **`python scripts/check`** (`just check`) runs every blocking
-lint check CI runs, with CI's pinned tools; `--install-hook pre-push` runs it on every push (re-run
-after pulling to refresh the hook). `just` lists every developer command (lefthook calls the same
-recipes); a new command is a `scripts/` file plus a recipe. The `HX0xx`/`PS-P0x` rules and their
-fixes are in `scripts/code_health/config.py`; `# noqa` does not waive a finding,
-`# health: allow <RULE> -- <why>` does.
+Isolate `HERMES_HOME` and `HERMES_RUNTIME_DIR` before `source ./activate` (Fish/PowerShell:
+`activate.fish`/`activate.ps1`). See `CONTRIBUTING.md` for test setup, `./bin/ci`, and hooks.
+`python scripts/check` (`just check`) runs pinned blocking lint. `just` lists recipes; new commands
+need a `scripts/` file and recipe. Rules: `scripts/code_health/config.py`. Use `# health: allow
+<RULE> -- <why>`, not `# noqa`.
+
+For provider HTTP diagnostics, use the [guarded keyed probe](maintenance/io-safe-provider-probe.md).
+Never bypass refusals or put credentials in argv or output.
 
 ## Project Structure
 
