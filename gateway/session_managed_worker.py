@@ -37,6 +37,13 @@ class ManagedExecutionUnknown(RuntimeError):
     """The committed unknown verdict stops the FIFO without forging failed settlement."""
 
 
+class _ManagedWorkerStopped(RuntimeStoreError):
+    """The owner enforced a latched Stop, rather than observing a worker failure."""
+
+    def __init__(self):
+        super().__init__('managed_worker_stopped')
+
+
 def managed_policy(authority, ref):
     from gateway.session_policy import policy_for_source
     return policy_if_managed(policy_for_source(authority.runner, authority.sessions[ref.session_id].source))
@@ -296,7 +303,9 @@ class ManagedWorker:
                 if remaining > 0:
                     await asyncio.wait({arrived}, timeout=remaining)
             if not self._frames:
-                raise RuntimeStoreError('managed_worker_stopped')
+                if self.process.poll() is not None:
+                    raise EOFError('worker exited before the owner enforced Stop')
+                raise _ManagedWorkerStopped()
             return self._take()
         finally:
             stopper.cancel()
@@ -560,7 +569,7 @@ def _mark_spawning(authority, ref, row):
     return spawning
 
 
-def _stopped_before_spawn(authority, ref, row):
+async def _stopped_before_spawn(authority, ref, row, policy):
     """A Stop latched for this generation while it had no worker (a gateway stop during ``@``
     expansion, or a user's Stop): consume it and record the interrupted result, never spawning."""
     generation = row.get('generation')
@@ -569,7 +578,10 @@ def _stopped_before_spawn(authority, ref, row):
         return False
     del stops[ref.session_id]
     authority._managed_spawning.pop(ref.session_id, None)
-    _interrupted_before_bootstrap(authority, row, _latched_stop_cause(authority, ref.session_id, generation))
+    cause = _latched_stop_cause(authority, ref.session_id, generation)
+    exc = _ManagedWorkerStopped()
+    await _note_before_settle(_record_lost_attempt(authority, policy, exc, exc.reason, None, owner_stop=bool(cause)))
+    _interrupted_before_bootstrap(authority, row, cause)
     return True
 
 
@@ -578,17 +590,20 @@ def _record_lost_attempt(authority, policy, exc, reason, scope, *, owner_stop=Fa
 
     A worker that dies in ``worker.adopt`` never writes ``worker_bound``/``worker_result``, so
     without it the card's run learns nothing from its own loss. A user's Stop or a superseded
-    generation is not a loss. ``owner_stop``: this owner Stopped the worker for its own restart or
-    shutdown (``worker.stop_cause``), so the loss is recorded as the owner's restart: the host's
-    reason, not the card's. A loss the owner did not cause is charged, even during a drain.
+    generation is not a loss. A gateway Stop is proof only when the owner enforced it (or
+    latched it before bootstrap on a cancelled spawn). EOF or an invalid frame can still be
+    a real crash, even with a Stop pending.
     Tracked, so retirement joins the write.
     """
-    if (not getattr(policy, 'kanban_json', None) or reason == 'stale_generation' or (not owner_stop and (
-            isinstance(exc, asyncio.CancelledError) or reason == 'managed_worker_stopped'))):
+    stopped = isinstance(exc, _ManagedWorkerStopped) or (scope is None and isinstance(exc, asyncio.CancelledError))
+    proven_stop = owner_stop and stopped
+    if (not getattr(policy, 'kanban_json', None) or reason == 'stale_generation'
+            or ((stopped or isinstance(exc, asyncio.CancelledError)) and not proven_stop)):
         return None
     from gateway.session_kanban import record_worker_loss
     from gateway.session_runtime_workers import track_mutation
-    return track_mutation(authority, asyncio.to_thread(partial(record_worker_loss, policy, reason, restart=owner_stop,
+    return track_mutation(authority, asyncio.to_thread(partial(record_worker_loss, policy, reason, restart=proven_stop,
+                                                               drain_stop=proven_stop,
                                                                pid=(scope or {}).get('pid'), bound=scope is not None)))
 
 
@@ -615,7 +630,7 @@ async def _settle_lost(authority, row, scope, recording):
         await tracked_write(authority, partial(lose_admission_worker, authority, row, scope))
 
 
-async def _spawn_registered_worker(authority, ref, row):
+async def _spawn_registered_worker(authority, ref, row, policy):
     """Spawn the turn's child and register it for Stops: ``(worker, process)``, or None when the spawn was cancelled (the
     interrupted result is already recorded). The generation stays marked spawning until registration."""
     spawning = _mark_spawning(authority, ref, row)
@@ -629,10 +644,12 @@ async def _spawn_registered_worker(authority, ref, row):
         process = await acquire_process(subprocess.Popen, [sys.executable, '-m', 'agent.managed_worker'],
             cwd=cwd, stdin=subprocess.PIPE, env=env, stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL if log_path is None else subprocess.PIPE, **WORKER_POPEN)
-    except asyncio.CancelledError:
+    except asyncio.CancelledError as exc:
         # acquire_process owns late-child cleanup; no bootstrap or reservation was sent.
         spawning.pop(ref.session_id, None)
-        _interrupted_before_bootstrap(authority, row, _latched_stop_cause(authority, ref.session_id, generation))
+        cause = _latched_stop_cause(authority, ref.session_id, generation)
+        await _note_before_settle(_record_lost_attempt(authority, policy, exc, type(exc).__name__, None, owner_stop=bool(cause)))
+        _interrupted_before_bootstrap(authority, row, cause)
         return None
     except BaseException:
         spawning.pop(ref.session_id, None)
@@ -718,9 +735,9 @@ async def execute_managed(authority, ref, row, policy):
         authority._managed_spawning.pop(ref.session_id, None)
         authority.pending_results[row['admission_id']] = {'result': refused_turn_result(row, refusal), 'usage': {}}
         return refusal
-    if _stopped_before_spawn(authority, ref, row):
+    if await _stopped_before_spawn(authority, ref, row, policy):
         return ''
-    spawned = await _spawn_registered_worker(authority, ref, row)
+    spawned = await _spawn_registered_worker(authority, ref, row, policy)
     if spawned is None:
         return ''
     worker, process = spawned
@@ -736,7 +753,7 @@ async def execute_managed(authority, ref, row, policy):
         hello = await worker.next_frame(HELLO_SECONDS, ack=0)
         if worker.stop.is_set():
             # Stopped before the child could receive controls: hello raced the latch; never bootstrap.
-            raise RuntimeStoreError('managed_worker_stopped')
+            raise _ManagedWorkerStopped()
         # psutil + BEGIN IMMEDIATE: off-loop and retirement-tracked, like admission and claim.
         from gateway.session_runtime_workers import tracked_write
         scope = await tracked_write(authority, partial(reserve_admission_worker, authority,

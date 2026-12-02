@@ -15,6 +15,7 @@ from agent.runtime_session_store import WorkerAnswerTimeout
 from gateway.session_kanban import record_worker_loss
 from hermes_cli import gateway_client, kanban_db as kb, kanban_db_dispatch as kbd, kanban_worker_client
 from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
+from hermes_cli.turn_exit import KANBAN_OWNER_SILENT_EXIT_CODE
 from tests.hermes_cli import test_kanban_managed_worker_loss as managed_loss_tests
 
 board = managed_loss_tests.board
@@ -105,15 +106,13 @@ def test_owner_stall_requires_proof_of_no_admission(board, monkeypatch, admitted
 
     @asynccontextmanager
     async def silent_owner():
-        raise gateway_client.GatewayUnavailableError('Gateway draining', 'draining')
+        # Text alone is not an owner drain verdict.
+        raise gateway_client.GatewayClientError('Gateway draining: update_paused')
         yield
 
     monkeypatch.setattr(gateway_client, 'connect_gateway', silent_owner)
-    try:
-        code = asyncio.run(kanban_worker_client.run(params, db))
-    except gateway_client.GatewayClientError as exc:
-        assert 'owner silent' in str(exc)
-        code = 1
+    code = asyncio.run(kanban_worker_client.run(params, db))
+    assert code == KANBAN_OWNER_SILENT_EXIT_CODE
     # The lost RPC reply doesn't tell the client whether the owner committed the admission.
     _book_exit(board, params, code, infrastructure=not admitted)
 
