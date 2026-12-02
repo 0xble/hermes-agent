@@ -41,6 +41,14 @@ def test_kanban_tools_hidden_without_env_var(monkeypatch, tmp_path):
 # Handler happy paths
 # ---------------------------------------------------------------------------
 
+
+@pytest.fixture(autouse=True)
+def _assignees_are_installed(monkeypatch):
+    """These tests name throwaway assignees in a scratch home with no profiles; kanban_create's
+    runnable-profile check has its own tests."""
+    from tools import kanban_tools
+    monkeypatch.setattr(kanban_tools, "_assignee_spawnable", lambda name: True)
+
 @pytest.fixture
 def worker_env(monkeypatch, tmp_path):
     """Simulate being a worker: HERMES_HOME isolated, HERMES_KANBAN_TASK set
@@ -1498,3 +1506,73 @@ class TestDefaultTaskId:
         assert kt._default_task_id("") == worker_env
         assert kt._default_task_id("   ") == worker_env
         assert kt._default_task_id(None) == worker_env
+
+
+def test_create_refuses_an_assignee_that_is_not_an_installed_profile(monkeypatch, worker_env):
+    """A card for a non-profile assignee would never be spawned and the creating topic would
+    never hear of it, so kanban_create refuses it while the agent can still fix it."""
+    from tools import kanban_tools as kt
+
+    monkeypatch.setattr(kt, "_assignee_spawnable", lambda name: name == "default")
+    monkeypatch.setattr(kt, "_spawnable_profiles", lambda: ["default", "isolated"])
+    refused = json.loads(kt._handle_create({"title": "provision schema", "assignee": "worker"}))
+    assert "error" in refused
+    assert "'worker' is not a profile this home's dispatcher runs" in refused["error"]
+    assert "default, isolated" in refused["error"]
+    accepted = json.loads(kt._handle_create({"title": "provision schema", "assignee": "default"}))
+    assert "error" not in accepted and accepted.get("task_id")
+    # A deliberate pull lane opts in and is created as before.
+    lane = json.loads(kt._handle_create({"title": "external review", "assignee": "codex", "lane": True}))
+    assert "error" not in lane and lane.get("task_id")
+    # Only a real boolean opts in: a truthy string is not consent.
+    sloppy = json.loads(kt._handle_create({"title": "typo", "assignee": "worker", "lane": "yes"}))
+    assert "error" in sloppy
+
+
+@pytest.mark.parametrize(("configured", "expected"), [
+    ("wake", "wake"),            # the topic is woken and decides what the user sees
+    ("notify+wake", "notify+wake"),
+    ("loud", "notify+wake"),     # an unknown value keeps the default
+    (None, "notify+wake"),
+])
+def test_auto_subscription_uses_the_configured_delivery_mode(monkeypatch, worker_env, configured, expected):
+    from tools import kanban_tools as kt
+    kanban_cfg = {} if configured is None else {"auto_subscribe_delivery_mode": configured}
+    monkeypatch.setattr(kt, "load_config", lambda: {"kanban": kanban_cfg})
+    monkeypatch.setenv("HERMES_SESSION_PLATFORM", "telegram")
+    monkeypatch.setenv("HERMES_SESSION_CHAT_ID", "chat-42")
+    monkeypatch.setenv("HERMES_SESSION_THREAD_ID", "thread-7")
+    d = json.loads(kt._handle_create({"title": "quiet card", "assignee": "peer"}))
+    assert d["subscribed"] is True, d
+    [sub] = _sub_index(_list_subs_for_task(d["task_id"]))
+    assert sub["delivery_mode"] == expected
+
+
+@pytest.mark.parametrize(("configured", "expected"), [("wake", "wake"), ("notify+wake", None)])
+def test_tui_auto_subscription_takes_a_configured_wake(monkeypatch, worker_env, configured, expected):
+    """A TUI target defaults to no mode (notify plus turn); a configured wake applies there too
+    (review of #1469)."""
+    from tools import kanban_tools as kt
+    monkeypatch.setattr(kt, "load_config", lambda: {"kanban": {"auto_subscribe_delivery_mode": configured}})
+    for name in ("HERMES_SESSION_PLATFORM", "HERMES_SESSION_CHAT_ID", "HERMES_SESSION_THREAD_ID",
+                 "HERMES_SESSION_USER_ID", "HERMES_SESSION_ID"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HERMES_SESSION_KEY", "tui-session-quiet")
+    d = json.loads(kt._handle_create({"title": "quiet tui card", "assignee": "peer"}))
+    assert d["subscribed"] is True, d
+    [sub] = _sub_index(_list_subs_for_task(d["task_id"]))
+    assert sub["platform"] == "tui"
+    assert (sub["delivery_mode"] if expected else sub["delivery_mode"] in (None, "notify")) == (expected or True)
+
+
+def test_api_server_auto_subscription_keeps_its_wake_under_a_notify_setting(monkeypatch, worker_env):
+    """api_server has no passive delivery: a passive-only "notify" subscription there could never
+    deliver and would be dropped, so it keeps its own wake mode (review of #1469)."""
+    from tools import kanban_tools as kt
+    monkeypatch.setattr(kt, "load_config", lambda: {"kanban": {"auto_subscribe_delivery_mode": "notify"}})
+    monkeypatch.setattr(kt, "_resolve_notify_target", lambda: {
+        "platform": "api_server", "chat_id": "api-1", "thread_id": "", "delivery_mode": "notify+wake"})
+    d = json.loads(kt._handle_create({"title": "api card", "assignee": "peer"}))
+    assert d["subscribed"] is True, d
+    [sub] = _sub_index(_list_subs_for_task(d["task_id"]))
+    assert sub["delivery_mode"] == "notify+wake"  # deliberate break: drop the api_server guard and it is "notify"
