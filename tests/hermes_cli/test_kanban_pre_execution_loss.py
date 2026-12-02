@@ -23,7 +23,7 @@ board = managed_loss_tests.board
 
 def _attempt(board, *, admitted):
     tid = 't_budget'
-    run_id = board.running(tid, owner=admitted, admission=('terminal', 'unknown'))
+    run_id = board.running(tid, owner=admitted, admission=('unknown', None))
     # One more charged attempt would trip the breaker.
     board.conn.execute('UPDATE tasks SET consecutive_failures=? WHERE id=?',
                        (kbd.DEFAULT_FAILURE_LIMIT - 1, tid))
