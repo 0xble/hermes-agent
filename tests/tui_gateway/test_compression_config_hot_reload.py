@@ -279,11 +279,15 @@ def test_removing_compressor_keys_restores_fresh_build_values(monkeypatch):
 def test_boolean_prune_trigger_matches_fresh_build(monkeypatch):
     """Hot reload parses YAML booleans like agent_init: a bool is never a count (`true` is not a 1-token
     trigger); it keeps the default."""
+    from agent.agent_init import _parse_config_int
+    from hermes_cli.config_defaults import DEFAULT_CONFIG
+
+    default = DEFAULT_CONFIG["compression"]["proactive_prune_tokens"]
     session, compressor = _session_with_compressor()
-    for raw, expected in ((True, 0), (False, 0)):
+    for raw in (True, False):
         monkeypatch.setattr(server, "_load_cfg", lambda raw=raw: {"compression": {"proactive_prune_tokens": raw}})
         server._sync_agent_compression_with_config("sid-bool", session)
-        assert compressor.proactive_prune_tokens == expected
+        assert compressor.proactive_prune_tokens == _parse_config_int(raw, default) == default
     monkeypatch.setattr(server, "_load_cfg", lambda: {"compression": {"proactive_prune_min_reclaim_tokens": True}})
     server._sync_agent_compression_with_config("sid-bool", session)
     assert compressor.proactive_prune_min_reclaim_tokens == 4_096

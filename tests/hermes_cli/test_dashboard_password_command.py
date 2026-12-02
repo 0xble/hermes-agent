@@ -40,7 +40,8 @@ def _set_password(env, password=PASSWORD, *extra):
                    stdin=password + "\n")
 
 
-_COMMAND = [sys.executable, "-m", "hermes_cli.main", "dashboard", "password", "--username", USER, "--password-stdin"]
+_PASSWORD_ARGS = ("dashboard", "password", "--username", USER, "--password-stdin")
+_COMMAND = [sys.executable, "-m", "hermes_cli.main", *_PASSWORD_ARGS]
 
 
 def _set_password_bytes(env, stdin: bytes) -> subprocess.CompletedProcess:
@@ -74,7 +75,20 @@ def _signed_in(client: httpx.Client) -> bool:
 
 def test_the_password_is_stored_as_a_hash_with_a_signing_secret_and_never_shown(tmp_path):
     home, env = _home(tmp_path)
-    result = _set_password(env)
+    # This is an unmanaged private home, not a shared volume. Hosted tests
+    # run in a container, where the default deliberately preserves mount modes.
+    private_home_cli = (
+        "import runpy, hermes_constants; "
+        "hermes_constants._detect_container = lambda: False; "
+        "runpy.run_module('hermes_cli.main', run_name='__main__', alter_sys=True)"
+    )
+    for name in ("HERMES_MANAGED", "HERMES_CONTAINER", "HERMES_SKIP_CHMOD"):
+        env.pop(name, None)
+    result = subprocess.run(
+        [sys.executable, "-c", private_home_cli, *_PASSWORD_ARGS], cwd=REPO_ROOT, env=env,
+        input=PASSWORD + "\n", stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        text=True, timeout=120, check=False,
+    )
     assert result.returncode == 0, result.stdout
     section = _basic_auth(home)
     # The keys the interactive prompt stores (test_dashboard_auth_prompt.py); the emptied plaintext is not written.
