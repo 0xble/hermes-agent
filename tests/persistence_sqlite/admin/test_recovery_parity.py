@@ -45,6 +45,23 @@ def _source_state(source: Path) -> tuple:
     return tuple((p.name, _sha256(p), p.stat().st_mtime_ns) for p in sorted(source.parent.glob(source.name + "*")))
 
 
+def _assert_same_database(admin_out: Path, legacy_out: Path) -> None:
+    admin = _database(admin_out)
+    legacy = _database(legacy_out)
+    # Session insert triggers regenerate projection journal nonces per output. Compare the
+    # actual sequence and row IDs, and verify that neither output reuses the other's tokens.
+    nonce_sets = []
+    for database in (admin, legacy):
+        changes = database["rows"]["session_projection_changes"]
+        nonces = {nonce for _, _, nonce in changes}
+        assert len(nonces) == len(changes)
+        assert all(isinstance(nonce, bytes) and len(nonce) == 32 for nonce in nonces)
+        nonce_sets.append(nonces)
+        database["rows"]["session_projection_changes"] = [(seq, rowid) for seq, rowid, _ in changes]
+    assert nonce_sets[0].isdisjoint(nonce_sets[1])
+    assert admin == legacy
+
+
 def _assert_same_recovery(tmp_path: Path, source: Path, **kwargs) -> dict:
     """Recover ``source`` through both paths; return the admin report after asserting it matches."""
     before = _source_state(source)
@@ -53,7 +70,7 @@ def _assert_same_recovery(tmp_path: Path, source: Path, **kwargs) -> dict:
     legacy = recover_session_database(source, legacy_out, **kwargs)
     admin = SQLiteStoreAdmin.recover_transcripts(source, admin_out, **kwargs)
     assert _normalized(admin, admin_out) == _normalized(legacy, legacy_out)
-    assert _database(admin_out) == _database(legacy_out)
+    _assert_same_database(admin_out, legacy_out)
     assert _source_state(source) == before
     return admin
 
