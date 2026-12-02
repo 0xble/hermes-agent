@@ -1084,5 +1084,3 @@ def test_assess_workspace_membership_single_source_of_truth(tmp_path):
     assert any("[tool.uv.sources]" in r for r in multi_res.reasons)
     assert any("langfuse==4.15.2" in r for r in multi_res.reasons)
     assert needs_workspace_member(multi_decl, project_root=REPO_ROOT) is multi_res.needs_member
-
-

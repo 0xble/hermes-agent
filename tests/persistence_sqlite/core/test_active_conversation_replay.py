@@ -139,11 +139,11 @@ def test_replay_preserves_complete_projection_and_display_scope(db, read_only):
             original_rows = conn.execute(original_sql).fetchall()
         assert [tuple(r) for r in current_rows] == [tuple(r) for r in original_rows]
         assert [m["_row_id"] for m in active] == [r["id"] for r in original_rows]
-        assert active == _rows_to_conversation(reader, 
+        assert active == _rows_to_conversation(reader,
             original_rows, session_id="tip", include_ancestors=False,
             repair_alternation=False, include_row_ids=True)
         # The same boundary without physical ids includes CAS snapshots and alternation repair.
-        assert get_messages_as_conversation(reader, "tip", repair_alternation=True) == _rows_to_conversation(reader, 
+        assert get_messages_as_conversation(reader, "tip", repair_alternation=True) == _rows_to_conversation(reader,
             original_rows, session_id="tip", include_ancestors=False, repair_alternation=True)
         lineage = get_messages_as_conversation(reader, "tip", include_ancestors=True, include_row_ids=True)
         assert len(lineage) == 8
@@ -155,9 +155,9 @@ def test_replay_preserves_complete_projection_and_display_scope(db, read_only):
         assert any(m["content"] == "rewound" for m in audit)
         assert all(m["content"] != "rewound" for m in active + display)
         model_resume, display_resume = get_resume_conversations(reader, "tip")
-        assert model_resume == get_messages_as_conversation(reader, 
+        assert model_resume == get_messages_as_conversation(reader,
             "tip", repair_alternation=True, include_row_ids=True)
-        assert display_resume == get_messages_as_conversation(reader, 
+        assert display_resume == get_messages_as_conversation(reader,
             "tip", include_ancestors=True, include_compacted=True, include_row_ids=True)
 
         # A second real writer appends after a compressor's snapshot watermark.

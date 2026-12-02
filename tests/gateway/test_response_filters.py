@@ -296,4 +296,3 @@ def test_damaged_silent_marker_corpus_never_reaches_the_chat_while_real_text_doe
     leaked = [r for r in _DAMAGED_SILENT_REPLIES if not is_autonomous_silence_response(r)]
     swallowed = [r for r in _MUST_DELIVER_REPLIES if is_autonomous_silence_response(r)]
     assert (leaked, swallowed) == ([], [])
-

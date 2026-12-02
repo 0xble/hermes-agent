@@ -79,7 +79,7 @@ def test_cross_session_approval_is_authoritative_and_keeps_reply_quote(hermes_ho
     sender_db.sessions.set_title(sender, "Approval chat")
     mgr = GoalManager(target)
     _state = mgr.set("send one clearly marked test message only after Brian approves")
-    append_message(sender_db, 
+    append_message(sender_db,
         sender, "user", '[Replying to: "Allow one clearly marked test message for the acknowledgement proof"]\n\nYes'
     )
     _deliver(target_db, sender, target)
@@ -453,7 +453,7 @@ def test_relay_paging_reaches_older_valid_delivery(hermes_home):
     _deliver(target_db, sender, target, receipt="old-valid-relay")
 
     for i in range(505):
-        append_message(target_db, 
+        append_message(target_db,
             target, "user", f"[relay from=hermes:default/noise-{i} receipt=noise-{i}]"
         )
 

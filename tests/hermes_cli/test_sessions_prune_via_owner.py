@@ -177,4 +177,3 @@ async def test_owner_prune_is_local_operator_only(owned_store, grant):
         await connection.close()
     assert refused['error']['message'] == 'permission_denied', refused
     assert session_row(owned_store.handle, 'old-cli') is not None
-

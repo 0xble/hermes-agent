@@ -250,7 +250,7 @@ async def test_goal_continuation_rebinds_to_compression_child_after_rotation(sta
     GoalManager("target").set("same objective")
     event = await _post_turn_event(runner)
     state.sessions.end("target", "compression")
-    ensure_session(state, 
+    ensure_session(state,
         "compression-child", "telegram", parent_session_id="target", profile_name="default",
         chat_id="target", chat_type="private", session_key="agent:main:telegram:dm:target",
     )
@@ -291,7 +291,7 @@ async def test_loop_wake_rebinds_to_compression_child_after_rotation(state):
     event_metadata = loop_wake_metadata("target", manager.state)
 
     state.sessions.end("target", "compression")
-    ensure_session(state, 
+    ensure_session(state,
         "compression-child", "telegram", parent_session_id="target", profile_name="default",
         chat_id="target", chat_type="private", session_key="agent:main:telegram:dm:target",
     )

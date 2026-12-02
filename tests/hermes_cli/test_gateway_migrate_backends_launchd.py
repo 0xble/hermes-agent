@@ -560,4 +560,3 @@ def test_manual_rollback_steps_before_stop_old_backend_emit_no_launchctl_step(ho
 
     steps = engine.status_payload(host)["manual_steps"]
     assert not any("launchctl" in s or ".disabled" in s for s in steps)
-

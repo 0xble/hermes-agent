@@ -507,7 +507,7 @@ def test_cross_session_goal_change_can_apply_to_a_local_target(state):
     from hermes_cli.goals import GoalManager, load_goal
     from hermes_cli.session_controls import apply_control, request_control
 
-    ensure_session(state, 
+    ensure_session(state,
         "cli-target", "cli", profile_name="default", chat_id=None,
         session_key="agent:main:cli:cli-target",
     )

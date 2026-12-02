@@ -150,7 +150,7 @@ def test_session_state_multiplex_delivery_reads_process_home_ledger(monkeypatch,
     profile_store, profile_db = _open(secondary_home)
     process_store, process_db = _open(root)
     try:
-        _create_session(profile_db, 
+        _create_session(profile_db,
             "secondary-id", "telegram", profile_name="secondary", session_key="agent:secondary:1"
         )
         _seed_delivery(

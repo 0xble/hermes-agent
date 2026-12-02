@@ -36,7 +36,7 @@ def test_archived_append_preserves_identity_and_live_history(db):
     replay_before = get_messages_as_conversation(db, "s")
     resume_before = get_resume_conversations(db, "s")[0]
     uid = "a" * 32
-    row_id = append_message(db, 
+    row_id = append_message(db,
         "s", "user", "rejected needle", archived=True, message_uid=uid,
         timestamp=1700000000.5, platform_message_id="platform-123",
         display_kind="text", display_metadata={"source": "test"},

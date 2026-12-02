@@ -14,7 +14,7 @@ from tests.gateway.fixtures.storage_handles import close_storage_handles, storag
 @pytest.mark.asyncio
 async def test_exact_retry_repairs_runtime_after_post_commit_failure_without_second_event(tmp_path):
     with open_persistence(profile_scope(home=tmp_path)) as db:
-        
+
         seed_session(db, 's', 'test')
         seed_messages(db, 's', {'role': 'user', 'content': 'keep'}, {'role': 'assistant', 'content': 'drop'},
                       {'role': 'user', 'content': 'drop too'})
@@ -65,7 +65,7 @@ async def test_rewind_replay_never_evicts_a_later_admissions_running_agent(tmp_p
             Agent.interrupts += 1
 
     with open_persistence(profile_scope(home=tmp_path)) as db:
-        
+
         seed_session(db, 's', 'test')
         seed_messages(db, 's', {'role': 'user', 'content': 'keep'}, {'role': 'assistant', 'content': 'drop'},
                       {'role': 'user', 'content': 'drop too'})

@@ -92,7 +92,7 @@ def _record_terminal_turn(
     """Persist the same assistant tool-call + tool-result rows the runtime writes."""
     call_id = f"real-call-{index}"
     timestamp = time.time()
-    append_message(db, 
+    append_message(db,
         sid,
         "assistant",
         "",
@@ -106,7 +106,7 @@ def _record_terminal_turn(
             }
         ],
     )
-    append_message(db, 
+    append_message(db,
         sid,
         "tool",
         json.dumps({"output": output, "exit_code": 0}),
@@ -122,7 +122,7 @@ def _record_tool_result(
     """Persist one real assistant tool-call/result pair for a non-terminal tool."""
     call_id = f"real-{tool_name}-{index}-{uuid.uuid4().hex}"
     timestamp = time.time()
-    append_message(db, 
+    append_message(db,
         sid,
         "assistant",
         "",
@@ -133,7 +133,7 @@ def _record_tool_result(
             "function": {"name": tool_name, "arguments": json.dumps(arguments)},
         }],
     )
-    append_message(db, 
+    append_message(db,
         sid,
         "tool",
         output,
@@ -331,12 +331,12 @@ def test_real_actionable_evidence_and_user_turn_reset_shared_wait_streak(hermes_
 
     call_id = "real-actionable-call"
     stamp = time.time()
-    append_message(db, 
+    append_message(db,
         sid, "assistant", "", timestamp=stamp,
         tool_calls=[{"id": call_id, "type": "function", "function": {
             "name": "apply_patch", "arguments": json.dumps({"patch": "*** Begin patch"})}}],
     )
-    append_message(db, 
+    append_message(db,
         sid, "tool", "patch applied", tool_name="apply_patch", tool_call_id=call_id,
         timestamp=stamp + 0.001,
     )
