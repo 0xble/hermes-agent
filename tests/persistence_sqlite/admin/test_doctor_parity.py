@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from gateway import lifecycle_ledger
 from gateway.lifecycle_ledger import _state_db_journal_mode, check_state_db_integrity
 from persistence.sqlite._state.dbfile import collect_state_db_stats, count_db_holders, iter_deleted_sqlite_sidecar_holders
 from persistence.sqlite._state.holders import foreign_state_db_holders, held_store_refusal
@@ -195,10 +196,13 @@ def test_opens_cleanly_and_structural_damage(store_pair, damage):
         damage(legacy)
         damage(admin)
     expected = _db_opens_cleanly(legacy)
-    assert _admin(admin).opens_cleanly() == expected
-    assert (expected is None) is (damage is None)
+    actual = _admin(admin).opens_cleanly()
+    assert (actual is None) is (expected is None) is (damage is None)
     structural = state_db_has_structural_damage(legacy)
     assert _admin(admin).has_structural_damage() is structural
+    # SQLite can describe the same torn tree either with page details or as a
+    # malformed image. Compare the reason on the same file for structural damage.
+    assert actual == (_db_opens_cleanly(admin) if structural else expected)
     assert structural is (damage is _tear_sessions_btree)
     if not structural:
         assert _dump(admin) == _dump(legacy)
@@ -351,7 +355,6 @@ def test_integrity_check_claims_and_renews_the_startup_lease_as_the_legacy_check
         hermes_startup_watchdog, "report_startup_progress",
         lambda seconds, *, phase: calls.append((seconds, phase)),
     )
-    import gateway.lifecycle_ledger as lifecycle_ledger
     for module in (_doctor, lifecycle_ledger):
         monkeypatch.setattr(module, "_INTEGRITY_CHECK_LEASE_RENEW_S", 0.0)
         monkeypatch.setattr(module, "_INTEGRITY_CHECK_PROGRESS_OPS", 1_000)

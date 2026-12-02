@@ -166,12 +166,12 @@ def test_the_launch_homes_migration_reads_its_own_secrets_on_a_multiplexing_star
     the launch profile's own ``.env`` through its scope, not raise ``UnscopedSecretError``."""
     root = tmp_path / ".hermes"
     root.mkdir()
-    (root / ".env").write_text("YUANBAO_APP_ID=launch-app\n")
-    monkeypatch.setenv("HOME", str(tmp_path))
+    (root / ".env").write_text("YUANBAO_APP_ID=launch-app\n", encoding="utf-8")
     monkeypatch.setenv("HERMES_HOME", str(root))
     monkeypatch.delenv("YUANBAO_APP_ID", raising=False)
     import hermes_constants
-    monkeypatch.setattr(hermes_constants, "_default_hermes_root_memo", None)
+    # The runner's native home can be suffixed or redirected independently of HOME.
+    monkeypatch.setattr(hermes_constants, "_get_platform_default_hermes_home", lambda: root)
     from agent.secret_scope import get_secret, is_multiplex_active, set_multiplex_active
     read = []
 
@@ -180,6 +180,7 @@ def test_the_launch_homes_migration_reads_its_own_secrets_on_a_multiplexing_star
         return []
 
     monkeypatch.setattr("hermes_cli.left_core_migration.recover_at_startup", recover_at_startup)
+    monkeypatch.setattr("hermes_cli.catalog_platforms.recover_in", lambda *_args, **_kwargs: [])
     from gateway.run_startup import recover_left_core_at_gateway_start
     previous = is_multiplex_active()
     set_multiplex_active(True)
