@@ -412,6 +412,29 @@ async def test_housekeeping_reconciles_confirmed_deleted_topic_without_sending(r
     assert lookup.await_args.args[-3:] == ("@HermesBot", "--id", "42")
 
 
+@pytest.mark.asyncio
+async def test_resume_all_runs_lagging_delete_readbacks_concurrently(runtime, monkeypatch):
+    """Housekeeping advances independent retirements together, not one readback backoff at a time."""
+    sources = [SessionSource(platform=Platform.TELEGRAM, chat_id="100", thread_id=str(thread_id),
+                             chat_type="dm", user_id="100") for thread_id in (42, 43)]
+    runtime._session_key_for_source = lambda source: f"topic-key-{source.thread_id}"
+    await retire.request(runtime, sources[0])
+    await retire.request(runtime, sources[1])
+    sleep_calls = []
+    both_backoffs_started = asyncio.Event()
+
+    async def fake_advance(_runner, source):
+        sleep_calls.append(source.thread_id)
+        if len(sleep_calls) == 2:
+            both_backoffs_started.set()
+        await both_backoffs_started.wait()
+
+    monkeypatch.setattr(retire, "advance", fake_advance)
+    await asyncio.wait_for(retire.resume_all(runtime), timeout=1)
+
+    assert sorted(sleep_calls) == ["42", "43"]
+
+
 async def _saved_unresolved_retirement(runtime):
     await retire.request(runtime, runtime.source)
     state = await retire.load(runtime, runtime.source)
