@@ -619,6 +619,7 @@ def test_schedule_goal_mode_refused_without_future_deadline(monkeypatch, tmp_pat
     tid = _make_goal_mode_worker_env(monkeypatch, tmp_path)
     for args in (
         {"reason": "waiting for CI"},
+        {"reason": "SCHEDULED_UNTIL=2099-01-01T00:00:00Z"},
         {"until": "2000-01-01T00:00:00Z"},
     ):
         d = json.loads(kt._handle_schedule(args))

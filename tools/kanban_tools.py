@@ -897,7 +897,9 @@ def _handle_schedule(args: dict, **kw) -> str:
         task = kb.get_task(conn, tid)
         if task and task.goal_mode:
             try:
-                deadline = resolve_deadline(reason, until)
+                # Goal-mode timed waits require the explicit argument. Do not
+                # let the legacy reason marker bypass the goal-loop gate.
+                deadline = resolve_deadline(None, until)
             except ValueError as e:
                 raise _Reject(str(e)) from e
             _check(deadline is not None and deadline > int(time.time()),
