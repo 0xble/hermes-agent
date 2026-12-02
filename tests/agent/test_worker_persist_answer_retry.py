@@ -185,7 +185,36 @@ def test_no_resend_starts_past_the_budget(tmp_path, clock):
         db.close()
 
 
-@pytest.mark.parametrize('refusal', ['invalid_params', 'privacy_denied'])
+def test_a_resend_that_joined_a_failed_write_resends_again(tmp_path, clock):
+    """The owner's write behind the first send ran out of writer-lock patience while a resend was
+    joined to it, so that resend is answered storage_unavailable. The write has ended and nothing
+    is wrong with the entry: the next resend starts a fresh write, which lands."""
+    db, owner, store = _setup(tmp_path, clock, ['lost', WorkerPersistenceError('storage_unavailable')])
+    try:
+        assert store.append_messages_batch('s', [{'role': 'user', 'content': 'slow then failed'}]) == 1
+        assert len(owner.sends) == 3 and all(send == owner.sends[0] for send in owner.sends)
+        assert clock.waits == list(rss.PERSIST_ANSWER_RETRY_DELAYS[:2])
+        assert store.failure is None and store.journal['pending'] == []
+        assert _contents(db) == ['slow then failed'] and _receipts(db) == 1
+    finally:
+        store.close()
+        db.close()
+
+
+def test_storage_unavailable_answers_still_end_inside_the_budget(tmp_path, clock):
+    faults = ['lost'] + [WorkerPersistenceError('storage_unavailable')] * 200
+    db, owner, store = _setup(tmp_path, clock, faults)
+    try:
+        with pytest.raises(WorkerAnswerTimeout) as failed:
+            store.append_messages_batch('s', [{'role': 'user', 'content': 'never lands'}])
+        assert clock.now <= rss.PERSIST_ANSWER_RETRY_SECONDS + 1e-9  # no resend starts past the budget
+        _assert_ended_as_link_loss(store, owner, failed.value)
+    finally:
+        store._outbox_owner.close()
+        db.close()
+
+
+@pytest.mark.parametrize('refusal', ['invalid_params', 'privacy_denied', 'stale_generation'])
 def test_an_answered_refusal_ends_the_resends_and_keeps_the_entry(tmp_path, clock, refusal):
     db, owner, store = _setup(tmp_path, clock, ['lost', WorkerPersistenceError(refusal)])
     try:

@@ -133,23 +133,34 @@ async def _single_flight(authority, params, persist):
     entry, while the first write still runs (or waits for the writer lock) on the executor. The
     resend awaits that same write instead of queueing another, so a slow state.db holds one
     executor thread per entry, not one per resend, and every request gets the write's answer. The
-    write is shielded: a requester that disconnects does not cancel it for the others. Requests
-    that differ in any field (another sequence, payload, epoch or claim) never share a write; the
-    owner's stored receipt still decides a resend that arrives after the write finished.
+    write is shielded: a requester that disconnects does not cancel it for the others.
+
+    The key is the entry's identity: owner epoch, execution, generation, sequence and operation.
+    A request with that key but another payload (or session) never shares the write; the payload
+    is compared only when a write is already in flight, never serialized or hashed on this loop.
+    The owner's stored receipt still decides a resend that arrives after the write finished.
     """
-    import hashlib
-    import json
-    key = hashlib.sha256(json.dumps(params, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
-    flights = authority.__dict__.setdefault('worker_persist_flights', {})
-    flight = flights.get(key)
-    if flight is None:
-        flight = flights[key] = asyncio.ensure_future(persist())
+    key = tuple(params[name] for name in ('epoch', 'execution_id', 'generation', 'sequence', 'operation'))
+    try:
+        hash(key)
+    except TypeError:  # a malformed request: the owner refuses it on its own write
+        return await persist()
+    flights = authority.worker_persist_flights
+    entry = (params['session_id'], params['payload'])
+    held = flights.get(key)
+    if held is not None and held[1] != entry:
+        return await persist()
+    if held is None:
+        flight = asyncio.ensure_future(persist())
+        flights[key] = (flight, entry)
 
         def landed(done):
-            if flights.get(key) is done:
+            if flights.get(key, (None,))[0] is done:
                 del flights[key]
             if not done.cancelled():
                 done.exception()  # mark it retrieved; every requester still receives it
 
         flight.add_done_callback(landed)
+    else:
+        flight = held[0]
     return await asyncio.shield(flight)

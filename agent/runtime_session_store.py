@@ -29,6 +29,11 @@ OWNER_RESTART_TIMEOUT = 90.0
 # digest) receipt resolves a resend to the original commit.
 PERSIST_ANSWER_RETRY_SECONDS = 120.0
 PERSIST_ANSWER_RETRY_DELAYS = (1.0, 2.0, 4.0, 8.0, 15.0)
+# Owner answers that mean its write failed for now (the writer lock's patience ran out), not that
+# the entry is wrong: a resend that joined that write and got this answer resends again.
+TRANSIENT_PERSIST_ANSWERS = frozenset({'storage_unavailable'})
+# How long the turn lease's ownership read waits behind another write before it reports contention.
+LEASE_READ_PATIENCE_S = 20.0
 
 _worker_process = False
 
@@ -569,6 +574,13 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
             except WorkerPersistenceError as exc:
                 if str(exc) == 'stale_epoch':
                     raise timeout  # the replaced owner settles this execution; never re-adopt here
+                if str(exc) in TRANSIENT_PERSIST_ANSWERS:
+                    # The write this resend joined failed for now and has ended; the next resend
+                    # starts a fresh one. If none can, the entry still never got its answer.
+                    logger.warning('worker_persist_answer_retry_transient execution_id=%s sequence=%s '
+                                   'operation=%s attempt=%s: %s', self.scope.get('execution_id'),
+                                   entry['sequence'], entry['operation'], attempt, exc)
+                    continue
                 raise
             logger.info('worker_persist_answer_recovered execution_id=%s sequence=%s operation=%s attempts=%s',
                         self.scope.get('execution_id'), entry['sequence'], entry['operation'], attempt)
@@ -653,7 +665,9 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
         if not session_id or not holder:
             return None
         self._session(session_id)
-        return self._apply('turn.expires', {'holder': holder})['value']
+        # Its callers read a busy answer as "not taken" or the admission floor, so the ownership read
+        # never waits out another write's resends.
+        return self._apply('turn.expires', {'holder': holder}, patience_s=LEASE_READ_PATIENCE_S)['value']
 
     def release_session_turn_lease(self, session_id, holder):
         # DurableTurnLease retains its admission target across physical rotation.
