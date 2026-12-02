@@ -480,6 +480,7 @@ def test_the_ctx_session_accessors_answer_what_the_functions_answer(tmp_path, mo
     """Observe hook context and real tool-dispatch kwargs without calling an LLM."""
     from agent import background_review, curator
     from agent.delegation_context import DELEGATED_CHILD_ENV_MARKER, delegated_child_context
+    from agent.proxy_request_class import turn_request_class
     from agent.side_question import answer_side_question
     from hermes_cli import plugin_session
     from hermes_cli.plugins import PluginManager
@@ -505,6 +506,8 @@ def test_the_ctx_session_accessors_answer_what_the_functions_answer(tmp_path, mo
         try:
             assert facts() == ['gui', True, True, origin]
             assert manager.invoke_hook('post_llm_call') == [['gui', True, True, origin]]
+            if message == 'curate':
+                assert turn_request_class(agent) == 'background'
             # The real /btw entry point denies dispatch even though the fork carries a label.
             if message.endswith('Side question: probe?'):
                 before = len(dispatched)

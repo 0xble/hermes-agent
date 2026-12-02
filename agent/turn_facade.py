@@ -38,6 +38,8 @@ def bind_detached_fork_origin(origin: str) -> Iterator[None]:
 class TurnFacadeMixin:
     """run_conversation()/chat() (see module docstring)."""
 
+    _detached_fork_origin: str = ""
+
     from agent.incognito_agent import private_turn
 
     @private_turn
@@ -168,9 +170,9 @@ class TurnFacadeMixin:
                 persistence=agent_interface(self),
             )
 
-            # Use the builder's turn label, not skill/memory write provenance. An ordinary turn
-            # masks any inherited fork context, while a fork worker already owns its binding.
-            with (bind_detached_fork_origin(getattr(self, "_turn_origin", None) or ""),
+            # The curator shares the scheduler's background-review tag, but it isn't a fork
+            # of the calling session. Only the detached-fork builder sets the plugin identity.
+            with (bind_detached_fork_origin(self._detached_fork_origin),
                   bind_subagent_parent(self), scoped_runtime_main({}), track_in_interrupt_scope(self)):
                 try:
                     if lease is not None:
