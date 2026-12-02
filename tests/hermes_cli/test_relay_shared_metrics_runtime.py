@@ -1615,6 +1615,7 @@ def test_subagent_agent_boundary_closes_its_own_scope(
     child_agent = SimpleNamespace(
         session_id="child",
         platform="subagent",
+        _detached_fork_origin="",
         _parent_session_id="parent",
         _session_db=None,
         _conversation_root_id=lambda: "parent",
