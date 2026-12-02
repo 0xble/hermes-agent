@@ -398,13 +398,20 @@ def tool_args_log_summary(tool_name: str, args: Any, max_chars: int = _LOG_ARG_V
         value = args.get(key)
         if value in (None, "", [], {}):
             continue
-        try:
-            text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, default=str)
-            text = _oneline(redact_sensitive_text(sanitize_command_for_display(text) if key == "command" else text, force=True))
-        except Exception:
-            continue
+        text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, default=str)
+        text = _oneline(redact_sensitive_text(sanitize_command_for_display(text) if key == "command" else text, force=True))
         parts.append(f"{key}={_tail_trunc(text, max_chars)!r}")
     return " ".join(parts)
+
+
+def tool_args_log_suffix(tool_name: str, args: Any) -> str:
+    """`` [key='value' ...]`` identifying the call in agent.log, or ``""``."""
+    try:
+        summary = tool_args_log_summary(tool_name, args)
+    except Exception:  # logging must never fail a tool call
+        logger.debug("tool_args_log_summary failed for %s", tool_name, exc_info=True)
+        return ""
+    return f" [{summary}]" if summary else ""
 
 
 def _delegate_task_goals(tasks: Any, *, per_goal_len: int) -> list[str]:

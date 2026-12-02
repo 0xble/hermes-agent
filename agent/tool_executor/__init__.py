@@ -25,10 +25,10 @@ from agent.display import (
     build_tool_preview as _build_tool_preview,
     build_tool_label as _build_tool_label,
     get_cute_tool_message as _get_cute_tool_message_impl,
-    get_tool_emoji as _get_tool_emoji,
+    get_tool_emoji as _get_tool_emoji,  # noqa: F401
     tool_row_emoji as _tool_row_emoji,
     redact_tool_args_for_display as _redact_tool_args_for_display,
-    tool_args_log_summary,
+    tool_args_log_suffix as _log_args_suffix,
     _detect_tool_failure,
 )
 from agent.compression_marker import _COMPRESSION_MARKER_PREFIX
@@ -1024,15 +1024,6 @@ def _safe_callback(callback, label: str, *args, **kwargs) -> None:
         logging.debug("%s callback error: %s", label, callback_error)
 
 
-def _log_args_suffix(name: str, args: Any) -> str:
-    """`` [key='value' ...]`` identifying the call in agent.log (redacted, allowlisted, never raises)."""
-    try:
-        summary = tool_args_log_summary(name, args)
-    except Exception:
-        return ""
-    return f" [{summary}]" if summary else ""
-
-
 def _begin_tool_execution(agent, ref: _ToolCallRef, display_index: int | None) -> None:
     """Run user-visible and checkpoint preflight on final tool arguments."""
     function_name, function_args, effective_task_id, tool_call_id = ref.name, ref.args, ref.task_id, ref.call_id
@@ -1424,10 +1415,7 @@ class _ConcurrentBatch:
             logger.info("tool %s failed (%.2fs)%s: %s", ref.name, duration, _log_args_suffix(ref.name, ref.args), str(result)[:200])
         else:
             result_chars = len(result) if isinstance(result, str) else len(str(result))
-            logger.info(
-                "tool %s completed (%.2fs, %d chars)%s", ref.name, duration, result_chars,
-                _log_args_suffix(ref.name, ref.args),
-            )
+            logger.info("tool %s completed (%.2fs, %d chars)%s", ref.name, duration, result_chars, _log_args_suffix(ref.name, ref.args))
         return _ToolOutcome(ref, result, duration, is_error, blocked, data_use, result_env)
 
     def run_worker(self, index: int, start_order: int) -> None:
