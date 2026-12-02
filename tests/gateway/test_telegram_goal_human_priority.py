@@ -133,4 +133,85 @@ async def test_continuation_enqueues_after_waiting_human_on_same_authority(topic
     event = restore_native(pending[1]['payload'], runner)
     assert is_goal_continuation_event(event)
     assert event.reply_expected is False
+    assert event.metadata['gateway_session_strict'] is True
+    assert event.metadata['gateway_session_id'] == entry.session_id
     assert key not in adapter._pending_messages
+
+
+@pytest.mark.asyncio
+async def test_typed_message_passes_queued_goal_burst_after_preempting_first(topic, monkeypatch, caplog):
+    from hermes_cli.goals import GoalManager
+
+    runner, adapter, _, source, key, rows = topic
+    opener_running, release_opener, goal_running, cut = (asyncio.Event() for _ in range(4))
+    starts, interrupts = [], []
+
+    class Machine:
+        def interrupt(self, *args, **kwargs):
+            interrupts.append(kwargs.get('tool_reason'))
+            cut.set()
+
+        def get_activity_summary(self):
+            return {}
+
+    async def send(text, message_id):
+        await adapter.handle_message(MessageEvent(text=text, source=source, message_id=message_id,
+                                                  reply_expected=True))
+        await async_wait_until(lambda: any(row['request_id'] == message_id for row in rows()),
+                               timeout=5, what=f'{message_id} committed')
+
+    async def run_agent(*args, **kwargs):
+        turn = runner._session_state(key).turn
+        event = turn.event
+        is_goal = is_goal_continuation_event(event)
+        starts.append('goal' if is_goal else event.message_id)
+        if event.message_id == 'opener':
+            opener_running.set()
+            await release_opener.wait()
+        if is_goal and not goal_running.is_set():
+            turn.agent = Machine()
+            goal_running.set()
+            await cut.wait()
+            return {'final_response': '', 'messages': [], 'interrupted': True,
+                    'interrupt_source': 'gateway_user_turn_preemption', 'api_calls': 1}
+        return {'final_response': 'Reply', 'messages': [], 'api_calls': 0}
+
+    monkeypatch.setattr(runner, '_run_agent', run_agent)
+    monkeypatch.setattr('gateway.wake.automatic_route_available', AsyncMock(return_value=True))
+    await send('Start', 'opener')
+    await asyncio.wait_for(opener_running.wait(), 5)
+    entry = await runner.async_session_store.lookup_by_session_key(key)
+    await runner._warm_goals_session_db('goal burst fixture')
+    GoalManager(entry.session_id).set('finish the disposable goal')
+    monkeypatch.setattr(GoalManager, 'evaluate_after_turn', lambda *a, **k: {
+        'should_continue': True, 'continuation_prompt': 'Continue the goal',
+    })
+    await send('Waiting first', 'first')
+    await send('Waiting second', 'second')
+    assert all(row['status'] == 'queued' for row in rows() if row['request_id'] in {'first', 'second'})
+    # Produce the same burst of durable continuations as the post-reply hook, while
+    # the opener owns the route. Stop the fixture judge from generating another burst.
+    for _ in range(3):
+        await runner._post_turn_goal_continuation(session_entry=entry, source=source,
+                                                  final_response='Partway')
+    monkeypatch.setattr(GoalManager, 'evaluate_after_turn', lambda *a, **k: {'should_continue': False})
+    release_opener.set()
+    await asyncio.wait_for(goal_running.wait(), 5)
+    assert starts == ['opener', 'first', 'second', 'goal']
+    assert sum(row['status'] == 'queued' for row in rows()) == 2
+
+    with caplog.at_level('INFO', logger='gateway.reply_latency'):
+        await send('Answer me next', 'new')
+        await asyncio.wait_for(cut.wait(), 5)
+        await async_wait_until(lambda: len(starts) == 7, timeout=5, what='remaining turns start')
+    assert starts == ['opener', 'first', 'second', 'goal', 'new', 'goal', 'goal']
+    assert interrupts == ['gateway user turn preemption']
+    await async_wait_until(lambda: all(row['status'] == 'terminal' for row in rows()),
+                           timeout=5, what='all admissions settled')
+    assert [row['outcome'] for row in rows() if row['request_id'] == 'new'] == ['completed']
+    receipts = [loads(record.getMessage().split(' ', 1)[1]) for record in caplog.records
+                if record.name == 'gateway.reply_latency' and record.getMessage().startswith('gateway_reply_latency ')]
+    received = next(r['timestamp'] for r in receipts if r['event'] == 'received' and r['message_id'] == 'new')
+    started = [r['timestamp'] for r in receipts if r['event'] == 'agent_start' and r['message_id'] == 'new']
+    assert len(started) == 1
+    assert 0 <= started[0] - received < 30
