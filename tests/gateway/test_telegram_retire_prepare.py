@@ -32,14 +32,15 @@ def runtime(tmp_path):
 @pytest.mark.asyncio
 async def test_preparation_is_silent_pinned_deduplicated_and_readmitted_after_restart(runtime):
     r = runtime
-    items = [{"id": "loop", "kind": "loop", "title": "Watch Service"}]
+    items = [{"id": "cron:watch", "kind": "cron", "title": "Watch Service"}]
     assert not await queue_preparation(r.runner, r.source, r.state, items)
     event = r.adapter.handle_message.await_args.args[0]
     assert event.internal and event.reply_expected is False
     assert event.source.message_id is None
     assert event.metadata == {"gateway_session_id": "old", "gateway_session_key": "old-key",
                               "gateway_session_strict": True, "retirement_generation": "gen"}
-    assert "loop" in event.text
+    assert "cron:watch" in event.text
+    assert "Do not give them owners" in event.text
     assert not await queue_preparation(r.runner, r.source, r.state, items)
     assert r.adapter.handle_message.await_count == 1
     recovered = await load(r.runner, r.source)
@@ -53,20 +54,20 @@ async def test_preparation_is_silent_pinned_deduplicated_and_readmitted_after_re
 @pytest.mark.asyncio
 @pytest.mark.parametrize("scope,field,value", [
     ("item", "id", "other"),
-    ("item", "kind", "cron"),
+    ("item", "kind", "task"),
     ("item", "title", "Another Service"),
     ("item", "blocked_owner", "Service Operations"),
     ("item", "blocked_reason", "Destination is retiring"),
     ("state", "reason", "Its lasting subject moved"),
     ("state", "target", "Service Operations"),
     ("state", "context", "Continue the service watch"),
-    ("state", "owners", {"loop": "Service Operations"}),
+    ("state", "owners", {"cron:watch": "Service Operations"}),
     ("busy", "busy", "Active claim still running"),
 ])
 async def test_preparation_rearms_for_changed_decisions_not_inventory_order(runtime, scope, field, value):
     r = runtime
-    items = [{"id": "loop", "kind": "loop", "title": "Watch Service"},
-             {"id": "goal", "kind": "goal", "title": "Operate Service"}]
+    items = [{"id": "cron:watch", "kind": "cron", "title": "Watch Service"},
+             {"id": "task:service", "kind": "task", "title": "Operate Service"}]
     assert not await queue_preparation(r.runner, r.source, r.state, items)
     assert not await queue_preparation(r.runner, r.source, r.state, list(reversed(items)))
     assert r.adapter.handle_message.await_count == 1
@@ -122,7 +123,7 @@ def test_closing_note_records_choice_reason_and_continuing_destinations():
     note = closing_note({"reason": "The purchase is complete.", "handoffs": {
         "cron:a": {"moved": True, "destination": {"title": "Delivery Tracking"}},
         "cron:b": {"moved": True, "destination": {"title": "Delivery Tracking"}},
-        "loop": {"moved": False, "destination": {"title": "Unconfirmed"}}}})
+        "task:t1": {"moved": False, "destination": {"title": "Unconfirmed"}}}})
     assert note == ("Retired: The purchase is complete. Open work continues in Delivery Tracking. "
                     "Its session and transcript are preserved.")
 
@@ -138,11 +139,11 @@ async def test_decision_preserves_handoffs_clears_merge_and_cannot_rearm_after_c
     bind_caller(r)
     r.state.update(target="Service Operations", handoffs={"task:a": {"receipt_id": "proof", "moved": True}})
     await retire.save(r.runner, r.source, r.state)
-    result = await retire.request(r.runner, r.source, target="", owners={"loop": "Monitoring"},
+    result = await retire.request(r.runner, r.source, target="", owners={"cron:watch": "Monitoring"},
         reason="The purchase is complete.", generation="gen")
     decided = await load(r.runner, r.source)
     assert decided is not None
-    assert decided["target"] == "" and decided["owners"] == {"loop": "Monitoring"}
+    assert decided["target"] == "" and decided["owners"] == {"cron:watch": "Monitoring"}
     assert decided["handoffs"] == r.state["handoffs"] and decided["handoff_generation"] == "gen"
     assert decided["generation"] == result["generation"] != "gen"
     again = await retire.request(r.runner, r.source, generation=decided["generation"])
@@ -210,7 +211,7 @@ async def test_wake_dropped_by_the_session_cap_is_readmitted_when_stale(runtime,
     r = runtime
     clock = [1000.0]
     monkeypatch.setattr("gateway.telegram_retire_prepare.time.time", lambda: clock[0])
-    items = [{"id": "loop", "kind": "loop", "title": "Watch Service"}]
+    items = [{"id": "cron:watch", "kind": "cron", "title": "Watch Service"}]
     assert not await queue_preparation(r.runner, r.source, r.state, items)
     clock[0] += 60
     assert not await queue_preparation(r.runner, r.source, r.state, items)
@@ -243,7 +244,7 @@ async def test_cap_refused_preparation_leaves_no_dedupe_and_sends_nothing(runtim
     monkeypatch.setattr(retire, 'time', SimpleNamespace(time=lambda: clock.now))
     scheduled = []
     monkeypatch.setattr(retire, '_schedule_retry', lambda _runner, _source, delay: scheduled.append(delay))
-    items = [{"id": "loop", "kind": "loop", "title": "Watch Service"}]
+    items = [{"id": "cron:watch", "kind": "cron", "title": "Watch Service"}]
     # The adapter ACK survives; a later execution refusal owns its own retry clock.
     assert not await queue_preparation(r.runner, r.source, r.state, items)
     assert replies == [None]  # no limit text returned for the adapter to send
@@ -276,7 +277,7 @@ async def test_cap_refusal_racing_admission_still_clears_the_dedupe(runtime):
         event._gateway_accepted = True
         admitted.append(event)
     r.adapter.handle_message.side_effect = accept_later
-    items = [{"id": "loop", "kind": "loop", "title": "Watch Service"}]
+    items = [{"id": "cron:watch", "kind": "cron", "title": "Watch Service"}]
     assert not await queue_preparation(r.runner, r.source, r.state, items)
     forget_refused_preparation(r.runner, admitted[0])  # the background turn hit the cap
     assert not await queue_preparation(r.runner, r.source, r.state, items)

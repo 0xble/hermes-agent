@@ -784,11 +784,10 @@ Fork patch identity: `plugin-tool-deadline`. Plugin-owned tools may declare a fi
 
 ## Telegram topic retirement
 
-Fork patch identity: `telegram-topic-retire`. A selected topic deletion reconciles
-that source session's goal and loop through their supported manager clear paths,
-with an atomic generation-bound receipt and readback. Merge/explicit-owner handoffs
-retain their existing preservation route; claims, in-flight loop ticks and other
-work still block or require verified handoff. `cancelled` controls are terminal.
+Fork patch identity: `telegram-topic-retire`. Retirement clears active and paused
+goals and loops in place after exact-topic deletion or absence is confirmed. They
+are never assigned or turned into task receipts. Tasks, crons, claims and other
+obligations still require their own verified settlement or handoff.
 See [the retirement contract](maintenance/session-controls.md#telegram-topic-retirement)
 and the real-inventory regressions in `tests/gateway/test_telegram_retire_finalize.py`.
 

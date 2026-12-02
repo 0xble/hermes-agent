@@ -69,7 +69,7 @@ async def test_inventory_exact_routes_all_native_stores(runtime, monkeypatch):
     monkeypatch.setattr(work, "cli", command)
     items = await work.inventory(r.runner, r.source, r.state)
     assert {item["id"] for item in items} == {
-        "goal", "loop", "cron:owned", "cron:list", "cron:attach", "cron:origin", "process:proc1", "delegation:d1", "task:t1"}
+        "cron:owned", "cron:list", "cron:attach", "cron:origin", "process:proc1", "delegation:d1", "task:t1"}
     assert command.await_args_list[0].args[-2:] == ("--session", "hermes:default/old")
 
 
@@ -120,8 +120,8 @@ async def test_active_claim_blocks_and_partial_task_inventory_fails_closed(runti
 @pytest.mark.asyncio
 async def test_obvious_owner_moves_and_unknown_owner_gets_one_internal_preparation(runtime, monkeypatch):
     r = runtime
-    r.state["owners"] = {"goal": "Service Operations"}
-    known = {"id": "goal", "kind": "goal", "title": "Service Operations"}
+    r.state["owners"] = {"cron:watch": "Service Operations"}
+    known = {"id": "cron:watch", "kind": "cron", "title": "Service Operations"}
     unknown = {"id": "task:x", "kind": "task", "title": "Unclear work"}
     remaining = [known, unknown]
     monkeypatch.setattr(work, "inventory", AsyncMock(side_effect=lambda *_: list(remaining)))
@@ -139,7 +139,7 @@ async def test_obvious_owner_moves_and_unknown_owner_gets_one_internal_preparati
         remaining.remove(args[-2])
     monkeypatch.setattr(work, "transfer", transfer)
     assert not await work.prepare(r.runner, r.source, r.state)
-    assert r.state["handoffs"]["goal"]["moved"]
+    assert r.state["handoffs"]["cron:watch"]["moved"]
     r.adapter.send.assert_not_awaited()
     event = r.adapter.handle_message.await_args.args[0]
     assert event.internal and event.reply_expected is False
@@ -328,173 +328,19 @@ async def test_context_settlement_carries_the_summary_without_inventing_a_ledger
 
 
 @pytest.mark.asyncio
-async def test_active_claims_are_quiet_and_a_busy_destination_gets_the_control_as_a_task(runtime, monkeypatch):
-    r = runtime
-    async def admit(event):
-        event._gateway_accepted = True
-    r.adapter.handle_message = AsyncMock(side_effect=admit)
-    monkeypatch.setattr(work, "inventory", AsyncMock(side_effect=work.WorkInProgress("Active claim")))
-    assert not await work.prepare(r.runner, r.source, r.state)
-    assert "Active claim" in r.adapter.handle_message.await_args.args[0].text
-    r.adapter.send.assert_not_awaited()
-    from hermes_cli import goals
-    monkeypatch.setattr(goals, "_get_session_db", lambda: r.db)
-    r.db.create_session("next", source="telegram")
-    goals.save_goal("old", goals.GoalState(goal="Maintain Service"))
-    record = json.loads(r.db.get_meta("goal:old"))
-    destination_goal = json.dumps({"goal": "Its own goal", "status": "active"})
-    r.db.set_meta("goal:next", destination_goal)
-    r.state["owners"] = {"goal": "Service Operations"}
-    item = {"id": "goal", "kind": "goal", "title": "Maintain Service", "record": record}
-    monkeypatch.setattr(work, "inventory", AsyncMock(side_effect=[[item], []]))
-    monkeypatch.setattr(work, "destination", AsyncMock(return_value={"session_id": "next", "title": "Service Operations",
-                                                                       "thread_id": "18"}))
-    sent = AsyncMock(return_value={"receipt_id": "r1"})
-    monkeypatch.setattr(work, "receipt", sent)
-    handled = r.adapter.handle_message.await_count
-    # The existing destination receives the goal as its handoff task: no successor question, no new topic.
-    assert await work.prepare(r.runner, r.source, r.state)
-    assert r.adapter.handle_message.await_count == handled
-    sent.assert_awaited_once()
-    assert r.db.get_meta("goal:next") == destination_goal  # its own goal is never overwritten
-    assert json.loads(r.db.get_meta("goal:old"))["status"] == "cleared"
-    assert r.state["handoffs"]["goal"]["task_only"] and r.state["handoffs"]["goal"]["control_receipt"]["task_only"]
-    r.adapter.send.assert_not_awaited()
-
-
-@pytest.mark.asyncio
 async def test_preparation_records_owners_but_cannot_rearm_a_cancelled_generation(runtime):
     r = runtime
     await retire.save(r.runner, r.source, r.state)
-    result = await retire.request(r.runner, r.source, owners={"goal": "Service Operations"},
+    result = await retire.request(r.runner, r.source, owners={"cron:watch": "Service Operations", "goal": "Stale Owner"},
                                  reason="Service Operations owns the continuing service.", generation="gen")
     state = await retire.load(r.runner, r.source)
-    assert state["owners"] == {"goal": "Service Operations"}
+    assert state["owners"] == {"cron:watch": "Service Operations"}
     assert result["generation"] != "gen"
     await retire.request(r.runner, r.source, cancel=True)
     with pytest.raises(ValueError, match="superseded"):
         await retire.request(r.runner, r.source, target="Service Operations", reason="Old preparation",
                              generation=result["generation"])
     assert (await retire.load(r.runner, r.source))["phase"] == "cancelled"
-
-
-@pytest.mark.asyncio
-async def test_goal_and_loop_use_actual_persisted_migration(runtime, monkeypatch):
-    from hermes_cli import goals, loops
-    r = runtime
-    r.db.create_session("next", source="telegram")
-    monkeypatch.setattr(goals, "_get_session_db", lambda: r.db)
-    monkeypatch.setattr(loops, "_get_session_db", lambda: r.db)
-    goals.save_goal("old", goals.GoalState(goal="Maintain Service", subgoals=["Preserve history"], max_turns=7))
-    loop = loops.LoopState(prompt="Watch Service")
-    loops.save_loop("old", loop)
-    items = await work.inventory(r.runner, r.source, r.state)
-    for item in items:
-        await work.transfer(r.runner, r.source, r.state, item, {"session_id": "next", "thread_id": "18"})
-        moved = json.loads(r.db.get_meta(f"{item['kind']}:next"))
-        assert {k: v for k, v in moved.items() if k not in {"mutation_id", "control_generation", "route"}} == {
-            k: v for k, v in item["record"].items() if k not in {"mutation_id", "control_generation", "route"}}
-        if item["kind"] == "loop":
-            assert moved["route"]["thread_id"] == "18"
-        # Reopen the durable state, with no in-memory movement acknowledgement.
-        recovered = await retire.load(r.runner, r.source)
-        assert not recovered["handoffs"][item["id"]]["moved"]
-        await work.transfer(r.runner, r.source, recovered, item, {"session_id": "next", "thread_id": "18"})
-        assert json.loads(r.db.get_meta(f"{item['kind']}:next")) == moved
-    assert goals.load_goal("old").status == "cleared"
-    assert goals.load_goal("next").goal == "Maintain Service"
-    assert loops.load_loop("old").status == "cleared"
-    assert loops.load_loop("next").prompt == "Watch Service"
-
-
-@pytest.mark.asyncio
-async def test_transferred_loop_wakes_in_successor_topic_after_restart(runtime, monkeypatch):
-    from hermes_cli import loops
-    r = runtime
-    monkeypatch.setattr(loops, "_get_session_db", lambda: r.db)
-    r.db.create_session("next", source="telegram")
-    route = {"platform": "telegram", "chat_id": "101", "chat_type": "dm", "thread_id": "17", "user_id": "101"}
-    loops.save_loop("old", loops.LoopState(prompt="Watch Service", route=route))
-    item = (await work.inventory(r.runner, r.source, r.state))[0]
-    dest = {"session_id": "next", "session_key": "next-key", "thread_id": "18"}
-    await work.transfer(r.runner, r.source, r.state, item, dest)
-    assert loops.load_loop("next").route == {**route, "thread_id": "18"}
-    assert loops.load_loop("old").status == "cleared"
-    recovered = await retire.load(r.runner, r.source)
-    await work.transfer(r.runner, r.source, recovered, item, dest)
-    assert loops.load_loop("next").route == {**route, "thread_id": "18"}
-    assert json.loads(recovered["handoffs"]["loop"]["control_receipt"]["destination"])["route"] == {**route, "thread_id": "18"}
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["goal", "loop"])
-@pytest.mark.parametrize("status", ["done", "cleared", "completed", "stopped", "cancelled"])
-async def test_terminal_destination_controls_allow_preparation_and_atomic_transfer(runtime, monkeypatch, kind, status):
-    from hermes_cli import goals, loops
-    r = runtime
-    monkeypatch.setattr(goals, "_get_session_db", lambda: r.db)
-    monkeypatch.setattr(loops, "_get_session_db", lambda: r.db)
-    r.db.create_session("next", source="telegram")
-    current = {"status": "active", "goal" if kind == "goal" else "prompt": "Preserve original work"}
-    item = {"id": kind, "kind": kind, "record": current}
-    dest = {"session_id": "next", "session_key": "next-key", "thread_id": "18", "title": "Successor"}
-    r.db.set_meta(f"{kind}:old", json.dumps(current))
-    r.db.set_meta(f"{kind}:next", json.dumps({"status": status}))
-    r.state["owners"] = {kind: "Successor"}
-    monkeypatch.setattr(work, "inventory", AsyncMock(side_effect=[[item], []]))
-    monkeypatch.setattr(work, "destination", AsyncMock(return_value=dest))
-    receipt = AsyncMock(return_value={"receipt_id": "r1"})
-    monkeypatch.setattr(work, "receipt", receipt)
-    monkeypatch.setattr("gateway.telegram_retire_prepare.queue_preparation", AsyncMock(return_value=False))
-    assert await work.prepare(r.runner, r.source, r.state)
-    receipt.assert_awaited_once()
-    assert json.loads(r.db.get_meta(f"{kind}:old"))["status"] == "cleared"
-    moved = json.loads(r.db.get_meta(f"{kind}:next"))
-    assert moved["status"] == "active"
-    assert moved["goal" if kind == "goal" else "prompt"] == "Preserve original work"
-    assert r.state["handoffs"][kind]["control_receipt"]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["goal", "loop"])
-@pytest.mark.parametrize("failure", ["destination", "source", "receipt_write"])
-async def test_control_transfer_refuses_conflicts_and_rolls_back_without_proof(runtime, monkeypatch, kind, failure):
-    from hermes_cli import goals, loops
-    r = runtime
-    monkeypatch.setattr(goals, "_get_session_db", lambda: r.db)
-    monkeypatch.setattr(loops, "_get_session_db", lambda: r.db)
-    r.db.create_session("next", source="telegram")
-    if kind == "goal":
-        goals.save_goal("old", goals.GoalState(goal="Maintain Service", subgoals=["Do not lose work"]))
-    else:
-        loops.save_loop("old", loops.LoopState(prompt="Watch Service"))
-    item = (await work.inventory(r.runner, r.source, r.state))[0]
-    if failure == "destination":
-        # Identical text is not evidence that an unrelated goal was moved.
-        r.db.set_meta(f"{kind}:next", r.db.get_meta(f"{kind}:old"))
-    elif failure == "source":
-        # A changed definition is different work. A pause alone is not (it moves paused).
-        changed = {**item["record"], ("goal" if kind == "goal" else "prompt"): "Different work"}
-        r.db.set_meta(f"{kind}:old", json.dumps(changed))
-    before = (r.db.get_meta(f"{kind}:old"), r.db.get_meta(f"{kind}:next"))
-    if failure == "receipt_write":
-        original = r.db.set_meta
-        def fail(key, value, **kwargs):
-            if key == retire.state_key(r.source):
-                raise RuntimeError("proof write failed")
-            return original(key, value, **kwargs)
-        monkeypatch.setattr(r.db, "set_meta", fail)
-    if failure == "destination":
-        # An occupied destination is never overwritten: the control arrives there as its handoff task.
-        await work.transfer(r.runner, r.source, r.state, item, {"session_id": "next", "thread_id": "18"})
-        assert r.db.get_meta(f"{kind}:next") == before[1]
-        assert json.loads(r.db.get_meta(f"{kind}:old"))["status"] == "cleared"
-        assert r.state["handoffs"][item["id"]]["control_receipt"]["task_only"] is True
-        return
-    with pytest.raises(RuntimeError, match="Cannot transfer|proof write failed"):
-        await work.transfer(r.runner, r.source, r.state, item, {"session_id": "next", "thread_id": "18"})
-    assert (r.db.get_meta(f"{kind}:old"), r.db.get_meta(f"{kind}:next")) == before
-    assert r.db.get_meta(retire.state_key(r.source)) is None
 
 
 @pytest.mark.asyncio
@@ -584,15 +430,18 @@ async def test_cli_honors_a_longer_deadline_for_waiting_reads(runtime, monkeypat
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("original", ["hermes:default/parent", "codex:parent", "claude:parent", "brian:interactive", "hermes:default/old"])
-async def test_task_handoff_preserves_reportback_and_reconciles_assignment(runtime, monkeypatch, original):
+@pytest.mark.parametrize("reports_to_retiring_topic", [False, True])
+async def test_task_handoff_preserves_reportback_and_reconciles_assignment(runtime, monkeypatch, original,
+                                                                          reports_to_retiring_topic):
     import re
 
     r = runtime
     origin, target = "hermes:default/old", "hermes:default/next"
-    record = {"id": "t1", "assignment_id": "a1", "assigned_by": original, "report_to": original}
+    recipient = origin if reports_to_retiring_topic else original
+    record = {"id": "t1", "assignment_id": "a1", "assigned_by": original, "report_to": recipient}
     item = {"id": "task:t1", "kind": "task", "record": record}
     assignments = [{"id": "a1", "assigned_to": origin, "assigned_by": original,
-                    "report_to": original, "accepted_at": None}]
+                    "report_to": recipient, "accepted_at": None}]
     delivered = {"id": "r1", "target": target, "status": "delivered"}
     writes, keys = [], []
 
@@ -608,7 +457,7 @@ async def test_task_handoff_preserves_reportback_and_reconciles_assignment(runti
             session = args[args.index("--session-id") + 1]
             by = actor + "/" + session if actor.startswith("hermes:") else actor + ":" + session
             report = args[args.index("--report-to") + 1]
-            assert by == report == (target if original == origin else original)
+            assert by == report == (target if recipient == origin else recipient)
             assignments.append({"id": "a2", "assigned_to": target, "assigned_by": by,
                                 "report_to": report, "accepted_at": None})
             writes.append(tuple(args))
@@ -668,7 +517,7 @@ async def test_native_handoff_is_created_under_destination_not_reassigned_on_ret
         return delivered
 
     monkeypatch.setattr(work, "cli", command)
-    item = {"id": "goal", "kind": "goal", "record": {}}
+    item = {"id": "cron:x", "kind": "cron", "record": {}}
     dest = {"session_id": "next", "session_key": "next-key", "thread_id": "18"}
     for _ in range(2):
         assert (await work.receipt(r.runner, r.source, r.state, item, dest))["receipt_id"] == "r1"
@@ -677,106 +526,22 @@ async def test_native_handoff_is_created_under_destination_not_reassigned_on_ret
 
 
 @pytest.fixture
-def loop_handoff_retry(runtime, monkeypatch):
-    from hermes_cli.loops import LoopState
-    r = runtime
-    r.item = {"id": "loop", "kind": "loop", "title": "Watch service health",
-              "record": json.loads(LoopState(prompt="Watch service health", interval_seconds=60,
-                                              times=12, until="Service is stable.").to_json())}
-    r.dest = {"session_id": "next", "session_key": "next-key", "thread_id": "18"}
-    r.task, r.creates, r.sends = {}, [], []
-    r.corrupt_fresh = False
-    r.assign = AsyncMock(side_effect=[RuntimeError("assignment interrupted"), None])
-    monkeypatch.setattr(work, "assign_task", r.assign)
-
-    async def command(_runner, _source, *args, **_):
-        if "query" in args:
-            # The real CLI reads "topic: loop" as a field filter and returns a page, not a list.
-            assert args == ("tasks", "--json", "query", '"Retired topic" loop', "--all")
-            return {"items": [dict(r.task)] if r.task else [], "has_more": False}
-        if "add" in args:
-            if not r.task:
-                r.task.update(id="t1", title=args[3], context=args[args.index("--context") + 1],
-                              dedupe_key=args[args.index("--dedupe-key") + 1],
-                              source="agent_id=hermes:default;session_id=default/next")
-                r.creates.append(dict(r.task))
-            return dict(r.task)
-        if "show" in args:
-            return {**r.task, "context": "truncated on write"} if r.corrupt_fresh else dict(r.task)
-        if "assignments" in args:
-            return []
-        if "log" in args:
-            return {"events": []}
-        if "send" in args:
-            r.sends.append(args)
-            return {"id": "r1"}
-        assert args[:3] == ("relay", "--json", "status")
-        return {"id": "r1", "target": "hermes:default/next", "status": "delivered"}
-
-    monkeypatch.setattr(work, "cli", command)
-    return r
-
-
-@pytest.mark.asyncio
-async def test_loop_handoff_dedupe_survives_new_tick_snapshot(loop_handoff_retry):
-    r = loop_handoff_retry
-    with pytest.raises(RuntimeError, match="assignment interrupted"):
-        await work.receipt(r.runner, r.source, r.state, r.item, r.dest)
-    original_context = r.task["context"]
-    r.item["record"].update(ticks_fired=1, last_fired_at=10, next_due_at=70, run_generation=2,
-                            tick_id="new-tick", mutation_id="new-write", current_delay=120,
-                            awaiting_response=True, claim_phase="started", fired_version=1,
-                            last_response_digest="changed", last_external_wake_tick=1, backoff_level=1,
-                            control_generation=3)
-    result = await work.receipt(r.runner, r.source, r.state, r.item, r.dest)
-    assert result["receipt_id"] == "r1"
-    assert r.task["context"] == original_context
-    assert len(r.creates) == len(r.sends) == 1
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["prompt", "cadence", "until", "limit", "task_id", "dedupe_key", "title", "target", "fresh_context"])
-async def test_loop_handoff_rejects_dedupe_identity_changes_and_truncated_fresh_context(loop_handoff_retry, change):
-    r = loop_handoff_retry
-    if change == "fresh_context":
-        r.corrupt_fresh = True
-    else:
-        with pytest.raises(RuntimeError, match="assignment interrupted"):
-            await work.receipt(r.runner, r.source, r.state, r.item, r.dest)
-        if change in {"prompt", "cadence", "until", "limit"}:
-            field = {"cadence": "interval_seconds", "limit": "times"}.get(change, change)
-            r.item["record"][field] = "different" if field in {"prompt", "until"} else 99
-        elif change == "task_id":
-            r.task["id"] = ""
-        elif change == "target":
-            r.task["source"] = "agent_id=hermes:default;session_id=default/other"
-        else:
-            r.task[change] = "different"
-    with pytest.raises(RuntimeError, match="handoff context was not read back"):
-        await work.receipt(r.runner, r.source, r.state, r.item, r.dest)
-    assert len(r.creates) == 1 and not r.sends
-
-
-@pytest.fixture
 def accepted_handoff(runtime, monkeypatch):
-    from hermes_cli import loops
     r = runtime
-    monkeypatch.setattr(loops, "_get_session_db", lambda: r.db)
     r.db.create_session("next", source="telegram")
-    loops.save_loop("old", loops.LoopState(prompt="Mine ideas", interval_seconds=60, times=12))
-    r.item = {"id": "loop", "kind": "loop", "title": "Mine ideas",
-              "record": json.loads(r.db.get_meta("loop:old"))}
+    r.item = {"id": "cron:ideas", "kind": "cron", "title": "Mine ideas",
+              "record": {"id": "ideas", "prompt": "Mine ideas", "schedule": "0 */6 * * *"}}
     r.dest = {"session_id": "next", "session_key": "next-key", "thread_id": "18"}
     r.original = ("Own the transferred work. Preserve its original limits and report to this topic.\n"
                   + json.dumps(r.item, ensure_ascii=False))
-    r.task = {"id": "accepted-task", "title": "Retired topic: loop", "context": r.original,
+    r.task = {"id": "accepted-task", "title": "Retired topic: cron", "context": r.original,
               "status": "todo", "dedupe_key": work.handoff_key(r.state, r.item),
               "source": "agent_id=hermes:default;session_id=default/next"}
     r.assignment = {"id": "a1", "assigned_to": "hermes:default/next",
                     "assigned_by": "hermes:default/next", "report_to": "hermes:default/next",
                     "accepted_at": "2026-10-28T12:00:00Z"}
     r.events, r.commands = [], []
-    r.state["handoffs"]["loop"] = {"item": r.item, "destination": r.dest, "moved": False}
+    r.state["handoffs"]["cron:ideas"] = {"item": r.item, "destination": r.dest, "moved": False}
 
     async def command(_runner, _source, *args, **_):
         r.commands.append(args)
@@ -807,51 +572,13 @@ async def test_retry_accepts_destination_amendments_without_task_writes(accepted
         r.events = [{"task_id": r.task["id"], "actor": "hermes:default/next", "event_type": "updated",
                      "event_data": {"context": r.original + "\nAccepted. Preserve original limits."}}]
     elif acceptance in {"append", "assignment_appended"}:
-        r.task["context"] += "\nAccepted in Mining Ideas.\n6h successor-loop owns the follow-through."
+        r.task["context"] += "\nAccepted in Mining Ideas.\nThe destination cron owns the follow-through."
     amended = dict(r.task)
     result = await work.receipt(r.runner, r.source, r.state, r.item, r.dest)
     assert result["accepted_task_id"] == r.task["id"]
     assert result["address"] == "hermes:default/next"
     assert r.task == amended
     assert all(args[2] in {"query", "show", "assignments", "log"} for args in r.commands)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("stored_receipt", [False, True])
-async def test_accepted_loop_handoff_keeps_successor_and_retires_source(accepted_handoff, monkeypatch, stored_receipt):
-    from hermes_cli import loops
-    r = accepted_handoff
-    r.task["context"] += "\nAccepted. Using a 6h successor-loop."
-    loops.save_loop("next", loops.LoopState(prompt="Mine successor ideas", interval_seconds=21600, times=8))
-    successor = r.db.get_meta("loop:next")
-    if stored_receipt:
-        r.state["handoffs"]["loop"].update(receipt_id="delivered-proof", address="hermes:default/next")
-        monkeypatch.setattr(work, "confirm_receipt", AsyncMock(return_value={"receipt_id": "delivered-proof"}))
-    assert await work.prepare(r.runner, r.source, r.state)
-    retired = loops.load_loop("old")
-    assert retired is not None and retired.status == "cleared"
-    assert r.db.get_meta("loop:next") == successor
-    assert r.state["handoffs"]["loop"]["moved"]
-    # Recovery after movement must not compare the successor's live progress or
-    # arm another loop, even if retirement's in-memory moved acknowledgement was lost.
-    recovered = await retire.load(r.runner, r.source)
-    assert recovered is not None
-    recovered["handoffs"]["loop"]["moved"] = False
-    loops.save_loop("next", loops.LoopState(prompt="Mine successor ideas", interval_seconds=21600, times=8,
-                                            ticks_fired=1))
-    progressed = r.db.get_meta("loop:next")
-    assert await work.prepare(r.runner, r.source, recovered)
-    assert r.db.get_meta("loop:next") == progressed
-    assert all(args[2] in {"query", "show", "assignments", "log"} for args in r.commands)
-
-
-@pytest.mark.asyncio
-async def test_accepted_loop_task_does_not_arm_a_missing_successor(accepted_handoff):
-    r = accepted_handoff
-    assert r.db.get_meta("loop:next") is None
-    assert await work.prepare(r.runner, r.source, r.state)
-    assert r.db.get_meta("loop:next") is None
-    assert json.loads(r.db.get_meta("loop:old"))["status"] == "cleared"
 
 
 @pytest.mark.asyncio
@@ -1024,56 +751,6 @@ def test_durable_delegation_handoff_and_queued_snapshot_refresh(tmp_path, monkey
     with pytest.raises(RuntimeError, match="ownership changed"):
         delegation.transfer_retirement_owner("retirement-test", "wrong-key", "old", "elsewhere", "another")
 
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["goal", "loop"])
-async def test_control_that_ticked_after_its_handoff_still_transfers(runtime, monkeypatch, kind):
-    """Run counters advance every tick; they never make the handed-off work a different control."""
-    from hermes_cli import goals, loops
-    r = runtime
-    monkeypatch.setattr(goals, "_get_session_db", lambda: r.db)
-    monkeypatch.setattr(loops, "_get_session_db", lambda: r.db)
-    r.db.create_session("next", source="telegram")
-    if kind == "goal":
-        goals.save_goal("old", goals.GoalState(goal="Maintain Service"))
-    else:
-        loops.save_loop("old", loops.LoopState(prompt="Watch Service", interval_seconds=60))
-    item = (await work.inventory(r.runner, r.source, r.state))[0]
-    ticked = {**item["record"], "mutation_id": "m-later", "ticks_fired": 7, "turns_used": 3,
-              "last_fired_at": 123.0, "next_due_at": 456.0, "status": "paused"}
-    if kind == "goal":
-        ticked["gates"] = [{"name": "tests pass", "attempts": 4}]
-        item["record"] = {**item["record"], "gates": [{"name": "tests pass", "attempts": 1}]}
-    r.db.set_meta(f"{kind}:old", json.dumps(ticked))
-    await work.transfer(r.runner, r.source, r.state, item, {"session_id": "next", "thread_id": "18"})
-    assert json.loads(r.db.get_meta(f"{kind}:old"))["status"] == "cleared"
-    assert json.loads(r.db.get_meta(f"{kind}:next"))["status"] == "paused"  # moved as the judge left it
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["goal", "loop"])
-@pytest.mark.parametrize("ended", ["done", "cleared"])
-async def test_control_that_ended_after_its_handoff_settles_without_moving(runtime, monkeypatch, kind, ended):
-    from hermes_cli import goals, loops
-    r = runtime
-    monkeypatch.setattr(goals, "_get_session_db", lambda: r.db)
-    monkeypatch.setattr(loops, "_get_session_db", lambda: r.db)
-    r.db.create_session("next", source="telegram")
-    if kind == "goal":
-        goals.save_goal("old", goals.GoalState(goal="Maintain Service"))
-    else:
-        loops.save_loop("old", loops.LoopState(prompt="Watch Service", interval_seconds=60))
-    item = (await work.inventory(r.runner, r.source, r.state))[0]
-    finished = json.dumps({**item["record"], "status": ended, "ticks_fired": 9})
-    r.db.set_meta(f"{kind}:old", finished)
-    destination = json.dumps({"status": "active", "prompt": "Its own work", "goal": "Its own work"})
-    r.db.set_meta(f"{kind}:next", destination)
-    dest = {"session_id": "next", "thread_id": "18"}
-    await work.transfer(r.runner, r.source, r.state, item, dest)
-    await work.transfer(r.runner, r.source, r.state, item, dest)  # recovery replays the same proof
-    assert r.db.get_meta(f"{kind}:old") == finished and r.db.get_meta(f"{kind}:next") == destination
-    assert r.state["handoffs"][item["id"]]["control_receipt"]["ended"] is True
 
 
 

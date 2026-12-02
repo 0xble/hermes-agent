@@ -135,6 +135,21 @@ def state_key(source):
     return f"{PREFIX}{source.profile or 'default'}:{source.chat_id}:{source.thread_id}"
 
 
+def _drop_legacy_control_handoffs(state):
+    """Old approvals and receipts for controls have no meaning on resume."""
+    kinds = {"goal", "loop"}
+    for kind in kinds:
+        state.get("owners", {}).pop(kind, None)
+    for key, handoff in list(state.get("handoffs", {}).items()):
+        if key in kinds or handoff.get("item", {}).get("kind") in kinds:
+            del state["handoffs"][key]
+    for field in ("prepared_controls", "cancelled_controls"):
+        state.pop(field, None)
+    if preparation := state.get("preparation"):
+        preparation["items"] = [item for item in preparation.get("items", []) if item.get("kind") not in kinds]
+    return state
+
+
 async def load(runner, source):
     if source.platform != Platform.TELEGRAM or not source.thread_id:
         return None
@@ -142,14 +157,14 @@ async def load(runner, source):
     if db is None:
         return None
     raw = await db.get_meta(state_key(source))
-    return json.loads(raw) if isinstance(raw, str) and raw else None
+    return _drop_legacy_control_handoffs(json.loads(raw)) if isinstance(raw, str) and raw else None
 
 
 class RetirementSuperseded(Exception):
     """A control request fenced an older executor generation."""
 
 
-async def _update_state(runner, source, update):
+async def _update_state(runner, source, update, *, effect=None):
     """Check the routed writer epoch and transition the topic in one SQLite transaction."""
     from gateway.session_authorities import active_authority
     from hermes_state_runtime import RuntimeStoreError, _epoch
@@ -171,6 +186,8 @@ async def _update_state(runner, source, update):
         row = conn.execute("SELECT value FROM state_meta WHERE key = ?", (key,)).fetchone()
         state = update(json.loads(row[0]) if row else None)
         if state is not None:
+            if effect is not None:
+                effect(conn, state)
             # SQLite holds the writer lock from the epoch/generation check to this upsert.
             conn.execute("INSERT INTO state_meta (key, value) VALUES (?, ?) "
                          "ON CONFLICT(key) DO UPDATE SET value = excluded.value", (key, json.dumps(state)))
@@ -207,6 +224,8 @@ async def request(runner, source, *, target=None, now=False, cancel=False, owner
         raise TopicRequestError("Session storage is unavailable. The topic was not changed.")
     existing = await load(runner, source)
     from gateway.telegram_retire_prepare import save_decision, validate_decision
+    if isinstance(owners, dict):
+        owners = {key: value for key, value in owners.items() if key not in {"goal", "loop"}}
     validate_decision(existing, owners, generation)
     target = target.strip() if target is not None else None
     reason, context = reason.strip(), context.strip()
@@ -369,8 +388,39 @@ async def _cli_peer(bot, source):
     return "@" + me.username if me.username else str(me.id)
 
 
+def _clear_source_controls(conn, state):
+    from hermes_cli.goals import GoalManager
+    from hermes_cli.loops import LoopManager
+
+    sid = state["session_id"]
+    terminal = {"cleared", "done", "completed", "stopped", "cancelled"}
+    for kind, manager in (("goal", GoalManager), ("loop", LoopManager)):
+        key = f"{kind}:{sid}"
+        raw = conn.execute("SELECT value FROM state_meta WHERE key = ?", (key,)).fetchone()
+        if not raw or json.loads(raw[0]).get("status") in terminal:
+            continue
+        control = manager(sid, cursor=conn)
+        if isinstance(control, GoalManager):
+            control.clear(reason="Telegram topic retired", authority="telegram_topic_retire")
+        else:
+            control.clear()
+        after = conn.execute("SELECT value FROM state_meta WHERE key = ?", (key,)).fetchone()
+        if after and json.loads(after[0]).get("status") not in terminal:
+            raise RuntimeError(f"Source {kind} did not clear during retirement finalization")
+
+
 async def _unbind(runner, source, state):
     profile = source.profile or "default"
+    if await asyncio.to_thread(runner.session_store.peek_session_id, state["session_key"]) not in {None, state["session_id"]}:
+        raise RetirementSuperseded
+
+    def current_for_cleanup(current):
+        if (not current or current["generation"] != state["generation"]
+                or current["session_id"] != state["session_id"] or current["phase"] != state["phase"]):
+            raise RetirementSuperseded
+        return _drop_legacy_control_handoffs(current)
+
+    await _update_state(runner, source, current_for_cleanup, effect=_clear_source_controls)
     from gateway.telegram_retire_prepare import redirect_owner
     await redirect_owner(runner, source, state)
     await runner._session_db.delete_telegram_topic_binding(
@@ -406,13 +456,12 @@ async def _finalize_absent(runner, source, state, bot):
             record.get("item", {}).get("kind") == "context" for record in state["handoffs"].values())):
         return True
     await settle_handoffs(runner, source, state)
-    from gateway.telegram_retire_work import reconcile_controls
     items = await inventory(runner, source, state)
     current = await _current(runner, source, generation)
     if (not current or current["phase"] not in {"failed", "pending", "waiting"} or runner._is_session_running(key)
             or await asyncio.to_thread(runner.session_store.peek_session_id, key) not in {None, state["session_id"]}):
         return True
-    if await reconcile_controls(runner, source, current, items, confirmed_absent=True):
+    if items:
         return True
     # This records observed absence, not a claim that a closing send succeeded.
     # Historical errors and any real closing receipt remain unchanged.

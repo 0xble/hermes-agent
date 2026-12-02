@@ -73,11 +73,6 @@ class UnreportableAssignment(RuntimeError):
     """A task whose original reporting route cannot be reassigned by retirement."""
 
 
-def open_control(raw):
-    """Use the inventory's terminal semantics for successor admission too."""
-    return raw is not None and json.loads(raw).get("status") not in {"cleared", "done", "completed", "stopped", "cancelled"}
-
-
 async def _fyi_task_resolved(runner, source, task_id, origin_address, original_assignment_id):
     task = await cli(runner, source, "tasks", "--json", "show", task_id)
     status = task.get("status") if isinstance(task, dict) and task.get("id") == task_id else None
@@ -108,13 +103,6 @@ async def inventory(runner, source, state) -> list[dict]:
 
     sid, key = state["session_id"], state["session_key"]
     items = []
-    for kind in ("goal", "loop"):
-        raw = await runner._session_db.get_meta(f"{kind}:{sid}")
-        if raw:
-            record = json.loads(raw)
-            if open_control(raw):
-                items.append({"id": kind, "kind": kind, "title": record.get("goal") or record.get("prompt") or kind,
-                              "record": record})
     origin_address = address(source, sid)
     for job in await asyncio.to_thread(list_jobs, include_disabled=True):
         if is_terminal_job(job) and job.get("state") != "missed":
@@ -203,14 +191,17 @@ def task_actor_args(actor):
 
 
 async def assign_task(runner, source, state, task_id, target, record=None):
-    actor = record.get("assigned_by") if record else target
-    if not actor or (record and actor != record.get("report_to")):
-        raise UnreportableAssignment(f"Task {task_id} has no reportable original assignment")
-    # External requesters keep their reporting route. A self-assigned task's
-    # topic-local result belongs in the replacement topic, not the deleted one.
     origin = address(source, state["session_id"])
-    if actor == origin:
+    actor = record.get("assigned_by") if record else target
+    report_to = record.get("report_to") if record else target
+    # Preserve external result routes. If the result was explicitly addressed
+    # to the retiring topic, its successor owns it under a new reportable offer.
+    if report_to == origin and actor:
         actor = target
+    elif not actor or actor != report_to:
+        raise UnreportableAssignment(
+            f"Task {task_id} needs an accepted assignment that preserves its external result recipient "
+            "before the topic can retire (no reportable original assignment).")
     expected = {"assigned_to": target, "assigned_by": actor, "report_to": actor}
 
     async def latest():
@@ -243,7 +234,7 @@ def same_handoff_context(saved, expected, kind):
     """Compare the same authored identity for legacy briefs and compact manifests."""
     if saved == expected:
         return True
-    if kind not in {"cron", "loop", "goal"}:
+    if kind != "cron":
         return False
     try:
         prefix, wanted = expected.split("\n", 1)
@@ -304,7 +295,7 @@ async def accepted_handoff_task(runner, source, saved, context, kind, target):
 async def receipt(runner, source, state, item, dest):
     """Preserve work as tasks, or context alone as a non-actionable merge settlement."""
     handoff = state.get("handoffs", {}).get(item["id"], {})
-    if handoff.get("receipt_id") and item["kind"] not in {"goal", "loop"}:
+    if handoff.get("receipt_id"):
         return await confirm_receipt(runner, source, handoff, dest)
     target = address(source, dest["session_id"])
     if item["kind"] == "context":
@@ -326,7 +317,7 @@ async def receipt(runner, source, state, item, dest):
         context = task_context(source, state, item)
         key = handoff_key(state, item)
         # Resolve an existing key before add, so only a proven dedupe hit may
-        # have older loop progress. A fresh create still requires full content.
+        # have destination edits. A fresh create still requires full content.
         # The query language reads "word:" as a field filter even inside quotes, so search the
         # colon-free words and match the key here. ``--all`` returns every page.
         matches = await cli(runner, owner_source, "tasks", "--json", "query",
@@ -430,112 +421,13 @@ def _handoff_definition(record):
     return definition
 
 
-async def transfer_control(runner, source, state, item, dest):
-    """Settle source control and replay proof in one store transaction.
-
-    Continuation migration is best-effort and rewrites writer-owned tokens. An
-    unaccepted retirement handoff needs an atomic, snapshot-checked move. An
-    accepted destination task instead owns its successor control independently.
-    """
-    from gateway.telegram_retire import RetirementSuperseded, state_key
-    from hermes_cli.goals import GoalState, save_goal
-    from hermes_cli.loops import LoopState, save_loop
-
-    kind = item["kind"]
-    old_key, new_key = f"{kind}:{state['session_id']}", f"{kind}:{dest['session_id']}"
-    db = runner._session_db._db
-
-    def read(conn, key):
-        row = conn.execute("SELECT value FROM state_meta WHERE key = ?", (key,)).fetchone()
-        return row[0] if row else None
-
-    def move(conn):
-        raw = read(conn, state_key(source))
-        stored = json.loads(raw) if raw else json.loads(json.dumps(state))
-        if stored["generation"] != state["generation"]:
-            raise RetirementSuperseded
-        handoff = stored["handoffs"].setdefault(item["id"], {"item": item, "destination": dest, "moved": False})
-        old, new = read(conn, old_key), read(conn, new_key)
-        proof = handoff.get("control_receipt")
-        accepted_task_id = handoff.get("accepted_task_id")
-        # The destination already runs its own goal or loop: this one arrives there only as its
-        # handoff task, and the destination's control is never overwritten or duplicated.
-        task_only = bool(handoff.get("task_only"))
-        if proof:
-            expected = {"source": old, "session_id": dest["session_id"]}
-            if proof.get("ended"):
-                expected["ended"] = True
-            elif task_only:
-                expected["task_only"] = True
-            elif accepted_task_id:
-                expected["accepted_task_id"] = accepted_task_id
-            else:
-                expected["destination"] = new
-            if proof == expected:
-                return proof
-            raise RuntimeError(f"Transferred {kind} changed before retirement recovery")
-        if not old:
-            raise RuntimeError(f"Cannot transfer {kind}: the source control disappeared")
-        if not open_control(old):
-            # It finished or was cleared after the handoff was recorded. The handoff task already
-            # carries its definition; there is no live control left to move or clear.
-            proof = {"source": old, "session_id": dest["session_id"], "ended": True}
-            handoff["control_receipt"] = proof
-            db.set_meta(state_key(source), json.dumps(stored), cursor=conn)
-            return proof
-        # A running loop or goal advances its counters every tick, and the judge or budget may pause
-        # it. Only its authored definition says whether it is still the work that was handed off
-        # (2026-10-30: two retirements failed forever because a loop ticked after its handoff was
-        # recorded). A paused control moves paused.
-        if _handoff_definition(json.loads(old)) != _handoff_definition(item["record"]):
-            raise RuntimeError(f"Cannot transfer {kind}: the source changed after its handoff was recorded")
-        if not accepted_task_id and not task_only and open_control(new):
-            # The destination started its own control after preparation chose a move: decide here, in
-            # the transaction, and hand this one over as its task like any occupied destination.
-            task_only = handoff["task_only"] = True
-        moves = not accepted_task_id and not task_only
-        if kind == "loop":
-            current_loop, retired_loop = LoopState.from_json(old), LoopState.from_json(old)
-            retired_loop.status = "cleared"
-            retired_loop.awaiting_response = False
-            if moves:
-                current_loop.route = {**current_loop.route, "platform": source.platform.value,
-                                      "chat_id": str(source.chat_id), "chat_type": source.chat_type,
-                                      "thread_id": str(dest["thread_id"])}
-                save_loop(dest["session_id"], current_loop, cursor=conn)
-            save_loop(state["session_id"], retired_loop, cursor=conn)
-        else:
-            current_goal, retired_goal = GoalState.from_json(old), GoalState.from_json(old)
-            retired_goal.status = "cleared"
-            if moves:
-                save_goal(dest["session_id"], current_goal, cursor=conn)
-            save_goal(state["session_id"], retired_goal, cursor=conn)
-        # An accepted task owns its successor control. Clear only the source,
-        # and never pin recovery to the destination's independently ticking loop.
-        proof = {"source": read(conn, old_key), "session_id": dest["session_id"]}
-        if task_only:
-            proof["task_only"] = True
-        elif accepted_task_id:
-            proof["accepted_task_id"] = accepted_task_id
-        else:
-            proof["destination"] = read(conn, new_key)
-        handoff["control_receipt"] = proof
-        db.set_meta(state_key(source), json.dumps(stored), cursor=conn)
-        return proof
-
-    proof = await runner._session_db._execute_write(move)
-    state["handoffs"].setdefault(item["id"], {"item": item, "destination": dest, "moved": False})["control_receipt"] = proof
-
-
 async def transfer(runner, source, state, item, dest):
     """Change the actual owner. Refuse conflicts rather than overwrite obligations."""
     from cron.jobs import get_job, update_job
     from tools.process_registry import process_registry
     old_sid, new_sid = state["session_id"], dest["session_id"]
     kind = item["kind"]
-    if kind in {"goal", "loop"}:
-        await transfer_control(runner, source, state, item, dest)
-    elif kind == "cron":
+    if kind == "cron":
         job_id = item["record"]["id"]
         current = await asyncio.to_thread(get_job, job_id)
         if current is None:
@@ -637,75 +529,6 @@ async def settle_handoff(runner, source, state, handoff):
     await save(runner, source, state)
 
 
-async def reconcile_controls(runner, source, state, items, *, confirmed_absent=False):
-    """A selected delete retires session controls, never claims or other obligations."""
-    if not state.get("reason") or state.get("target"):
-        return items
-    from gateway.telegram_retire import RetirementSuperseded, state_key
-    from hermes_cli.goals import GoalManager
-    from hermes_cli.loops import LoopManager
-
-    controls = [item for item in items if item["kind"] in {"goal", "loop"}
-                and item["id"] not in state["handoffs"] and not state.get("owners", {}).get(item["id"])
-                and (confirmed_absent or prepared_control(state, item))]
-    # Clearing is the last settlement step, not a way to make a blocked
-    # retirement look idle. External inventories cannot share this DB's lock.
-    if not controls or len(controls) != len(items):
-        return items
-    db = runner._session_db._db
-
-    def cancel(conn):
-        row = conn.execute("SELECT value FROM state_meta WHERE key = ?", (state_key(source),)).fetchone()
-        stored = json.loads(row[0]) if row else None
-        if (not stored or stored["generation"] != state["generation"]
-                or stored["phase"] not in {"pending", "waiting", "failed"}
-                or stored.get("target") or stored.get("owners", {}) != state.get("owners", {})
-                or stored.get("reason") != state.get("reason")):
-            raise RetirementSuperseded
-        receipts = stored.setdefault("cancelled_controls", {})
-        current_controls = []
-        for kind in ("goal", "loop"):
-            key = f"{kind}:{state['session_id']}"
-            row = conn.execute("SELECT value FROM state_meta WHERE key = ?", (key,)).fetchone()
-            before = row[0] if row else None
-            if before is None or not open_control(before):
-                continue
-            item = next((item for item in controls if item["kind"] == kind), None)
-            if item is None:
-                raise WorkInProgress("A new source control needs an owner decision before retirement.")
-            record = json.loads(before)
-            if _handoff_definition(record) != _handoff_definition(item["record"]):
-                raise RuntimeError(f"Cannot cancel {kind}: its definition changed during retirement")
-            if kind == "loop" and record.get("awaiting_response"):
-                raise WorkInProgress("The loop's execution must settle before its topic retires.")
-            current_controls.append((kind, key, before, record))
-        for kind, key, before, record in current_controls:
-            manager = (GoalManager if kind == "goal" else LoopManager)(state["session_id"], cursor=conn)
-            manager.clear()
-            after = conn.execute("SELECT value FROM state_meta WHERE key = ?", (key,)).fetchone()[0]
-            if open_control(after):
-                raise RuntimeError(f"Retirement {kind} cancellation did not read back")
-            control_id = record.get("mutation_id") or hashlib.sha256(before.encode("utf-8")).hexdigest()
-            receipts[f"{kind}:{control_id}"] = {"kind": kind, "control_id": control_id,
-                "before": before, "after": after, "generation": state["generation"],
-                "reason": state["reason"], "action": "clear"}
-        db.set_meta(state_key(source), json.dumps(stored), cursor=conn)
-        return receipts
-
-    state["cancelled_controls"] = await asyncio.to_thread(db._execute_write, cancel)
-    for receipt in state["cancelled_controls"].values():
-        logger.info("Topic retirement %s cleared %s for session %s: selected topic deletion",
-                    state["generation"], receipt.get("kind", "control"), state["session_id"])
-    # Cancellation cannot turn a failed or incomplete inventory into permission to delete.
-    return await inventory(runner, source, state)
-
-
-def prepared_control(state, item):
-    """A changed authored control needs a fresh owner choice, not an old omission."""
-    record = state.get("prepared_controls", {}).get(item["id"])
-    return record is not None and _handoff_definition(record) == _handoff_definition(item["record"])
-
-
 async def prepare(runner, source, state):
     from gateway.telegram_retire_prepare import queue_preparation
     await settle_handoffs(runner, source, state)
@@ -731,7 +554,7 @@ async def prepare(runner, source, state):
                        "summary": state["context"],
                        "history": "Prior decisions, evidence and limits remain searchable in source_session."}}
         if context["id"] not in state["handoffs"]:
-            selected.append((context, dest, False))
+            selected.append((context, dest))
     for item in items:
         if item["id"] in state["handoffs"]:
             if state["handoffs"][item["id"]].get("unassigned_task"):
@@ -739,8 +562,6 @@ async def prepare(runner, source, state):
             raise RuntimeError(f"Previously handed-off work still targets this topic: {item['id']}")
         selector = owners.get(item["id"]) or state.get("target")
         if not selector:
-            if item["kind"] in {"goal", "loop"} and prepared_control(state, item):
-                continue  # The preparation decision left this control unowned for deletion.
             # An exact-title hit is a candidate, not proof of subject ownership.
             # The normal session turn verifies the context and records a choice.
             unresolved.append(item)
@@ -750,17 +571,11 @@ async def prepare(runner, source, state):
         except ValueError as exc:
             unresolved.append({**item, "blocked_owner": selector, "blocked_reason": str(exc)})
             continue
-        # A destination that already runs its own goal or loop receives this one as a task, never as a
-        # new topic (2026-10-30: "choose a compatible successor" made retiring topics create new ones).
-        task_only = item["kind"] in {"goal", "loop"} and open_control(await runner._session_db.get_meta(
-            f"{item['kind']}:{dest['session_id']}"))
-        selected.append((item, dest, task_only))
-    for item, dest, task_only in selected:
+        selected.append((item, dest))
+    for item, dest in selected:
         # Save the intent before either external side effect. Both receipt and
         # assignment routes have stable keys and readbacks on restart.
         handoff = {"item": item, "destination": dest, "moved": False}
-        if task_only:
-            handoff["task_only"] = True
         state["handoffs"][item["id"]] = handoff
         await save(runner, source, state)
         await settle_handoff(runner, source, state, handoff)
@@ -770,7 +585,6 @@ async def prepare(runner, source, state):
     # destinations. Nothing can be deleted on an incomplete/failed inventory.
     try:
         remaining = await inventory(runner, source, state)
-        remaining = await reconcile_controls(runner, source, state, remaining)
     except WorkInProgress as exc:
         return await queue_preparation(runner, source, state, [], busy=str(exc))
     if remaining:

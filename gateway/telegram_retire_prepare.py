@@ -23,17 +23,13 @@ def validate_decision(existing, owners, generation):
     if owners is not None and (not isinstance(owners, dict)
                                or any(not isinstance(k, str) or not isinstance(v, str) or not v.strip()
                                       for k, v in owners.items())):
-        raise TopicRequestError("Retirement owners must map item IDs to live topic titles.")
+        raise TopicRequestError("Retirement owners must map open obligation IDs to live topic titles. Goals and loops are cleared, not assigned.")
 
 
 async def save_decision(runner, source, state, previous, generation, retry_of):
     """A queued wake alone is not a model owner decision; its fenced reply is."""
     from gateway.telegram_retire import save
     decided = bool(generation and previous.get("preparation"))
-    if decided:
-        state["prepared_controls"] = {item["id"]: item["record"]
-                                      for item in previous["preparation"]["items"]
-                                      if item["kind"] in {"goal", "loop"}}
     if state is not previous or decided:
         await save(runner, source, state, force=True, expected_generation=generation, retry_of=retry_of)
 
@@ -78,11 +74,9 @@ async def queue_preparation(runner, source, state: dict, items: list[dict], *, b
         "similarity or recency. Merge into the existing live topic that owns the same lasting subject. "
         "Delete when the work is complete and nothing lasting remains. Preserve useful unfinished work: "
         "hand each item to an existing live topic: the merge target by default, or a verified existing owner. "
-        "Never create a new topic during retirement: work whose destination already runs its own goal or loop "
-        "arrives there as a task. "
-        "Do not use an Inbox or generic retirement queue. Choosing delete clears unowned source goals and loops "
-        "at finalization; use owners to keep them in a verified live topic. Preserve standing commitments "
-        "with owners rather than leaving them unowned. Never overwrite destination goals/loops. "
+        "Never create a new topic or use an Inbox or generic retirement queue. "
+        "Retirement clears source goals and loops in place, including paused ones. Do not give them owners. "
+        "Preserve durable tasks, delivery crons, tickets and other unfinished obligations. "
         "Stop only proven disposable machinery whose purpose has ended, using "
         "its normal control path. Settle completed execution claims normally, never transfer tokens. "
         "If claims are still executing, wait silently and do not requeue retirement just to poll them. "
