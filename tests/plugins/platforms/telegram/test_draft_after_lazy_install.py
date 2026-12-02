@@ -40,9 +40,9 @@ from gateway.platform_registry import platform_registry
 platform_registry.get("telegram")
 # Before the lazy install finishes, a disconnected adapter must still fail softly.
 from types import SimpleNamespace
-from plugins.platforms.telegram.telegram_flood_window import send_draft as send_draft_unbound
+from plugins.platforms.telegram.adapter import TelegramAdapter
 try:
-    disconnected = asyncio.run(send_draft_unbound(SimpleNamespace(_bot=None), "123", 7, "preview", None))
+    disconnected = asyncio.run(TelegramAdapter.send_draft(SimpleNamespace(_bot=None), "123", 7, "preview", None))
     preinstall_disconnected = {"success": disconnected.success, "error": disconnected.error}
 except Exception as exc:
     preinstall_disconnected = {"raised": f"{type(exc).__name__}: {exc}"}
