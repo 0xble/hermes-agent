@@ -731,6 +731,29 @@ async def test_queued_batch_regroups_transferred_sibling_and_retries_only_new_ro
     assert deliver.await_args.args[0][0]["thread_id"] == "18"
 
 
+def test_retirement_ignores_completed_delegation_without_a_completion_event(tmp_path, monkeypatch):
+    from tools import async_delegation as delegation
+
+    monkeypatch.setattr(delegation, "_db_path", lambda: tmp_path / "state.db")
+    with delegation._transaction() as conn:
+        conn.executemany("""INSERT INTO async_delegations
+            (delegation_id, origin_session, parent_session_id, state, dispatched_at, updated_at,
+             delivery_state, task_json, event_json, result_json)
+            VALUES (?, 'old-key', 'old', ?, 1, 1, 'pending', '{}', ?, '{}')""", [
+                ("completed-review", "completed", None),
+                ("pending-event", "completed", '{"type":"async_delegation"}'),
+                ("pending-outbox", "completed", None),
+                ("running", "running", None),
+            ])
+        conn.execute("""INSERT INTO async_delegation_events
+            (event_id, delegation_id, event_kind, event_json, delivery_state, created_at, updated_at)
+            VALUES ('event', 'pending-outbox', 'terminal', '{"type":"async_delegation"}', 'pending', 1, 1)""")
+    assert {row["delegation_id"] for row in delegation.retirement_inventory("old-key", "old")} == {
+        "pending-event", "pending-outbox", "running"}
+    review = delegation.get_durable_delegation("completed-review")
+    assert review is not None and review["state"] == "completed" and review["result"] == {}
+
+
 def test_durable_delegation_handoff_and_queued_snapshot_refresh(tmp_path, monkeypatch):
     from tools import async_delegation as delegation
     monkeypatch.setattr(delegation, "_db_path", lambda: tmp_path / "state.db")
