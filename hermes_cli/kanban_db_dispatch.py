@@ -159,6 +159,9 @@ class DispatchResult:
     """Memory pressure that restricted this tick: ``"critical"`` (no new
     workers), ``"elevated"`` (at most one), ``None`` (no restriction).
     Reclaim/promotion bookkeeping still ran; deferred tasks stay queued."""
+    writer_pressure: bool = False
+    """True when this tick spawned nothing because the in-process state.db writer was
+    convoyed (a write waited 10 s or more). Deferred tasks stay queued."""
 
 
 def describe_suppression(results: Iterable[Optional[DispatchResult]]) -> str:
@@ -184,6 +187,8 @@ def describe_suppression(results: Iterable[Optional[DispatchResult]]) -> str:
                 caps[label] = max(cap, caps.get(label, cap))
         if res.memory_pressure:
             pressures.add(res.memory_pressure)
+        if res.writer_pressure:
+            counts["writer_pressure"] = counts.get("writer_pressure", 0) + 1
     parts = [f"{k}={v}" for k, v in sorted(counts.items())]
     parts.extend(f"{name}={running}/{limit}" for name, (running, limit) in caps.items())
     parts.extend(f"memory_pressure={p}" for p in sorted(pressures))
@@ -673,7 +678,7 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None) -> list[str
         "  AND COALESCE(r.started_at, t.started_at) IS NOT NULL "
         "  AND t.worker_pid IS NOT NULL"
     ).fetchall()
-    from hermes_cli.kanban_owner_recovery import free_owner_restart, owner_reclaim_blocked, owner_reclaim_blocked_after_kill
+    from hermes_cli.kanban_owner_recovery import owner_reclaim_blocked, owner_reclaim_blocked_after_kill, owner_restart_metadata
     for row in rows:
         if owner_reclaim_blocked(conn, row["id"]):
             continue
@@ -717,7 +722,7 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None) -> list[str
                 continue
             retry_status = _kb._retry_status_for_run(conn, tid)
             # The owner restarted under this run: its clock ran through the restart, not the card's work.
-            restart = free_owner_restart(conn, tid)
+            restart = owner_restart_metadata(conn, tid)
             cur = conn.execute(
                 "UPDATE tasks SET status = ?, claim_lock = NULL, "
                 "claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL, "
@@ -733,7 +738,7 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None) -> list[str
                     "limit_seconds": limit,
                     "sigkill": killed,
                     "retry_status": retry_status,
-                    **({"owner_restart": True} if restart else {}),
+                    **restart,
                 }
                 run_id = _kb._end_run(
                     conn, tid, outcome="timed_out", status="timed_out",
@@ -747,7 +752,7 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None) -> list[str
         if cur.rowcount == 1:
             _record_task_failure(
                 conn, tid,
-                error=error, infrastructure=restart,
+                error=error, infrastructure=bool(restart),
                 outcome="timed_out",
                 release_claim=False,
                 end_run=False,
@@ -1167,7 +1172,7 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
             # A managed run's authority-recorded exit (its bound interpreter's, under this claim).
             exit_code = managed_run_exit_code(conn, row["id"], pid, row["claim_lock"])
             dead = _classify_dead_worker(pid, row["claim_lock"], exit_code, task_id=row["id"], board=board)
-            apply_attempt_note(conn, row["id"], pid, dead)
+            apply_attempt_note(conn, row["id"], pid, dead, exit_code=exit_code)
             retry_status = _kb._retry_status_for_run(conn, row["id"])
             dead.event_payload["retry_status"] = retry_status
             cur = conn.execute(
@@ -2177,6 +2182,18 @@ def _tick_spawn_budget(
             spawn_budget = remaining
 
     if result.host_cap is not None or result.board_cap is not None:
+        return False, None
+
+    # Writer-pressure guard: workers share one in-process state.db writer. While a write has recently
+    # waited 10 s or more, another worker only adds a waiter, and a waiter past its patience exits
+    # unsaved (WriterMutexTimeout). Hold spawns until the convoy has been quiet for the hold window.
+    from persistence.sqlite._state.write import writer_pressure_remaining_s
+    if (hold_s := writer_pressure_remaining_s()) > 0:
+        result.writer_pressure = True
+        _kb._log.warning(
+            "kanban dispatch: state.db writer is convoyed; spawning no new workers for %.0fs "
+            "(deferred, not dropped)", hold_s,
+        )
         return False, None
 
     # Memory-pressure guard: a static cap can't see the host's actual state.

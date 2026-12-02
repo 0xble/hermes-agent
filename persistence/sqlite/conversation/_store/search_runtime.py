@@ -85,6 +85,11 @@ def _queue_for(db):
         return _queues.setdefault(db._read_budget, _ReaderQueue())
 
 
+def active_searches(db) -> int:
+    """Search slots currently held on this file (diagnostic only)."""
+    return _queue_for(db).active
+
+
 def _priority():
     # Unknown/library callers use FIFO with interactive calls. Production cron
     # scopes bind origin/cron status, while inline children inherit parent source.

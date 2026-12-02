@@ -260,16 +260,25 @@ def owner_restart_streak(conn, task_id) -> int:
     return streak
 
 
-def free_owner_restart(conn, task_id, lost=None) -> bool:
-    """True when the current run ended for its owner's restart and the card has a free restart left.
+def _restart_metadata(conn, task_id, lost, exit_code):
+    """An exact-run result beats a loss note. Cap inferred recoveries, not explicit Stops."""
+    from hermes_cli.turn_exit import KANBAN_OWNER_STOP_EXIT_CODE
+    if exit_code == KANBAN_OWNER_STOP_EXIT_CODE or (
+        exit_code is None and lost.get('restart') is True and lost.get('drain_stop') is True
+    ):
+        return {'owner_restart': True, 'infrastructure': True}
+    if exit_code is None and lost.get('restart') is True and owner_restart_streak(conn, task_id) < OWNER_RESTART_LIMIT:
+        return {'owner_restart': True}
+    return {}
 
-    The evidence is the owner's own ``worker_lost`` with ``restart`` (``session_kanban.record_worker_loss``).
-    Within ``OWNER_RESTART_LIMIT`` consecutive restarts the attempt is re-queued without charging the
-    card's retry budget; past it, the restart is charged like any failure.
-    """
+
+def owner_restart_metadata(conn, task_id, lost=None) -> dict:
+    """The uncharged verdict, if any, for a TTL reclaim or a runtime timeout."""
     if lost is None:
         lost = _latest_run_event(conn, task_id, "worker_lost")
-    return bool(lost.get("restart")) and owner_restart_streak(conn, task_id) < OWNER_RESTART_LIMIT
+    task = conn.execute('SELECT worker_pid, claim_lock FROM tasks WHERE id=?', (task_id,)).fetchone()
+    code = managed_run_exit_code(conn, task_id, task['worker_pid'], task['claim_lock']) if task else None
+    return _restart_metadata(conn, task_id, lost, code)
 
 
 def reclaim_verdict(conn, task_id, claim_lock) -> tuple[str, dict]:
@@ -278,11 +287,11 @@ def reclaim_verdict(conn, task_id, claim_lock) -> tuple[str, dict]:
     charged, and counted toward the card's restart streak)."""
     lost = _latest_run_event(conn, task_id, "worker_lost")
     note = owner_attempt_note(conn, task_id, lost)
-    extra = {"owner_restart": True} if free_owner_restart(conn, task_id, lost) else {}
+    extra = owner_restart_metadata(conn, task_id, lost)
     return f"stale_lock={claim_lock}" + (f" [{note}]" if note else ""), extra
 
 
-def apply_attempt_note(conn, task_id, pid, dead) -> None:
+def apply_attempt_note(conn, task_id, pid, dead, *, exit_code=None) -> None:
     """Fold the owner's own record of how the attempt ended into ONE dead worker's booking.
 
     A bound interpreter whose ``worker_result`` says exit 0 after its managed execution was
@@ -290,16 +299,21 @@ def apply_attempt_note(conn, task_id, pid, dead) -> None:
     turn never finished, so it books as a crash and charges the breaker, and the
     protocol-violation streak (which reads the persisted payload) does not count it. A loss the
     owner recorded as its own restart, or an owner-stop exit, books as a re-queue instead with no
-    charge, until the card's restart streak reaches ``OWNER_RESTART_LIMIT``.
+    charge. Only inferred recoveries are subject to ``OWNER_RESTART_LIMIT``.
     """
     lost = _latest_run_event(conn, task_id, "worker_lost")
-    restart = dead.owner_restart or (bool(lost.get("restart")) and not (dead.rate_limited or dead.terminal_provider))
+    from hermes_cli.turn_exit import KANBAN_OWNER_STOP_EXIT_CODE
+    evidence = KANBAN_OWNER_STOP_EXIT_CODE if dead.owner_restart else exit_code
+    extra = {} if dead.rate_limited or dead.terminal_provider else _restart_metadata(conn, task_id, lost, evidence)
+    restart = bool(extra) or (evidence is None and lost.get('restart') is True
+                              and not (dead.rate_limited or dead.terminal_provider))
     note = owner_attempt_note(conn, task_id, lost) or ("owner restarted" if restart else "")
-    if restart and owner_restart_streak(conn, task_id) < OWNER_RESTART_LIMIT:
+    if extra:
         # The owner stopped under this attempt (its turn never settled): re-queue, never charge.
         dead.owner_restart, dead.protocol_violation, dead.event_kind = True, False, "reclaimed"
         dead.event_payload.pop("protocol_violation", None)
-        dead.event_payload.update(owner_restart=True, exit_kind=dead.kind, **({"worker_lost": lost} if lost else {}))
+        dead.infrastructure = extra.get('infrastructure', False)
+        dead.event_payload.update(extra, exit_kind=dead.kind, **({"worker_lost": lost} if lost else {}))
     elif restart:
         # Past the free streak: this restart is charged as a crash.
         dead.owner_restart, dead.protocol_violation, dead.event_kind = False, False, "crashed"
@@ -385,4 +399,7 @@ def managed_run_exit_code(conn, task_id, worker_pid, claim_lock):
 
     result, bound = latest('worker_result'), latest('worker_bound')
     pids = {worker_pid, *([bound.get('pid')] if bound.get('claim_lock') == claim_lock else [])}
-    return result.get('exit_code') if result.get('claim_lock') == claim_lock and result.get('pid') in pids else None
+    pid, code = result.get('pid'), result.get('exit_code')
+    if type(pid) is int and pid > 0 and pid in pids and result.get('claim_lock') == claim_lock and type(code) is int:
+        return code
+    return None

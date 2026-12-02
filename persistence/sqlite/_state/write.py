@@ -17,6 +17,32 @@ _owner_log_lock = threading.Lock()
 _owner_logged_at: dict[str, float] = {}
 
 
+# A writer that waited this long for the in-process mutex means the single writer is convoyed. The
+# kanban dispatcher reads the mark and holds new spawns for ``WRITER_PRESSURE_HOLD_S``: more workers
+# cannot drain a convoy, they only add waiters, and each waiter past its patience dies unsaved.
+WRITER_PRESSURE_WAIT_S = 10.0
+WRITER_PRESSURE_HOLD_S = 120.0
+_pressure_lock = threading.Lock()
+_pressure_at: float | None = None
+
+
+def note_writer_pressure(acquire_s: float) -> None:
+    """Mark a convoy on long waits, not routine fast refusals by bounded writes."""
+    global _pressure_at
+    if acquire_s >= WRITER_PRESSURE_WAIT_S:
+        with _pressure_lock:
+            _pressure_at = time.monotonic()
+
+
+def writer_pressure_remaining_s() -> float:
+    """Seconds the dispatcher should keep holding spawns after the last convoy mark (0 when clear)."""
+    with _pressure_lock:
+        marked = _pressure_at
+    if marked is None:
+        return 0.0
+    return max(0.0, WRITER_PRESSURE_HOLD_S - (time.monotonic() - marked))
+
+
 class WriterMutexTimeout(sqlite3.OperationalError):
     """The local writer is busy, not a damaged database or a provider failure.
 
@@ -96,7 +122,9 @@ def writer_mutex_until(lock, deadline, *, db=None, site=None):
     With ``db``, the holder (thread name, write callback, acquire time) is recorded on
     ``db._writer_owner`` while held, so a refused waiter can name it. Only code locations are
     recorded: no SQL, parameters or frame locals."""
+    waited_from = time.monotonic()
     if not lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
+        note_writer_pressure(time.monotonic() - waited_from)
         if db is not None:
             _log_writer_owner(db, site)
         raise WriterMutexTimeout(

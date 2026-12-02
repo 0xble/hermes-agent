@@ -8,9 +8,11 @@ This maintenance unit owns the fork patch identity `unicode-tag-strip`.
 
 Model-facing results from `skill_view`, `web_extract`, `web_search`, `browser_*`,
 and `mcp_*` have invisible Unicode TAG characters removed through the existing
-`strip_unicode_tags` helper. Valid emoji tag sequences survive. Clean text is
-returned unchanged, including object identity. `skill_view` is not added to the
-untrusted-wrapping set.
+`strip_unicode_tags` helper. Only subdivision flags listed as
+`RGI_Emoji_Tag_Sequence` in the [Unicode Emoji data](https://www.unicode.org/Public/18.0.0/emoji/emoji-sequences.txt)
+keep their tags. Other sequences lose their tags but retain visible text,
+including a black flag base if present. Clean text retains object identity.
+`skill_view` is not added to the untrusted-wrapping set.
 
 `read_file` is deliberately excluded. `patch` and `write_file` match against
 disk bytes, so a display that hides TAG characters still on disk makes an exact
@@ -19,12 +21,16 @@ disk bytes, so a display that hides TAG characters still on disk makes an exact
 ## Source surfaces
 
 - `agent/tool_dispatch_helpers.py`
+- `tools/ansi_strip.py`
 - `tests/agent/test_tool_dispatch_helpers.py`
+- `tests/tools/test_unicode_tag_strip.py`
 
 ## Upstream status
 
 Upstream already strips TAG characters from MCP tool results, resource content,
-and tool descriptions. Related design: [skills-guard Unicode TAG detection](https://github.com/NousResearch/hermes-agent/pull/6135)
+and tool descriptions, but its [sanitizer](https://github.com/NousResearch/hermes-agent/blob/a6d60eda2aa6d0bf59189a79647ca8e35600a141/utils/text.py)
+does not limit its emoji exception to RGI flags. Related design:
+[skills-guard Unicode TAG detection](https://github.com/NousResearch/hermes-agent/pull/6135)
 detects the channel at skill-install time and does not strip loaded skill,
 web, browser, or file results. No equivalent model-facing strip was found.
 
@@ -35,7 +41,7 @@ web, browser, or file results. No equivalent model-facing strip was found.
 ## Retirement
 
 Remove this patch when released upstream strips the same tool-result paths
-through one shared helper and preserves emoji tag sequences.
+through one shared helper and preserves only RGI subdivision flag sequences.
 
 ## Rollback
 

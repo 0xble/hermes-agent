@@ -252,6 +252,10 @@ class _DirectWarningObservation:
 
 _DIRECT_WARNINGS = _DirectWarningObservation()
 
+# PASSIVE stops at the oldest open read snapshot. Warn when it leaves substantial lag
+# (about 1 GiB at 4 KiB pages).
+_CHECKPOINT_LAG_WARN_PAGES = 262144
+
 
 class StoreHolder:
     """SQLite-backed store for one ``state.db``: many reader threads, one writer (WAL)."""
@@ -394,6 +398,8 @@ class StoreHolder:
         self._loop_reader: Optional[sqlite3.Connection] = None
         self._loop_reader_depth = 0
         self._maintenance_lock = threading.Lock()
+        self._checkpoint_deferred = False
+        self._checkpoint_lag_logged_at = float("-inf")
         self._maintenance_db: Optional[sqlite3.Connection] = None
         # Async token accounting; distinct from self._lock so enqueue/flush never contends with writes.
         self._token_queue: deque = deque()
@@ -1481,13 +1487,14 @@ class StoreHolder:
         return None
 
     @contextmanager
-    def _maintenance_conn(self, *, blocking: bool = False) -> Iterator[Optional[sqlite3.Connection]]:
+    def _maintenance_conn(self, *, blocking: bool = False, checkpoint: bool = False) -> Iterator[Optional[sqlite3.Connection]]:
         """Borrow the holder's maintenance connection without holding the writer lock.
 
-        A concurrent periodic pass skips this run unless *blocking*. Close takes the same
-        maintenance lock before the writer lock, so it cannot retire an in-use connection.
+        A concurrent periodic pass skips this run unless *blocking*, except a *checkpoint* request, which
+        flags itself for the current holder to run on release. Close takes the same maintenance lock
+        before the writer lock, so it cannot retire an in-use connection.
         """
-        if not self._maintenance_lock.acquire(blocking=blocking):
+        if not (self._maintenance_lock.acquire(blocking=blocking) or (checkpoint and self._defer_checkpoint())):
             yield None
             return
         try:
@@ -1508,20 +1515,49 @@ class StoreHolder:
             yield conn
         finally:
             self._maintenance_lock.release()
+            if not checkpoint and self._checkpoint_deferred:
+                self._try_wal_checkpoint()
+
+    def _defer_checkpoint(self) -> bool:
+        """A non-blocking checkpoint found the maintenance connection busy: flag it for the holder to run on release.
+
+        The flag is set before the retry so a holder releasing in between still sees it. Returns True when the
+        retry won the lock (the holder had already released), so the caller proceeds instead of dropping it.
+        """
+        self._checkpoint_deferred = True
+        return self._maintenance_lock.acquire(blocking=False)
+
+    def _note_checkpoint_lag(self, behind_pages: int) -> None:
+        """Warn (once a minute) that a PASSIVE checkpoint left a substantial lag, without assuming the cause."""
+        if behind_pages < _CHECKPOINT_LAG_WARN_PAGES:
+            return
+        now = time.monotonic()
+        if now - self._checkpoint_lag_logged_at < 60.0:
+            return
+        self._checkpoint_lag_logged_at = now
+        from persistence.sqlite.conversation._store.search_runtime import active_searches
+
+        logger.warning(
+            "WAL checkpoint (PASSIVE) left %d pages behind: check for a pinned read snapshot "
+            "(read pool: %d idle connections, search slots held: %d)",
+            behind_pages, self._read_pool.qsize(), active_searches(self))
 
     def _try_wal_checkpoint(self) -> None:
         """Run a best-effort PASSIVE checkpoint outside the writer lock.
 
         macOS fullfsync can wait for the entire device's dirty data. The separate
-        connection allows writes while that barrier runs.
+        connection allows writes while that barrier runs. A maintenance holder services a
+        deferred checkpoint when it releases the connection.
         """
         try:
-            with self._maintenance_conn() as conn:
+            with self._maintenance_conn(checkpoint=True) as conn:
                 if conn is None:
                     return
+                self._checkpoint_deferred = False
                 result = conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
                 if result and result[1] > 0:
                     logger.debug("WAL checkpoint: %d/%d pages checkpointed", result[2], result[1])
+                    self._note_checkpoint_lag(result[1] - result[2])
         except Exception as exc:  # health: allow BLE001 -- a failed checkpoint is logged; the write has committed
             logger.warning("WAL checkpoint (PASSIVE) failed: %s", exc)
 
