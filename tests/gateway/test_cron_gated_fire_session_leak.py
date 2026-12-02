@@ -250,29 +250,34 @@ def test_stalled_suppressed_end_releases_dispatch_guard(owner, monkeypatch):
     jobs = _jobs(owner.home)
     entered, release, finished = threading.Event(), threading.Event(), threading.Event()
     calls = []
+    cleanup_started = []
 
     async def probe():
         _, authority, db = await _serve(owner.home)
-        end = db.sessions.end
+        session_ops = type(db.sessions)
+        end = session_ops.end
 
-        def stalled(session_id, reason):
+        def stalled(sessions, session_id, reason):
             calls.append(session_id)
+            cleanup_started.append(time.monotonic())
             entered.set()
             release.wait(5)
             try:
-                return end(session_id, reason)
+                return end(sessions, session_id, reason)
             finally:
                 finished.set()
 
-        monkeypatch.setattr(db.sessions, 'end', stalled)
+        # A fire acquires its own handle on the same store generation.
+        monkeypatch.setattr(session_ops, 'end', stalled)
         monkeypatch.setattr(scheduler, '_cron_cleanup_timeout_seconds', lambda: 0.02)
         try:
             _make_due(jobs['gate']['id'])
-            start = time.monotonic()
-            assert await asyncio.to_thread(scheduler.tick, verbose=False) == 1
-            assert time.monotonic() - start < 2
-            await _settled(authority)
+            assert await asyncio.wait_for(asyncio.to_thread(scheduler.tick, verbose=False), 10) == 1
             assert entered.is_set() and len(calls) == 1
+            # Bound the cleanup stall, not the cold plugin discovery and script startup before it.
+            assert time.monotonic() - cleanup_started[0] < 2
+            assert not finished.is_set()
+            await _settled(authority)
             assert jobs['gate']['id'] not in scheduler.get_running_job_ids()
             release.set()
             assert await asyncio.to_thread(finished.wait, 2)
