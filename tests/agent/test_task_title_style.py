@@ -24,20 +24,20 @@ def test_prompt_style_selection():
     assert "Name one outcome only" in task
     assert "Use a noun phrase" not in task
     assert f"Aim for {titles.TASK_TITLE_TARGET_CHARS} characters or fewer" in task
-    assert "never cut a word short" in task
+    assert "never cut a word short" in task.lower()
     assert "characters or fewer" not in noun
     for _bad, good in titles._TASK_PROMPT_PAIRS:
         assert len(good) <= titles.TASK_TITLE_TARGET_CHARS, good
 
 
 @pytest.mark.parametrize("style,title,expected", [
-    ("verb_first", "Draft reply to Usman", "Draft reply to Usman"),
+    ("verb_first", "Review day", "Review day"),
     ("verb_first", "Auto-rename Slack threads", "Auto-rename Slack threads"),
-    ("verb_first", "Summarize Science memo", "Summarize Science memo"),
-    ("verb_first", "Reply to Usman discussion", None),
+    ("verb_first", "Implement CI", "Implement CI"),
+    ("verb_first", "Daily Brief Review", None),
+    ("noun", "Daily Brief Review", "Daily Brief Review"),
     # The character target is guidance only: a longer title that fits the hard ceiling is kept.
     ("verb_first", "Apply Max Hodak company-building lessons", "Apply Max Hodak company-building lessons"),
-    ("noun", "Draft reply to Usman", "Draft reply to Usman"),
     ("verb_first", "Friendly greeting", "Friendly greeting"),
     ("verb_first", "Review account renewal options", "Review account renewal options"),
     ("verb_first", "Review " + "x" * 80, None),

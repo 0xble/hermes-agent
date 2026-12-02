@@ -22,9 +22,9 @@ from gateway.run_turn_runner import TurnRunner
 
 
 def _attach(lane):
-    """Attach the title callback for *lane* and return (callback, renames)."""
+    """Attach the title callback for *lane* and return (agent, renames)."""
     renames: list = []
-    source = types.SimpleNamespace(platform=Platform.DISCORD, chat_id="chan-1")
+    source = types.SimpleNamespace(platform=Platform(lane), chat_id="chan-1")
 
     runner = types.SimpleNamespace(
         _is_telegram_topic_lane=lambda src: lane == "telegram",
@@ -47,12 +47,14 @@ def _attach(lane):
     holder._attach_session_title_callback(
         holder, agent, types.SimpleNamespace(source=source, session_key="key-1")
     )
-    return agent._on_session_title, renames
+    return agent, renames
 
 
 @pytest.mark.parametrize("lane", ["telegram", "discord"])
 def test_the_rename_waits_for_the_model_title(lane):
-    callback, renames = _attach(lane)
+    agent, renames = _attach(lane)
+    assert agent._title_style == "verb_first"
+    callback = agent._on_session_title
 
     callback("fix the flaky auth test in log", "derived")
     assert renames == []

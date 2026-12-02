@@ -174,9 +174,10 @@ _TITLE_PROMPT_TEMPLATE = (
 )
 # Good lines fit TASK_TITLE_TARGET_CHARS so the examples model the length the prompt asks for.
 _TASK_PROMPT_PAIRS = (
-    ("Science memo insights", "Summarize Science memo"),
+    ("Daily Brief Review", "Review day"),
+    ("Daily Routine Development Project", "Build daily routine"),
+    ("Continuous Integration Implementation", "Implement CI"),
     ("Slack thread auto-rename", "Auto-rename Slack threads"),
-    ("Reply to Usman discussion", "Draft reply to Usman"),
 )
 # Bad lines only: a Good line can be the legitimately correct title for a similar message.
 _TASK_EXAMPLE_ECHO_REJECT = frozenset(
@@ -191,12 +192,14 @@ _TASK_TITLE_PROMPT_TEMPLATE = (
     "- __WORD_RULE__\n"
     "- __CASE_RULE__\n"
     "- Start with a concrete action verb, then the object, with optional scope. Name one outcome only.\n"
-    "- Infer the task rather than copying filler from the opening message.\n"
+    "- Name the work the conversation is for, not incidental setup or how the user phrased the request. "
+    "For an ongoing conversation, name the work it owns rather than its next small step.\n"
     "- For non-task chit-chat a short non-verb subject is acceptable. Use Friendly greeting for a bare greeting.\n"
     "- Keep proper names and technical terms exact. Never invent a subject or task.\n"
     "- Privacy-safe: omit secrets, credentials, contact details, and sensitive personal specifics.\n"
     f"- Aim for {TASK_TITLE_TARGET_CHARS} characters or fewer so the title fits a phone header. "
-    "Drop qualifiers before the verb or main object, and never cut a word short.\n"
+    "Go longer when a product, project, or key qualifier is needed to tell the task apart. "
+    "Never cut a word short.\n"
     "- No emoji, trailing punctuation, quotes, tool names, or Title: prefix.\n"
     "- Never answer the message. Name it. If the task or subject is unclear, set abstain to true and title empty.\n"
     "__LANGUAGE_RULE__\n__LINK_RULE__\n__INSTRUCTIONS__\n__AVOID_TITLES__\n__ICON_RULE__\n__EXAMPLES__"
@@ -304,7 +307,7 @@ def _title_prompt(*, language: str, recent_titles=None, prefs: Optional[dict] = 
                  "identify the subject; only add a word when it disambiguates.")
     template = _TASK_TITLE_PROMPT_TEMPLATE if task_style else _TITLE_PROMPT_TEMPLATE
     if task_style:
-        case_rule = "Sentence case: capitalize only the first word and proper nouns."
+        case_rule = "Sentence case: capitalize the first word and retain the normal spelling of proper names and acronyms."
     return template.replace("__WORD_RULE__", word_rule) \
         .replace("__CASE_RULE__", case_rule) \
         .replace("__LANGUAGE_RULE__", _LANGUAGE_RULE_PINNED.format(language=language) if language else _LANGUAGE_RULE_MATCH_USER) \

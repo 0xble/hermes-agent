@@ -160,8 +160,10 @@ still matches the miss's `advanced_to` slot, not for the job's whole lifetime.
 Commit one owner failure notice to the existing durable cron delivery outbox
 before advancing the job. Key it by job and canonical scheduled instant so
 repeated scans, queue retries, and a restart between outbox and job-store commits
-cannot duplicate an attempted send. Owner notices bypass local-only normal or
-failure output lanes and use the existing origin/home/incident failure route.
+cannot duplicate an attempted send. Missed-run owner notices use the ordinary
+failure resolver with the explicit non-local `failure_deliver` when configured.
+When the failure override is unset or local, keep the origin/home backstop and
+the incident. Do not let local-only normal output suppress a missed deadline.
 If queue admission fails, do not run or discard the expired occurrence. Group
 repeated missed windows under the same job-and-cause incident by normalizing
 both elapsed durations and the scheduled instant, while retaining an outbox
@@ -175,9 +177,9 @@ No live job or runtime configuration is part of this source-only patch.
 Contract tests: `tests/cron/test_catch_up_lateness.py` and
   `tests/tools/test_cronjob_catch_up_lateness.py`; qualification also covers all
 `tests/cron/` and existing cron tool tests. Retire this patch when the selected
-upstream release preserves both admission/start deadlines and the durable,
-local-lane-independent owner notice. Rollback reverts these source hooks and
-interfaces; an unset field is already backward-compatible. Coordinate the
+upstream release preserves admission/start deadlines, explicit remote failure
+routing and a durable backstop for local or unset lanes. Rollback reverts these
+source hooks and interfaces; an unset field is already backward-compatible. Coordinate the
 owner-alert helper with the separate one-shot-retirement patch: it was not on
 `origin/main` at this patch's base, and both use the same delivery outbox and
 failure-routing contract rather than introducing a transport.

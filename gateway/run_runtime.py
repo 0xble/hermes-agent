@@ -847,6 +847,7 @@ async def settle_gateway_runtime(runner, budget=None, reason=None):
     STOP_TAIL_RESERVE_SECONDS) is logged and left running for recovery. The stop sequence continues:
     the executor quiesce skips the DB close while a writer is live, and process exit releases
     the ownership lock, so raising here would only skip teardown until the watchdog forces the exit."""
+    started = asyncio.get_running_loop().time()
     authorities = _authorities(runner)
     stop_managed_turns(runner, reason)
     from gateway.session_llm_oneshot import stop as stop_oneshots
@@ -892,3 +893,6 @@ async def settle_gateway_runtime(runner, budget=None, reason=None):
     handle = getattr(runner, 'session_api', None)
     if handle is not None:
         await stop_gateway_api(handle)
+    logger.info('Shutdown phase: authority settlement done after %.2fs (budget=%s, tasks=%d)',
+                asyncio.get_running_loop().time() - started,
+                'none' if budget is None else '%.0fs' % budget, len(tasks))

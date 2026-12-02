@@ -56,6 +56,10 @@ Rules:
   - If the original idea is already detailed, preserve its substance and
     just reformat into the sections above.
   - Never add invented requirements the user didn't hint at.
+  - Lines in the current body that start with "Done when:", "Proof:" or
+    "Workspace project:" are a contract with the dispatcher. Copy each one
+    verbatim onto its own plain line in the body, not inside a checklist
+    item, bullet or bold.
   - No preamble, no closing remarks, no code fences around the JSON.
   - Output only the JSON object and nothing else.
 """
@@ -114,6 +118,32 @@ def _title_body(parsed: dict) -> tuple[Optional[str], Optional[str]]:
     either None when missing/blank."""
     title = _nonblank(parsed.get("title"))
     return (title.strip() if title else None), _nonblank(parsed.get("body"))
+
+
+_CONTRACT_LABELS = ("Done when", "Proof", "Workspace project")
+_CONTRACT_LINE_RE = re.compile(
+    r"^[ \t]*(" + "|".join(_CONTRACT_LABELS) + r"):[ \t]*\S.*$", re.M | re.I)
+
+
+def _contract_lines(body: Optional[str]) -> dict[str, str]:
+    """First plain ``Done when:``/``Proof:``/``Workspace project:`` line per label."""
+    found: dict[str, str] = {}
+    for m in _CONTRACT_LINE_RE.finditer(body or ""):
+        found.setdefault(m.group(1).lower(), m.group(0).strip())
+    return found
+
+
+def _keep_contract_lines(old_body: Optional[str], new_body: Optional[str]) -> Optional[str]:
+    """Re-append contract lines the rewrite dropped or buried in a checklist item.
+
+    The kanban-task-bridge plugin blocks a card without plain ``Done when:`` and ``Proof:``
+    lines, so a rewrite that loses them sends the card around triage again.
+    """
+    if new_body is None:
+        return None
+    kept = _contract_lines(new_body)
+    missing = [line for label, line in _contract_lines(old_body).items() if label not in kept]
+    return new_body.rstrip() + "\n\n" + "\n".join(missing) if missing else new_body
 
 
 def _profile_author(default: str = "specifier") -> str:
@@ -219,6 +249,8 @@ def specify_task(
         new_title, new_body = _title_body(parsed)
         if new_body is None and new_title is None:
             return SpecifyOutcome(task_id, False, "LLM response missing title and body")
+
+    new_body = _keep_contract_lines(task.body, new_body)
 
     with kbc.connect_closing() as conn:
         ok = kb.specify_triage_task(

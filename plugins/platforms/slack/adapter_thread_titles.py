@@ -174,7 +174,6 @@ class SlackThreadTitlesMixin:
         if (source.chat_type not in {"dm", "group"} or not source.thread_id
                 or not self._thread_titles_enabled(source)):
             return False
-        agent._title_style = "verb_first"
         loop = ctx._loop_for_step
         upgrade = "_upgrade_assistant_thread_title" if source.chat_type == "dm" else "_title_channel_thread_root"
 

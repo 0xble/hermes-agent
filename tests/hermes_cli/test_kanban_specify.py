@@ -95,6 +95,45 @@ def test_specify_task_happy_path(kanban_home):
 
 
 
+_CONTRACT_BODY = (
+    "Fix it.\nDone when: export runs green\nProof: link to the run\n"
+    "Workspace project: ~/Workspace/projects/hermes-kanban"
+)
+
+
+def _specified_body(old_body, reply_body):
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="rough", body=old_body, triage=True)
+    p, _ = _patch_aux_client(jsonlib.dumps({"title": "Refined", "body": reply_body}))
+    with p:
+        assert spec.specify_task(tid, author="ace").ok
+    with kbc.connect() as conn:
+        return kb.get_task(conn, tid).body
+
+
+def test_specify_restores_contract_lines_the_reply_buried_in_checklist(kanban_home):
+    body = _specified_body(
+        _CONTRACT_BODY,
+        "**Goal**\nx\n**Acceptance criteria**\n- [ ] Done when: export runs green\n- [ ] Proof: link to the run",
+    )
+    lines = body.splitlines()
+    assert "Done when: export runs green" in lines
+    assert "Proof: link to the run" in lines
+    assert "Workspace project: ~/Workspace/projects/hermes-kanban" in lines
+
+
+def test_specify_does_not_duplicate_contract_lines_the_reply_kept(kanban_home):
+    reply = "**Goal**\nx\n\n" + _CONTRACT_BODY.split("\n", 1)[1]
+    body = _specified_body(_CONTRACT_BODY, reply)
+    assert body == reply
+
+
+def test_specify_leaves_body_alone_when_original_has_no_contract(kanban_home):
+    assert _specified_body("rough idea", "**Goal**\nx") == "**Goal**\nx"
+
+
+def test_specifier_prompt_requires_plain_contract_lines():
+    assert "Done when:" in spec._SYSTEM_PROMPT and "verbatim" in spec._SYSTEM_PROMPT
 
 
 # ---------------------------------------------------------------------------

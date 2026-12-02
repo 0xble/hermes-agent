@@ -1,7 +1,7 @@
 # Kanban card dispatch hardening
 
 Fork patch identity: `kanban-card-dispatch`.
-Contract tests: `tests/hermes_cli/test_kanban_host_cap.py`, `tests/hermes_cli/test_kanban_infrastructure_worker_loss.py`, `tests/hermes_cli/test_kanban_managed_worker_loss.py`, `tests/gateway/test_kanban_notifier.py`, `tests/gateway/test_kanban_result_exit.py`.
+Contract tests: `tests/hermes_cli/test_kanban_host_cap.py`, `tests/hermes_cli/test_kanban_infrastructure_worker_loss.py`, `tests/hermes_cli/test_kanban_managed_worker_loss.py`, `tests/gateway/test_kanban_notifier.py`, `tests/gateway/test_kanban_result_exit.py`, `tests/hermes_cli/test_kanban_worker_argv_safe_path.py`.
 
 ## Required behavior
 
@@ -35,6 +35,10 @@ Contract tests: `tests/hermes_cli/test_kanban_host_cap.py`, `tests/hermes_cli/te
   its guidance precedes the handoff. The event payload keeps its 400-character first line, which
   keeps board events and the dashboard stream small, and the chat ping keeps its one-line preview.
   A failed run read falls back to the event's summary.
+- The worker client starts as `python -P -m hermes_cli.kanban_worker_client` with the task
+  workspace as cwd, so a workspace that is a hermes-agent checkout never shadows the running
+  release's modules. The flag is used instead of `PYTHONSAFEPATH` because the gateway the client
+  may start does not inherit it. Adopted from NousResearch/hermes-agent#159413 (issue #126127).
 
 ## Scope and retirement
 
