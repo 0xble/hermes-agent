@@ -404,12 +404,6 @@ def is_grok_46_family(model: str) -> bool:
     return name == "grok-4.6" or name.startswith("grok-4.6-")
 
 
-def grok_supports_xhigh_effort(model: str) -> bool:
-    """Whether the Grok family accepts xhigh on xAI Responses."""
-    name = (model or "").strip().lower().replace("_", "-").rsplit("/", 1)[-1]
-    return any(name == family or name.startswith(family + "-") for family in ("grok-4.6", "grok-4.7"))
-
-
 # Claude models that accept ``speed: "fast"`` (https://platform.claude.com/docs/en/build-with-claude/fast-mode).
 # Exact ids, not a family prefix: Opus 4.7 answers the parameter with an error, Opus 4.6 silently
 # runs and bills at standard speed, and a future Opus is unsupported until the docs list it.

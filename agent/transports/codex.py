@@ -12,7 +12,7 @@ from typing import Any, Callable, Optional
 
 from agent.reasoning_effort import (
     CODEX_ASTRA_EFFORTS, CODEX_LEGACY_EFFORTS,
-    XAI_GROK46_EFFORTS, XAI_LEGACY_EFFORTS, clamp_effort, is_astra_model,
+    XAI_GROK46_EFFORTS, XAI_LEGACY_EFFORTS, clamp_effort, grok_supports_xhigh_effort, is_astra_model,
     # Same declared vocabulary + shared clamp as the main Codex transport (agent.reasoning_effort):
     # per-model — "max" availability varies; "minimal"/"ultra" clamp to a listed level.
     codex_supported_efforts,
@@ -312,8 +312,6 @@ def _resolve_reasoning(model: str, params: dict[str, Any]) -> tuple[Any, bool]:
     # repeatedly leaked internal levels like "ultra" to the wire (#89503 class) or clamped one rung below a
     # model's real ceiling (#87279).
     if params.get("is_xai_responses", False):
-        from agent.model_metadata import grok_supports_xhigh_effort
-
         supported = XAI_GROK46_EFFORTS if grok_supports_xhigh_effort(model) else XAI_LEGACY_EFFORTS
     else:
         base_url = params.get("base_url")

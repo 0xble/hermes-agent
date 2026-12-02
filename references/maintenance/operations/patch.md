@@ -225,5 +225,5 @@ See [Subagent Process Handoff Route](../../../maintenance/subagent-process-hando
 
 - **Behavior:** Grok 4.7 uses its documented 500K context window, discards a stale 256K fallback, and passes low through xhigh to xAI Responses. Grok 4.6 priority routing is unchanged.
 - **Upstream:** Scoped metadata backport from `59ba55cfe`. [NousResearch/hermes-agent#121814](https://github.com/NousResearch/hermes-agent/pull/121814) covers the effort fix. Remove this patch once upstream provides both behaviors and the regressions pass against that revision.
-- **Verification:** `pytest tests/agent/test_model_metadata.py tests/agent/transports/test_codex_transport.py`.
+- **Verification:** `pytest tests/agent/model_metadata tests/agent/transports/codex_transport`.
 - **Rollback:** Restore working model pins before reverting the isolated commit carrying `Fork-Patch: grok-47-reasoning-effort` if the migration has run.

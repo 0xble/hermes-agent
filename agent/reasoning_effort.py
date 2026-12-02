@@ -44,9 +44,16 @@ DAYBREAK_MODEL_IDS: frozenset[str] = frozenset(
     {"gpt-daybreak-blue-latest", "gpt-daybreak-blue-latest-900k"}
 )
 
-#: xAI Responses — Grok 4.6+ accepts xhigh; older Grok tops out at high.
+#: xAI Responses — Grok 4.6 and 4.7 accept xhigh; older Grok tops out at high.
 XAI_GROK46_EFFORTS: tuple[str, ...] = ("low", "medium", "high", "xhigh")
 XAI_LEGACY_EFFORTS: tuple[str, ...] = ("low", "medium", "high")
+
+
+def grok_supports_xhigh_effort(model: str) -> bool:
+    """Whether the Grok family accepts xhigh on xAI Responses."""
+    name = (model or "").strip().lower().replace("_", "-").rsplit("/", 1)[-1]
+    return any(name == family or name.startswith(family + "-") for family in ("grok-4.6", "grok-4.7"))
+
 
 #: Actual Computer relays (SGLang/vLLM).
 ACTUAL_RELAY_EFFORTS: tuple[str, ...] = ("none", "low", "medium", "high", "max")

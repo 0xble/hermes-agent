@@ -1,0 +1,1 @@
+"""Model metadata regression tests."""
