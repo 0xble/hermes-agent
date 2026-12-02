@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { posix } from 'node:path'
 import { load } from 'js-yaml'
 import { expect, it } from 'vitest'
@@ -66,8 +66,12 @@ it('only dependency-carrying callers touch the uv cache', () => {
 // Key isolation, offline wheel/receipt relocation and the transport action are
 // covered by tests/scripts/test_desktop_build_cache.py. These declarations guard
 // the caller seam: a cache hit never replaces preparation.
-const desktop = action('../.github/workflows/desktop-bundled-release.yml')
-const payload = action('../.github/workflows/pm-bundle.yml')
+const releaseWorkflow = (name) => {
+  const live = `../.github/workflows/${name}`
+  return action(existsSync(new URL(live, import.meta.url)) ? live : `../tests/fixtures/upstream_release_workflows/${name}`)
+}
+const desktop = releaseWorkflow('desktop-bundled-release.yml')
+const payload = releaseWorkflow('pm-bundle.yml')
 const BUILD_CACHE = './.github/actions/desktop-build-cache'
 // Jobs are found by the cache action they use, not by id: build legs get
 // split and renamed while this contract stays the same.

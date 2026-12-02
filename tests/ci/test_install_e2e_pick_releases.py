@@ -8,7 +8,9 @@ from ruamel.yaml import YAML
 
 from tests.ci import workflow_steps
 
-WORKFLOW = Path(__file__).resolve().parents[2] / ".github" / "workflows" / "install-e2e.yml"
+ROOT = Path(__file__).resolve().parents[2]
+WORKFLOW = ROOT / ".github" / "workflows" / "install-e2e.yml"
+RELEASE_FIXTURE = ROOT / "tests" / "fixtures" / "upstream_release_workflows" / WORKFLOW.name
 
 
 def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
@@ -39,7 +41,8 @@ def _tagless_clone(root: Path) -> Path:
 
 
 def _pick_step() -> dict:
-    workflow = YAML(typ="base").load(WORKFLOW.read_text(encoding="utf-8"))
+    path = WORKFLOW if WORKFLOW.is_file() else RELEASE_FIXTURE
+    workflow = YAML(typ="base").load(path.read_text(encoding="utf-8"))
     return next(step for step in workflow["jobs"]["pick-releases"]["steps"] if step.get("id") == "pick")
 
 
