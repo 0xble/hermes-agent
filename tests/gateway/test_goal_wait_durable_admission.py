@@ -856,3 +856,33 @@ async def test_user_preemption_does_not_rearm_through_post_turn(parked):
     state = goals.load_goal(sid)
     assert state.waiting_since == 0 and state.consecutive_continuation_failures == 0
     assert rows() == []
+
+
+@pytest.mark.asyncio
+async def test_exhausted_continuation_retry_pauses_without_rearm(parked):
+    runner, _adapter, _authority, source, sid, _key, manager, rows, _calls = parked
+    manager.stop_waiting()
+    event = captured_event(runner, source, sid, manager)
+    event.metadata['gateway_internal_retry_count'] = 1
+    runner._final_text_for_post_turn_hooks = lambda result, event=None: ''
+    runner._post_turn_loop_completion = AsyncMock()
+    runner._retry_failed_synthetic_event = AsyncMock(return_value=False)
+    await runner._run_post_turn_hooks(
+        agent_result={'final_response': '', 'failed': True}, source=source, is_internal=True, event=event,
+    )
+    state = goals.load_goal(sid)
+    assert state.status == 'paused' and state.paused_reason == 'synthetic turn retry exhausted'
+    assert state.waiting_since == 0 and state.consecutive_continuation_failures == 0
+    assert rows() == []
+
+
+@pytest.mark.asyncio
+async def test_stop_latched_route_does_not_rearm(parked, monkeypatch):
+    runner, _adapter, _authority, source, sid, key, manager, rows, _calls = parked
+    latched = []
+    monkeypatch.setattr(runner, '_user_stop_latched', lambda *keys: latched.append(keys) or True)
+    await _continuation_post_turn(runner, source, sid, manager, {'final_response': '', 'failed': True})
+    state = goals.load_goal(sid)
+    assert state.waiting_since == 0 and state.consecutive_continuation_failures == 0
+    assert latched and latched[0][0] == key
+    assert rows() == []

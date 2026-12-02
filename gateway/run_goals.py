@@ -999,7 +999,8 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin):
             return False
 
     async def _rearm_failed_goal_continuation(
-        self, *, event: Any, agent_result: Any, session_entry: Any, invalidation_epoch: Optional[int] = None,
+        self, *, event: Any, agent_result: Any, source: Any, session_entry: Any,
+        invalidation_epoch: Optional[int] = None,
     ) -> Optional[str]:
         """Re-arm an active goal when its synthetic continuation never produced a response.
 
@@ -1012,18 +1013,21 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin):
         if agent_result.get("interrupt_source") == "gateway_user_turn_preemption":
             return None
         # Gateway shutdown/watchdog/transport interrupts are retryable; only a real user
-        # preemption owns the session and is excluded above.
-        key = self._session_key_for_source(getattr(session_entry, "origin", None))
+        # preemption owns the session and is excluded above. Fence on the same route key the
+        # post-turn evaluator and the failed-turn retry use, and on the evaluator's turn state.
+        key = self._session_key_for_source(source)
+        entry_key = getattr(session_entry, "session_key", "") or ""
         if invalidation_epoch is not None and self._session_invalidation_epoch(key) != invalidation_epoch:
+            return None
+        if getattr(self, "_user_stop_latched", lambda *_keys: False)(key, entry_key):
             return None
         # A queued human input is the owner of the next turn. Do not install a wait behind it;
         # the human turn's normal post-turn evaluation will either continue or park the goal.
-        adapter = self._delivery_adapter_for(getattr(session_entry, "origin", None))
+        adapter = self._delivery_adapter_for(source)
         if key and adapter and self._queue_depth(key, adapter=adapter) > 0:
             return None
-        identity = self._post_turn_goal_identity(event)
-        instance = identity.get("goal_instance")
-        turn_state = getattr(self, "_peek_session_state", lambda _key: None)(key)
+        instance = self._post_turn_goal_identity(event).get("goal_instance")
+        turn_state = getattr(self, "_peek_session_state", lambda _key: None)(entry_key)
         turn_started_at = (turn_state.conversation.last_turn_started_at or None) if turn_state else None
         def _rearm():
             from hermes_cli.goals import GoalManager
@@ -1034,6 +1038,23 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin):
             )
         return await self._run_in_executor_with_context(_rearm)
 
+    async def _maybe_rearm_failed_goal_continuation(
+        self, *, event: Any, successful: bool, retry_scheduled: bool, exhausted_synthetic: bool,
+        agent_result: Any, source: Any, session_entry: Any, invalidation_epoch: Optional[int],
+    ) -> None:
+        """Re-arm only a failed continuation nothing else settles: a scheduled retry owns the
+        next turn, and an exhausted retry pauses the goal instead."""
+        if event is None or successful or retry_scheduled or exhausted_synthetic:
+            return
+        try:
+            await self._rearm_failed_goal_continuation(
+                event=event, agent_result=agent_result, source=source,
+                session_entry=session_entry, invalidation_epoch=invalidation_epoch,
+            )
+        except Exception:
+            logger.debug("failed goal continuation re-arm", exc_info=True)
+
+    # health: allow CC -- retry exhaustion warning/pause must remain adjacent to post-turn settlement to preserve the one-retry contract.
     async def _run_post_turn_hooks(
         self, *, agent_result: Any, source: Any, is_internal: bool, event: Any = None,
         invalidation_epoch: Optional[int] = None, existing_session_only: bool = False,
@@ -1080,19 +1101,12 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin):
         except Exception as exc:
             logger.debug("post-turn session resolution failed: %s", exc)
             return
-        # A continuation with no usable final response never reaches the normal evaluator. Re-arm
-        # only this stamped goal turn; identity/CAS checks in GoalManager make late settlement,
-        # replacement, and user preemption no-ops.
-        if (event is not None and is_goal_continuation_event(event)
-                and not retry_scheduled
-                and (not successful or not final_text.strip())):
-            try:
-                await self._rearm_failed_goal_continuation(
-                    event=event, agent_result=agent_result, session_entry=session_entry,
-                    invalidation_epoch=invalidation_epoch,
-                )
-            except Exception:
-                logger.debug("failed goal continuation re-arm", exc_info=True)
+        # A failed continuation never reaches the evaluator; re-arm only this stamped goal turn.
+        await self._maybe_rearm_failed_goal_continuation(
+            event=event, successful=successful, retry_scheduled=retry_scheduled,
+            exhausted_synthetic=exhausted_synthetic, agent_result=agent_result, source=source,
+            session_entry=session_entry, invalidation_epoch=invalidation_epoch,
+        )
         if exhausted_synthetic:
             from gateway.platforms.event import turn_origin_for_event
             origin = turn_origin_for_event(event)

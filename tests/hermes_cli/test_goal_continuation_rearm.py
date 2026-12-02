@@ -93,7 +93,35 @@ def test_user_preemption_is_skipped_by_gateway_recovery(monkeypatch):
     result = asyncio.run(runner._rearm_failed_goal_continuation(
         event=event,
         agent_result={"interrupted": True, "interrupt_source": "gateway_user_turn_preemption"},
-        session_entry=session,
+        source=SimpleNamespace(), session_entry=session,
+    ))
+    assert result is None and not called
+
+
+def test_gateway_recovery_fences_on_the_evaluator_route_key():
+    """The epoch fence reads the post-turn source's key, never a key derived from session origin."""
+    import asyncio
+    from types import SimpleNamespace
+    from gateway.platforms.event import MessageEvent, MessageType
+    from gateway.run_goals import GatewayGoalsMixin
+
+    event = MessageEvent(text="continuation", message_type=MessageType.TEXT, metadata={"goal_continuation": True})
+    source, origin = SimpleNamespace(name="source"), SimpleNamespace(name="origin")
+    runner = object.__new__(GatewayGoalsMixin)
+    runner._session_key_for_source = lambda src: "route" if src is source else "origin-route"
+    epochs = {"route": 2, "origin-route": 1}
+    runner._session_invalidation_epoch = lambda key: epochs[key]
+    called = False
+
+    async def never(*args, **kwargs):
+        nonlocal called
+        called = True
+
+    runner._run_in_executor_with_context = never
+    session = SimpleNamespace(origin=origin, session_key="route", session_id="stopped")
+    result = asyncio.run(runner._rearm_failed_goal_continuation(
+        event=event, agent_result={"failed": True}, source=source, session_entry=session,
+        invalidation_epoch=1,
     ))
     assert result is None and not called
 
@@ -111,3 +139,21 @@ def test_empty_continuation_pauses_at_bound(hermes_home):
     assert state.status == "paused"
     assert state.paused_reason == "continuation turn produced no response 3 times in a row"
     assert state.waiting_since == 0
+
+    # Resuming starts a fresh streak instead of pausing on the next empty continuation.
+    resumed = goals.GoalManager("empty-bound")
+    resumed.resume()
+    assert goals.load_goal("empty-bound").consecutive_continuation_failures == 0
+    assert resumed.rearm_after_empty_continuation(expected_instance=instance) == "rearmed"
+
+
+def test_evaluated_turn_ends_empty_continuation_streak(hermes_home, monkeypatch):
+    manager = goals.GoalManager("empty-streak")
+    manager.set("finish the work")
+    assert manager.state is not None
+    instance = manager.state.created_at
+    assert manager.rearm_after_empty_continuation(expected_instance=instance) == "rearmed"
+    manager.stop_waiting()
+    monkeypatch.setattr(goals, "judge_goal", lambda *a, **k: ("continue", "more work", False, None, False))
+    goals.GoalManager("empty-streak").evaluate_after_turn("made progress", user_initiated=True)
+    assert goals.load_goal("empty-streak").consecutive_continuation_failures == 0
