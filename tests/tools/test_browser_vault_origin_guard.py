@@ -213,3 +213,22 @@ class TestFill:
             out = json.loads(browser_vault_tool.browser_vault_save_login(task_id="t"))
         assert [m.origin for m in store.list_items()] == ["https://bank.example"]
         _refused_before_resolution(out["fill"], backend, page)
+
+    def test_save_login_prompts_for_the_selected_browser_origin(self, monkeypatch):
+        from tools import browser_tool, browser_vault_tool
+
+        task = "hybrid-task"
+        selected = f"{task}::local"
+        monkeypatch.setattr(browser_tool, "_last_session_key", lambda _task: selected)
+        with patch.object(browser_vault_tool, "_focus_bound_origin") as focus, \
+             patch.object(browser_vault_tool, "_current_page_origin", side_effect={
+                 task: "https://cloud.example", selected: "https://local.example",
+             }.__getitem__), \
+             patch("agent.vault_backends.unlock.can_prompt_here", return_value=True), \
+             patch("agent.vault_backends.unlock.get_save_login_prompt_callback") as get_prompt:
+            get_prompt.return_value.return_value = None  # decline without saving any values
+            out = json.loads(browser_vault_tool.browser_vault_save_login(task_id=task))
+
+        assert out["error_type"] == "save_declined"
+        focus.assert_called_once_with(selected, "", "login")
+        get_prompt.return_value.assert_called_once_with("https://local.example", "local.example")
