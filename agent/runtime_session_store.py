@@ -23,6 +23,12 @@ import time
 logger = logging.getLogger(__name__)
 
 OWNER_RESTART_TIMEOUT = 90.0
+# A slow canonical write (WAL checkpoint, writer-lock queue) can outlast one 20 s answer wait while
+# the owner is healthy. The store resends the SAME journal entry to the same owner with this backoff
+# (the last delay repeats); no resend starts past the budget. The owner's (execution, sequence,
+# digest) receipt resolves a resend to the original commit.
+PERSIST_ANSWER_RETRY_SECONDS = 120.0
+PERSIST_ANSWER_RETRY_DELAYS = (1.0, 2.0, 4.0, 8.0, 15.0)
 
 _worker_process = False
 
@@ -59,6 +65,17 @@ class WorkerOwnerLinkLost(WorkerPersistenceError):
 
 class WorkerAnswerTimeout(TimeoutError):
     """The owner did not acknowledge a worker RPC within its receipt budget (a blocked gateway loop)."""
+
+
+def _resend_delays():
+    yield from PERSIST_ANSWER_RETRY_DELAYS
+    while True:
+        yield PERSIST_ANSWER_RETRY_DELAYS[-1]
+
+
+def _wait_for_stop(stop_watch, seconds):
+    """Wait ``seconds`` for the worker's Stop; True when it fired. A persist resend's backoff."""
+    return stop_watch.stopped.wait(seconds)
 
 
 class GatewayHandshakeTimeout(TimeoutError):
@@ -380,6 +397,9 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
         self.lock = threading.RLock()
         self.failure = None
         self.failure_link_lost = False
+        # The worker's WorkerControls (its ``stopped`` and ``finish`` events), set by execute().
+        # A persist that got no answer is resent only while this Stop reader is watching.
+        self.stop_watch = None
         self.path = Path(outbox_dir) / 'pending.json'
         from agent.runtime_session_privacy import open_public_outbox
         self._outbox_owner = open_public_outbox(self)
@@ -451,11 +471,11 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
                 queue_entry(self, operation, payload, best_effort=best_effort)
             return self.retry_pending(_first_send=True)[0]
 
-    def _persist_entry(self, entry):
+    def _persist_entry(self, entry, *, readopt=True):
         try:
             return self.rpc('worker.persist', **self.scope, **entry)
         except WorkerPersistenceError as exc:
-            if str(exc) != 'stale_epoch':
+            if str(exc) != 'stale_epoch' or not readopt:
                 raise
         # The owner refused before mutation. Adopt the existing assignment, then
         # retry the SAME journal entry, never a new sequence or an ambiguous send.
@@ -473,8 +493,11 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
                         discard_refused_entry, journal_admission)
                     with journal_admission(self.scope, self.journal):
                         pass
+                    started = time.monotonic()
                     try:
                         result = self._persist_entry(entry)
+                    except WorkerAnswerTimeout as exc:
+                        result = self._resend_unanswered(entry, exc, started + PERSIST_ANSWER_RETRY_SECONDS)
                     except Exception as exc:
                         # Reopened/retried entries may already have committed under
                         # a lost ACK. A later privacy refusal cannot disprove that.
@@ -495,6 +518,53 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
                 raise
             self.failure = None
             return results
+
+    def _resend_unanswered(self, entry, timeout, deadline):
+        """Resend ``entry``, which got no answer, to the same owner until it answers.
+
+        The owner may have committed it, so the resend is the identical entry and the owner's stored
+        receipt resolves it. Resends run only while the worker's Stop reader is watching (from
+        execute() until the owner's finish), so the owner's Stop is answered when the attempt in
+        flight returns. The backoff waits on that Stop. No resend starts after a Stop, after the
+        reader ends, or past ``deadline`` (the budget from the first send). Each of those ends with
+        the last answer timeout, which reports the owner link's loss as one unanswered persist does.
+        A resend refused as stale_epoch means the owner was replaced; that also ends with the last
+        timeout, never a re-adoption. Any other answer, including a refusal, ends the retry at once.
+        """
+        for attempt, delay in enumerate(_resend_delays(), start=2):
+            if not self._may_resend(deadline, delay):
+                logger.warning('worker_persist_answer_retry_ended execution_id=%s sequence=%s operation=%s '
+                               'attempts=%s: %s', self.scope.get('execution_id'), entry['sequence'],
+                               entry['operation'], attempt - 1, timeout)
+                raise timeout
+            logger.warning('worker_persist_answer_retry execution_id=%s sequence=%s operation=%s attempt=%s: %s',
+                           self.scope.get('execution_id'), entry['sequence'], entry['operation'], attempt, timeout)
+            try:
+                result = self._persist_entry(entry, readopt=False)
+            except WorkerAnswerTimeout as exc:
+                timeout = exc
+                continue
+            except WorkerPersistenceError as exc:
+                if str(exc) == 'stale_epoch':
+                    raise timeout  # the replaced owner settles this execution; never re-adopt here
+                raise
+            logger.info('worker_persist_answer_recovered execution_id=%s sequence=%s operation=%s attempts=%s',
+                        self.scope.get('execution_id'), entry['sequence'], entry['operation'], attempt)
+            return result
+
+    def _may_resend(self, deadline, delay):
+        """Back off ``delay`` (within ``deadline``), then say whether a resend may start: the Stop
+        reader is still watching, no Stop fired, and the budget is not spent."""
+        watch = self.stop_watch
+        if watch is None:
+            return False
+        remaining = deadline - time.monotonic()
+        if watch.stopped.is_set() or watch.finish.is_set() or remaining <= 0:
+            return False
+        if _wait_for_stop(watch, min(delay, remaining)):
+            return False
+        # The wait may have spent the budget or outlived the reader: recheck before sending.
+        return not watch.finish.is_set() and deadline - time.monotonic() > 0
 
     def adopt(self, epoch):
         """Install only a separately verified worker.adopt result; never self-adopt."""
