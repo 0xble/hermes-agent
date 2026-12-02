@@ -13,7 +13,6 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any, Optional, Sequence
 
-from hermes_startup_watchdog import report_startup_progress
 from persistence.core.admin import AdminUnsupported, StoreAdmin
 from persistence.housekeeping.maintenance import AUTO_PRUNE_STALE_OPEN_SOURCES, PruneCriteria
 
@@ -154,6 +153,8 @@ def archive_sessions(store, store_home, older_than_days: Optional[float] = None,
 
 def run_auto_archive(store, idle_days: float = 3, min_interval_hours: int = 24, exclude_pinned: bool = True) -> dict[str, Any]:
     """Idempotent, non-destructive auto-archive of sessions idle for ``idle_days``; the ``last_auto_archive`` state key gates runs within ``min_interval_hours``. Never raises."""
+    from hermes_startup_watchdog import report_startup_progress
+
     result: dict[str, Any] = {"skipped": False, "archived": 0}
     try:
         now = time.time()
@@ -204,6 +205,8 @@ def run_auto_prune_and_vacuum(
 
     *admin* is the store's physical admin handle, or ``AdminUnsupported`` (or None) when the backend has none. With it, the pass holds the auto-maintenance lock (held elsewhere: skipped) and may VACUUM: only when rows were freed, ``min_vacuum_interval_days`` passed since ``last_vacuum``, no other holder blocks it and the freelist ratio is above ``min_vacuum_freelist_ratio``. Without it, the lock and VACUUM steps are skipped. Returns ``{"skipped", "pruned", "closed", "vacuumed"}`` plus ``"freelist_ratio"`` when a VACUUM was considered, ``"vacuum_skipped_holders"`` when holders blocked it and ``"error"`` on failure.
     """
+    from hermes_startup_watchdog import report_startup_progress
+
     result: dict[str, Any] = {"skipped": False, "pruned": 0, "closed": 0, "vacuumed": False}
     if retention_days is None or retention_days < 0:
         # A negative retention would build a future cutoff and match every ended

@@ -327,11 +327,13 @@ def test_recovered_db_rows_survive_fallback_structural_save(monkeypatch, tmp_pat
         sessions_dir,
         GatewayConfig(sessions_dir=sessions_dir, write_sessions_json=False),
     )
+    assert store.persistence is None  # construction no longer opens the active profile store
     # The failed open stays in its backoff through the load, however long the load takes.
-    store._db_handle_cache._unavailable[db_path.parent].next_retry_at = float("inf")
+    cache_key = db_path.parent.resolve()
+    store._db_handle_cache._unavailable[cache_key].next_retry_at = float("inf")
 
     store._ensure_loaded()
-    store._db_handle_cache._unavailable[db_path.parent].next_retry_at = 0
+    store._db_handle_cache._unavailable[cache_key].next_retry_at = 0
 
     current = SessionEntry(
         session_key="agent:main:telegram:dm:current",
@@ -348,7 +350,9 @@ def test_recovered_db_rows_survive_fallback_structural_save(monkeypatch, tmp_pat
         store._entries[current.session_key] = current
         store._save()
 
-    rows = store.persistence.routing.load_routing_entries(routing_scope=scope)
+    recovered = store.persistence
+    assert recovered is not None
+    rows = recovered.routing.load_routing_entries(routing_scope=scope)
     assert set(rows) == {durable.session_key, changed.session_key, current.session_key}
     assert store._entries[durable.session_key].session_id == durable.session_id
     assert (
