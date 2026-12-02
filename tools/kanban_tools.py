@@ -886,16 +886,32 @@ def _handle_schedule(args: dict, **kw) -> str:
     raw_reason = args.get("reason")
     _check(raw_reason is None or isinstance(raw_reason, str), "reason must be a string")
     reason = _redact(raw_reason.strip()) if raw_reason and raw_reason.strip() else None
+    until = args.get("until")
+    _check(until is None or isinstance(until, str), "until must be a string")
+    from hermes_cli.kanban_db_schedule import resolve_deadline
     with _board(args.get("board")) as (kb, conn):
-        # The goal loop treats ``scheduled`` as terminal like ``blocked``, so
-        # parking would bypass the completion judge (see kanban_block, #38696).
+        # An open-ended park would let a goal_mode worker leave the loop without
+        # the completion judge (#38696). A park with a future deadline is safe:
+        # the dispatcher re-runs the same card when it passes, and the card can
+        # only finish through kanban_complete, which the judge still gates.
         task = kb.get_task(conn, tid)
-        _check(not (task and task.goal_mode),
-               "goal_mode tasks cannot be scheduled: use kanban_block with kind "
-               f"in {sorted(_GOAL_MODE_BLOCK_ALLOWED_KINDS)} for a genuine external "
-               "blocker, or kanban_complete so the completion judge can evaluate it.")
-        ok = kb.schedule_task(
-            conn, tid, reason=reason, expected_run_id=_worker_run_id(tid))
+        if task and task.goal_mode:
+            try:
+                # Goal-mode timed waits require the explicit argument. Do not
+                # let the legacy reason marker bypass the goal-loop gate.
+                deadline = resolve_deadline(None, until)
+            except ValueError as e:
+                raise _Reject(str(e)) from e
+            _check(deadline is not None and deadline > int(time.time()),
+                   "goal_mode tasks can only be scheduled with a future `until` ISO8601 "
+                   "wake time. The card re-runs then and still needs the completion judge "
+                   "to finish. For a genuine external blocker use kanban_block with kind "
+                   f"in {sorted(_GOAL_MODE_BLOCK_ALLOWED_KINDS)}.")
+        try:
+            ok = kb.schedule_task(
+                conn, tid, reason=reason, expected_run_id=_worker_run_id(tid), until=until)
+        except ValueError as e:
+            raise _Reject(str(e)) from e
         _check(ok, f"could not schedule {tid} (unknown id or not in todo/ready/running/blocked)")
         return _ok_landed(kb, conn, tid, "scheduled", reason=reason)
 

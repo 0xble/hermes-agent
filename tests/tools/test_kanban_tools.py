@@ -8,7 +8,9 @@ Verifies:
 """
 from __future__ import annotations
 
+import datetime
 import json
+import time
 
 import pytest
 
@@ -463,7 +465,7 @@ def test_schedule_parks_current_worker_with_reason(worker_env):
     from tools import kanban_tools
     from tools.registry import registry
 
-    reason = "SCHEDULED_UNTIL=2026-09-13T00:00:00Z waiting for reconnect"
+    reason = "waiting for reconnect"
     entry = registry.get_entry("kanban_schedule")
     assert entry is not None and entry.toolset == "kanban"
     out = json.loads(entry.handler({"reason": reason}))
@@ -480,6 +482,37 @@ def test_schedule_parks_current_worker_with_reason(worker_env):
             event.kind == "scheduled" and event.payload == {"reason": reason}
             for event in kb.list_events(conn, worker_env)
         )
+
+
+def test_schedule_until_persists_deadline(worker_env):
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    from tools import kanban_tools as kt
+
+    stamp = "2000-01-01T00:00:00Z"
+    out = json.loads(kt._handle_schedule({"reason": "vendor", "until": stamp}))
+
+    assert out["ok"] is True
+    with kbc.connect() as conn:
+        task = kb.get_task(conn, worker_env)
+        expected = int(datetime.datetime.fromisoformat(stamp).timestamp())
+        assert (task.status, task.scheduled_until) == ("scheduled", expected)
+        # The persisted deadline is live: one recompute pass wakes the park.
+        kb.recompute_ready(conn)
+        task = kb.get_task(conn, worker_env)
+        assert (task.status, task.scheduled_until) == ("ready", None)
+
+
+def test_schedule_rejects_unparseable_until(worker_env):
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    from tools import kanban_tools as kt
+
+    out = json.loads(kt._handle_schedule({"until": "next tuesday"}))
+
+    assert "unparseable until" in out["error"]
+    with kbc.connect() as conn:
+        assert kb.get_task(conn, worker_env).status == "running"
 
 
 def test_schedule_rejects_invalid_reason_and_unowned_contexts(monkeypatch, worker_env):
@@ -578,22 +611,67 @@ def test_block_goal_mode_rejects_disallowed_kind(monkeypatch, tmp_path):
         conn.close()
 
 
-def test_schedule_goal_mode_refused(monkeypatch, tmp_path):
-    """``scheduled`` ends the goal loop like ``blocked``, so a goal_mode worker
-    must not use kanban_schedule to exit without the completion judge."""
+def test_schedule_goal_mode_refused_without_future_deadline(monkeypatch, tmp_path):
+    """An open-ended ``scheduled`` park would end the goal loop without the
+    completion judge, so goal_mode workers need a future wake time."""
     from tools import kanban_tools as kt
     from hermes_cli import kanban_db as kb
     from hermes_cli import kanban_db_connect as kbc
 
     tid = _make_goal_mode_worker_env(monkeypatch, tmp_path)
-    d = json.loads(kt._handle_schedule({"reason": "waiting for CI"}))
-    assert "goal_mode" in d.get("error", "")
+    for args in (
+        {"reason": "waiting for CI"},
+        {"reason": "SCHEDULED_UNTIL=2099-01-01T00:00:00Z"},
+        {"until": "2000-01-01T00:00:00Z"},
+    ):
+        d = json.loads(kt._handle_schedule(args))
+        assert "future `until`" in d.get("error", ""), args
 
     conn = kbc.connect()
     try:
         assert kb.get_task(conn, tid).status == "running"
     finally:
         conn.close()
+
+
+def test_schedule_goal_mode_with_future_deadline_wakes_and_keeps_judge(monkeypatch, tmp_path):
+    """A timed park wakes at its deadline (not before), re-runs the same goal card,
+    and completion on the next run is still rejected by the judge."""
+    from tools import kanban_tools as kt
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+
+    tid = _make_goal_mode_worker_env(monkeypatch, tmp_path)
+    wake = int(time.time()) + 3600
+    stamp = datetime.datetime.fromtimestamp(wake, datetime.timezone.utc).isoformat()
+    d = json.loads(kt._handle_schedule({"reason": "morning report", "until": stamp}))
+    assert d["ok"] is True and d["status"] == "scheduled"
+
+    with kbc.connect() as conn:
+        task = kb.get_task(conn, tid)
+        assert (task.status, task.scheduled_until, task.goal_mode) == ("scheduled", wake, True)
+        # No early wake, and an idle dispatcher pass leaves the park alone.
+        assert kb.wake_due_scheduled(conn, wake - 1) == 0
+        assert kb.get_task(conn, tid).status == "scheduled"
+        # Restart survival: a fresh connection still holds the deadline, and the
+        # dispatcher's own recompute pass wakes it once the time has passed.
+    with kbc.connect() as conn:
+        assert kb.get_task(conn, tid).scheduled_until == wake
+        with kb.write_txn(conn):
+            assert kb.wake_due_scheduled(conn, wake) == 1
+        woken = kb.get_task(conn, tid)
+        assert (woken.status, woken.scheduled_until, woken.goal_mode) == ("ready", None, True)
+        run_id = kb.claim_task(conn, tid) and kb._current_run_id(conn, tid)
+    monkeypatch.setenv("HERMES_KANBAN_RUN_ID", str(run_id))
+
+    monkeypatch.setattr(
+        "tools.kanban_tools.judge_goal",
+        lambda goal, last_response, *, timeout=30.0, subgoals=None: ("continue", "not done", False, None, False))
+    monkeypatch.setattr("tools.kanban_tools._goal_judge_available", lambda: True)
+    out = json.loads(kt._handle_complete({"summary": "claimed done"}))
+    assert "Goal completion rejected by judge" in out["error"]
+    with kbc.connect() as conn:
+        assert kb.get_task(conn, tid).status == "running"
 
 
 def test_schedule_exposed_to_codex_runtime_workers():
