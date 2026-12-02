@@ -4,6 +4,7 @@ Load this unit when changing named Camofox browser accounts, vault login classif
 the browser vault fill tool, or the 1Password backends.
 
 - Fork patch identity: `vault-origin-aliases`.
+- Fork patch identity: `camofox-vault`. Protected fills bind the task's selected private browser before inspecting the page and refuse if that selection changes before the write. A stale Camofox page asks for fresh navigation and never replays the fill on another tab.
 
 ## Native Browser Extraction Boundary
 
