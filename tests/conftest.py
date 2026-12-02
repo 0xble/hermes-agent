@@ -568,6 +568,14 @@ def _isolate_hermes_home(_hermetic_environment):
 
 
 @pytest.fixture(autouse=True)
+def _reset_writer_pressure(monkeypatch):
+    """The writer-convoy mark is process-wide; a test that trips a writer-mutex refusal must not hold a later dispatch."""
+    import hermes_state_write
+
+    monkeypatch.setattr(hermes_state_write, "_pressure_at", None)
+
+
+@pytest.fixture(autouse=True)
 def _reset_foreground_exit_fence():
     """A test that drives a hard-exit path raises the one-way foreground-spawn fence; lower it after."""
     yield
