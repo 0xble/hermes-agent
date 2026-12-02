@@ -3753,28 +3753,17 @@ def specify_triage_task(
             existing["title"] != expected.title or existing["body"] != expected.body
         ):
             return False
-        sets: list[str] = ["status = 'todo'"]
-        params: list[Any] = []
-        changed_fields: list[str] = []
-        if title is not None and title.strip() != (existing["title"] or ""):
-            sets.append("title = ?")
-            params.append(title.strip())
-            changed_fields.append("title")
-        if body is not None and (body or "") != (existing["body"] or ""):
-            sets.append("body = ?")
-            params.append(body)
-            changed_fields.append("body")
-        if assignee is not None and assignee != (existing["assignee"] or None):
-            sets.append("assignee = ?")
-            params.append(assignee)
-            changed_fields.append("assignee")
-        params.append(task_id)
+        updates = {"title": title.strip() if title is not None else None, "body": body, "assignee": assignee}
+        changes = {key: value for key, value in updates.items()
+                   if value is not None and value != (existing[key] or "")}
+        sets = ["status = 'todo'", *(f"{key} = ?" for key in changes)]
         cur = conn.execute(
             f"UPDATE tasks SET {', '.join(sets)} "
-            f"WHERE id = ? AND status = 'triage'", tuple(params),
+            "WHERE id = ? AND status = 'triage'", (*changes.values(), task_id),
         )
         if cur.rowcount != 1:
             return False
+        changed_fields = list(changes)
         if changed_fields and author and author.strip():
             # Not add_comment (own txn + 'commented' event); 'specified' below records it.
             _insert_comment(
