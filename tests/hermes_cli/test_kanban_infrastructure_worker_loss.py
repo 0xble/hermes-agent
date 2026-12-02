@@ -1,12 +1,4 @@
-"""A managed worker lost to its channel is the host's fault: the card stays retryable.
-
-The gateway records why it lost a managed worker as the run's ``worker_lost`` reason
-(``managed_worker_failed`` after the worker's error frame, e.g. a persist acknowledgement that
-timed out behind a blocked event loop, or ``EOFError`` on the closed pipe). The dispatcher books
-that as infrastructure: the run is recorded, ``consecutive_failures`` is untouched, the breaker
-never trips, and ``check_respawn_guard`` spaces the retry. A card whose own code crashes keeps
-the breaker, including the systemic same-error rule.
-"""
+"""Only proven startup losses bypass the retry budget and the same-error breaker."""
 
 from __future__ import annotations
 
@@ -26,10 +18,14 @@ def _write_exit_trailer(tid: str, code: int) -> None:
     log.write_text(f"\n{KANBAN_WORKER_EXIT_TRAILER}{code}\n", encoding="utf-8")
 
 
-def test_five_cards_lost_to_managed_worker_failed_in_one_tick_stay_retryable(board):  # noqa: F811
-    """The 6:16 PM incident: 5 workers lost together. 5 identical errors must not read as systemic."""
-    runs = {f"t_lost{n}": board.running(f"t_lost{n}", claim_expires_in=900, heartbeat_age=30,
-                                        worker_lost="managed_worker_failed") for n in range(5)}
+def test_five_proven_startup_losses_in_one_tick_stay_retryable(board):  # noqa: F811
+    from hermes_cli.turn_exit import KANBAN_OWNER_SILENT_EXIT_CODE
+    runs = {f"t_lost{n}": board.running(f"t_lost{n}", owner=False) for n in range(5)}
+    for tid in runs:
+        pid = board.state(tid)["worker_pid"]
+        log = kb.worker_log_path(tid)
+        log.parent.mkdir(parents=True, exist_ok=True)
+        log.write_text(f"{KANBAN_WORKER_EXIT_TRAILER}{KANBAN_OWNER_SILENT_EXIT_CODE} pid={pid}\n", encoding="utf-8")
     result = board.tick()
     assert result.auto_blocked == []
     for tid, run_id in runs.items():
@@ -44,21 +40,17 @@ def test_five_cards_lost_to_managed_worker_failed_in_one_tick_stay_retryable(boa
         assert "gave_up" not in kinds
 
 
-def test_one_card_lost_to_eoferror_is_retried_and_its_failure_count_is_unchanged(board):  # noqa: F811
+def test_one_card_lost_to_ambiguous_eof_is_charged(board):  # noqa: F811
     run_id = board.running("t_eof", claim_expires_in=900, heartbeat_age=30, worker_lost="EOFError")
     board.conn.execute("UPDATE tasks SET consecutive_failures = 2 WHERE id = 't_eof'")
     board.conn.commit()
     board.tick(failure_limit=3)
     row, run = board.state("t_eof"), board.run(run_id)
-    assert (row["status"], row["consecutive_failures"]) == ("ready", 2)
+    assert (row["status"], row["consecutive_failures"]) == ("blocked", 3)
     assert run["outcome"] == "crashed"
     assert "managed worker lost: EOFError" in run["error"]
     assert row["last_failure_error"]
-    # Spaced, then free to spawn again.
-    assert kbd.check_respawn_guard(board.conn, "t_eof") == "infrastructure_cooldown"
-    board.conn.execute("UPDATE task_runs SET ended_at = ended_at - 86400 WHERE id = ?", (run_id,))
-    board.conn.commit()
-    assert kbd.check_respawn_guard(board.conn, "t_eof") is None
+    assert not json.loads(run["metadata"]).get("infrastructure")
 
 
 def test_card_side_worker_exception_is_not_mistaken_for_a_channel_loss(board):  # noqa: F811
