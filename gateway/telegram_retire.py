@@ -216,6 +216,12 @@ def _carry_closing_attempt(state, previous):
         state["closing_attempt"] = previous["closing_attempt"]
 
 
+def _obligation_owners(owners):
+    if not isinstance(owners, dict):
+        return owners  # validate_decision reports malformed requests.
+    return {key: value for key, value in owners.items() if key not in {"goal", "loop"}}
+
+
 async def request(runner, source, *, target=None, now=False, cancel=False, owners=None, reason="", generation="", context="",
                   retry_of="", auto_retries=0):
     if source.platform != Platform.TELEGRAM or not source.thread_id or str(source.thread_id) in {"0", "1"}:
@@ -224,8 +230,7 @@ async def request(runner, source, *, target=None, now=False, cancel=False, owner
         raise TopicRequestError("Session storage is unavailable. The topic was not changed.")
     existing = await load(runner, source)
     from gateway.telegram_retire_prepare import save_decision, validate_decision
-    if isinstance(owners, dict):
-        owners = {key: value for key, value in owners.items() if key not in {"goal", "loop"}}
+    owners = _obligation_owners(owners)
     validate_decision(existing, owners, generation)
     target = target.strip() if target is not None else None
     reason, context = reason.strip(), context.strip()

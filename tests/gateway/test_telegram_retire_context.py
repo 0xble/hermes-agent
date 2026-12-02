@@ -171,7 +171,7 @@ async def test_ambiguous_error_receipt_refuses_any_send(runtime, monkeypatch):
 
 
 @pytest.mark.parametrize("prompt", ["A normal definition", "\\\"\\n" * 6000, "متن" * 6000])
-def test_legacy_and_new_context_share_authored_identity(runtime, prompt):
+def test_legacy_and_compact_cron_context_share_authored_identity(runtime, prompt):
     from gateway.telegram_retire_context import task_context
     r = runtime
     kind = "cron"
