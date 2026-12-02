@@ -159,6 +159,13 @@ profile, routing, consent and vault boundaries without the fork bridge.
   interactive session); a missing token raises instead of listing empty. Invalid, duplicate,
   or token-sharing entries are skipped. `browser_account` pins fills and one-time codes to a
   task bound to that named Camofox account, checked before any secret is resolved.
+- A profile-bound vault read resolves its configured service token from the bound scope first, then
+  from that scope owner's `.op.env`. Detached cron and routed turns cannot borrow the launch
+  environment, and the fallback must not publish bootstrap tokens to the shared scope or process
+  environment or read them in safe workers. Keep the regression in
+  `tests/cron/test_external_worker_secret_sources.py` until the shared scoped resolver can supply
+  a vault-only bootstrap token with the same boundaries. Upstream #137461 instead concerns
+  deployment-injected credentials used by secret-source hydration.
 - Login and one-time-code fills tick one visible, enabled "Remember me"-style checkbox
   (remember me, keep/stay signed in, trust this device/browser, don't ask again) in the
   filled field's own form or tight container, with a real click, inside the exact-origin
