@@ -96,8 +96,8 @@ def record_assignment(conn: sqlite3.Connection, task_id: str, profile: Optional[
         (profile, reset, reset, task_id),
     )
     _kb._append_event(conn, task_id, "assigned", {
-        "assignee": profile, "from": assignee, "source": "assign_task",
-        **({"failure_reset_from": previous} if reset else {}),
+        "assignee": profile, "from": assignee,
+        **({"failure_reset_from": previous, "source": "assign_task"} if reset else {}),
     })
 
 
