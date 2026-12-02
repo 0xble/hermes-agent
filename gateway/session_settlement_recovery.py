@@ -322,6 +322,11 @@ async def settle_and_deliver(authority, live, ref, row, response, outcome):
                     from gateway.session_ingress import retain_unsettled_delivery
                     retain_unsettled_delivery(authority, admission_id)
                     authority._publish_pending(ref)
+                    from gateway.session_lost_chat import eligible
+                    if eligible(authority, live, current):
+                        # Clear this execution stamp and its cleanup first (finally). Then the drain
+                        # commits the retained result via the fenced resolver, not a second run.
+                        return True
                     authority._pause(ref, 'unknown_execution')
                     return False
                 # A write can commit before reporting failure. Re-read its exact result,

@@ -551,6 +551,16 @@ Fork-Patch-Backfill: 0f3af0ef0c43ad57eeedc58dd375566f83698699; gateway-transport
 - **Retirement:** Remove when upstream answers messages missed during a disconnect, or when Slack queues events for a disconnected Socket Mode app.
 - **Rollback:** Set `gateway.missed_inbound_recovery.enabled: false`, or revert the commit carrying `Fork-Patch: missed-inbound-recovery`. The `missed_inbound:*` rows in `state_meta` are inert without the code.
 
+## Active patch record: automatic lost chat turn settlement
+
+- **Patch identity:** `lost-chat-turn-settlement`.
+- **Behavior:** With `gateway.auto_discard_lost_chat_turns: true`, a lost ordinary chat turn settles without replay once the current route and sender are validated. Preserve a captured answer from the current owner when available. Otherwise record the interruption, attempt a short chat notice, and continue with the queued inputs.
+- **Source surfaces:** `gateway/session_lost_chat.py`, `gateway/session_authority.py`, `gateway/session_settlement_recovery.py`, `gateway/config.py`, `gateway/config_loader.py`, `hermes_state_runtime.py`, and `hermes_cli/config_defaults.py`.
+- **Upstream status:** Open [NousResearch/hermes-agent#158620](https://github.com/NousResearch/hermes-agent/pull/158620) shares the owner-loss approach. No equivalent on upstream main.
+- **Focused regression:** `scripts/run_tests.sh tests/gateway/test_unknown_chat_settles.py`.
+- **Retirement:** Remove when upstream settles the same verified chat routes without replay and drains queued work on both restart and worker loss.
+- **Rollback:** Disable `gateway.auto_discard_lost_chat_turns`, or revert the commit carrying `Fork-Patch: lost-chat-turn-settlement`.
+
 ## Active patch record: update post-swap claim
 
 - **Patch identity:** `update-post-swap-claim`.
