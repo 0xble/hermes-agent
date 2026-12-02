@@ -35,7 +35,7 @@ from gateway.response_filters import (
 )
 from gateway.session import SessionSource
 from gateway.whatsapp_identity import canonical_whatsapp_identifier
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple, Union, cast
 
 if TYPE_CHECKING:  # string annotations only; never imported at runtime (cycle)
     from gateway.run import GatewayRunner
@@ -767,12 +767,16 @@ class GatewayBusySessionMixin(GatewayBusyRestartMixin):
         one of those just sees an unresponsive chat. Once the user has steered or redirected the
         turn it is theirs again.
         """
-        opener = getattr(getattr(state, "turn", None), "event", None)
-        if opener is None or not self._is_user_turn_event(event) or is_agent_origin_text(event.text):
+        if state is None:
             return False
-        if getattr(state.turn.agent, "_turn_user_intervened", False) is True:
+        turn = state.turn
+        running = turn.running_event()
+        is_user_turn = cast("GatewayRunner", self)._is_user_turn_event
+        if running is None or not is_user_turn(event) or is_agent_origin_text(event.text):
             return False
-        return not self._is_user_turn_event(opener) or is_agent_origin_text(getattr(opener, "text", ""))
+        if getattr(turn.agent, "_turn_user_intervened", False) is True:
+            return False
+        return not is_user_turn(running) or is_agent_origin_text(getattr(running, "text", ""))
 
     async def _resolve_busy_steer_or_redirect(
         self, event: MessageEvent, session_key: str, effective_mode: str, running_agent: Any,

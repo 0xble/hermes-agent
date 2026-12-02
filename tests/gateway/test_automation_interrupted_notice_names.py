@@ -25,6 +25,8 @@ def _row(request_id, text="", principal="automation:agent:main:telegram:dm:1:2",
 @pytest.mark.parametrize("row,name", [
     (_row(["goal-wait", "s1", 1.0, 2.0], "[Continuing toward your standing goal] Goal: Ship the fork sync.\n"
           "Plan: x"), 'the goal continuation for "Ship the fork sync."'),
+    (_row(["goal-continuation", "route", "abc"], "[Continuing toward your standing goal] Goal: Ship the fork sync.\n"
+          "Plan: x"), 'the goal continuation for "Ship the fork sync."'),
     (_row(["loop-tick", "route", "abc"], "[/loop wakeup #33, every 2h]\nRecurring task: Land PR 2257\n"),
      'the /loop wakeup for "Land PR 2257"'),
     (_row(["completion", "proc_4ee3984249e6", 1.0], "[IMPORTANT: Background process done.\nCommand: gh run view 1\n"),
@@ -33,7 +35,7 @@ def _row(request_id, text="", principal="automation:agent:main:telegram:dm:1:2",
     (_row(["delegation_retry", "deleg_f0e87322", "retry:1"]), "the retry notice of delegation deleg_f0e87322"),
     (_row(["plugin", "session-relay", "route", "id"]), "a relayed inter-session note"),
     (_row("opaque"), None),
-], ids=["goal", "loop", "process", "delegation", "delegation-retry", "relay", "unknown"])
+], ids=["goal-wait", "goal-continuation", "loop", "process", "delegation", "delegation-retry", "relay", "unknown"])
 def test_automation_name_comes_from_the_admission(row, name):
     assert automation_name(row) == name
 

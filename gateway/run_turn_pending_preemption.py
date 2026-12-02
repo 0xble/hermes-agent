@@ -113,7 +113,7 @@ async def preempt_machine_holder(runner: Any, event: Any, quick_key: str, holder
 
 async def _authority_preemption(
     runner: Any, event: Any, source: Any, quick_key: str, state: Any, turn: Any, generation: int,
-    running_agent: Any,
+    running_agent: Any, running_event: Any,
 ) -> None:
     """Authority path: the FIFO row is admitted; cut the machine turn without delaying it."""
     from gateway.run import _AGENT_PENDING_SENTINEL
@@ -121,7 +121,12 @@ async def _authority_preemption(
     adapter = runner._delivery_adapter_for(source)
     if adapter is None:
         return
-    opener, pending = turn.event, running_agent is _AGENT_PENDING_SENTINEL
+    pending = running_agent is _AGENT_PENDING_SENTINEL
+
+    def owns_target() -> bool:
+        return (turn.running_event() is running_event
+                and int(runner._current_session_run_generation(quick_key)) == int(generation)
+                and runner._human_preempts_autonomous_turn(event, state))
 
     def outcome(mode: str, subagents: bool = False, compression: bool = False) -> Any:
         return runner._BusySteerOutcome(
@@ -130,15 +135,14 @@ async def _authority_preemption(
 
     if pending and await _wait_for_events([turn.agent_published_event, turn.turn_ended_event], lease_wait_max_seconds()):
         # Never published within the bound: behave exactly as plain queue mode (no interrupt, one ack).
-        if turn.event is opener:
+        if owns_target():
             await runner._busy_interrupt_and_ack(event, quick_key, adapter, state, running_agent, outcome("queue"))
         return
 
     def current() -> Any:
         """Return the published agent only while this exact turn still owns the slot."""
         agent = turn.agent
-        if (turn.event is not opener or agent is None or agent is _AGENT_PENDING_SENTINEL
-                or int(runner._current_session_run_generation(quick_key)) != int(generation)):
+        if not owns_target() or agent is None or agent is _AGENT_PENDING_SENTINEL:
             return None
         if pending:
             return agent if (turn.agent_published_generation == generation
@@ -172,7 +176,7 @@ def schedule_authority_machine_preemption(
 ) -> asyncio.Task:
     """Track the preemption as one background task so adapter admission stays non-blocking."""
     task = asyncio.create_task(_authority_preemption(
-        runner, event, source, quick_key, state, turn, generation, running_agent))
+        runner, event, source, quick_key, state, turn, generation, running_agent, turn.running_event()))
     retain = getattr(runner, "_retain_background_task", None)
     if callable(retain):
         retain(task)

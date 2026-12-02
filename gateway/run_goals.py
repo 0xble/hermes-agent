@@ -16,7 +16,7 @@ import time
 import uuid
 from contextlib import nullcontext, suppress
 from contextvars import ContextVar
-from typing import TYPE_CHECKING, Any, Dict, Optional
+from typing import TYPE_CHECKING, Any, Dict, Optional, cast
 
 from gateway.config import Platform
 from gateway.delivery import prime_revived_egress
@@ -726,8 +726,7 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin):
         invalidation_epoch: Optional[int] = None,
         run_generation: int | None = None,
     ) -> None:
-        """Run the goal judge after a gateway turn (AFTER delivery) and, if still active, enqueue a
-        continuation through the adapter FIFO so a simultaneous real user message takes priority.
+        """Judge after delivery and enqueue the continuation behind work already admitted to the route.
         """
         from gateway.wake import automatic_route_available
 
@@ -798,27 +797,36 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin):
         prompt = decision.get("continuation_prompt") or ""
         if not is_current() or not decision.get("should_continue") or not prompt or source is None:
             return
-        if getattr(source, "platform", None) == Platform.LOCAL:
-            # A local session's adapter FIFO has no reader: its turns are authority admissions.
-            # Commit the continuation there, as main's TUI chained it after the turn.
-            from gateway.session_automation import admit_route_wake
-            try:
-                await admit_route_wake(self, self._delivery_adapter_for(source), source, prompt, "goal-continuation")
-            except Exception:  # health: allow BLE001 -- best-effort like the FIFO enqueue below; traceback logged
-                logger.debug("goal continuation: local admission failed", exc_info=True)
-            return
-        # Enqueue via the adapter's FIFO so a user message already in flight preempts naturally.
         try:
-            adapter = self._delivery_adapter_for(source)
+            from gateway.session_authorities import active_authority
+            runner = cast("GatewayRunner", self)
+            adapter = runner._delivery_adapter_for(source)
+            event = self._synthetic_prompt_event(
+                source, prompt, reply_expected=False, goal_continuation=True,
+                goal_session_id=mgr.session_id, goal_state=mgr.state,
+            )
+            if active_authority(self) is not None or source.platform == Platform.LOCAL:
+                # The adapter slot would jump ahead of already durable human rows.
+                from gateway.session_route_wake import admit_route_wake_receipt
+                from hermes_state_runtime import RuntimeStoreError
+                if _goal_suspended_while_private(session_entry):
+                    return
+                event.metadata.update(gateway_session_strict=True, gateway_session_id=mgr.session_id)
+                route = runner._session_key_for_source(source)
+
+                def authorize_write(_conn):
+                    # /incognito fences its pending-row read with a transition marker. If
+                    # admission commits first, that read sees this row and refuses the switch.
+                    if session_private(mgr.session_id, route):
+                        raise RuntimeStoreError('admission_conflict', field='incognito')
+
+                if await admit_route_wake_receipt(self, adapter, source, prompt, "goal-continuation",
+                                                  event=event, _authorize_write=authorize_write) is None:
+                    logger.warning("goal continuation: no durable admission for session %s", mgr.session_id)
+                return
             _quick_key = self._session_key_for_source(source)
             if adapter and _quick_key:
-                # A goal continuation is gateway-authored: a no-change tick may answer NO_REPLY.
-                self._enqueue_fifo(
-                    _quick_key, self._synthetic_prompt_event(
-                        source, prompt, reply_expected=False, goal_continuation=True,
-                        goal_session_id=mgr.session_id, goal_state=mgr.state,
-                    ), adapter,
-                )
+                runner._enqueue_fifo(_quick_key, event, adapter)
         except Exception as exc:
             logger.debug("goal continuation: enqueue failed: %s", exc)
 
