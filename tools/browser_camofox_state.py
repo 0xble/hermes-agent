@@ -9,6 +9,7 @@ from __future__ import annotations
 import re
 import uuid
 from pathlib import Path
+from urllib.parse import urlsplit
 from typing import Dict, Optional
 
 from hermes_constants import get_hermes_home
@@ -66,27 +67,33 @@ def get_camofox_account_aliases() -> tuple:
 def _configured_servers() -> Dict[str, Dict[str, str]]:
     """``browser.camofox.servers``: alias -> {url, account, key_env} for accounts on their own server.
 
-    An alias listed here is served ONLY by that URL, and every other alias ONLY by the default
-    ``CAMOFOX_URL``: there is no fallback in either direction. Malformed entries are dropped,
-    which makes the alias unreachable (fail closed) rather than silently default-routed.
+    Keep malformed alias entries so a typo cannot silently send a named
+    account to the default server.
     """
     try:
         from hermes_cli.config import load_config
         raw = load_config().get("browser", {}).get("camofox", {}).get("servers")
     except Exception:
         return {}
+    if raw is not None and not isinstance(raw, dict):
+        raise ValueError("browser.camofox.servers must be a mapping")
     servers: Dict[str, Dict[str, str]] = {}
-    for alias, entry in (raw.items() if isinstance(raw, dict) else ()):
-        if not isinstance(alias, str) or not isinstance(entry, dict):
+    for alias, entry in (raw or {}).items():
+        if not isinstance(alias, str) or not (name := alias.strip().lower()):
             continue
-        name = alias.strip().lower()
+        entry = entry if isinstance(entry, dict) else {}
         url = str(entry.get("url") or "").strip().rstrip("/")
-        if not name:
-            continue
-        if not re.fullmatch(r"https?://[^/\s]+", url):
-            url = ""  # kept so the alias fails closed instead of reaching the default server
+        try:
+            parsed = urlsplit(url)
+            valid = (re.fullmatch(r"https?://[^/\s?#@\\]+", url)
+                     and parsed.hostname and (parsed.port is None or parsed.port > 0))
+        except ValueError:
+            valid = False
         remote = str(entry.get("account") or name).strip().lower()
-        key_env = str(entry.get("api_key_env") or "").strip() or "CAMOFOX_API_KEY_" + re.sub(r"[^A-Z0-9]+", "_", name.upper())
+        key_env = str(entry.get("api_key_env") or "").strip() or (
+            "CAMOFOX_API_KEY_" + re.sub(r"[^A-Z0-9]+", "_", name.upper()))
+        if name in servers or not valid or not remote or not re.fullmatch(r"CAMOFOX_API_KEY_[A-Z0-9_]+", key_env):
+            url = ""
         servers[name] = {"url": url, "account": remote, "key_env": key_env}
     return servers
 
@@ -95,16 +102,16 @@ def get_camofox_account_server(account: Optional[str]) -> Optional[Dict[str, str
     """The dedicated server for ``account``, or None when it uses the default Camofox server."""
     entry = _configured_servers().get(account) if account else None
     if entry is not None and not entry["url"]:
-        raise ValueError(f"Camofox account {account!r} has an invalid server URL in browser.camofox.servers")
+        raise ValueError(f"Camofox account {account!r} has an invalid server URL or key configuration in browser.camofox.servers")
     return entry
 
 
 def get_camofox_server_key_env(url: str) -> Optional[str]:
     """Secret name holding the bearer key of a configured dedicated server URL, else None."""
-    for entry in _configured_servers().values():
-        if entry["url"] and entry["url"] == url:
-            return entry["key_env"]
-    return None
+    keys = {entry["key_env"] for entry in _configured_servers().values() if entry["url"] == url and url}
+    if len(keys) > 1:
+        raise ValueError("Camofox aliases on the same server must use the same key environment variable")
+    return next(iter(keys), None)
 
 
 def get_camofox_account_identity(account: str, task_id: Optional[str] = None) -> Dict[str, str]:
@@ -117,11 +124,11 @@ def get_camofox_account_identity(account: str, task_id: Optional[str] = None) ->
     allowed = get_camofox_account_aliases()
     if account not in allowed:
         raise ValueError(f"Unknown Camofox account {account!r}; choose one of: {', '.join(allowed)}")
-    from tools.browser_camofox import _get, get_camofox_url
+    from tools.browser_camofox import _get, get_default_camofox_url
 
     dedicated = get_camofox_account_server(account)
     remote = dedicated["account"] if dedicated else account
-    server = dedicated["url"] if dedicated else get_camofox_url()
+    server = dedicated["url"] if dedicated else get_default_camofox_url()
     try:
         metadata = _get("/browser/identities", server=server)
     except Exception as exc:

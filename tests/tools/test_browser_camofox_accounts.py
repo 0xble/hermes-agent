@@ -490,3 +490,39 @@ def test_default_and_dedicated_requests_hit_their_own_servers(monkeypatch):
     assert any(u.startswith(_VPS) for u in urls)
     assert camofox._sessions["t-mac"]["server"] == _MAC
     assert camofox._sessions["t-vps"]["server"] is None
+
+
+@pytest.mark.parametrize("entry", [None, [], {"url": "http://host:65536"},
+                                    {"url": _MAC, "api_key_env": "CAMOFOX_API_KEY"}])
+def test_invalid_dedicated_alias_entry_never_requests_default(monkeypatch, entry):
+    from tools import browser_camofox as camofox
+
+    _servers_config(monkeypatch, {"lpg-home": entry})
+    with patch.object(camofox, "_request") as request:
+        result = json.loads(camofox.camofox_navigate("https://example.com", task_id="t-mac", account="lpg-home"))
+    assert result["success"] is False
+    request.assert_not_called()
+
+
+def test_dedicated_requests_reject_api_redirects(monkeypatch):
+    import requests
+    from tools import browser_camofox as camofox
+
+    _servers_config(monkeypatch, {"lpg-home": {"url": _MAC}})
+    monkeypatch.setenv("CAMOFOX_URL", _VPS)
+    response = _response()
+    response.status_code = 307
+    with patch.object(camofox.requests, "get", return_value=response) as get:
+        with pytest.raises(requests.HTTPError, match="redirected"):
+            camofox._get("/browser/identities", server=_MAC)
+    get.assert_called_once()
+    assert get.call_args.kwargs["allow_redirects"] is False
+    assert get.call_args.args == (_MAC + "/browser/identities",)
+
+
+def test_explicit_account_never_calls_other_backends(monkeypatch):
+    from tools import browser_tool
+
+    monkeypatch.setattr(browser_tool._task_cdp, "use_camofox", lambda _task_id: False)
+    result = json.loads(browser_tool.browser_navigate("https://example.com", account="lpg-home"))
+    assert "No other browser was used" in result["error"]

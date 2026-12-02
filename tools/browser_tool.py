@@ -852,6 +852,8 @@ def browser_navigate(url: str, task_id: Optional[str] = None, account: Optional[
 
     if _task_cdp.use_camofox(task_id):
         return _camofox("camofox_navigate", url, task_id, account)
+    if account is not None:
+        return _dumps(_err("Named accounts require the Camofox backend. No other browser was used."))
 
     if auto_local_this_nav:
         logger.info("browser_navigate: auto-routing %s to local Chromium sidecar (cloud provider %s stays on "

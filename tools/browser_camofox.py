@@ -11,6 +11,10 @@ scroll by ref, screenshots). Setup: ``npm start`` in a checkout or ``docker run 
 from __future__ import annotations
 
 import base64
+import contextlib
+import contextvars
+import functools
+import inspect
 import ipaddress
 import json
 import logging
@@ -18,10 +22,6 @@ import os
 import re
 import threading
 import uuid
-import contextlib
-import contextvars
-import functools
-import inspect
 from typing import Any, Callable, Iterable, Optional
 from urllib.parse import SplitResult, urlsplit, urlunsplit
 
@@ -148,7 +148,12 @@ def _auth_headers(server: Optional[str] = None) -> dict[str, str]:
     """Bearer header for ``server`` (default: the active one). A dedicated server uses only its
     own key and never the default ``CAMOFOX_API_KEY``, so a key cannot cross servers."""
     url = get_camofox_url() if server is None else server
-    key_env = get_camofox_server_key_env(url) or "CAMOFOX_API_KEY"
+    key_env = get_camofox_server_key_env(url)
+    if url != get_default_camofox_url() and key_env is None:
+        raise ValueError("Camofox server no longer has a dedicated key configuration")
+    if url == get_default_camofox_url() and key_env is not None:
+        raise ValueError("A dedicated Camofox server cannot share the default server URL")
+    key_env = key_env or "CAMOFOX_API_KEY"
     key = (get_secret(key_env, "") or "").strip()
     return {"Authorization": f"Bearer {key}"} if key else {}
 
@@ -197,7 +202,7 @@ def task_pinned(func: Callable) -> Callable:
         server = _pinned_server(task_id)
         if account is not None:
             try:
-                dedicated = get_camofox_account_server(account)
+                dedicated = get_camofox_account_server(_resolve_account(account))
             except ValueError as exc:
                 return tool_error(str(exc), success=False)
             server = dedicated["url"] if dedicated else None
@@ -699,6 +704,10 @@ def _get_session(task_id: Optional[str], account: Optional[str] = None) -> dict[
         # Registry HTTP must not serialize unrelated tasks or their cleanup. Resolve before
         # dropping even a carried binding so a registry failure leaves it intact.
         identity_account = account if account is not None else bound_account
+        if prior is not None and bound_account is not None and identity_account == bound_account:
+            configured = get_camofox_account_server(bound_account)
+            if (configured["url"] if configured else None) != prior.get("server"):
+                raise ValueError(f"Camofox account {bound_account!r} server changed; start a new task")
         identity = get_camofox_account_identity(identity_account, task_id) if identity_account is not None else None
         with _sessions_lock:
             if (_sessions.get(task_id) is not prior
@@ -718,7 +727,9 @@ def _get_session(task_id: Optional[str], account: Optional[str] = None) -> dict[
                             f"for this task; cannot switch to {account!r}. Start a new task instead."
                         )
                     if session.get("tab_id"):
-                        _drop_session_locked(task_id)  # quarantines the old tab if it holds protected data
+                        # Release the old tab on its own server, not the target server.
+                        with task_server(task_id):
+                            _drop_session_locked(task_id)
                     else:
                         _sessions.pop(task_id, None)
                 else:
@@ -952,8 +963,13 @@ def _request(method: str, path: str, timeout: Optional[int] = None, *,
     server = get_camofox_url() if server is None else server
     if not server:
         raise requests.ConnectionError("No Camofox server configured for this account")
+    dedicated = server != get_default_camofox_url()
+    if dedicated:
+        kwargs["allow_redirects"] = False
     resp = getattr(requests, method)(f"{server}{path}", headers=_auth_headers(server),
                                      timeout=_get_command_timeout() if timeout is None else timeout, **kwargs)
+    if dedicated and 300 <= resp.status_code < 400:
+        raise requests.HTTPError("Dedicated Camofox server redirected the request", response=resp)
     resp.raise_for_status()
     return resp
 
