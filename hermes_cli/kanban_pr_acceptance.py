@@ -248,6 +248,36 @@ def _contains(repo: str, ancestor: str, descendant: str, profile_home: str | Non
     return compare.get("status") in {"ahead", "identical"} and compare.get("behind_by") == 0
 
 
+def _batch_proof(repo: str, landed: str, branch: str, required: set, profile_home: str | None) -> dict | None:
+    """Required checks on the queue batch commit that merged on top of ``landed``.
+
+    Only the single merge commit on the protected base whose first parent is ``landed`` counts, so
+    the qualified tree is the landed tree plus exactly that batch. No such commit, several, a
+    non-merge child or any red/missing/foreign-app check leaves the PR non-green. Returns None
+    when there is no candidate to report on."""
+    compare = _api(f"repos/{repo}/compare/{landed}...{quote(branch, safe='')}?per_page=100",
+                   profile_home=profile_home)
+    if compare.get("status") != "ahead" or compare.get("behind_by") != 0:
+        return None
+    children = [c for c in compare.get("commits") or []
+                if [p.get("sha") for p in c.get("parents") or []][:1] == [landed]]
+    if len(children) != 1:
+        return {"classification": "missing", "sha": None, "checks": [],
+                "detail": f"{len(children)} commits on {branch} follow {landed} directly; "
+                          "a single qualified batch commit is required."}
+    sha = children[0]["sha"]
+    batch = {"sha": sha, "checks": [], "classification": "missing"}
+    if not re.fullmatch(r"[0-9a-f]{40}", sha) or len(children[0]["parents"]) < 2:
+        return {**batch, "detail": f"{sha} is not a merge-queue batch commit on {landed}."}
+    outcomes, batch["checks"] = _evaluate_commit(repo, sha, required, profile_home)
+    batch["classification"] = _verdict(outcomes)
+    batch["detail"] = (f"PR landed as {landed} and was qualified by batch commit {sha} on {branch}; "
+                       "required checks passed on that exact commit." if batch["classification"] == "success"
+                       else f"Batch commit {sha} follows {landed} on {branch}, but its required checks are "
+                            f"{batch['classification']} there.")
+    return batch
+
+
 def _landed_proof(repo: str, pull: dict, head: str, branch: str, required: set,
                   profile_home: str | None) -> dict:
     """Required checks on the exact commit a merged PR landed as (merge or merge-queue batch commit).
@@ -271,6 +301,15 @@ def _landed_proof(repo: str, pull: dict, head: str, branch: str, required: set,
                 "detail": f"Landed commit {landed} is not on protected branch {branch}."}
     outcomes, proof["checks"] = _evaluate_commit(repo, landed, required, profile_home)
     proof["classification"] = _verdict(outcomes)
+    if proof["classification"] == "missing" and set(outcomes) == {"missing"}:
+        # The queue merged the PR as its own commit (it ran no checks) and a later batch qualified it.
+        batch = _batch_proof(repo, landed, branch, required, profile_home)
+        if batch:
+            proof["batch"] = batch
+            if batch["classification"] == "success":
+                proof["classification"] = "success"
+            proof["detail"] = batch["detail"]
+            return proof
     if proof["classification"] == "success":
         proof["detail"] = f"PR merged into {branch} as {landed}; required checks passed on that exact commit."
     else:

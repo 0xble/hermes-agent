@@ -363,6 +363,7 @@ def queue(tmp_path, monkeypatch):
              "runs": {HEAD: [("qualification", "failure", QUEUE_APP), ("pr-checks", "success", QUEUE_APP)],
                       LANDED: [("qualification", "success", QUEUE_APP), ("qualification", "success", QUEUE_APP)]},
              # GitHub compare: status of the second ref relative to the first.
+             "after": [],
              "compare": {(HEAD, LANDED): ("ahead", 0), (LANDED, "main"): ("ahead", 0)}}
 
     class Handler(BaseHTTPRequestHandler):
@@ -388,6 +389,8 @@ def queue(tmp_path, monkeypatch):
                 ancestor, descendant = path.split("/compare/")[1].split("...")
                 status, behind = state["compare"].get((ancestor, descendant), ("diverged", 1))
                 value = {"status": status, "behind_by": behind}
+                if (ancestor, descendant) == (LANDED, "main"):
+                    value["commits"] = state["after"]
             elif "/pulls/" in path:
                 value = {"head": {"sha": HEAD}, "base": {"ref": "main"},
                          "state": "closed" if state["merged"] else "open",
@@ -479,3 +482,63 @@ def test_green_merged_head_needs_no_landed_lookup(queue):
     receipt = collect_acceptance("https://github.com/acme/repo/pull/7", None)
     assert receipt["ok"] and "proof" not in receipt and "landed" not in receipt
     assert not any("/compare/" in path or LANDED in path for path in queue["requests"])
+
+
+# --- Landed as its own merge commit with no checks; a later queue batch commit qualified it ---
+
+BATCH, OTHER = "5" * 40, "6" * 40
+
+
+@pytest.fixture
+def nested(queue):
+    """#1418 shape: the PR landed as LANDED (no check-runs), and the next queue batch commit
+    BATCH (parents LANDED, OTHER) on main carries the green `qualification`."""
+    queue["runs"][LANDED] = []
+    queue["runs"][BATCH] = [("qualification", "success", QUEUE_APP)]
+    queue["after"] = [{"sha": OTHER, "parents": [{"sha": "7" * 40}]},
+                      {"sha": BATCH, "parents": [{"sha": LANDED}, {"sha": OTHER}]}]
+    return queue
+
+
+@pytest.mark.platforms("posix")
+def test_merged_pr_completes_on_the_qualified_batch_that_merged_on_top_of_it(nested):
+    from hermes_cli.kanban_pr_acceptance import collect_acceptance
+
+    receipt = collect_acceptance("https://github.com/acme/repo/pull/7", None)
+    assert receipt["ok"] and receipt["proof"] == "landed-commit"
+    assert receipt["landed"]["sha"] == LANDED and receipt["landed"]["batch"]["sha"] == BATCH
+    assert {c["head_sha"] for c in receipt["landed"]["batch"]["checks"]} == {BATCH}
+
+
+NESTED_FAIL_CLOSED = {
+    "batch qualification failed": {"runs": {BATCH: [("qualification", "failure", QUEUE_APP)]}},
+    "batch qualification running": {"runs": {BATCH: [("qualification", None, QUEUE_APP)]}},
+    "batch qualification from another app": {"runs": {BATCH: [("qualification", "success", 999)]}},
+    "batch has no qualification": {"runs": {BATCH: []}},
+    "batch run reports another sha": {"run_sha": "4" * 40},
+    "batch is not a merge commit": {"after": [{"sha": BATCH, "parents": [{"sha": LANDED}]}]},
+    "batch does not descend from the landed commit": {"after": [{"sha": BATCH, "parents": [{"sha": OTHER}, {"sha": LANDED}]}]},
+    "no commit follows the landed commit": {"after": []},
+    "ambiguous second candidate": {"after": [{"sha": BATCH, "parents": [{"sha": LANDED}, {"sha": OTHER}]},
+                                             {"sha": "8" * 40, "parents": [{"sha": LANDED}, {"sha": OTHER}]}]},
+    "landed commit not on main": {"compare": {(HEAD, LANDED): ("ahead", 0)}},
+}
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize("fault", list(NESTED_FAIL_CLOSED))
+def test_nested_batch_proof_fails_closed(nested, fault):
+    from hermes_cli.kanban_pr_acceptance import collect_acceptance
+
+    nested.update(NESTED_FAIL_CLOSED[fault], runs={**nested["runs"], **NESTED_FAIL_CLOSED[fault].get("runs", {})})
+    receipt = collect_acceptance("https://github.com/acme/repo/pull/7", None)
+    assert not receipt["ok"] and receipt["classification"] != "success"
+
+
+@pytest.mark.platforms("posix")
+def test_landed_commit_failure_is_never_rescued_by_a_green_batch(nested):
+    from hermes_cli.kanban_pr_acceptance import collect_acceptance
+
+    nested["runs"][LANDED] = [("qualification", "failure", QUEUE_APP)]
+    receipt = collect_acceptance("https://github.com/acme/repo/pull/7", None)
+    assert not receipt["ok"] and "batch" not in receipt["landed"]
