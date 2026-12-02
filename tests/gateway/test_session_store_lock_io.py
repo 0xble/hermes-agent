@@ -143,10 +143,12 @@ def test_activity_refresh_reads_outside_lock_and_rechecks_live_entry(tmp_path, r
                 expected = replacement.last_user_activity_at = old
         return json.dumps(payload)
 
-    db.load_gateway_routing_entry.side_effect = load
+    db.routing.load_routing_entry.side_effect = load
     try:
         assert store.get_last_user_activity_at(key, refresh=True) == expected
-        db.load_gateway_routing_entry.assert_called_once()
+        db.routing.load_routing_entry.assert_called_once_with(
+            key, routing_scope=store._routing_scope(),
+        )
     finally:
         store.close_all_db_handles()
 
