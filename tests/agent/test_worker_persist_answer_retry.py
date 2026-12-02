@@ -299,12 +299,16 @@ def test_a_stop_wakes_a_real_backoff_promptly(tmp_path, monkeypatch):
         db.close()
 
 
-def test_the_lease_refresher_waits_behind_a_resend_and_then_renews(tmp_path, monkeypatch):
-    """The refresher queues behind the unanswered entry (the owner fences sequence order) and
-    renews once it lands: a missed cadence inside the lease's TTL, never a lost lease."""
+def test_the_lease_refresher_does_not_wait_out_a_resend(tmp_path, monkeypatch):
+    """The renewal cannot land before the unanswered entry (the owner fences sequence order), so
+    the refresher's own patience bounds its wait: a busy result is a missed tick, never a lost
+    lease, and the next tick renews once the entry has landed. A blocked write plus a blocked
+    renewal therefore cannot outlast the lease's TTL."""
+    from agent import turn_facade_lease
     from agent.turn_facade_lease import LEASE_TTL_SECONDS, DurableTurnLease
-    monkeypatch.setattr(rss, 'PERSIST_ANSWER_RETRY_DELAYS', (0.3,))
-    db, owner, store = _setup(tmp_path, None, ['lost', 'lost'])
+    monkeypatch.setattr(rss, 'PERSIST_ANSWER_RETRY_DELAYS', (0.5,))
+    monkeypatch.setattr(turn_facade_lease, '_REFRESH_WRITE_PATIENCE_S', 0.2)
+    db, owner, store = _setup(tmp_path, None, ['lost', 'lost', 'lost'])
     assert store.try_acquire_session_turn_lease('s', 'holder', ttl_seconds=LEASE_TTL_SECONDS)
     interrupts = []
     agent = SimpleNamespace(session_id='s', interrupt=lambda message, **kwargs: interrupts.append(message))
@@ -316,15 +320,44 @@ def test_the_lease_refresher_waits_behind_a_resend_and_then_renews(tmp_path, mon
         deadline = time.monotonic() + 5
         while not owner.sends and time.monotonic() < deadline:
             time.sleep(0.01)
-        assert lease.refresh_tick() is None
+        started = time.monotonic()
+        assert lease.refresh_tick() is None  # a missed tick while the resends run
+        assert time.monotonic() - started < 1.0 and writer.is_alive()
         writer.join(10)
-        assert not writer.is_alive() and len(owner.sends) == 3
+        assert not writer.is_alive() and len(owner.sends) == 4
+        assert lease.refresh_tick() is None  # the entry landed: this tick renews
         assert interrupts == [] and lease.interrupt_message is None
         assert _contents(db) == ['slow']
     finally:
         writer.join(10)
         store.close()
         db.close()
+
+
+def test_a_stop_ends_a_redial_through_a_restarting_owner(tmp_path, monkeypatch):
+    """After an answer timeout the link is dropped, so a resend redials. An owner that is
+    restarting keeps refusing for up to OWNER_RESTART_TIMEOUT (90 s); the worker's Stop ends that
+    redial at once, as the owner link's loss."""
+    from hermes_state_errors import GatewayOwnerRestartError
+    rpc = rss.WorkerRPC(tmp_path)
+    rpc.stopped = threading.Event()
+    dials = []
+
+    def refused(deadline):
+        dials.append(deadline)
+        raise ConnectionRefusedError('owner restarting')
+
+    monkeypatch.setattr(rpc, '_dial', refused)
+    stopper = threading.Timer(0.3, rpc.stopped.set)
+    try:
+        started = time.monotonic()
+        stopper.start()
+        with pytest.raises(GatewayOwnerRestartError, match='Stop while redialing') as failed:
+            rpc('worker.persist', execution_id=EXECUTION, session_id='s', generation=0)
+        assert time.monotonic() - started < 2.0 and len(dials) > 1
+        assert worker_error_reason(failed.value) == 'managed_worker_failed'
+    finally:
+        stopper.cancel()
 
 
 def test_a_child_store_resends_under_the_workers_stop_reader(tmp_path):

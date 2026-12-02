@@ -78,6 +78,12 @@ def _wait_for_stop(stop_watch, seconds):
     return stop_watch.stopped.wait(seconds)
 
 
+class WorkerPersistBusy(WorkerPersistenceError):
+    """A bounded caller stopped waiting behind another write. The text reads as lock contention
+    (the turn-lease refresher counts a missed tick, never a lost lease); nothing was sent and
+    nothing is sticky."""
+
+
 class GatewayHandshakeTimeout(TimeoutError):
     """A timeout during the pre-send gateway handshake, with its phase typed."""
 
@@ -214,6 +220,9 @@ class WorkerRPC:
         self.link = None
         self.worker_scope = None
         self.request_id = 0
+        # The worker's Stop (execute() sets it): a redial through a restarting owner ends on it
+        # instead of outlasting the owner's Stop window.
+        self.stopped = None
 
     def _connection(self, deadline=None):
         if self.link is not None:
@@ -235,10 +244,15 @@ class WorkerRPC:
                     raise
                 self._drop()
                 self.endpoint = None
+                if self.stopped is not None and self.stopped.is_set():
+                    raise GatewayOwnerRestartError('owner_restart: Stop while redialing the gateway') from exc
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise GatewayOwnerRestartError('owner_restart: gateway did not return before the retry deadline') from exc
-                time.sleep(min(0.1, remaining))
+                if self.stopped is not None:
+                    self.stopped.wait(min(0.1, remaining))
+                else:
+                    time.sleep(min(0.1, remaining))
 
     def _dial(self, deadline):
         from hermes_cli.gateway_client import _session_ticket, gateway_ws_target
@@ -357,7 +371,9 @@ class WorkerRPC:
                                         ('execution_id', 'session_id', 'generation') if key in params)
                     raise WorkerAnswerTimeout(f'{method} phase=answer timeout=20s {identity}: {exc}') from exc
             except BaseException as exc:
-                # Outcome unknown once sent: surface the error and never resend; the next call redials.
+                # Outcome unknown once sent: surface the error; this call never resends, and the
+                # next call redials. Only the store resends, the identical journal entry, which the
+                # owner joins to its write in flight or resolves by its stored receipt.
                 self._drop()
                 if isinstance(exc, ConnectionClosed) or (
                         isinstance(exc, OSError) and not isinstance(exc, TimeoutError)):
@@ -464,12 +480,18 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
         if session_id != self.scope['session_id']:
             raise WorkerPersistenceError('permission_denied')
 
-    def _apply(self, operation, payload, *, best_effort=False):
-        with self.lock:
+    def _apply(self, operation, payload, *, best_effort=False, patience_s=None):
+        # The journal is strictly ordered, so a write behind an unanswered one can only wait. A
+        # bounded caller (the turn-lease refresher) gets contention after its patience instead.
+        if not self.lock.acquire(timeout=-1 if patience_s is None else max(0.0, patience_s)):
+            raise WorkerPersistBusy(f'worker_persist_busy: {operation} waited {patience_s:g}s behind another write')
+        try:
             from agent.runtime_session_privacy import journal_admission, queue_entry
             with journal_admission(self.scope, operation=operation, payload=payload):
                 queue_entry(self, operation, payload, best_effort=best_effort)
             return self.retry_pending(_first_send=True)[0]
+        finally:
+            self.lock.release()
 
     def _persist_entry(self, entry, *, readopt=True):
         try:
@@ -621,8 +643,11 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
             on_contended=on_contended)
 
     def refresh_session_turn_lease(self, session_id, holder, *, ttl_seconds=300.0, patience_s=None):
+        # The refresher's patience bounds its wait behind another write, as on SessionDB: a busy
+        # result is a missed tick, so a resend can never hold the renewal past the lease's TTL.
         self._session(session_id)
-        return self._apply('turn.renew', {'holder': holder, 'ttl_seconds': ttl_seconds})['value']
+        return self._apply('turn.renew', {'holder': holder, 'ttl_seconds': ttl_seconds},
+                           patience_s=patience_s)['value']
 
     def session_turn_lease_expires_at(self, session_id, holder):
         if not session_id or not holder:

@@ -13,7 +13,7 @@ def _execute(tmp_path, monkeypatch, events, *, start_error=None, close_error=Non
     from agent import managed_worker as worker
 
     class RPC:
-        def __init__(self, home): pass
+        def __init__(self, home): seen['rpc'] = self
         def __call__(self, method, **params): return {'owner_epoch': 1}
         def close(self):
             events.append('rpc.close')
@@ -63,10 +63,11 @@ def test_execute_closes_the_rpc_after_the_store_on_success(tmp_path, monkeypatch
 
 
 def test_execute_hands_its_stop_reader_to_the_store(tmp_path, monkeypatch):
-    """A persist that got no answer is resent only under the Stop reader that can end it."""
+    """A persist that got no answer is resent, and redials, only under the Stop reader that can end it."""
     seen = {}
     _execute(tmp_path, monkeypatch, [], seen=seen)
     assert seen['store'].stop_watch is seen['controls']
+    assert seen['rpc'].stopped is seen['controls'].stopped
 
 
 def test_execute_closes_the_rpc_after_the_store_on_a_start_failure(tmp_path, monkeypatch):

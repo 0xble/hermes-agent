@@ -115,9 +115,41 @@ async def worker_request(connection, ref, params, *, operation):
     if operation == 'adopt':
         return await asyncio.to_thread(adopt_worker_execution, authority.db, epoch=authority.epoch,
                                        **scope, adoption_secret=claim)
-    result = await asyncio.to_thread(mutate_worker_execution, authority.db, epoch=params['epoch'],
-        **scope, sequence=params['sequence'], operation=params['operation'], payload=params['payload'])
-    if params['operation'] == 'execution.finish':
-        # Queued input parked behind this worker; nothing else would restart its FIFO.
-        authority.wake_after_worker(params['session_id'])
-    return result
+
+    async def persist():
+        result = await asyncio.to_thread(mutate_worker_execution, authority.db, epoch=params['epoch'],
+            **scope, sequence=params['sequence'], operation=params['operation'], payload=params['payload'])
+        if params['operation'] == 'execution.finish':
+            # Queued input parked behind this worker; nothing else would restart its FIFO.
+            authority.wake_after_worker(params['session_id'])
+        return result
+    return await _single_flight(authority, params, persist)
+
+
+async def _single_flight(authority, params, persist):
+    """Run one write per identical persist request; a duplicate joins the write in flight.
+
+    A worker that got no answer within its wait drops the link and resends the identical journal
+    entry, while the first write still runs (or waits for the writer lock) on the executor. The
+    resend awaits that same write instead of queueing another, so a slow state.db holds one
+    executor thread per entry, not one per resend, and every request gets the write's answer. The
+    write is shielded: a requester that disconnects does not cancel it for the others. Requests
+    that differ in any field (another sequence, payload, epoch or claim) never share a write; the
+    owner's stored receipt still decides a resend that arrives after the write finished.
+    """
+    import hashlib
+    import json
+    key = hashlib.sha256(json.dumps(params, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    flights = authority.__dict__.setdefault('worker_persist_flights', {})
+    flight = flights.get(key)
+    if flight is None:
+        flight = flights[key] = asyncio.ensure_future(persist())
+
+        def landed(done):
+            if flights.get(key) is done:
+                del flights[key]
+            if not done.cancelled():
+                done.exception()  # mark it retrieved; every requester still receives it
+
+        flight.add_done_callback(landed)
+    return await asyncio.shield(flight)
