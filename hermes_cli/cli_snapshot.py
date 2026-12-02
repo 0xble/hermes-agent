@@ -120,6 +120,8 @@ def _restore_gateway_snapshot(cli, store, snap_id):
     # A final viewer cannot redial from an idle poll while maintenance is replacing its database.
     store.connection.close()
     unserved = False
+    ack = None
+    serve_pending = False
     try:
         unserved = _pause_owner(home, control_home, identity)
         if not wait_profile_unowned(home):
@@ -130,10 +132,11 @@ def _restore_gateway_snapshot(cli, store, snap_id):
         if unserved:
             parked_marker_path(home).unlink(missing_ok=True)  # serve-profile refuses a parked profile
             ack = request_serve_profile_hot(control_home, home.name)
-            if not ack_confirmed(ack, "served", home.name):
-                logger.warning("Profile re-serve after snapshot restore: %s", ack)
-                print(f"  Profile '{home.name}' is not served again yet: {ack_failure(ack)}. "
-                      "The host retries on its next rescan (within 30s).")
+            # The host can finish serving while attach is waiting. A successful
+            # attach proves readiness more directly than the earlier pending ACK.
+            serve_pending = isinstance(ack, dict) and bool(ack.get("pending")) and not ack.get("error")
+            if not serve_pending and not ack_confirmed(ack, "served", home.name):
+                _report_unserved(home, ack)
         store.snapshots.clear()
         store.current = None
         # The restore's own result or error decides the reply; a failed rejoin must not replace it.
@@ -143,8 +146,16 @@ def _restore_gateway_snapshot(cli, store, snap_id):
             store.connection.launch_api_key = drained.launch_api_key
             _rejoin_cli(cli, store)
         except Exception as exc:
+            if serve_pending:
+                _report_unserved(home, ack)
             logger.warning("Rejoin after snapshot restore failed: %s", exc, exc_info=True)
             print(f"  Reconnecting to the gateway failed: {exc}. Run /new or restart the CLI.")
+
+
+def _report_unserved(home, ack):
+    logger.warning("Profile re-serve after snapshot restore: %s", ack)
+    print(f"  Profile '{home.name}' is not served again yet: {ack_failure(ack)}. "
+          "The host retries on its next rescan (within 30s).")
 
 
 def _rejoin_cli(cli, store):
