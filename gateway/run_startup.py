@@ -2017,7 +2017,6 @@ class GatewayStartupMixin(GatewayStartupHandoffMixin, GatewayStartupSecretsMixin
         # not touch state.db.
         await self._run_free_tier_bootstrap()
         self._mcp_discovery_ready = asyncio.Event()
-        await self._start_recover_previous_run()
         # Serialize startup restore against inbound: adapters receive as soon as they connect, so inbound
         # queues until every synthetic resume turn has finished.
         self._startup_restore_in_progress = True

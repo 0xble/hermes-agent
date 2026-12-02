@@ -33,6 +33,7 @@ async def test_relay_registration_precedes_relay_adapter_prefilter(monkeypatch, 
 
     async def fake_recover(self):
         assert order == ["register", ("prefilter", Platform.RELAY)]
+        order.append("recover")
 
     monkeypatch.setattr(
         run_startup.GatewayStartupMixin,
@@ -71,6 +72,7 @@ async def test_relay_registration_precedes_relay_adapter_prefilter(monkeypatch, 
     runner = GatewayRunner(config)
     runner.hooks.discover_and_load = lambda: None
     assert await runner.start() is True
+    assert order == ["register", ("prefilter", Platform.RELAY), "recover"]
 
 
 async def _async_noop(*args, **kwargs):
