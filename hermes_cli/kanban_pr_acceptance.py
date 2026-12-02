@@ -192,7 +192,9 @@ def collect_acceptance(contract: str, published_pr: str | None,
             receipt["landed"] = landed
             if landed["classification"] == "success":
                 receipt.update(classification="success", proof="landed-commit")
-            receipt["detail"] = landed["detail"]
+            if receipt["classification"] != "unverifiable_app":
+                # An unattributable status keeps its own detail and recovery guidance.
+                receipt["detail"] = landed["detail"]
         receipt["ok"] = receipt["classification"] == "success"
         return receipt
     except _GateAuthError as exc:
