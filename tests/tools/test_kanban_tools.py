@@ -41,6 +41,14 @@ def test_kanban_tools_hidden_without_env_var(monkeypatch, tmp_path):
 # Handler happy paths
 # ---------------------------------------------------------------------------
 
+
+@pytest.fixture(autouse=True)
+def _assignees_are_installed(monkeypatch):
+    """These tests name throwaway assignees in a scratch home with no profiles; kanban_create's
+    runnable-profile check has its own tests."""
+    from tools import kanban_tools
+    monkeypatch.setattr(kanban_tools, "_assignee_spawnable", lambda name: True)
+
 @pytest.fixture
 def worker_env(monkeypatch, tmp_path):
     """Simulate being a worker: HERMES_HOME isolated, HERMES_KANBAN_TASK set
@@ -1498,3 +1506,24 @@ class TestDefaultTaskId:
         assert kt._default_task_id("") == worker_env
         assert kt._default_task_id("   ") == worker_env
         assert kt._default_task_id(None) == worker_env
+
+
+def test_create_refuses_an_assignee_that_is_not_an_installed_profile(monkeypatch, worker_env):
+    """A card for a non-profile assignee would never be spawned and the creating topic would
+    never hear of it, so kanban_create refuses it while the agent can still fix it."""
+    from tools import kanban_tools as kt
+
+    monkeypatch.setattr(kt, "_assignee_spawnable", lambda name: name == "default")
+    monkeypatch.setattr(kt, "_spawnable_profiles", lambda: ["default", "isolated"])
+    refused = json.loads(kt._handle_create({"title": "provision schema", "assignee": "worker"}))
+    assert "error" in refused
+    assert "'worker' is not a profile this home's dispatcher runs" in refused["error"]
+    assert "default, isolated" in refused["error"]
+    accepted = json.loads(kt._handle_create({"title": "provision schema", "assignee": "default"}))
+    assert "error" not in accepted and accepted.get("task_id")
+    # A deliberate pull lane opts in and is created as before.
+    lane = json.loads(kt._handle_create({"title": "external review", "assignee": "codex", "lane": True}))
+    assert "error" not in lane and lane.get("task_id")
+    # Only a real boolean opts in: a truthy string is not consent.
+    sloppy = json.loads(kt._handle_create({"title": "typo", "assignee": "worker", "lane": "yes"}))
+    assert "error" in sloppy

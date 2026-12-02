@@ -1121,6 +1121,22 @@ def _persisted_session_id(session_id: Optional[str]) -> Optional[str]:
         state.close()
 
 
+def _assignee_spawnable(name: str) -> bool:
+    """The dispatcher's own predicate: an installed profile, narrowed by this home's
+    ``kanban.dispatch_profiles`` allowlist when one is set."""
+    from hermes_cli.kanban_db_dispatch import _profile_exists_fn
+    spawnable = _profile_exists_fn()
+    # Fail closed: when profiles cannot be looked up, refuse rather than create an unchecked card.
+    return spawnable is not None and bool(spawnable(name))
+
+
+def _spawnable_profiles() -> list:
+    from hermes_cli.kanban_db_dispatch import _profile_exists_fn
+    from hermes_cli.profiles import list_profile_names
+    spawnable = _profile_exists_fn()
+    return [] if spawnable is None else [name for name in list_profile_names() if spawnable(name)]
+
+
 @_kanban_handler("kanban_create")
 def _handle_create(args: dict, **kw) -> str:
     """Create a (child) task; orchestrator workers use this to fan out."""
@@ -1129,6 +1145,13 @@ def _handle_create(args: dict, **kw) -> str:
     assignee = args.get("assignee")
     _check(assignee, "assignee is required — name the profile that should execute this "
                      "task (the dispatcher will only spawn tasks with an assignee)")
+    # A non-profile assignee is a pull lane the dispatcher never spawns: the card would sit in
+    # `ready` with one skipped_nonspawnable event and the creating agent would never hear of it.
+    # A deliberate pull lane opts in with ``lane: true``; anything else is a typo to fix now.
+    _check(args.get("lane") is True or _assignee_spawnable(str(assignee)),
+           f"assignee {assignee!r} is not a profile this home's dispatcher runs, so the card would "
+           f"sit unclaimed. Runnable profiles: {', '.join(_spawnable_profiles()) or 'none'}. Pass "
+           f"lane: true only for a deliberate pull lane or a profile another home claims.")
     # Workspace sharing is always explicit: omitted fields mean a fresh scratch workspace
     # even for a dispatcher-spawned creator (reusing the parent's path would let a child
     # mutate review evidence or race its checkout). Project identity is the one safe thing
