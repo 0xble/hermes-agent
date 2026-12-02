@@ -414,12 +414,13 @@ def record_card_restart(db, session_id):
         record_worker_loss(restore_policy(saved['policy']), 'owner restarted', restart=True)
 
 
-def _bound_worker_matches(conn, context):
+def _bound_worker_matches(conn, context, *, pid=None):
     import os
     row = conn.execute("SELECT payload FROM task_events WHERE task_id=? AND run_id=? AND kind='worker_bound' ORDER BY id DESC LIMIT 1",
         (context['task_id'], context['run_id'])).fetchone()
     bound = json.loads(row[0]) if row else {}
-    return (bound.get('pid'), bound.get('claim_lock')) == (os.getpid(), context['claim_lock'])
+    return isinstance(bound, dict) and (bound.get('pid'), bound.get('claim_lock')) == (
+        os.getpid() if pid is None else pid, context['claim_lock'])
 
 
 def _bound_claim_is_live(context):
@@ -437,13 +438,18 @@ def _bound_claim_is_live(context):
         return False
 
 
-def worker_result(path, params):
+def worker_result(path, params, *, require_bound=False):
     """Read only the dispatcher's exact attempt; never infer success from admission settlement."""
     with closing(sqlite3.connect(Path(path).resolve().as_uri() + '?mode=ro', uri=True)) as conn:
         row = conn.execute("SELECT payload FROM task_events WHERE run_id=? AND task_id=? AND kind='worker_result' ORDER BY id DESC LIMIT 1",
             (params['run_id'], params['task_id'])).fetchone()
         result = json.loads(row[0]) if row else {}
-        return result if result.get('claim_lock') == params['claim_lock'] else {}
+        if not isinstance(result, dict) or result.get('claim_lock') != params['claim_lock']:
+            return {}
+        if require_bound and (type(result.get('pid')) is not int or result['pid'] <= 0
+                              or not _bound_worker_matches(conn, params, pid=result['pid'])):
+            return {}
+        return result
 
 
 def worker_exit_code(path, params):

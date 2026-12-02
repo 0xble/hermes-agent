@@ -14,7 +14,7 @@ import subprocess
 import sys
 import time
 
-from agent.managed_worker import ACTIVITY_FRAME, accept_result, activity_interval, encode_frame, read_frame
+from agent.managed_worker import ACTIVITY_FRAME, MCP_DISCOVERY_TIMEOUT, accept_result, activity_interval, encode_frame, read_frame
 from gateway.session_worker_reservation import owner_worker_subject, reserve_admission_worker
 from hermes_state_runtime import RuntimeStoreError
 
@@ -758,7 +758,7 @@ async def execute_managed(authority, ref, row, policy):
                     continue
             if (isinstance(frame, dict) and set(frame) == {'type', 'reason'}
                     and frame['type'] == 'error' and isinstance(frame['reason'], str)
-                    and frame['reason'] in {'managed_worker_failed', 'managed_worker_exception'}):
+                    and frame['reason'] in {'managed_worker_failed', 'managed_worker_exception', MCP_DISCOVERY_TIMEOUT}):
                 raise RuntimeStoreError(frame['reason'])
             kind = frame.get('type')
             if kind == 'ready' and set(frame) == {'type', 'pid'} and frame['pid'] == scope['pid']:

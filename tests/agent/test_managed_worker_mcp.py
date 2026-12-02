@@ -72,7 +72,7 @@ def test_kanban_worker_registers_warm_tools_and_finishes_cold_discovery_later(mo
 
 
 def test_kanban_discovery_timeout_is_not_fatal(monkeypatch, caplog):
-    from agent.managed_worker import discover_profile_mcp
+    from agent.managed_worker import MCP_DISCOVERY_TIMEOUT, discover_profile_mcp, worker_error_reason
     from tools import mcp_tool_discovery as discovery
 
     def timeout(**kwargs):
@@ -81,9 +81,11 @@ def test_kanban_discovery_timeout_is_not_fatal(monkeypatch, caplog):
     monkeypatch.setattr(discovery, 'discover_mcp_tools', timeout)
     discover_profile_mcp(SimpleNamespace(source='kanban', toolsets=['slow']))
     assert 'background pass timeout' in caplog.text
-    # Keep the existing policy for non-Kanban managed sessions.
-    with pytest.raises(TimeoutError, match='slow test server'):
+    # Keep the existing startup failure attribution for non-Kanban sessions.
+    with pytest.raises(TimeoutError) as failure:
         discover_profile_mcp(SimpleNamespace(source='telegram', toolsets=['slow']))
+    assert worker_error_reason(failure.value) == MCP_DISCOVERY_TIMEOUT
+    assert str(failure.value.__cause__) == 'slow test server'
 
 
 @pytest.mark.asyncio

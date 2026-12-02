@@ -365,6 +365,13 @@ def outbox_dir(home, execution_id):
     return Path(home) / 'worker-outboxes' / name
 
 
+MCP_DISCOVERY_TIMEOUT = 'mcp_discovery_timeout'
+
+
+class _MCPDiscoveryTimeout(TimeoutError):
+    """The managed interpreter timed out before constructing the agent."""
+
+
 def discover_profile_mcp(policy):
     """Populate this process's registry, filtered to the frozen toolset selection."""
     from tools.mcp_oauth import suppress_interactive_oauth
@@ -372,7 +379,10 @@ def discover_profile_mcp(policy):
 
     if policy.source != 'kanban':
         with suppress_interactive_oauth():
-            discover_mcp_tools(allowed_mcp_names=list(policy.toolsets))
+            try:
+                discover_mcp_tools(allowed_mcp_names=list(policy.toolsets))
+            except TimeoutError as exc:
+                raise _MCPDiscoveryTimeout from exc
         return
 
     from agent.memory_provider import spawn_context_thread
@@ -576,6 +586,8 @@ def worker_error_reason(exc):
     remain an ordinary Kanban crash.
     """
     from agent.runtime_session_store import owner_link_lost
+    if isinstance(exc, _MCPDiscoveryTimeout):
+        return MCP_DISCOVERY_TIMEOUT
     return 'managed_worker_failed' if owner_link_lost(exc) else 'managed_worker_exception'
 
 
