@@ -16,7 +16,6 @@ from gateway.session_kanban import record_worker_loss
 from hermes_cli import gateway_client, kanban_db as kb, kanban_db_dispatch as kbd, kanban_worker_client
 from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
 from tests.hermes_cli import test_kanban_managed_worker_loss as managed_loss_tests
-from tools import mcp_tool_discovery
 
 board = managed_loss_tests.board
 
@@ -60,25 +59,22 @@ def _book_exit(board, params, code, *, infrastructure):
 @pytest.mark.parametrize('phase', ['mcp-discovery', 'after-model', 'ambiguous-eof', 'wrong-interpreter'])
 def test_lost_managed_attempt_retry_budget(board, monkeypatch, phase):
     params, db = _attempt(board, admitted=True)
-    policy = SimpleNamespace(toolsets=['mcp_peer'], kanban_json=json.dumps(dict(params, db=db)))
+    policy = SimpleNamespace(source='kanban', kanban_json=json.dumps(dict(params, db=db)))
     interpreter = board.state(params['task_id'])['worker_pid'] + 10000
     with board.conn:
         kb._append_event(board.conn, params['task_id'], 'worker_bound',
                          {'pid': interpreter, 'claim_lock': params['claim_lock']}, run_id=params['run_id'])
 
-    def discover(**_):
-        raise TimeoutError('MCP call timed out after 300.1s')
-
     def execute(*_):
         if phase in {'mcp-discovery', 'wrong-interpreter'}:
-            managed_worker.discover_profile_mcp(policy)
-        else:
-            model_call()
-            raise WorkerAnswerTimeout('worker.persist phase=answer timeout=20s')
+            # Kanban discovery no longer raises this, but recovery must still
+            # honor the recorded startup reason from the matching interpreter.
+            raise managed_worker._MCPDiscoveryTimeout
+        model_call()
+        raise WorkerAnswerTimeout('worker.persist phase=answer timeout=20s')
 
     model_call = Mock()
     channel = SimpleNamespace(stream=io.BytesIO(), send=Mock())
-    monkeypatch.setattr(mcp_tool_discovery, 'discover_mcp_tools', discover)
     monkeypatch.setattr(managed_worker, 'WorkerChannel', lambda _: channel)
     monkeypatch.setattr(managed_worker, 'os', SimpleNamespace(fdopen=Mock(), dup=Mock(), dup2=Mock()))
     monkeypatch.setattr(managed_worker, 'sys', SimpleNamespace(

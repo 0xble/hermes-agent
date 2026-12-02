@@ -373,16 +373,47 @@ class _MCPDiscoveryTimeout(TimeoutError):
 
 
 def discover_profile_mcp(policy):
-    """The owner's MCP registry never crosses into this fresh interpreter; connect the profile's
-    configured servers here, filtered to the frozen toolset selection, before tool discovery snapshots
-    agent.tools. Safe mode keeps its deliberate no-MCP policy (discover_mcp_tools returns [])."""
+    """Populate this process's registry, filtered to the frozen toolset selection."""
     from tools.mcp_oauth import suppress_interactive_oauth
     from tools.mcp_tool_discovery import discover_mcp_tools
-    with suppress_interactive_oauth():
+
+    if policy.source != 'kanban':
+        with suppress_interactive_oauth():
+            try:
+                discover_mcp_tools(allowed_mcp_names=list(policy.toolsets))
+            except TimeoutError as exc:
+                raise _MCPDiscoveryTimeout from exc
+        return
+
+    from agent.memory_provider import spawn_context_thread
+    from hermes_cli.mcp_startup import _resolve_discovery_timeout
+    from tools.mcp_tool_discovery import discover_worker_mcp_cold, prepare_worker_mcp_discovery, worker_mcp_pending
+
+    try:
+        with suppress_interactive_oauth():
+            cold_servers = prepare_worker_mcp_discovery(policy.toolsets)
+    except Exception:
+        logger.exception('Kanban MCP schema registration failed')
+        return
+    if not cold_servers:
+        return
+
+    def discover():
         try:
-            discover_mcp_tools(allowed_mcp_names=list(policy.toolsets))
-        except TimeoutError as exc:
-            raise _MCPDiscoveryTimeout from exc
+            with suppress_interactive_oauth():
+                discover_worker_mcp_cold(cold_servers)
+        except TimeoutError:
+            # The pass logs stranded servers and clears their connecting markers. A slow
+            # optional tool must not tear down the managed worker or discard the active card.
+            logger.warning('Kanban MCP discovery exceeded its background pass timeout')
+        except Exception:
+            logger.exception('Kanban MCP background discovery failed')
+
+    thread = spawn_context_thread(discover, name='kanban-mcp-discovery')
+    thread.start()
+    thread.join(timeout=_resolve_discovery_timeout(None))
+    if thread.is_alive() and (pending := worker_mcp_pending(cold_servers)):
+        logger.warning('Kanban worker continuing with partial MCP discovery (pending: %s)', ', '.join(pending))
 
 
 def retire_agent(agent):
