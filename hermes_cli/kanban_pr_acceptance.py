@@ -7,6 +7,10 @@ receipts only after rechecking the captured run/status/contract under its lock.
 login: :func:`_gh_env` resolves that profile's own credentials/config for the
 subprocess — a multi-profile host's default ``gh`` login cannot read another
 org's private repos (#122689).
+
+A merged PR whose head is not green may still be accepted on the exact commit
+it landed as (two-step CI, where ``qualification`` runs only on the merge-queue
+batch commit): see :func:`_landed_proof`. Open PRs keep exact-head acceptance.
 """
 from __future__ import annotations
 
@@ -175,42 +179,20 @@ def collect_acceptance(contract: str, published_pr: str | None,
         if not required:
             receipt["detail"] = "No repository-required checks are configured; explicitly use a local-only contract for non-CI tasks."
             return receipt
-        pages = _api(f"repos/{repo}/commits/{sha}/check-runs?per_page=100&filter=latest",
-                     paginate=True, profile_home=profile_home)
-        runs = [run for page in pages for run in page["check_runs"]]
-        if len({r["id"] for r in runs}) != pages[0]["total_count"]:
-            raise ValueError("Incomplete check-run pagination")
-        statuses = [{**s, "sha": sha} for page in _api(f"repos/{repo}/commits/{sha}/statuses?per_page=100",
-                                                       paginate=True, profile_home=profile_home) for s in page]
-        outcomes = []
-        for context, app_id in sorted(required, key=str):
-            matching = [r for r in runs if r["name"] == context and
-                        (app_id in (None, -1) or r["app"]["id"] == app_id)]
-            # Status APIs expose an actor, not the originating integration ID.
-            observed = [s for s in statuses if s["context"] == context]
-            latest = max(observed, key=lambda s: s["id"]) if observed else None
-            selected = matching + ([latest] if latest and app_id in (None, -1) else [])
-            if not selected:
-                if latest and app_id is not None and app_id != -1:
-                    outcomes.append(_record_unverifiable_status(receipt, latest, sha, app_id))
-                else:
-                    outcomes.append("missing")
-                    receipt["checks"].append({"name": context, "classification": "missing", "head_sha": sha})
-            for check in selected:
-                is_run = "conclusion" in check
-                outcome = check.get("conclusion") if is_run else check["state"]
-                classification = _classify(check, sha, outcome, is_run)
-                outcomes.append(classification)
-                receipt["checks"].append({"name": context, "id": check["id"],
-                    "url": check.get("html_url") or check.get("target_url"),
-                    "head_sha": check.get("head_sha", check.get("sha")),
-                    "classification": classification, "conclusion": outcome})
+        outcomes = _evaluate_commit(repo, sha, required, profile_home, receipt)
         # Re-read after all pages: old-head successes are never transferable.
         current = _api(f"repos/{repo}/pulls/{number}", profile_home=profile_home)
         if current["head"]["sha"] != sha or current["base"]["ref"] != branch or (current["state"] == "closed" and not current.get("merged")):
             receipt.update(classification="stale", detail="PR head/base changed while collecting evidence; retry.")
             return receipt
-        receipt["classification"] = next((x for x in outcomes if x != "success"), "missing" if not outcomes else "success")
+        receipt["classification"] = _verdict(outcomes)
+        if receipt["classification"] != "success" and pr["state"] == "MERGED" and current.get("merged") is True:
+            # Two-step CI: the ordinary PR head is not qualified; the commit the queue landed is.
+            landed = _landed_proof(repo, current, sha, branch, required, profile_home)
+            receipt["landed"] = landed
+            if landed["classification"] == "success":
+                receipt.update(classification="success", proof="landed-commit")
+            receipt["detail"] = landed["detail"]
         receipt["ok"] = receipt["classification"] == "success"
         return receipt
     except _GateAuthError as exc:
@@ -223,6 +205,82 @@ def collect_acceptance(contract: str, published_pr: str | None,
         # Never persist gh stderr (credentials/host details); the failed phase is actionable.
         receipt.update(classification="infra", detail="GitHub acceptance evidence unavailable or incomplete; check gh authentication/API access and retry.")
         return receipt
+
+
+def _verdict(outcomes: list) -> str:
+    return next((x for x in outcomes if x != "success"), "missing" if not outcomes else "success")
+
+
+def _evaluate_commit(repo: str, sha: str, required: set, profile_home: str | None, receipt: dict) -> list:
+    """Classify every required context on exactly ``sha``, recording check receipts in ``receipt``."""
+    pages = _api(f"repos/{repo}/commits/{sha}/check-runs?per_page=100&filter=latest",
+                 paginate=True, profile_home=profile_home)
+    runs = [run for page in pages for run in page["check_runs"]]
+    if len({r["id"] for r in runs}) != pages[0]["total_count"]:
+        raise ValueError("Incomplete check-run pagination")
+    statuses = [{**s, "sha": sha} for page in _api(f"repos/{repo}/commits/{sha}/statuses?per_page=100",
+                                                   paginate=True, profile_home=profile_home) for s in page]
+    outcomes = []
+    checks = receipt["checks"] = []
+    for context, app_id in sorted(required, key=str):
+        matching = [r for r in runs if r["name"] == context and
+                    (app_id in (None, -1) or r["app"]["id"] == app_id)]
+        # Status APIs expose an actor, not the originating integration ID.
+        observed = [s for s in statuses if s["context"] == context]
+        latest = max(observed, key=lambda s: s["id"]) if observed else None
+        selected = matching + ([latest] if latest and app_id in (None, -1) else [])
+        if not selected:
+            if latest and app_id is not None and app_id != -1:
+                outcomes.append(_record_unverifiable_status(receipt, latest, sha, app_id))
+            else:
+                outcomes.append("missing")
+                checks.append({"name": context, "classification": "missing", "head_sha": sha})
+        for check in selected:
+            is_run = "conclusion" in check
+            outcome = check.get("conclusion") if is_run else check["state"]
+            classification = _classify(check, sha, outcome, is_run)
+            outcomes.append(classification)
+            checks.append({"name": context, "id": check["id"],
+                "url": check.get("html_url") or check.get("target_url"),
+                "head_sha": check.get("head_sha", check.get("sha")),
+                "classification": classification, "conclusion": outcome})
+    return outcomes
+
+
+def _contains(repo: str, ancestor: str, descendant: str, profile_home: str | None) -> bool:
+    """True only when GitHub reports ``descendant`` at or ahead of ``ancestor`` with nothing behind."""
+    compare = _api(f"repos/{repo}/compare/{ancestor}...{descendant}?per_page=1", profile_home=profile_home)
+    return compare.get("status") in {"ahead", "identical"} and compare.get("behind_by") == 0
+
+
+def _landed_proof(repo: str, pull: dict, head: str, branch: str, required: set,
+                  profile_home: str | None) -> dict:
+    """Required checks on the exact commit a merged PR landed as (merge or merge-queue batch commit).
+
+    Accepted only when GitHub records the PR merged into the protected base, the landed commit
+    contains the reviewed head as an ancestor (a Mergify batch is a 2-parent merge of the base
+    and the head), the commit is on the base branch, and every required context is pinned to an
+    app and concluded success on exactly that commit. Anything else stays non-green."""
+    landed = pull.get("merge_commit_sha")
+    proof = {"sha": landed, "checks": [], "classification": "missing"}
+    if not isinstance(landed, str) or not re.fullmatch(r"[0-9a-f]{40}", landed):
+        return {**proof, "detail": "PR merged but GitHub reports no landed commit; the PR head is not qualified."}
+    if any(app_id in (None, -1) for _context, app_id in required):
+        return {**proof, "detail": "A required check is not pinned to an app, so the landed commit's "
+                                   "evidence cannot be attributed; the PR head is not qualified."}
+    if not _contains(repo, head, landed, profile_home):
+        return {**proof, "classification": "stale",
+                "detail": f"Landed commit {landed} does not contain the reviewed head {head}."}
+    if not _contains(repo, landed, quote(branch, safe=""), profile_home):
+        return {**proof, "classification": "stale",
+                "detail": f"Landed commit {landed} is not on protected branch {branch}."}
+    outcomes = _evaluate_commit(repo, landed, required, profile_home, proof)
+    proof["classification"] = _verdict(outcomes)
+    if proof["classification"] == "success":
+        proof["detail"] = f"PR merged into {branch} as {landed}; required checks passed on that exact commit."
+    else:
+        proof["detail"] = f"PR merged into {branch} as {landed}, but its required checks are {proof['classification']} there."
+    return proof
 
 
 def _record_unverifiable_status(receipt: dict, status: dict, sha: str, app_id: int) -> str:

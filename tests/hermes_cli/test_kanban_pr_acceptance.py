@@ -347,3 +347,135 @@ def test_assigned_card_with_unresolvable_profile_is_auth_not_ambient(tmp_path, m
             "SELECT payload FROM task_events WHERE task_id=? AND kind='pr_acceptance'", (tid,)).fetchone()[0])
     assert receipt["classification"] == "auth"
     assert "'ghost'" in receipt["detail"] and "cannot be resolved" in receipt["detail"]
+
+
+# --- Two-step CI: a merged PR is accepted on the exact commit it landed as ---
+
+HEAD, BASE, LANDED = "1" * 40, "2" * 40, "3" * 40
+QUEUE_APP = 15368
+
+
+@pytest.fixture
+def queue(tmp_path, monkeypatch):
+    """GitHub as a Mergify-queued merge left it: the PR head's ordinary-event `qualification`
+    is red, the 2-parent batch commit (parents BASE, HEAD) that landed on main is green."""
+    state = {"merged": True, "landed": LANDED, "app": QUEUE_APP, "requests": [],
+             "runs": {HEAD: [("qualification", "failure", QUEUE_APP), ("pr-checks", "success", QUEUE_APP)],
+                      LANDED: [("qualification", "success", QUEUE_APP), ("qualification", "success", QUEUE_APP)]},
+             # GitHub compare: status of the second ref relative to the first.
+             "compare": {(HEAD, LANDED): ("ahead", 0), (LANDED, "main"): ("ahead", 0)}}
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            path = self.path.split("?")[0]
+            state["requests"].append(path)
+            if path == "/graphql":
+                value = {"data": {"repository": {"pullRequest": {
+                    "headRefOid": HEAD, "baseRefName": "main",
+                    "state": "MERGED" if state["merged"] else "OPEN",
+                    "baseRef": {"branchProtectionRule": {"requiredStatusChecks": [
+                        {"context": "qualification", "app": {"databaseId": state["app"]}}]}}}}}}
+            elif "/rules/branches/" in path or path.endswith("/statuses"):
+                value = [[]]
+            elif path.endswith("/check-runs"):
+                sha = path.split("/")[-2]
+                runs = [{"id": 10 * i + 1, "name": name, "head_sha": state.get("run_sha", sha),
+                         "app": {"id": app}, "status": "in_progress" if c is None else "completed",
+                         "conclusion": c, "html_url": f"https://github.com/acme/repo/runs/{i}"}
+                        for i, (name, c, app) in enumerate(state["runs"].get(sha, []))]
+                value = [{"total_count": len(runs), "check_runs": runs}]
+            elif "/compare/" in path:
+                ancestor, descendant = path.split("/compare/")[1].split("...")
+                status, behind = state["compare"].get((ancestor, descendant), ("diverged", 1))
+                value = {"status": status, "behind_by": behind}
+            elif "/pulls/" in path:
+                value = {"head": {"sha": HEAD}, "base": {"ref": "main"},
+                         "state": "closed" if state["merged"] else "open",
+                         "merged": state["merged"], "merge_commit_sha": state["landed"]}
+            else:
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(json.dumps(value).encode())
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    shim = tmp_path / "bin"
+    shim.mkdir()
+    gh = shim / "gh"
+    gh.write_text(f"#!{sys.executable}\nimport sys,urllib.request\n"
+                  f"u='http://127.0.0.1:{server.server_port}/'+sys.argv[2]\n"
+                  "print(urllib.request.urlopen(u).read().decode())\n")
+    gh.chmod(0o755)
+    monkeypatch.setenv("PATH", str(shim) + os.pathsep + os.environ["PATH"])
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    kb.init_db()
+    try:
+        yield state
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+@pytest.mark.platforms("posix")
+def test_merged_pr_completes_on_its_green_queue_batch_commit(queue):
+    """Everguide #1434 / Meridian #661 shape: red ordinary `qualification` on the PR head,
+    green on the 2-parent Mergify batch commit main landed as. The card completes, and the
+    receipt keeps the reviewed head and names the exact landed commit and its checks."""
+    with connect() as conn:
+        tid = kb.create_task(conn, title="queued", completion_contract="acme/repo")
+        assert kb.complete_task(conn, tid, result="done", metadata={"published_pr": "https://github.com/acme/repo/pull/7"})
+        assert kb.get_task(conn, tid).status == "done"
+        receipt = json.loads(conn.execute(
+            "SELECT payload FROM task_events WHERE task_id=? AND kind='pr_acceptance'", (tid,)).fetchone()[0])
+    assert receipt["ok"] and receipt["proof"] == "landed-commit"
+    assert receipt["head_sha"] == HEAD and receipt["landed"]["sha"] == LANDED
+    assert {c["head_sha"] for c in receipt["landed"]["checks"]} == {LANDED}
+    assert [c["classification"] for c in receipt["checks"]] == ["failure"]
+
+
+FAIL_CLOSED = {
+    "unmerged PR keeps exact-head acceptance": {"merged": False},
+    "landed qualification failed": {"runs": {LANDED: [("qualification", "failure", QUEUE_APP)]}},
+    "landed qualification still running": {"runs": {LANDED: [("qualification", None, QUEUE_APP)]}},
+    "one landed run failed beside a green one": {"runs": {LANDED: [("qualification", "success", QUEUE_APP),
+                                                                    ("qualification", "failure", QUEUE_APP)]}},
+    "landed qualification from another app": {"runs": {LANDED: [("qualification", "success", 999)]}},
+    "landed commit has no qualification": {"runs": {LANDED: [("pr-checks", "success", QUEUE_APP)]}},
+    "landed run reports another sha": {"run_sha": "4" * 40},
+    "landed commit does not contain the reviewed head": {"compare": {(LANDED, "main"): ("ahead", 0)}},
+    "landed commit is not on the protected base": {"compare": {(HEAD, LANDED): ("ahead", 0)}},
+    "GitHub records no landed commit": {"landed": None},
+    "required check not pinned to an app": {"app": None},
+}
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize("fault", list(FAIL_CLOSED))
+def test_landed_commit_proof_fails_closed(queue, fault):
+    from hermes_cli.kanban_pr_acceptance import collect_acceptance
+
+    runs = {**queue["runs"], **FAIL_CLOSED[fault].get("runs", {})}
+    queue.update(FAIL_CLOSED[fault], runs=runs)
+    receipt = collect_acceptance("https://github.com/acme/repo/pull/7", None)
+    assert not receipt["ok"]
+    assert receipt["classification"] != "success"
+    assert receipt["head_sha"] == HEAD
+
+
+@pytest.mark.platforms("posix")
+def test_green_merged_head_needs_no_landed_lookup(queue):
+    """Same-SHA behavior is unchanged: a green PR head is accepted on its own evidence."""
+    from hermes_cli.kanban_pr_acceptance import collect_acceptance
+
+    queue["runs"][HEAD] = [("qualification", "success", QUEUE_APP)]
+    queue["runs"][LANDED] = [("qualification", "failure", QUEUE_APP)]
+    receipt = collect_acceptance("https://github.com/acme/repo/pull/7", None)
+    assert receipt["ok"] and "proof" not in receipt and "landed" not in receipt
+    assert not any("/compare/" in path or LANDED in path for path in queue["requests"])
