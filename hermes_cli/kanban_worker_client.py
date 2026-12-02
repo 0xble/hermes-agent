@@ -50,14 +50,14 @@ class _Claim:
 async def run(params, board_db):
     from agent.retry_utils import jittered_backoff
     from hermes_cli.gateway_client import connect_gateway, GatewayClientError, outside_restart_wait
-    from hermes_cli.gateway_owner_restart import restartable
+    from hermes_cli.gateway_owner_restart import owner_restarting, restartable
     from websockets.exceptions import WebSocketException
     if os.environ.get('HERMES_TUI_GATEWAY_URL'):
         raise GatewayClientError('Kanban requires the assigned local profile owner')
     # A lost socket is not a lost attempt, and exiting here would let ``_watch_submitter`` end the
     # owner's in-flight turn, so the next connection resumes whatever the last one reached. The
     # wait is bounded from the owner's last answer: an owner that keeps answering keeps the
-    # worker, and one that stays silent for ``OWNER_WAIT_S`` fails the worker honestly.
+    # worker. A silent owner gets ``OWNER_WAIT_S`` absent an explicit drain refusal.
     claim = _Claim(answered=time.monotonic())
     failures = 0
     while True:
@@ -82,24 +82,38 @@ async def run(params, board_db):
             if not restartable(exc):
                 raise
             if claim.silent_for() >= OWNER_WAIT_S:
-                # WebSocket errors can embed remote bodies; only our own messages are quoted.
-                status = getattr(getattr(exc, 'response', None), 'status_code', None)
-                detail = exc if isinstance(exc, GatewayClientError) else type(exc).__name__ + (
-                    f' (HTTP {status})' if status else '')
-                message = f'Kanban owner silent for {claim.silent_for():.0f}s: {detail}'
-                if claim.admission_id is None:
-                    # A lost RPC reply is not proof the owner didn't admit the card.
-                    # The dispatcher verifies that under the board's reclaim lock.
-                    from hermes_cli.turn_exit import KANBAN_OWNER_SILENT_EXIT_CODE
-                    print(message, file=sys.stderr)
-                    return KANBAN_OWNER_SILENT_EXIT_CODE
-                raise GatewayClientError(message) from exc
+                result = await asyncio.to_thread(_bound_result, params, board_db)
+                if result:
+                    return _print_result(result)
+                if owner_restarting(exc):
+                    # A structured drain refusal explains the missing receipt, not the card's
+                    # outcome. Keep the same submitter alive: exiting would itself kill its
+                    # interpreter. An unclassified outage after this still has a finite budget.
+                    claim.answered = seen = time.monotonic()
+                else:
+                    return _owner_timeout(claim, exc)
         else:
             return _exit_code(receipt, params, board_db)
         failures = 1 if claim.answered != seen else failures + 1
         # Jittered (1-2 s first, up to 16 s): workers of one dead owner do not all redial, and so
         # start a replacement, in the same instant.
         await asyncio.sleep(jittered_backoff(failures, base_delay=1.0, max_delay=8.0, jitter_ratio=1.0))
+
+
+def _owner_timeout(claim, exc):
+    from hermes_cli.gateway_client import GatewayClientError
+    from hermes_cli.turn_exit import KANBAN_OWNER_SILENT_EXIT_CODE
+    # WebSocket errors can embed remote bodies; only our own messages are quoted.
+    status = getattr(getattr(exc, 'response', None), 'status_code', None)
+    detail = exc if isinstance(exc, GatewayClientError) else type(exc).__name__ + (
+        f' (HTTP {status})' if status else '')
+    message = f'Kanban owner silent for {claim.silent_for():.0f}s: {detail}'
+    if claim.admission_id is not None:
+        raise GatewayClientError(message) from exc
+    # A lost RPC reply is not proof the owner didn't admit the card.
+    # The dispatcher verifies that under the board's reclaim lock.
+    print(message, file=sys.stderr)
+    return KANBAN_OWNER_SILENT_EXIT_CODE
 
 
 async def _discard(events):
@@ -137,14 +151,24 @@ def _exit_code(receipt, params, board_db):
     from hermes_cli.gateway_client import GatewayClientError
     from gateway.session_kanban import worker_result
     if receipt['status'] == 'unknown':
-        try:
-            result = worker_result(board_db, params, require_bound=True)
-        except (OSError, ValueError, sqlite3.Error):
-            result = {}
-        if type(result.get('exit_code')) is not int:
+        result = _bound_result(params, board_db)
+        if not result:
             raise GatewayClientError('Kanban execution unknown; retained by owner')
     else:
         result = worker_result(board_db, params)
+    return _print_result(result)
+
+
+def _bound_result(params, board_db):
+    from gateway.session_kanban import worker_result
+    try:
+        result = worker_result(board_db, params, require_bound=True)
+    except (OSError, ValueError, sqlite3.Error):
+        return {}
+    return result if type(result.get('exit_code')) is int else {}
+
+
+def _print_result(result):
     # The attempt's reply ends the log, as a one-shot worker's did: crash diagnostics quote it.
     if result.get('last_output'):
         print(result['last_output'])

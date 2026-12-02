@@ -391,12 +391,14 @@ async def test_only_the_owners_own_stop_records_a_restart(board):
     recorded before the restart keeps its verdict."""
     from types import SimpleNamespace
     from gateway.session_kanban import record_worker_loss
-    from gateway.session_managed_worker import _record_lost_attempt
+    from gateway.session_managed_worker import _ManagedWorkerStopped, _record_lost_attempt
     draining = SimpleNamespace(retiring=True, runner=SimpleNamespace(_draining=True))
 
     run_id = board.running("t_stopped", claim_expires_in=900, heartbeat_age=30)
     policy = _owner_policy(board, "t_stopped", run_id)
-    await _record_lost_attempt(draining, policy, RuntimeError(), "managed_worker_stopped", None, owner_stop=True)
+    recording = _record_lost_attempt(draining, policy, _ManagedWorkerStopped(), "managed_worker_stopped", None, owner_stop=True)
+    assert recording is not None
+    await recording
     record_worker_loss(policy, "owner restarted", restart=True)  # boot recovery finds it recorded
     events = [json.loads(r[0]) for r in board.conn.execute(
         "SELECT payload FROM task_events WHERE task_id='t_stopped' AND kind='worker_lost'")]
@@ -409,3 +411,54 @@ async def test_only_the_owners_own_stop_records_a_restart(board):
     board.tick(failure_limit=5)
     assert (board.state("t_stopped")["consecutive_failures"], board.run(run_id)["outcome"]) == (0, "reclaimed")
     assert (board.state("t_crash")["consecutive_failures"], board.run(crashed)["outcome"]) == (1, "crashed")
+
+
+@pytest.mark.parametrize("terminal_result", [None, 1, 79], ids=["forced-stop", "crash", "cooperative-stop"])
+@pytest.mark.asyncio
+async def test_gateway_stop_accounting_uses_exact_attempt_evidence(board, terminal_result):
+    from types import SimpleNamespace
+    from gateway.session_managed_worker import _ManagedWorkerStopped, _record_lost_attempt
+    from hermes_cli.kanban_owner_recovery import OWNER_RESTART_LIMIT
+
+    tid = "t_drain"
+    run_id = board.running(tid)
+    _prior_restarts(board, tid, OWNER_RESTART_LIMIT)
+    state = board.state(tid)
+    pid = _absent_pid()
+    scope = {"pid": pid}
+    binding = {"pid": pid, "claim_lock": state["claim_lock"]}
+    board.event(tid, run_id, "worker_bound", binding, NOW)
+    if terminal_result is not None:
+        board.event(tid, run_id, "worker_result", {**binding, "exit_code": terminal_result}, NOW)
+    board.conn.commit()
+    policy = _owner_policy(board, tid, run_id)
+    authority = SimpleNamespace(retiring=True, runner=SimpleNamespace(_draining=True))
+    reason = "managed_worker_stopped"
+    recording = _record_lost_attempt(authority, policy, _ManagedWorkerStopped(), reason, scope, owner_stop=True)
+    assert recording is not None
+    await recording
+    result = board.tick()
+    run = board.run(run_id)
+    if terminal_result == 1:
+        assert (run["outcome"], board.state(tid)["consecutive_failures"]) == ("crashed", 1)
+        assert tid in result.crashed
+    else:
+        assert (run["outcome"], board.state(tid)["consecutive_failures"]) == ("reclaimed", 0)
+        assert json.loads(run["metadata"])["infrastructure"] is True
+        assert tid not in result.crashed
+
+
+@pytest.mark.asyncio
+async def test_eof_after_a_gateway_stop_request_is_not_proof_it_killed_the_worker(board):
+    from types import SimpleNamespace
+    from gateway.session_managed_worker import _record_lost_attempt
+
+    tid = "t_eof"
+    run_id = board.running(tid)
+    policy = _owner_policy(board, tid, run_id)
+    authority = SimpleNamespace(retiring=True, runner=SimpleNamespace(_draining=True))
+    recording = _record_lost_attempt(authority, policy, EOFError(), "EOFError", {"pid": _absent_pid()}, owner_stop=True)
+    assert recording is not None
+    await recording
+    board.tick()
+    assert (board.run(run_id)["outcome"], board.state(tid)["consecutive_failures"]) == ("crashed", 1)
