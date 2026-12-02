@@ -16,14 +16,10 @@ Layers under test:
 4. An owner with a matching session_key still receives its restored event.
 """
 
-import json
 import queue
-import sqlite3
 import time
-from contextlib import closing
 
 from tools.process_registry import ProcessRegistry
-from persistence_assembly import profile_scope, store_location
 
 
 def _make_registry():
@@ -62,7 +58,8 @@ def test_restore_stamps_restored_flag(tmp_path, monkeypatch):
     """Every durable completion re-enqueued at startup carries restored=True."""
     import tools.async_delegation as ad
 
-    monkeypatch.setattr(ad, "_scope", lambda: profile_scope(home=tmp_path))
+    ad._reset_for_tests()
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     record = {
         "delegation_id": "d-old",
         "goal": "old goal",
@@ -90,11 +87,9 @@ def test_restore_stamps_restored_flag(tmp_path, monkeypatch):
     assert got["session_key"] == "OLD_SESSION_A"
 
     # The stamp is in-memory only — the durable payload is unchanged.
-    with closing(sqlite3.connect(store_location(ad._scope()))) as conn:
-        row = conn.execute(
-            "SELECT event_json FROM async_delegations WHERE delegation_id='d-old'"
-        ).fetchone()
-    assert "restored" not in json.loads(row[0])
+    row = ad._durable_state("d-old")
+    assert row and row["event"]
+    assert "restored" not in row["event"]
 
 
 def test_owns_event_callback_beats_restored_flag():

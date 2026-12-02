@@ -444,6 +444,8 @@ async def test_turn_hold_kept_admission_summary_failure_warns_user(
 
     adapter = _CaptureAdapter()
     runner = _build_runner(gateway_run, adapter, fake_db)
+    handle = _install_handle(monkeypatch, gateway_run, fake_db)
+    handle.aio.sessions.get = AsyncMock(return_value=None)
 
     result = await asyncio.wait_for(runner._handle_message(_make_event()), timeout=15)
     assert result == "ok"
@@ -462,8 +464,10 @@ async def test_turn_hold_kept_admission_summary_failure_warns_user(
     from agent.i18n import t
     assert sent == [t("gateway.compress.hygiene_failed")], sent
     # A real failure escalates like the inline abort path.
-    assert fake_db.increment_hygiene_failure_streak.called
-    assert fake_db.record_compression_failure_cooldown.called
+    handle.coordination.increment_hygiene_failure_streak.assert_called_once_with(
+        session_key="agent:main:telegram:dm:12345",
+    )
+    assert handle.messages.record_compression_cooldown.called
 
 
 @pytest.mark.asyncio
