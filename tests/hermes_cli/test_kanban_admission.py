@@ -217,7 +217,6 @@ def test_cli_json_and_text(conn, capsys, monkeypatch):
 def test_cli_oldest_eligible_falls_back_to_task_created_at(conn, capsys, monkeypatch):
     from hermes_cli import kanban as cli
 
-    a = _ready(conn, "a", assignee="x1", age=100)
     b = _ready(conn, "b", assignee="x2", age=100)
     # b lost its events (truncated history) but was created long ago.
     conn.execute("DELETE FROM task_events WHERE task_id=?", (b,))
