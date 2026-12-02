@@ -695,6 +695,18 @@ def _handle_show(args: dict, **kw) -> str:
         })
     with _board(args.get("board")) as (kb, conn):
         task = _existing_task(kb, conn, tid)
+        if _parse_bool_arg(args, "reconcile_pr"):
+            # Use only this worker's trusted workspace and assignee identity.
+            run_id = _worker_run_id(tid) if owned_kanban_task() else None
+            _check(run_id is not None and task.status == "running" and task.current_run_id == run_id,
+                   "PR reconciliation requires the current dispatcher claim for this ticket")
+            from hermes_cli.kanban_pr_resume import reconcile_pr
+
+            evidence = reconcile_pr(conn, task)
+            current = kb.get_task(conn, tid)
+            _check(current is not None and current.status == "running" and current.current_run_id == run_id,
+                   "Dispatcher claim changed during PR reconciliation")
+            return json.dumps({"pr_reconciliation": evidence})
         return json.dumps({
             "task": _fields(task, _TASK_FIELDS),
             "parents": kb.parent_ids(conn, tid),

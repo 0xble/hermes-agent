@@ -1,4 +1,4 @@
-"""``kanban.default_assignee`` fill-in for unassigned ready cards during a dispatch tick.
+"""Explicit and default assignment of dispatchable cards.
 
 Split out of ``hermes_cli.kanban_db_dispatch``; origin-resident helpers are
 reached late-bound via ``_kb`` (import-cycle breaking).
@@ -72,6 +72,33 @@ def fill_default_assignee(
         return None
     result.auto_assigned_default.append(task_id)
     return default_assignee
+
+
+def record_assignment(conn: sqlite3.Connection, task_id: str, profile: Optional[str], assignee: Optional[str]) -> None:
+    """Called under the assignment CAS. Only an explicit change of owner resets failures."""
+    previous = assignee
+    if not previous and profile:
+        # An unassign records its outgoing owner. Ignore repeated null
+        # assignments when finding that owner, including on pre-fix boards.
+        for event in conn.execute(
+            "SELECT payload FROM task_events WHERE task_id = ? AND kind = 'assigned' ORDER BY id DESC",
+            (task_id,),
+        ):
+            data = _kb._json_dict(event["payload"])
+            previous = data.get("assignee") or data.get("from")
+            if previous:
+                break
+    reset = bool(profile and previous and previous != profile)
+    conn.execute(
+        "UPDATE tasks SET assignee = ?, "
+        "consecutive_failures = CASE WHEN ? THEN 0 ELSE consecutive_failures END, "
+        "last_failure_error = CASE WHEN ? THEN NULL ELSE last_failure_error END WHERE id = ?",
+        (profile, reset, reset, task_id),
+    )
+    _kb._append_event(conn, task_id, "assigned", {
+        "assignee": profile, "from": assignee,
+        **({"failure_reset_from": previous, "source": "assign_task"} if reset else {}),
+    })
 
 
 # Late-bound origin namespace (see module docstring).

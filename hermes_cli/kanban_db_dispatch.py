@@ -80,15 +80,6 @@ _RESPAWN_GUARD_SUCCESS_WINDOW = 3600  # 1 hour
 # ``HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS``.
 DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS = 300  # 5 minutes
 
-# Within this window a GitHub PR URL in a comment blocks re-spawn.
-_RESPAWN_GUARD_PR_WINDOW = 86400  # 24 hours
-
-_RESPAWN_GUARD_PR_URL_RE = re.compile(
-    r"https?://github\.com/[^/\s]+/[^/\s]+/pull/\d+",
-    re.IGNORECASE,
-)
-
-
 def _propagate_module_import_root(cmd: list[str], env: dict[str, str]) -> None:
     """Put the running install's package root on a module-form worker's path.
 
@@ -111,18 +102,13 @@ def _propagate_module_import_root(cmd: list[str], env: dict[str, str]) -> None:
 
 @dataclass
 class DispatchResult:
-    """Outcome of a single ``dispatch`` pass.
+    """Outcome of a single dispatch pass, including per-tick backpressure."""
 
-    ``kanban.default_assignee`` applied this tick before spawning (#27145). Surfaces the auto-assignment to
-    telemetry / CLI / dashboard so the operator can see when the dispatcher is acting on the fallback rule
-    ``kanban.max_in_progress_per_profile`` (#21582). Each entry is ``(task_id, assignee,
-    current_running_count)``. NOT an operator-actionable failure — the task will be picked up on a
-    subsequent tick when the assignee has capacity. Separate bucket so telemetry / dashboards can show "this
-    profile is busy" vs
-    the board's dispatch lock (issue #35240). A losing dispatcher does no DB writes this tick — the lock
-    holder is making progress on the same board. This is the steady-state signal that a single-writer guard
-    is
-    """
+    host_cap: Optional[tuple[int, int]] = None
+    board_cap: Optional[tuple[int, int]] = None
+    review_slot_reserved: bool = False
+    spawn_failures: int = 0
+    """Runnable, claimed work that could not prepare its workspace or start a worker."""
 
     reclaimed: int = 0
     promoted: int = 0
@@ -161,7 +147,7 @@ class DispatchResult:
     respawn_guarded: list[tuple[str, str]] = field(default_factory=list)
     """``(task_id, reason)`` skipped by the respawn guard: ``"blocker_auth"``
     (quota/auth error — also auto-blocked), ``"recent_success"`` (completed run
-    within guard window), ``"active_pr"`` (GitHub PR URL in a recent comment)."""
+    within guard window), or a rate-limit / infrastructure cooldown."""
     rate_limited: list[str] = field(default_factory=list)
     """Task ids whose workers bailed on a provider rate-limit / quota wall
     (EX_TEMPFAIL sentinel exit) and were released to ``ready`` WITHOUT counting
@@ -176,32 +162,38 @@ class DispatchResult:
 
 
 def describe_suppression(results: Iterable[Optional[DispatchResult]]) -> str:
-    """One line naming why the tick(s) held ready work back, or ``""``.
+    """Name the holds from the same tick that made the dispatch decisions."""
+    from collections import Counter
 
-    ``active_pr=1, recent_success=2, rate_limited=1, skipped_locked=1,
-    memory_pressure=critical`` — the respawn-guard reasons counted per task
-    plus the tick-level holds. Feeds the "dispatcher stuck" warnings of the
-    CLI daemon and the embedded gateway dispatcher, which otherwise report a
-    bare zero-spawn count while ``hermes kanban tail`` is the only place the
-    guard reason is written (#111910).
-    """
-    counts: dict[str, int] = {}
-    pressure: Optional[str] = None
+    counts: Counter[str] = Counter()
+    caps: dict[str, tuple[int, int]] = {}
+    pressures: set[str] = set()
     for res in results:
         if res is None:
             continue
-        for _task_id, reason in res.respawn_guarded:
-            counts[reason] = counts.get(reason, 0) + 1
-        if res.rate_limited:
-            counts["rate_limited"] = counts.get("rate_limited", 0) + len(res.rate_limited)
-        if res.skipped_locked:
-            counts["skipped_locked"] = counts.get("skipped_locked", 0) + 1
+        counts.update(reason for _, reason in res.respawn_guarded)
+        for label, count in (
+            ("rate_limited", len(res.rate_limited)), ("skipped_locked", res.skipped_locked),
+            ("unassigned", len(res.skipped_unassigned)), ("nonspawnable", len(res.skipped_nonspawnable)),
+            ("profile_cap", len(res.skipped_per_profile_capped)), ("review_slot_reserved", res.review_slot_reserved),
+        ):
+            if count:
+                counts[label] += count
+        for label, cap in (("host_cap", res.host_cap), ("board_cap", res.board_cap)):
+            if cap is not None:
+                caps[label] = max(cap, caps.get(label, cap))
         if res.memory_pressure:
-            pressure = res.memory_pressure
+            pressures.add(res.memory_pressure)
     parts = [f"{k}={v}" for k, v in sorted(counts.items())]
-    if pressure:
-        parts.append(f"memory_pressure={pressure}")
+    parts.extend(f"{name}={running}/{limit}" for name, (running, limit) in caps.items())
+    parts.extend(f"memory_pressure={p}" for p in sorted(pressures))
     return ", ".join(parts)
+
+
+def dispatch_stalled(results: Iterable[Optional[DispatchResult]]) -> bool:
+    """Only failed starts after all admission gates, not a nonempty backlog."""
+    ticks = [res for res in results if res is not None]
+    return any(res.spawn_failures for res in ticks) and not any(res.spawned for res in ticks)
 
 
 # Bounded registry of recently-reaped worker exits, filled by the reap loop in
@@ -1567,13 +1559,9 @@ def check_respawn_guard(
     ``last_failure_error`` that would otherwise park the task forever — that
     path never increments ``consecutive_failures``), ``"blocker_auth"``
     (quota/auth pattern; the breaker still trips eventually), then for the
-    ready lane only ``"recent_success"`` (completed run within the window, unless
-    a re-queue event arrived after it — a deliberate re-run) and ``"active_pr"``
-    (PR URL in a recent comment; re-spawning risks a duplicate PR — unless a
-    handoff event followed the comment: the named profile must work on that
-    PR). The review lane skips the last two: they are the *inputs* to a review
-    handoff. Stale / dead claim locks are NOT a guard reason — the reclaim
-    passes own those.
+    ready lane only ``"recent_success"`` (completed run within the window,
+    unless an explicit re-queue followed it). PR URLs in comments are not
+    admission evidence. Workers reconcile delivery at their work boundary.
     """
     row = conn.execute(
         "SELECT last_failure_error FROM tasks WHERE id = ?",
@@ -1624,8 +1612,7 @@ def check_respawn_guard(
     if err and latest_outcome != "crashed" and not infrastructure and _RESPAWN_BLOCKER_RE.search(err):
         return "blocker_auth"
 
-    # Review-lane spawns stop here: a recent completed run and a fresh PR URL
-    # are the canonical *inputs* to a review handoff, not duplicate-work signals.
+    # A recent successful run is an input to review, not a reason to defer it.
     if lane == "review":
         return None
 
@@ -1639,58 +1626,19 @@ def check_respawn_guard(
             conn, "task_events", task_id, success, "AND kind IN ('status', 'promoted', 'unblocked', 'reclaimed')")):
         return "recent_success"
 
-    # 4. GitHub PR URL in a recent comment — prior worker already opened a PR.
-    #    Exception: a handoff AFTER the newest PR comment (operator reassign,
-    #    reviewer changes_requested, review reopen) names the profile that must
-    #    now work on THAT PR — a closer or the implementer finishing it, not a
-    #    duplicate implementation (#111910). A crash/reclaim is not a handoff,
-    #    so the worker that opened the PR is still not re-spawned against it.
-    pr_times = [t for t, c in _rows_since(conn, "task_comments", task_id, now - _RESPAWN_GUARD_PR_WINDOW,
-                                          cols=", body", unreadable=now)  # duplicate-PR risk: fail closed
-                if _RESPAWN_GUARD_PR_URL_RE.search(_kb._lossy_text(c["body"]) or "")]
-    if pr_times:
-        # Strictly after: a same-second tie stays guarded (fail closed).
-        if any(_is_handoff_event(e["kind"], e["payload"]) for _, e in _rows_since(
-                conn, "task_events", task_id, max(pr_times),
-                "AND kind IN ('assigned', 'changes_requested', 'review_reopened')", cols=", kind, payload", strict=True)):
-            return None
-        return "active_pr"
-
     return None
 
 
-_GUARD_TIME_COLS = {"task_runs": "ended_at", "task_events": "created_at", "task_comments": "created_at"}
+_GUARD_TIME_COLS = {"task_runs": "ended_at", "task_events": "created_at"}
 
 
-def _rows_since(conn: sqlite3.Connection, table: str, task_id: str, since: int, where: str = "", *,
-                cols: str = "", strict: bool = False, unreadable: Optional[int] = None) -> Iterator[tuple[int, Any]]:
-    """``(epoch, row)`` for ``task_id``'s ``table`` rows timed at/after ``since`` (after, if ``strict``).
-    SQLite sorts TEXT above every INTEGER, so the indexed range also returns every text stamp (written
-    outside the mutators, #97455); those are decided on their parsed epoch. An unreadable time is
-    dropped (never guards or lifts) unless the caller substitutes ``unreadable``."""
+def _rows_since(conn: sqlite3.Connection, table: str, task_id: str, since: int, where: str) -> Iterator[tuple[int, Any]]:
+    """SQLite sorts TEXT above integers; compare legacy stamps by parsed epoch."""
     col = _GUARD_TIME_COLS[table]
-    sql = f"SELECT {col}{cols} FROM {table} WHERE task_id = ? {where} AND {col} {'>' if strict else '>='} ?"
-    for row in conn.execute(sql, (task_id, since)):
+    for row in conn.execute(f"SELECT {col} FROM {table} WHERE task_id = ? {where} AND {col} >= ?", (task_id, since)):
         t = _kb._to_epoch(row[0])
-        t = unreadable if t is None else t
-        if t is not None and (t > since if strict else t >= since):
+        if t is not None and t >= since:
             yield t, row
-
-
-def _is_handoff_event(kind: str, payload: Optional[str]) -> bool:
-    """Only an ``assigned`` event that moves the card to a DIFFERENT profile is
-    a handoff. A no-op re-assign (dev→dev via CLI/dashboard/``reassign
-    --reclaim``), an unassign, or the dispatcher's own
-    ``kanban.default_assignee`` write would otherwise lift ``active_pr`` for
-    the very implementer that opened the PR. Events without ``from`` (written
-    before it was recorded) are not trusted as handoffs — fail closed."""
-    if kind != "assigned":
-        return True
-    data = _kb._json_or(payload, {})
-    if not isinstance(data, dict) or data.get("source") == "kanban.default_assignee":
-        return False
-    to = data.get("assignee")
-    return bool(to) and "from" in data and data["from"] != to
 
 
 def _profile_exists_fn() -> Optional[Callable[[str], bool]]:
@@ -2017,11 +1965,27 @@ def _call_spawn_fn(spawn_fn, task: Task, workspace: str, board: Optional[str]) -
     import inspect
     try:
         sig = inspect.signature(spawn_fn)
-        if "board" in sig.parameters:
-            return spawn_fn(task, workspace, board=board)
-        return spawn_fn(task, workspace)
     except (TypeError, ValueError):
         return spawn_fn(task, workspace)
+    if "board" in sig.parameters:
+        return spawn_fn(task, workspace, board=board)
+    return spawn_fn(task, workspace)
+
+
+def _record_guard_entry(conn: sqlite3.Connection, task_id: str, reason: str, lane: str) -> None:
+    # Read the last relevant event rather than the last comment/heartbeat. Use
+    # insertion order for episodes; several transitions can share one second.
+    with _kb.write_txn(conn):
+        last = conn.execute(
+            "SELECT kind, payload FROM task_events WHERE task_id = ? AND kind IN "
+            "('respawn_guarded', 'claimed', 'review_claimed', 'status', 'blocked', 'unblocked', "
+            "'promoted', 'review_requested', 'review_reopened', 'changes_requested', 'skipped_nonspawnable') "
+            "ORDER BY id DESC LIMIT 1", (task_id,),
+        ).fetchone()
+        if last and last["kind"] == "respawn_guarded" and _kb._json_dict(last["payload"]).get("reason") == reason:
+            return
+        if _kb._task_status(conn, task_id) == lane:
+            _kb._append_event(conn, task_id, "respawn_guarded", {"reason": reason})
 
 
 def _dispatch_lane_task(
@@ -2075,16 +2039,8 @@ def _dispatch_lane_task(
     guard_reason = check_respawn_guard(conn, task_id, lane=lane)
     if guard_reason is not None:
         result.respawn_guarded.append((task_id, guard_reason))
-        # Event so ``hermes kanban tail`` shows why the task looks stuck.
-        # Honour kanban.default_assignee: when the dispatcher hits an unassigned ready task and an
-        # operator-configured fallback exists, persist the assignment and proceed. This removes the
-        # dashboard footgun where a task created without an assignee parks in 'ready' forever even though
-        # the operator's intent ("default") was perfectly clear (#27145). Mutating the row (not just the
-        # in-memory view) keeps diagnostics and the board state consistent: the task is now legitimately
-        # owned by ``kanban.default_assignee``, not "unassigned but secretly routed".
         if not dry_run:
-            with _kb.write_txn(conn):
-                _kb._append_event(conn, task_id, "respawn_guarded", {"reason": guard_reason})
+            _record_guard_entry(conn, task_id, guard_reason, lane)
         return False
 
     def _count_spawn(name: str) -> None:
@@ -2108,6 +2064,7 @@ def _dispatch_lane_task(
         else:
             workspace = _kbw.resolve_workspace(claimed, board=board)
     except Exception as exc:
+        result.spawn_failures += 1
         if _record_task_failure(
             conn, claimed.id, f"workspace: {exc}",
             outcome="spawn_failed", failure_limit=failure_limit, release_claim=True, end_run=True,
@@ -2143,6 +2100,8 @@ def _dispatch_lane_task(
         infrastructure = isinstance(exc, (RestartSafeScopeUnavailable, ProfileConfigUnavailable))
         if infrastructure:
             _kb._log.warning("kanban dispatcher: spawn of %s deferred, host cannot place the worker: %s", claimed.id, exc)
+        else:
+            result.spawn_failures += 1
         if _record_task_failure(
             conn, claimed.id, str(exc),
             outcome="spawn_failed", failure_limit=failure_limit, release_claim=True, end_run=True,
@@ -2204,16 +2163,19 @@ def _tick_spawn_budget(
     # Both ready and review loops consume from the same budget.
     if max_spawn is not None:
         if running_count >= max_spawn:
-            return False, None
+            result.board_cap = (running_count, max_spawn)
         spawn_budget = max_spawn - running_count
 
     if max_in_progress is not None:
         total_running = running_count + count_running_tasks_other_boards(board)
         if total_running >= max_in_progress:
-            return False, None
+            result.host_cap = (total_running, max_in_progress)
         remaining = max_in_progress - total_running
         if spawn_budget is None or spawn_budget > remaining:
             spawn_budget = remaining
+
+    if result.host_cap is not None or result.board_cap is not None:
+        return False, None
 
     # Memory-pressure guard: a static cap can't see the host's actual state.
     # critical -> spawn nothing this tick; elevated -> at most one new worker.
@@ -2371,6 +2333,7 @@ def _dispatch_once_locked(
     spawned = 0
     for row in ready_rows:
         if ready_budget is not None and spawned >= ready_budget:
+            result.review_slot_reserved = ready_budget != spawn_budget
             break
         row_assignee = row["assignee"]
         if not row_assignee:

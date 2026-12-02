@@ -125,22 +125,22 @@ def test_max_in_progress_counts_other_boards(
     """Workers running on another board consume the same host budget."""
     kb.create_board("second")
 
-    # Two workers already running on the second board.
+    # A full host, even from other boards, is backpressure and never a failure.
     with kbc.connect(board="second") as conn:
-        for title in ("busy-1", "busy-2"):
-            tid = kb.create_task(conn, title=title, assignee="alice")
+        for n in range(12):
+            tid = kb.create_task(conn, title=f"busy-{n}", assignee="alice")
             assert kb.claim_task(conn, tid) is not None
 
     spawns: list = []
     with kbc.connect() as conn:
-        kb.create_task(conn, title="wants-to-run", assignee="alice")
-        res = kbd.dispatch_once(
-            conn, spawn_fn=_fake_spawn_factory(spawns), max_in_progress=2,
-        )
+        tid = kb.create_task(conn, title="wants-to-run", assignee="alice")
+        res = kbd.dispatch_once(conn, spawn_fn=_fake_spawn_factory(spawns), max_in_progress=12)
+        task = kb.get_task(conn, tid)
+        assert task is not None and task.consecutive_failures == 0
 
-    # Host budget (2) already consumed by the second board → nothing spawns.
-    assert not spawns
-    assert not res.spawned
+    assert not spawns and not res.spawned
+    assert kbd.describe_suppression([res]) == "host_cap=12/12"
+    assert not kbd.dispatch_stalled([res])
 
 
 def test_max_in_progress_partial_budget_across_boards(
@@ -228,6 +228,7 @@ def test_review_lane_gets_reserved_slot_under_ready_backlog(
     # Budget 2: one ready + the reserved review slot — never 2×ready.
     assert len(spawned_ids) == 2
     assert review_id in spawned_ids
+    assert "review_slot_reserved=1" in kbd.describe_suppression([res])
 
 
 def _guard_review_row(conn: sqlite3.Connection, review_id: str) -> dict:
