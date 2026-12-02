@@ -693,7 +693,8 @@ class SessionAuthority:
         self._schedule(ref)
 
     async def recover_native_sessions(self, bindings):
-        """Bind only server-observed native routes; unknown work stays paused."""
+        """Bind only server-observed native routes; lost chat turns may settle on their drain."""
+        from gateway.session_lost_chat import eligible
         from collections import Counter
         from gateway.session_envelope import check_native_route, restore_native_source
         bindings = list(bindings)
@@ -729,7 +730,8 @@ class SessionAuthority:
                             self, SessionRef(self.profile_id, sid), row, source=source)
                 self._require_admission_open()
                 self.sessions.setdefault(sid, LiveSession(source, route))
-                if any(row['status'] == 'unknown' for row in rows):
+                if any(row['status'] == 'unknown' and not eligible(self, self.sessions[sid], row)
+                       for row in rows):
                     raise RuntimeStoreError('unknown_execution')
                 prime = getattr(adapter, 'prime_routing_cache', None)
                 if callable(prime):
@@ -937,10 +939,12 @@ class SessionAuthority:
         await self.receipt(actor, ref, admission_id)
         return await self.resolve_unknown_as_owner(ref, admission_id, generation)
 
-    async def resolve_unknown_as_owner(self, ref, admission_id, generation, *, notice=None):
-        """``resolve_unknown`` past authorization: also the owner's own call when the last viewer
-        closed a session whose turn recovered ``unknown`` (gateway/session_viewer_close), or when an
-        unattended automation turn settles itself (``notice``: its transcript copy, GW-10)."""
+    async def resolve_unknown_as_owner(self, ref, admission_id, generation, *, notice=None, require_unknown=False):
+        """Resolve through the owner after the caller has authorized the session and admission.
+
+        Also used by last-viewer close and automatic recovery. ``notice`` is the transcript copy
+        for an interrupted turn. ``require_unknown`` makes concurrent resolution a refusal rather
+        than an idempotent receipt (only the winning drain should announce it)."""
         captured = self.pending_results.get(admission_id)
         before = get_session_admission(self.db, admission_id=admission_id)
         prepared = None
@@ -955,7 +959,7 @@ class SessionAuthority:
         from gateway.session_runtime_workers import tracked_write
         return await tracked_write(self, partial(
             resolve_unknown_session_input, self.db, epoch=self.epoch, admission_id=admission_id,
-            generation=generation, _captured=prepared,
+            generation=generation, _captured=prepared, _require_unknown=require_unknown,
             # ``notice`` says the turn was interrupted: only when that is the outcome, never beside a
             # captured result this resolution commits as the turn's own answer.
             _terminal_write=lambda conn, lost: close_discarded_turn(self.db, conn, lost, None if (
@@ -1323,10 +1327,11 @@ class SessionAuthority:
                     row, first = await self._claim_next(ref, live)
                 except RuntimeStoreError as exc:
                     if exc.reason == 'unknown_execution':
-                        # An automation turn nobody is waiting on settles interrupted (GW-10); only a
-                        # person's lost turn keeps the FIFO paused for them to resolve.
                         from gateway.session_unattended_unknown import settle_unattended_unknown
                         if await settle_unattended_unknown(self, ref):
+                            continue
+                        from gateway.session_lost_chat import settle_lost_chat
+                        if await settle_lost_chat(self, ref, live):
                             continue
                     if exc.reason == 'admission_conflict':
                         # A verdict on the head alone (its route or binding moved under it) that every drain
@@ -1371,8 +1376,8 @@ class SessionAuthority:
 
     async def _execute_claimed(self, ref, live, row):
         """Run the claimed admission: ``(response, outcome)``. The executing stamp clears the moment
-        execution returns; a lost managed worker settles an automation turn (``settled_unknown``) or pauses
-        the FIFO and re-raises ManagedExecutionUnknown."""
+        execution returns. A lost managed worker may leave recovery to the next claim attempt
+        (``settled_unknown``); otherwise pause the FIFO and re-raise ManagedExecutionUnknown."""
         from gateway.session_finite import execute_finite_admission
         from gateway.session_automation_retry import AutomationRuntimeDeferred
         from gateway.session_managed_worker import ManagedExecutionUnknown
@@ -1407,8 +1412,13 @@ class SessionAuthority:
             self.pending_steers.pop(ref.session_id, None)
             self.pending_steer_human.pop(ref.session_id, None)
             self.adopted.pop(ref.session_id, None)
-            # An automation turn nobody waits on settles here, at the exit that fenced it (GW-10),
-            # so the followers already queued run in this drain; a person's turn still pauses.
+            # Eligible native turns retry the claim (not the execution) after delivery cleanup.
+            from gateway.session_lost_chat import eligible
+            if eligible(self, live, row):
+                from gateway.session_ingress import fire_post_delivery
+                await fire_post_delivery(self, row['admission_id'])
+                return None, 'settled_unknown'
+            # Existing automation-specific recovery (including Kanban and detached cron).
             from gateway.session_unattended_unknown import settle_unattended_unknown
             if await settle_unattended_unknown(self, ref):
                 return None, 'settled_unknown'

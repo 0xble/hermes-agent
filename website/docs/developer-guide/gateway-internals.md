@@ -126,8 +126,15 @@ sender authorization and the retained connector/profile binding, and leaves rows
 queued when a route, transport, or authorization is unavailable. Restoring that
 configuration permits recovery on a later startup.
 
-An interrupted started admission becomes `unknown` and pauses its session's FIFO;
-its followers do not automatically run. Legacy synthetic restart turns are excluded
+An interrupted started admission becomes `unknown` and pauses its session's FIFO
+by default. Set `gateway.auto_discard_lost_chat_turns: true` to unblock ordinary
+chat sessions automatically after a restart or worker loss. Hermes revalidates the
+original route and sender, then settles the lost turn without running it again.
+If an answer from the same owner is still available, Hermes commits that answer
+instead. Otherwise it records the interruption in the transcript and attempts one
+short chat notice before continuing with the queued messages in order. The
+setting does not override automation, detached sessions, or an explicit stop.
+Legacy synthetic restart turns are excluded
 from sessions with canonical admission history, so they cannot race the durable
 queue or bypass an unknown pause. Completed inputs are not reinferred on restart.
 Under `gateway.multiplex_profiles` the bootstrap builds one session authority per

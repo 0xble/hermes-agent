@@ -832,8 +832,11 @@ def import_legacy_session_admissions(db, *, epoch: int, source_path, principal_i
 
 
 def resolve_unknown_session_input(db, *, epoch: int, admission_id: str, generation: int,
-                                  _terminal_write=None, _captured=None) -> dict:
-    """Explicit operator acknowledgement; resolves uncertainty, never requeues it.
+                                  _terminal_write=None, _captured=None, _require_unknown=False) -> dict:
+    """Resolve uncertainty, never requeue it.
+
+    ``_require_unknown`` refuses a concurrent resolver's terminal row instead of returning its
+    receipt. This lets the automatic resolver notify only for its own committed transition.
 
     ``_terminal_write(conn, row)`` is the owner's same-transaction effect (the discarded turn's
     transcript boundary): it must not commit, may run again on SQLite retry, and raising rolls
@@ -845,7 +848,8 @@ def resolve_unknown_session_input(db, *, epoch: int, admission_id: str, generati
     def write(conn):
         _epoch(conn, epoch)
         row = _admission(conn, admission_id)
-        if (type(generation) is int and row['generation'] == generation and row['status'] == 'terminal'
+        if (not _require_unknown and type(generation) is int and row['generation'] == generation
+                and row['status'] == 'terminal'
                 and (row['outcome'] == 'interrupted' or conn.execute(
                     'SELECT 1 FROM state_meta WHERE key=?', (RESULT_PREFIX + admission_id,)).fetchone())):
             return _row(row)

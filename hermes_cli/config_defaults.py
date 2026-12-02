@@ -2160,6 +2160,7 @@ DEFAULT_CONFIG = {
         "zero_cut_handover": {"enabled": False},
         # Answer messages that arrived while a platform was disconnected (Slack DMs and @-mentions).
         "missed_inbound_recovery": {"enabled": True},
+        "auto_discard_lost_chat_turns": False,
         "unmanaged_idle_exit_seconds": 600,  # client-auto-started gateway only; 0 disables
         "guardian": {
             "enabled": False,
