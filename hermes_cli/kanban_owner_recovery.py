@@ -213,12 +213,34 @@ def owner_attempt_note(conn, task_id, lost=None) -> str:
 # card whose attempts keep taking its owner down still reaches its retry budget.
 OWNER_RESTART_LIMIT = 3
 
-# ``worker_lost`` reasons (``gateway.session_managed_worker``) that mean the managed-worker channel
-# died under the card, not that the card's own code crashed: the worker's ``managed_worker_failed``
-# error frame (reserved by the managed worker for persistence/channel failures, e.g. a persist
-# acknowledgement that timed out while the gateway's loop was blocked) and the owner's read of a
-# closed pipe (``EOFError``). Matched on the recorded reason, never on text.
-MANAGED_CHANNEL_LOSS_REASONS = frozenset({"managed_worker_failed", "EOFError"})
+def _proven_startup_loss(conn, task_id, lost, dead):
+    from agent.managed_worker import MCP_DISCOVERY_TIMEOUT
+    from hermes_cli.turn_exit import KANBAN_OWNER_SILENT_EXIT_CODE
+
+    if dead.rate_limited or dead.terminal_provider:
+        return False
+    if lost.get("reason") == MCP_DISCOVERY_TIMEOUT and lost.get("bound") is True:
+        bound = _latest_run_event(conn, task_id, "worker_bound")
+        return (type(lost.get("pid")) is int and lost["pid"] > 0
+                and type(bound.get("pid")) is int and bound["pid"] == lost["pid"]
+                and isinstance(lost.get("claim_lock"), str)
+                and bound.get("claim_lock") == lost["claim_lock"] == dead.event_payload.get("claimer")
+                and not _has_execution_event(conn, task_id, ("worker_result",)))
+    # The owner must commit its marker under this same write lock before it
+    # can submit. A missing reply alone cannot prove the attempt was unstarted.
+    return (dead.kind == "nonzero_exit" and dead.code == KANBAN_OWNER_SILENT_EXIT_CODE
+            and not _has_execution_event(conn, task_id,
+                                         ("owner_admitted", "worker_lost", "worker_bound", "worker_result")))
+
+
+def _has_execution_event(conn, task_id, kinds):
+    # An unreadable payload still counts as an event, not proof of absence.
+    placeholders = ",".join("?" for _ in kinds)
+    return conn.execute(
+        f"SELECT 1 FROM task_events e JOIN tasks t ON t.current_run_id=e.run_id "
+        f"WHERE t.id=? AND e.task_id=t.id AND e.kind IN ({placeholders}) LIMIT 1",
+        (task_id, *kinds),
+    ).fetchone() is not None
 
 
 def owner_restart_streak(conn, task_id) -> int:
@@ -290,10 +312,6 @@ def apply_attempt_note(conn, task_id, pid, dead) -> None:
                            f"charged as a failure{sep}{output}")
     elif lost:
         dead.event_payload["worker_lost"] = lost
-        if str(lost.get("reason") or "") in MANAGED_CHANNEL_LOSS_REASONS and not (
-                dead.rate_limited or dead.terminal_provider):
-            dead.infrastructure = True
-            dead.event_payload["infrastructure"] = True
         if dead.protocol_violation:
             from hermes_cli.kanban_db_dispatch import _PROTOCOL_VIOLATION_ERROR
             dead.protocol_violation = False
@@ -303,6 +321,9 @@ def apply_attempt_note(conn, task_id, pid, dead) -> None:
             # Keep the worker's last output that _classify_dead_worker appended.
             dead.error_text = (f"pid {pid} exited cleanly after its managed worker was lost."
                                + dead.error_text.removeprefix(_PROTOCOL_VIOLATION_ERROR))
+    if not restart and _proven_startup_loss(conn, task_id, lost, dead):
+        dead.infrastructure = True
+        dead.event_payload["infrastructure"] = True
     if not note:
         return
     dead.event_payload["attempt_note"] = note

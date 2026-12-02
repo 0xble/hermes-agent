@@ -9,9 +9,8 @@ lost attempt:
   A2  an elapsed ``claim_expires`` never leaves the card ``running`` after one tick, even
       with no heartbeat and no pid (and even behind a settled owner receipt);
   A3  every such booking of a card-side loss increments ``consecutive_failures``, so
-      ``kanban.failure_limit`` covers it and the card blocks at the limit. A lost managed-worker
-      channel (``MANAGED_CHANNEL_LOSS_REASONS``) is the host's fault and is never charged
-      (``test_kanban_infrastructure_worker_loss``).
+      ``kanban.failure_limit`` covers it and the card blocks at the limit. A lost channel
+      alone cannot prove the task never started (``test_kanban_pre_execution_loss``).
 """
 
 from __future__ import annotations
@@ -139,8 +138,8 @@ def test_a_killed_managed_worker_is_disposed_of_within_one_tick(board):
     assert run["outcome"] == "crashed"
     assert "managed worker lost: managed_worker_failed" in run["error"]
     assert json.loads(run["metadata"])["attempt_note"] == "managed worker lost: managed_worker_failed"
-    assert row["consecutive_failures"] == 0               # the host's fault: never charged
-    assert json.loads(run["metadata"])["infrastructure"] is True
+    assert row["consecutive_failures"] == 1
+    assert not json.loads(run["metadata"]).get("infrastructure")
     assert row["last_failure_error"]
 
 
@@ -166,7 +165,7 @@ def test_a_worker_lost_to_a_card_side_reason_blocks_the_card_at_the_failure_limi
     assert "gave_up" in kinds
 
 
-@pytest.mark.parametrize("reason, charged", [("invalid_worker_frame", 1), ("managed_worker_failed", 0)],
+@pytest.mark.parametrize("reason, charged", [("invalid_worker_frame", 1), ("managed_worker_failed", 1)],
                          ids=["card-side", "channel-lost"])
 def test_a_lost_worker_that_exited_cleanly_is_a_crash_not_a_protocol_violation(board, reason, charged):
     """rc=0 after a lost managed execution is not a protocol violation: the turn never ran.
@@ -294,7 +293,7 @@ async def test_the_owner_records_the_loss_on_the_board_and_one_tick_disposes_of_
     run = board.run(run_id)
     assert run["outcome"] == "crashed"
     assert "managed worker lost: managed_worker_failed" in run["error"]
-    assert board.state("t_owner")["consecutive_failures"] == 0     # the host's fault: never charged
+    assert board.state("t_owner")["consecutive_failures"] == 1  # lost channel, no startup proof
 
 
 def test_a_loss_recorded_against_a_superseded_run_is_dropped(board):

@@ -86,7 +86,14 @@ async def run(params, board_db):
                 status = getattr(getattr(exc, 'response', None), 'status_code', None)
                 detail = exc if isinstance(exc, GatewayClientError) else type(exc).__name__ + (
                     f' (HTTP {status})' if status else '')
-                raise GatewayClientError(f'Kanban owner silent for {claim.silent_for():.0f}s: {detail}') from exc
+                message = f'Kanban owner silent for {claim.silent_for():.0f}s: {detail}'
+                if claim.admission_id is None:
+                    # A lost RPC reply is not proof the owner didn't admit the card.
+                    # The dispatcher verifies that under the board's reclaim lock.
+                    from hermes_cli.turn_exit import KANBAN_OWNER_SILENT_EXIT_CODE
+                    print(message, file=sys.stderr)
+                    return KANBAN_OWNER_SILENT_EXIT_CODE
+                raise GatewayClientError(message) from exc
         else:
             return _exit_code(receipt, params, board_db)
         failures = 1 if claim.answered != seen else failures + 1
@@ -128,10 +135,16 @@ async def _await_receipt(client, params, board_db, claim):
 
 def _exit_code(receipt, params, board_db):
     from hermes_cli.gateway_client import GatewayClientError
-    if receipt['status'] == 'unknown':
-        raise GatewayClientError('Kanban execution unknown; retained by owner')
     from gateway.session_kanban import worker_result
-    result = worker_result(board_db, params)
+    if receipt['status'] == 'unknown':
+        try:
+            result = worker_result(board_db, params, require_bound=True)
+        except (OSError, ValueError, sqlite3.Error):
+            result = {}
+        if type(result.get('exit_code')) is not int:
+            raise GatewayClientError('Kanban execution unknown; retained by owner')
+    else:
+        result = worker_result(board_db, params)
     # The attempt's reply ends the log, as a one-shot worker's did: crash diagnostics quote it.
     if result.get('last_output'):
         print(result['last_output'])
@@ -150,7 +163,7 @@ def main():
     try:
         rc = _submit()
     finally:
-        print(f'\n{KANBAN_WORKER_EXIT_TRAILER}{int(rc)}', file=sys.stderr, flush=True)
+        print(f'\n{KANBAN_WORKER_EXIT_TRAILER}{int(rc)} pid={os.getpid()}', file=sys.stderr, flush=True)
     return rc
 
 

@@ -16,6 +16,8 @@ TERMINAL_PROVIDER_REASONS = frozenset({
 # dispatcher re-queues it without spending the retry budget, up to a per-card streak
 # (``kanban_owner_recovery.OWNER_RESTART_LIMIT``). Outside the BSD sysexits range.
 KANBAN_OWNER_STOP_EXIT_CODE = 79
+# EX_IOERR, matching upstream #146324. The dispatcher must still prove no admission.
+KANBAN_OWNER_SILENT_EXIT_CODE = 74
 
 
 def turn_exit_code(

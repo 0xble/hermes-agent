@@ -1,7 +1,7 @@
 # Kanban card dispatch hardening
 
 Fork patch identity: `kanban-card-dispatch`.
-Contract tests: `tests/hermes_cli/test_kanban_host_cap.py`, `tests/hermes_cli/test_kanban_infrastructure_worker_loss.py`, `tests/hermes_cli/test_kanban_managed_worker_loss.py`, `tests/gateway/test_kanban_notifier.py`, `tests/gateway/test_kanban_result_exit.py`, `tests/hermes_cli/test_kanban_worker_argv_safe_path.py`, `tests/hermes_cli/test_kanban_specify.py`.
+Contract tests: `tests/hermes_cli/test_kanban_host_cap.py`, `tests/hermes_cli/test_kanban_infrastructure_worker_loss.py`, `tests/hermes_cli/test_kanban_managed_worker_loss.py`, `tests/hermes_cli/test_kanban_pre_execution_loss.py`, `tests/gateway/test_kanban_notifier.py`, `tests/gateway/test_kanban_result_exit.py`, `tests/hermes_cli/test_kanban_worker_argv_safe_path.py`, `tests/hermes_cli/test_kanban_specify.py`.
 
 ## Required behavior
 
@@ -26,14 +26,13 @@ Contract tests: `tests/hermes_cli/test_kanban_host_cap.py`, `tests/hermes_cli/te
   its verdict, and a loss during a drain that the owner did not cause is charged. A user's Stop,
   a worker crash, a plain timeout, and rate-limit, billing or terminal provider exits keep their
   existing accounting.
-- A card whose managed-worker channel was lost (`worker_lost` reason `managed_worker_failed`, reserved
-  by the managed worker for persistence/channel failures, such as
-  a persist acknowledgement that timed out behind a blocked gateway loop, or `EOFError` on the
-  closed pipe) is an infrastructure loss, matched on the recorded reason and never on worker text.
-  The run is recorded `crashed` with `infrastructure`, `consecutive_failures` is untouched, the
-  breaker never trips, `check_respawn_guard` spaces the retry, and the loss does not count toward
-  the 3-identical-error systemic trip. A terminal-provider or rate-limit exit outranks it, and a
-  card whose own code crashes keeps the breaker.
+- A startup MCP discovery timeout is an infrastructure loss when the owner's record matches the
+  run, claim and bound interpreter. A submitter that times out waiting for a silent owner only
+  qualifies if the dispatcher can prove the owner never admitted that run. The run is recorded
+  `crashed` with `infrastructure`, `consecutive_failures` is untouched, and the normal infrastructure
+  cooldown spaces the next attempt. An unknown receipt, lost channel, or timed-out persistence
+  acknowledgement is not startup proof. A matching bound interpreter's durable result can
+  resolve an unknown receipt without inventing a successful run.
 - A `completed` or `review_requested` wake carries the run's full summary (the task result for
   legacy rows), up to 16,000 characters with a pointer to `hermes kanban show` for the rest, and
   its guidance precedes the handoff. The event payload keeps its 400-character first line, which
