@@ -33,13 +33,12 @@ _CANONICAL_TABLES = (
 _TOPIC_TABLES = ("telegram_dm_topic_mode", "telegram_dm_topic_bindings")
 
 
-# state.db tables created lazily by a gateway module (the base schema never creates them on a fresh
-# destination) -> the initializer owning their DDL. Recovery creates them before copying so owed rows
-# don't silently vanish from a "complete" salvage. Register new lazy tables HERE, not as ``if table ==``.
+# Auxiliary tables to preserve when present in the source. Only delivery obligations
+# are lazy on the destination; delegation events already ship in the base schema.
 _AUXILIARY_TABLE_SCHEMAS: dict[str, Callable[[sqlite3.Connection], None]] = {
     "delivery_obligations": _ensure_obligations_table,
 }
-_AUXILIARY_TABLES = tuple(_AUXILIARY_TABLE_SCHEMAS)
+_AUXILIARY_TABLES = (*_AUXILIARY_TABLE_SCHEMAS, "async_delegation_events")
 # Salvage is a transcript output, not a runnable clone of accepted work. Copying
 # only part of this ledger could replay already-started effects or adopt workers
 # from another owner. Inventory and report the exclusions rather than losing them
@@ -1242,7 +1241,7 @@ def _recover_session_database_output(
                 if table not in _CANONICAL_TABLES and not inspection["tables"][table].get("available"):
                     copy_report[table] = {"status": "missing", "copied_rows": 0}
                     continue
-                if table in _AUXILIARY_TABLES:  # lazy gateway table: create it or the copy reports "missing"
+                if table in _AUXILIARY_TABLE_SCHEMAS:  # lazy gateway table: create it or the copy reports "missing"
                     _AUXILIARY_TABLE_SCHEMAS[table](destination_conn)
                 copy_report[table] = _copy_table(
                     source_conn, destination_conn, table, salvage=allow_partial, chunk_size=chunk_size,

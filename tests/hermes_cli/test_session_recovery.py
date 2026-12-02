@@ -789,6 +789,8 @@ def test_recovery_copies_async_delegation_events(tmp_path: Path) -> None:
     report = recover_session_database(source, output, work_dir=tmp_path)
 
     assert report["copy"]["async_delegation_events"]["copied_rows"] == 1
+    assert report["verification"]["table_counts"]["async_delegation_events"] == 1
+    assert report["complete"] and report["verified"] and not report["installed"]
     recovered = sqlite3.connect(str(output))
     try:
         assert recovered.execute(
