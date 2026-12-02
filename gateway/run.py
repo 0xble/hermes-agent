@@ -5523,87 +5523,10 @@ async def _host_attach_or_none(replace: bool, force: bool = False) -> Optional[b
 
 
 async def _start_gateway_start_control_socket(runner):
-    """Start the gateway control socket (identify/status/pause-for-update); None when unavailable."""
-    import atexit
-    _control_server = None
-    try:
-        # Started immediately after the PID-file claim: winning that O_EXCL race is the moment this process
-        # becomes the authoritative gateway for its HERMES_HOME, so from here on "does a socket answer?" is
-        # a truthful liveness/identity query for updater and fleet consumers. Strictly non-fatal: a bind
-        # failure only means consumers fall back to the process-scan/state-file layer, exactly as before
-        # this feature. See #92091.
-        from gateway.control_socket import GatewayControlServer, build_identify_payload
-        from gateway.update_launcher import make_agent_update_handler
-        from gateway.slash_commands import _spawn_detached_update
-        from hermes_cli.config import is_managed
-        from gateway.run_profile_reconcile import (
-            migrate_profile_identity_verb, purge_profile_identity_verb,
-            unserve_profile_verb, serve_profile_verb,
-        )
-        from gateway.run_plugin_rewire import reload_plugins_verb
-        # pause-for-update asks the updater to drain and exit cleanly; marshal socket-thread calls onto the loop.
-        _main_loop = asyncio.get_running_loop()
+    """Use the shared listener while retaining the facade's launch-home binding."""
+    from gateway.run_bootstrap import _start_gateway_start_control_socket as start_control_socket
 
-        from gateway.run_control_pause import make_update_pause_handler
-        _pause_for_update_handler = make_update_pause_handler(runner, _main_loop)
-
-        def _rescan_profiles_handler() -> dict:
-            """``hermes profile create/delete`` asks the multiplexer to reconcile ``profiles/`` now
-            (the watcher also rescans periodically). Runs on the socket executor: marshal onto the loop
-            and wait briefly so the caller learns whether the profile is served."""
-            if not getattr(runner.config, "multiplex_profiles", False):
-                return {"multiplex": False, "served_profiles": runner.served_profile_names()}
-            future = asyncio.run_coroutine_threadsafe(
-                runner.reconcile_served_profiles(reason="control-socket"), _main_loop)
-            try:
-                # Bounded: a token-less create reconciles in milliseconds; a credential-add whose adapter
-                # connect outlasts this keeps running and the caller sees ``pending`` (not an error).
-                return {"multiplex": True, **future.result(timeout=5.0)}
-            except concurrent.futures.TimeoutError:
-                return {"multiplex": True, "pending": True, "served_profiles": runner.served_profile_names()}
-
-        _agent_update_handler = make_agent_update_handler(
-            runner=runner, home=_hermes_home, main_loop=_main_loop,
-            resolve_hermes_bin=lambda: _resolve_update_hermes_bin(_hermes_home),
-            spawn=_spawn_detached_update, is_managed=is_managed,
-        )
-
-        from gateway.run_control_identity import make_runtime_identify
-        _identify_runtime = make_runtime_identify(runner, build_identify_payload)
-
-        from gateway.session_snapshot import make_session_snapshot_handler
-        from gateway import writer_census as census, zero_cut_standby as zcs
-        from gateway.zero_cut_handover_drain import request_handover, status as handover_status
-        _control_server = GatewayControlServer(
-            home=_hermes_home,
-            verb_handlers={"session-snapshot": make_session_snapshot_handler(runner, _main_loop),
-                           "identify": _identify_runtime,
-                           "pause-for-update": _pause_for_update_handler,
-                           "agent-update": _agent_update_handler,
-                           "rescan-profiles": _rescan_profiles_handler,
-                           "unserve-profile": unserve_profile_verb(runner),
-                           "serve-profile": serve_profile_verb(runner),
-                           "migrate-profile-identity": migrate_profile_identity_verb(runner),
-                           "purge-profile-identity": purge_profile_identity_verb(runner),
-                           "reload-plugins": reload_plugins_verb(runner, _main_loop),
-                           "promote": lambda: asyncio.run_coroutine_threadsafe(zcs.promote(runner), _main_loop).result(),
-                           "handover": lambda: request_handover(runner, _main_loop),
-                           "handover-status": lambda: handover_status(runner),
-                           "writer-census": lambda: census.writer_census(runner)})
-        _control_server.ticket_store = runner.session_ticket_store
-        from gateway.session_worker_discovery import worker_discovery_handler
-        _control_server.private_handlers['worker-identify'] = worker_discovery_handler(runner, _identify_runtime)
-        if not await _control_server.start():
-            _control_server = None
-        else:
-            atexit.register(_control_server.cleanup_files)
-            # Hosted-room transports install onto this listener; bind it for legacy direct callers
-            # that still execute the in-module lifecycle instead of the maintained bootstrap facade.
-            runner.session_control_server = _control_server
-    except Exception as _cs_exc:
-        logger.debug("Control socket startup failed (non-fatal): %s", _cs_exc)
-        _control_server = None
-    return _control_server
+    return await start_control_socket(runner, home=_hermes_home)
 
 
 def _start_gateway_start_cron_and_housekeeping(runner):

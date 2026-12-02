@@ -326,9 +326,9 @@ def _start_gateway_claim_pid_file(force: bool = False) -> bool:
     return True
 
 
-async def _start_gateway_start_control_socket(runner):
+async def _start_gateway_start_control_socket(runner, *, home: Path | None = None):
     """Start the gateway control socket (identify/status/pause-for-update); None when unavailable."""
-    from gateway.run import (asyncio, logger, os, threading)
+    from gateway.run import _resolve_update_hermes_bin, asyncio, logger
     import atexit
     import concurrent.futures
     _control_server = None
@@ -338,7 +338,9 @@ async def _start_gateway_start_control_socket(runner):
         # a truthful liveness/identity query for updater and fleet consumers. Returns None on failure and
         # start_gateway aborts startup: the listener mints every local client's attach ticket, so a
         # gateway without it can serve no local session. See #92091.
+        from gateway import writer_census as census, zero_cut_standby as zcs
         from gateway.control_socket import GatewayControlServer, build_identify_payload
+        from gateway.run_control_identity import make_runtime_identify
         from gateway.run_profile_reconcile import (
             migrate_profile_identity_verb, purge_profile_identity_verb,
             unserve_profile_verb, serve_profile_verb,
@@ -347,28 +349,15 @@ async def _start_gateway_start_control_socket(runner):
         from gateway.run_platform_reconcile import reconcile_platforms_verb
         from gateway.run_active_work_verb import active_work_verb
         from gateway.relay.link import relay_link_verb
-        from gateway.drain_control import RESTART_WAIT_REASON
-        descriptor = runner.session_runtime_descriptor
+        from gateway.session_snapshot import make_session_snapshot_handler
+        from gateway.slash_commands import _spawn_detached_update
+        from gateway.update_launcher import make_agent_update_handler
+        from gateway.zero_cut_handover_drain import request_handover, status as handover_status
+        from hermes_cli.config import is_managed
+        from hermes_constants import get_process_hermes_home
 
-        def _identify_runtime():
-            payload = build_identify_payload()
-            payload.update({key: descriptor[key] for key in (
-                "instance_id", "runtime_protocol", "authority_epoch", "state", "api_origin",
-                "served_profiles", "parked_profiles", "capabilities", "client_owned") if key in descriptor})
-            if descriptor.get("client_owned"):
-                from gateway.client_lifetime import client_lease_token
-                payload["client_lease_token"] = client_lease_token()
-            if getattr(runner, '_draining', False):
-                payload.update(state='draining')
-                # The restart's after-turn wait still owns its turns: clients reach it to answer a
-                # parked approval/clarify (#139041), so the endpoint stays dialable until stop().
-                if descriptor.get('drain_reason') != RESTART_WAIT_REASON:
-                    payload['capabilities'] = []
-            if payload.get('state') == 'draining' and descriptor.get('drain_reason'):
-                payload['drain_reason'] = descriptor['drain_reason']
-            payload["supervisor"] = {"manual": "none", "desktop": "none"}.get(
-                payload.get("supervisor"), payload.get("supervisor", "none"))
-            return payload
+        home = home if home is not None else get_process_hermes_home()
+        _identify_runtime = make_runtime_identify(runner, build_identify_payload)
         # pause-for-update: the updater asks us to drain + exit (freeing venv handles) vs. a tree-kill
         # (same path as SIGUSR1). Handler runs on the socket executor thread, so marshal onto the loop.
         # pause-for-update (#92091 step 2): the updater asks this gateway to drain in-flight turns and exit
@@ -395,8 +384,20 @@ async def _start_gateway_start_control_socket(runner):
                 result = {"pending": True, "served_profiles": runner.served_profile_names()}
             return {"multiplex": bool(getattr(runner.config, "multiplex_profiles", False)), **result}
 
+        _agent_update_handler = make_agent_update_handler(
+            runner=runner, home=home, main_loop=_main_loop,
+            resolve_hermes_bin=lambda: _resolve_update_hermes_bin(home),
+            spawn=_spawn_detached_update, is_managed=is_managed,
+        )
         _control_server = GatewayControlServer(
+            home=home,
             verb_handlers={"pause-for-update": _pause_for_update_handler, "identify": _identify_runtime,
+                           "agent-update": _agent_update_handler,
+                           "session-snapshot": make_session_snapshot_handler(runner, _main_loop),
+                           "promote": lambda: asyncio.run_coroutine_threadsafe(zcs.promote(runner), _main_loop).result(),
+                           "handover": lambda: request_handover(runner, _main_loop),
+                           "handover-status": lambda: handover_status(runner),
+                           "writer-census": lambda: census.writer_census(runner),
                            "rescan-profiles": _rescan_profiles_handler,
                            "migrate-profile-identity": migrate_profile_identity_verb(runner),
                            "unserve-profile": unserve_profile_verb(runner),
@@ -420,8 +421,7 @@ async def _start_gateway_start_control_socket(runner):
         # The Webapp's verbs answer from the socket's first moment ("starting" until the listener
         # settles): a client polling a restarting gateway must never read "unknown verb" as a failure.
         from gateway.webapp_listener import register_control_verbs
-        from hermes_constants import get_hermes_home
-        register_control_verbs(runner, get_hermes_home(), server=_control_server)
+        register_control_verbs(runner, home, server=_control_server)
         from gateway.session_worker_discovery import worker_discovery_handler
         _control_server.private_handlers['worker-identify'] = worker_discovery_handler(runner, _identify_runtime)
         if not await _control_server.start():
