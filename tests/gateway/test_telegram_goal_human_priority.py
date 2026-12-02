@@ -11,7 +11,7 @@ from gateway.platforms.base import SendResult
 from gateway.platforms.event import MessageEvent, is_goal_continuation_event
 from gateway.run import GatewayRunner
 from gateway.session_context import scoped_turn_actor
-from hermes_state_runtime import list_session_admissions
+from tests.gateway.test_plugin_injection_result import list_session_admissions
 from plugins.platforms.telegram.adapter import TelegramAdapter
 
 from tests.fakes.runtime_owner import initialize_session_authority
@@ -40,7 +40,7 @@ async def topic(tmp_path, monkeypatch):
 
     def rows():
         return [row for sid in authority.sessions
-                for row in list_session_admissions(authority.db, session_id=sid, pending_only=False)]
+                for row in list_session_admissions(authority, session_id=sid, pending_only=False)]
 
     try:
         yield runner, adapter, authority, source, key, rows
@@ -53,7 +53,7 @@ async def topic(tmp_path, monkeypatch):
         await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), 5)
         while pending := mutation_tasks(authority):
             await asyncio.wait_for(asyncio.gather(*pending, return_exceptions=True), 5)
-        authority.db.close()
+        authority.persistence.close()
         runner.session_store.close_all_db_handles()
 
 
