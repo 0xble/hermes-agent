@@ -158,6 +158,9 @@ class DispatchResult:
     """Memory pressure that restricted this tick: ``"critical"`` (no new
     workers), ``"elevated"`` (at most one), ``None`` (no restriction).
     Reclaim/promotion bookkeeping still ran; deferred tasks stay queued."""
+    writer_pressure: bool = False
+    """True when this tick spawned nothing because the in-process state.db writer was
+    convoyed (a write waited 10 s or more). Deferred tasks stay queued."""
 
 
 def describe_suppression(results: Iterable[Optional[DispatchResult]]) -> str:
@@ -183,6 +186,8 @@ def describe_suppression(results: Iterable[Optional[DispatchResult]]) -> str:
                 caps[label] = max(cap, caps.get(label, cap))
         if res.memory_pressure:
             pressures.add(res.memory_pressure)
+        if res.writer_pressure:
+            counts["writer_pressure"] = counts.get("writer_pressure", 0) + 1
     parts = [f"{k}={v}" for k, v in sorted(counts.items())]
     parts.extend(f"{name}={running}/{limit}" for name, (running, limit) in caps.items())
     parts.extend(f"memory_pressure={p}" for p in sorted(pressures))
@@ -2172,6 +2177,18 @@ def _tick_spawn_budget(
             spawn_budget = remaining
 
     if result.host_cap is not None or result.board_cap is not None:
+        return False, None
+
+    # Writer-pressure guard: workers share one in-process state.db writer. While a write has recently
+    # waited 10 s or more, another worker only adds a waiter, and a waiter past its patience exits
+    # unsaved (WriterMutexTimeout). Hold spawns until the convoy has been quiet for the hold window.
+    from hermes_state_write import writer_pressure_remaining_s
+    if (hold_s := writer_pressure_remaining_s()) > 0:
+        result.writer_pressure = True
+        _kb._log.warning(
+            "kanban dispatch: state.db writer is convoyed; spawning no new workers for %.0fs "
+            "(deferred, not dropped)", hold_s,
+        )
         return False, None
 
     # Memory-pressure guard: a static cap can't see the host's actual state.
