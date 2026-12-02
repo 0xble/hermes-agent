@@ -566,7 +566,7 @@ async def test_start_gateway_turns_a_failed_stop_into_an_exit_verdict(monkeypatc
     tail already chose (75 for a service restart) is kept; otherwise it is 1."""
     import threading
 
-    from gateway import run_bootstrap, run_runtime, run_shutdown
+    from gateway import run, run_bootstrap, run_runtime, run_shutdown
     from gateway.config import GatewayConfig
     from hermes_constants import get_hermes_home
 
@@ -586,7 +586,7 @@ async def test_start_gateway_turns_a_failed_stop_into_an_exit_verdict(monkeypatc
     def quiesce_fails(*_args, **_kwargs):
         raise RuntimeError("quiesce failed")
 
-    monkeypatch.setattr(run_bootstrap, "_start_gateway_start_cron_and_housekeeping", start_owned_threads)
+    monkeypatch.setattr(run, "_start_gateway_start_cron_and_housekeeping", start_owned_threads)
     monkeypatch.setattr(run_runtime, "wait_gateway_runtime", serve_until_stop)
     monkeypatch.setattr(run_shutdown.GatewayShutdownMixin, "_stop_quiesce_and_close_session_dbs", quiesce_fails)
     try:
