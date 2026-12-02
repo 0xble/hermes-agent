@@ -295,11 +295,11 @@ def _worker_log_exit_code(
             logged_pid = match.group(2)
             if logged_pid is not None and int(logged_pid) == int(pid):
                 return int(match.group(1))
-        # Legacy trailer without a PID: only use it when no identity-bearing
-        # trailer exists, preserving compatibility without overriding a match.
         if any(match.group(2) is not None for match in matches):
-            return None
-    return int(matches[-1].group(1)) if matches else None
+            return None  # Never override an identity-bearing trailer with a legacy one.
+    from hermes_cli.turn_exit import KANBAN_OWNER_SILENT_EXIT_CODE
+    code = int(matches[-1].group(1)) if matches else None
+    return None if code == KANBAN_OWNER_SILENT_EXIT_CODE else code  # Legacy trailer is unattributed.
 
 
 def reap_worker_zombies() -> list[int]:
@@ -1017,8 +1017,7 @@ class _DeadWorker:
     owner_restart: bool = False
     """The profile owner stopped or restarted under the attempt: re-queued, never charged."""
     infrastructure: bool = False
-    """The managed-worker channel was lost (``kanban_owner_recovery.MANAGED_CHANNEL_LOSS_REASONS``):
-    the host's fault, not the card's. Booked with ``infrastructure=True``: no charge, no breaker."""
+    """The host failed before task execution was possible: no charge, no breaker."""
 
     @property
     def run_outcome(self) -> str:
@@ -1221,7 +1220,7 @@ def _account_crashes(conn: sqlite3.Connection, crash_details: list) -> list[str]
     ``consecutive_failures`` (per-task ``max_retries`` takes precedence);
     systemic same-error crashes (>= 3 identical fingerprints this tick) and
     terminal provider errors (credential revoked, model gone — a retry cannot
-    heal them) trip immediately. A lost managed-worker channel is infrastructure:
+    heal them) trip immediately. A proven pre-execution loss is infrastructure:
     never charged, never counted toward the systemic fingerprint.
     """
     auto_blocked: list[str] = []
@@ -1580,11 +1579,11 @@ def check_respawn_guard(
     latest_run = conn.execute(
         "SELECT outcome, ended_at, metadata FROM task_runs "
         "WHERE task_id = ? AND ended_at IS NOT NULL "
-        "ORDER BY ended_at DESC LIMIT 1",
+        "ORDER BY ended_at DESC, id DESC LIMIT 1",
         (task_id,),
     ).fetchone()
     if latest_run is not None and latest_run["outcome"] in ("spawn_failed", "crashed"):
-        # ``crashed`` + infrastructure: a managed worker lost to its channel (``_DeadWorker.infrastructure``).
+        # ``crashed`` + infrastructure: a proven pre-execution loss (``_DeadWorker.infrastructure``).
         if rl_cooldown > 0 and _kb._json_dict(latest_run["metadata"]).get("infrastructure"):
             ended_at = _kb._to_epoch(latest_run["ended_at"])
             if ended_at is not None and (now - ended_at) < rl_cooldown:
