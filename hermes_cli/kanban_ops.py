@@ -113,6 +113,7 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
             "rate_limited": res.rate_limited,
             "skipped_locked": res.skipped_locked,
             "memory_pressure": res.memory_pressure,
+            "suppression": kbd.describe_suppression([res]),
         }, ascii=True)
         return 0
     print(f"Reclaimed:    {res.reclaimed}")
@@ -152,8 +153,8 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
         print(f"Rate-limited (released to ready, no failure counted): {', '.join(res.rate_limited)}")
     if res.skipped_locked:
         print("Skipped: another dispatcher holds this board's lock (no writes this tick)")
-    if res.memory_pressure:
-        print(f"Memory pressure {res.memory_pressure}: new workers restricted this tick")
+    if held := kbd.describe_suppression([res]):
+        print(f"Dispatch backpressure: {held}")
     return 0
 
 
@@ -198,24 +199,12 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
         file=sys.stderr,
     )
 
-    # Health telemetry: warn when every tick finds ready work but spawns
-    # nothing (broken profile, PATH drift, missing venv, credential loss) —
-    # the per-task breaker auto-blocks quietly, so the operator needs a signal.
-    HEALTH_WINDOW = 6  # ticks (default 30s at interval=5)
+    HEALTH_WINDOW = 6
     health_state = {"bad_ticks": 0, "last_warn_at": 0}
 
-    def _ready_queue_nonempty() -> bool:
-        """Is there a ready+assigned+unclaimed task the dispatcher would spawn for?
-        Control-plane lanes pulled via ``claim_task`` are correctly idle, not stuck."""
-        try:
-            with kbc.connect_closing() as conn:
-                return kbd.has_spawnable_ready(conn)
-        except Exception:
-            return False
-
     def _on_tick(res):
-        ready_pending = bool(res.skipped_unassigned) or _ready_queue_nonempty()
-        if ready_pending and not res.spawned:
+        held = kbd.describe_suppression([res])
+        if kbd.dispatch_stalled([res]):
             health_state["bad_ticks"] += 1
         else:
             health_state["bad_ticks"] = 0
@@ -223,12 +212,10 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
         if health_state["bad_ticks"] >= HEALTH_WINDOW:
             now = int(time.time())
             if now - health_state["last_warn_at"] >= 300:
-                held = kbd.describe_suppression([res])
-                held = f" Last tick held back: {held}." if held else ""
+                detail = f" Last tick also held back: {held}." if held else ""
                 print(
-                    f"[{_fmt_ts(now)}] WARN dispatcher stuck: ready queue non-empty for "
-                    f"{health_state['bad_ticks']} consecutive ticks but 0 workers spawned "
-                    f"successfully.{held} Check profile health (venv, PATH, credentials) and `hermes "
+                    f"[{_fmt_ts(now)}] WARN dispatcher stuck: runnable work failed to start for "
+                    f"{health_state['bad_ticks']} consecutive ticks.{detail} Check profile health (venv, PATH, credentials) and `hermes "
                     f"kanban list --status ready` / `hermes kanban list --status blocked` for "
                     f"recent spawn_failed tasks.",
                     file=sys.stderr, flush=True,
@@ -236,6 +223,8 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
                 health_state["last_warn_at"] = now
         if not verbose:
             return
+        if held:
+            print(f"Dispatch backpressure: {held}", file=sys.stderr)
         did_work = (
             res.reclaimed or res.crashed or res.timed_out or res.promoted
             or res.spawned or res.auto_blocked or res.stale

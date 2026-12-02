@@ -273,12 +273,9 @@ class GatewayKanbanWatchersMixin:
         # Initial delay so adapters are wired before workers spawn (matches the notifier).
         await asyncio.sleep(5)
 
-        # Health telemetry (mirrors `_cmd_daemon`): warn when the ready queue
-        # is non-empty but spawns are 0 for N consecutive ticks — usually a
-        # broken PATH, missing venv, or credential loss.
+        # Saturation and policy holds are backpressure, not failed starts.
         bad_ticks = 0
         last_warn_at = 0
-        results: Optional[list] = None
         dispatcher = _KanbanDispatcher(_kb, settings)
 
         logger.info("kanban dispatcher: embedded in gateway (interval=%.1fs)", interval)
@@ -306,18 +303,20 @@ class GatewayKanbanWatchersMixin:
                     if _ad_enabled:
                         await _to_thread_process_service(dispatcher.auto_decompose_tick, _ad_per_tick)
                     results = await _to_thread_process_service(dispatcher.tick_once)
-                    any_spawned = _log_spawn_results(results)
-                    ready_pending = await _to_thread_process_service(dispatcher.ready_nonempty)
-                    bad_ticks = bad_ticks + 1 if ready_pending and not any_spawned else 0
+                    _log_spawn_results(results)
+                    tick_results = [res for _, res in results]
+                    bad_ticks = bad_ticks + 1 if _kbd.dispatch_stalled(tick_results) else 0
+                    held = _kbd.describe_suppression(tick_results)
+                    if held:
+                        logger.debug("kanban dispatcher backpressure: %s", held)
                 now = int(time.time())
                 if bad_ticks >= _HEALTH_WINDOW and now - last_warn_at >= 300:
-                    held = _kbd.describe_suppression(res for _slug, res in (results or []))
                     logger.warning(
-                        "kanban dispatcher stuck: ready queue non-empty for "
-                        "%d consecutive ticks but 0 workers spawned.%s Check "
+                        "kanban dispatcher stuck: runnable work failed to start for "
+                        "%d consecutive ticks.%s Check "
                         "profile health (venv, PATH, credentials) and "
                         "`hermes kanban list --status ready`.",
-                        bad_ticks, f" Last tick held back: {held}." if held else "",
+                        bad_ticks, f" Last tick also held back: {held}." if held else "",
                     )
                     last_warn_at = now
             except asyncio.CancelledError:
