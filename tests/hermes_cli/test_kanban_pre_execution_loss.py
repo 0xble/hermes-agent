@@ -15,8 +15,10 @@ from agent.runtime_session_store import WorkerAnswerTimeout
 from gateway.session_kanban import record_worker_loss
 from hermes_cli import gateway_client, kanban_db as kb, kanban_db_dispatch as kbd, kanban_worker_client
 from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
-from tests.hermes_cli.test_kanban_managed_worker_loss import board  # noqa: F401
+from tests.hermes_cli import test_kanban_managed_worker_loss as managed_loss_tests
 from tools import mcp_tool_discovery
+
+board = managed_loss_tests.board
 
 
 def _attempt(board, *, admitted):
