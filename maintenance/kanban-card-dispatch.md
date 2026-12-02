@@ -48,6 +48,15 @@ Contract tests: `tests/hermes_cli/test_kanban_host_cap.py`, `tests/hermes_cli/te
   and an open PR, an unpinned context or any missing, pending, failed, foreign-app or off-base
   landed evidence stays non-green. The receipt keeps the PR head and adds the landed commit and its
   checks. Brian asked for this on 2026-12-02 to land the CI rollout (Kanban card `t_307dc7a2`).
+- When that landed commit is a nested merge inside a larger Mergify batch and has no check at all,
+  acceptance uses the batch tip instead (Everguide #1418, landed `b38fe72c`, tip `2a94bf5f`). Exactly
+  one merged `mergify/merge-queue/` draft PR opened by `mergify[bot]` in the same repository must
+  hold the landed commit, merge as its recorded tip on the protected base, and list this PR number
+  in its metadata. The tip must descend from the landed commit and sit on the base, and every
+  app-pinned required context must have succeeded on exactly the tip, from the batch's own
+  `pull_request` workflow run on its queue branch. Anything partial, ambiguous or failing, or a
+  landed commit with failing or pending checks of its own, stays non-green. The receipt proof is
+  `queue-batch` and names both commits (Kanban card `t_c5d24a5d`).
 
 ## Scope and retirement
 
