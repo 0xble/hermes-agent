@@ -708,6 +708,13 @@ def _rule_stranded_in_ready(task, events, runs, now, cfg) -> list[Diagnostic]:
     if age_seconds < threshold_seconds:
         return []
 
+    # With the dispatcher's current admission reason supplied, only a card the dispatcher
+    # would claim right now (so capacity is free) yet has not picked up is stranded.
+    # Held cards (caps, cooldown, guard, open parent) are not.
+    admission = cfg.get("_admission")
+    if isinstance(admission, dict) and admission.get("reason") != "eligible":
+        return []
+
     age_str = f"{age_seconds / 3600:.1f}h" if age_seconds >= 3600 else f"{int(age_seconds / 60)}m"
     # Escalate with age: <2x threshold warning, 2x-6x error, >6x critical.
     if age_seconds >= threshold_seconds * 6:
