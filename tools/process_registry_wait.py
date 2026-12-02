@@ -9,6 +9,24 @@ from typing import Tuple
 # can only wait, so it keeps the full configured window.
 NOTIFIABLE_DEFAULT_TIMEOUT = 30
 
+# A Kanban worker holds a dispatcher slot while it waits and no notice can reach it, so a single
+# wait is capped here and the worker parks the ticket (kanban_schedule with ``until``) instead.
+KANBAN_WORKER_MAX_WAIT = 60
+
+KANBAN_PARK_GUIDANCE = (
+    " You are a Kanban worker: do not keep waiting on CI, a merge, a review or any external event. "
+    "Park the ticket with kanban_schedule(until=<ISO8601 a few minutes ahead>, reason=<what to check and the "
+    "PR URL / head SHA>) and end your run; the dispatcher re-runs this ticket at that time. "
+    "Never sleep-poll in a loop. A local process this run still needs may be waited on in 60 s windows; "
+    "anything external (CI, merge, review) means park. Kill the process only if it is not needed after the wake."
+)
+
+
+def is_kanban_worker() -> bool:
+    from agent.delegation_context import owned_kanban_task
+
+    return bool(owned_kanban_task())
+
 
 def monotonic() -> float:
     """Wait-window clock; a module seam so tests never patch the shared time module."""
@@ -77,6 +95,8 @@ def wait_plan(
     from tools.process_registry_wait_policy import _completion_delivery_supported
 
     reachable = _completion_delivery_supported(explicit_notify=True)
+    if is_kanban_worker():
+        return (min(KANBAN_WORKER_MAX_WAIT, max_timeout), KANBAN_PARK_GUIDANCE)
     if notify_on_complete and completion_reaches_session and reachable:
         return (min(NOTIFIABLE_DEFAULT_TIMEOUT, max_timeout),
                 " You will be notified on completion; do not wait again. End the turn or do other work.")
@@ -98,11 +118,12 @@ def wait_plan(
     return (max_timeout, f" {reason} Before finishing, wait again with a bounded timeout or kill it.")
 
 def max_wait_timeout() -> int:
-    """``TERMINAL_TIMEOUT``: the default wait, and the cap on a requested one."""
+    """``TERMINAL_TIMEOUT`` (capped at 60 s for a Kanban worker): the default wait, and the cap on a requested one."""
     try:
-        return int(os.getenv("TERMINAL_TIMEOUT", "180"))
+        ceiling = int(os.getenv("TERMINAL_TIMEOUT", "180"))
     except (ValueError, TypeError):
-        return 180
+        ceiling = 180
+    return min(ceiling, KANBAN_WORKER_MAX_WAIT) if is_kanban_worker() else ceiling
 
 
 def process_deadline_floor(args: dict) -> float | None:
