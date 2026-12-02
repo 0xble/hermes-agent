@@ -102,7 +102,8 @@ def test_guard_event_once_per_episode_and_reason(board):
     tick("rate_limit_cooldown", 1)
     kb.add_comment(board, task, author="dev", body="Still waiting")
     tick("rate_limit_cooldown", 1)
-    assert kb.block_task(board, task, reason="dependency won’t clear")
+    # Exercise another guard episode without synthesizing a newer blocked run.
+    assert kb.block_task(board, task)
     assert kb.unblock_task(board, task)
     tick("rate_limit_cooldown", 2)
     with kb.write_txn(board):
