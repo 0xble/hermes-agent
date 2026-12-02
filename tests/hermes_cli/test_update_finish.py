@@ -28,20 +28,18 @@ def _put(root, name, content):
     return path
 
 
-@pytest.fixture
-def completion(tmp_path, monkeypatch):
-    from hermes_cli.config_defaults import DEFAULT_CONFIG
-    from pm.environments import install_state_dir, runtime_facts_path, site_packages
+def _git_fixture(*args, cwd):
+    git_env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    git_env.update(GIT_AUTHOR_NAME="fixture", GIT_AUTHOR_EMAIL="fixture@example.invalid",
+                   GIT_COMMITTER_NAME="fixture", GIT_COMMITTER_EMAIL="fixture@example.invalid")
+    subprocess.run(["git", *args], cwd=cwd, env=git_env, check=True, capture_output=True)
 
-    home = tmp_path / "home"
-    home.mkdir()
-    monkeypatch.setenv("HOME", str(home))
-    monkeypatch.setenv("HERMES_HOME", str(home / ".hermes"))
-    monkeypatch.setenv("HERMES_RUNTIME_DIR", str(tmp_path / "store"))
-    source = tmp_path / "selected source"
-    source.mkdir()
-    # Copies give bootstrap/main a genuine selected checkout identity. No file
-    # in the working checkout is modified, even by import-time self-heals.
+
+@pytest.fixture(scope="module")
+def selected_source_template(tmp_path_factory):
+    # Build the baseline once. Every case still gets its own Git checkout so import-time self-heals,
+    # product builds, and Git writes cannot affect other cases or the working checkout.
+    source = tmp_path_factory.mktemp("completion-source")
     for path in ROOT.glob("*.py"):
         shutil.copy2(path, source / path.name)
     for name in ("hermes_cli", "hermes_platform", "hermes_agent", "pm", "agent", "gateway", "tools", "cron", "plugins", "utils",
@@ -54,11 +52,24 @@ def completion(tmp_path, monkeypatch):
     shutil.copytree(ROOT / "ui-tui/scripts", source / "ui-tui/scripts",
                     ignore=shutil.ignore_patterns("__pycache__"))
     _put(source, "pyproject.toml", '[project]\nname="takeover-fixture"\nversion="2.0"\n')
-    # Successful completion stamps the selected checkout's own git identity.
-    git_env = {**os.environ, "GIT_AUTHOR_NAME": "fixture", "GIT_AUTHOR_EMAIL": "fixture@example.invalid",
-               "GIT_COMMITTER_NAME": "fixture", "GIT_COMMITTER_EMAIL": "fixture@example.invalid"}
-    for command in (["init", "-q"], ["add", "--all"], ["-c", "commit.gpgsign=false", "commit", "-qm", "selected"]):
-        subprocess.run(["git", *command], cwd=source, env=git_env, check=True, capture_output=True)
+    _git_fixture("init", "-q", cwd=source)
+    _git_fixture("add", "--all", cwd=source)
+    _git_fixture("-c", "commit.gpgsign=false", "commit", "-q", "-m", "selected", cwd=source)
+    return source
+
+
+@pytest.fixture
+def completion(tmp_path, monkeypatch, selected_source_template):
+    from hermes_cli.config_defaults import DEFAULT_CONFIG
+    from pm.environments import install_state_dir, runtime_facts_path, site_packages
+
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("HERMES_HOME", str(home / ".hermes"))
+    monkeypatch.setenv("HERMES_RUNTIME_DIR", str(tmp_path / "store"))
+    source = tmp_path / "selected source"
+    _git_fixture("clone", "-q", str(selected_source_template), str(source), cwd=tmp_path)
     # A real empty venv prevents a framework Python's global site packages from
     # leaking into the stdlib-only completion parent. Its base executable still
     # resolves its own stdlib, including relocatable standalone distributions.
