@@ -104,6 +104,7 @@ class PruneCriteria:
     max_cost: Optional[float] = None
     min_tool_calls: Optional[int] = None
     max_tool_calls: Optional[int] = None
+    cron_fire_only: bool = False
     archived: Optional[bool] = None
     include_pinned: bool = False
     lineage_tips_only: bool = False

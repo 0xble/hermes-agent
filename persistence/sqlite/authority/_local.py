@@ -17,6 +17,7 @@ from persistence.authority.vocabulary import LEGACY_LOCAL_SOURCES
 from persistence.core.errors import AuthorityRefusal
 from persistence.core.identity import SessionId
 from session_rules.legacy_local import not_client_labels
+from persistence.sqlite._state.local_receipt import decode_receipt
 from session_rules.local_create import same_create_retry
 
 from ..conversation._store.local import POLICY_PREFIX as _POLICY_PREFIX
@@ -43,7 +44,7 @@ def commit_local_session(holder, *, epoch, receipt, client_request, created_sour
         old = conn.execute('SELECT value FROM state_meta WHERE key=?', (key,)).fetchone()
         if old is not None:
             try:
-                saved = json.loads(old[0])
+                saved = decode_receipt(conn, old[0])
                 same = all(saved[k] == receipt[k] for k in (
                     'profile_id', 'principal_id', 'request_id', 'session_id', 'route'))
                 same = same and same_create_retry(saved['policy'], receipt['policy']['request_json'], request)
@@ -130,15 +131,15 @@ def local_receipt(holder, session_id):
     from ..conversation._store.local import POLICY_PREFIX
     with holder._read_ctx() as conn:
         row = conn.execute('SELECT value FROM state_meta WHERE key=?', (POLICY_PREFIX + session_id,)).fetchone()
-    if row is None:
+        if row is None:
+            raise AuthorityRefusal('storage_unavailable')
+        try:
+            value = decode_receipt(conn, row[0])
+        except (TypeError, ValueError) as exc:
+            raise AuthorityRefusal('storage_unavailable') from exc
+    if not isinstance(value, dict):
         raise AuthorityRefusal('storage_unavailable')
-    try:
-        value = json.loads(row[0])
-        if not isinstance(value, dict):
-            raise ValueError('invalid receipt')
-        return value
-    except (TypeError, ValueError) as exc:
-        raise AuthorityRefusal('storage_unavailable') from exc
+    return value
 
 
 def binding_record(receipt):
@@ -351,7 +352,7 @@ def adopt_untracked_compression(holder, *, epoch, session_id, expected):
         saved = conn.execute('SELECT value FROM state_meta WHERE key=?', (POLICY_PREFIX + session_id,)).fetchone()
         receipt = json.loads(saved[0])
         try:
-            if binding_record(receipt) != expected:
+            if binding_record(decode_receipt(conn, saved[0])) != expected:
                 return
         except AuthorityRefusal:  # a receipt missing an identity field is not the expected one
             return

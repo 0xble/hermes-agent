@@ -23,6 +23,11 @@ from agent.context_compressor import (LEGACY_SUMMARY_PREFIX, SUMMARY_PREFIX, _ME
 
 # The held-media query and its partial index must share this exact predicate: SQLite's partial-index
 # matcher is textual and a harmless-looking rewrite would make the writer scan all admissions.
+from persistence.sqlite._state.common import (
+    ROUTING_ENTRY_SESSION_INDEX_DDL as ROUTING_ENTRY_SESSION_INDEX_DDL,
+    ROUTING_ENTRY_SESSION_SQL as ROUTING_ENTRY_SESSION_SQL,
+)
+
 HELD_MEDIA_WHERE = "status!='terminal' OR json_type(payload_json, '$.api_turn_v1.media') IS NOT NULL"
 
 

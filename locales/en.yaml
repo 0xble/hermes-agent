@@ -273,6 +273,7 @@ gateway:
       handoff_truncated: "(Result cut at {limit} characters. Read the rest with `hermes kanban show {task_id}`.)"
       review_detail: "Review feedback: {reason}\nInspect the existing card and its current review run; return work to the same implementation task. Do not treat this BLOCK as approval and do not create a duplicate task."
       guidance: "This is an automatic task-status notification, not a request to decompose the task again. Inspect the current board before creating follow-up tasks; do not recreate tasks or graphs that already exist."
+      quiet_guidance: "The user does not see this update and does not want to: never report or summarize it. Continue any follow-up work, including repairing or rerunning a failed, crashed or timed-out card yourself, then reply with exactly NO_REPLY, unless the card now needs a decision from the user, is blocked on them, or failed in a way you cannot repair."
     ping:
       completed: "✔ {head} done — {title}{handoff}"
       review_requested: "👀 {head} ready for review — {title}{handoff}"

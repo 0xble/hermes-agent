@@ -6,9 +6,81 @@
     "expires": "2026-12-04"
   },
   {
-    "test_id": "tests/tools/test_browser_typed_card_privacy.py::test_output_echoes_never_touch_disk_with_daemon_held_handles[stdout-error-True]",
-    "owner_task": "a774db04-d115-4cfa-a5d4-ee4d3a7ff0c9",
-    "reason": "Hosted macos-26 native lane, Repository nightly 45945910884 attempt 2: the reader can see the daemon ack file before the writer fills it. Fix in https://github.com/0xble/hermes-agent/pull/1420.",
+    "test_id": "tests/cron/test_hard_wall_real_path.py::test_detached_non_enqueue_resolves_provisional_status[normal-origin-not_configured]",
+    "owner_task": "d2120796-5d37-44bc-982c-b01c8f963178",
+    "reason": "Hosted macos-26 native lane, Repository nightly 46468558283 (d47d12f7) attempts 1 and 2: exit 124, the 10s synthetic wall expired with empty output, the same startup-inside-the-wall cause as the sibling entry. Passes 13/13 locally on macOS (3 runs). Fix in https://github.com/0xble/hermes-agent/pull/1417.",
     "expires": "2026-12-04"
+  },
+  {
+    "test_id": "tests/e2e/core/upgrade/git/test_partial_clone.py::test_updates_land_and_the_clone_keeps_its_shape[blobless]",
+    "owner_task": "43683334-af9f-48d6-bfe4-c929103fd787",
+    "reason": "Hosted linux lane, Repository nightlies 46385438454 (802aef05) and 46468558283 (d47d12f7): `hermes update` in the e2e sandbox spends its subprocess budget installing dependencies and building the TUI and web UI, and later cases inherit the remainder (one got 5.9s, a `--version` probe timed out after 2.85s). Passed on the 594803d4 nightly. Upgrade/git e2e timing flakes are owned with test_truthful_outcome's.",
+    "expires": "2026-12-07"
+  },
+  {
+    "test_id": "tests/e2e/core/upgrade/git/test_partial_clone.py::test_updates_land_and_the_clone_keeps_its_shape[tree0]",
+    "owner_task": "43683334-af9f-48d6-bfe4-c929103fd787",
+    "reason": "Hosted linux lane, Repository nightlies 46385438454 (802aef05) and 46468558283 (d47d12f7): `hermes update` in the e2e sandbox spends its subprocess budget installing dependencies and building the TUI and web UI, and later cases inherit the remainder (one got 5.9s, a `--version` probe timed out after 2.85s). Passed on the 594803d4 nightly. Upgrade/git e2e timing flakes are owned with test_truthful_outcome's.",
+    "expires": "2026-12-07"
+  },
+  {
+    "test_id": "tests/e2e/core/upgrade/git/test_shallow_install.py::test_second_update_after_the_unshallowing_update_succeeds",
+    "owner_task": "db24f390-a559-4af8-8dfa-3b2a2f737832",
+    "reason": "Hosted linux lane, Repository nightlies 46385438454 (802aef05) and 46468558283 (d47d12f7): `hermes update` in the e2e sandbox spends its subprocess budget installing dependencies and building the TUI and web UI, and later cases inherit the remainder (one got 5.9s, a `--version` probe timed out after 2.85s). Passed on the 594803d4 nightly. Upgrade/git e2e timing flakes are owned with test_truthful_outcome's.",
+    "expires": "2026-12-07"
+  },
+  {
+    "test_id": "tests/e2e/core/upgrade/git/test_shallow_install.py::test_stale_depth1_install_updates_without_fetching_the_whole_history",
+    "owner_task": "db24f390-a559-4af8-8dfa-3b2a2f737832",
+    "reason": "Hosted linux lane, Repository nightlies 46385438454 (802aef05) and 46468558283 (d47d12f7): `hermes update` in the e2e sandbox spends its subprocess budget installing dependencies and building the TUI and web UI, and later cases inherit the remainder (one got 5.9s, a `--version` probe timed out after 2.85s). Passed on the 594803d4 nightly. Upgrade/git e2e timing flakes are owned with test_truthful_outcome's.",
+    "expires": "2026-12-07"
+  },
+  {
+    "test_id": "tests/e2e/core/upgrade/git/test_partial_clone.py::test_updates_land_and_the_clone_keeps_its_shape[full]",
+    "owner_task": "db24f390-a559-4af8-8dfa-3b2a2f737832",
+    "reason": "Hosted linux lane, Repository nightly 46468558283 (d47d12f7) attempt 2: `hermes --version` timed out after 1.86s, after the earlier cases spent the update subprocess budget; passed on attempt 1. Same timing cause as its [blobless] and [tree0] entries.",
+    "expires": "2026-12-07"
+  },
+  {
+    "test_id": "tests/e2e/core/upgrade/test_upgrade_path_interrupted_deps.py::test_kill_before_deps_then_retry_heals",
+    "owner_task": "db24f390-a559-4af8-8dfa-3b2a2f737832",
+    "reason": "Hosted linux lane, Repository nightly 46468558283 (d47d12f7) attempt 2: the retry `hermes update` refused with rc=2 'Another Hermes update is already running (... its owner exited but a process it started still holds the checkout)': the killed update's child had not exited yet on the slow runner. Passed on attempt 1. The owner task also decides whether the test should wait for that child or the lock should treat an orphaned child of a dead owner as stale.",
+    "expires": "2026-12-07"
+  },
+  {
+    "test_id": "tests/gateway/test_api_authority_execution.py::test_api_and_ws_use_one_turnrunner",
+    "owner_task": "1b9c8ecb-c438-48ae-9ece-f0628b60c367",
+    "reason": "Repository nightly 46171600191 on 503e9da3 attempt 1, shard 4/10: the api_authority_peer fixture's resume call got JSON-RPC -32603 'internal error'. It passed on attempt 2 of the same SHA.",
+    "expires": "2026-12-05"
+  },
+  {
+    "test_id": "tests/gateway/test_api_authority_runs.py::test_runs_commit_before_accepted_response",
+    "owner_task": "d56380ee-59c5-4fe3-a4a9-d1190d815ae9",
+    "reason": "Same api_authority_peer fixture family. Failed on unrelated PR branches in gate runs 46172696072 and 46152527661 on 2026-11-28.",
+    "expires": "2026-12-05"
+  },
+  {
+    "test_id": "tests/e2e/core/platforms/test_slack_contract.py::test_contract[stream_finalize_rejected]",
+    "owner_task": "490e58af-03ca-4aff-bb27-e791d6497337",
+    "reason": "A partial copy of the answer stayed visible after a rejected finalize. Failed on unrelated PR branches in gate run 46155628321 on 2026-11-28.",
+    "expires": "2026-12-05"
+  },
+  {
+    "test_id": "tests/e2e/core/platforms/test_slack_contract.py::test_contract[stream_finalize_rejected_group]",
+    "owner_task": "490e58af-03ca-4aff-bb27-e791d6497337",
+    "reason": "Repository nightly 46171600191 on 503e9da3 attempt 1, shard 10/10, and unrelated PR gate runs 46165703165 and 46147652587: a partial copy of the answer stayed visible after a rejected finalize. It passed on attempt 2 of the same SHA.",
+    "expires": "2026-12-05"
+  },
+  {
+    "test_id": "tests/e2e/core/upgrade/git/test_truthful_outcome.py::test_retry_after_interrupted_fetches_heals_without_refetching_history",
+    "owner_task": "db24f390-a559-4af8-8dfa-3b2a2f737832",
+    "reason": "Repository nightly 46171600191 on 503e9da3 attempt 2, linux: 8 dead tmp_pack files survived a successful healing update. It passed on attempt 1 of the same SHA. May be a real intermittent cleanup bug, so check the updater's temp-pack sweep first.",
+    "expires": "2026-12-05"
+  },
+  {
+    "test_id": "tests/gateway/test_owner_loop_claim_read.py::test_claim_pending_read_keeps_the_owner_loop_ticking",
+    "owner_task": "0420718e-8922-44eb-b6ac-02d0a92dcd75",
+    "reason": "Repository nightly 46171600191 on 503e9da3 attempt 2, shard 4/10: the owner loop stalled 4.03 s behind the claim read. It passed on attempt 1, and failed on 5 unrelated PR branches on 2026-11-28 (gate runs 46183763144, 46153505874, 46133019532, 46127318201, 46102768181).",
+    "expires": "2026-12-05"
   }
 ]

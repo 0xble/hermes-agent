@@ -271,6 +271,7 @@ gateway:
       message: "[kanban] A(z) {task_id} feladat {status}.\nCím: {title}\nFelelős: @{assignee}\nTábla: {board}\n\nNézd meg az eredményt, vagy dönts a következő lépésről."
       handoff: "Eredmény: {summary}"
       handoff_truncated: "(Result cut at {limit} characters. Read the rest with `hermes kanban show {task_id}`.)"
+      quiet_guidance: "The user does not see this update and does not want to: never report or summarize it. Continue any follow-up work, including repairing or rerunning a failed, crashed or timed-out card yourself, then reply with exactly NO_REPLY, unless the card now needs a decision from the user, is blocked on them, or failed in a way you cannot repair."
       review_detail: "Átnézési visszajelzés: {reason}\nNézd meg a meglévő kártyát és az aktuális átnézési futást; a munkát ugyanahhoz a megvalósítási feladathoz add vissza. Ezt a BLOCK-ot ne tekintsd jóváhagyásnak, és ne hozz létre duplikált feladatot."
       guidance: "Ez egy automatikus feladatállapot-értesítés, nem kérés a feladat újbóli felbontására. Nézd meg az aktuális táblát, mielőtt követő feladatokat hoznál létre; ne hozz létre újra már létező feladatokat vagy gráfokat."
     ping:

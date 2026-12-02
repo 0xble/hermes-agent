@@ -177,7 +177,12 @@ def build_gateway_parser(
     _flag(gateway_restart, "--detach", help=(
         "Without an installed service, start the replacement in the background (as `gateway ensure` "
         "does) instead of in this terminal; used by apps that run the restart as a short-lived client"))
+    gateway_restart.add_argument("--reason", default=None, help=(
+        "Why the gateway restarts; shown on the restart card and kept in the lifecycle record. "
+        "Asked for on a terminal, required when an agent runs the restart"))
     _add_compat_platform_flag(gateway_restart)
+    from hermes_cli.restart_reason import for_gateway_restart
+    gateway_restart.set_defaults(func=for_gateway_restart(cmd_gateway))
 
     gateway_subparsers.add_parser(
         "handover", help="Switch gateway service to the zero-cut standby slot")

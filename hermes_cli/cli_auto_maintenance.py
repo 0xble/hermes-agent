@@ -54,6 +54,7 @@ def _run_state_db_auto_maintenance(session_db) -> None:
                 logger.info(done_msg, count)
 
         cfg = (_load_full_config().get("sessions") or {})
+        from hermes_state_maintenance import cron_retention_days
 
         # Auto-archive is independent of auto_prune: run it before prune's early return.
         if cfg.get("auto_archive", False):
@@ -75,6 +76,7 @@ def _run_state_db_auto_maintenance(session_db) -> None:
             min_vacuum_interval_days=int(cfg.get("min_vacuum_interval_days", 30)),
             vacuum=bool(cfg.get("vacuum_after_prune", True)),
             sessions_dir=_hermes_home_maint / "sessions",
+            cron_retention_days=cron_retention_days(cfg),
         )
     except Exception as exc:
         logger.debug("state.db auto-maintenance skipped: %s", exc)

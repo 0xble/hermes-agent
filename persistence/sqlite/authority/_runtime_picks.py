@@ -6,6 +6,7 @@ import json
 
 from persistence.authority.runtime import parse_mutation
 from persistence.core.errors import AuthorityRefusal
+from persistence.sqlite._state.local_receipt import decode_receipt
 
 from ._runtime import _epoch, _json, replay_mutation_receipt
 
@@ -19,7 +20,7 @@ def local_snapshot(holder, conn, session_id):
     row = conn.execute('SELECT value FROM state_meta WHERE key=?', (POLICY_PREFIX + session_id,)).fetchone()
     if row is None:
         raise AuthorityRefusal('runtime_coordination_required')
-    saved = json.loads(row[0])
+    saved = decode_receipt(conn, row[0])
     target = validate_local_lineage(conn, saved)
     require_target_advanceable(holder, conn, list({session_id, target}))
     revision = conn.execute('SELECT runtime_revision FROM sessions WHERE id=?', (target,)).fetchone()[0]

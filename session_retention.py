@@ -198,6 +198,7 @@ def run_auto_prune_and_vacuum(
     store, admin: StoreAdmin | AdminUnsupported | None, *, store_home, media_root: str, retention_days: int = 90, min_interval_hours: int = 24, vacuum: bool = True,
     sessions_dir: Optional[Path] = None, min_vacuum_interval_days: int = 30,
     min_vacuum_freelist_ratio: float = AUTO_VACUUM_MIN_FREELIST_RATIO,
+    cron_retention_days: Optional[int] = None,
 ) -> dict[str, Any]:
     """Idempotent startup auto-maintenance (never raises): prune inactive sessions, reap stale open state-owned rows, optional VACUUM.
 
@@ -220,6 +221,7 @@ def run_auto_prune_and_vacuum(
     # The active profile's ``maintenance.deletion_window`` is an invariant of automatic pruning, not only a
     # caller convention: a call outside it returns before taking the maintenance lock or spending the throttle.
     from hermes_cli.maintenance_window import deletion_window_open
+    from persistence.sqlite.admin.prune_budget import prune_cancelled
     if not deletion_window_open():
         logger.debug("state.db auto-maintenance skipped: outside maintenance.deletion_window")
         result["skipped"] = True
@@ -242,12 +244,23 @@ def run_auto_prune_and_vacuum(
         # Startup-watchdog leases: each long step is I/O-bound (near-zero CPU), which the
         # watchdog's CPU fallback misreads as a parked deadlock; the lease is renewed per step.
         report_startup_progress(900.0, phase="state_db_auto_prune")
-        outcome = store.maintenance.prune_sessions(
-            older_than_days=retention_days, exclude_active_write_guards=True, media_root=media_root)
-        after_sessions_removed(store, store_home, outcome.deleted_ids, reason="prune", sessions_dir=sessions_dir)
-        result["pruned"] = pruned = outcome.count
-        if not deletion_window_open():
+        def prune(days: int, criteria: PruneCriteria = PruneCriteria()) -> int:
+            outcome = store.maintenance.prune_sessions(
+                older_than_days=days, criteria=criteria, exclude_active_write_guards=True,
+                media_root=media_root, within_deletion_window=True,
+            )
+            after_sessions_removed(store, store_home, outcome.deleted_ids, reason="prune", sessions_dir=sessions_dir)
+            return outcome.count
+
+        result["pruned"] = pruned = prune(retention_days)
+        if (cron_retention_days is not None and 0 <= cron_retention_days < retention_days
+                and deletion_window_open() and not prune_cancelled()):
+            result["pruned_cron"] = prune(cron_retention_days, PruneCriteria(cron_fire_only=True))
+            result["pruned"] = pruned = pruned + result["pruned_cron"]
+        if not deletion_window_open() or prune_cancelled():
             result["deadline_reached"] = True
+            store.state_meta.set("last_auto_prune_partial", str(now))
+            logger.info("state.db auto-maintenance: stopped after pruning %d session(s); the next window resumes", pruned)
             return result
         report_startup_progress(900.0, phase="state_db_auto_sweep")
         closed = store.maintenance.sweep_orphaned_sessions(
@@ -261,7 +274,7 @@ def run_auto_prune_and_vacuum(
         since_vacuum = _seconds_since(now, store.state_meta.get("last_vacuum"))
         vacuum_due = since_vacuum is None or since_vacuum >= min_vacuum_interval_days * 86400
         # A pass that ran to the end of the window must not start a full rewrite after it.
-        if admin is not None and vacuum and pruned > 0 and vacuum_due and deletion_window_open():
+        if admin is not None and vacuum and pruned > 0 and vacuum_due and deletion_window_open() and not prune_cancelled():
             result["freelist_ratio"] = ratio = admin.freelist_ratio()
             # VACUUM retires the store generation another writer still holds, which every agent
             # then refuses turns in: automatic maintenance only ever SKIPS while a holder exists.
@@ -286,6 +299,10 @@ def run_auto_prune_and_vacuum(
                 logger.debug("state.db auto-maintenance: skipping VACUUM, only "
                              "%.1f%% of pages reclaimable (threshold %.0f%%)",
                              ratio * 100.0, min_vacuum_freelist_ratio * 100.0)
+        if prune_cancelled():
+            result["deadline_reached"] = True
+            store.state_meta.set("last_auto_prune_partial", str(now))
+            return result
         # Record even when pruned == 0 so the throttle holds.
         store.state_meta.set("last_auto_prune", str(now))
         if closed or pruned > 0:

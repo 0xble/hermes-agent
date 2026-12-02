@@ -79,6 +79,30 @@ def _one(clause: str, conv=None):
 
 # Prune/archive filters in evaluation order: (kwarg, applies-when, builder -> (clauses, params)).
 # ``applies-when``: "notnone" (numeric/time bounds; 0 is a real bound) or "truthy" ("" = unset).
+def _cron_fire_only_filter(_value) -> tuple[list[str], list]:
+    """A cron session holding only its own fire: an admission proves the cron owner fired it, every
+    admission is that owner's fire, and it holds at most one distinct user message (the fire's
+    prompt), counting archived rows and deduplicating compaction's copies by ``message_uid``. A person
+    who replied in it, branched into it or drove it through another principal leaves a second
+    admission or user message, and a legacy row with no admission proves nothing, so both are kept.
+    A fire with any child other than its own delegate subagents (a branch someone continued, of any
+    source) is kept too, so the cron pass never orphans a conversation that grew out of it.
+
+    The admission ledger is the proof that nobody talked in it: every input into a local session,
+    including a person's message to a read-only cron session (refused by ``gateway/session_cron.py``
+    ``execute`` with ``cron_session_read_only``), is admitted under the sender's principal first."""
+    from persistence.sqlite._state.keys import CRON_PRINCIPAL_ID, CRON_REQUEST_PREFIX
+    fire = "a.principal_id = ? AND a.request_id GLOB ?"
+    return ([
+        "s.source = 'cron'",
+        f"EXISTS (SELECT 1 FROM session_admissions a WHERE a.target_session_id = s.id AND {fire})",
+        f"NOT EXISTS (SELECT 1 FROM session_admissions a WHERE a.target_session_id = s.id AND NOT ({fire}))",
+        "(SELECT COUNT(DISTINCT COALESCE(m.message_uid, m.id)) FROM messages m WHERE m.session_id = s.id"
+        " AND m.role = 'user') <= 1",
+        "NOT EXISTS (SELECT 1 FROM sessions c WHERE c.parent_session_id = s.id AND c.source != 'subagent')",
+    ], [CRON_PRINCIPAL_ID, CRON_REQUEST_PREFIX + '*', CRON_PRINCIPAL_ID, CRON_REQUEST_PREFIX + '*'])
+
+
 _PRUNE_FILTERS = (
     # Orphan-swept rows age from the sweep, not old activity, or the next prune deletes them before recovery.
     ("last_active_before", "notnone", lambda v: (
@@ -106,6 +130,7 @@ _PRUNE_FILTERS = (
     ("max_cost", "notnone", _one(_COST_SQL + " <= ?")),
     ("min_tool_calls", "notnone", _one("COALESCE(s.tool_call_count, 0) >= ?")),
     ("max_tool_calls", "notnone", _one("COALESCE(s.tool_call_count, 0) <= ?")),
+    ("cron_fire_only", "truthy", _cron_fire_only_filter),
 )
 
 # Child ``c`` continues compression-ended ``p`` (same predicate as compression's child lookup).
@@ -287,6 +312,20 @@ def _prune_tombstones_paged(holder) -> None:
         pacer.pause(time.monotonic() - started)
 
 
+def _ensure_routing_session_index(holder) -> None:
+    """Only a window-bound pass may build the index, within the minimum-unit write ceiling."""
+    from persistence.sqlite._state.common import ROUTING_ENTRY_SESSION_INDEX_DDL
+    from persistence.sqlite.admin.prune_budget import PruneBudget, run_prune_write
+
+    if holder._read_one("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?",
+                        ("idx_gateway_routing_entry_session",)):
+        return
+    run_prune_write(
+        lambda: holder._execute_write(lambda conn: conn.execute(ROUTING_ENTRY_SESSION_INDEX_DDL), skip_result=None),
+        minimum_seconds=lambda: PruneBudget.MIN_UNIT_CEILING_SECONDS, label="routing session index",
+    )
+
+
 def _prune_sessions_pass(holder, older_than_days, source, filters, exclude_active_write_guards, media_root,
                          deleted_ids, within_deletion_window) -> int:
     """One prune pass under the caller's budget; appends each fenced id to *deleted_ids*."""
@@ -297,6 +336,8 @@ def _prune_sessions_pass(holder, older_than_days, source, filters, exclude_activ
         defer_retirement, delete_unreferenced_prompts_paged, finish_pending_deletes, stage_delete,
     )
     from ..conversation._store.write_guards import _holds_guard_readonly
+    if within_deletion_window:
+        _ensure_routing_session_index(holder)
     finish_pending_deletes(holder)
     where, where_params = _prune_where(older_than_days, source, filters, whole_lineages=True)
     # Select outside the write transaction: selecting and deleting every victim inside one BEGIN IMMEDIATE

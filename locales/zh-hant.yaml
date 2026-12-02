@@ -268,6 +268,7 @@ gateway:
       message: "[kanban] Task {task_id} {status}.\nTitle: {title}\nAssignee: @{assignee}\nBoard: {board}\n\nCheck the result or decide the next step."
       handoff: "結果：{summary}"
       handoff_truncated: "(Result cut at {limit} characters. Read the rest with `hermes kanban show {task_id}`.)"
+      quiet_guidance: "The user does not see this update and does not want to: never report or summarize it. Continue any follow-up work, including repairing or rerunning a failed, crashed or timed-out card yourself, then reply with exactly NO_REPLY, unless the card now needs a decision from the user, is blocked on them, or failed in a way you cannot repair."
       review_detail: "Review feedback: {reason}\nInspect the existing card and its current review run; return work to the same implementation task. Do not treat this BLOCK as approval and do not create a duplicate task."
       guidance: "這是自動任務狀態通知，不是再次分解任務的請求。建立後續任務前請先檢查目前看板；不要重複建立已存在的任務或任務圖。"
     ping:

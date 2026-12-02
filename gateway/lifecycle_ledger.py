@@ -589,6 +589,10 @@ def record_startup(
             if evidence.get("oom_kill_seen"):
                 claim["prior_oom_kill_seen"], claim["prior_oom_kill_scope"] = True, evidence.get("oom_kill_scope")
         claim.update(watchdog_exit)
+        # The reason the CLI recorded for the restart that started this life (then removed).
+        from hermes_cli.restart_reason import card_line, read as read_restart_reason
+        if prior_restart := read_restart_reason(home, consume=True):
+            claim["prior_restart_reason"] = card_line(prior_restart)
         _write_sentinel(claim, home)
     except Exception:
         logger.debug("Failed to claim lifecycle sentinel", exc_info=True)
@@ -687,6 +691,9 @@ def mark_exited(exit_code: Optional[int] = None, reason: str = "graceful_shutdow
                                   "exited_at": _now_iso()}
         if host_memory_pressure:
             exited["host_memory_pressure"] = host_memory_pressure
+        from hermes_cli.restart_reason import noted
+        if restart_line := noted():  # why this life ended in a restart, as its card said
+            exited["restart_reason"] = restart_line
         # Carry the incarnation identity: the Windows start attestation matches a clean exit by
         # PID *and* start time so a reused PID's exit cannot vouch for a different life (#110020).
         for key in ("start_time", "create_time"):

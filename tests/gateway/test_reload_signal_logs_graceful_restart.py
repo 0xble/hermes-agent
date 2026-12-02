@@ -43,8 +43,8 @@ class _AbortedStartupRunner:
     async def stop(self):
         self.session_store.close_all_db_handles()
 
-    def request_restart(self, *, detached=False, via_service=False):
-        self.restart_calls.append({"detached": detached, "via_service": via_service})
+    def request_restart(self, *, detached=False, via_service=False, reason=None):
+        self.restart_calls.append({"detached": detached, "via_service": via_service, "reason": reason})
         return True
 
 
@@ -81,4 +81,5 @@ async def test_sigusr1_handler_installed_by_start_gateway_logs_graceful_restart(
     with caplog.at_level(logging.INFO, logger="gateway.run"):
         handler(*args)
 
-    assert runners[0].restart_calls == [{"detached": False, "via_service": True}]
+    # No reason file: a CLI restart that gave none (the restart card says so).
+    assert runners[0].restart_calls == [{"detached": False, "via_service": True, "reason": "no reason given"}]

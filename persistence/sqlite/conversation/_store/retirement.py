@@ -3,6 +3,7 @@
 
 import json
 import time
+from persistence.sqlite._state.common import ROUTING_ENTRY_SESSION_SQL
 from persistence.core.errors import AuthorityRefusal
 from persistence.sqlite._state.keys import admission_fingerprint
 from persistence.core.canonical import canonical_json as _json
@@ -258,6 +259,9 @@ def _mark_retired(conn, key, *, expires, **fields):
                      "ELSE json_remove(excluded.value, '$.own') END", (key, json.dumps(value)))
 
 
+_RETIRE_ROUTES_SQL = f"DELETE FROM gateway_routing WHERE {ROUTING_ENTRY_SESSION_SQL} IN (SELECT value FROM json_each(?))"
+
+
 def retire_routes(conn, session_ids, *, expiring=()):
     expiring = set(expiring)
     for sid in session_ids:
@@ -265,6 +269,4 @@ def retire_routes(conn, session_ids, *, expiring=()):
         conn.execute('DELETE FROM state_meta WHERE key=?', ('gateway.api.settings.v1.' + sid,))
         conn.execute('DELETE FROM state_meta WHERE key=?', (VIEWER_CLOSE_PREFIX + sid,))
     # Filtered in SQL: decoding every routing entry in Python cost ~0.5 s per prune transaction.
-    conn.execute("DELETE FROM gateway_routing WHERE CASE WHEN json_valid(entry_json) "
-                 "THEN json_extract(entry_json, '$.session_id') END IN (SELECT value FROM json_each(?))",
-                 (json.dumps(list(session_ids)),))
+    conn.execute(_RETIRE_ROUTES_SQL, (json.dumps(list(session_ids)),))
