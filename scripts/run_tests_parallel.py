@@ -1246,6 +1246,71 @@ def _print_failure_report(
             print(f"  {_format_file(file, repo_root)}  {detail(output, summary)}".rstrip())
 
 
+# Nightly qualification reads one JSON line per runner invocation from this file
+# (scripts/ci/portable.py sets it, scripts/ci/qualify_nightly.py judges it). Read once
+# and removed from the environment, so test children that run this runner never append.
+_OUTCOME_FILE_ENV = "HERMES_CI_OUTCOME_FILE"
+_FAILED_LINE = re.compile(r"^FAILED (\S.*?)(?: - .*)?$")
+
+
+def _failed_node_ids(output: str) -> list[str]:
+    """Node IDs from pytest's short summary ``FAILED <id> - <reason>`` lines, ``/``-separated."""
+    ids = []
+    for line in output.splitlines():
+        match = _FAILED_LINE.match(line.strip())
+        if match:
+            ids.append(match.group(1).strip().replace("\\", "/"))
+    return list(dict.fromkeys(ids))
+
+
+def _outcome_record(
+    failures: list[tuple[Path, str, dict[str, int]]],
+    failure_rcs: dict[Path, int],
+    repo_root: Path,
+    *,
+    rc: int,
+    no_tests: bool,
+    skips_failed: bool,
+) -> dict[str, object]:
+    """Failed node IDs only for files that failed by ordinary test failures, everything else unattributed.
+
+    A file counts as attributed when pytest exited 1, its summary names only failures (no
+    errors, crash or collection error) and the short summary lists exactly that many IDs.
+    Timeouts, signals, crashes, setup errors and truncated summaries stay unattributed.
+    """
+    failed_ids: list[str] = []
+    unattributed: list[str] = []
+    for file, output, summary in failures:
+        ids = _failed_node_ids(output)
+        clean = (
+            failure_rcs.get(file) == 1
+            and _failure_cause(summary) == "failed"
+            and not summary.get("errors", 0)
+            and len(ids) == summary.get("failed", 0)
+        )
+        if clean:
+            failed_ids.extend(ids)
+        else:
+            unattributed.append(_format_file(file, repo_root).replace("\\", "/"))
+    if skips_failed:
+        unattributed.append("--fail-on-skip")
+    return {
+        "rc": rc,
+        "failed_ids": sorted(dict.fromkeys(failed_ids)),
+        "unattributed": sorted(unattributed),
+        "no_tests": no_tests,
+    }
+
+
+def _write_outcome(path: str | None, record: dict[str, object]) -> None:
+    if not path:
+        return
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with target.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(record, sort_keys=True) + "\n")
+
+
 def _summary_notes(
     failures: list[tuple[Path, str, dict[str, int]]],
     total_files: int,
@@ -1275,6 +1340,7 @@ def _summary_notes(
 
 
 def main() -> int:
+    outcome_file = os.environ.pop(_OUTCOME_FILE_ENV, None)
     _make_stdio_glyph_safe()
     parser = argparse.ArgumentParser(
         description=__doc__,
@@ -1592,6 +1658,7 @@ def main() -> int:
     # Capture and print on completion (out-of-order is fine — keeps the
     # terminal clean rather than interleaving N parallel pytest outputs).
     failures: list[tuple[Path, str, dict[str, int]]] = []
+    failure_rcs: dict[Path, int] = {}
     file_times: list[tuple[Path, float]] = []  # (file, subprocess_wall) for distribution
     started = time.monotonic()
     files_done = 0
@@ -1655,6 +1722,7 @@ def main() -> int:
             else:
                 fail_count += 1
                 failures.append((fpath, output, summary))
+                failure_rcs[fpath] = rc
             _print_progress(
                 tests_done, approx_total_tests, fpath, rc,
                 time.monotonic() - started_at,
@@ -1781,14 +1849,12 @@ def main() -> int:
 
     skips_fail_the_run = bool(args.fail_on_skip) and _report_skips(skipped_files, repo_root)
 
+    rc = 1 if failures or no_tests_ran_at_all or skips_fail_the_run else 0
+    _write_outcome(outcome_file, _outcome_record(failures, failure_rcs, repo_root, rc=rc,
+                                                 no_tests=no_tests_ran_at_all, skips_failed=skips_fail_the_run))
     if failures:
         _print_failure_report(failures, repo_root)
-        return 1
-
-    if no_tests_ran_at_all or skips_fail_the_run:
-        return 1
-
-    return 0
+    return rc
 
 
 if __name__ == "__main__":
