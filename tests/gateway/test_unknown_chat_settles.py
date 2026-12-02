@@ -85,8 +85,8 @@ async def test_lost_chat_turn_recovers_in_place(tmp_path, monkeypatch, loss, pol
             authority = await initialize_session_authority(runner, profile_id='p', instance_id='owner-2')
             denied = policy == 'route-denied'
             verdict = await authority.recover_native_sessions([('s', source, adapter)])
-            assert verdict == {'s': {'enabled': 'ready', 'disabled': 'unknown_execution',
-                                    'route-denied': 'permission_denied'}[policy]}
+            # Startup schedules the verified route. The drain rechecks the lost sender before settlement.
+            assert verdict == {'s': 'unknown_execution' if policy == 'disabled' else 'ready'}
         else:
             if loss == 'settlement':
                 from gateway.session_settlement_recovery import settle_with_retry
