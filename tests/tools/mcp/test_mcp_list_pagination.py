@@ -105,3 +105,16 @@ class TestTypeErrorPropagation:
         items = asyncio.run(_paginate_full_list(legacy_list, "tools", "srv"))
         assert [t.name for t in items] == ["first", "second"]
         assert calls["n"] == 2
+@pytest.mark.asyncio
+@pytest.mark.parametrize('wire, expected', [({}, {}), ({'ttlMs': 0}, {'ttl_ms': 0}),
+                                          ({'ttlMs': 2500}, {'ttl_ms': 2500})])
+async def test_tools_list_only_records_wire_cache_hints(wire, expected):
+    from mcp.types import ListToolsResult
+
+
+    async def list_tools():
+        return ListToolsResult.model_validate({'tools': [], **wire})
+
+    hints = {}
+    await _paginate_full_list(list_tools, 'tools', 'cache-hints', cache_meta_out=hints)
+    assert hints == expected
