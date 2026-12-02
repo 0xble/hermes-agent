@@ -34,6 +34,7 @@ class _Transport:
 
 
 async def _desktop(tmp_path, monkeypatch, turns):
+    from gateway import run
     from gateway.config import GatewayConfig
     from gateway.session import SessionStore
     from tests.fakes.runtime_owner import initialize_session_authority
@@ -44,6 +45,7 @@ async def _desktop(tmp_path, monkeypatch, turns):
     home.mkdir()
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setattr(run, "_hermes_home", home)
     monkeypatch.setattr(server, "_hermes_home", str(home))
     monkeypatch.setattr(server, "_db", None)
     monkeypatch.setattr("agent.onboarding_facts.read_facts", lambda **kw: FACTS)

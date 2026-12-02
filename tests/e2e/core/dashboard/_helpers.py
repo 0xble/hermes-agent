@@ -28,8 +28,9 @@ from pathlib import Path
 from typing import Any, Callable
 
 import httpx
-import hermes_state
 import hermes_yaml as yaml
+from persistence.sqlite._holder import _READ_ONLY_IOERR_RETRY_ATTEMPTS, _READ_ONLY_IOERR_RETRY_BACKOFF_S
+from persistence.sqlite._state.errors import _DISK_IO_ERROR_MARKER
 
 from tests.fakes.fake_llm_provider import FakeLLMServer
 
@@ -341,16 +342,16 @@ def db_rows(db: Path, sql: str, args: tuple = ()) -> list[tuple]:
     checkpoint can surface to a ``mode=ro`` reader. It uses the same bounded budget and
     error marker as production read-only opens (#100436). Lock waits and other errors
     are not retried."""
-    for attempt in range(hermes_state._READ_ONLY_IOERR_RETRY_ATTEMPTS + 1):
+    for attempt in range(_READ_ONLY_IOERR_RETRY_ATTEMPTS + 1):
         conn = None
         try:
             conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=30)
             return conn.execute(sql, args).fetchall()
         except sqlite3.OperationalError as err:
-            transient = hermes_state._DISK_IO_ERROR_MARKER in str(err).lower()
-            if attempt >= hermes_state._READ_ONLY_IOERR_RETRY_ATTEMPTS or not transient:
+            transient = _DISK_IO_ERROR_MARKER in str(err).lower()
+            if attempt >= _READ_ONLY_IOERR_RETRY_ATTEMPTS or not transient:
                 raise
-            time.sleep(hermes_state._READ_ONLY_IOERR_RETRY_BACKOFF_S)
+            time.sleep(_READ_ONLY_IOERR_RETRY_BACKOFF_S)
         finally:
             if conn is not None:
                 conn.close()
