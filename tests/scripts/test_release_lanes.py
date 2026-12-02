@@ -34,6 +34,22 @@ def test_select_refuses_unknown_and_contradictory_lanes():
         lane_set.select(with_=["ci"], without=["ci"])
 
 
+def test_commit_policy_admits_only_bundle_and_smoke_lanes():
+    assert lane_set.COMMIT == frozenset({"windows", "macos-arm64", "smoke"})
+    for forbidden in set(lane_set.NAMES) - {"windows", "macos-arm64", "smoke", "termux"}:
+        assert forbidden in lane_set.POLICY_REFUSED["commit"]
+        with pytest.raises(ValueError, match="commit"):
+            lane_set.select(with_=[forbidden], policy="commit")
+
+    with_termux = lane_set.select(with_=["termux"], policy="commit")
+    assert with_termux == frozenset({"windows", "macos-arm64", "smoke", "termux"})
+    runs = lane_set.jobs_to_run(with_termux, "commit")
+    assert {job for job, active in runs.items() if active} == {
+        "candidates-darwin-arm64", "candidates-win32-arm64", "candidates-win32-x64",
+        "candidates-win32-bundle", "candidates-termux", "candidate-manifest", "publish-commit",
+    }
+
+
 def test_options_flatten_repeats_and_commas():
     assert lane_set.parse_list(["windows, docker", "ci"]) == ["windows", "docker", "ci"]
     assert lane_set.parse_list(None) is None

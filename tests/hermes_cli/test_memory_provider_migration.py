@@ -1,6 +1,7 @@
 """A memory provider that left core is installed from the catalog, config untouched; a provider the
 catalog does not know is reported with the one-liner instead of silently dropping memory."""
 
+import sys
 from pathlib import Path
 
 import pytest
@@ -154,6 +155,33 @@ def test_startup_recovery_never_asks_a_dependency_question(tmp_path, monkeypatch
     mig.recover_at_startup(name, say=said.append)
     assert [kw["assume_deps_consent"] for kw in seen] == ([True] if installs else [])
     assert installs or f"`hermes plugins install {name}`" in said[-1]
+
+
+def test_update_without_a_configured_memory_provider_runs_no_plugin_install_code(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    (tmp_path / "config.yaml").write_text("memory: {}\n", encoding="utf-8")
+    monkeypatch.setattr("pm.plugins_state.dependency_homes", lambda: [tmp_path])
+    ran: set[Path] = set()
+
+    def profile(frame, event, _arg):
+        if event != "call" or frame.f_code.co_name == "<module>":
+            return
+        # Importing installer definitions is not executing the install path.
+        caller = frame.f_back
+        if caller and caller.f_code.co_name == "<module>" and caller.f_code.co_filename == frame.f_code.co_filename:
+            return
+        ran.add(Path(frame.f_code.co_filename).resolve())
+
+    previous = sys.getprofile()
+    sys.setprofile(profile)
+    try:
+        assert mig.migrate_all_homes() == []
+    finally:
+        sys.setprofile(previous)
+
+    migration = Path(mig.__file__).resolve()
+    assert migration in ran
+    assert ran.isdisjoint(migration.with_name(name) for name in ("plugins_cmd.py", "plugins_cmd_install.py"))
 
 
 def test_update_asks_once_and_names_each_profile(tmp_path, monkeypatch):
