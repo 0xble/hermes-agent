@@ -55,10 +55,10 @@ _BOOT = textwrap.dedent("""
 
     signals = Path(sys.argv[1])
 
-    def spawned(argv, **kwargs):  # the detached child itself would read the live catalog
+    def spawned(argv):  # the detached child itself would read the live catalog
         with open(signals / "spawned", "a", encoding="utf-8") as fh:
             fh.write("1\\n")
-    default_plugins.subprocess.Popen = spawned
+    default_plugins._popen_detached = spawned
     print(json.dumps(default_plugins.step_install_default_plugins()))
 """)
 
@@ -73,8 +73,10 @@ def test_boots_during_a_failing_pass_never_repeat_it(tmp_path):
     signals.mkdir()
     (home / "config.yaml").write_text("_config_version: 1\n", encoding="utf-8")
     env = {k: v for k, v in os.environ.items() if not k.startswith(("HERMES_", "PYTHONPATH"))}
+    # The coordinator replaces both the live catalog and the installer.
     env.update(HOME=str(tmp_path), HERMES_HOME=str(home),
-               PYTHONPATH=str(Path(default_plugins.__file__).parents[1]))
+               PYTHONPATH=str(Path(default_plugins.__file__).parents[1]),
+               HERMES_DISABLE_LAZY_INSTALLS="0")
 
     def boot() -> dict:
         done = subprocess.run([sys.executable, "-c", _BOOT, str(signals)], env=env, check=False,
