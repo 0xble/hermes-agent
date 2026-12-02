@@ -54,9 +54,10 @@ async def test_a_machine_client_is_refused_by_a_restart_wait_and_mints_no_ticket
 
 class _RestartingOwner:
     """First connection: the claim is admitted and pending, then the restart wait cuts the socket.
-    Every later dial lands in the wait, where the turn stays pending (its LLM call is held)."""
+    Later dials land in the wait until the successor can read the same receipt."""
 
-    def __init__(self):
+    def __init__(self, clock):
+        self.clock = clock
         self.dials = 0
         self.receipts_in_wait = 0
 
@@ -66,7 +67,7 @@ class _RestartingOwner:
         @asynccontextmanager
         async def _connect(*_, **__):
             owner.dials += 1
-            in_wait = owner.dials > 1
+            in_wait = owner.dials > 1 and owner.clock[0] < 2 * kanban_worker_client.OWNER_WAIT_S
             # The verdict the real connect_gateway gives a restart-wait owner (tested above).
             refuse = getattr(gateway_client, "_REFUSE_RESTART_WAIT", None)
             if in_wait and refuse is not None and refuse.get():
@@ -77,7 +78,11 @@ class _RestartingOwner:
 
                 async def rpc(self, method, **params):
                     if method == "kanban.run":
+                        assert owner.dials == 1, "submitted the claim again after restart"
                         return {"session_id": "s1", "receipt": {"status": "pending", "admission_id": "a1"}}
+                    if owner.dials > 1 and not in_wait:
+                        assert params == {"session_id": "s1", "admission_id": "a1"}
+                        return {"status": "unknown"}
                     if not in_wait:
                         raise gateway_client.GatewayClientError("Gateway disconnected; turn outcome is unknown")
                     owner.receipts_in_wait += 1
@@ -98,11 +103,11 @@ async def test_a_worker_cut_by_a_restart_wait_waits_outside_it(monkeypatch, tmp_
     async def _sleep(seconds):
         clock[0] += seconds
     monkeypatch.setattr(kanban_worker_client.asyncio, "sleep", _sleep)
-    owner = _RestartingOwner()
+    owner = _RestartingOwner(clock)
     monkeypatch.setattr(gateway_client, "connect_gateway", owner.connect())
 
-    # This attempt was already admitted, so owner silence is not proof that it never ran.
-    with pytest.raises(gateway_client.GatewayClientError, match="owner silent"):
+    # The restart takes longer than the silence budget, but the successor's unknown stays fenced.
+    with pytest.raises(gateway_client.GatewayClientError, match="execution unknown; retained by owner"):
         await kanban_worker_client.run({"task_id": "t1"}, str(tmp_path / "kanban.db"))
     assert owner.receipts_in_wait == 0
     assert owner.dials > 2

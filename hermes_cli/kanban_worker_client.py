@@ -59,6 +59,7 @@ async def run(params, board_db):
     # wait is bounded from the owner's last answer: an owner that keeps answering keeps the
     # worker. A silent owner gets ``OWNER_WAIT_S`` absent an explicit drain refusal.
     claim = _Claim(answered=time.monotonic())
+    drain_answered = None
     failures = 0
     while True:
         seen = claim.answered
@@ -81,17 +82,18 @@ async def run(params, board_db):
         except (GatewayClientError, WebSocketException, OSError, TimeoutError) as exc:
             if not restartable(exc):
                 raise
+            if owner_restarting(exc):
+                drain_answered = time.monotonic()
             if claim.silent_for() >= OWNER_WAIT_S:
                 result = await asyncio.to_thread(_bound_result, params, board_db)
                 if result:
                     return _print_result(result)
-                if owner_restarting(exc):
-                    # A structured drain refusal explains the missing receipt, not the card's
-                    # outcome. Keep the same submitter alive: exiting would itself kill its
-                    # interpreter. An unclassified outage after this still has a finite budget.
-                    claim.answered = seen = time.monotonic()
-                else:
+                if drain_answered is None or time.monotonic() - drain_answered >= OWNER_WAIT_S:
                     return _owner_timeout(claim, exc)
+                # A recent structured drain answer explains the missing receipt, not the card's
+                # outcome. Keep this submitter alive even between the old and new owner. Preserve
+                # backoff and let plain transport silence expire after the last drain answer.
+                claim.answered = seen = drain_answered
         else:
             return _exit_code(receipt, params, board_db)
         failures = 1 if claim.answered != seen else failures + 1
