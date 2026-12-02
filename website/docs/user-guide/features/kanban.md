@@ -63,8 +63,12 @@ re-reads the PR head/base. Optional failed/skipped telemetry does not veto accep
 required checks. Missing, pending, failed, cancelled, timed-out, stale, skipped or
 neutral **required** evidence cannot complete the card. Neither can zero-run
 acceptance, unreadable policy or GitHub API failures. A repository without required
-checks needs a local-only contract. `gh` must be authenticated with read access to
-the repository's checks and rules; no remote writes are performed by this gate.
+checks needs a local-only contract. A merged PR whose head is not green is
+accepted only on the exact commit it landed as (merge or merge-queue batch commit):
+that commit must contain the reviewed head, be on the protected base, and pass every
+app-pinned required check itself. Open PRs keep exact-head acceptance. `gh` must be
+authenticated with read access to the repository's checks and rules; no remote writes
+are performed by this gate.
 Acceptance reads run as the **assignee profile's** `gh` login — its `GH_TOKEN` /
 `GH_CONFIG_DIR` from the profile's own `.env`, never the ambient login of the
 process completing the card. On multi-profile hosts (one GitHub identity per
