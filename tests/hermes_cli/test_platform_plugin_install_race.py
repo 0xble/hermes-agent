@@ -28,10 +28,23 @@ _STANDIN = textwrap.dedent("""
     import hermes_cli.memory_provider_migration as mpm
     import hermes_cli.plugin_catalog as catalog
     from hermes_cli import plugins_cmd
+    from hermes_cli.runtime_state import finish_publication
+    from pm import client, paths
+    from pm.plugin_inputs import StagedUpdate
+    from pm.publication import StagedPlugin
 
     home, repo, signals = Path(os.environ["HERMES_HOME"]), sys.argv[2], Path(sys.argv[3])
     catalog.fetch_live_catalog = lambda **kwargs: None
     plugins_cmd._scan_on_install_enabled = lambda: False
+
+    def publish_without_environment(*_args, plugins=None, **_kwargs):
+        assert isinstance(plugins, StagedUpdate)
+        project = paths.repo_root()
+        StagedPlugin(dict(plugins.data)).publish(project)
+        finish_publication(project)
+
+    # Keep the actual clone and publication, without constructing a dependency environment.
+    client.sync_venv = publish_without_environment
 
     def wait_for(name):  # a handshake that never arrives fails this process (and the test) loudly
         wait_until(lambda: (signals / name).exists(), timeout=60, what=f"signal {name!r}")
@@ -103,7 +116,9 @@ def test_a_gateway_start_beside_the_default_pass_installs_once_and_reports_no_fa
     (home / "config.yaml").write_text("_config_version: 1\n", encoding="utf-8")
     repo = _plugin_repo(tmp_path)
     env = {k: v for k, v in os.environ.items() if not k.startswith(("HERMES_", "PYTHONPATH"))}
-    env.update(HOME=str(tmp_path), HERMES_HOME=str(home), PYTHONPATH=str(Path(lcm.__file__).parents[1]))
+    # The only plugin both children can install is the local stand-in repository.
+    env.update(HOME=str(tmp_path), HERMES_HOME=str(home), PYTHONPATH=str(Path(lcm.__file__).parents[1]),
+               HERMES_DISABLE_LAZY_INSTALLS="0")
     args = [str(repo), str(signals)]
     default_pass = subprocess.Popen([sys.executable, "-c", _DEFAULT_PASS, "a", *args], env=env,
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
