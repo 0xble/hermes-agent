@@ -527,10 +527,10 @@ def test_dedicated_requests_reject_api_redirects(monkeypatch):
     response.status_code = 307
     with patch.object(camofox.requests, "get", return_value=response) as get:
         with pytest.raises(requests.HTTPError, match="redirected"):
-            camofox._get("/browser/identities", server=_MAC)
+            camofox._get("/tabs", server=_MAC)
     get.assert_called_once()
     assert get.call_args.kwargs["allow_redirects"] is False
-    assert get.call_args.args == (_MAC + "/browser/identities",)
+    assert get.call_args.args == (_MAC + "/tabs",)
 
 
 def test_explicit_account_never_calls_other_backends(monkeypatch):

@@ -958,15 +958,17 @@ def release_task_bindings(task_ids: Iterable[str], *, close_created_tabs: bool =
 
 # ---- HTTP helpers ----
 def _request(method: str, path: str, timeout: Optional[int] = None, *,
-             server: Optional[str] = None, **kwargs: Any) -> requests.Response:
+             server: Optional[str] = None, pinned_headers: Optional[dict[str, str]] = None,
+             **kwargs: Any) -> requests.Response:
     """Issue an authenticated request, optionally pinned to a captured server."""
     server = get_camofox_url() if server is None else server
     if not server:
         raise requests.ConnectionError("No Camofox server configured for this account")
     dedicated = server != get_default_camofox_url()
-    if dedicated:
+    if dedicated or pinned_headers is not None:
         kwargs["allow_redirects"] = False
-    resp = getattr(requests, method)(f"{server}{path}", headers=_auth_headers(server),
+    headers = _auth_headers(server) if pinned_headers is None else pinned_headers
+    resp = getattr(requests, method)(f"{server}{path}", headers=headers,
                                      timeout=_get_command_timeout() if timeout is None else timeout, **kwargs)
     if dedicated and 300 <= resp.status_code < 400:
         raise requests.HTTPError("Dedicated Camofox server redirected the request", response=resp)
@@ -1443,14 +1445,17 @@ def camofox_close_tab(task_id: Optional[str] = None, tab_id: Optional[str] = Non
 
     error = None
     try:
+        # Resolve the credential once for the captured server. Configuration can
+        # change after DELETE, but reconciliation must use the same route and key.
+        headers = _auth_headers(server)
         try:
             # Never follow a redirect to another server for a destructive operation.
             _request("delete", f"/tabs/{quote(target, safe='')}", 10, server=server,
-                     params={"userId": user}, allow_redirects=False)
+                     params={"userId": user}, allow_redirects=False, pinned_headers=headers)
         except requests.RequestException as exc:  # the readback below decides the outcome
             logger.debug("Camofox explicit DELETE needs reconciliation: %s", exc)
         response = _request("get", "/tabs", 10, server=server,
-                            params={"userId": user}, allow_redirects=False)
+                            params={"userId": user}, allow_redirects=False, pinned_headers=headers)
         if response.status_code != 200:
             raise RuntimeError("Camofox closure readback did not return HTTP 200")
         data = response.json()
