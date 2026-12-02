@@ -12,7 +12,7 @@ from tests.waiting import wait_until
 def test_kanban_worker_registers_warm_tools_and_finishes_cold_discovery_later(monkeypatch, caplog):
     from agent.managed_worker import discover_profile_mcp
     from tools.mcp import schema_cache as cache
-    from tools import mcp_tool as core
+    from tools.mcp import client as core
     from tools.mcp import discovery
     from tools.mcp import loop
     from tools.mcp.lifecycle import shutdown_mcp_servers

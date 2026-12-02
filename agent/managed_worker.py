@@ -390,7 +390,7 @@ def discover_profile_mcp(policy):
     if thread.is_alive():
         # No config/credential lookup at the deadline. The frozen selection also includes
         # built-in toolsets, so report only MCP servers the discovery pass already identified.
-        from tools import mcp_tool as core
+        from tools.mcp import client as core
         from tools.mcp.scope import _key_name
         with core._lock:
             pending = sorted({_key_name(key) for key in core._server_connecting})
