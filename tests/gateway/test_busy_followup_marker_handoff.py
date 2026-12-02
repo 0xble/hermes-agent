@@ -8,6 +8,7 @@ Real GatewayRunner, adapter, SessionAuthority, drain and ``execute_admission`` o
 the agent turn is a stand-in that marks the turn active like ``_hmwa_prepare_turn`` does.
 """
 import asyncio
+from types import SimpleNamespace
 
 import pytest
 
@@ -77,3 +78,23 @@ async def test_delivery_handoff_preserves_marker_and_assistant_identity(monkeypa
     assert [(row['content'], row.get('platform_message_id')) for row in rows if row['role'] == 'assistant'] == [
         ('reply to one', expected_ids[0]), ('reply to two', expected_ids[1]),
     ]
+
+
+@pytest.mark.asyncio
+async def test_unsettled_reply_identity_stays_with_the_owed_answer():
+    from gateway.outbound_reply import reply_uid_for_final
+    from gateway.session_ingress import _hand_over_turn_marker, retain_unsettled_delivery
+
+    execution = SimpleNamespace(_transcript_message_uid='assistant-row')
+    waiter = SimpleNamespace()
+    delivery = (object(), execution, 'route', 'captured answer', None)
+    authority = SimpleNamespace(marker_adopters={'turn': waiter}, waiter_replies={'turn': delivery})
+
+    await _hand_over_turn_marker(authority, 'turn', execution)
+    assert reply_uid_for_final(waiter, {}) == 'assistant-row'
+
+    # A failed settlement gives the waiter a pause notice instead of the answer.
+    retain_unsettled_delivery(authority, 'turn')
+    assert reply_uid_for_final(waiter, {}) is None
+    retained_event = authority.unsettled_deliveries['turn'][1]
+    assert reply_uid_for_final(retained_event, {}) == 'assistant-row'
