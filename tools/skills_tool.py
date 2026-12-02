@@ -13,6 +13,8 @@ from contextlib import contextmanager, suppress
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Dict, List, Optional, Tuple
 
+import threading
+
 from hermes_constants import get_hermes_home
 from tools.registry import registry, tool_error
 from hermes_cli.config import cfg_get
@@ -688,6 +690,18 @@ def _log_security_warnings(name: str, skill_md: Path, content: str, all_dirs, ac
         logger.warning("Skill security warning for '%s': %s", name, "; ".join(warnings))
 
 
+_stage_timings = threading.local()
+
+
+def _mark_stage(stage: str, since: float) -> float:
+    """Record ``stage`` elapsed ms since ``since`` for this call's log line; returns now."""
+    now = time.monotonic()
+    timings = getattr(_stage_timings, "ms", None)
+    if timings is not None:
+        timings[stage] = timings.get(stage, 0) + int((now - since) * 1000)
+    return now
+
+
 @_host_skills
 def skill_view(
     name: str, file_path: str | None = None, task_id: str | None = None, preprocess: bool = True) -> str:
@@ -709,15 +723,18 @@ def skill_view(
         # since `bare` is not namespace-checked.
         if local_category_name and (lookup_error := skill_lookup_path_error(local_category_name)):
             return _fail(lookup_error, hint=_LOOKUP_HINT)
+        _t = time.monotonic()
         roots, active_skills_dir = skill_search_dirs()
-        all_dirs = [d for _t, d in roots]
+        all_dirs = [d for _t_, d in roots]
         error, skill_dir, skill_md = locate_skill(name, local_category_name, roots)
+        _t = _mark_stage("resolve", _t)
         if error is not None:
             return error
         try:  # read once — reused for platform check and main content
             content = _read_skill_text(skill_md)
         except Exception as e:
             return _fail(f"Failed to read skill '{name}': {e}")
+        _t = _mark_stage("read", _t)
         _log_security_warnings(name, skill_md, content, all_dirs, active_skills_dir)
         frontmatter = _safe_frontmatter(content=content)
         if not skill_matches_platform(frontmatter):
@@ -744,9 +761,12 @@ def skill_view(
         except ValueError:  # external skill — relative to its own parent dir
             rel_path = str(skill_md.relative_to(skill_md.parent.parent)) if skill_md.parent.parent else skill_md.name
         skill_name = frontmatter.get("name", skill_md.stem if not skill_dir else skill_dir.name)
+        _t = time.monotonic()
         readiness, readiness_extras = _skill_readiness(frontmatter, skill_name)
+        _t = _mark_stage("readiness", _t)
         rendered_content = content if not preprocess else _preprocess_skill(
             content, skill_dir, task_id, "Could not preprocess skill content for %s", skill_name)
+        _t = _mark_stage("render", _t)
         # ── pm tool deps (`deps: [ffmpeg]` frontmatter) ──────────────
         # Loading the skill IS the activation moment: ensure each declared
         # pm package now so the skill's commands work when the model runs
@@ -845,7 +865,37 @@ def _skill_view_with_bump(args, **kw):
     # possibly-pruned transcript copy (#95976). No dedup in the fork; None also keeps its views
     # out of the parent's bucket.
     dedup_task_id = None if is_background_review() else task_id
-    result = skill_view(name, file_path=args.get("file_path"), task_id=task_id)
+    _stage_timings.ms = {}
+    _started = time.monotonic()
+    try:
+        result = skill_view(name, file_path=args.get("file_path"), task_id=task_id)
+    except BaseException:
+        _stage_timings.ms = None
+        raise
+    _bump_started = time.monotonic()
+    try:
+        return _bump_and_dedup(result, name, args, kw, dedup_task_id, _bump_started, _started)
+    finally:
+        _stage_timings.ms = None
+
+
+def _bump_and_dedup(result, name, args, kw, dedup_task_id, _bump_started, _started):
+    """Dedup/bump half of ``_skill_view_with_bump``; logs the per-stage timing line on exit."""
+    try:
+        return _bump_and_dedup_inner(result, name, args, kw, dedup_task_id)
+    finally:
+        done = time.monotonic()
+        stages = dict(getattr(_stage_timings, "ms", None) or {})
+        stages["usage_bump"] = int((done - _bump_started) * 1000)
+        with suppress(Exception):
+            logger.info(
+                "skill_view %s%s stages_ms: %s total_ms=%d",
+                name, f" file={args.get('file_path')}" if args.get("file_path") else "",
+                " ".join(f"{k}={v}" for k, v in stages.items()), int((done - _started) * 1000),
+            )
+
+
+def _bump_and_dedup_inner(result, name, args, kw, dedup_task_id):
     with suppress(Exception):
         parsed = json.loads(result)
         if isinstance(parsed, dict) and parsed.get("success"):

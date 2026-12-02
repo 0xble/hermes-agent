@@ -25,9 +25,10 @@ from agent.display import (
     build_tool_preview as _build_tool_preview,
     build_tool_label as _build_tool_label,
     get_cute_tool_message as _get_cute_tool_message_impl,
-    get_tool_emoji as _get_tool_emoji,  # noqa: F401
+    get_tool_emoji as _get_tool_emoji,
     tool_row_emoji as _tool_row_emoji,
     redact_tool_args_for_display as _redact_tool_args_for_display,
+    tool_args_log_summary,
     _detect_tool_failure,
 )
 from agent.compression_marker import _COMPRESSION_MARKER_PREFIX
@@ -1023,6 +1024,15 @@ def _safe_callback(callback, label: str, *args, **kwargs) -> None:
         logging.debug("%s callback error: %s", label, callback_error)
 
 
+def _log_args_suffix(name: str, args: Any) -> str:
+    """`` [key='value' ...]`` identifying the call in agent.log (redacted, allowlisted, never raises)."""
+    try:
+        summary = tool_args_log_summary(name, args)
+    except Exception:
+        return ""
+    return f" [{summary}]" if summary else ""
+
+
 def _begin_tool_execution(agent, ref: _ToolCallRef, display_index: int | None) -> None:
     """Run user-visible and checkpoint preflight on final tool arguments."""
     function_name, function_args, effective_task_id, tool_call_id = ref.name, ref.args, ref.task_id, ref.call_id
@@ -1117,9 +1127,9 @@ def _commit_tool_result(
                 function_name, function_args, function_result, failed=is_error, tool_call_id=tool_call_id,
             )
         if is_error:
-            logger.warning("Tool %s returned error (%.2fs): %s", function_name, tool_duration, error_preview(function_result))
+            logger.warning("Tool %s returned error (%.2fs)%s: %s", function_name, tool_duration, _log_args_suffix(function_name, function_args), error_preview(function_result))
         elif success_log_chars is not None:
-            logger.info("tool %s completed (%.2fs, %d chars)", function_name, tool_duration, success_log_chars)
+            logger.info("tool %s completed (%.2fs, %d chars)%s", function_name, tool_duration, success_log_chars, _log_args_suffix(function_name, function_args))
         if not blocked:
             try:
                 agent._record_file_mutation_result(
@@ -1411,11 +1421,12 @@ class _ConcurrentBatch:
             ref.emit_post(agent, result, duration_ms=int(duration * 1000))
         is_error, _ = _detect_tool_failure(ref.name, result)
         if is_error:
-            logger.info("tool %s failed (%.2fs): %s", ref.name, duration, str(result)[:200])
+            logger.info("tool %s failed (%.2fs)%s: %s", ref.name, duration, _log_args_suffix(ref.name, ref.args), str(result)[:200])
         else:
             result_chars = len(result) if isinstance(result, str) else len(str(result))
             logger.info(
-                "tool %s completed (%.2fs, %d chars)", ref.name, duration, result_chars
+                "tool %s completed (%.2fs, %d chars)%s", ref.name, duration, result_chars,
+                _log_args_suffix(ref.name, ref.args),
             )
         return _ToolOutcome(ref, result, duration, is_error, blocked, data_use, result_env)
 

@@ -3,6 +3,7 @@
 Pure display functions with no AIAgent dependency; used for CLI feedback.
 """
 
+import json
 import logging
 import os
 import re
@@ -369,6 +370,41 @@ def redact_tool_args_for_display(tool_name: str, args: dict | None) -> dict | No
         from agent.redact_browser_input import mask_typed_browser_text
         return {**args, "code": redact_sensitive_text(mask_typed_browser_text(args["code"]), force=True)}
     return args
+
+
+# Argument keys safe to name in the agent.log completion line, per tool. Content-bearing
+# arguments (message bodies, file contents, typed text, code, prompts) are never listed.
+_LOG_ARG_KEYS: dict[str, tuple[str, ...]] = {
+    "terminal": ("command",), "skill_view": ("name", "file_path"), "skill_manage": ("action", "name"),
+    "skills_list": ("category",), "search_files": ("pattern", "path"), "read_file": ("path",),
+    "write_file": ("path",), "patch": ("path",), "web_search": ("query",), "web_extract": ("urls",),
+    "session_search": ("query",), "browser_navigate": ("url",), "tool_search": ("queries",),
+    "tool_describe": ("names",), "tool_call": ("name",), "process_manage": ("action", "session_id"),
+    "cronjob_manage": ("action",), "delegate_task": ("action", "subagent_id"),
+}
+_LOG_ARG_VALUE_CHARS = 80
+
+
+def tool_args_log_summary(tool_name: str, args: Any, max_chars: int = _LOG_ARG_VALUE_CHARS) -> str:
+    """Short, redacted ``key=value`` summary of a tool call's identifying arguments for logs.
+
+    Only allowlisted keys are read, values are secret-redacted (forced) before truncation, and
+    newlines collapse. Returns ``""`` when nothing is known, so callers can append unconditionally.
+    """
+    if not isinstance(args, dict):
+        return ""
+    parts: list[str] = []
+    for key in _LOG_ARG_KEYS.get(tool_name, ()):
+        value = args.get(key)
+        if value in (None, "", [], {}):
+            continue
+        try:
+            text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, default=str)
+            text = _oneline(redact_sensitive_text(sanitize_command_for_display(text) if key == "command" else text, force=True))
+        except Exception:
+            continue
+        parts.append(f"{key}={_tail_trunc(text, max_chars)!r}")
+    return " ".join(parts)
 
 
 def _delegate_task_goals(tasks: Any, *, per_goal_len: int) -> list[str]:
