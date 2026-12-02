@@ -15,7 +15,7 @@ import time
 from contextlib import suppress
 from datetime import datetime, UTC
 from pathlib import Path
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional
 
 _UpdatePaths = Any
 _UpdateTarget = Any
@@ -255,6 +255,10 @@ class GatewayNotificationsMixin(
     GatewayProcessEventSourcesMixin, GatewayProcessNotificationsMixin,
 ):
     """Process/completion/update notifications, media delivery and async-delegation delivery for GatewayRunner."""
+
+    if TYPE_CHECKING:
+        # Supplied by GatewayAuthorizationMixin on GatewayRunner.
+        _authorization_adapter: Callable[[Platform | None, str | None], BasePlatformAdapter | None]
 
     # Coalescing keys. Both partition by the spawning session (``parent_session_id``): a batch is
     # formatted into one message before per-event /new boundary validation, so a held result from a
@@ -1123,6 +1127,29 @@ class GatewayNotificationsMixin(
             logger.warning("Update phase notification failed", exc_info=True)
             return False
 
+    def _expire_unroutable_update_notice(self, paths: _UpdatePaths, pending: dict) -> bool:
+        name = pending.get("platform")
+        if not isinstance(name, str) or not name.strip():
+            return False
+        try:
+            platform = Platform(name)
+        except ValueError:
+            # A plugin can register after the first startup attempt. Until it
+            # does, it waits on the same deadline as a disconnected adapter.
+            platform = None
+        age = self._marker_age_seconds(pending)
+        if age is None or age <= _UPDATE_NOTIFY_MAX_ADAPTER_WAIT_SECONDS:
+            return False
+        if platform is not None and self._authorization_adapter(platform, self._marker_profile(pending)):
+            return False
+        if not self._clear_update_markers(paths, pending.get("session_key"), pending):
+            return False
+        logger.warning(
+            "Post-update notification for %s:%s dropped after %.1fh: adapter never connected",
+            name, pending["chat_id"], age / 3600.0,
+        )
+        return True
+
     async def _send_update_notification(self, *, timed_out: bool = False, original: Optional[dict] = None) -> bool:
         """One final send path for live watchers and startup; retain state on send failure."""
         from gateway.update_notifications import final_outcome, notice, read_pending, save_pending
@@ -1155,19 +1182,7 @@ class GatewayNotificationsMixin(
                             pending.get("request_id") or "<legacy>")
                 return self._clear_update_markers(paths, pending.get("session_key"), pending)
             if target is None:
-                # Expire only a valid destination whose adapter never returned. Malformed
-                # metadata must not be mistaken for a confirmed transport outage.
-                platform = Platform(pending.get("platform"))
-                age = self._marker_age_seconds(pending)
-                if (pending.get("chat_id") and age is not None
-                        and age > _UPDATE_NOTIFY_MAX_ADAPTER_WAIT_SECONDS
-                        and not self._authorization_adapter(platform, self._marker_profile(pending))):
-                    logger.warning(
-                        "Post-update notification for %s:%s dropped after %.1fh: adapter never connected",
-                        platform.value, pending["chat_id"], age / 3600.0)
-                    self._clear_update_markers(paths, pending.get("session_key"), pending)
-                    return True
-                return False
+                return self._expire_unroutable_update_notice(paths, pending)
             legacy_marker = pending.get("notification_version") != 2
             if (not legacy_marker and target is not None and
                     float(pending.get("notice_retry_at", 0)) > datetime.now(UTC).timestamp()):
