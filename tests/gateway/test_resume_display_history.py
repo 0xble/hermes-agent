@@ -34,8 +34,9 @@ async def _local_session(tmp_path, monkeypatch):
     runner = SimpleNamespace(session_store=store, _session_db=store.persistence, adapters={}, _draining=False,
                              _cached_agent_for=lambda *a, **k: None, _evict_cached_agent=lambda *a, **k: None)
     runner._adapter_for_source = lambda source: runner.adapters.get(source.platform)
-    authority = await initialize_session_authority(runner, profile_id='fixture', instance_id='first')
-    actor = SessionActor('owner', 'fixture', frozenset({'session:create', 'session:read', 'session:control'}), 'sock')
+    fixture_home = tmp_path / 'fixture'
+    authority = await initialize_session_authority(runner, profile_id=str(fixture_home), instance_id='first')
+    actor = SessionActor('owner', str(fixture_home), frozenset({'session:create', 'session:read', 'session:control'}), 'sock')
     ref = session_local.create_local_session(authority, actor, dict(
         request_id='resume', source='gui', cwd=str(tmp_path), model='frozen', toolsets=[]))
     return authority, actor, ref, authority.persistence.bindings.receipt(ref.session_id).entry['session_id']
