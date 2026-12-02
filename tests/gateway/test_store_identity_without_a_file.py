@@ -33,7 +33,15 @@ def test_the_delegation_ledger_records_and_reads_without_a_store_file(no_store_f
     assert ad.restore_undelivered_completions(None) == 0
     ad._persist_dispatch({"delegation_id": "d-1", "session_key": "agent:main:cli", "dispatched_at": time.time(),
                           "goal": "look"})
-    assert ad.get_durable_delegation("d-1")["state"] == "running"
+    # Dispatch queues a delegation. Admission and worker start are separate durable transitions.
+    queued = ad.get_durable_delegation("d-1")
+    assert queued is not None and queued["state"] == "queued"
+    assert ad._persist_transition("d-1", "queued", "admitted") == 1
+    assert ad._persist_transition("d-1", "admitted", "running") == 1
+    scope = persistence_assembly.profile_scope()
+    with persistence_assembly.open_persistence_reader(scope.profile_dir) as store:
+        row = store.coordination.get_delegation(delegation_id="d-1")
+        assert row is not None and row.state == "running"
 
 
 def test_a_worktree_lock_names_the_profile_home_of_a_store_without_a_file(no_store_file):
