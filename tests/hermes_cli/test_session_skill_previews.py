@@ -22,8 +22,9 @@ from agent.context_compressor import (
 )
 from agent import skill_commands
 from tools import skills_tool
-from persistence.conversation.sessions import SessionQuery, SessionWindow
+from persistence.conversation.sessions import SessionOrder, SessionQuery, SessionWindow
 from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_holder import raw_holder
 from tests.fixtures.storage_seed import seed_messages, seed_session
 
 SKILL_BODY = (
@@ -240,7 +241,7 @@ def _record_preview_normalization(db):
         sizes.append(len(text))
         return text.replace(old, new)
 
-    with db._read_ctx() as conn:
+    with raw_holder(db)._read_ctx() as conn:
         conn.create_function("replace", 3, replace, deterministic=True)
     return sizes
 
@@ -250,8 +251,8 @@ def test_plain_preview_normalizes_only_its_character_window(db, blob):
     message = "é" * 199 + "\r\n" + "界text\n" * 10000
     _seed(db, "s1", message.encode("utf-8") if blob else message)
     sizes = _record_preview_normalization(db)
-    (row,) = db.list_sessions_rich(limit=1, compact_rows=True)
-    assert row["preview"] == "é" * 60 + "..."
+    (row,) = db.sessions.list_sessions(SessionQuery(), SessionWindow(limit=1), compact_rows=True)
+    assert row.preview == "é" * 60 + "..."
     assert sizes
     assert max(sizes) <= 200, "preview normalized the complete stored message"
 
@@ -273,8 +274,8 @@ def test_skill_preview_normalization_is_bounded(db, tmp_path, monkeypatch, auto_
         expected = "/work — fix the title leak"
     _seed(db, "s1", message)
     sizes = _record_preview_normalization(db)
-    (row,) = db.list_sessions_rich(limit=1, compact_rows=True)
-    assert row["preview"] == expected
+    (row,) = db.sessions.list_sessions(SessionQuery(), SessionWindow(limit=1), compact_rows=True)
+    assert row.preview == expected
     assert sizes
     assert max(sizes) <= 800
 
@@ -282,14 +283,15 @@ def test_skill_preview_normalization_is_bounded(db, tmp_path, monkeypatch, auto_
 def test_recent_listing_projects_previews_only_for_the_selected_page(db):
     for i in range(20):
         _seed(db, f"s{i:02}", f"request {i}\n" + "context\n" * 1000)
-        db._write_sql(
+        raw_holder(db)._write_sql(
             "UPDATE sessions SET started_at = ?, last_activity_at = ? WHERE id = ?",
             (1800000000 + i, 1800000000 + i, f"s{i:02}"),
         )
     sizes = _record_preview_normalization(db)
-    rows = db.list_sessions_rich(limit=2, offset=1, order_by_last_active=True, compact_rows=True)
-    assert [row["id"] for row in rows] == ["s18", "s17"]
-    assert [row["preview"] for row in rows] == [
+    rows = db.sessions.list_sessions(SessionQuery(order=SessionOrder.LAST_ACTIVE),
+                                     SessionWindow(limit=2, offset=1), compact_rows=True)
+    assert [row.session.session_id for row in rows] == ["s18", "s17"]
+    assert [row.preview for row in rows] == [
         "request 18 context context context context context context c...",
         "request 17 context context context context context context c...",
     ]
