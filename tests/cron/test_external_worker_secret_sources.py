@@ -82,3 +82,51 @@ def test_worker_hydrates_owning_profile_plugin_secret_source(homes, tmp_path, mo
 
     assert scheduler._run_external_worker_payload(payload, tmp_path / "exec-1.ready") is True
     assert scopes and scopes[0].get("TESTVAULT_API_KEY") == "stub-vault-key"
+
+
+def test_worker_reads_owning_profiles_vault_bootstrap(homes, tmp_path, monkeypatch):
+    import os
+
+    from agent.secret_scope import current_secret_scope
+    from agent.vault_backends.onepassword import OnePasswordLoginBackend
+    from cron import scheduler
+
+    launch, profile = homes
+    primary = "OP_SERVICE_ACCOUNT_TOKEN"
+    named = "OP_SERVICE_ACCOUNT_TOKEN_TEST_VENDOR"
+    override = "OP_SERVICE_ACCOUNT_TOKEN_TEST_OVERRIDE"
+    sibling_only = "OP_SERVICE_ACCOUNT_TOKEN_LAUNCH_ONLY"
+    (launch / ".op.env").write_text(f"{sibling_only}=launch-file\n", encoding="utf-8")
+    monkeypatch.setenv(primary, "launch-env")
+    monkeypatch.setenv(sibling_only, "launch-env")
+    (profile / ".op.env").write_text(
+        f"{primary}=profile-file\n{named}=bootstrap-file\n{override}=old-value\n", encoding="utf-8",
+    )
+    (profile / ".env").write_text(f"{override}=profile-override\n", encoding="utf-8")
+    payload = tmp_path / "payload.json"
+    payload.write_text(
+        json.dumps({"job": {"id": "job-1", "execution_id": "exec-1"},
+                    "profile_home": str(profile), "multiplex_active": True}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        "cron.executions.adopt_claimed_execution",
+        lambda execution_id: {"id": execution_id, "status": "running"},
+    )
+    values = []
+
+    def capture(*_args, **_kwargs):
+        backend = OnePasswordLoginBackend({})
+        accounts = OnePasswordLoginBackend.additional_accounts({"accounts": [
+            {"alias": alias, "account": alias, "service_account_token_env": name}
+            for alias, name in (("vendor", named), ("override", override), ("sibling", sibling_only))
+        ]})
+        values.extend(b._env(None).get(primary) for b in (backend, *accounts))
+        assert primary not in (current_secret_scope() or {})
+        assert named not in os.environ
+        return True
+
+    monkeypatch.setattr(scheduler, "run_one_job", capture)
+
+    assert scheduler._run_external_worker_payload(payload, tmp_path / "exec-1.ready") is True
+    assert values == ["profile-file", "bootstrap-file", "profile-override", None]
