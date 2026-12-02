@@ -91,6 +91,7 @@ def _try_acquire_path_lock(lock_path) -> Any:
     try:
         acquired = _acquire_lock_on_fh(fh)
     except Exception:
+        logger.debug("MCP file locking unavailable for %s", lock_path, exc_info=True)
         fh.close()
         return _core._LOCK_UNAVAILABLE
     if acquired:
