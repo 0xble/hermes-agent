@@ -4,7 +4,8 @@ A wake turn (no user message: a finished process, a plugin's scheduled check) sh
 notice, since most end silent and an outage would post one per wake. A hidden switch is never an
 undisclosed one: when the fallback is still serving the next turn the user sends, that turn
 announces it before it runs. Driven through real ``run_conversation`` turns against a loopback
-provider whose primary model answers 402 (a quota failure keeps the fallback across turns).
+provider whose primary model answers 429 or 402. Rate limits can keep the fallback across
+turns; billing refusals are lane-scoped and do not create a model-wide cooldown.
 """
 
 import json
@@ -19,15 +20,23 @@ WAKE = "internal_notification"
 
 
 class _Provider(BaseHTTPRequestHandler):
+    primary_status = 402
+
     def log_message(self, *args):
         pass
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         if body.get("model") == "primary-model":
-            data = json.dumps({"error": {"message": "Insufficient credits", "type": "billing_error",
-                                         "code": "insufficient_quota"}}).encode()
-            self.send_response(402)
+            if self.primary_status == 429:
+                error = {"message": "Rate limit reached", "type": "rate_limit_error", "code": "rate_limit_exceeded"}
+            else:
+                error = {"message": "Insufficient credits", "type": "billing_error", "code": "insufficient_quota"}
+            data = json.dumps({"error": error}).encode()
+            self.send_response(self.primary_status)
+            if self.primary_status == 429:
+                # Exercise a real cooldown that cannot expire between requests on a busy CI host.
+                self.send_header("Retry-After", "300")
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
@@ -46,8 +55,11 @@ class _Provider(BaseHTTPRequestHandler):
 
 
 @pytest.fixture
-def agent_and_notices():
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _Provider)
+def agent_and_notices(request):
+    class Provider(_Provider):
+        primary_status = getattr(request, "param", 402)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Provider)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     url = f"http://127.0.0.1:{server.server_port}/v1"
     shown = []
@@ -74,24 +86,25 @@ def _turn(agent, shown, kind=None):
     return [line for line in shown if "using backup-model" in line or "Primary model restored" in line]
 
 
+@pytest.mark.parametrize("agent_and_notices", [429], indirect=True)
 def test_wake_turns_stay_quiet_and_the_next_user_turn_discloses_the_fallback(agent_and_notices):
     agent, shown = agent_and_notices
     assert _turn(agent, shown, WAKE) == []
     assert _turn(agent, shown, WAKE) == []
-    # The quota cooldown keeps the backup serving: the user's turn is told before it runs, once.
+    # The rate-limit cooldown keeps the backup serving: the user's turn is told before it runs, once.
     notices = _turn(agent, shown)
-    assert len(notices) == 1 and "backup-model" in notices[0] and "Insufficient credits" in notices[0]
+    assert len(notices) == 1 and "backup-model" in notices[0] and "Rate limit reached" in notices[0]
     assert _turn(agent, shown) == []
 
 
-def test_wake_turn_after_cooldown_posts_no_restore_or_switch_chatter(agent_and_notices):
+def test_wake_turn_retrying_a_billing_refusal_posts_no_restore_or_switch_chatter(agent_and_notices):
     agent, shown = agent_and_notices
     assert _turn(agent, shown, WAKE) == []
-    agent._rate_limited_until = 0  # cooldown over: the next turn retries the (still failing) primary
+    assert agent._rate_limited_until == 0  # billing must not arm a model-wide cooldown
     assert _turn(agent, shown, WAKE) == []
-    agent._rate_limited_until = 0
     # A user turn retrying the primary sees the switch it causes, and no restore line for a switch
     # it never saw.
     notices = _turn(agent, shown)
     assert len(notices) == 1 and notices[0].startswith("⚠️ ") and "primary-model" in notices[0]
+    assert "Insufficient credits" in notices[0]
     assert "Primary model restored" not in notices[0]
