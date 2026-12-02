@@ -1043,6 +1043,8 @@ class GoalState:
     # Tracked for diagnostics only; judge outages fail open and never pause a goal.
     consecutive_parse_failures: int = 0
     consecutive_transport_failures: int = 0
+    # Continuations that ended without a usable final response (gateway re-arm streak).
+    consecutive_continuation_failures: int = 0
     # User-added criteria (/subgoal). Both the judge and continuation prompts include them.
     subgoals: list[str] = field(default_factory=list)
     # Wait barrier (judge ``wait`` verdict or ``/goal wait``): parks the loop instead of re-poking the
@@ -1103,7 +1105,8 @@ class GoalState:
         raw_subgoals = data.get("subgoals") or []
         ints = {k: int(data.get(k) or 0) for k in (
             "turns_used", "consecutive_parse_failures", "consecutive_transport_failures",
-            "waiting_on_delegations", "waiting_seconds", "consecutive_no_progress", "backoff_level")}
+            "waiting_on_delegations", "waiting_seconds", "consecutive_no_progress", "backoff_level",
+            "consecutive_continuation_failures")}
         floats = {k: float(data.get(k) or 0.0) for k in (
             "created_at", "last_turn_at", "waiting_until", "waiting_since",
             "last_automatic_continuation_at")}
@@ -3008,17 +3011,6 @@ class GoalManager(GoalPeersMixin, GoalAutonomyMixin, GoalStatusMixin, GoalRevisi
             return state
         return self._mutate_current(_apply)
 
-    @staticmethod
-    def _resume_state(state: GoalState, *, reset_budget: bool) -> None:
-        state.status = "active"
-        state.paused_reason = None
-        state.paused_by = ""
-        state.consecutive_no_progress = 0
-        state.backoff_level = 0
-        state.clear_wait()
-        if reset_budget:
-            state.turns_used = 0
-
     @snapshot_control
     def resume_for_user_input(self) -> bool:
         """Reactivate a goal paused by the judge for required user input.
@@ -3561,6 +3553,7 @@ class GoalManager(GoalPeersMixin, GoalAutonomyMixin, GoalStatusMixin, GoalRevisi
 
         state.turns_used += 1
         state.last_turn_at = time.time()
+        state.consecutive_continuation_failures = 0  # this turn produced a response
         if self._autonomy_budget_exhausted(state):
             return self._autonomy_budget_checkpoint(state, "turn pacing checkpoint reached")
         gap_floor = max(float(self.min_continuation_gap_seconds), float(DEFAULT_MIN_CONTINUATION_GAP_SECONDS))

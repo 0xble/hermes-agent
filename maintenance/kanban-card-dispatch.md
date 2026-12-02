@@ -1,7 +1,7 @@
 # Kanban card dispatch hardening
 
 Fork patch identity: `kanban-card-dispatch`.
-Contract tests: `tests/hermes_cli/test_kanban_host_cap.py`, `tests/hermes_cli/test_kanban_infrastructure_worker_loss.py`, `tests/hermes_cli/test_kanban_managed_worker_loss.py`, `tests/hermes_cli/test_kanban_pre_execution_loss.py`, `tests/gateway/test_kanban_notifier.py`, `tests/gateway/test_kanban_result_exit.py`, `tests/hermes_cli/test_kanban_worker_argv_safe_path.py`, `tests/hermes_cli/test_kanban_specify.py`.
+Contract tests: `tests/hermes_cli/test_kanban_host_cap.py`, `tests/hermes_cli/test_kanban_infrastructure_worker_loss.py`, `tests/hermes_cli/test_kanban_managed_worker_loss.py`, `tests/hermes_cli/test_kanban_pre_execution_loss.py`, `tests/gateway/test_kanban_notifier.py`, `tests/gateway/test_kanban_result_exit.py`, `tests/hermes_cli/test_kanban_worker_argv_safe_path.py`, `tests/hermes_cli/test_kanban_specify.py`, `tests/hermes_cli/test_kanban_pr_acceptance.py`.
 
 ## Required behavior
 
@@ -39,6 +39,15 @@ Contract tests: `tests/hermes_cli/test_kanban_host_cap.py`, `tests/hermes_cli/te
   workspace as cwd, so a workspace that is a hermes-agent checkout never shadows the running
   release's modules. The flag is used instead of `PYTHONSAFEPATH` because the gateway the client
   may start does not inherit it. Adopted from NousResearch/hermes-agent#159413 (issue #126127).
+- PR completion acceptance accepts a merged PR on the exact commit it landed as when its head is
+  not green. Repositories with two-step CI run `qualification` only on the Mergify queue batch
+  commit, so the ordinary PR head is intentionally red. GitHub must record the PR merged into its
+  protected base, its `merge_commit_sha` must contain the reviewed head as an ancestor and sit on
+  that base branch, every required context must be pinned to an app, and each must have concluded
+  success on exactly that commit from that app. A green head is still accepted on its own evidence,
+  and an open PR, an unpinned context or any missing, pending, failed, foreign-app or off-base
+  landed evidence stays non-green. The receipt keeps the PR head and adds the landed commit and its
+  checks. Brian asked for this on 2026-12-02 to land the CI rollout (Kanban card `t_307dc7a2`).
 
 ## Scope and retirement
 
