@@ -913,4 +913,4 @@ async def settle_gateway_runtime(runner, budget=None, reason=None):
         await stop_gateway_api(handle, remaining)
     logger.info('Shutdown phase: authority settlement done after %.2fs (budget=%s, tasks=%d)',
                 asyncio.get_running_loop().time() - started,
-                'none' if budget is None else '%.0fs' % budget, len(tasks))
+                'none' if budget is None else f'{budget:.0f}s', len(tasks))
