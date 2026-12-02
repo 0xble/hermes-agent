@@ -7,6 +7,7 @@ Compression and reset may later advance the physical target, never FIFO identity
 """
 from dataclasses import asdict, replace
 from datetime import datetime
+from functools import partial
 import json
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -42,8 +43,7 @@ def legacy_row(row):
             'origin_json': None if row.origin is None else json.dumps(row.origin), 'profile_name': row.profile_name}
 
 
-def resolve_local_target(authority, actor, sid):
-    """Resolve physical history IDs without silently adopting canonical corruption."""
+def _read_local_target(authority, sid):
     store = authority_persistence(authority)
     row = store.sessions.get(sid)
     if row is None:
@@ -53,12 +53,52 @@ def resolve_local_target(authority, actor, sid):
     # A copied chat_id is not evidence that this row belongs to the owner's lineage.
     if bound and row.chat_id and marks.lineage_owner != row.chat_id:
         raise AuthorityRefusal('storage_unavailable')
+    return row, bound
+
+
+def resolve_local_target(authority, actor, sid):
+    """Resolve physical history IDs without silently adopting canonical corruption."""
+    row, bound = _read_local_target(authority, sid)
     if bound or str(row.chat_id or '').startswith('local-'):
         ref = SessionRef(authority.profile_id, row.chat_id)
         authority.authorize(actor, ref, 'session:read')
         from gateway.session_local_recovery import restore_local_session
         return restore_local_session(authority, ref.session_id) if bound else ref
     return adopt_legacy_session(authority, actor, row)
+
+
+async def resolve_local_target_async(authority, actor, sid):
+    """Read and commit on a worker. Publish and authorize on the owner loop."""
+    from gateway.session_authorities import require_serving
+    from gateway.session_local_recovery import restore_local_session_settled
+    from gateway.session_runtime_workers import tracked_write
+    from gateway.session_store_async import run_store_call
+
+    require_serving(authority)
+    if actor.profile_id != authority.profile_id:
+        raise AuthorityRefusal('profile_mismatch')
+    if 'session:read' not in actor.capabilities:
+        raise AuthorityRefusal('permission_denied')
+
+    async def publish(target):
+        # Attaching a viewer does not admit a turn and remains possible while draining.
+        require_serving(authority)
+        return await restore_local_session_settled(authority, target, admission_gate=False)
+
+    row, bound = await run_store_call(_read_local_target, authority, sid)
+    if bound:
+        ref = await publish(row.chat_id)
+    elif str(row.chat_id or '').startswith('local-'):
+        ref = SessionRef(authority.profile_id, row.chat_id)
+    else:
+        async def prepare():
+            receipt, policy, private, rule = await run_store_call(_prepare_legacy_session, authority, actor, row)
+            _bind_legacy_policy(authority, receipt, policy, private)
+            return partial(_commit_legacy_session, authority, receipt, rule)
+
+        ref = await tracked_write(authority, None, then=publish, prepare=prepare)
+    authority.authorize(actor, ref, 'session:read')
+    return ref
 
 
 def legacy_launch_params(row):
@@ -73,7 +113,7 @@ def legacy_launch_params(row):
     from agent.fallback_session_route import fallback_restored_row
     view = {'id': row.session_id, 'model': row.model, 'model_config': dict(row.model_config)}
     restored = fallback_restored_row(view)  # a fallback's model is not the session's route (#152333)
-    if restored is not view:
+    if restored is not None and restored is not view:
         row = replace(row, model=restored['model'], model_config=parse_model_config(restored['model_config']),
                       billing_provider=None, billing_base_url=None)
     params = {key: getattr(row, key) for key in ('cwd', 'model') if getattr(row, key)}
@@ -264,6 +304,13 @@ def adopts_client_history(authority, actor, row):
 
 
 def adopt_legacy_session(authority, actor, row):
+    from gateway.session_local_recovery import restore_local_session
+    receipt, policy, private, rule = _prepare_legacy_session(authority, actor, row)
+    _bind_legacy_policy(authority, receipt, policy, private)
+    return restore_local_session(authority, _commit_legacy_session(authority, receipt, rule))
+
+
+def _prepare_legacy_session(authority, actor, row):
     if actor.profile_id != authority.profile_id:
         raise AuthorityRefusal('profile_mismatch')
     if (getattr(authority, '_native_legacy_transports', {}).get(actor.transport_id) != actor
@@ -274,10 +321,7 @@ def adopt_legacy_session(authority, actor, row):
     validate_legacy_row(store.sessions.store_owner(), legacy_row(row), subject=actor.subject, rule=rule)
     authority._require_admission_open()
     from gateway.run import _load_gateway_config, _resolve_gateway_model
-    from gateway.session_local import commit_local_session
-    from gateway.session_policy import build_policy, bind_launch_key
-    from gateway.session_local_recovery import restore_local_session
-    from hermes_cli.active_sessions import active_session_liveness_guard, ActiveSessionRegistryError
+    from gateway.session_policy import build_policy
 
     request_id = 'legacy:' + row.session_id
     sid = row.session_id
@@ -341,15 +385,28 @@ def adopt_legacy_session(authority, actor, row):
                                detail='the profile names no model and the saved session has none')
     if policy.model != named:
         policy = replace(policy, model=named)
-    policy = bind_launch_key(authority, sid, policy, None, config_secrets=private)
     from gateway.session_local_recovery import local_source
     source = local_source(authority, sid, actor.subject)
     route = authority.runner.session_store._generate_session_key(source)
     now = datetime.fromtimestamp(row.started_at)
     entry = SessionEntry(route, sid, now, now, origin=source, platform=Platform.LOCAL)
     receipt = {'profile_id': authority.profile_id, 'principal_id': actor.subject, 'request_id': request_id,
-               'session_id': sid, 'route': route, 'entry': entry.to_dict(), 'policy': asdict(policy),
+               'session_id': sid, 'route': route, 'entry': entry.to_dict(),
                'legacy_session_id': sid, 'lineage': [sid]}
+    return receipt, policy, private, rule
+
+
+def _bind_legacy_policy(authority, receipt, policy, private):
+    from gateway.session_policy import bind_launch_key
+    authority._require_admission_open()
+    receipt['policy'] = asdict(bind_launch_key(authority, receipt['session_id'], policy, None, config_secrets=private))
+
+
+def _commit_legacy_session(authority, receipt, rule):
+    from gateway.session_local import commit_local_session
+    from hermes_cli.active_sessions import active_session_liveness_guard, ActiveSessionRegistryError
+    store, sid = authority_persistence(authority), receipt['session_id']
+    authority._require_admission_open()
     try:
         # Same lock order as old Bot Chat: mailbox (if any), liveness, SQLite.
         with active_session_liveness_guard(sid, registry_home=store.scope.profile_dir) as active:
@@ -358,4 +415,4 @@ def adopt_legacy_session(authority, actor, row):
             commit_local_session(store, epoch=authority.epoch, receipt=receipt, owner=rule)
     except ActiveSessionRegistryError as exc:
         raise AuthorityRefusal('runtime_coordination_required') from exc
-    return restore_local_session(authority, sid)
+    return sid
