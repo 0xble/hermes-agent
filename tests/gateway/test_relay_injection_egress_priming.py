@@ -149,6 +149,8 @@ def test_prime_routing_cache_never_raises_on_malformed_event():
 def _isolated_delegation_db(tmp_path, monkeypatch):
     import tools.async_delegation as ad
 
+    # Both the typed ledger and the legacy replay path must see this store.
+    monkeypatch.setattr(ad, "get_hermes_home", lambda: tmp_path)
     monkeypatch.setattr(ad, "_scope", lambda: profile_scope(home=tmp_path))
     return ad
 
