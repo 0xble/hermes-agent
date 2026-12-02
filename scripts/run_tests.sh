@@ -295,9 +295,9 @@ else
       echo "error: run-in-hermes-env did not produce a current environment for $REPO_ROOT" >&2
       exit 1
     fi
-    # Fail before re-exec; hermes_sync also enforces this shared admission check.
-    hermes_require_safe_setup "$REPO_ROOT" || exit 1
     _choose_tool_store || exit 1
+    # Check the selected destination, before re-exec. hermes_sync checks again.
+    hermes_require_safe_setup "$REPO_ROOT" || exit 1
     echo "▶ environment missing or stale for $REPO_ROOT — re-running under run-in-hermes-env" >&2
     export __HERMES_TESTS_REEXEC=1
     exec "$SCRIPT_DIR/run-in-hermes-env" "$BASH" "${BASH_SOURCE[0]}" "$@"

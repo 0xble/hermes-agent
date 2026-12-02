@@ -232,13 +232,22 @@ def test_store_that_cannot_be_checked_without_a_bootstrap_python_is_refused(tmp_
 
 
 @pytest.mark.platforms("posix")
-def test_explicit_runtime_dir_is_checked_without_a_bootstrap_python(tmp_path):
-    """pm takes HERMES_RUNTIME_DIR verbatim, so naming the account's store that way is recognised
-    without an interpreter, and the run provisions the faked home's store instead of refusing."""
+def test_explicit_runtime_dir_is_checked_before_no_interpreter_admission_refusal(tmp_path):
+    """The picker can redirect the explicit account store without Python. Setup still
+    needs the interpreter to verify the resulting runtime paths before writing."""
     account, home = tmp_path / "account", tmp_path / "fakehome"
     store = _store_at_other_pins(account / ".hermes" / "tools")
+    before = _snapshot(store)
     run, provisioned = _run_runner(tmp_path, account, home, _naming("HERMES_RUNTIME_DIR", store), bootstrap=False)
-    assert provisioned == (home / ".hermes" / "tools").resolve(), run.stdout + run.stderr
+    _assert_selected_but_not_provisioned(run, provisioned, home / ".hermes" / "tools",
+                                         "interpreter unavailable")
+    assert _snapshot(store) == before
+
+
+def _assert_selected_but_not_provisioned(run, provisioned, expected, reason):
+    assert f"provisioning {expected.resolve()} instead\n" in run.stdout, run.stdout + run.stderr
+    assert provisioned is None and run.returncode != 0, run.stdout + run.stderr
+    assert "refusing to run test-environment setup" in run.stderr and reason in run.stderr
 
 
 @pytest.mark.platforms("posix")
@@ -251,7 +260,11 @@ def test_runtime_dir_naming_the_account_store_through_a_missing_component_is_rec
     before = _snapshot(store)
     run, provisioned = _run_runner(tmp_path, account, home, {"HERMES_RUNTIME_DIR": str(store / "missing" / "..")},
                                    bootstrap=bootstrap)
-    assert provisioned == (home / ".hermes" / "tools").resolve(), run.stdout + run.stderr
+    if bootstrap:
+        assert provisioned == (home / ".hermes" / "tools").resolve(), run.stdout + run.stderr
+    else:
+        _assert_selected_but_not_provisioned(run, provisioned, home / ".hermes" / "tools",
+                                             "interpreter unavailable")
     assert _snapshot(store) == before
 
 
@@ -369,7 +382,12 @@ def test_resolved_store_preserves_its_final_newline(tmp_path, ends_in):
         (home / ".hermes" / "tools").symlink_to(physical)
     before = _snapshot(store)
     run, provisioned = _run_runner(tmp_path, account, home, {"HERMES_RUNTIME_DIR": str(store)})
-    assert provisioned == (home / ".hermes" / "tools").resolve(), run.stdout + run.stderr
+    if ends_in == "account":
+        assert provisioned == (home / ".hermes" / "tools").resolve(), run.stdout + run.stderr
+    else:
+        # The picker keeps the exact name; the guard fails closed when its
+        # line-oriented bridge cannot represent the selected path.
+        _assert_selected_but_not_provisioned(run, provisioned, physical, "setup paths contain record separators")
     assert _snapshot(store) == before
 
 
