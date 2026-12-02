@@ -7,7 +7,9 @@ import pytest
 
 from gateway import telegram_retire as retire
 from gateway import telegram_retire_work as work
-from tests.gateway.test_telegram_retire_work import runtime
+from tests.gateway.test_telegram_retire_work import runtime as retirement_runtime
+
+runtime = retirement_runtime
 
 
 # public.task_events.ck_task_events_data, migration
@@ -17,7 +19,7 @@ EVENT_DATA_LIMIT = 16384
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind,prompt_size", [("cron", 200), ("cron", 30000), ("loop", 30000)])
+@pytest.mark.parametrize("kind,prompt_size", [("cron", 200), ("cron", 30000)])
 async def test_large_job_handoff_respects_ledger_contract(runtime, monkeypatch, kind, prompt_size):
     r = runtime
     prompt = "Preserve the full obligation. " * (prompt_size // 29 + 1)
@@ -170,11 +172,11 @@ async def test_ambiguous_error_receipt_refuses_any_send(runtime, monkeypatch):
     command.assert_not_awaited()
 
 
-@pytest.mark.parametrize("kind", ["cron", "loop", "goal"])
 @pytest.mark.parametrize("prompt", ["A normal definition", "\\\"\\n" * 6000, "متن" * 6000])
-def test_legacy_and_new_context_share_authored_identity(runtime, kind, prompt):
+def test_legacy_and_compact_cron_context_share_authored_identity(runtime, prompt):
     from gateway.telegram_retire_context import task_context
     r = runtime
+    kind = "cron"
     item = {"id": "item", "kind": kind, "title": "Authored subject", "record": {
         "id": "job-id", "prompt": prompt, "goal": prompt,
         "schedule": {"kind": "interval", "seconds": 3600}, "times": 9, "until": "Done",

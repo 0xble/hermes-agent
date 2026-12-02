@@ -45,7 +45,7 @@ def strip_revision_progress(value):
 
 
 def stable_item(item):
-    if item["kind"] not in {"cron", "loop", "goal"}:
+    if item["kind"] != "cron":
         return item
     return {**item, "record": authored_definition(item["record"])}
 

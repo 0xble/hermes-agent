@@ -111,7 +111,7 @@ are verified and its result delivered. Finishing, inactivity, splitting or handi
 off never grants permission. `now` requires an explicit interruption request.
 Retirement waits until the active turn settles before discovering obligations.
 
-`gateway/telegram_retire_work.py` discovers goals, loops, active and paused cron
+`gateway/telegram_retire_work.py` discovers active and paused cron
 routes, background processes and watchers, durable delegations and pending
 results, and the task ledger's exact-session assignment inbox. Active task claim
 tokens cannot be moved by assignment, so they hold retirement until settlement.
@@ -125,31 +125,19 @@ A changed session binding holds retirement for an explicit cancel/retry instead
 of guessing which session owns a compacted turn's work. The existing live
 exact-title matcher can select unambiguous subject-owner candidates. A bare
 command or unresolved owner quietly reuses the source session's normal internal
-turn to decide merge versus delete and choose compatible owners, creating a
-subject-specific successor only when needed. This wake is pinned to the source
-session ID, routing key and retirement generation, including at strict-pin
-admission. A cancelled or superseded wake cannot re-arm
-retirement. Active claims are a quiet wait, not a failed retirement. No standing
-commitment is cancelled merely because its owner is unclear. Once an explicit retirement
-selects deletion (a reason, no merge target), the first preparation pass still lists
-active source goals/loops as open items without clearing them. The generation-fenced
-preparation decision acknowledges the offered control definitions: `owners` preserves
-them by handoff, while leaving them unowned clears them only at finalization. A changed
-definition needs another owner choice. A queued preparation alone never authorizes
-clearing. Preparation fingerprints include the authored definition digest, so an in-place
-change with the same title re-wakes the owner choice; execution counters do not.
-Independently confirmed topic absence also allows finalization without a
-preparation wake. Source goals/loops without a chosen owner or saved handoff are cleared only
-after every other inventory obligation settles. External inventories cannot share the session
-DB transaction; both source control rows are rechecked in that transaction before either is
-cleared through `GoalManager.clear()` or `LoopManager.clear()`. Receipts are keyed by kind and
-control mutation identity (a snapshot digest for legacy controls), preserving earlier clears
-under the same retirement generation. The durable control row is read
-back before inventory continues. A cancelled goal is terminal for inventory. Running
-session, rebound-key, and current-generation/phase fences run before absent-topic
-control clearing, so a declined finalization pass leaves controls unchanged. Running
-processes, delegation, cron, task claims and destination-topic controls are never
-cleared by this reconciliation. A merge hands off
+turn to decide merge versus delete and choose compatible owners without posting
+into the topic. The wake is pinned to the
+source session, routing key and retirement generation. A cancelled or superseded
+wake cannot re-arm retirement. Preparation fingerprints use authored definitions,
+not advancing execution counters. Active claims wait for settlement. No standing
+commitment is cancelled merely because its owner is unclear.
+
+Both delete and merge clear active and paused goals and loops in the source
+session after exact-topic absence is confirmed. They are not inventoried, routed
+through `owners`, or mirrored to legacy tasks. Pending retirements discard old
+control owner choices and handoff records without replaying them. Generation and
+routing fences protect the source clear, which uses the goal and loop managers
+in the state transition transaction. Destination controls are untouched. A merge hands off
 the source context summary (the tool's existing `message` field) even with no
 executable items. This context-only settlement is a verified FYI, not a fabricated
 task. Actual obligations retain their task-linked handoffs. The merge records
@@ -167,14 +155,11 @@ creator, title, kind and destination assignment are verified and its original
 brief survives as a context prefix or in task history. Acceptance reads the
 ledger's `assignments.accepted_at`, post-`todo` status, append-only notes or
 exact-destination-authored updates. Recovery never edits or recreates accepted
-tasks and never sends another handoff for them. Accepted goal/loop handoffs clear
-only the source control atomically with recovery proof. The destination owns its
-successor, which retirement neither overwrites nor arms, and later successor
-progress does not invalidate that proof. A failed retirement admits ordinary
+tasks and never sends another handoff for them. A failed retirement admits ordinary
 user messages and says to ask for a retry or cancellation.
 Keyed native-task lookup reuses the existing task without another add. Its ID,
-key, title and destination creator are read back. Cron/loop/goal task briefs and
-legacy-brief readback share an authored-definition projection: prompt or goal,
+key, title and destination creator are read back. Cron task briefs and
+legacy-brief readback share an authored-definition projection: prompt,
 cadence, limits, stop conditions, skills, model, delivery, routing and authored
 revisions remain exact. Execution output, claims, counters and timestamps are
 not part of that identity. Cron ownership discovery likewise ignores addresses
@@ -193,13 +178,6 @@ Legacy context receipts found only in an exact historical error are attached to
 the unique matching saved context destination before retry replaces that error.
 Recovery reads that exact receipt and validates its identity, target and delivery
 status. Missing or ambiguous saved destinations hold retirement without resending.
-
-An unaccepted goal/loop may replace a terminal successor control (`cleared`,
-`done`, `completed`, `stopped` or `cancelled`), but never an active, paused or unknown control.
-Inventory, preparation and the atomic transfer share this eligibility rule.
-Moving a loop redirects its persisted wake route to the successor topic in the
-same transaction as source clearance and recovery proof. Accepted destination
-controls remain independently owned and are not rewritten.
 
 Deletion requires the same generation's complete successful closing SendResult,
 including a message ID and the original thread. Partial, deferred, held,
