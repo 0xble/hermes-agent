@@ -246,7 +246,8 @@ def test_human_intervention_promotes_goal_loop_on_wire(monkeypatch, intervention
 
 @pytest.mark.parametrize(("mode", "endpoint"), [("chat_completions", "chat/completions"),
                                                 ("codex_responses", "responses")])
-def test_primary_turns_on_wire(mode, endpoint):
+@pytest.mark.parametrize("background_origin", ["cron", "goal_loop", "kanban"])
+def test_primary_turns_on_wire(mode, endpoint, background_origin):
     sent = []
 
     def handle(request):
@@ -266,7 +267,7 @@ def test_primary_turns_on_wire(mode, endpoint):
         create(**apply_turn_request_class(agent, kwargs))
         grown = [*MESSAGES, {"role": "assistant", "content": "ok"}, {"role": "user", "content": "Again"}]
         create(**apply_turn_request_class(agent, {**kwargs, ("input" if mode == "codex_responses" else "messages"): grown}))
-        agent._turn_provenance = "cron"
+        agent._turn_provenance = background_origin
         create(**apply_turn_request_class(agent, kwargs))
 
     assert [req.headers[HEADER] for req in sent] == ["interactive", "interactive", "interactive", "background"]
