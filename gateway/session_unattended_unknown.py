@@ -120,7 +120,7 @@ def automation_name(row) -> str | None:
         identity = None
     kind = identity[0] if isinstance(identity, list) and identity and isinstance(identity[0], str) else ''
     subject = identity[1] if kind and len(identity) > 1 and isinstance(identity[1], str) else ''
-    if kind == 'goal-wait':
+    if kind in {'goal-wait', 'goal-continuation'}:
         goal = _quoted(_after(text, 'Goal:') or _after(text, '[Continuing toward your standing goal] Goal:'))
         return f'the goal continuation for {goal}' if goal else 'a goal continuation'
     if kind == 'loop-tick':

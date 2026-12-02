@@ -14,6 +14,7 @@ from gateway.platforms.event import MessageEvent, MessageType
 from gateway.run import GatewayRunner
 from gateway.session import SessionSource
 from gateway.session_ingress_live_turn import _route
+from gateway.session_state import TurnState
 
 
 def _busy_telegram_turn():
@@ -21,7 +22,8 @@ def _busy_telegram_turn():
     event = MessageEvent(text="one more detail", message_type=MessageType.TEXT, source=source)
     key = "telegram:grace-chat"
     runner = object.__new__(GatewayRunner)
-    state = SimpleNamespace(turn=SimpleNamespace(started_ts=100.0, agent=object()))
+    opener = MessageEvent(text="original question", source=source)
+    state = SimpleNamespace(turn=TurnState(started_ts=100.0, agent=object(), event=opener))
     runner._draining = False
     runner._peek_session_state = lambda _key: state
     runner._effective_busy_input_mode = lambda _source: "interrupt"
