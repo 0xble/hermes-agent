@@ -123,9 +123,9 @@ def _server_module():
 _LEASE_TTL_SECONDS = 30.0
 
 
-def _legacy_runtime(db: Path, rpc: HostedRoomServerRPC, **kwargs) -> HostedRoomRuntime:
+def _legacy_runtime(store, rpc: HostedRoomServerRPC, **kwargs) -> HostedRoomRuntime:
     return HostedRoomRuntime(
-        db_path=db, rooms=[BINDING], rpc=rpc, turn_lock=RecordingTurnLocks(),
+        store=store, placement="profile", rooms=[BINDING], rpc=rpc, turn_lock=RecordingTurnLocks(),
         lease_ttl_seconds=_LEASE_TTL_SECONDS, poll_interval_seconds=0.01, **kwargs)
 
 

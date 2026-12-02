@@ -20,6 +20,7 @@ from gateway.run_turn_runner import TurnRunner
 from gateway.session import Platform, SessionSource
 from gateway.session_policy import LocalSessionPolicy
 from gateway.turn_context import TurnContext
+from persistence_assembly import profile_scope
 from tests.e2e.core.providers.test_fallback_providers import _expired_nous_auth, _portal
 from tests.fakes.fake_llm_provider import FakeLLMServer
 from tests.gateway.test_pre_agent_fallback_notice import _runner_with_real_runtime_resolution
@@ -29,6 +30,7 @@ def _runner():
     runner = _runner_with_real_runtime_resolution()
     runner.session_authorities = runner.session_authority = None
     runner._gateway_loop = None
+    runner._idle_compact_after_for_source.return_value = 0
     owner = object.__new__(GatewayRunner)
     for key in ("session-a", "session-b"):
         owner._session_state(key)
@@ -179,8 +181,9 @@ def test_local_explicit_reasoning_survives_live_attended_enablement(monkeypatch,
         monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
         monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
         runner = _runner()
-        runner.session_authority = SimpleNamespace(db=SimpleNamespace(db_path=str(home / "state.db")),
-                                                   sessions={})
+        runner.session_authority = SimpleNamespace(
+            persistence=SimpleNamespace(scope=profile_scope(home=home)), sessions={},
+        )
         runner._session_reasoning_overrides = {}
         runner.session_store.get_reasoning_override.return_value = None
         # Restore production reasoning resolution rather than inherit MagicMock decisions from

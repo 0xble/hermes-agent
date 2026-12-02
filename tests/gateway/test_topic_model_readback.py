@@ -215,8 +215,8 @@ async def test_readback_failure_preserves_successful_topic_operation(home, monke
     assert result["action"] == operation
     assert result["thread_id"] == "4242"
     assert result["session_id"] == entry.session_id
-    assert home.db.get_session_title(entry.session_id) == "Room"
-    assert home.db.get_telegram_topic_binding(chat_id=_source().chat_id, thread_id="4242")["session_id"] == entry.session_id
+    assert home.db.sessions.get_title(entry.session_id) == "Room"
+    assert home.db.routing.get_topic_binding(chat_id=_source().chat_id, thread_id="4242").session_id == entry.session_id
     assert result["warnings"] and "readback" in result["warnings"][-1].lower()
     assert all(result[key] is None for key in ("effective_model", "effective_provider", "effective_effort"))
 
