@@ -1045,8 +1045,9 @@ try {
             with self.subTest(slow=slow), patch.object(ci, 'python_tests', side_effect=fake):
                 with self.assertRaises(subprocess.CalledProcessError):
                     ci.python_shard({}, 4, owner, 10)
-            # A default-bound failure does not hide any mapped group or lose files.
-            self.assertIn(([slow], ci.FILE_TIMEOUTS[slow]), calls)
+            # A default-bound failure does not hide any mapped group or lose files. Slow files that
+            # share a timeout and a bucket run as one call, so check membership, not a singleton.
+            self.assertTrue(any(slow in roots and t == ci.FILE_TIMEOUTS[slow] for roots, t in calls), calls)
             self.assertEqual(sorted(f for roots, _ in calls for f in roots), sorted(buckets[owner - 1]))
             for roots, timeout in calls:
                 self.assertEqual({ci.FILE_TIMEOUTS.get(f) for f in roots}, {timeout})
