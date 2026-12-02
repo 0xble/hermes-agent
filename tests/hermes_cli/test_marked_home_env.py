@@ -109,8 +109,10 @@ def _secrets(home: Path, secrets: dict) -> None:
 def _onepassword(home: Path) -> Path:
     """Enable the 1Password source with ``binary_path`` naming a probe; returns its ran file."""
     program, ran = _probe(home, "op-probe")
+    # The probe models an exact `op read`, not the dotenv and child protocol of
+    # `op run`. A field name with a dollar sign requires the exact read path.
     _secrets(home, {"onepassword": {"enabled": True, "binary_path": str(program), "cache_ttl_seconds": 0,
-                                     "env": {"MHE_OP_KEY": "op://vault/item/field"}}})
+                                     "env": {"MHE_OP_KEY": "op://vault/item/field$literal"}}})
     return ran
 
 
