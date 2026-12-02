@@ -201,6 +201,10 @@ _MOVED_WHILE_TYPING = ("The browser moved to another tab or is reconnecting sinc
 _TYPE_PER_KEY_DELAY_S = 0.06
 
 
+class _CamofoxTabGone(RuntimeError):
+    """The native backend detached a stale tab; never replay the script."""
+
+
 @dataclass(frozen=True)
 class _NativeCamofoxPage:
     endpoint: str
@@ -229,7 +233,8 @@ class _NativeCamofoxPage:
             response = cf._post(f"/tabs/{self.tab_id}/evaluate", body={
                 "expression": expression, "userId": self.user_id, "secret": secret}, allow_redirects=False)
         except requests.HTTPError as exc:
-            cf._clear_stale_tab(tab, exc, endpoint="evaluate")
+            if cf._clear_stale_tab(tab, exc, endpoint="evaluate"):
+                raise _CamofoxTabGone from None
             raise RuntimeError("Camofox vault evaluation failed") from None
         if not isinstance(response, dict) or "result" not in response or response.get("error"):
             raise RuntimeError("Camofox vault evaluation failed")
@@ -272,6 +277,10 @@ def _page_eval(backend: Any, task_id: str, expression: str, *, secret: bool) -> 
                       + _PAGE_FILL_FAILED_JS + "; } })()")
     try:
         result = backend.evaluate(task_id, expression, secret=secret)
+    except _CamofoxTabGone:
+        from tools.browser_camofox import _STALE_TAB_ERROR
+
+        return {"success": False, "error_type": "eval_failed", "error": _STALE_TAB_ERROR}
     except Exception as exc:  # health: allow BLE001 -- plugin failure becomes a typed refusal
         detail = "" if secret else f": {str(exc)[:200]}"
         return {"success": False, "error_type": "eval_failed",
@@ -1114,8 +1123,9 @@ def _authorized_fill(backend: Any, handle: str, raw_meta: Any, saved: tuple[str,
     """Bind the item to the page origin (before the user is asked to confirm a card, before the backend's
     fill_context is entered and before any value is resolved; the authoritative re-check runs inside the
     fill script), then fill."""
+    browser_key = _browser_key(effective_task_id) if meta.kind == "protected_field" else effective_task_id
     if meta.kind == "protected_field" and (
-            refusal := _private_protected_field_refusal(effective_task_id, _browser_key(effective_task_id))):
+            refusal := _private_protected_field_refusal(effective_task_id, browser_key)):
         return refusal
     if meta.kind != "login" and not meta.origin and not meta.allowed_origins:
         if meta.kind != "payment" or not backend.binds_cards_to_page:
@@ -1131,7 +1141,7 @@ def _authorized_fill(backend: Any, handle: str, raw_meta: Any, saved: tuple[str,
             return json.dumps({"success": False, "error": "Could not determine the current page origin. "
                                                           "Navigate to the checkout page first."})
         meta = replace(meta, origin=current.origin, allowed_origins=(current.origin,))
-    page = _bound_page_origin(effective_task_id, meta, meta.kind)
+    page = _bound_page_origin(browser_key, meta, meta.kind)
     if isinstance(page, dict):
         return json.dumps(page)
     alias_only = _alias_only(meta, saved, page.origin)
@@ -1146,14 +1156,14 @@ def _authorized_fill(backend: Any, handle: str, raw_meta: Any, saved: tuple[str,
     if meta.kind == "payment":
         return _fill_payment(backend, handle, meta, page, effective_task_id)
 
-    with backend.fill_context(), _pinned_page_session(effective_task_id, page) as unpinned:
+    with backend.fill_context(), _pinned_page_session(browser_key, page) as unpinned:
         refusal = unpinned or snapshot_refusal(backend, handle, meta, page.origin)
         if refusal is not None:
             return json.dumps(refusal)
         nonce = secrets.token_hex(8)  # binds this fill to THIS inspection's stamps
-        with _stamps_removed(effective_task_id, nonce):
+        with _stamps_removed(browser_key, nonce):
             return _fill_bound_page(backend, handle, meta, page.origin, effective_task_id, nonce, with_identifier,
-                                    remember=remember, alias_meta=raw_meta if alias_only else None)
+                                    remember=remember, alias_meta=raw_meta if alias_only else None, browser_key=browser_key)
 
 
 def _identifier_fill(classified: list, raw_controls: list[dict[str, Any]],
@@ -1525,7 +1535,7 @@ def _read_back(task_id: str, fills: list[dict[str, Any]], nonce: str, page_origi
 
 def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, effective_task_id: str,  # health: allow CC -- carried verbatim from the v0.23.5 merge (upstream code or retained fork code); refactor is follow-up, not part of the sync
                      nonce: str, with_identifier: bool = False, *, remember: bool = False,
-                     alias_meta: Any = None) -> str:
+                     alias_meta: Any = None, browser_key: str) -> str:
     """Inspect the page (stamping under ``nonce``), resolve the item's secret and write it; runs inside
     the backend's fill_context after the origin guard passed. ``with_identifier`` also writes the
     login's (non-secret) identifier. ``alias_meta`` (the raw item of an alias-only login) has the
@@ -1547,11 +1557,14 @@ def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, eff
     from agent.vault_store import ADDRESS_FIELDS
 
     # ── Inspect + classify page controls ────────────────────────────────────
-    inspect = _eval_js(effective_task_id, build_inspection_js(nonce))
+    inspect = _eval_js(browser_key, build_inspection_js(nonce))
     if not inspect.get("success"):
         return json.dumps(
             {"success": False, "error": f"Could not inspect page inputs: {inspect.get('error', 'eval failed')}"}
         )
+    if meta.kind == "protected_field" and (
+            refusal := _private_protected_field_refusal(effective_task_id, browser_key)):
+        return refusal
     raw_controls = _parse_json_result(inspect.get("result"))
     if isinstance(raw_controls, str):
         raw_controls = _parse_json_result(raw_controls)
@@ -1626,7 +1639,7 @@ def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, eff
     # browser_cdp Runtime.evaluate reads) that echoes them is scrubbed.
     # Address values are not secrets.
     if meta.kind == "protected_field":
-        _register_protected_field(secret, _browser_key(effective_task_id), page_origin)
+        _register_protected_field(secret, browser_key, page_origin)
     elif meta.kind == "login":
         register_vault_redaction_value(secret.get("password", ""))
 
@@ -1635,12 +1648,12 @@ def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, eff
     if refusal := _browser_account_refusal(backend, effective_task_id):
         return refusal
     if meta.kind == "protected_field" and (
-            refusal := _private_protected_field_refusal(effective_task_id, _browser_key(effective_task_id))):
+            refusal := _private_protected_field_refusal(effective_task_id, browser_key)):
         return refusal
     if alias_meta is not None and (refusal := _alias_fill_revalidation_refusal(alias_meta, page_origin)):
         return refusal
     if meta.kind == "protected_field":
-        return _write_protected_field(backend, meta, fills, page_origin, effective_task_id, nonce, secret)
+        return _write_protected_field(backend, meta, fills, page_origin, browser_key, nonce, secret)
 
     remember_box = meta.kind == "login" and remember and _remember_login(effective_task_id)
     # Trusted typing (CDP ``Input.insertText``) types the identifier when the task's CDP supervisor
@@ -1710,7 +1723,7 @@ def _register_protected_field(secret: dict[str, str], protected_tab: str, page_o
 
 
 def _write_protected_field(backend: Any, meta: Any, fills: list[dict[str, Any]], page_origin: str,
-                           effective_task_id: str, nonce: str, secret: dict[str, str]) -> str:
+                           browser_key: str, nonce: str, secret: dict[str, str]) -> str:
     """Write a birth date with the shared fill script, which reads every part back itself (a month
     <select> is matched by its visible month, which a value read-back cannot judge). A partial date is
     a wrong date and reports failure."""
@@ -1718,8 +1731,7 @@ def _write_protected_field(backend: Any, meta: Any, fills: list[dict[str, Any]],
     from agent.vault_login_classifier import build_fill_js
     from agent.vault_store import scrub_secret_from_text
 
-    protected_tab = _browser_key(effective_task_id)
-    result = _eval_js_secret(effective_task_id, build_fill_js(fills, expected_origin=page_origin, nonce=nonce))
+    result = _eval_js_secret(browser_key, build_fill_js(fills, expected_origin=page_origin, nonce=nonce))
     if not result.get("success"):
         out = {"success": False, "error": scrub_secret_from_text(str(result.get("error") or "fill failed"), secret)}
         if result.get("error_type"):
@@ -1751,7 +1763,7 @@ def _write_protected_field(backend: Any, meta: Any, fills: list[dict[str, Any]],
             selected_value = selected_value.strip()
             if selected_value.isdigit():
                 for component in (selected_value, str(int(selected_value))):
-                    register_vault_date_component(option["token"], component, tab=protected_tab, origin=page_origin)
+                    register_vault_date_component(option["token"], component, tab=browser_key, origin=page_origin)
             else:
                 register_vault_redaction_value(selected_value)
     from tools.browser_vault_results import fill_result_reply
