@@ -8,10 +8,12 @@ import sqlite3
 
 import pytest
 
+from hermes_cli import maintenance_window
 from persistence.sqlite._holder import StoreHolder
 from persistence.sqlite.authority._admission_media import _held_media_paths as _held_media_paths_under
 from persistence.sqlite.authority._admission_owner import compact_api_payloads
 from persistence.sqlite.conversation._store.local import POLICY_PREFIX
+from persistence.sqlite.conversation._store.retirement import _RETIRE_ROUTES_SQL
 from persistence.sqlite.conversation._store.sessions import (
     create_session, get_session, update_session_tool_names, update_system_prompt,
 )
@@ -228,11 +230,11 @@ def test_prompt_replacement_collects_only_its_previous_reference(tmp_path, monke
         assert db._conn.execute("SELECT hash FROM system_prompts WHERE hash=?", (unrelated_hash,)).fetchone()
 
 
-def test_route_retirement_looks_routes_up_by_target_and_matches_the_unindexed_result(tmp_path):
+def test_route_retirement_looks_routes_up_by_target_and_matches_the_unindexed_result(
+    backend, scope_a, scope_b, tmp_path, monkeypatch,
+):
     """Each prune batch's route retirement uses idx_gateway_routing_entry_session instead of
     parsing every routing entry, and deletes exactly the rows the unindexed delete would."""
-    from hermes_state_mutation_retirement import _RETIRE_ROUTES_SQL
-
     def seed(conn):
         rows = [("", f"route-{i}", json.dumps({"session_id": f"s{i % 7}"}), 1.0) for i in range(60)]
         rows += [("", "malformed", "{not json", 1.0), ("", "no-target", json.dumps({"other": 1}), 1.0),
@@ -240,26 +242,27 @@ def test_route_retirement_looks_routes_up_by_target_and_matches_the_unindexed_re
         conn.executemany("INSERT INTO gateway_routing(scope, session_key, entry_json, updated_at) VALUES(?,?,?,?)", rows)
 
     targets = json.dumps(["s1", "s3"])
-    indexed = SessionDB(tmp_path / "indexed.db")
-    reference = SessionDB(tmp_path / "reference.db")
-    try:
-        assert not indexed._read_one(  # never built at open: a cold large store would stall the boot
-            "SELECT 1 FROM sqlite_master WHERE name = 'idx_gateway_routing_entry_session'")
-        assert indexed.prune_sessions(older_than_days=1) == 0  # a daytime (unwindowed) prune does not
-        assert not indexed._read_one("SELECT 1 FROM sqlite_master WHERE name = 'idx_gateway_routing_entry_session'")
-        assert indexed.prune_sessions(older_than_days=1, within_deletion_window=True) == 0  # a window pass builds it
-        plan = [row[3] for row in indexed._conn.execute("EXPLAIN QUERY PLAN " + _RETIRE_ROUTES_SQL, (targets,))]
-        assert any("USING INDEX idx_gateway_routing_entry_session" in step for step in plan), plan
-        for db in (indexed, reference):
-            seed(db._conn)
-        indexed._conn.execute(_RETIRE_ROUTES_SQL, (targets,))
-        reference._conn.execute(
-            _RETIRE_ROUTES_SQL.replace("FROM gateway_routing", "FROM gateway_routing NOT INDEXED"), (targets,))
-        left = [sorted(r[0] for r in db._conn.execute("SELECT session_key FROM gateway_routing"))
-                for db in (indexed, reference)]
-        assert left[0] == left[1]
-        assert {"malformed", "no-target", "array"} <= set(left[0])
-        assert len(left[0]) == 63 - len([i for i in range(60) if i % 7 in (1, 3)])
-    finally:
-        indexed.close()
-        reference.close()
+    indexed_store = backend.open(scope_a)
+    indexed, reference = indexed_store.holder(), backend.open(scope_b).holder()
+    index_lookup = "SELECT 1 FROM sqlite_master WHERE name = 'idx_gateway_routing_entry_session'"
+    media_root = str(tmp_path / "media")
+    assert not indexed._read_one(index_lookup)  # no cold-start index build
+    monkeypatch.setattr(maintenance_window, "deletion_window_open", lambda: False)
+    assert indexed_store.maintenance.prune_sessions(older_than_days=1, media_root=media_root).count == 0
+    assert not indexed._read_one(index_lookup)  # no index build in an unwindowed pass
+    monkeypatch.setattr(maintenance_window, "deletion_window_open", lambda: True)
+    assert indexed_store.maintenance.prune_sessions(
+        older_than_days=1, media_root=media_root, within_deletion_window=True,
+    ).count == 0
+    plan = [row[3] for row in indexed._conn.execute("EXPLAIN QUERY PLAN " + _RETIRE_ROUTES_SQL, (targets,))]
+    assert any("USING INDEX idx_gateway_routing_entry_session" in step for step in plan), plan
+    for db in (indexed, reference):
+        seed(db._conn)
+    indexed._conn.execute(_RETIRE_ROUTES_SQL, (targets,))
+    reference._conn.execute(
+        _RETIRE_ROUTES_SQL.replace("FROM gateway_routing", "FROM gateway_routing NOT INDEXED"), (targets,))
+    left = [sorted(r[0] for r in db._conn.execute("SELECT session_key FROM gateway_routing"))
+            for db in (indexed, reference)]
+    assert left[0] == left[1]
+    assert {"malformed", "no-target", "array"} <= set(left[0])
+    assert len(left[0]) == 63 - len([i for i in range(60) if i % 7 in (1, 3)])

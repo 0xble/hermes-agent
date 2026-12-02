@@ -1583,12 +1583,6 @@ def test_skipped_turn_stays_gated_after_instrumented_turn_ends(direct_runtime):
     coordinator.release_conversation(lease)
 
 
-
-
-
-
-
-
 @pytest.mark.parametrize(
     "terminal",
     ["return", "exception", "cancelled", "timeout"],
