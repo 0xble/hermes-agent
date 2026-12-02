@@ -8,11 +8,8 @@ import { createRequire } from 'node:module'
 
 const require = createRequire(import.meta.url)
 
-// Exact request bytes (per interpreter) the authoritative validator accepted in
-// this process. A build and its smoke verifier admit one request many times;
-// each spawn starts a Python interpreter, so re-validating identical bytes
-// multiplies cost without adding a check. Rejections are never cached.
-const admittedChannelRequests = new Set()
+/** @type {Set<string> | null} */
+let admittedChannelRequests = null
 
 const channelValidator = [
   'import sys',
@@ -37,10 +34,9 @@ function channelAdmissionKey(env) {
   return JSON.stringify([env.HERMES_PYTHON || 'python', env._HERMES_CHANNEL_REQUEST_JSON])
 }
 
-/** Validate exact request bytes together in one interpreter, then run a
- * synchronous callback. Every caller still performs its packaging guards,
- * JSON decoding and version checks; the accepted bytes join the process's
- * admitted requests like any single validation.
+/** Validate exact request bytes together in one interpreter, then reuse them
+ * only within the synchronous callback. Packaging guards, JSON decoding and
+ * version checks still run for every caller.
  * @template T
  * @param {NodeJS.ProcessEnv[]} environments
  * @param {() => T} action
@@ -57,12 +53,16 @@ export function withChannelBuildRequestBatch(environments, action) {
     return value._HERMES_CHANNEL_REQUEST_JSON
   })
   validateChannelRequests(raws, env)
-  // One interpreter validated every request: admit them all, so no build in the batch spawns its own.
-  for (const value of environments) admittedChannelRequests.add(channelAdmissionKey(value))
-  for (const value of environments) channelBuildRequest(value)
-  const result = action()
-  if (result && typeof Object(result).then === 'function') throw new Error('Channel request batch callback must be synchronous')
-  return result
+  const previous = admittedChannelRequests
+  admittedChannelRequests = new Set(environments.map(channelAdmissionKey))
+  try {
+    for (const value of environments) channelBuildRequest(value)
+    const result = action()
+    if (result && typeof Object(result).then === 'function') throw new Error('Channel request batch callback must be synchronous')
+    return result
+  } finally {
+    admittedChannelRequests = previous
+  }
 }
 
 /** Build-only structured bridge; never read by the installed runtime.
@@ -81,11 +81,10 @@ export function channelBuildRequest(env = process.env) {
   ].join('; ')
   const python = env.HERMES_PYTHON || 'python'
   const admitted = channelAdmissionKey(env)
-  if (!admittedChannelRequests.has(admitted)) {
+  if (!admittedChannelRequests?.has(admitted)) {
     execFileSync(python, ['-I', '-S', '-c', validator, path.resolve(import.meta.dirname, '..')], {
       env, input: env._HERMES_CHANNEL_REQUEST_JSON, encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'], timeout: 30_000
     })
-    admittedChannelRequests.add(admitted)
   }
   if (env.HERMES_PAYLOAD_VERSION && env.HERMES_PAYLOAD_VERSION !== value.version) throw new Error('Channel package version conflicts with prepared request')
   Object.freeze(value.identity)
