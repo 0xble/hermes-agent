@@ -1069,3 +1069,73 @@ def test_files_start_slowest_cached_first_and_keep_order_without_a_cache() -> No
     # Uncached a gets the 2.0s default estimate, between d and b.
     assert rtp._longest_first(files, cache, root) == [c, d, a, b]
     assert rtp._longest_first(files, {}, root) == files
+
+
+def test_outcome_file_names_failed_ids_and_leaves_timeouts_unattributed(tmp_path: Path) -> None:
+    """Nightly qualification reads node IDs only for ordinary test failures, never for a killed file."""
+    repo_root = _probe_root(tmp_path)
+    runner = repo_root / "scripts" / "run_tests_parallel.py"
+    probe_dir = tmp_path / "probe"
+    probe_dir.mkdir()
+    leak = tmp_path / "child-saw.txt"
+    (probe_dir / "test_probe_mixed.py").write_text(textwrap.dedent(f"""
+        import os
+        import pytest
+
+        def test_passes():
+            with open({str(leak)!r}, "w") as handle:
+                handle.write(repr(os.environ.get("HERMES_CI_OUTCOME_FILE")))
+
+        def test_fails():
+            assert False, "boom - with a dash"
+
+        @pytest.mark.parametrize("value", ["a b", "c"])
+        def test_param_fails(value):
+            assert value == "never"
+    """), encoding="utf-8")
+    (probe_dir / "test_probe_hang.py").write_text(
+        "import time\n\ndef test_hangs():\n    time.sleep(60)\n", encoding="utf-8")
+    outcome = tmp_path / "outcomes" / "runner.jsonl"
+    env = os.environ.copy()
+    env["HERMES_CI_OUTCOME_FILE"] = str(outcome)
+
+    proc = subprocess.run(
+        [sys.executable, str(runner), "--paths", str(probe_dir), "-j", "2",
+         "--file-timeout", "5", "--file-retries", "0"],
+        cwd=probe_dir, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        text=True, timeout=120, check=False,
+    )
+
+    assert proc.returncode == 1, proc.stdout
+    records = [json.loads(line) for line in outcome.read_text(encoding="utf-8").splitlines()]
+    assert len(records) == 1, records
+    record = records[0]
+    assert record["rc"] == 1 and record["no_tests"] is False, record
+    assert sorted(test.split("::", 1)[1] for test in record["failed_ids"]) == [
+        "test_fails", "test_param_fails[a b]", "test_param_fails[c]"], record
+    assert all(test.split("::", 1)[0].endswith("test_probe_mixed.py") for test in record["failed_ids"]), record
+    assert len(record["unattributed"]) == 1 and record["unattributed"][0].endswith("test_probe_hang.py"), record
+    assert leak.read_text(encoding="utf-8") == "None", "the outcome file leaked into test children"
+
+
+def test_outcome_record_attributes_only_clean_failures(tmp_path: Path) -> None:
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "rtp_outcome", Path(__file__).resolve().parents[2] / "scripts" / "run_tests_parallel.py")
+    rtp = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(rtp)
+    root = tmp_path
+    clean = (root / "tests/a.py", "FAILED tests\\a.py::test_x - AssertionError\n", {"failed": 1})
+    short = (root / "tests/b.py", "FAILED tests/b.py::test_y\n", {"failed": 2})
+    errors = (root / "tests/c.py", "FAILED tests/c.py::test_z\n", {"failed": 1, "errors": 1})
+    crashed = (root / "tests/d.py", "runner crashed: boom", {})
+    rcs = {clean[0]: 1, short[0]: 1, errors[0]: 1}
+
+    record = rtp._outcome_record([clean, short, errors, crashed], rcs, root, rc=1, no_tests=False, skips_failed=True)
+
+    assert record["failed_ids"] == ["tests/a.py::test_x"]
+    assert record["unattributed"] == ["--fail-on-skip", "tests/b.py", "tests/c.py", "tests/d.py"]
+    killed = (root / "tests/e.py", "FAILED tests/e.py::test_w\n", {"failed": 1})
+    assert rtp._outcome_record([killed], {killed[0]: 124}, root, rc=1, no_tests=False,
+                               skips_failed=False)["unattributed"] == ["tests/e.py"]
