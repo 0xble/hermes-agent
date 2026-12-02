@@ -119,6 +119,20 @@ def test_owner_stall_requires_proof_of_no_admission(board, monkeypatch, admitted
         assert 'owner silent' in str(exc)
         code = 1
     # The lost RPC reply doesn't tell the client whether the owner committed the admission.
+    if admitted:
+        from tests.fakes.runtime_owner import begin_runtime_epoch
+
+        # An unresolved receipt still protects against duplicate execution.
+        # Once the owner settles it, this is a charged failure, not a free startup retry.
+        board.tick()
+        assert board.run(params['run_id'])['outcome'] is None
+        task = board.state(params['task_id'])
+        assert (task['status'], task['consecutive_failures']) == ('running', kbd.DEFAULT_FAILURE_LIMIT - 1)
+        unknown, = board.store.admissions.list(session_id='sess-1')
+        assert unknown.status == 'unknown'
+        epoch = begin_runtime_epoch(board.store, instance_id='settled-after-lost-reply')
+        board.store.admissions.resolve_unknown(epoch=epoch, admission_id=unknown.admission_id,
+                                               generation=unknown.generation, require_unknown=True)
     _book_exit(board, params, code, infrastructure=not admitted)
 
 
