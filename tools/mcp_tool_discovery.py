@@ -428,8 +428,8 @@ def _register_lazy_from_cache(
     for name, entry in entries.items():
         try:
             names = _registration._register_from_cache_sync(name, new_servers[name], entry)
-        except Exception as exc:
-            logger.warning("Failed lazy MCP registration for '%s': %s", name, exc)
+        except Exception:
+            logger.exception("Failed lazy MCP registration for '%s'; falling back to discovery", name)
             continue
         _note_connect_success(name)
         eager_servers.pop(name)
