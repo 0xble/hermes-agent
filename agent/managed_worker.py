@@ -372,11 +372,21 @@ def discover_profile_mcp(policy):
 
     from agent.memory_provider import spawn_context_thread
     from hermes_cli.mcp_startup import _resolve_discovery_timeout
+    from tools.mcp.discovery import discover_worker_mcp_cold, prepare_worker_mcp_discovery, worker_mcp_pending
+
+    try:
+        with suppress_interactive_oauth():
+            cold_servers = prepare_worker_mcp_discovery(policy.toolsets)
+    except Exception:
+        logger.exception('Kanban MCP schema registration failed')
+        return
+    if not cold_servers:
+        return
 
     def discover():
         try:
             with suppress_interactive_oauth():
-                discover_mcp_tools(allowed_mcp_names=policy.toolsets, isolated_worker=True)
+                discover_worker_mcp_cold(cold_servers)
         except TimeoutError:
             # The pass logs stranded servers and clears their connecting markers. A slow
             # optional tool must not tear down the managed worker or discard the active card.
@@ -387,15 +397,8 @@ def discover_profile_mcp(policy):
     thread = spawn_context_thread(discover, name='kanban-mcp-discovery')
     thread.start()
     thread.join(timeout=_resolve_discovery_timeout(None))
-    if thread.is_alive():
-        # No config/credential lookup at the deadline. The frozen selection also includes
-        # built-in toolsets, so report only MCP servers the discovery pass already identified.
-        from tools.mcp import client as core
-        from tools.mcp.scope import _key_name
-        with core._lock:
-            pending = sorted({_key_name(key) for key in core._server_connecting})
-        logger.warning('Kanban worker continuing with partial MCP discovery (pending: %s)',
-                       ', '.join(pending) or 'not yet enumerated')
+    if thread.is_alive() and (pending := worker_mcp_pending(cold_servers)):
+        logger.warning('Kanban worker continuing with partial MCP discovery (pending: %s)', ', '.join(pending))
 
 
 def retire_agent(agent):
