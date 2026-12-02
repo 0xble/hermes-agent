@@ -10,12 +10,14 @@ import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
+from typing import cast
 
 import pytest
 from _pytest.mark.expression import Expression
 
 import tests.e2e.core.windows_update.test_crash_cells as crash
 from hermes_cli import update_lock
+from tests.e2e.core.windows_update._machine import Machine
 
 _REPO = Path(__file__).resolve().parents[2]
 _SUITE = "tests/e2e/core/windows_update"
@@ -157,6 +159,23 @@ class _Journey:
         return self._cells[cell]
 
 
+def _orphan_cell(rc=0, receipt=None):
+    target = "a" * 40
+    tree = {"head": target, "dirty": "", "diff_rc": 0, "diff_err": "", "target_file": True}
+    ok = subprocess.CompletedProcess([], 0, stdout="", stderr="")
+    return {"orphan_finished": True, "orphan_reported_done": True, "orphan_rc": rc, "orphan_receipt": receipt,
+            "target": target, "tree_after_orphan": tree, "tree_final": tree, "holders": ["delegate"],
+            "turn": type("Turn", (), {"ok": True, "run": ok})(), "follow_up": ok, "marker_final": False,
+            "dead_while_running": None, "marker_after_orphan": None}
+
+
+def _orphan_journey(tmp_path: Path, cell: dict) -> crash.Journey:
+    # The assertion only reads logs and evidence. A native machine would run the installer.
+    journey = crash.Journey(cast(Machine, _Machine(tmp_path)))
+    journey.results["orphaned_update"] = cell
+    return journey
+
+
 @pytest.mark.parametrize("rc,receipt,completed", [
     (0, None, True),  # exited 0 after logging completion
     (crash.PY_FINAL_FLUSH_FAILED, "success", True),  # only the flush into the dead script failed
@@ -165,14 +184,7 @@ class _Journey:
 ])
 def test_orphan_cell_accepts_exit_120_only_with_a_success_receipt(tmp_path, monkeypatch, rc, receipt, completed):
     monkeypatch.delenv("HERMES_E2E_STRICT_ACCEPTANCE", raising=False)
-    target = "a" * 40
-    tree = {"head": target, "dirty": "", "diff_rc": 0, "diff_err": "", "target_file": True}
-    ok = subprocess.CompletedProcess([], 0, stdout="", stderr="")
-    cell = {"orphan_finished": True, "orphan_reported_done": True, "orphan_rc": rc, "orphan_receipt": receipt,
-            "target": target, "tree_after_orphan": tree, "tree_final": tree, "holders": ["delegate"],
-            "turn": type("Turn", (), {"ok": True, "run": ok})(), "follow_up": ok, "marker_final": False,
-            "dead_while_running": None, "marker_after_orphan": None}
-    journey = _Journey(_Machine(tmp_path), {"orphaned_update": cell})
+    journey = _orphan_journey(tmp_path, _orphan_cell(rc, receipt))
     if completed:
         crash.test_desktop_handoff_script_killed_alone_keeps_the_marker_live_until_its_update_ends(journey)
     else:
@@ -191,45 +203,16 @@ def test_orphan_receipt_is_the_newest_one_written_after_the_baseline(tmp_path):
     assert crash._new_receipt_outcome(machine, before) == "failed"
 
 
-# Review CI1: a run-time xfail outlives its fix unless something checks the tree. PR CI never runs
-# the orphan cell (Windows, opt-in) nor strict acceptance, so this file is the expiry.
-def test_orphan_marker_wrapper_expires_once_its_fix_is_in_the_tree():
-    missing = crash.orphan_marker_fix_missing()
-    assert missing, ("the orphan-marker fix (#132354 + #132365) is in the tree: delete ORPHAN_MARKER_GAP, "
-                     "ORPHAN_MARKER_FIX, _orphan_gap_excuse and these guards, and assert the marker plainly")
-    # The halves already on this branch must still carry their footprint: a renamed judge would
-    # otherwise read as "not landed" forever and keep the excuse alive.
-    landed = {rel for rel, _ in crash.ORPHAN_MARKER_FIX} - {m.split(":")[0] for m in missing}
-    assert "hermes_cli/update_lock.py" in landed, f"the Python delegate judge lost its footprint: {missing}"
-
-
-def test_orphan_marker_fix_footprint_is_read_from_the_tree(tmp_path):
-    for rel, footprint in crash.ORPHAN_MARKER_FIX:
-        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
-        (tmp_path / rel).write_text(f"x\n{footprint}\n", encoding="utf-8")
-    assert crash.orphan_marker_fix_missing(tmp_path) == []
-    (tmp_path / "scripts/desktop-update/windows.ps1").unlink()
-    assert crash.orphan_marker_fix_missing(tmp_path) == [
-        "scripts/desktop-update/windows.ps1: " + crash.ORPHAN_MARKER_FIX[2][1]]
-
-
-_GAP_FAILURE = "orphaned_update: .hermes-update-in-progress read DEAD 3s after the script died"
-
-
-@pytest.mark.parametrize("fix_in_tree", [False, True])
-def test_orphan_gap_is_excused_only_while_its_fix_is_absent(monkeypatch, fix_in_tree):
+@pytest.mark.parametrize("changes,message", [
+    ({"dead_while_running": (3, "owner exited"), "marker_at_kill": "owner"}, "read DEAD 3s"),
+    ({"marker_after_orphan": True, "marker_after_orphan_text": "stale owner"}, "survived the orphaned update"),
+])
+def test_orphan_cell_rejects_marker_gaps_without_strict_mode(tmp_path, monkeypatch, changes, message):
     monkeypatch.delenv("HERMES_E2E_STRICT_ACCEPTANCE", raising=False)
-    monkeypatch.setattr(crash, "orphan_marker_fix_missing", lambda: [] if fix_in_tree else ["a half"])
-    expected = AssertionError if fix_in_tree else pytest.xfail.Exception
-    with pytest.raises(expected, match="read DEAD"):
-        with crash._orphan_gap_excuse():
-            raise AssertionError(_GAP_FAILURE)
-
-
-def test_orphan_marker_guard_fires_once_the_fix_lands(monkeypatch):
-    monkeypatch.setattr(crash, "orphan_marker_fix_missing", list)
-    with pytest.raises(AssertionError, match="delete ORPHAN_MARKER_GAP"):
-        test_orphan_marker_wrapper_expires_once_its_fix_is_in_the_tree()
+    cell = {**_orphan_cell(), **changes}
+    journey = _orphan_journey(tmp_path, cell)
+    with pytest.raises(AssertionError, match=message):
+        crash.test_desktop_handoff_script_killed_alone_keeps_the_marker_live_until_its_update_ends(journey)
 
 
 # Review 5411223855 (F52): a runtime proof the crash file ran, beside the static selection check
