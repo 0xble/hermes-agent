@@ -7,7 +7,9 @@ import pytest
 
 from gateway import telegram_retire as retire
 from gateway import telegram_retire_work as work
-from tests.gateway.test_telegram_retire_work import runtime
+from tests.gateway.test_telegram_retire_work import runtime as retirement_runtime
+
+runtime = retirement_runtime
 
 
 # public.task_events.ck_task_events_data, migration
