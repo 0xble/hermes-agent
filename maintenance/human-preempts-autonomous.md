@@ -23,11 +23,17 @@ classification.
   boundary becomes a human successor without changing the predecessor's silence
   contract. A prior incorporated human input still requires a predecessor reply.
   The goal's post-turn continuation resumes the autonomous work.
-- When a session authority owns the route, the typed message is not steered. It stays a
-  queued FIFO row, because restart recovery replays a queued row but marks a steer handed
-  to a lost claim interrupted (`_RECOVER_STEERS_SQL`), which would lose the message. Its busy
-  preempt (`_hm_busy_preempt`) sends the queued acknowledgement at once instead, including
-  while the autonomous turn is still starting, so the person never waits with no reply.
+- When a session authority owns a queue-mode route, the typed message keeps its own
+  durable FIFO row. The gateway asks the exact running autonomous turn to yield
+  cooperatively, without injecting the input into that turn or retrying an interrupted
+  turn. Agent publication, compression and active subagent guards still apply.
+- Classify the event actually running, not the event that opened the adapter's
+  turn chain. For example, a queued goal follow-up is autonomous even when the
+  chain began with a human. Recheck that event and generation after an async wait
+  before interrupting, so the request never cuts a successor.
+- A post-reply goal continuation uses the same authority queue as human inputs
+  on the route. It cannot take an adapter pending slot ahead of a durable human
+  row that is already waiting.
 - Once the user has steered or redirected a turn (`_turn_user_intervened`), it
   is theirs and keeps queue semantics.
 - Relays and other agent-origin messages never preempt.
@@ -36,11 +42,12 @@ classification.
 
 `gateway/run_busy.py`: `_human_preempts_autonomous_turn`, the `preempt` branch
 in `_handle_active_session_busy_message` and `_resolve_busy_steer_or_redirect`.
-`gateway/run_inbound.py`: the queued acknowledgement in `_hm_busy_preempt`, the authority-owned busy path.
+`gateway/run_inbound.py` and `gateway/run_turn_pending_preemption.py`: the authority-owned busy path.
+`gateway/run_goals.py`: post-turn continuation admission.
 
 ## Verification
 
-`scripts/run_tests.sh tests/gateway/test_busy_human_preempts_autonomous.py tests/gateway/test_late_steer_reply_obligation.py tests/gateway/test_authority_busy_preempt_parity.py tests/gateway/test_authority_automation.py`
+`scripts/run_tests.sh tests/gateway/test_busy_human_preempts_autonomous.py tests/gateway/test_late_steer_reply_obligation.py tests/gateway/test_authority_busy_preempt_parity.py tests/gateway/test_authority_automation.py tests/gateway/test_telegram_goal_human_priority.py`
 
 The late-steer regression covers declined redirects, buffered successor delivery
 exactly once, incorporated steering through busy/priority/slash/tool-redirect
@@ -61,4 +68,4 @@ routes, and a prior human obligation surviving a later leftover.
   admission.
 - Rollback: revert the commit; behavior returns to plain queue semantics.
 
-Contract tests: `tests/gateway/test_busy_human_preempts_autonomous.py`, `tests/gateway/test_late_steer_reply_obligation.py`, `tests/gateway/test_authority_busy_preempt_parity.py`.
+Contract tests: `tests/gateway/test_busy_human_preempts_autonomous.py`, `tests/gateway/test_late_steer_reply_obligation.py`, `tests/gateway/test_authority_busy_preempt_parity.py`, `tests/gateway/test_telegram_goal_human_priority.py`.

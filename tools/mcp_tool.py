@@ -349,7 +349,7 @@ async def _paginate_full_list(list_method, items_attr: str, server_name: str,
     first page's SEP-2549 hints. Callers must hold the server's ``_rpc_lock``."""
     items: list = []
     cursor = None
-    for _ in range(_MCP_LIST_MAX_PAGES):
+    for _page in range(_MCP_LIST_MAX_PAGES):
         if not cursor:
             result = await list_method()
         else:
@@ -376,10 +376,15 @@ async def _paginate_full_list(list_method, items_attr: str, server_name: str,
                     result = await list_method(cursor=cursor)
             else:
                 result = await list_method(cursor=cursor)
-        if cache_meta_out is not None and not items:
+        if cache_meta_out is not None and _page == 0:
+            # The SDK can synthesize ttl_ms=0 when the server sent no hint.
+            # Preserve a real zero (immediate expiry), but not the SDK default.
+            fields_set = getattr(result, "model_fields_set", None)
             for key, snake, camel in (("ttl_ms", "ttl_ms", "ttlMs"), ("cache_scope", "cache_scope", "cacheScope")):
+                if fields_set is not None and not ({snake, camel} & fields_set):
+                    continue
                 hint = mcp_field(result, snake, camel)
-                if hint is not None:
+                if hint is not None and not (fields_set is None and key == "ttl_ms" and hint == 0):
                     cache_meta_out[key] = hint
         items.extend(getattr(result, items_attr, None) or [])
         cursor = mcp_field(result, "next_cursor", "nextCursor")
