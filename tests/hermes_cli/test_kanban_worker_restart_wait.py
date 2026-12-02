@@ -101,12 +101,9 @@ async def test_a_worker_cut_by_a_restart_wait_waits_outside_it(monkeypatch, tmp_
     owner = _RestartingOwner()
     monkeypatch.setattr(gateway_client, "connect_gateway", owner.connect())
 
-    # The worker waits for the next owner without reading anything from the restarting one, and an
-    # owner that never answers gives the dispatcher a candidate for the unadmitted-stall
-    # exit. Only the board can decide whether an owner admitted the claim before it went silent.
-    from hermes_cli.turn_exit import KANBAN_OWNER_SILENT_EXIT_CODE
-
-    assert await kanban_worker_client.run({"task_id": "t1"}, str(tmp_path / "kanban.db")) == KANBAN_OWNER_SILENT_EXIT_CODE
+    # This attempt was already admitted, so owner silence is not proof that it never ran.
+    with pytest.raises(gateway_client.GatewayClientError, match="owner silent"):
+        await kanban_worker_client.run({"task_id": "t1"}, str(tmp_path / "kanban.db"))
     assert owner.receipts_in_wait == 0
     assert owner.dials > 2
 
