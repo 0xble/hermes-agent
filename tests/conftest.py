@@ -313,7 +313,7 @@ from tests._fixtures.reply_latency import _isolate_reply_latency  # registers fi
 
 
 @pytest.fixture(autouse=True)
-def _hermetic_environment(tmp_path, tmp_path_factory, monkeypatch):
+def _hermetic_environment(tmp_path, tmp_path_factory, monkeypatch, request):
     """Blank out all credential/behavioral env vars so local and CI match.
 
     Also redirects HOME and HERMES_HOME to per-test tempdirs so code that
@@ -374,12 +374,18 @@ def _hermetic_environment(tmp_path, tmp_path_factory, monkeypatch):
     set_home_override = hermes_constants.set_hermes_home_override
     get_home_override = hermes_constants.get_hermes_home_override
 
+    def _is_relative_home_test_path(value):
+        # Explicit callers may exercise real relative-home lookup, but only
+        # while the name resolves within their own test's temporary directory.
+        return (request.node.get_closest_marker("relative_hermes_home") is not None
+                and Path(value).resolve().is_relative_to(tmp_path.resolve()))
+
     def isolated_home_override(value):
         if value is not None:
             # Keep symbolic authority ids under the test home, but do not mistake
             # an env/user-expanded absolute path for a relative profile id.
             expanded = Path(os.path.expandvars(os.path.expanduser(str(value))))
-            if not expanded.is_absolute():
+            if not expanded.is_absolute() and not _is_relative_home_test_path(expanded):
                 value = fake_hermes_home / "profile-scopes" / value
         return set_home_override(value)
 
@@ -389,7 +395,7 @@ def _hermetic_environment(tmp_path, tmp_path_factory, monkeypatch):
         # read boundary too; otherwise a symbolic authority id such as "owned"
         # can still become a relative HERMES_HOME.
         value = get_home_override()
-        if value is not None and not Path(value).is_absolute():
+        if value is not None and not Path(value).is_absolute() and not _is_relative_home_test_path(value):
             return str(fake_hermes_home / "profile-scopes" / value)
         return value
 
@@ -1394,6 +1400,9 @@ def pytest_configure(config):
     )
     config.addinivalue_line(
         "markers", "allow_real_home_io: explicitly bypass the test-only home I/O guard."
+    )
+    config.addinivalue_line(
+        "markers", "relative_hermes_home: retain relative profile paths that resolve inside tmp_path."
     )
     config.addinivalue_line(
         "markers", "real_release_channels: keep the real R2 channel reader (no local source-branch stub)."

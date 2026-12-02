@@ -339,6 +339,7 @@ def test_a_marked_linked_profiles_provider_extraction_child_runs_under_the_name_
         plugins_mod._reset_plugin_managers_for_tests()
 
 
+@pytest.mark.relative_hermes_home
 def test_a_manager_opened_by_a_relative_home_runs_plugins_there_after_the_working_directory_moves(
         tmp_path, monkeypatch):
     """A symbolic profile id bound as a home is a relative path. The manager is keyed by the directory that
@@ -368,6 +369,7 @@ def test_a_manager_opened_by_a_relative_home_runs_plugins_there_after_the_workin
 
 
 @pytest.mark.platforms("posix")  # a directory symlink
+@pytest.mark.relative_hermes_home
 def test_a_marked_linked_profile_opened_by_a_relative_name_finds_its_marker_after_the_working_directory_moves(
         tmp_path, monkeypatch):
     """The name a manager opened by is kept absolute: once the working directory moves, a relative ``ops`` would

@@ -665,6 +665,7 @@ def test_a_host_context_built_while_its_link_led_elsewhere_reads_the_profiles_ow
         plugins_mod._reset_plugin_managers_for_tests()
 
 
+@pytest.mark.relative_hermes_home
 def test_a_relative_home_looked_up_from_another_working_directory_gets_the_directory_it_names_there(
         tmp_path, monkeypatch):
     """A symbolic profile id bound as a home is a relative path. A lookup from another working directory gets the
