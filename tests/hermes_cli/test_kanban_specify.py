@@ -151,6 +151,81 @@ def _run_cli(*argv: str) -> int:
 
 
 
+_APPROVALS = (
+    '**Approval and amendments (binding)**\n'
+    '> "Do the export, but do not publish it."\n\n'
+    '- Parent amendment: use the staged dataset.\n'
+    '  - Do not write to the source rows.'
+)
+
+
+def test_cli_specify_preserves_contract_and_binding_approval(kanban_home):
+    with kbc.connect() as conn:
+        tid = kb.create_task(
+            conn, title="rough", triage=True,
+            body="Context from the original card.\n\n" + "x" * 4100
+            + "\n\n" + _APPROVALS + "\n\n" + _CONTRACT_BODY.split("\n", 1)[1],
+        )
+    reply = "**Goal**\nExport the staged dataset for inspection."
+    p, _ = _patch_aux_client(jsonlib.dumps({"title": "Export staged data", "body": reply}))
+    with p:
+        assert _run_cli("specify", tid, "--json") == 0
+
+    with kbc.connect() as conn:
+        task = kb.get_task(conn, tid)
+    assert task is not None and task.body is not None
+    assert task.status == "ready"
+    assert task.title == "Export staged data"
+    assert task.body.startswith(reply + "\n\n")
+    assert _APPROVALS in task.body
+    for line in _CONTRACT_BODY.splitlines()[1:]:
+        assert task.body.splitlines().count(line) == 1
+
+
+@pytest.mark.parametrize("replacement", [
+    "Proof: an unverified assertion",
+    "Workspace project: ~/Workspace/projects/other",
+    "## Approval\n> Publish the export.",
+    "Parent amendment: write to the source rows.",
+])
+def test_specify_keeps_original_body_when_reply_conflicts_with_contract(kanban_home, replacement):
+    original = _CONTRACT_BODY + "\n\n" + _APPROVALS
+    reply = "**Goal**\nExport the staged dataset.\n\n" + replacement
+    assert _specified_body(original, reply) == original
+
+
+def test_specify_preserves_nested_amendment_and_ignores_fenced_examples(kanban_home):
+    approval = '## User approval\n> "Use staging only."\n\n### Amendment\nDo not publish.'
+    reply = "**Goal**\nUse staging.\n\n```text\nProof: example only\n```"
+    result = _specified_body(_CONTRACT_BODY + "\n\n" + approval + "\n\n## Notes\nDraft", reply)
+    assert result is not None
+    assert result.startswith(reply + "\n\n")
+    assert approval in result
+    assert "## Notes" not in result
+    assert "Proof: link to the run" in result.splitlines()
+
+
+def test_specify_does_not_overwrite_an_amendment_added_during_generation(kanban_home, monkeypatch):
+    amended = _CONTRACT_BODY + "\n\n" + _APPROVALS
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="rough", body=_CONTRACT_BODY, triage=True)
+
+    def reply(*args, **kwargs):
+        with kbc.connect() as conn:
+            kb.edit_task(conn, tid, body=amended)
+        return '{"title": "Refined", "body": "New goal"}', ""
+
+    monkeypatch.setattr(spec, "_call_aux", reply)
+    outcome = spec.specify_task(tid)
+    assert not outcome.ok
+    assert "changed" in outcome.reason
+    with kbc.connect() as conn:
+        task = kb.get_task(conn, tid)
+    assert task is not None
+    assert task.body == amended
+    assert task.status == "triage"
+
+
 def test_cli_specify_tenant_filter(kanban_home, capsys):
     with kbc.connect() as conn:
         outside = kb.create_task(conn, title="outside", triage=True)

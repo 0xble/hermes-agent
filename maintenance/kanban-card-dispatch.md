@@ -1,10 +1,14 @@
 # Kanban card dispatch hardening
 
 Fork patch identity: `kanban-card-dispatch`.
-Contract tests: `tests/hermes_cli/test_kanban_host_cap.py`, `tests/hermes_cli/test_kanban_infrastructure_worker_loss.py`, `tests/hermes_cli/test_kanban_managed_worker_loss.py`, `tests/gateway/test_kanban_notifier.py`, `tests/gateway/test_kanban_result_exit.py`, `tests/hermes_cli/test_kanban_worker_argv_safe_path.py`.
+Contract tests: `tests/hermes_cli/test_kanban_host_cap.py`, `tests/hermes_cli/test_kanban_infrastructure_worker_loss.py`, `tests/hermes_cli/test_kanban_managed_worker_loss.py`, `tests/gateway/test_kanban_notifier.py`, `tests/gateway/test_kanban_result_exit.py`, `tests/hermes_cli/test_kanban_worker_argv_safe_path.py`, `tests/hermes_cli/test_kanban_specify.py`.
 
 ## Required behavior
 
+- Triage specification keeps plain `Done when:`, `Proof:` and `Workspace project:`
+  lines and named approval/amendment blocks from the card body, including text
+  beyond the prompt's length limit. A conflicting rewrite keeps the original
+  body, and a concurrent edit leaves the task in triage for a fresh attempt.
 - `kanban.max_in_progress` caps running cards on this host at 12 by default (Brian's call on
   2026-11-27), overridable in config. It is counted across every board and profile the dispatcher
   ticks, and a missing or invalid value means the default. At the cap, ready cards stay queued and

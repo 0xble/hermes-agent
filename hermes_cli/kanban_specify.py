@@ -60,6 +60,8 @@ Rules:
     "Workspace project:" are a contract with the dispatcher. Copy each one
     verbatim onto its own plain line in the body, not inside a checklist
     item, bullet or bold.
+  - Copy approval and amendment sections verbatim, including their headings,
+    quotes and restrictions. Do not add approvals or amendments.
   - No preamble, no closing remarks, no code fences around the JSON.
   - Output only the JSON object and nothing else.
 """
@@ -122,28 +124,76 @@ def _title_body(parsed: dict) -> tuple[Optional[str], Optional[str]]:
 
 _CONTRACT_LABELS = ("Done when", "Proof", "Workspace project")
 _CONTRACT_LINE_RE = re.compile(
-    r"^[ \t]*(" + "|".join(_CONTRACT_LABELS) + r"):[ \t]*\S.*$", re.M | re.I)
+    r"[ \t]*(" + "|".join(_CONTRACT_LABELS) + r"):[ \t]*\S.*", re.IGNORECASE)
+_HEADING_RE = re.compile(r" {0,3}(?:(#{1,6})[ \t]+(.+)|\*\*(.+)\*\*:?[ \t]*)")
+_LABEL_RE = re.compile(r" {0,3}(?:[-*+] )?([^:]+):.*")
+_APPROVAL_RE = re.compile(r"\b(?:approvals?|amendments?)\b", re.IGNORECASE)
+_FENCE_LINE_RE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)")
+_APPROVAL_KEY = "approval/amendment"
 
 
-def _contract_lines(body: Optional[str]) -> dict[str, str]:
-    """First plain ``Done when:``/``Proof:``/``Workspace project:`` line per label."""
-    found: dict[str, str] = {}
-    for m in _CONTRACT_LINE_RE.finditer(body or ""):
-        found.setdefault(m.group(1).lower(), m.group(0).strip())
-    return found
+def _protected_parts(body: str) -> tuple[dict[str, list[str]], bool]:
+    """Extract plain contract lines and named approval/amendment blocks outside code fences.
 
-
-def _keep_contract_lines(old_body: Optional[str], new_body: Optional[str]) -> Optional[str]:
-    """Re-append contract lines the rewrite dropped or buried in a checklist item.
-
-    The kanban-task-bridge plugin blocks a card without plain ``Done when:`` and ``Proof:``
-    lines, so a rewrite that loses them sends the card around triage again.
+    Cards use ATX or standalone bold headings, or a colon label. A block ends
+    at the next peer heading or plain contract line, not at a blank line in a quote.
     """
+    parts: dict[str, list[str]] = {}
+    lines = body.splitlines(keepends=True)
+    start: int | None = None
+    level = 0
+    fence = ""
+
+    def end_block(end: int) -> None:
+        nonlocal start
+        if start is not None:
+            while end > start and not lines[end - 1].strip():
+                end -= 1
+            parts.setdefault(_APPROVAL_KEY, []).append("".join(lines[start:end]).rstrip("\r\n"))
+            start = None
+
+    for i, raw in enumerate(lines):
+        line = raw.rstrip("\r\n")
+        marker = _FENCE_LINE_RE.fullmatch(line)
+        if fence:
+            if marker and marker[1].startswith(fence) and not marker[2].strip():
+                fence = ""
+            continue
+        if marker:
+            fence = marker[1]
+            continue
+        contract = _CONTRACT_LINE_RE.fullmatch(line)
+        if contract:
+            end_block(i)
+            parts.setdefault(contract[1].lower(), []).append(line)
+            continue
+        heading = _HEADING_RE.fullmatch(line)
+        label = _LABEL_RE.fullmatch(line)
+        heading_level = len(heading[1]) if heading and heading[1] else 0
+        if heading and (not heading_level or not level or heading_level <= level):
+            end_block(i)
+        if start is None:
+            name = (heading[2] or heading[3]) if heading else (label[1] if label else "")
+            if _APPROVAL_RE.search(name):
+                start = i
+                level = heading_level
+    end_block(len(lines))
+    return parts, bool(fence)
+
+
+def _keep_protected_parts(old_body: Optional[str], new_body: Optional[str]) -> Optional[str]:
+    """Restore omitted source text. Keep the old body rather than persist conflicting authority."""
     if new_body is None:
         return None
-    kept = _contract_lines(new_body)
-    missing = [line for label, line in _contract_lines(old_body).items() if label not in kept]
-    return new_body.rstrip() + "\n\n" + "\n".join(missing) if missing else new_body
+    original, _ = _protected_parts(old_body or "")
+    proposed, unclosed_fence = _protected_parts(new_body)
+    if (original and unclosed_fence) or any(
+        proposed[key] != original.get(key) for key in proposed
+        if key in original or key == _APPROVAL_KEY
+    ):
+        return old_body
+    missing = ["\n".join(parts) for key, parts in original.items() if key not in proposed]
+    return new_body.rstrip() + "\n\n" + "\n\n".join(missing) if missing else new_body
 
 
 def _profile_author(default: str = "specifier") -> str:
@@ -250,7 +300,7 @@ def specify_task(
         if new_body is None and new_title is None:
             return SpecifyOutcome(task_id, False, "LLM response missing title and body")
 
-    new_body = _keep_contract_lines(task.body, new_body)
+    new_body = _keep_protected_parts(task.body, new_body)
 
     with kbc.connect_closing() as conn:
         ok = kb.specify_triage_task(
@@ -259,10 +309,10 @@ def specify_task(
             title=new_title,
             body=new_body,
             author=author or _profile_author(),
+            expected=task,
         )
     if not ok:
-        # Race: promoted/archived between our read and the write.
-        return SpecifyOutcome(task_id, False, "task moved out of triage before promotion")
+        return SpecifyOutcome(task_id, False, "task changed or moved out of triage before promotion")
     return SpecifyOutcome(task_id, True, "specified", new_title=new_title)
 
 
