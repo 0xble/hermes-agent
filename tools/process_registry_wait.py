@@ -17,12 +17,15 @@ KANBAN_PARK_GUIDANCE = (
     " You are a Kanban worker: do not keep waiting on CI, a merge, a review or any external event. "
     "Park the ticket with kanban_schedule(until=<ISO8601 a few minutes ahead>, reason=<what to check and the "
     "PR URL / head SHA>) and end your run; the dispatcher re-runs this ticket at that time. "
-    "Never sleep-poll in a loop. Kill the process only if it is not needed after the wake."
+    "Never sleep-poll in a loop. A local process this run still needs may be waited on in 60 s windows; "
+    "anything external (CI, merge, review) means park. Kill the process only if it is not needed after the wake."
 )
 
 
 def is_kanban_worker() -> bool:
-    return bool((os.environ.get("HERMES_KANBAN_TASK") or "").strip())
+    from agent.delegation_context import owned_kanban_task
+
+    return bool(owned_kanban_task())
 
 
 def monotonic() -> float:

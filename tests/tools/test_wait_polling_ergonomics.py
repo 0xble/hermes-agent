@@ -73,6 +73,18 @@ def test_kanban_worker_wait_is_capped_at_60s_and_told_to_park(monkeypatch, notif
     assert "wait again" not in note and "end the turn" not in note
 
 
+def test_delegated_child_of_kanban_worker_is_not_a_worker(monkeypatch):
+    from agent.delegation_context import DELEGATED_CHILD_ENV_MARKER
+
+    real_delenv = monkeypatch.delenv
+    monkeypatch.delenv = lambda name, *a, **k: None if name == "HERMES_KANBAN_TASK" else real_delenv(name, *a, **k)
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_test")
+    monkeypatch.setenv(DELEGATED_CHILD_ENV_MARKER, "1")
+    waited, note = _timed_out_wait(monkeypatch, notify=False, requested=None)
+    assert waited > 60
+    assert "kanban_schedule" not in note
+
+
 def test_explicit_timeout_is_clamped_to_ceiling(monkeypatch):
     waited, note = _timed_out_wait(monkeypatch, notify=True, requested=999)
     assert waited == CEILING
