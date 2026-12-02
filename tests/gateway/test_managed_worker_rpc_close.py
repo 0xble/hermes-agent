@@ -8,11 +8,12 @@ import pytest
 from tests.gateway.test_managed_turn_contract import assignment
 
 
-def _execute(tmp_path, monkeypatch, events, *, start_error=None, close_error=None):
+def _execute(tmp_path, monkeypatch, events, *, start_error=None, close_error=None, seen=None):
+    seen = {} if seen is None else seen
     from agent import managed_worker as worker
 
     class RPC:
-        def __init__(self, home): pass
+        def __init__(self, home): seen['rpc'] = self
         def __call__(self, method, **params): return {'owner_epoch': 1}
         def close(self):
             events.append('rpc.close')
@@ -28,7 +29,7 @@ def _execute(tmp_path, monkeypatch, events, *, start_error=None, close_error=Non
             return {'final_response': 'ok', 'completed': True}
 
     class Store:
-        def __init__(self, *args): pass
+        def __init__(self, *args): seen['store'] = self
         def get_messages_as_conversation(self, sid): return []
         def flush_token_counts(self): pass
         def finish(self): events.append('store.finish')
@@ -36,6 +37,7 @@ def _execute(tmp_path, monkeypatch, events, *, start_error=None, close_error=Non
 
     class Controls:
         def __init__(self, *args):
+            seen['controls'] = self
             self.stopped, self.finish = threading.Event(), threading.Event()
             self.finish.set()
         def approval(self, data): pass
@@ -58,6 +60,14 @@ def test_execute_closes_the_rpc_after_the_store_on_success(tmp_path, monkeypatch
     events = []
     _execute(tmp_path, monkeypatch, events)
     assert events[-3:] == ['finished', 'store.close', 'rpc.close']
+
+
+def test_execute_hands_its_stop_reader_to_the_store(tmp_path, monkeypatch):
+    """A persist that got no answer is resent, and redials, only under the Stop reader that can end it."""
+    seen = {}
+    _execute(tmp_path, monkeypatch, [], seen=seen)
+    assert seen['store'].stop_watch is seen['controls']
+    assert seen['rpc'].stopped is seen['controls'].stopped
 
 
 def test_execute_closes_the_rpc_after_the_store_on_a_start_failure(tmp_path, monkeypatch):

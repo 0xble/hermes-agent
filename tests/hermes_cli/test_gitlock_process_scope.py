@@ -67,6 +67,41 @@ def test_target_git_still_protects_tmp_pack(scope):
     assert pack.exists()
 
 
+def _isolated_env(extra: tuple[tuple[str, str], ...] = ()) -> tuple[str, ...]:
+    """The environment every Hermes-internal git child carries (noninteractive_git_env)."""
+    from hermes_cli._subprocess_compat import noninteractive_git_env
+
+    env = noninteractive_git_env({"HOME": "/nonexistent"})
+    count = int(env["GIT_CONFIG_COUNT"])
+    for offset, (key, value) in enumerate(extra):
+        env[f"GIT_CONFIG_KEY_{count + offset}"], env[f"GIT_CONFIG_VALUE_{count + offset}"] = key, value
+    env["GIT_CONFIG_COUNT"] = str(count + len(extra))
+    return tuple(f"{k}={v}" for k, v in env.items())
+
+
+def test_unrelated_hermes_git_with_isolated_config_does_not_veto_tmp_pack_cleanup(scope):
+    """Nightly 46817942119: a concurrent test's updater git (isolated config env, another repo)
+    read as unknown ownership for the whole retry budget and stranded 8 dead tmp packs."""
+    table, ours, other = scope
+    _process(table, 123, other, env=_isolated_env())
+    pack = _aged(ours / ".git" / "objects" / "pack" / "tmp_pack_dead")
+
+    assert gitlock.clear_stale_tmp_packs(ours) == [str(pack)]
+
+
+@pytest.mark.parametrize("cwd_is_target,extra,swept", [
+    (True, (), False),                                   # our own isolated git still protects its pack
+    (False, (("core.worktree", "/elsewhere"),), False),  # a config key that may move ownership stays unknown
+])
+def test_isolated_config_env_keeps_vetoes_that_matter(scope, cwd_is_target, extra, swept):
+    table, ours, other = scope
+    _process(table, 123, ours if cwd_is_target else other, env=_isolated_env(extra))
+    pack = _aged(ours / ".git" / "objects" / "pack" / "tmp_pack_live")
+
+    assert gitlock.clear_stale_tmp_packs(ours) == []
+    assert pack.exists()
+
+
 @pytest.mark.parametrize("state,threads,swept", [
     ("Z (zombie)", "1", True),     # exited Git awaiting reap: no cwd/environ/fd, holds nothing
     ("R (running)", "1", False),   # live but uninspectable: unknown ownership keeps the veto

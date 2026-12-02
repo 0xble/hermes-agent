@@ -149,6 +149,10 @@ class SessionAuthority:
         self.events = {}
         self.native_waiters = set()
         self.pending_results = {}
+        # (epoch, execution, generation, sequence, operation) -> (the worker persist write in flight,
+        # its (session, payload)). An identical resend joins it instead of queueing another
+        # (gateway/session_worker.py).
+        self.worker_persist_flights = {}
         # Replies of recovered no-waiter turns, sent only once their terminal outcome commits.
         self.pending_deliveries = {}
         # Stops accepted for a running generation whose agent does not exist yet

@@ -24,9 +24,9 @@ class ChildSessionStore(RuntimeSessionStore):
     def reserved_session_id(self):
         return self.scope['session_id']
 
-    def _persist_entry(self, entry):
+    def _persist_entry(self, entry, **kwargs):
         try:
-            return super()._persist_entry(entry)
+            return super()._persist_entry(entry, **kwargs)
         except WorkerPersistenceError as exc:
             if str(exc) == 'stale_generation':
                 raise WorkerPersistenceError('child execution retired or superseded (stale_generation)') from exc
@@ -62,4 +62,7 @@ def reserve_child_store(parent):
     # Every child RPC hops off a running loop, not only this reservation: the child is built, run
     # and closed inside delegate_task's callback, and its constructor already reads the store
     # (ContextCompressor.bind_session_state), which WorkerRPC refuses on Relay's loop.
-    return ChildSessionStore(partial(call_off_event_loop, parent.rpc), scope, outbox)
+    store = ChildSessionStore(partial(call_off_event_loop, parent.rpc), scope, outbox)
+    # The child's persists resend after an answer timeout under the worker's own Stop reader.
+    store.stop_watch = getattr(parent, 'stop_watch', None)
+    return store
