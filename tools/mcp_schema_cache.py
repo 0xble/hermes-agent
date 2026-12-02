@@ -17,6 +17,7 @@ logger = logging.getLogger(__name__)
 
 _CACHE_FILENAME = "mcp_schema_cache.json"
 _cache_lock = threading.Lock()
+_write_lock_holder = threading.local()
 
 
 def _cache_path() -> Path:
@@ -76,14 +77,20 @@ def write_cache_entry(server_name: str, fingerprint: str, *, tools: list[dict],
                       utility_tools: Optional[list[dict]] = None, ttl_ms: Optional[float] = None,
                       cache_scope: Optional[str] = None) -> None:
     """Persist tool schemas after a successful live connect. ``ttl_ms`` / ``cache_scope`` are
-    the server's ``tools/list`` SEP-2549 hints; ``written_at`` anchors TTL expiry."""
+    the server's ``tools/list`` SEP-2549 hints, not SDK defaults. ``None`` means no expiry;
+    an explicit zero means immediately stale. ``written_at`` anchors TTL expiry."""
     entry = {"fingerprint": fingerprint, "tools": tools, "utility_tools": utility_tools or []}
     if isinstance(ttl_ms, (int, float)):
         entry["ttl_ms"] = ttl_ms
         entry["written_at"] = time.time()
     if cache_scope:
         entry["cache_scope"] = cache_scope
-    with _cache_lock:
+    # Discovery can run in several workers at once. Serialize the short cache
+    # read-modify-write, not discovery, so other servers' manifests aren't lost.
+    from hermes_cli.auth import _file_lock
+    path = _cache_path()
+    with _cache_lock, _file_lock(path.with_suffix(".lock"), _write_lock_holder, 1.0,
+                                 "Timed out waiting for the MCP schema cache write lock"):
         data = _load_all()
         # Write-through fires on every registration (reconnects, list_changed); skip the
         # rewrite when the entry is byte-identical on disk. TTL'd entries always rewrite:

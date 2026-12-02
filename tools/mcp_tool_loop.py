@@ -78,8 +78,15 @@ def _try_acquire_mcp_discovery_lock() -> Any:
             if _origin._MCP_DISCOVERY_LOCK_PATH is None:
                 _origin._MCP_DISCOVERY_LOCK_PATH = str(get_hermes_home() / ".mcp-discovery.lock")
             lock_path = _origin._MCP_DISCOVERY_LOCK_PATH
-        fh = open(lock_path, "w", encoding="utf-8")
     except Exception:
+        return _core._LOCK_UNAVAILABLE
+    return _try_acquire_path_lock(lock_path)
+
+
+def _try_acquire_path_lock(lock_path) -> Any:
+    try:
+        fh = open(lock_path, "a", encoding="utf-8")
+    except OSError:
         return _core._LOCK_UNAVAILABLE
     try:
         acquired = _acquire_lock_on_fh(fh)

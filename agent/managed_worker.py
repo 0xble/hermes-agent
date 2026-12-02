@@ -366,13 +366,41 @@ def outbox_dir(home, execution_id):
 
 
 def discover_profile_mcp(policy):
-    """The owner's MCP registry never crosses into this fresh interpreter; connect the profile's
-    configured servers here, filtered to the frozen toolset selection, before tool discovery snapshots
-    agent.tools. Safe mode keeps its deliberate no-MCP policy (discover_mcp_tools returns [])."""
+    """Populate this process's registry, filtered to the frozen toolset selection."""
     from tools.mcp_oauth import suppress_interactive_oauth
     from tools.mcp_tool_discovery import discover_mcp_tools
-    with suppress_interactive_oauth():
-        discover_mcp_tools(allowed_mcp_names=list(policy.toolsets))
+
+    if policy.source != 'kanban':
+        with suppress_interactive_oauth():
+            discover_mcp_tools(allowed_mcp_names=list(policy.toolsets))
+        return
+
+    from agent.memory_provider import spawn_context_thread
+    from hermes_cli.mcp_startup import _resolve_discovery_timeout
+
+    def discover():
+        try:
+            with suppress_interactive_oauth():
+                discover_mcp_tools(allowed_mcp_names=policy.toolsets, isolated_worker=True)
+        except TimeoutError:
+            # The pass logs stranded servers and clears their connecting markers. A slow
+            # optional tool must not tear down the managed worker or discard the active card.
+            logger.warning('Kanban MCP discovery exceeded its background pass timeout')
+        except Exception:
+            logger.exception('Kanban MCP background discovery failed')
+
+    thread = spawn_context_thread(discover, name='kanban-mcp-discovery')
+    thread.start()
+    thread.join(timeout=_resolve_discovery_timeout(None))
+    if thread.is_alive():
+        # No config/credential lookup at the deadline. The frozen selection also includes
+        # built-in toolsets, so report only MCP servers the discovery pass already identified.
+        from tools import mcp_tool as core
+        from tools.mcp_tool_scope import _key_name
+        with core._lock:
+            pending = sorted({_key_name(key) for key in core._server_connecting})
+        logger.warning('Kanban worker continuing with partial MCP discovery (pending: %s)',
+                       ', '.join(pending) or 'not yet enumerated')
 
 
 def retire_agent(agent):

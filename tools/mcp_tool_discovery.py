@@ -11,7 +11,7 @@ import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 from tools.mcp_tool_common import _core, _parse_boolish, mcp_server_enabled
 from tools import mcp_tool_config as _config
 from tools import mcp_tool_errors as _errors
@@ -275,6 +275,10 @@ def _ensure_lazy_server_connected(server_name: str) -> bool:
         server = _core._servers.get(key)
         if server is not None and server.session is not None:
             return True
+        # A parked connection already has a run task responsible for reconnecting it.
+        task = getattr(server, "_task", None)
+        if task is not None and not task.done():
+            return False
         config = _core._lazy_server_configs.get(key)
         if (not config or _connect_cooldown_active(server_name)
                 or key in _core._server_connecting):
@@ -441,7 +445,33 @@ def _register_lazy_from_cache(new_servers: dict[str, dict]) -> tuple[dict[str, d
     return eager_servers, lazy_registered, lazy_server_count
 
 
-async def _discover_all(new_servers: dict[str, dict]) -> None:
+async def _discover_worker_server(name: str, config: dict) -> list[str]:
+    """For lazy cache misses, let one worker seed this server's schema at a time."""
+    if not _resolve_server_lazy(name, config):
+        return await _discover_and_register_server(name, config)
+    from hashlib import sha256
+    from hermes_constants import get_hermes_home
+
+    directory = get_hermes_home() / "cache" / "mcp-warmup"
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return await _discover_and_register_server(name, config)
+    lock_path = directory / (sha256(name.encode()).hexdigest() + ".lock")
+    while (cookie := _loop._try_acquire_path_lock(lock_path)) is None:
+        await asyncio.sleep(0.2)
+    try:
+        # A worker that won this lock earlier may have written a fresh schema.
+        eager, _, _ = _register_lazy_from_cache({name: config})
+        if not eager:
+            return []
+        return await _discover_and_register_server(name, config)
+    finally:
+        if cookie is not _core._LOCK_UNAVAILABLE:
+            cookie.release()
+
+
+async def _discover_all(new_servers: dict[str, dict], *, isolated_worker: bool = False) -> None:
     """Connect every candidate concurrently; record per-server outcome.
 
     Concurrency is bounded: every stdio server spawns child processes, so an
@@ -451,12 +481,13 @@ async def _discover_all(new_servers: dict[str, dict]) -> None:
     # Flat cap for all transports; 0 (unlimited) keeps the original unbounded gather.
     cap = _discovery_connect_concurrency()
     semaphore = asyncio.Semaphore(cap) if cap > 0 else None
+    connect = _discover_worker_server if isolated_worker else _discover_and_register_server
 
     async def _connect_bounded(name: str, cfg: dict):
         if semaphore is None:
-            return await _discover_and_register_server(name, cfg)
+            return await connect(name, cfg)
         async with semaphore:
-            return await _discover_and_register_server(name, cfg)
+            return await connect(name, cfg)
 
     results = await asyncio.gather(
         *(_connect_bounded(name, cfg) for name, cfg in new_servers.items()),
@@ -472,7 +503,7 @@ async def _discover_all(new_servers: dict[str, dict]) -> None:
             _note_connect_success(name)
 
 
-def _run_discovery_pass(new_servers: dict[str, dict]) -> None:
+def _run_discovery_pass(new_servers: dict[str, dict], *, isolated_worker: bool = False) -> None:
     """Run ``_discover_all`` on the MCP loop with the interrupt flag parked; clean up
     ``_server_connecting`` when the pass dies early."""
     # Executor threads are reused: a prior session's stale interrupt must not cancel this pass.
@@ -491,7 +522,9 @@ def _run_discovery_pass(new_servers: dict[str, dict]) -> None:
         cap = _discovery_connect_concurrency() or len(new_servers) or 1
         waves = max(1, -(-len(new_servers) // cap))
         timeout = min(120 * waves, _core._MCP_DISCOVERY_PASS_MAX_SEC)
-        _loop._run_on_mcp_loop(lambda: _discover_all(new_servers), timeout=timeout)
+        discover = (lambda: _discover_all(new_servers, isolated_worker=True)) if isolated_worker else (
+            lambda: _discover_all(new_servers))
+        _loop._run_on_mcp_loop(discover, timeout=timeout)
     except (TimeoutError, InterruptedError) as _e:
         # Stranded _server_connecting entries would block future reconnects.
         how = "timed out" if isinstance(_e, TimeoutError) else "interrupted"
@@ -544,7 +577,7 @@ def _log_summary(prefix: str, names, **lazy) -> None:
         logger.info(summary)
 
 
-def register_mcp_servers(servers: dict[str, dict]) -> list[str]:
+def register_mcp_servers(servers: dict[str, dict], *, isolated_worker: bool = False) -> list[str]:
     """Connect ``{name: config}`` servers and register their tools; idempotent for connected
     names, ``enabled: false`` skipped without disconnecting. Returns every MCP tool name."""
     from agent.safe_worker_policy import safe_worker_enabled
@@ -557,6 +590,8 @@ def register_mcp_servers(servers: dict[str, dict]) -> list[str]:
         return []
     servers = _config._filter_suspicious_mcp_servers(servers)
     try:
+        if isolated_worker:
+            return _register_mcp_servers(servers, isolated_worker=True)
         return _register_mcp_servers(servers)
     finally:
         # An owner's scoped reload orphaned adopters of its shared connections: now that this
@@ -564,7 +599,7 @@ def register_mcp_servers(servers: dict[str, dict]) -> list[str]:
         _lifecycle._reregister_orphaned_adopters()
 
 
-def _register_mcp_servers(servers: dict[str, dict]) -> list[str]:
+def _register_mcp_servers(servers: dict[str, dict], *, isolated_worker: bool = False) -> list[str]:
     scoped_healed = _registration.register_connected_into_current_scope(servers)
     if not servers:
         logger.debug("No explicit MCP servers provided")
@@ -581,8 +616,12 @@ def _register_mcp_servers(servers: dict[str, dict]) -> list[str]:
                         lazy_registered)
         return _registration._existing_tool_names()
     _loop._ensure_mcp_loop()
-    _run_discovery_pass(new_servers)
-    _log_summary("MCP: registered", new_servers, lazy_tools=lazy_registered, lazy_servers=lazy_server_count)
+    if isolated_worker:
+        _run_discovery_pass(new_servers, isolated_worker=True)
+        # The outer discover_mcp_tools summary counts both initial and newly warmed schemas.
+    else:
+        _run_discovery_pass(new_servers)
+        _log_summary("MCP: registered", new_servers, lazy_tools=lazy_registered, lazy_servers=lazy_server_count)
     return _registration._existing_tool_names()
 
 
@@ -609,14 +648,22 @@ def _acquire_discovery_lock_with_retry():
     return cookie
 
 
-def discover_mcp_tools(allowed_mcp_names: Optional[list[str]] = None) -> list[str]:
+def discover_mcp_tools(
+    allowed_mcp_names: Optional[Sequence[str]] = None, *, isolated_worker: bool = False,
+) -> list[str]:
     """Entry point: load config, connect servers, register tools. [] without the ``mcp``
     package; idempotent (only servers missing from a previous call are retried).
 
     ``allowed_mcp_names``: spawn only the MCP servers named in it (built-in toolset names in the
     list simply don't match); ``None`` spawns every configured server. Used by
     ``hermes -z -t <toolsets>`` to skip cold-starting servers the caller doesn't need (10-60s
-    each); it only affects which servers start, not which names ``-t`` validation can see."""
+    each); it only affects which servers start, not which names ``-t`` validation can see.
+
+    ``isolated_worker`` is for short-lived private processes whose MCP connections cannot be
+    reused by a different process holding the discovery lock. Prefer cached schemas in those
+    processes (honoring explicit ``lazy: false``), and do not serialize their discovery on that
+    lock. The caller must schedule discovery off the worker's startup path.
+    """
     from agent.safe_worker_policy import safe_worker_enabled
     if safe_worker_enabled():
         return []
@@ -640,7 +687,9 @@ def discover_mcp_tools(allowed_mcp_names: Optional[list[str]] = None) -> list[st
     if not _core._ensure_mcp_sdk():
         logger.debug("MCP SDK not available -- skipping MCP tool discovery")
         return []
-    cookie = _acquire_discovery_lock_with_retry()
+    if isolated_worker:
+        servers = {name: {"lazy": True, **config} for name, config in servers.items()}
+    cookie = None if isolated_worker else _acquire_discovery_lock_with_retry()
     try:
         with _core._lock:
             keys = {name: _resolve_server_key(name) for name in servers}
@@ -648,7 +697,8 @@ def discover_mcp_tools(allowed_mcp_names: Optional[list[str]] = None) -> list[st
                                 if keys[name] not in _core._servers and keys[name] not in _core._server_connecting
                                 and mcp_server_enabled(cfg)]
             prior_lazy = set(_core._lazy_server_configs)
-        tool_names = register_mcp_servers(servers)
+        tool_names = (register_mcp_servers(servers, isolated_worker=True) if isolated_worker
+                      else register_mcp_servers(servers))
         if new_server_names:
             # A lazily registered server never connected, so it must not be counted as failed
             # (the old summary read "N failed" for a healthy all-lazy config, #111717). Reporting
