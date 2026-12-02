@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator, Optional
 
-from hermes_constants import get_default_hermes_root, get_hermes_home, named_profile_is_live
+from hermes_constants import get_default_hermes_root, get_hermes_home, mkdir_under_hermes_home, named_profile_is_live
 from utils import atomic_json_write, default_new_file_mode
 
 logger = logging.getLogger(__name__)
@@ -224,7 +224,7 @@ class _FileLock:
         self._fh = None
 
     def __enter__(self):
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        mkdir_under_hermes_home(self.path.parent)
         self._fh = open(self.path, "a+b")
         try:
             if self.timeout is None:

@@ -370,13 +370,14 @@ def quick() -> dict[str, Any]:
         else:
             errors.append(err)
             new_tracked.append(item)
+    # Sweep before the final guarded write so deletion of the profile during the sweep is reported.
+    empty_removed = _sweep_empty_dirs(get_hermes_home())
     # Merge only removals from this snapshot. Slow classification/deletion must
     # not block track(), and concurrent additions or replacements must survive.
     recreated = [item for item in deleted_items if Path(item["path"]).exists()]
     removed = [item for item in snapshot if item not in new_tracked and item not in recreated]
     with _tracking_lock():
         save_tracked([item for item in load_tracked() if item not in removed])
-    empty_removed = _sweep_empty_dirs(get_hermes_home())
     _log(f"QUICK_SUMMARY: {deleted} files, {empty_removed} dirs, {fmt_size(freed)}")
     return {"deleted": deleted, "empty_dirs": empty_removed, "freed": freed, "errors": errors}
 
