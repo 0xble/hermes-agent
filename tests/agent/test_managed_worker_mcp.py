@@ -22,7 +22,9 @@ def test_kanban_worker_registers_warm_tools_and_finishes_cold_discovery_later(mo
     config = {name: {'command': 'fixture'} for name in (warm, slow, excluded)}
     schema = {'name': 'ping', 'inputSchema': {'type': 'object', 'properties': {}},
               'annotations': {'readOnlyHint': True}}
-    cache.write_cache_entry(warm, cache.config_fingerprint(config[warm]), tools=[schema])
+    # Some real servers send zero on the wire. Their tool schemas still need to
+    # be available to the first Kanban turn, without a startup connection.
+    cache.write_cache_entry(warm, cache.config_fingerprint(config[warm]), tools=[schema], ttl_ms=0)
     monkeypatch.setattr(discovery._config, '_load_mcp_config', lambda: config)
     monkeypatch.setattr(core, '_ensure_mcp_sdk', lambda: True)
     monkeypatch.setattr('hermes_cli.mcp_startup._resolve_discovery_timeout', lambda *_args, **_kwargs: 0.5)
@@ -40,6 +42,9 @@ def test_kanban_worker_registers_warm_tools_and_finishes_cold_discovery_later(mo
 
     async def connect(name, config):
         started.append(name)
+        # Before the first server connection is attempted, the worker must
+        # already have registered the warm tool, even if cold discovery stalls.
+        assert core._lazy_server_tool_names[warm][0] in _existing_tool_names()
         if name == slow:
             entered.set()
             assert await asyncio.to_thread(release.wait, 15)
@@ -75,9 +80,11 @@ def test_kanban_discovery_timeout_is_not_fatal(monkeypatch, caplog):
     from agent.managed_worker import MCP_DISCOVERY_TIMEOUT, discover_profile_mcp, worker_error_reason
     from tools import mcp_tool_discovery as discovery
 
-    def timeout(**kwargs):
+    def timeout(*args, **kwargs):
         raise TimeoutError('slow test server')
 
+    monkeypatch.setattr(discovery, 'prepare_worker_mcp_discovery', lambda _: {'slow': {}})
+    monkeypatch.setattr(discovery, '_run_discovery_pass', timeout)
     monkeypatch.setattr(discovery, 'discover_mcp_tools', timeout)
     discover_profile_mcp(SimpleNamespace(source='kanban', toolsets=['slow']))
     assert 'background pass timeout' in caplog.text
@@ -114,14 +121,16 @@ async def test_cold_worker_reuses_schema_written_by_lock_owner(monkeypatch, tmp_
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
     monkeypatch.setattr(loop, '_try_acquire_path_lock', competing_acquire)
     monkeypatch.setattr(discovery, '_discover_and_register_server', unexpected_connect)
-    pending = asyncio.create_task(discovery._discover_worker_server(name, config))
+    slot = asyncio.Semaphore(1)
+    pending = asyncio.create_task(discovery._discover_worker_server(name, config, slot))
     try:
         await asyncio.wait_for(first_probe.wait(), 3)
         assert not pending.done()
+        assert not slot.locked()  # Waiting for this server cannot starve unrelated connects.
         assert owner is not None
         cache.write_cache_entry(name, cache.config_fingerprint(config), tools=[
             {'name': 'ping', 'inputSchema': {'type': 'object', 'properties': {}}},
-        ])
+        ], ttl_ms=0)
         owner.release()
         await asyncio.wait_for(pending, 5)
         assert f'mcp__{name}__ping' in discovery._registration._existing_tool_names()

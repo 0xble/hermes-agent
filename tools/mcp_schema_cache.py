@@ -58,18 +58,33 @@ def _save_all(data: dict[str, Any]) -> None:
 
 
 def get_cached_entry(server_name: str, fingerprint: str) -> Optional[dict]:
-    """Return cached entry when fingerprint matches (and TTL holds), else None. ``tools/list``
-    results may carry ``ttlMs`` (SEP-2549); an entry older than a recorded TTL is a miss so the
-    next startup re-probes instead of serving a stale manifest forever. Entries without a TTL
-    never expire. ``cacheScope`` is irrelevant: this cache is per-user local disk."""
-    with _cache_lock:
-        entry = _load_all().get(server_name)
+    """Return a fresh matching entry, if any."""
+    return get_cached_entries({server_name: fingerprint}).get(server_name)
+
+
+def get_cached_entries(fingerprints: dict[str, str], *, allow_expired: bool = False) -> dict[str, dict]:
+    """Read one atomic disk snapshot; never wait on a writer during worker startup.
+
+    Workers may use expired entries as a catalog to advertise tools, not as live server state.
+    First use must still connect and refresh schemas. Other callers honor the server's TTL.
+    """
+    if not fingerprints:
+        return {}
+    entries = _load_all()
+    now = time.time()
+    return {name: entry for name, fingerprint in fingerprints.items()
+            if (entry := _matching_entry(entries.get(name), fingerprint, now, allow_expired)) is not None}
+
+
+def _matching_entry(entry, fingerprint: str, now: float, allow_expired: bool) -> Optional[dict]:
     if not isinstance(entry, dict) or entry.get("fingerprint") != fingerprint:
         return None
+    if allow_expired:
+        return entry
     ttl_ms = entry.get("ttl_ms")
     written_at = entry.get("written_at")
     expired = (isinstance(ttl_ms, (int, float)) and isinstance(written_at, (int, float))
-               and (time.time() - written_at) * 1000.0 >= float(ttl_ms))
+               and (now - written_at) * 1000.0 >= float(ttl_ms))
     return None if expired else entry
 
 
