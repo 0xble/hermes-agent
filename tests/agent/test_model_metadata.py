@@ -1872,6 +1872,17 @@ class TestGrok43StaleCacheGuard:
             assert ctx == 256_000, f"{slug} should stay 256000, got {ctx}"
 
 
+def test_grok_47_oauth_replaces_stale_context_length(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    import agent.model_metadata as mm
+
+    base = "https://api.x.ai/v1"
+    mm.save_context_length("grok-4.7", base, 256_000)
+    assert mm.get_model_context_length(
+        "grok-4.7", base_url=base, api_key="", provider="xai-oauth"
+    ) == 500_000
+
+
 class TestGenericPreCatalogStaleGuard:
     """Generic _stale_pre_catalog_cache_entry guard: models whose catalog
     entry postdates a shorter catch-all (qwen3.6-plus, grok-4-fast,

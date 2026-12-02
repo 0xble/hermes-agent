@@ -220,3 +220,10 @@ See [Subagent Process Handoff Route](../../../maintenance/subagent-process-hando
 - **Verification:** Red regression: 6 failed on the base for local, missing, empty, list, repeated and padded `local` values. `scripts/run_tests.sh tests/cron/test_cron_local_delivery_hint.py tests/cron/test_scheduler.py tests/agent/test_synthetic_prompt.py`.
 - **Rollback:** Revert the commit carrying `Fork-Patch: cron-local-delivery-hint`. No state or config migration is involved.
 - **Retirement:** Remove when a released upstream hint distinguishes local-only delivery and allows instruction-required self-relay.
+
+## grok-47-reasoning-effort
+
+- **Behavior:** Grok 4.7 uses its documented 500K context window, discards a stale 256K fallback, and passes low through xhigh to xAI Responses. Grok 4.6 priority routing is unchanged.
+- **Upstream:** Scoped metadata backport from `59ba55cfe`. [NousResearch/hermes-agent#121814](https://github.com/NousResearch/hermes-agent/pull/121814) covers the effort fix. Remove this patch once upstream provides both behaviors and the regressions pass against that revision.
+- **Verification:** `pytest tests/agent/test_model_metadata.py tests/agent/transports/test_codex_transport.py`.
+- **Rollback:** Restore working model pins before reverting the isolated commit carrying `Fork-Patch: grok-47-reasoning-effort` if the migration has run.
