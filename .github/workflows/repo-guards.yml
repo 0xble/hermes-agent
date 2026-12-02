@@ -383,7 +383,7 @@ jobs:
 
       # Catalog plugins live in their own repos, so no test here sees a core PR remove a module or
       # name one of them imports. scripts/ci/catalog_core_imports/ records each pinned entry's
-      # Hermes imports (refreshed by catalog-core-imports.yml); this resolves them against the base
+      # Hermes imports (refreshed upstream); this resolves them against the base
       # and the merge commit from git objects alone (no network, no plugin code, a few seconds).
       # Never blocking: it warns (annotation, job summary, CI review comment) with each core name
       # lost, whether it is private, and each plugin's catalog entry, repo, pin and file:line, so the

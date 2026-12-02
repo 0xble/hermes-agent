@@ -1,5 +1,7 @@
 # GitHub Actions workflows
 
+For the fork's active checks and release coverage, see the [repository CI contract](../../maintenance/repository-ci-contract.md). The upstream workflow reference below describes the upstream repository, not the fork's workflow graph.
+
 This directory has 47 workflow files. Most of them are **reusable workflows**
 (`on: workflow_call`). They never start on their own; an entry-point workflow
 calls them. This README covers what starts each workflow, which jobs it skips
