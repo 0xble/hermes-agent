@@ -598,7 +598,6 @@ def activate_dependencies(project_root: Path) -> None:
         with runtime_lock(project_root) as held:
             if not held:
                 return
-            record_install_use(project_root)
             recover_publication(project_root)
             environment = committed_venv(project_root)
             if environment is None:
@@ -607,6 +606,9 @@ def activate_dependencies(project_root: Path) -> None:
             selected = site_packages(environment)
             if not selected.is_dir() and not runtime_facts_path(project_root).is_file():
                 return
+            # A lock/state directory alone does not mean this launch used the install.
+            if selected.is_dir():
+                record_install_use(project_root)
     else:
         # Sealed payloads still select once, before imports: the environment one ships is part of
         # its tree, not of install state.
