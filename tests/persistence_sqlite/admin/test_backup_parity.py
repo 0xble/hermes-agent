@@ -236,6 +236,15 @@ def test_a_wal_snapshot_waits_out_another_process_rebuilding_the_wal_index(tmp_p
     real_connect = sqlite3.connect
 
     class RecordingStatuses(sqlite3.Connection):
+        def execute(self, sql, parameters=(), /):
+            try:
+                return super().execute(sql, parameters)
+            except sqlite3.OperationalError as exc:
+                # The standalone snapshot pins its WAL reader during setup;
+                # recovery can block that read before the backup API starts.
+                busy_statuses.append(getattr(exc, "sqlite_errorcode", None))
+                raise
+
         def backup(self, target, *, pages=-1, progress=None, name="main", sleep=0.25):
             def record(status, remaining, total):
                 busy_statuses.append(status)
