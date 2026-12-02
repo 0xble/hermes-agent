@@ -50,8 +50,7 @@ Contract tests: `tests/hermes_cli/test_kanban_host_cap.py`, `tests/hermes_cli/te
   checks. When the landed commit itself has no check-runs at all (the queue merged the PR as its own
   commit), the single merge commit on the base whose first parent is that landed commit may carry the
   proof: it must pass every pinned required context on exactly its own SHA, and zero or several
-  candidates stay non-green. A failed or pending landed commit is never rescued by a batch.
-checks. Brian asked for this on 2026-12-02 to land the CI rollout (Kanban card `t_307dc7a2`).
+  candidates stay non-green. A failed or pending landed commit is never rescued by a batch. Brian asked for this on 2026-12-02 to land the CI rollout (Kanban card `t_307dc7a2`).
 
 ## Scope and retirement
 

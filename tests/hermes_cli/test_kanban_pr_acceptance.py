@@ -364,6 +364,7 @@ def queue(tmp_path, monkeypatch):
                       LANDED: [("qualification", "success", QUEUE_APP), ("qualification", "success", QUEUE_APP)]},
              # GitHub compare: status of the second ref relative to the first.
              "after": [],
+             "compare_total": None,
              "compare": {(HEAD, LANDED): ("ahead", 0), (LANDED, "main"): ("ahead", 0)}}
 
     class Handler(BaseHTTPRequestHandler):
@@ -391,6 +392,7 @@ def queue(tmp_path, monkeypatch):
                 value = {"status": status, "behind_by": behind}
                 if (ancestor, descendant) == (LANDED, "main"):
                     value["commits"] = state["after"]
+                    value["total_commits"] = state["compare_total"] if state["compare_total"] is not None else len(state["after"])
             elif "/pulls/" in path:
                 value = {"head": {"sha": HEAD}, "base": {"ref": "main"},
                          "state": "closed" if state["merged"] else "open",
@@ -451,6 +453,8 @@ FAIL_CLOSED = {
                                                                     ("qualification", "failure", QUEUE_APP)]}},
     "landed qualification from another app": {"runs": {LANDED: [("qualification", "success", 999)]}},
     "landed commit has no qualification": {"runs": {LANDED: [("pr-checks", "success", QUEUE_APP)]}},
+    "landed commit has a foreign check-run": {"runs": {LANDED: [("other", "success", 999)]}},
+    "landed commit has an unrelated check-run": {"runs": {LANDED: [("pr-checks", "success", QUEUE_APP)]}},
     "landed run reports another sha": {"run_sha": "4" * 40},
     "landed commit does not contain the reviewed head": {"compare": {(LANDED, "main"): ("ahead", 0)}},
     "landed commit is not on the protected base": {"compare": {(HEAD, LANDED): ("ahead", 0)}},
@@ -521,6 +525,7 @@ NESTED_FAIL_CLOSED = {
     "no commit follows the landed commit": {"after": []},
     "ambiguous second candidate": {"after": [{"sha": BATCH, "parents": [{"sha": LANDED}, {"sha": OTHER}]},
                                              {"sha": "8" * 40, "parents": [{"sha": LANDED}, {"sha": OTHER}]}]},
+    "compare response is truncated": {"compare_total": 101},
     "landed commit not on main": {"compare": {(HEAD, LANDED): ("ahead", 0)}},
 }
 

@@ -213,11 +213,7 @@ def _verdict(outcomes: list) -> str:
 
 def _evaluate_commit(repo: str, sha: str, required: set, profile_home: str | None) -> tuple[list, list]:
     """Classify every required context on exactly ``sha``: (classifications, check receipts)."""
-    pages = _api(f"repos/{repo}/commits/{sha}/check-runs?per_page=100&filter=latest",
-                 paginate=True, profile_home=profile_home)
-    runs = [run for page in pages for run in page["check_runs"]]
-    if len({r["id"] for r in runs}) != pages[0]["total_count"]:
-        raise ValueError("Incomplete check-run pagination")
+    runs = _check_runs(repo, sha, profile_home)
     statuses = [{**s, "sha": sha} for page in _api(f"repos/{repo}/commits/{sha}/statuses?per_page=100",
                                                    paginate=True, profile_home=profile_home) for s in page]
     outcomes, checks = [], []
@@ -242,6 +238,21 @@ def _evaluate_commit(repo: str, sha: str, required: set, profile_home: str | Non
     return outcomes, checks
 
 
+def _check_runs(repo: str, sha: str, profile_home: str | None) -> list[dict]:
+    """Read every check-run on ``sha`` and reject an incomplete GitHub page set."""
+    pages = _api(f"repos/{repo}/commits/{sha}/check-runs?per_page=100&filter=latest",
+                 paginate=True, profile_home=profile_home)
+    if isinstance(pages, dict):
+        pages = [pages]
+    if not pages or any(not isinstance(page, dict) for page in pages):
+        raise ValueError("Incomplete check-run pagination")
+    runs = [run for page in pages for run in page.get("check_runs", [])]
+    total = pages[0].get("total_count")
+    if not isinstance(total, int) or len({r["id"] for r in runs}) != total:
+        raise ValueError("Incomplete check-run pagination")
+    return runs
+
+
 def _contains(repo: str, ancestor: str, descendant: str, profile_home: str | None) -> bool:
     """True only when GitHub reports ``descendant`` at or ahead of ``ancestor`` with nothing behind."""
     compare = _api(f"repos/{repo}/compare/{ancestor}...{descendant}?per_page=1", profile_home=profile_home)
@@ -255,11 +266,23 @@ def _batch_proof(repo: str, landed: str, branch: str, required: set, profile_hom
     the qualified tree is the landed tree plus exactly that batch. No such commit, several, a
     non-merge child or any red/missing/foreign-app check leaves the PR non-green. Returns None
     when there is no candidate to report on."""
-    compare = _api(f"repos/{repo}/compare/{landed}...{quote(branch, safe='')}?per_page=100",
-                   profile_home=profile_home)
+    pages = _api(f"repos/{repo}/compare/{landed}...{quote(branch, safe='')}?per_page=100",
+                 paginate=True, profile_home=profile_home)
+    if isinstance(pages, dict):
+        pages = [pages]
+    if not pages or any(not isinstance(page, dict) for page in pages):
+        return {"classification": "missing", "sha": None, "checks": [],
+                "detail": f"GitHub returned incomplete ancestry evidence for {branch}."}
+    compare = pages[0]
     if compare.get("status") != "ahead" or compare.get("behind_by") != 0:
         return None
-    children = [c for c in compare.get("commits") or []
+    commits = [c for page in pages for c in page.get("commits") or []]
+    total = compare.get("total_commits")
+    if not isinstance(total, int) or len({c.get("sha") for c in commits}) != total:
+        return {"classification": "missing", "sha": None, "checks": [],
+                "detail": f"GitHub returned incomplete ancestry evidence for {branch}; "
+                          "candidate count cannot be proven."}
+    children = [c for c in commits
                 if [p.get("sha") for p in c.get("parents") or []][:1] == [landed]]
     if len(children) != 1:
         return {"classification": "missing", "sha": None, "checks": [],
@@ -299,9 +322,10 @@ def _landed_proof(repo: str, pull: dict, head: str, branch: str, required: set,
     if not _contains(repo, landed, quote(branch, safe=""), profile_home):
         return {**proof, "classification": "stale",
                 "detail": f"Landed commit {landed} is not on protected branch {branch}."}
+    landed_runs = _check_runs(repo, landed, profile_home)
     outcomes, proof["checks"] = _evaluate_commit(repo, landed, required, profile_home)
     proof["classification"] = _verdict(outcomes)
-    if proof["classification"] == "missing" and set(outcomes) == {"missing"}:
+    if not landed_runs and proof["classification"] == "missing" and set(outcomes) == {"missing"}:
         # The queue merged the PR as its own commit (it ran no checks) and a later batch qualified it.
         batch = _batch_proof(repo, landed, branch, required, profile_home)
         if batch:
