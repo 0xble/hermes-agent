@@ -16,8 +16,8 @@ from tests.waiting import async_wait_until
 
 
 class Adapter(BasePlatformAdapter):
-    def __init__(self):
-        super().__init__(PlatformConfig(enabled=True, token='owned-fixture'), Platform.TELEGRAM)
+    def __init__(self, platform=Platform.TELEGRAM):
+        super().__init__(PlatformConfig(enabled=True, token='owned-fixture'), platform)
         self.sent = []
         self.turn_started = defaultdict(asyncio.Event)
 
@@ -29,7 +29,8 @@ class Adapter(BasePlatformAdapter):
 
     async def send(self, chat_id, content, reply_to=None, metadata=None):
         self.sent.append(content)
-        return SendResult(success=True, message_id=f'sent-{len(self.sent)}')
+        message_id = f'1700000000.{len(self.sent):06d}' if self.platform == Platform.SLACK else f'sent-{len(self.sent)}'
+        return SendResult(success=True, message_id=message_id)
 
     async def edit_message(self, chat_id, message_id, content, *, finalize=False):
         return SendResult(success=True, message_id=message_id)

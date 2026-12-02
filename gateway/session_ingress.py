@@ -225,7 +225,8 @@ async def _hand_over_turn_marker(authority, admission_id, event):
 
 
 def _move_marker(source, target):
-    for name in ('_reply_latency_receipt', '_terminal_reply_latency_receipt'):
+    # The adapter sends from a different event than the one that persisted the assistant row.
+    for name in ('_reply_latency_receipt', '_terminal_reply_latency_receipt', '_transcript_message_uid'):
         if hasattr(source, name):
             setattr(target, name, getattr(source, name))
     for name in _MARKER_FIELDS:
