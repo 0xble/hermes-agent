@@ -89,7 +89,11 @@ from `tui_gateway.prompt_turn._goal_followup_after_turn` after
 the turn that just completed, rather than letting the evaluator infer it from
 prose or queue state. Callers also pass the turn's wall-clock start as
 `turn_started_at`: user/external input pierces only waits whose `waiting_since`
-predates that start. A wait armed during the responding turn remains parked
+predates that start. An explicit timed wait (`waiting_explicit`, set by `goal_set
+wait`, `wait_for_seconds` and a judge `wait_until`) is not pierced by a typed user
+message: the message gets its normal reply, and the wake time owns the next goal
+continuation. Automatic backoff and gap waits, live pid/session barriers and
+external events still pierce as before. A wait armed during the responding turn remains parked
 while its barrier holds, without a judge call or continuation. Missing turn-start
 metadata retains legacy piercing behavior. Timed expiry, delegation lifts and
 autonomy timers still release barriers normally:

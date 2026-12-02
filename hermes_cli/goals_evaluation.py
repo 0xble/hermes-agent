@@ -15,6 +15,34 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def render_background_block(background_processes: list[dict[str, Any]] | None) -> str:
+    """Render running background processes for the goal judge prompt."""
+    from hermes_cli.goals import JUDGE_BACKGROUND_BLOCK_TEMPLATE, _truncate
+
+    lines: list[str] = []
+    for process in background_processes or []:
+        if not isinstance(process, dict) or process.get("status") == "exited" or not process.get("pid"):
+            continue
+        command = _truncate(str(process.get("command") or "").replace("\n", " ").strip(), 120)
+        tail = _truncate(str(process.get("output_preview") or "").replace("\n", " ").strip(), 120)
+        line = f"- pid {process['pid']}"
+        if process.get("session_id"):
+            line += f" / session {process['session_id']}"
+        line += f": {command}"
+        if process.get("uptime_seconds") is not None:
+            line += f" (running {process['uptime_seconds']}s)"
+        watch_patterns = process.get("watch_patterns")
+        if watch_patterns:
+            matched = " [already matched]" if process.get("watch_hit") else ""
+            line += f" | watch_patterns={watch_patterns}{matched}"
+        elif process.get("notify_on_complete"):
+            line += " | notify_on_complete"
+        if tail:
+            line += f" | recent output: {tail}"
+        lines.append(line)
+    return JUDGE_BACKGROUND_BLOCK_TEMPLATE.format(background_lines="\n".join(lines)) if lines else ""
+
+
 class GoalEvaluationConflict(Exception):
     """A command or another evaluator changed the state being judged."""
 
