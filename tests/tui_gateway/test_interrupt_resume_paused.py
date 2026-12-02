@@ -162,7 +162,7 @@ def test_a_correction_the_paused_turn_takes_keeps_the_pause(sid, complete, verb)
     """An accepted steer or redirect replaces the turn's inflight record with a copy (``_record_inflight_correction``);
     it is the same turn, so its completion still says ``paused``."""
     session = running(sid)
-    session["agent"] = SimpleNamespace(steer=lambda text: True, redirect=lambda text: True,
+    session["agent"] = SimpleNamespace(steer=lambda text, *, human: human, redirect=lambda text, *, human: human,
                                        _supports_active_turn_redirect=True)
     before = session["inflight_turn"]
 

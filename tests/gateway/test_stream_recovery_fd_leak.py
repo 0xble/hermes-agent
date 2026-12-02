@@ -19,7 +19,7 @@ from tests.gateway.test_delivery_ledger_fd_leak import _track_connections
 @pytest.fixture
 def tracked(monkeypatch, tmp_path):
     monkeypatch.setattr(dl, "_db_path", lambda: tmp_path / "state.db")
-    return _track_connections(monkeypatch)
+    return _track_connections(monkeypatch, tmp_path)
 
 
 def _exercise():

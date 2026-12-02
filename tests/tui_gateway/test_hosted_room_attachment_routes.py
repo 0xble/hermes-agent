@@ -12,7 +12,7 @@ from __future__ import annotations
 import threading
 import time
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType
 
 import pytest
 
@@ -29,7 +29,7 @@ from tests.tui_gateway.test_hosted_room_driver_runtime import (
 from tui_gateway.hosted_room_driver import HostedRoomRuntime
 from tui_gateway.hosted_room_peer_transport import PeerHostedRoomTransport, PeerMemberRoute
 from tui_gateway.hosted_room_server_rpc import HostedRoomServerRPC
-from persistence.gateway.hosted_rooms import HostedTaskIdentity, TERMINAL_STATUSES
+from persistence.gateway.hosted_rooms import HostedPlacement, HostedTaskIdentity, TERMINAL_STATUSES
 from persistence_assembly import open_persistence, profile_scope
 
 
@@ -102,7 +102,8 @@ def _server_module():
         params["_hosted_terminal_callback"]({"status": "settled", "text": "Read it."})
         return {"id": rid, "result": {"status": "streaming"}}
 
-    server = SimpleNamespace(
+    server = ModuleType("fake_hosted_room_server")
+    vars(server).update(
         _methods={
             "session.list": ok({"sessions": []}),
             "session.create": ok({"session_id": "runtime"}),
@@ -123,9 +124,9 @@ def _server_module():
 _LEASE_TTL_SECONDS = 30.0
 
 
-def _legacy_runtime(store, rpc: HostedRoomServerRPC, **kwargs) -> HostedRoomRuntime:
+def _legacy_runtime(store, rpc: HostedRoomServerRPC, *, placement: HostedPlacement = "profile", **kwargs) -> HostedRoomRuntime:
     return HostedRoomRuntime(
-        store=store, placement="profile", rooms=[BINDING], rpc=rpc, turn_lock=RecordingTurnLocks(),
+        store=store, placement=placement, rooms=[BINDING], rpc=rpc, turn_lock=RecordingTurnLocks(),
         lease_ttl_seconds=_LEASE_TTL_SECONDS, poll_interval_seconds=0.01, **kwargs)
 
 
@@ -193,7 +194,7 @@ def test_legacy_route_still_runs_a_turn_without_a_file(db: Path, store):
     server, submits = _server_module()
     # Lease expiry is not the fault under test.
     now = time.time()
-    runtime = _legacy_runtime(db, HostedRoomServerRPC(server), clock=lambda: now)
+    runtime = _legacy_runtime(store, HostedRoomServerRPC(server), clock=lambda: now)
 
     task = _run_until_settled_or_error(runtime, store, identity)
 
