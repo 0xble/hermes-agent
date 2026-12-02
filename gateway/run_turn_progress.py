@@ -531,7 +531,14 @@ class GatewayTurnProgressMixin:
         return groups + ([current] if current else [])
 
     async def _send_progress_text(self, st, text: str):
-        result = await send_progress_text(st, self._ctx, text)
+        ctx = getattr(self, "_ctx")
+        try:
+            result = await send_progress_text(st, self._ctx, text)
+        except asyncio.CancelledError:
+            # The request may already have posted a card whose id this turn will never see.
+            from gateway.status_delivery import log_card_send
+            log_card_send(ctx, "tool_progress", None, "skipped", "cancelled_in_flight")
+            raise
         self._track_progress_result(result)
         return result
 
