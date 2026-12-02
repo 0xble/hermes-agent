@@ -279,11 +279,11 @@ async def test_the_owner_records_the_loss_on_the_board_and_one_tick_disposes_of_
     records nothing; a real loss leaves one worker_lost event that the next tick books."""
     import asyncio
     from types import SimpleNamespace
-    from gateway.session_managed_worker import _record_lost_attempt
+    from gateway.session_managed_worker import _ManagedWorkerStopped, _record_lost_attempt
     run_id = board.running("t_owner", claim_expires_in=900, heartbeat_age=30)
     policy = _owner_policy(board, "t_owner", run_id)
     authority = SimpleNamespace()
-    for exc, reason in [(RuntimeError(), "managed_worker_stopped"), (RuntimeError(), "stale_generation"),
+    for exc, reason in [(_ManagedWorkerStopped(), "managed_worker_stopped"), (RuntimeError(), "stale_generation"),
                         (asyncio.CancelledError(), "CancelledError"),
                         (RuntimeError(), "managed_worker_failed")]:
         recording = _record_lost_attempt(authority, policy, exc, reason, None)

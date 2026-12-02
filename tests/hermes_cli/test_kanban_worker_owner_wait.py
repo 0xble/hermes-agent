@@ -67,8 +67,8 @@ async def _no_sleep(_seconds):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("exit_code", [None, 1, 79])
-async def test_admitted_worker_outlasts_the_update_fence_or_reads_its_result(monkeypatch, tmp_path, exit_code):
+@pytest.mark.parametrize("exit_code, receipt_status", [(None, "terminal"), (1, "unknown"), (79, "unknown"), (None, "unknown")])
+async def test_admitted_worker_outlasts_the_update_fence_or_reads_its_result(monkeypatch, tmp_path, exit_code, receipt_status):
     """An update may hide the receipt longer than the silence limit without ending the attempt."""
     from gateway import session_kanban
 
@@ -86,7 +86,7 @@ async def test_admitted_worker_outlasts_the_update_fence_or_reads_its_result(mon
                 return {"session_id": "s1", "receipt": {"status": "started", "admission_id": "a1"}}
             if connections == 1:
                 raise gateway_client.GatewayClientError(gateway_client.DISCONNECTED)
-            return {"status": "terminal"}
+            return {"status": receipt_status}
 
     @asynccontextmanager
     async def connect():
@@ -108,5 +108,10 @@ async def test_admitted_worker_outlasts_the_update_fence_or_reads_its_result(mon
     monkeypatch.setattr(gateway_client, "connect_gateway", connect)
     monkeypatch.setattr(session_kanban, "worker_result", result)
     monkeypatch.delenv("HERMES_TUI_GATEWAY_URL", raising=False)
-    assert await kanban_worker_client.run({"task_id": "t1"}, tmp_path / "kanban.db") == (exit_code or 0)
+    params, board_db = {"task_id": "t1"}, tmp_path / "kanban.db"
+    if exit_code is None and receipt_status == "unknown":
+        with pytest.raises(gateway_client.GatewayClientError, match="Kanban execution unknown; retained by owner"):
+            await kanban_worker_client.run(params, board_db)
+    else:
+        assert await kanban_worker_client.run(params, board_db) == (exit_code or 0)
     assert requests == ["kanban.run", "prompt.receipt"] + (["prompt.receipt"] if exit_code is None else [])
