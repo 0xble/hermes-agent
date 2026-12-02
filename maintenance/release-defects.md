@@ -1307,6 +1307,33 @@ Fork-Patch-Backfill: d5c27cacec1af29ca931b6995ac55af59da13305; release-sync
   `install_recovery_lock_path` while preserving the legacy lock check and holding that fence
   through deletion. Guard: `scripts/run_tests.sh tests/pm/test_install_states_gc.py`.
 
+## v0.23.5 published sync attribution
+
+The published round-3 handoff and its follow-up source repairs are release-sync
+adaptations. Bind the missing trailers to the exact published diffs rather than
+rewriting the shared branch or moving the trailer floor. These records identify
+the changes, not their qualification or the disposition of the coverage they touch.
+
+| Published commit | Change |
+| --- | --- |
+| `65fb0b19b47b` | Round-3 merge handoff, including the persistence and gateway ports |
+| `c197c5e21ce0` | Cron and SQLite reconciliation |
+| `32a11bac545b` | Upstream-only release workflow test disposition and fixture ports |
+| `d5ab2a075dfd` | Codex image-scan arity and persistence fixture ports |
+| `af393f3e09ce` | Notice, pruning, and cooldown fixture ports |
+| `e3b76436f7d1` | Ownership and idle-compaction fixture ports |
+| `86ea0e049c57` | Prompt surface snapshot regeneration |
+| `393bbbebc9fe` | Compression cooldown test port to the messages handle |
+
+Fork-Patch-Backfill: 3fc894a2ea974cd3f28503c0729e7409fe8afd20; release-sync
+Fork-Patch-Backfill: a66e2192853d05e237a81479c4198c8745036219; release-sync
+Fork-Patch-Backfill: f87a9b17ebc3e36dfae17fcd50b801d9218cb936; release-sync
+Fork-Patch-Backfill: f27693d00e5e93f2fab9aaa2907aa4776959b357; release-sync
+Fork-Patch-Backfill: caacf09f7f71e1cd42697e7170844d9c611b7fd8; evidence
+Fork-Patch-Backfill: 2895d75cbcc5f6a55f513bdca2efac7bea36dae9; evidence
+Fork-Patch-Backfill: 7019b3bcad674fb96d60771eaeb83dc2778037eb; evidence
+Fork-Patch-Backfill: c9abf2698be92c6b9da8e43c84e6e7e48f3f7767; evidence
+
 ## Gateway Subcommand Exit Codes
 
 - Fork patch identity: `gateway-cli-exit-code`.
