@@ -18,9 +18,9 @@ from tools.mcp import discovery
 board = managed_loss_tests.board
 
 
-def _attempt(board, *, admitted):
+def _attempt(board):
     tid = 't_budget'
-    run_id = board.running(tid, owner=admitted, admission=('terminal', 'unknown'))
+    run_id = board.running(tid, admission=('unknown', None))
     # One more charged attempt would trip the breaker.
     board.conn.execute('UPDATE tasks SET consecutive_failures=? WHERE id=?',
                        (kbd.DEFAULT_FAILURE_LIMIT - 1, tid))
@@ -56,7 +56,7 @@ def _book_exit(board, params, code, *, infrastructure):
 
 @pytest.mark.parametrize('phase', ['mcp-discovery', 'after-model', 'wrong-interpreter'])
 def test_lost_managed_attempt_retry_budget(board, monkeypatch, phase):
-    params, db = _attempt(board, admitted=True)
+    params, db = _attempt(board)
     policy = SimpleNamespace(toolsets=['mcp_peer'], kanban_json=json.dumps(dict(params, db=db)))
     pid = board.state(params['task_id'])['worker_pid'] + 10000
     with board.conn:
