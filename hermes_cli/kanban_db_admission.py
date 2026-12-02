@@ -10,8 +10,11 @@ card. Everything else names the gate holding it.
 
 from __future__ import annotations
 
+import logging
 import time
 from typing import Any, Optional
+
+logger = logging.getLogger(__name__)
 
 ADMISSION_REASONS = (
     "eligible",
@@ -78,7 +81,6 @@ def ready_admission(
     max_in_progress: Optional[int] = None,
     max_in_progress_per_profile: Optional[int] = None,
     default_assignee: Optional[str] = None,
-    now: Optional[int] = None,
 ) -> dict[str, dict]:
     """``{task_id: {"reason", "detail", ...}}`` for every unclaimed ready card, in dispatch order.
 
@@ -89,7 +91,6 @@ def ready_admission(
     """
     from hermes_cli import kanban_db_dispatch as kbd
 
-    now_ts = int(now if now is not None else time.time())
     result = kbd.DispatchResult()
     # Same tick-level gate the dispatcher runs. The throwaway result takes the holds.
     may_spawn, budget = kbd._tick_spawn_budget(
@@ -182,7 +183,8 @@ def configured_ready_admission(conn, *, board: Optional[str] = None) -> dict[str
         cfg = load_config_readonly() or {}
         kanban_cfg = cfg.get("kanban") if isinstance(cfg, dict) else None
         kanban_cfg = kanban_cfg if isinstance(kanban_cfg, dict) else {}
-    except Exception:
+    except (ImportError, OSError, ValueError):
+        logger.warning("kanban config unreadable, using dispatcher defaults", exc_info=True)
         kanban_cfg = {}
     return ready_admission(
         conn,

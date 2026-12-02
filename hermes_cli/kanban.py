@@ -9,8 +9,10 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import logging
 import os
 import shlex
+import sqlite3
 import sys
 import time
 from pathlib import Path
@@ -643,7 +645,9 @@ def _cmd_diagnostics(args: argparse.Namespace) -> int:
         from hermes_cli import kanban_db_admission as kba
         try:
             admission = kba.configured_ready_admission(conn)
-        except Exception:
+        except (sqlite3.Error, OSError, ValueError):
+            logging.getLogger(__name__).warning(
+                "admission reasons unavailable for diagnostics", exc_info=True)
             admission = {}
         ready_since = {}
         if admission:
