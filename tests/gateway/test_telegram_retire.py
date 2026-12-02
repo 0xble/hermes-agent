@@ -831,7 +831,8 @@ async def test_working_in_a_failed_topic_keeps_it(runtime, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_cancel_during_an_automatic_retry_wins(runtime, monkeypatch):
+async def test_cancel_during_an_automatic_retry_wins(runtime, setup_retire, monkeypatch):
+    _, _, _, meta = setup_retire
     clock = [1000.0]
     monkeypatch.setattr(retire.time, "time", lambda: clock[0])
     monkeypatch.setattr("gateway.telegram_retire_work.prepare", AsyncMock(side_effect=RuntimeError("handoff failed")))
@@ -843,9 +844,9 @@ async def test_cancel_during_an_automatic_retry_wins(runtime, monkeypatch):
     def peek(_key):
         calls["n"] += 1
         if calls["n"] == 2:  # inside request(), after the retry read the failed generation
-            raw = await runtime.persistence.aio.state_meta.get(meta_key)
+            raw = meta[meta_key]
             cancelled = {**json.loads(raw), "phase": "cancelled", "generation": "user-cancel"}
-            await runtime.persistence.aio.state_meta.set(meta_key, json.dumps(cancelled))
+            meta[meta_key] = json.dumps(cancelled)
         return "session-1"
     runtime.session_store.peek_session_id = MagicMock(side_effect=peek)
     clock[0] += retire._AUTO_RETRY_BASE_SECONDS
@@ -871,7 +872,8 @@ async def test_unresolved_closing_note_is_retried_automatically_with_a_fresh_gen
 
 
 @pytest.mark.asyncio
-async def test_user_message_during_an_automatic_retry_wins(runtime, monkeypatch):
+async def test_user_message_during_an_automatic_retry_wins(runtime, setup_retire, monkeypatch):
+    _, _, _, meta = setup_retire
     clock = [1000.0]
     monkeypatch.setattr(retire.time, "time", lambda: clock[0])
     monkeypatch.setattr("gateway.telegram_retire_work.prepare", AsyncMock(side_effect=RuntimeError("handoff failed")))
@@ -884,8 +886,8 @@ async def test_user_message_during_an_automatic_retry_wins(runtime, monkeypatch)
     def peek(_key):
         calls["n"] += 1
         if calls["n"] == 2:  # inside request(): the user's message is recorded meanwhile
-            raw = await runtime.persistence.aio.state_meta.get(meta_key)
-            await runtime.persistence.aio.state_meta.set(meta_key, json.dumps({**json.loads(raw), "user_active_at": clock[0]}))
+            raw = meta[meta_key]
+            meta[meta_key] = json.dumps({**json.loads(raw), "user_active_at": clock[0]})
         return "session-1"
     runtime.session_store.peek_session_id = MagicMock(side_effect=peek)
     clock[0] += retire._AUTO_RETRY_BASE_SECONDS

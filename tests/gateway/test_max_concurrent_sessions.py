@@ -138,7 +138,9 @@ async def test_capped_plugin_injection_requeues_its_claim(tmp_path, monkeypatch)
             await authority._drain(ref)  # Settle the fixture's human seed without a provider.
         runner.config.max_concurrent_sessions = 1
         _occupy_session(runner)
-        monkeypatch.setattr(retry, 'time', SimpleNamespace(time=lambda: 1000.0))
+        clock = SimpleNamespace(time=lambda: 1000.0)
+        monkeypatch.setattr(retry, 'time', clock)
+        monkeypatch.setattr('persistence.sqlite.authority._automation_retry.time', clock)
         run_agent = AsyncMock(side_effect=AssertionError('the refused turn must not reach the agent'))
         monkeypatch.setattr(runner, '_handle_message_with_agent', run_agent)
         send = AsyncMock(side_effect=AssertionError('a machine turn must not post the limit notice'))
