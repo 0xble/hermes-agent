@@ -82,6 +82,21 @@ def test_show_defaults_to_env_task_id(worker_env):
     assert "runs" in d
 
 
+def test_pr_reconciliation_uses_live_claim_only(worker_env, monkeypatch):
+    from hermes_cli import kanban_pr_resume as resume
+    from tools import kanban_tools as kt
+
+    def reconcile(_conn, task):
+        return {"action": "reuse_pr", "ticket": task.id}
+
+    monkeypatch.setattr(resume, "reconcile_pr", reconcile)
+    out = json.loads(kt._handle_show({"reconcile_pr": True}))
+    assert out["pr_reconciliation"] == {"action": "reuse_pr", "ticket": worker_env}
+    monkeypatch.setenv("HERMES_KANBAN_RUN_ID", "99999")
+    stale = json.loads(kt._handle_show({"reconcile_pr": True}))
+    assert "requires the current dispatcher claim" in stale["error"]
+
+
 def test_show_bare_call_outside_worker_returns_orientation_not_error(monkeypatch, worker_env):
     """#91431: chat profiles with the kanban toolset call kanban_show bare to orient
     themselves; with no dispatcher task in scope there is nothing to show, so the

@@ -57,6 +57,7 @@ KANBAN_SHOW_SCHEMA = _schema(
     ),
     {
         "task_id": _prop("string", _DESC_TASK_ID_DEFAULT),
+        "reconcile_pr": _prop("boolean", "Current worker only: check its existing GitHub PR at the edit/publish boundary instead of returning full task state."),
     },
     [],
 )
