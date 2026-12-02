@@ -12,13 +12,18 @@ NOTICE = ('An interrupted turn was not re-run. Its actions may have taken effect
 _NOTICE_TIMEOUT_S = 5
 
 
+def _enabled(authority):
+    runner = authority.runner
+    registry = getattr(runner, 'session_authorities', None)
+    profile = registry.profile_name(authority) if registry is not None else None
+    config = ((getattr(runner, '_profile_configs', None) or {}).get(profile) if profile is not None
+              else getattr(runner, 'config', None))
+    return getattr(config, 'auto_discard_lost_chat_turns', False) is True
+
+
 def eligible(authority, live, row):
     """Only ordinary native chat input. Keep other producers and ambiguous merges on their own paths."""
-    if live is None or live.detached:
-        return False
-    source = live.source
-    if (source is None or not source.chat_id or not automatic_notices_allowed(source)
-            or source.platform in (Platform.LOCAL, Platform.API_SERVER, Platform.WEBHOOK)):
+    if not _enabled(authority) or live is None or live.detached:
         return False
     payload = row['payload']
     native = payload.get('native_text_v1')
@@ -28,17 +33,14 @@ def eligible(authority, live, row):
             or any(key in native for key in ('automation', 'webhook_delivery', 'synthetic'))
             or native.get('absorbed_synthetic', []) != []):
         return False
-    runner = authority.runner
-    registry = getattr(runner, 'session_authorities', None)
-    profile = registry.profile_name(authority) if registry is not None else None
-    config = ((getattr(runner, '_profile_configs', None) or {}).get(profile) if profile is not None
-              else getattr(runner, 'config', None))
-    return getattr(config, 'auto_discard_lost_chat_turns', False) is True
+    source = live.source
+    return (bool(getattr(source, 'chat_id', None)) and automatic_notices_allowed(source)
+            and source.platform not in (Platform.LOCAL, Platform.API_SERVER, Platform.WEBHOOK))
 
 
 async def settle_lost_chat(authority, ref, live):
     """Resolve the lost head on its authorized route. True asks the drain to re-read the FIFO."""
-    if authority._drain_stopping(ref, live):
+    if not _enabled(authority) or authority._drain_stopping(ref, live):
         return False
     route_epoch = authority.route_epoch(live.route)
     rows = await asyncio.to_thread(list_session_admissions, authority.db, session_id=ref.session_id)
