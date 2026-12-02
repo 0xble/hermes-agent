@@ -203,8 +203,8 @@ KANBAN_BLOCK_SCHEMA = _schema(
 KANBAN_SCHEDULE_SCHEMA = _schema(
     "kanban_schedule",
     (
-        "Park your current task in the 'scheduled' state while it waits for "
-        "time or an external event. This ends the current run and makes the "
+        "Park your task as 'scheduled' while it waits for a time or event. "
+        "This ends the current run and makes the "
         "task non-dispatchable. With an ``until`` deadline (or a "
         "``SCHEDULED_UNTIL=<ISO8601>`` marker in ``reason``) the dispatcher "
         "wakes it automatically once the deadline passes; without one "
