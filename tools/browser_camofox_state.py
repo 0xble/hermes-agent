@@ -70,11 +70,14 @@ def _configured_servers() -> Dict[str, Dict[str, str]]:
     Keep malformed alias entries so a typo cannot silently send a named
     account to the default server.
     """
-    try:
-        from hermes_cli.config import load_config
-        raw = load_config().get("browser", {}).get("camofox", {}).get("servers")
-    except Exception:
-        return {}
+    from hermes_cli.config import load_config
+
+    from hermes_cli.config_read_errors import FailedConfigRead
+
+    config = load_config()
+    if isinstance(config, FailedConfigRead):
+        raise ValueError("Cannot read Camofox server configuration") from config.read_error
+    raw = config.get("browser", {}).get("camofox", {}).get("servers")
     if raw is not None and not isinstance(raw, dict):
         raise ValueError("browser.camofox.servers must be a mapping")
     servers: Dict[str, Dict[str, str]] = {}

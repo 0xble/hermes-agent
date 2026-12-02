@@ -504,6 +504,19 @@ def test_invalid_dedicated_alias_entry_never_requests_default(monkeypatch, entry
     request.assert_not_called()
 
 
+def test_unreadable_server_config_never_requests_default(monkeypatch):
+    from hermes_cli.config_read_errors import FailedConfigRead
+    from tools import browser_camofox as camofox
+
+    fallback = FailedConfigRead(error=OSError("unreadable browser config"))
+    monkeypatch.setattr("hermes_cli.config.load_config", lambda: fallback)
+    with patch.object(camofox, "_request") as request:
+        result = json.loads(camofox.camofox_navigate("https://example.com", task_id="t-mac", account="lpg"))
+    assert result["success"] is False
+    assert "Cannot read Camofox server configuration" in result["error"]
+    request.assert_not_called()
+
+
 def test_dedicated_requests_reject_api_redirects(monkeypatch):
     import requests
     from tools import browser_camofox as camofox
