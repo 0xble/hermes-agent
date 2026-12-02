@@ -1351,6 +1351,17 @@ wrapped. Takes effect on the next gateway start. The guard is process-wide, so
 under multiplexing only the launching profile's `config.yaml` sets it; a
 secondary profile's value is ignored.
 
+## Lost Chat Turn Recovery
+
+Opt in to automatic recovery when a restart or worker loss leaves an ordinary chat turn unfinished:
+
+```yaml
+gateway:
+  auto_discard_lost_chat_turns: true
+```
+
+Hermes verifies the original route and sender before moving on. It saves an answer it already captured, if available. Otherwise it records the interruption and attempts 1 short notice in the same chat or topic. Either way, it never re-runs the lost turn and processes saved messages in order. This setting does not change `/stop` or the recovery rules for automation, detached sessions, or local clients. It defaults to `false` and takes effect on gateway startup.
+
 ## Gateway Restart Drain
 
 When the gateway stops or restarts (SIGTERM, `hermes update`, `hermes gateway stop`, or the final
