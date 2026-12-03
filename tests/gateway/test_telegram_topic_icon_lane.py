@@ -291,6 +291,67 @@ async def test_newer_explicit_title_does_not_wait_on_an_in_flight_icon_edit(tmp_
         await _settle_icon(runner)
 
 
+@pytest.mark.anyio
+async def test_automatic_rename_in_flight_does_not_overwrite_a_later_explicit_title(tmp_path, monkeypatch):
+    """An automatic rename paused in its icon pick must not write its older name over /title."""
+    runner, adapter, _ = _runner(tmp_path, extra={"auto_topic_icons": True})
+    monkeypatch.setattr("agent.title_generator.pick_topic_icon", lambda *a, **k: "📈")
+    picking, release_pick = asyncio.Event(), asyncio.Event()
+    real_select = runner._select_telegram_topic_icon
+
+    async def paused_select(*args, **kwargs):
+        if kwargs.get("model_icon") == "auto-pause":
+            picking.set()
+            await release_pick.wait()
+            kwargs["model_icon"] = None
+        return await real_select(*args, **kwargs)
+
+    runner._select_telegram_topic_icon = paused_select
+    auto = asyncio.create_task(runner._rename_telegram_topic_for_session_title(
+        _source(), "sess-1", "Automatic Name", model_icon="auto-pause"))
+    try:
+        await asyncio.wait_for(picking.wait(), 5)
+        assert await asyncio.wait_for(
+            runner._rename_telegram_topic_explicit(_source(), "sess-1", "User Name"), 1.0) is True
+    finally:
+        release_pick.set()
+        await auto
+        await _settle_icon(runner)
+    names = [c.kwargs["name"] for c in adapter.rename_dm_topic.await_args_list if c.kwargs["name"] is not None]
+    assert names == ["User Name"]
+
+
+@pytest.mark.anyio
+async def test_overlapping_explicit_titles_apply_the_newest_requests_icon(tmp_path, monkeypatch):
+    """A's delayed rename response must not cancel B's icon or schedule A's icon over B."""
+    runner, adapter, _ = _runner(tmp_path, extra={"auto_topic_icons": True})
+    picked = []
+    monkeypatch.setattr("agent.title_generator.pick_topic_icon",
+                        lambda title, *a, **k: (picked.append(title), "📈")[1])
+    a_sent, release_a = asyncio.Event(), asyncio.Event()
+
+    async def rename(**kwargs):
+        if kwargs.get("name") == "Name A":
+            a_sent.set()
+            await release_a.wait()
+        return True
+
+    adapter.rename_dm_topic = AsyncMock(side_effect=rename)
+    first = asyncio.create_task(runner._rename_telegram_topic_explicit(_source(), "sess-1", "Name A"))
+    try:
+        await asyncio.wait_for(a_sent.wait(), 5)
+        assert await runner._rename_telegram_topic_explicit(_source(), "sess-1", "Name B") is True
+        b_task = next(iter(runner.__dict__["_explicit_title_icon_tasks"].values()))
+        release_a.set()
+        assert await first is True
+        assert next(iter(runner.__dict__["_explicit_title_icon_tasks"].values()), b_task) is b_task
+    finally:
+        release_a.set()
+        await _settle_icon(runner)
+    assert picked == ["Name B"]
+    assert adapter.rename_dm_topic.await_args.kwargs["icon_custom_emoji_id"] == "id-chart"
+
+
 def test_pending_icon_picks_are_keyed_per_profile(tmp_path):
     runner, _adapter, _ = _runner(tmp_path, extra={})
     other = _source()

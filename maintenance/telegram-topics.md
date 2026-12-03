@@ -78,6 +78,7 @@ authorized for this change.
   selection helper as automatic renames, and replaces a manual icon (automatic renames never do).
   The rename and reply go out first. The pick runs in the background and applies an icon-only
   edit when the model answers, and a newer `/title` in the same topic cancels a pending pick.
+  An automatic rename that started before a `/title` landed drops its older name.
   Any icon Hermes writes clears the adapter's remembered manual icon for that topic; see
   [explicit title receipts](telegram-title-receipts.md).
 - `preserve_manual_topic_icons` relies on a Bot API `StatusUpdate` handler that observes
