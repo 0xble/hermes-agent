@@ -359,6 +359,21 @@ def local_conversation_ids(conn, session_id):
     return list(dict.fromkeys([owner, *(sid for sid in lineage if isinstance(sid, str))]))
 
 
+# Receipts whose lineage has more than one segment. A valid receipt's lineage starts at its own id
+# and ends at its entry's session (validate_local_lineage), with no repeats, so it has more than one
+# segment exactly when the entry no longer points at the receipt's own id. The covering route index
+# already stores each receipt's parsed entry session id, so the scan compares index columns and
+# reads receipt JSON (each carries a frozen config snapshot of tens of KB) only for those few rows.
+# The JSON predicate stays as the final filter, so the rows are the same as the old full parse.
+# The literal GLOB is the partial index's own predicate: a bound GLOB cannot imply it.
+_MULTI_SEGMENT_RECEIPTS_SQL = (
+    "SELECT value FROM state_meta INDEXED BY idx_state_meta_local_policy_route "
+    f"WHERE key GLOB '{POLICY_PREFIX}*' "
+    "AND (CASE WHEN json_valid(value) THEN json_extract(value, '$.entry.session_id') END) "
+    f"IS NOT substr(key, {len(POLICY_PREFIX) + 1}) "
+    "AND json_valid(value) AND json_array_length(value, '$.lineage') > 1")
+
+
 def local_lineage_index(conn):
     """``(superseded, heads)`` for listing a local conversation as one row, as
     ``acp_adapter.catalog`` does: a canonical reset keeps the creation id as the owner and moves the
@@ -367,8 +382,13 @@ def local_lineage_index(conn):
     reset segment to ``(owner, lineage)`` for the row that represents the conversation. A delete
     of that row removes the whole lineage (``hermes_state_mutation_guards.delete_targets``)."""
     superseded, heads = set(), {}
-    rows = conn.execute("SELECT value FROM state_meta WHERE key GLOB ? AND json_valid(value) "
-                        "AND json_array_length(value, '$.lineage') > 1", (POLICY_PREFIX + '*',)).fetchall()
+    try:
+        rows = conn.execute(_MULTI_SEGMENT_RECEIPTS_SQL).fetchall()
+    except sqlite3.OperationalError as exc:
+        # Stores created before the route index still answer correctly, only slower.
+        if 'idx_state_meta_local_policy_route' not in str(exc) and 'no query solution' not in str(exc):
+            raise
+        rows = conn.execute(_MULTI_SEGMENT_RECEIPTS_SQL.replace(' INDEXED BY idx_state_meta_local_policy_route', '')).fetchall()
     for (raw,) in rows:
         receipt = json.loads(raw)
         owner, lineage = receipt.get('session_id'), receipt.get('lineage')
