@@ -12,7 +12,7 @@ OLD_URL = f"https://github.com/{REPO}/pull/{OLD}"
 
 
 def _router(monkeypatch, *, old_state="CLOSED", timeline=None, new_merged=True,
-            new_conclusion="success", new_state="MERGED"):
+            new_conclusion="success", new_state="MERGED", new_merge=NEW_MERGE, new_base="main"):
     timeline = [[{"event": "cross-referenced", "source": {"issue": {
         "number": NEW, "pull_request": {"url": "u"}, "repository": {"full_name": REPO}}}}]] if timeline is None else timeline
     seen = []
@@ -39,8 +39,8 @@ def _router(monkeypatch, *, old_state="CLOSED", timeline=None, new_merged=True,
                 "id": 9, "name": "ci", "head_sha": NEW_HEAD, "app": {"id": 1}, "status": "completed",
                 "conclusion": new_conclusion, "html_url": "https://github.com/acme/repo/actions/runs/9"}]}]
         if endpoint == f"repos/{REPO}/pulls/{NEW}":
-            return {"head": {"sha": NEW_HEAD}, "base": {"ref": "main"}, "state": "closed",
-                    "merged": new_merged, "merge_commit_sha": NEW_MERGE if new_merged else None}
+            return {"head": {"sha": NEW_HEAD}, "base": {"ref": new_base}, "state": "closed",
+                    "merged": new_merged, "merge_commit_sha": new_merge if new_merged else None}
         raise AssertionError(endpoint)
 
     monkeypatch.setattr(acc, "_api", api)
@@ -53,6 +53,7 @@ def test_closed_pr_superseded_by_a_merged_pr_is_accepted(monkeypatch):
     assert receipt["ok"], receipt
     assert receipt["proof"] == "superseded"
     assert receipt["superseded_by"] == f"https://github.com/{REPO}/pull/{NEW}"
+    assert receipt["superseding_merge_commit"] == NEW_MERGE and NEW_MERGE in receipt["detail"]
     assert receipt["head_sha"] == OLD_HEAD and receipt["superseding"]["head_sha"] == NEW_HEAD
 
 
@@ -62,6 +63,9 @@ def test_closed_pr_superseded_by_a_merged_pr_is_accepted(monkeypatch):
         "number": NEW, "pull_request": {"url": "u"}, "repository": {"full_name": "other/repo"}}}}]]},
     {"timeline": [[{"event": "cross-referenced", "source": {"issue": {"number": NEW}}}]]},
     {"new_merged": False},
+    {"new_merge": None},
+    {"new_merge": "not-a-sha"},
+    {"new_base": "develop"},
     {"new_conclusion": "failure"},
 ])
 def test_closed_pr_without_a_verified_superseding_merge_stays_rejected(monkeypatch, fault):

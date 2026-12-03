@@ -179,7 +179,7 @@ def collect_acceptance(contract: str, published_pr: str | None,
             if _superseding:
                 receipt.update(classification="stale", detail="A superseding PR cannot itself be a closed PR.")
                 return receipt
-            return _superseded_proof(receipt, repo, number, assignee, profile_home)
+            return _superseded_proof(receipt, repo, number, branch, assignee, profile_home)
         protection = (pr.get("baseRef") or {}).get("branchProtectionRule") or {}
         required = {(r["context"], (r.get("app") or {}).get("databaseId")) for r in protection.get("requiredStatusChecks", [])}
         rules = _api(f"repos/{repo}/rules/branches/{quote(branch, safe='')}?per_page=100",
@@ -221,7 +221,7 @@ def collect_acceptance(contract: str, published_pr: str | None,
         return receipt
 
 
-def _superseded_proof(receipt: dict, repo: str, number: int, assignee: str | None,
+def _superseded_proof(receipt: dict, repo: str, number: int, branch: str, assignee: str | None,
                       profile_home: str | None) -> dict:
     """Accept a CLOSED, unmerged PR only through a merged same-repo PR that cross-references it
     and passes the ordinary acceptance (landed-commit/queue-batch proof included)."""
@@ -239,14 +239,17 @@ def _superseded_proof(receipt: dict, repo: str, number: int, assignee: str | Non
                    detail=f"PR is closed without being merged and no merged PR in {repo} references it.")
     for other in candidates:
         pull = _api(f"repos/{repo}/pulls/{other}", profile_home=profile_home)
-        if pull.get("merged") is not True or not pull.get("merge_commit_sha"):
+        merge_sha = pull.get("merge_commit_sha")
+        if (pull.get("merged") is not True or not isinstance(merge_sha, str)
+                or not re.fullmatch(r"[0-9a-f]{40}", merge_sha)
+                or (pull.get("base") or {}).get("ref") != branch):
             continue
         url = f"https://github.com/{repo}/pull/{other}"
         sup = collect_acceptance(url, None, assignee, _superseding=True)
         if sup.get("ok"):
             return {**receipt, "ok": True, "classification": "success", "proof": "superseded",
-                    "superseded_by": url, "superseding": sup,
-                    "detail": f"PR closed unmerged; superseded by merged {url} ({sup.get('landed', {}).get('sha') or sup.get('head_sha')}), which passed acceptance."}
+                    "superseded_by": url, "superseding_merge_commit": merge_sha, "superseding": sup,
+                    "detail": f"PR closed unmerged; superseded by merged {url} (merge commit {merge_sha}), which passed acceptance."}
         receipt.update(classification=sup.get("classification", "missing"), superseded_by=url,
                        detail=f"PR closed unmerged; superseding {url} did not pass acceptance: {sup.get('detail') or sup.get('classification')}")
     return receipt
