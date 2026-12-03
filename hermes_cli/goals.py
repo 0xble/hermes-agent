@@ -3452,6 +3452,7 @@ class GoalManager(GoalPeersMixin, GoalAutonomyMixin, GoalStatusMixin, GoalRevisi
     def evaluate_after_turn(
         self, last_response: str, *, user_initiated: bool = True,
         external_event: bool = False,
+        notice_event: bool = False,
         turn_started_at: Optional[float] = None,
         background_processes: Optional[list[dict[str, Any]]] = None,
         active_delegations: int = 0,
@@ -3466,7 +3467,7 @@ class GoalManager(GoalPeersMixin, GoalAutonomyMixin, GoalStatusMixin, GoalRevisi
         """
         from hermes_cli.goals_evaluation import evaluate_goal_snapshot
         return evaluate_goal_snapshot(
-            self, last_response, user_initiated=user_initiated, external_event=external_event,
+            self, last_response, user_initiated=user_initiated, external_event=external_event, notice_event=notice_event,
             background_processes=background_processes, active_delegations=active_delegations,
             evidence_session_id=evidence_session_id, turn_started_at=turn_started_at,
         )
@@ -3474,6 +3475,7 @@ class GoalManager(GoalPeersMixin, GoalAutonomyMixin, GoalStatusMixin, GoalRevisi
     def _evaluate_after_turn(
         self, last_response: str, *, user_initiated: bool = True,
         external_event: bool = False,
+        notice_event: bool = False,
         turn_started_at: Optional[float] = None,
         background_processes: Optional[list[dict[str, Any]]] = None,
         active_delegations: int = 0,
@@ -3507,14 +3509,18 @@ class GoalManager(GoalPeersMixin, GoalAutonomyMixin, GoalStatusMixin, GoalRevisi
         # message still gets its own normal response, but it must not turn the wait into an
         # immediate goal continuation.  Otherwise every message while a goal is parked adds a
         # second delay and the scheduled wake is no longer the single owner of the next turn.
-        # Kanban notices and other delivered results get their own reply too, but the explicit
-        # deadline still owns the next continuation.  Live process/session barriers keep their
+        # Kanban notices (``notice_event``) get their own reply too, but the explicit
+        # deadline still owns the next continuation. Process, delegation, cron and relay
+        # deliveries still pierce.  Live process/session barriers keep their
         # older behavior because the message or event can be the evidence they needed.
         timed_wait_active = bool(
             state.waiting_explicit and state.waiting_until and state.waiting_until > time.time()
         )
         newer_than_wait = turn_started_at is None or state.waiting_since < turn_started_at
-        pierce_wait = newer_than_wait and not timed_wait_active and (external_event or user_initiated)
+        pierce_wait = newer_than_wait and (
+            (external_event and not (timed_wait_active and notice_event))
+            or (user_initiated and not timed_wait_active)
+        )
         if state.waiting_on_pid is not None or state.waiting_on_session is not None or getattr(state, "waiting_on_user_message", False):
             holds, age_notice, pause_reason = self._stage_live_barrier()
             # A real user message or delivered external event is fresh evidence: it pierces
