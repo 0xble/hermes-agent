@@ -902,11 +902,11 @@ def _bump_and_dedup_inner(result, name, args, kw, dedup_task_id):
             if (stub := dedup_skill_view(dedup_task_id, name, args.get("file_path"), parsed, result)) is not None:
                 return stub
             if resolved := parsed.get("name") or name:  # qualified forms return the canonical name
-                from tools.skill_usage import bump_use, bump_view
-                bump_view(str(resolved))
+                from tools.skill_usage import record_view_async
                 # Viewing is actively loading the skill to act on it — that counts as use
-                # (the curator's stale timer keys off last_used_at).
-                bump_use(str(resolved), task_id=kw.get("task_id"), session_id=kw.get("session_id"))
+                # (the curator's stale timer keys off last_used_at). Recorded off the return path:
+                # the .usage.json flock must never delay the skill text.
+                record_view_async(str(resolved), task_id=kw.get("task_id"), session_id=kw.get("session_id"))
     return result
 
 
