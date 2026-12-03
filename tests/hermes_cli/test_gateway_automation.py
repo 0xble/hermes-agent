@@ -105,9 +105,9 @@ def test_gateway_proxy_pierces_only_waits_predating_turn(cli, monkeypatch, turn_
     decision = mgr.evaluate_after_turn('report update', turn_started_at=turn_started_at)
 
     if turn_age is None or turn_age > 0:
-        judge.assert_called_once()
-        assert decision['should_continue'] is True
-        assert mgr.state.waiting_since == 0
+        judge.assert_not_called()
+        assert decision['should_continue'] is False
+        assert mgr.state.waiting_since == since
     else:
         judge.assert_not_called()
         assert decision['should_continue'] is False

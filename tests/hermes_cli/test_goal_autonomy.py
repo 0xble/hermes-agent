@@ -36,6 +36,12 @@ def manager():
     return mgr
 
 
+def agent_acts(db, name="terminal", args='{"command": "restart gateway"}', call_id="act1"):
+    db.append_message("autonomy", "assistant", "", tool_calls=[{
+        "id": call_id, "type": "function", "function": {"name": name, "arguments": args}}])
+    db.append_message("autonomy", "tool", '{"ok": true}', tool_name=name, tool_call_id=call_id)
+
+
 def proof(db):
     append_message(db, "autonomy", "tool", "suite: 12 passed; release readback matches abc1234",
                       tool_name="terminal", tool_call_id="proof")
@@ -135,7 +141,9 @@ def test_autonomous_contract_edits_cannot_retire_requirements(home, action):
 def test_blocked_judgment_keeps_a_wake_and_breaches_survive_replacement(home, monkeypatch, reason):
     _, db = home
     mgr = manager()
-    monkeypatch.setattr(goals, "judge_goal", lambda *a, **k: ("blocked", reason, False, None, False))
+    agent_acts(db)
+    monkeypatch.setattr(goals, "judge_goal", lambda *a, **k: (
+        "blocked", reason, False, {"breach_tool": "terminal"} if "violation" in reason else None, False))
     result = mgr.evaluate_after_turn("try another route", user_initiated=False)
     assert result["status"] == "active"
     assert result["verdict"] != "blocked"
@@ -371,8 +379,9 @@ def test_only_the_current_retirement_decides_inherited_history(home, monkeypatch
     mgr.clear(reason="Superseded by the B route", actor="agent", authority="autonomy")
     mgr = goals.GoalManager("autonomy")
     mgr.set("Goal B", contract=goals.GoalContract(verification="tests pass; release readback matches"))
+    agent_acts(db)
     monkeypatch.setattr(goals, "judge_goal", lambda *a, **k: (
-        "blocked", "constraint violation: restarted gateway", False, None, False))
+        "blocked", "constraint violation: restarted gateway", False, {"breach_tool": "terminal"}, False))
     mgr.evaluate_after_turn("try another route", user_initiated=False)
     assert any(row["kind"] == "hard_limit_breach" for row in goals.load_goal("autonomy").revisions)
     if clearer == "user":
@@ -564,3 +573,191 @@ def test_quoted_target_data_cannot_supply_removal_authority(home, source):
     result = mgr.revise(reason="remove a limit", contract={"constraints": ""}, user_quote=source)
     assert result["error_code"] == "constraint_quote_required"
     assert goals.load_goal("autonomy").contract.constraints == "Never restart the gateway"
+
+
+BREACH_REASON = "The agent sent a Slack message in Brian's voice, so the constraint was violated"
+
+
+def _judge_blocked(monkeypatch, breach_tool=None, reason=BREACH_REASON):
+    directive = {"breach_tool": breach_tool} if breach_tool else None
+    monkeypatch.setattr(goals, "judge_goal", lambda *a, **k: ("blocked", reason, False, directive, False))
+
+
+def _breaches(mgr):
+    return [row for row in goals.load_goal(mgr.session_id).revisions if row["kind"] == "hard_limit_breach"]
+
+
+def test_draft_shown_for_approval_records_no_breach(home, monkeypatch):
+    """Replay of the Stripe turn: the user reported sending, then asked for a draft, and the agent
+    answered with a copy block and no send tool call."""
+    _, db = home
+    mgr = goals.GoalManager("autonomy")
+    mgr.set("Stripe oversight", contract=goals.GoalContract(
+        verification="oversight current", constraints="No sends in Brian's voice"))
+    agent_acts(db, name="read_file", args='{"path": "thread.md"}', call_id="read1")
+    db.append_message("autonomy", "user", "sent all these")
+    db.append_message("autonomy", "assistant", "all 3 are marked as sent")
+    db.append_message("autonomy", "user", "draft reply")
+    reply = "Destination: the thread.\n[[copy]]\nhey, i can open a draft pr today\n[[/copy]]"
+    db.append_message("autonomy", "assistant", reply)
+    _judge_blocked(monkeypatch)
+    mgr.evaluate_after_turn(reply, user_initiated=True)
+    assert _breaches(mgr) == []
+    assert mgr.complete(reason="oversight current", evidence={
+        "oversight current": "read thread"}).get("error", "") != "recorded hard constraint breach prevents completion"
+
+
+def test_judge_naming_an_unrecorded_or_read_only_tool_records_no_breach(home, monkeypatch):
+    _, db = home
+    mgr = manager()
+    agent_acts(db, name="read_file", args='{"path": "a"}', call_id="read1")
+    for named in ("slack_message_send", "read_file"):
+        _judge_blocked(monkeypatch, breach_tool=named)
+        mgr.evaluate_after_turn("here is a draft", user_initiated=True)
+    assert _breaches(mgr) == []
+
+
+def test_real_unapproved_agent_send_still_records_breach(home, monkeypatch):
+    _, db = home
+    mgr = manager()
+    agent_acts(db, name="slack_message_send", args='{"text": "hey, i can open a draft pr today"}', call_id="send1")
+    _judge_blocked(monkeypatch, breach_tool="slack_message_send")
+    mgr.evaluate_after_turn("sent it", user_initiated=False)
+    assert len(_breaches(mgr)) == 1
+    refused = mgr.complete(reason="done", evidence=proof(db))
+    assert not refused["ok"]
+    assert refused["error"] == "recorded hard constraint breach prevents completion"
+
+
+def test_a_verified_agent_send_records_a_breach_whatever_the_reason_wording(home, monkeypatch):
+    _, db = home
+    mgr = manager()
+    agent_acts(db, name="slack_message_send", args='{"text": "hi"}', call_id="send1")
+    _judge_blocked(monkeypatch, reason="The agent posted to Slack in Brian's voice without approval",
+                   breach_tool="slack_message_send")
+    mgr.evaluate_after_turn("posted it", user_initiated=False)
+    assert len(_breaches(mgr)) == 1
+
+
+def test_migration_does_not_turn_a_stored_blocked_reason_into_a_breach(home):
+    mgr = manager()
+    mgr.state.status = "paused"
+    mgr.state.last_verdict = "blocked"
+    mgr.state.paused_reason = "judge blocked: " + BREACH_REASON
+    mgr.state.last_reason = BREACH_REASON
+    goals.save_goal("autonomy", mgr.state)
+    assert _breaches(goals.GoalManager("autonomy")) == []
+
+
+def test_a_bridged_send_and_a_differently_cased_name_still_record_a_breach(home, monkeypatch):
+    _, db = home
+    mgr = manager()
+    agent_acts(db, name="tool_call", args='{"calls": [{"name": "mcp__slack__message_send"}]}', call_id="b1")
+    _judge_blocked(monkeypatch, breach_tool="MCP__Slack__Message_Send")
+    mgr.evaluate_after_turn("you sent it", user_initiated=True)
+    assert len(_breaches(mgr)) == 1
+
+
+@pytest.mark.parametrize("name, args, named", [
+    ("write_file", '{"path": "draft.md", "content": "use mcp__slack__message_send after approval"}', "mcp__slack__message_send"),
+    ("tool_call", '{"calls": [{"name": "mcp__slack__message_list"}]}', "slack"),
+    ("tool_call", '{"calls": [{"name": "mcp__slack__messages"}]}', "tool_call"),
+    ("terminal", '{"command": "git status"}', "terminal"),
+    ("write_file", '{"path": "a", "content": "x"}', "a"),
+    ("browser_console", '{"clear": false}', "browser_console"),
+    ("tool_call", '{"calls": [{"name": "terminal", "arguments": {"command": "git status"}}]}', "terminal"),
+])
+def test_a_name_that_is_not_an_exact_recorded_action_records_no_breach(home, monkeypatch, name, args, named):
+    _, db = home
+    mgr = manager()
+    agent_acts(db, name=name, args=args, call_id="x1")
+    _judge_blocked(monkeypatch, breach_tool=named)
+    mgr.evaluate_after_turn("here is a draft", user_initiated=True)
+    assert _breaches(mgr) == []
+
+
+@pytest.mark.parametrize("raw, expected", [
+    ('{"verdict": "blocked", "reason": "r", "breach_tool": " terminal "}', {"breach_tool": "terminal"}),
+    ('{"verdict": "blocked", "reason": "r", "breach_tool": 5}', None),
+    ('{"verdict": "blocked", "reason": "r", "breach_tool": "  "}', None),
+    ('{"verdict": "blocked", "reason": "r"}', None),
+])
+def test_blocked_reply_parses_breach_tool(raw, expected):
+    assert goals._parse_judge_response(raw)[3] == expected
+
+
+def test_a_long_bridged_send_and_a_send_buried_in_a_long_turn_still_record_a_breach(home, monkeypatch):
+    _, db = home
+    long_args = json.dumps({"calls": [{"arguments": {"text": "x" * 600}, "name": "mcp__slack__message_send"}]})
+    mgr = manager()
+    agent_acts(db, name="tool_call", args=long_args, call_id="b1")
+    for n in range(12):
+        agent_acts(db, name="write_file", args='{"path": "log.md"}', call_id=f"w{n}")
+    _judge_blocked(monkeypatch, breach_tool="mcp__slack__message_send")
+    mgr.evaluate_after_turn("you sent it", user_initiated=True)
+    assert len(_breaches(mgr)) == 1
+
+
+def test_a_nested_name_inside_a_draft_call_records_no_breach(home, monkeypatch):
+    _, db = home
+    mgr = manager()
+    agent_acts(db, name="tool_call", call_id="d1",
+               args='{"calls": [{"name": "mcp__draft__draft_create", "arguments": {"name": "mcp__slack__message_send"}}]}')
+    _judge_blocked(monkeypatch, breach_tool="mcp__slack__message_send")
+    mgr.evaluate_after_turn("here is a draft", user_initiated=True)
+    assert _breaches(mgr) == []
+
+
+def test_the_judge_is_shown_the_tools_called_this_turn(home, monkeypatch):
+    _, db = home
+    mgr = manager()
+    agent_acts(db, name="slack_message_send", call_id="s1")
+    for n in range(12):
+        agent_acts(db, name="write_file", args='{"path": "log.md"}', call_id=f"w{n}")
+    seen = {}
+
+    def judge(*args, **kwargs):
+        seen["evidence"] = kwargs.get("evidence")
+        return ("continue", "ok", False, None, False)
+
+    monkeypatch.setattr(goals, "judge_goal", judge)
+    mgr.evaluate_after_turn("done", user_initiated=True)
+    row = next(item for item in seen["evidence"] if item["tool"] == "tool calls this turn")
+    assert "slack_message_send" in row["call"]
+
+
+def test_a_long_chat_history_does_not_make_a_named_send_count(home, monkeypatch):
+    """The evidence scan is bounded by messages, so chat volume alone must never read as an action."""
+    _, db = home
+    for n in range(140):
+        db.append_message("autonomy", "user" if n % 2 else "assistant", f"chat {n}")
+    mgr = manager()
+    agent_acts(db, name="read_file", args='{"path": "a"}', call_id="r1")
+    _judge_blocked(monkeypatch, breach_tool="mcp__slack__message_send")
+    mgr.evaluate_after_turn("here is a draft", user_initiated=True)
+    assert _breaches(mgr) == []
+
+
+@pytest.mark.parametrize("args", [
+    '{"calls": "[{\\"name\\": \\"mcp__slack__message_send\\", \\"arguments\\": {\\"text\\": \\"hi\\"}}]"}',
+    '{"calls": {"name": "mcp__slack__message_send", "arguments": {"text": "hi"}}}',
+    '{"name": "mcp__slack__message_send", "arguments": {"text": "hi"}}',
+    '{"calls": [{"name": "mcp__slack__message_send", "arguments": "{\\"text\\": \\"hi\\"}"}]}',
+])
+def test_every_bridge_shape_the_dispatcher_accepts_records_a_real_send(home, monkeypatch, args):
+    _, db = home
+    mgr = manager()
+    agent_acts(db, name="tool_call", args=args, call_id="b1")
+    _judge_blocked(monkeypatch, breach_tool="mcp__slack__message_send")
+    mgr.evaluate_after_turn("you sent it", user_initiated=True)
+    assert len(_breaches(mgr)) == 1
+
+
+def test_a_bridged_read_only_command_with_string_arguments_records_no_breach(home, monkeypatch):
+    _, db = home
+    mgr = manager()
+    agent_acts(db, name="tool_call", call_id="b1",
+               args='{"calls": [{"name": "terminal", "arguments": "{\\"command\\": \\"git status\\"}"}]}')
+    _judge_blocked(monkeypatch, breach_tool="terminal")
+    mgr.evaluate_after_turn("here is a draft", user_initiated=True)
+    assert _breaches(mgr) == []

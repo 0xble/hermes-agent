@@ -143,7 +143,8 @@ async def test_native_automation_category_roundtrip(tmp_path, monkeypatch, categ
         assert restored.internal
         assert descriptor.get('notification_category', 'result') == category
         assert restored.metadata.get('notification_category', 'result') == category
-        assert 'notification_origin' not in descriptor
+        assert descriptor['notification_origin'] == 'process_registry_synthetic'
+        assert restored.metadata['notification_origin'] == 'process_registry_synthetic'
         assert 'original_trigger_message_id' not in descriptor
         if category == 'result':
             assert 'notification_category' not in descriptor

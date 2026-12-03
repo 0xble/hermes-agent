@@ -954,7 +954,9 @@ async def _held_by_another_writer(home, key, exc):
 async def _admit(authority, actor, home, root, key, message, ref, live, entry, author=None, legacy=None,
                  notification_category='result'):
     from gateway.session_automation import automation_notification_metadata
-    notification = automation_notification_metadata({'notification_category': notification_category})
+    # No author means a trusted producer's report (cron bot-chat); a peer turn carries one.
+    notification = automation_notification_metadata({'notification_category': notification_category,
+        **({} if author is not None else {'notification_origin': 'cron_delivery'})})
     path = root / f'{key}.json'
     event = MessageEvent(text=message, source=live.source, internal=True,
         message_id='bot:' + key, metadata={'gateway_session_key': live.route,

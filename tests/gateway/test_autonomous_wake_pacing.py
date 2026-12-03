@@ -105,8 +105,11 @@ def _goal_runner():
     return runner, adapter, entry, src
 
 
-def _turn_event(src, text, *, internal, origin=None, loop_wake=False, terminal_identity=None, goal_instance=None):
+def _turn_event(src, text, *, internal, origin=None, loop_wake=False, terminal_identity=None, goal_instance=None,
+                category=None):
     metadata = {"notification_origin": origin} if origin else {}
+    if category:
+        metadata["notification_category"] = category
     if loop_wake:
         from hermes_cli.session_controls import LOOP_WAKE_METADATA_KEY
         metadata[LOOP_WAKE_METADATA_KEY] = True
@@ -187,7 +190,7 @@ async def test_post_turn_paces_autonomous_turns_and_lets_results_through(hermes_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("origin", [None, "relay_delivery"])
+@pytest.mark.parametrize("origin", [None, "relay_delivery", "kanban_notice"])
 @pytest.mark.parametrize("wait_kind", ["timed", "pid", "session", "user-message"])
 @pytest.mark.parametrize("wait_offset", [-1.0, 0.0, 1.0])
 async def test_post_turn_pierces_only_waits_predating_turn(
@@ -218,11 +221,23 @@ async def test_post_turn_pierces_only_waits_predating_turn(
     clock[0] = turn_start + 60
 
     with patch.object(goals, "judge_goal", return_value=("continue", "more work", False, None, False)) as judge:
-        await _after_turn(runner, src, "report update", internal=origin is not None, origin=origin)
+        notice = origin == "kanban_notice"
+        await _after_turn(
+            runner, src, "report update", internal=origin is not None,
+            origin=None if notice else origin, category="result" if notice else None,
+        )
 
     state = goals.load_goal(entry.session_id)
     assert state is not None
-    if wait_offset < 0:
+    if wait_kind == "timed" and origin != "relay_delivery":
+        # A typed message or kanban notice is answered normally, but it does not pierce an explicit timed wait.
+        # The durable deadline remains the sole owner of the next goal continuation.
+        judge.assert_not_called()
+        assert _queued_continuations(adapter) == 0
+        assert state.waiting_since == parked.waiting_since
+        assert state.waiting_until == parked.waiting_until
+        assert state.turns_used == parked.turns_used
+    elif wait_offset < 0:
         judge.assert_called_once()
         assert _queued_continuations(adapter) == 1
         assert state.waiting_since == 0

@@ -95,6 +95,13 @@ Company updates continue through their signed release owners, not these personal
   success summary. An already-current result still requires fresh release and
   remote identity checks.
 
+## Switch by hand
+
+1. Why gated: promotion restarts the live gateway that carries every conversation, cron delivery and outbound message, and a bad release can cut off the operator. Merge to `main` and landed source never promote it. Promotion is a host-level manual switch.
+2. Staged deploy: with `updates.immutable_releases` enabled, `hermes update --no-gateway-restart` stages the fetched SHA under `~/.hermes/releases/<sha>` and leaves `current` and the running gateway alone. It refuses to run while `release-txn.json` is pending. `hermes update --plan` is the read-only preview. After approval, switch with `hermes update --yes --reason "<why>"`, which promotes the staged release and restarts the fleet. Then verify as in the [S2 runbook](seamless-restart-s2.md).
+3. Approver: Brian, and only on his explicit go. That covers every gateway restart and every `hermes update` that restarts or promotes. Nobody else and no automation may run them.
+4. Revert: `hermes update --rollback` atomically points `current` back at the `previous` release and restarts the fleet, so it needs Brian's explicit go too. It cannot combine with `--no-gateway-restart`. It restores code only. Profile databases and external state are not rolled back.
+
 ## Recovery and acceptance
 
 The personal code rollback point is the `~/.hermes/previous` release, and the

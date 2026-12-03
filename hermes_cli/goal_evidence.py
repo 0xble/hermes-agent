@@ -17,6 +17,13 @@ JUDGE_EVIDENCE_BLOCK_TEMPLATE = (
 )
 
 
+# Judge prompt block listing running background processes (WAIT vs CONTINUE, which pid).
+JUDGE_BACKGROUND_BLOCK_TEMPLATE = (
+    "Background processes the agent currently has running (it may be waiting "
+    "on one of these):\n{background_lines}\n\n"
+)
+
+
 _READ_ONLY_STATUS_CALL_RE = re.compile(
     r"^(?![^\r\n]*[\r\n])(?!.*(?:>>|>|\||&&|\|\||;|`|\$\(|\n|\r|&|<\(|>\())"
     r"(?!.*(?:\s-(?:exec|execdir|ok|fprint|fprint0|fprintf|fls|delete)(?:\s|$)|\s--delete(?:\s|$)))"
@@ -129,6 +136,64 @@ def _evidence_only_read_only_status(evidence: Optional[list[dict[str, Any]]]) ->
             continue
         return False
     return True
+
+
+def _called_tool_names(tool: str, arguments: str) -> list[str]:
+    """Tool names one recorded call ran, read from its untruncated arguments.
+
+    A ``tool_call`` bridge row runs the tools named in ``calls``. Reading the full arguments, not
+    the clipped ``call`` text, keeps a long message body from hiding the name.
+    """
+    if tool != "tool_call":
+        return [tool]
+    from tools.tool_search_validation import normalize_tool_call_entries
+
+    try:
+        data = json.loads(arguments)
+        entries, error = normalize_tool_call_entries(data) if isinstance(data, dict) else ([], "not an object")
+    except (TypeError, ValueError):
+        return []
+    if error:  # the dispatcher rejects what it cannot normalize, so nothing ran
+        return []
+    # A bridged call is judged like a direct one, so a read-only shell command is no action.
+    return [e["name"] for e in entries
+            if not _evidence_only_read_only_status([{"tool": e["name"], "call": json.dumps(e["arguments"])}])]
+
+
+def _truncate(text: str, limit: int) -> str:
+    if not text:
+        return ""
+    return text if len(text) <= limit else text[:limit] + "… [truncated]"
+
+
+def _render_background_block(background_processes: Optional[list[dict[str, Any]]]) -> str:
+    """Render RUNNING ``process_registry.list_sessions()`` entries for the judge prompt. Empty string
+    when nothing is running, so the prompt stays byte-identical to the no-background case."""
+    lines: list[str] = []
+    for p in background_processes or []:
+        if not isinstance(p, dict) or p.get("status") == "exited" or not p.get("pid"):
+            continue
+        cmd = _truncate(str(p.get("command") or "").replace("\n", " ").strip(), 120)
+        tail = _truncate(str(p.get("output_preview") or "").replace("\n", " ").strip(), 120)
+        line = f"- pid {p['pid']}"
+        if p.get("session_id"):
+            line += f" / session {p['session_id']}"
+        line += f": {cmd}"
+        if p.get("uptime_seconds") is not None:
+            line += f" (running {p['uptime_seconds']}s)"
+        # Surface the process's own trigger so the judge can wait on a mid-run signal, not just exit.
+        wps = p.get("watch_patterns")
+        if wps:
+            hit = " [already matched]" if p.get("watch_hit") else ""
+            line += f" | watch_patterns={wps}{hit}"
+        elif p.get("notify_on_complete"):
+            line += " | notify_on_complete"
+        if tail:
+            line += f" | recent output: {tail}"
+        lines.append(line)
+    if not lines:
+        return ""
+    return JUDGE_BACKGROUND_BLOCK_TEMPLATE.format(background_lines="\n".join(lines))
 
 
 def _render_evidence_block(evidence: Optional[list[dict[str, Any]]], now: Optional[float] = None) -> str:

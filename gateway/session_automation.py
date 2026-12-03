@@ -423,12 +423,21 @@ def _owner(runner, event, authority):
     return entry
 
 
+_GOAL_WAIT_ORIGINS = frozenset({'process_registry_synthetic', 'delegation_result', 'cron_delivery', 'relay_delivery'})
+
+
 def automation_notification_metadata(metadata):
     """Validate trusted producer category; omit the default from old fingerprints."""
     category = metadata.get('notification_category', 'result')
     if category not in ('result', 'diagnostic'):
         raise AuthorityRefusal('invalid_params')
-    return {'notification_category': category} if category == 'diagnostic' else {}
+    stamp = {'notification_category': category} if category == 'diagnostic' else {}
+    # A goal in a timed wait pierces on these origins and parks on a category-only notice, so the
+    # origin must survive admission and replay. Other producer context stays unpersisted.
+    origin = metadata.get('notification_origin')
+    if origin in _GOAL_WAIT_ORIGINS:
+        stamp['notification_origin'] = origin
+    return stamp
 
 
 _DISPLAY_TEXT_LIMIT = 2000

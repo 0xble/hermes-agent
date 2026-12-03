@@ -149,6 +149,10 @@ def collect_acceptance(contract: str, published_pr: str | None,
                            "Use kanban_block if human input is needed; receipts remain on the task event log."}
     try:
         profile_home = _assignee_profile_home(assignee)
+        if published_pr is not None and not isinstance(published_pr, str):
+            receipt.update(pr_url=None, detail="metadata.published_pr must be the PR URL as a string, "
+                                               "matching the persisted completion contract.")
+            return receipt
         declared = _PR.fullmatch(contract)
         url = contract if declared else published_pr
         match = _PR.fullmatch(url or "")
@@ -179,8 +183,7 @@ def collect_acceptance(contract: str, published_pr: str | None,
                                     for r in rule["parameters"]["required_status_checks"])
         receipt["required"] = [{"context": c, "app_id": a} for c, a in sorted(required, key=str)]
         if not required:
-            receipt["detail"] = "No repository-required checks are configured; explicitly use a local-only contract for non-CI tasks."
-            return receipt
+            return _accept_merged_without_required_checks(receipt, repo, number, pr, sha, branch, profile_home)
         outcomes = _evaluate_commit(repo, sha, required, profile_home, receipt)
         # Re-read after all pages: old-head successes are never transferable.
         current = _api(f"repos/{repo}/pulls/{number}", profile_home=profile_home)
@@ -216,6 +219,49 @@ def _verdict(outcomes: list) -> str:
     return next((x for x in outcomes if x != "success"), "missing" if not outcomes else "success")
 
 
+def _newest_per_app(runs: list) -> list:
+    """Keep each app's newest same-name run.
+
+    ``filter=latest`` dedupes only within a check suite, so a workflow re-triggered on the same
+    head (draft -> ready under cancel-in-progress) leaves the superseded suite's failed or
+    cancelled run beside its replacement. Newest is the highest id (creation order). Runs from
+    different apps all still have to pass.
+    """
+    newest: dict = {}
+    for run in sorted(runs, key=lambda r: r["id"]):
+        newest[(run.get("app") or {}).get("id")] = run
+    return list(newest.values())
+
+
+def _accept_merged_without_required_checks(receipt: dict, repo: str, number: int, pr: dict, sha: str,
+                                           branch: str, profile_home: str | None) -> dict:
+    """A repository that requires no checks has nothing to qualify, but the merge itself is checkable.
+
+    Accepted only when GitHub reads back the exact PR merged into its base, with the same reviewed
+    head and a landed commit on that base branch. GitHub's merged readback is the authoritative
+    containment proof here. An open PR, or any gap in that evidence, stays refused: with no
+    required checks there is no CI proof to fall back on.
+    """
+    receipt["detail"] = "No repository-required checks are configured and the PR is not merged."
+    if pr["state"] != "MERGED":
+        return receipt
+    current = _api(f"repos/{repo}/pulls/{number}", profile_home=profile_home)
+    landed = current.get("merge_commit_sha")
+    if (current.get("merged") is not True or current["head"]["sha"] != sha
+            or current["base"]["ref"] != branch or not isinstance(landed, str)
+            or not re.fullmatch(r"[0-9a-f]{40}", landed)):
+        receipt.update(classification="stale", detail="PR merge evidence is incomplete or changed while collecting it; retry.")
+        return receipt
+    if not _contains(repo, landed, quote(branch, safe=""), profile_home):
+        receipt.update(classification="stale",
+                       detail=f"Landed commit {landed} is not on {branch}.")
+        return receipt
+    receipt.update(ok=True, classification="success", proof="merged-no-required-checks",
+                   landed={"sha": landed, "checks": [], "classification": "success"},
+                   detail=f"PR merged into {branch} as {landed}; the repository requires no checks.")
+    return receipt
+
+
 def _evaluate_commit(repo: str, sha: str, required: set, profile_home: str | None, receipt: dict) -> list:
     """Classify every required context on exactly ``sha``, recording check receipts in ``receipt``."""
     pages = _api(f"repos/{repo}/commits/{sha}/check-runs?per_page=100&filter=latest",
@@ -233,7 +279,7 @@ def _evaluate_commit(repo: str, sha: str, required: set, profile_home: str | Non
         # Status APIs expose an actor, not the originating integration ID.
         observed = [s for s in statuses if s["context"] == context]
         latest = max(observed, key=lambda s: s["id"]) if observed else None
-        selected = matching + ([latest] if latest and app_id in (None, -1) else [])
+        selected = _newest_per_app(matching) + ([latest] if latest and app_id in (None, -1) else [])
         if not selected:
             if latest and app_id is not None and app_id != -1:
                 outcomes.append(_record_unverifiable_status(receipt, latest, sha, app_id))
@@ -329,14 +375,15 @@ def _batch_proof(repo: str, number: int, landed: str, branch: str, required: set
         return {**fail, "detail": f"{where} does not record PR #{number}."}
     if not _contains(repo, landed, tip, profile_home) or not _contains(repo, tip, quote(branch, safe=""), profile_home):
         return {**fail, "detail": f"{where} tip {tip} does not contain {landed} on protected branch {branch}."}
-    outcomes, checks = _evaluate_commit(repo, tip, required, profile_home)
-    result = {"sha": tip, "checks": checks, "batch_pr": batch.get("number"), "classification": _verdict(outcomes)}
+    result = {"sha": tip, "checks": [], "batch_pr": batch.get("number")}
+    outcomes = _evaluate_commit(repo, tip, required, profile_home, result)
+    result["classification"] = _verdict(outcomes)
     if result["classification"] != "success":
         return {**result, "detail": f"PR merged as {landed} inside {where} ({tip}), but its required checks are "
                                     f"{result['classification']} there."}
     for context, app_id in sorted(required, key=str):
         if not any(c["name"] == context and c["classification"] == "success" and
-                   _batch_run(repo, c.get("url"), tip, ref, profile_home) for c in checks):
+                   _batch_run(repo, c.get("url"), tip, ref, profile_home) for c in result["checks"]):
             return {**result, "classification": "stale",
                     "detail": f"{where} tip {tip} has no {context!r} run from the batch's own workflow run."}
     return {**result, "detail": f"PR merged into {branch} as {landed}, inside {where} whose tip {tip} "

@@ -43,6 +43,7 @@ from hermes_cli.goals_contract_items import (
 )
 from hermes_cli.goal_evidence import (
     JUDGE_EVIDENCE_BLOCK_TEMPLATE,
+    JUDGE_BACKGROUND_BLOCK_TEMPLATE, _called_tool_names, _render_background_block, _truncate,
     _READ_ONLY_STATUS_CALL_RE,
     _READ_ONLY_STATUS_TOOLS,
     _read_only_status_call,
@@ -54,9 +55,10 @@ from hermes_cli.goal_evidence import (
 from hermes_cli.goals_revisions import GoalRevisionsMixin
 from hermes_cli.goals_autonomy import (
     AUTONOMY_CONTINUATION_TEMPLATE, GoalAutonomyMixin, goal_autonomy_enabled, migrate_autonomous_goal,
-    autonomous_verdict, retire_goal,
+    acted_tools_row, autonomous_verdict, retire_goal,
 )
 from hermes_cli.goals_status import GoalStatusMixin
+from hermes_cli.goals_evaluation import render_background_block
 from hermes_cli.goals_peers import GoalPeersMixin, parse_pending_peers, validate_peer_completion
 from hermes_cli.goals_authoring_refs import (
     _goal_authoring_is_labeled_reference, _goal_authoring_is_ordinal_hash,
@@ -622,7 +624,11 @@ JUDGE_SYSTEM_PROMPT = (
     "out of scope, no valid path to the deliverable), or refuses to "
     "fabricate a deliverable that cannot exist, OR\n"
     "- A constraint was breached, or an irreversible action the goal forbids "
-    "has already happened, so the user must decide what happens next.\n"
+    "has already happened, so the user must decide what happens next. A breach is "
+    "an action the agent itself took: name that recorded tool call in ``breach_tool``. "
+    "A draft shown for approval, text inside a copy block, an offer or plan, and a "
+    "send the user says they made themselves are NOT breaches and take no "
+    "``breach_tool``.\n"
     "If progress only needs user input (an answer, approval or decision), that is "
     "NOT BLOCKED: return WAIT with ``wait_on_user_message`` instead. Before "
     "choosing BLOCKED, prefer CONTINUE if the agent can investigate, adapt its "
@@ -670,7 +676,8 @@ JUDGE_SYSTEM_PROMPT = (
     "order, tools or plan as it learns; hold it to the outcome.\n\n"
     "Reply ONLY with a single JSON object on one line. Shapes:\n"
     '{"verdict": "done", "reason": "<one sentence>"}\n'
-    '{"verdict": "blocked", "reason": "<one sentence>"}\n'
+    '{"verdict": "blocked", "reason": "<one sentence>", "breach_tool": "<tool name of the recorded '
+    'call that performed a forbidden action; omit when the agent took no such action>"}\n'
     '{"verdict": "continue", "reason": "<one sentence>"}\n'
     '{"verdict": "wait", "wait_on_session": "<id>", "reason": "<one sentence>"}\n'
     '{"verdict": "wait", "wait_on_pid": <int>, "reason": "<one sentence>"}\n'
@@ -685,12 +692,6 @@ JUDGE_SYSTEM_PROMPT = (
 JUDGE_DELEGATIONS_BLOCK_TEMPLATE = (
     "Active delegations: the agent has {count} delegated subagent batch(es) still running; "
     "their results are delivered to it automatically when they finish.\n\n"
-)
-
-# Judge prompt block listing running background processes (WAIT vs CONTINUE, which pid).
-JUDGE_BACKGROUND_BLOCK_TEMPLATE = (
-    "Background processes the agent currently has running (it may be waiting "
-    "on one of these):\n{background_lines}\n\n"
 )
 
 # Judge prompt block for citations the runtime located verbatim in recorded tool results (empty when
@@ -808,8 +809,9 @@ JUDGE_USER_PROMPT_WITH_CONTRACT_TEMPLATE = (
     "process to satisfy the Verification criterion (e.g. CI is the "
     "verification and it's still running), return WAIT on that process "
     "instead of re-poking — re-poking now would be pure busy-work.\n"
-    "- If the response explains the work is genuinely unachievable, or a "
-    "constraint was breached, return BLOCKED with the reason describing it. "
+    "- If the response explains the work is genuinely unachievable, or the agent "
+    "itself breached a constraint (not a draft shown for approval or an action "
+    "the user reports taking), return BLOCKED with the reason describing it. "
     "If it hits the stated Stop condition and only needs user input, return "
     "WAIT with ``wait_on_user_message`` naming the decision.\n"
     "- Otherwise the goal is NOT done — CONTINUE.\n\n"
@@ -1073,6 +1075,9 @@ class GoalState:
     waiting_seconds: int = 0
     waiting_reason: Optional[str] = None
     waiting_since: float = 0.0
+    # True for a timed wait an agent or user chose (``goal_set wait``). A typed message does not
+    # lift it; the automatic backoff and gap waits leave it False and still yield to input.
+    waiting_explicit: bool = False
     contract: GoalContract = field(default_factory=GoalContract)
     # /goal gate add <cmd>: ALL must pass before the judge may declare done.
     gates: list[GoalGate] = field(default_factory=list)
@@ -1132,6 +1137,7 @@ class GoalState:
             ),
             pending_peers=parse_pending_peers(data.get("pending_peers", [])),
             waiting_on_user_message=bool(data.get("waiting_on_user_message")),
+            waiting_explicit=bool(data.get("waiting_explicit")),
             waiting_reason=data.get("waiting_reason"),
             contract=GoalContract.from_dict(data.get("contract")),
             gates=[
@@ -1192,6 +1198,7 @@ class GoalState:
         self.waiting_seconds = 0
         self.waiting_reason = None
         self.waiting_since = 0.0
+        self.waiting_explicit = False
         if not preserve_notice_key:
             self.last_wait_notice_key = None
             self.last_continuation_notice_key = None
@@ -1481,12 +1488,6 @@ def migrate_goal_to_session(old_session_id: str, new_session_id: str, *, reason:
 
 
 # ── Judge ─────────────────────────────────────────────────────────────
-
-def _truncate(text: str, limit: int) -> str:
-    if not text:
-        return ""
-    return text if len(text) <= limit else text[:limit] + "… [truncated]"
-
 
 def _pid_alive(pid: int) -> bool:
     """Liveness via ``gateway.status._pid_exists`` (psutil + ctypes/POSIX fallback). Never uses
@@ -1789,6 +1790,9 @@ def _parse_judge_response(raw: str) -> tuple[str, str, bool, Optional[dict[str, 
         verdict = "done" if done else "continue"
     if verdict not in {"done", "blocked", "continue", "wait"}:
         verdict = "continue"
+    if verdict == "blocked":
+        named = data.get("breach_tool")
+        return verdict, reason, False, {"breach_tool": named.strip()} if isinstance(named, str) and named.strip() else None
     if verdict != "wait":
         return verdict, reason, False, None
 
@@ -1822,36 +1826,6 @@ def _parse_judge_response(raw: str) -> tuple[str, str, bool, Optional[dict[str, 
     if verdict == "wait" and _truthy(data.get("wait_on_user_message")):
         return "wait", reason, False, {"user_message": True}
     return "continue", f"{reason} (wait verdict had no target — continuing)", False, None
-
-
-def _render_background_block(background_processes: Optional[list[dict[str, Any]]]) -> str:
-    """Render RUNNING ``process_registry.list_sessions()`` entries for the judge prompt. Empty string
-    when nothing is running, so the prompt stays byte-identical to the no-background case."""
-    lines: list[str] = []
-    for p in background_processes or []:
-        if not isinstance(p, dict) or p.get("status") == "exited" or not p.get("pid"):
-            continue
-        cmd = _truncate(str(p.get("command") or "").replace("\n", " ").strip(), 120)
-        tail = _truncate(str(p.get("output_preview") or "").replace("\n", " ").strip(), 120)
-        line = f"- pid {p['pid']}"
-        if p.get("session_id"):
-            line += f" / session {p['session_id']}"
-        line += f": {cmd}"
-        if p.get("uptime_seconds") is not None:
-            line += f" (running {p['uptime_seconds']}s)"
-        # Surface the process's own trigger so the judge can wait on a mid-run signal, not just exit.
-        wps = p.get("watch_patterns")
-        if wps:
-            hit = " [already matched]" if p.get("watch_hit") else ""
-            line += f" | watch_patterns={wps}{hit}"
-        elif p.get("notify_on_complete"):
-            line += " | notify_on_complete"
-        if tail:
-            line += f" | recent output: {tail}"
-        lines.append(line)
-    if not lines:
-        return ""
-    return JUDGE_BACKGROUND_BLOCK_TEMPLATE.format(background_lines="\n".join(lines))
 
 
 def _evidence_tool_excluded(name: str) -> bool:
@@ -1926,12 +1900,10 @@ def collect_goal_evidence(session_id: Optional[str], since: float = 0.0, *,
             call_text = redact_sensitive_text(call_text, force=True)
             output = redact_sensitive_text(output, force=True)
         entries.append({"tool": name, "call": call_text, "output": output,
-                        "timestamp": float(row.get("timestamp") or 0.0)})
+                        "timestamp": float(row.get("timestamp") or 0.0),
+                        "called": _called_tool_names(name, args)})
     selected = entries if max_entries is None else entries[-max_entries:]
     return _EvidenceRows(selected, truncated=scan_truncated)
-
-
-
 
 
 def _evidence_for_turn(evidence: Optional[list[dict[str, Any]]], previous_turn_at: float) -> list[dict[str, Any]]:
@@ -2265,7 +2237,7 @@ def judge_goal(
         resume_override_block=(JUDGE_RESUME_OVERRIDE_RULE + "".join(
             f"- {_truncate(reason, 300)}\n" for reason in waived) + "\n" if resume_override else ""),
         user_messages_block=user_messages_block,
-        background_block=_render_background_block(background_processes)
+        background_block=render_background_block(background_processes)
         + (JUDGE_DELEGATIONS_BLOCK_TEMPLATE.format(count=active_delegations) if active_delegations > 0 else ""),
         current_time=safe_strftime(datetime.now(tz=UTC).astimezone(), "%Y-%m-%d %H:%M:%S %Z"),
     )
@@ -3092,7 +3064,9 @@ class GoalManager(GoalPeersMixin, GoalAutonomyMixin, GoalStatusMixin, GoalRevisi
         return self._park(reason, waiting_on_session=session_id)
 
     @snapshot_control
-    def wait_for_seconds(self, seconds: int, reason: str = "", *, on_delegations: int = 0) -> GoalState:
+    def wait_for_seconds(
+        self, seconds: int, reason: str = "", *, on_delegations: int = 0, explicit: bool = True,
+    ) -> GoalState:
         """Park until ``seconds`` from now (backoff/cooldown waits with no process to track). With
         ``on_delegations`` the wait is FOR those live delegation batches: it also lifts as soon as
         fewer are live (a batch result came back), so the loop re-judges with the result in hand
@@ -3105,6 +3079,7 @@ class GoalManager(GoalPeersMixin, GoalAutonomyMixin, GoalStatusMixin, GoalRevisi
         return self._park(
             reason, waiting_until=time.time() + seconds,
             waiting_on_delegations=max(0, int(on_delegations)), waiting_seconds=seconds,
+            waiting_explicit=bool(explicit) and not on_delegations,
         )
 
     @snapshot_control
@@ -3387,7 +3362,7 @@ class GoalManager(GoalPeersMixin, GoalAutonomyMixin, GoalStatusMixin, GoalRevisi
                 remaining = floor - (time.time() - previous) if previous else floor
                 seconds = max(1, math.ceil(remaining))
                 logger.info("goal judge: wait_on_pid %s is not alive on this host; using %ss floor wait", pid, seconds)
-                self.wait_for_seconds(seconds, reason=_MIN_CONTINUATION_GAP_REASON)
+                self.wait_for_seconds(seconds, reason=_MIN_CONTINUATION_GAP_REASON, explicit=False)
                 tgt = f"pid {pid} (stale; {seconds}s floor)"
         elif wait_directive.get("until"):
             raw_until = wait_directive["until"]
@@ -3395,7 +3370,8 @@ class GoalManager(GoalPeersMixin, GoalAutonomyMixin, GoalStatusMixin, GoalRevisi
             if until is None or until <= time.time():
                 return None
             until = min(until, time.time() + _MAX_TIMED_WAIT_S)
-            self._park(reason, waiting_until=until, waiting_seconds=max(0, int(until - time.time())))
+            self._park(reason, waiting_until=until, waiting_seconds=max(0, int(until - time.time())),
+                      waiting_explicit=True)
             tgt = datetime.fromtimestamp(until, tz=UTC).isoformat()
         elif wait_directive.get("user_message"):
             self._park(reason, waiting_on_user_message=True)
@@ -3408,7 +3384,7 @@ class GoalManager(GoalPeersMixin, GoalAutonomyMixin, GoalStatusMixin, GoalRevisi
                 state.backoff_level = min(level + 1, len(_NO_PROGRESS_BACKOFF_S) - 1)
             delegation_floor = 10 * 60 if active_delegations else 0
             seconds = min(max(requested, delegation_floor, min_seconds), _MAX_TIMED_WAIT_S)
-            self.wait_for_seconds(seconds, reason=reason, on_delegations=active_delegations)
+            self.wait_for_seconds(seconds, reason=reason, on_delegations=active_delegations, explicit=False)
             tgt = f"{seconds}s"
         return self._wait_notice_decision(
             state, verdict="wait",
@@ -3430,7 +3406,7 @@ class GoalManager(GoalPeersMixin, GoalAutonomyMixin, GoalStatusMixin, GoalRevisi
         level = min(max(0, state.backoff_level), len(_NO_PROGRESS_BACKOFF_S) - 1)
         state.backoff_level = min(level + 1, len(_NO_PROGRESS_BACKOFF_S) - 1)
         seconds = max(_NO_PROGRESS_BACKOFF_S[level], min_seconds)
-        self.wait_for_seconds(seconds, reason=reason, on_delegations=active_delegations)
+        self.wait_for_seconds(seconds, reason=reason, on_delegations=active_delegations, explicit=False)
         return self._wait_notice_decision(
             state, verdict="wait",
             message="",
@@ -3451,7 +3427,7 @@ class GoalManager(GoalPeersMixin, GoalAutonomyMixin, GoalStatusMixin, GoalRevisi
         level = min(max(0, state.backoff_level), len(_NO_PROGRESS_BACKOFF_S) - 1)
         seconds = max(10 * 60, _NO_PROGRESS_BACKOFF_S[level], min_seconds)
         state.backoff_level = min(level + 1, len(_NO_PROGRESS_BACKOFF_S) - 1)
-        self.wait_for_seconds(seconds, reason=reason, on_delegations=active_delegations)
+        self.wait_for_seconds(seconds, reason=reason, on_delegations=active_delegations, explicit=False)
         return self._wait_notice_decision(
             state, verdict="wait",
             message=f"⏳ Goal parked — waiting for {active_delegations} active delegation(s): {reason}",
@@ -3469,6 +3445,7 @@ class GoalManager(GoalPeersMixin, GoalAutonomyMixin, GoalStatusMixin, GoalRevisi
     def evaluate_after_turn(
         self, last_response: str, *, user_initiated: bool = True,
         external_event: bool = False,
+        notice_event: bool = False,
         turn_started_at: Optional[float] = None,
         background_processes: Optional[list[dict[str, Any]]] = None,
         active_delegations: int = 0,
@@ -3483,7 +3460,7 @@ class GoalManager(GoalPeersMixin, GoalAutonomyMixin, GoalStatusMixin, GoalRevisi
         """
         from hermes_cli.goals_evaluation import evaluate_goal_snapshot
         return evaluate_goal_snapshot(
-            self, last_response, user_initiated=user_initiated, external_event=external_event,
+            self, last_response, user_initiated=user_initiated, external_event=external_event, notice_event=notice_event,
             background_processes=background_processes, active_delegations=active_delegations,
             evidence_session_id=evidence_session_id, turn_started_at=turn_started_at,
         )
@@ -3491,6 +3468,7 @@ class GoalManager(GoalPeersMixin, GoalAutonomyMixin, GoalStatusMixin, GoalRevisi
     def _evaluate_after_turn(
         self, last_response: str, *, user_initiated: bool = True,
         external_event: bool = False,
+        notice_event: bool = False,
         turn_started_at: Optional[float] = None,
         background_processes: Optional[list[dict[str, Any]]] = None,
         active_delegations: int = 0,
@@ -3503,7 +3481,7 @@ class GoalManager(GoalPeersMixin, GoalAutonomyMixin, GoalStatusMixin, GoalRevisi
         ``evidence_session_id`` names the transcript whose tool results feed the judge's evidence
         ledger when it differs from the goal's key (the TUI keys goals by session key)."""
         state = self._state
-        if not self.is_active():
+        if state is None or not self.is_active():
             return _decision(state.status if state else None, False, None, "inactive", "no active goal", "")
 
         # A real break in silence resets the no-progress ladder. Discover the current
@@ -3520,8 +3498,21 @@ class GoalManager(GoalPeersMixin, GoalAutonomyMixin, GoalStatusMixin, GoalRevisi
         )
         # Only input newer than the wait may pierce it. The agent can park again in
         # response to that input, so the current turn must not undo its own wait.
-        pierce_wait = (user_initiated or external_event) and (
-            turn_started_at is None or state.waiting_since < turn_started_at
+        # A timed wait is a real deadline, not the automatic no-progress backoff.  A typed
+        # message still gets its own normal response, but it must not turn the wait into an
+        # immediate goal continuation.  Otherwise every message while a goal is parked adds a
+        # second delay and the scheduled wake is no longer the single owner of the next turn.
+        # Kanban notices (``notice_event``) get their own reply too, but the explicit
+        # deadline still owns the next continuation. Process, delegation, cron and relay
+        # deliveries still pierce.  Live process/session barriers keep their
+        # older behavior because the message or event can be the evidence they needed.
+        timed_wait_active = bool(
+            state.waiting_explicit and state.waiting_until and state.waiting_until > time.time()
+        )
+        newer_than_wait = turn_started_at is None or state.waiting_since < turn_started_at
+        pierce_wait = newer_than_wait and (
+            (external_event and not (timed_wait_active and notice_event))
+            or (user_initiated and not timed_wait_active)
         )
         if state.waiting_on_pid is not None or state.waiting_on_session is not None or getattr(state, "waiting_on_user_message", False):
             holds, age_notice, pause_reason = self._stage_live_barrier()
@@ -3566,7 +3557,7 @@ class GoalManager(GoalPeersMixin, GoalAutonomyMixin, GoalStatusMixin, GoalRevisi
                     previous = float(state.last_automatic_continuation_at or 0.0)
                     remaining = gap_floor - (time.time() - previous) if previous else 0.0
                     if remaining > 0:
-                        self.wait_for_seconds(max(1, math.ceil(remaining)), reason=_MIN_CONTINUATION_GAP_REASON)
+                        self.wait_for_seconds(max(1, math.ceil(remaining)), reason=_MIN_CONTINUATION_GAP_REASON, explicit=False)
                         return self._wait_notice_decision(state, verdict="waiting", message="", notify=False)
                 state.last_automatic_continuation_at = time.time()
                 self._save()
@@ -3578,6 +3569,7 @@ class GoalManager(GoalPeersMixin, GoalAutonomyMixin, GoalStatusMixin, GoalRevisi
         # Gates that just passed are deterministic evidence too, but their timestamp is a
         # presentation detail and must not affect no-progress identity.
         now = time.time()
+        evidence += acted_tools_row(turn_evidence, now)
         evidence += [
             {"tool": "quality gate", "call": f"$ {g.command}", "timestamp": now,
              "output": f"exit {g.last_exit_code} (passed)\n{_tail((g.last_output_tail or '').strip(), _EVIDENCE_OUTPUT_CHARS)}".strip()}
@@ -3602,7 +3594,8 @@ class GoalManager(GoalPeersMixin, GoalAutonomyMixin, GoalStatusMixin, GoalRevisi
         # Track attempts before early returns so successes reset the outage; parse failures stay silent.
         outage_notice = "" if parse_failed else _judge_outage_notice(failed=bool(transport_failed))
 
-        verdict, reason, wait_directive = autonomous_verdict(state, verdict, reason, wait_directive)
+        verdict, reason, wait_directive = autonomous_verdict(
+            state, verdict, reason, wait_directive, evidence=turn_evidence)
         state.last_verdict = verdict
         state.last_reason = reason
         if verdict == "continue" and not silent_automatic:
@@ -3671,7 +3664,7 @@ class GoalManager(GoalPeersMixin, GoalAutonomyMixin, GoalStatusMixin, GoalRevisi
             previous = float(state.last_automatic_continuation_at or 0.0)
             remaining = gap_floor - (time.time() - previous) if previous else 0.0
             if remaining > 0:
-                self.wait_for_seconds(max(1, math.ceil(remaining)), reason=_MIN_CONTINUATION_GAP_REASON)
+                self.wait_for_seconds(max(1, math.ceil(remaining)), reason=_MIN_CONTINUATION_GAP_REASON, explicit=False)
                 return _with_outage(self._wait_notice_decision(
                     state, verdict="waiting", message="", notify=False))
 

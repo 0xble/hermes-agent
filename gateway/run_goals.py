@@ -721,7 +721,7 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin):
 
     async def _post_turn_goal_continuation(
         self, *, session_entry: Any, source: Any, final_response: str,
-        user_initiated: bool = False, external_event: bool = False,
+        user_initiated: bool = False, external_event: bool = False, notice_event: bool = False,
         goal_instance: Optional[float] = None,
         invalidation_epoch: Optional[int] = None,
         run_generation: int | None = None,
@@ -775,7 +775,7 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin):
         turn_started_at = (turn_state.conversation.last_turn_started_at or None) if turn_state else None
         decision = await self._run_in_executor_with_context(
             lambda: mgr.evaluate_after_turn(
-                final_response or "", user_initiated=user_initiated, external_event=external_event,
+                final_response or "", user_initiated=user_initiated, external_event=external_event, notice_event=notice_event,
                 turn_started_at=turn_started_at,
                 background_processes=_bg_procs,
                 active_delegations=_active_deleg,
@@ -1154,7 +1154,7 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin):
                 or getattr(event, "_restart_note_expected", None) is not None
                 or str(getattr(event, "_outbox_admission_id", "") or "").startswith("resume:")
             )
-            external_event = (
+            origin_event = (
                 (
                     metadata.get("notification_origin") in {
                         "process_registry_synthetic", "delegation_result", "cron_delivery", "relay_delivery",
@@ -1171,13 +1171,17 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin):
                         )
                     )
                 )
-                or (
-                    is_internal
-                    and event is not None
-                    and not own_pacing_wake
-                    and metadata.get("notification_category") in {"result", "diagnostic"}
-                )
             )
+            # Kanban and other category-only notices are fresh results but not the evidence a
+            # process, delegation, cron or relay wait is for, so a live explicit timed wait keeps them parked.
+            notice_event = (
+                not origin_event
+                and is_internal
+                and event is not None
+                and not own_pacing_wake
+                and metadata.get("notification_category") in {"result", "diagnostic"}
+            )
+            external_event = origin_event or notice_event
             if external_event and event is not None:
                 # Trusted outside evidence pierces a long loop delay once. The durable mutation is
                 # idempotent and refuses to move a tick that is already in flight, so duplicate
@@ -1190,7 +1194,10 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin):
                 except Exception:
                     logger.debug("external event loop wake failed", exc_info=True)
             # A queued chain is judged once, on its terminal turn's response (identity above).
-            goal_kwargs = {"user_initiated": bool(identity.get("user_turn")), "external_event": external_event}
+            goal_kwargs = {
+                "user_initiated": bool(identity.get("user_turn")), "external_event": external_event,
+                "notice_event": notice_event,
+            }
             # A stamped continuation turn is judged only against the goal instance it served.
             instance = identity.get("goal_instance")
             if type(instance) in (int, float):
