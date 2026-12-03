@@ -86,15 +86,20 @@ async def test_queued_reaction_does_not_confirm_exact_draft(monkeypatch):
     # adapter waiter or from the original MessageEvent's Python attributes.
     with monkeypatch.context() as pause:
         pause.setattr(authority, "_schedule", scheduled.append)
-        assert await runner._admit_plugin_injection(
-            adapter, source, session_key=key, session_id="stale-session", content="Proceed as recommended.",
-            plugin_id="reaction-prompts", reaction_id="seen:" + "b" * 64,
-        ) is False
-        for _ in range(2):
-            assert await runner._admit_plugin_injection(
-                adapter, source, session_key=key, session_id=sid, content="Proceed as recommended.",
-                plugin_id="reaction-prompts", reaction_id="seen:" + "a" * 64,
-            ) is True
+        async def inject(correlation_id, expected=None):
+            # The public plugin route: the producer names the reaction by its dedupe key.
+            handle = runner._schedule_plugin_message_injection(
+                content="Proceed as recommended.", plugin_id="reaction-prompts", session_key=key,
+                await_dispatch=True, correlation_id=correlation_id)
+            return (await handle).accepted
+        assert await inject("not-a-reaction-key") is False  # no committed reaction identity: refused
+        assert await inject("seen:" + "a" * 64) is True
+        assert await inject("seen:" + "a" * 64) is True  # the duplicate adopts the same row
+        # Stale target: a pinned requester whose session was reset is refused before admission.
+        from hermes_cli.plugin_injection import InjectionDelivery
+        stale = InjectionDelivery(key, "seen:" + "c" * 64)
+        assert await stale.observe(runner._dispatch_plugin_message_injection(
+            session_key=key, content="x", plugin_id="reaction-prompts", expected_session_id="old-session")) is False
         queued = [r for r in rows() if r["status"] == "queued"]
         assert len(queued) == 1 and not outbox
         assert queued[0]["payload"]["native_text_v1"]["automation"]["reaction_session_id"] == sid

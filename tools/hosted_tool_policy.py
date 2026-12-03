@@ -85,7 +85,7 @@ def _message(what: str, why: str) -> str:
 # A turn whose committed producer identity is a reaction injection (gateway.run_plugin_injection.
 # reaction_admission) may read, plan and edit, but never act on anyone else: a reaction is not
 # approval. Deny-by-default: a tool not listed here, including every MCP, connector and plugin
-# tool, is refused before its handler. tests/tools/test_reaction_effect_policy.py fails when a
+# tool, is refused before its handler. tests/gateway/test_reaction_effect_policy.py fails when a
 # registered tool is in neither set, so a new tool must be classified on purpose.
 #   terminal / process_manage / execute_code run local code; a command that itself sends
 #   (curl, a mail CLI) is outside what a name-level policy can see.

@@ -13,6 +13,7 @@ import concurrent.futures
 import contextlib
 import contextvars
 import logging
+import re
 import weakref
 from pathlib import Path
 from typing import Any, Mapping, Optional
@@ -26,6 +27,8 @@ logger = logging.getLogger("gateway.run")
 
 # First element of the identity a plugin's FIFO admission carries (``_admit_plugin_injection``).
 _PLUGIN_PRODUCER = "plugin"
+_REACTION_PRODUCER = "reaction-prompts"
+_REACTION_TAG = "reaction-v1"
 
 
 def _plugin_identity(row):
@@ -45,9 +48,9 @@ def _plugin_admission(row) -> bool:
 def reaction_admission(row) -> bool:
     """Only the private producer's committed identity, never the prompt or adapter metadata."""
     identity = _plugin_identity(row)
-    return (len(identity) == 5 and identity[1] == "reaction-prompts"
+    return (len(identity) == 5 and identity[1] == _REACTION_PRODUCER
             and isinstance(identity[2], str) and row.get("principal_id") == "automation:" + identity[2]
-            and identity[3] == "telegram-reaction-v1")
+            and identity[3] == _REACTION_TAG)
 
 
 def admission_turn_scope(authority, ref, live, row):
@@ -375,39 +378,40 @@ class GatewayPluginInjectionMixin:
 
     async def _admit_plugin_injection(
         self, adapter, source: SessionSource, *, session_key: str, session_id: str, content: str,
-        plugin_id: str, reaction_id: str | None = None,
+        plugin_id: str,
     ) -> Optional[bool]:
         """Under a session authority, commit the plugin turn into the session's durable FIFO as a
         trusted producer admission (the heartbeat / completion seam) instead of running it on the
         in-process lane beside an admitted turn. ``None`` means no authority serves this scope and
         the caller keeps the standalone adapter path; a refused admission is ``False``, logged."""
         from agent.incognito import is_incognito
+        from hermes_cli.plugin_injection import active_delivery
+        # The reaction producer names each reaction by its dedupe key (``seen:<sha256>``) as the
+        # injection's correlation id. That key becomes the committed identity, so replay and restart
+        # keep reaction origin, and a repeat of the same reaction is refused as a duplicate admission.
+        # A reaction-prompts injection without a valid key never takes the ordinary plugin path.
+        reaction = plugin_id == _REACTION_PRODUCER
+        delivery = active_delivery()
+        reaction_id = getattr(delivery, "correlation_id", None) if reaction else None
+        if reaction and (not session_id or not re.fullmatch(r"seen:[0-9a-f]{64}", reaction_id or "")):
+            return False
         if is_incognito(session_id):
-            return False if reaction_id is not None else None
+            return False if reaction else None
         from gateway.session_authorities import active_authority
         authority = active_authority(self)
         if authority is None:
-            return False if reaction_id is not None else None
+            return False if reaction else None
         import json
         import uuid
         from hermes_state_runtime import RuntimeStoreError
-        if reaction_id is not None:
-            import re
-            if (plugin_id != "reaction-prompts" or source.platform != Platform.TELEGRAM
-                    or source.chat_type != "dm" or not session_id
-                    or not re.fullmatch(r"seen:[0-9a-f]{64}", reaction_id)):
-                return False
-            components = [_PLUGIN_PRODUCER, plugin_id, session_key, "telegram-reaction-v1", reaction_id]
-        else:
-            components = [_PLUGIN_PRODUCER, plugin_id, session_key, uuid.uuid4().hex]
+        components = [_PLUGIN_PRODUCER, plugin_id, session_key, _REACTION_TAG, reaction_id] if reaction \
+            else [_PLUGIN_PRODUCER, plugin_id, session_key, uuid.uuid4().hex]
         identity = json.dumps(components, separators=(",", ":"))
         event = MessageEvent(
             text=content, message_type=MessageType.TEXT, source=source, internal=True,
             allow_gateway_control=False, message_id=identity,
             metadata={"gateway_session_key": session_key, "gateway_session_id": session_id},
         )
-        from hermes_cli.plugin_injection import active_delivery
-        delivery = active_delivery()
         if delivery is not None:
             delivery.started = True
             delivery.session_key = session_key
