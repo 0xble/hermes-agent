@@ -131,6 +131,28 @@ def _evidence_only_read_only_status(evidence: Optional[list[dict[str, Any]]]) ->
     return True
 
 
+def _called_tool_names(tool: str, arguments: str) -> list[str]:
+    """Tool names one recorded call ran, read from its untruncated arguments.
+
+    A ``tool_call`` bridge row runs the tools named in ``calls``. Reading the full arguments, not
+    the clipped ``call`` text, keeps a long message body from hiding the name.
+    """
+    if tool != "tool_call":
+        return [tool]
+    from tools.tool_search_validation import normalize_tool_call_entries
+
+    try:
+        data = json.loads(arguments)
+        entries, error = normalize_tool_call_entries(data) if isinstance(data, dict) else ([], "not an object")
+    except (TypeError, ValueError):
+        return []
+    if error:  # the dispatcher rejects what it cannot normalize, so nothing ran
+        return []
+    # A bridged call is judged like a direct one, so a read-only shell command is no action.
+    return [e["name"] for e in entries
+            if not _evidence_only_read_only_status([{"tool": e["name"], "call": json.dumps(e["arguments"])}])]
+
+
 def _render_evidence_block(evidence: Optional[list[dict[str, Any]]], now: Optional[float] = None) -> str:
     """Judge prompt block for the evidence ledger; empty when there is none."""
     from hermes_cli.goals import JUDGE_EVIDENCE_BLOCK_TEMPLATE

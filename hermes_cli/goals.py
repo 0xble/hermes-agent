@@ -43,6 +43,7 @@ from hermes_cli.goals_contract_items import (
 )
 from hermes_cli.goal_evidence import (
     JUDGE_EVIDENCE_BLOCK_TEMPLATE,
+    _called_tool_names,
     _READ_ONLY_STATUS_CALL_RE,
     _READ_ONLY_STATUS_TOOLS,
     _read_only_status_call,
@@ -54,7 +55,7 @@ from hermes_cli.goal_evidence import (
 from hermes_cli.goals_revisions import GoalRevisionsMixin
 from hermes_cli.goals_autonomy import (
     AUTONOMY_CONTINUATION_TEMPLATE, GoalAutonomyMixin, goal_autonomy_enabled, migrate_autonomous_goal,
-    acted_tool_names, autonomous_verdict, retire_goal,
+    acted_tools_row, autonomous_verdict, retire_goal,
 )
 from hermes_cli.goals_status import GoalStatusMixin
 from hermes_cli.goals_peers import GoalPeersMixin, parse_pending_peers, validate_peer_completion
@@ -1878,28 +1879,6 @@ def _render_background_block(background_processes: Optional[list[dict[str, Any]]
     return JUDGE_BACKGROUND_BLOCK_TEMPLATE.format(background_lines="\n".join(lines))
 
 
-def _called_tool_names(tool: str, arguments: str) -> list[str]:
-    """Tool names one recorded call ran, read from its untruncated arguments.
-
-    A ``tool_call`` bridge row runs the tools named in ``calls``. Reading the full arguments, not
-    the clipped ``call`` text, keeps a long message body from hiding the name.
-    """
-    if tool != "tool_call":
-        return [tool]
-    from tools.tool_search_validation import normalize_tool_call_entries
-
-    try:
-        data = json.loads(arguments)
-        entries, error = normalize_tool_call_entries(data) if isinstance(data, dict) else ([], "not an object")
-    except (TypeError, ValueError):
-        return []
-    if error:  # the dispatcher rejects what it cannot normalize, so nothing ran
-        return []
-    # A bridged call is judged like a direct one, so a read-only shell command is no action.
-    return [e["name"] for e in entries
-            if not _evidence_only_read_only_status([{"tool": e["name"], "call": json.dumps(e["arguments"])}])]
-
-
 def _evidence_tool_excluded(name: str) -> bool:
     return name in _EVIDENCE_EXCLUDED_TOOLS or name.startswith(_EVIDENCE_EXCLUDED_TOOL_PREFIXES)
 
@@ -1974,8 +1953,6 @@ def collect_goal_evidence(session_id: Optional[str], since: float = 0.0, *,
                         "called": _called_tool_names(name, args)})
     selected = entries if max_entries is None else entries[-max_entries:]
     return _EvidenceRows(selected, truncated=scan_truncated)
-
-
 
 
 
@@ -3614,10 +3591,7 @@ class GoalManager(GoalPeersMixin, GoalAutonomyMixin, GoalStatusMixin, GoalRevisi
         # Gates that just passed are deterministic evidence too, but their timestamp is a
         # presentation detail and must not affect no-progress identity.
         now = time.time()
-        acted = sorted(acted_tool_names(turn_evidence))
-        if acted:
-            evidence.append({"tool": "tool calls this turn", "call": ", ".join(acted), "timestamp": now,
-                             "output": "non-read-only tools the agent called in this turn"})
+        evidence += acted_tools_row(turn_evidence, now)
         evidence += [
             {"tool": "quality gate", "call": f"$ {g.command}", "timestamp": now,
              "output": f"exit {g.last_exit_code} (passed)\n{_tail((g.last_output_tail or '').strip(), _EVIDENCE_OUTPUT_CHARS)}".strip()}

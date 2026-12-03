@@ -270,6 +270,13 @@ def acted_tool_names(evidence) -> set[str]:
     return names
 
 
+def acted_tools_row(evidence, now) -> list:
+    """One judge-facing evidence row naming the non-read tools called this turn, or none."""
+    acted = sorted(acted_tool_names(evidence))
+    return [{"tool": "tool calls this turn", "call": ", ".join(acted), "timestamp": now,
+             "output": "non-read-only tools the agent called in this turn"}] if acted else []
+
+
 def breach_action_tool(wait_directive, evidence) -> str:
     """The judge's named ``breach_tool`` when this turn called that exact non-read tool.
 
