@@ -6,6 +6,8 @@ import logging
 import os
 import sqlite3
 import threading
+import time
+from contextlib import contextmanager
 from functools import wraps
 from types import ModuleType
 from typing import Any, Callable, TypeVar
@@ -85,10 +87,19 @@ def finish_prune_maintenance(db: Any) -> None:
     db._try_incremental_merge_fts()
 
 
+@contextmanager
+def stamped_admission(stamps: dict[str, float], admission, clock=time):
+    """Record when the writer mutex was won (entry) and when privacy admission cleared."""
+    stamps["mutex"] = clock.monotonic()
+    with admission as admitted:
+        stamps["admitted"] = clock.monotonic()
+        yield admitted
+
+
 def settle_write_transaction(
     conn: sqlite3.Connection, fn: Callable[[sqlite3.Connection], T], *, clock: ModuleType,
     logger: logging.Logger, warn_s: float, acquire_s: float,
-    session_id: str | None, input_rows: int | None,
+    session_id: str | None, input_rows: int | None, stages: str = "",
 ) -> T:
     """Run the callback and settle an already acquired transaction, preserving its exception.
 
@@ -159,7 +170,7 @@ def settle_write_transaction(
             observe_safely(observation.warn, logger,
                 "state.db write transaction held the write lock for %.1fs: callback=%s pid=%d "
                 "session=%r input_rows=%s acquire_s=%.3f callback_s=%.3f callback_cpu_s=%.3f "
-                "commit_s=%.3f commit_cpu_s=%.3f native_tid=%d operation=%s rollback_s=%.3f outcome=%s %s",
+                "commit_s=%.3f commit_cpu_s=%.3f native_tid=%d operation=%s rollback_s=%.3f outcome=%s stages[%s] %s",
                 (held_s, name, os.getpid(), session_id[:128] if session_id is not None else None,
                  input_rows, acquire_s, callback_s, callback_cpu_s, commit_s, commit_cpu_s,
-                 threading.get_native_id(), observation.operation, rollback_s, outcome, metrics.format()))
+                 threading.get_native_id(), observation.operation, rollback_s, outcome, stages, metrics.format()))
