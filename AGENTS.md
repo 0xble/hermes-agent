@@ -157,6 +157,24 @@ per variant and a name → variant table (`tools/environments/`, its table still
   change-detectors or source-reading tests; host-specific behaviour is tested on that host with
   `@pytest.mark.platforms(...)`, never by faking `sys.platform`; tests never write to `~/.hermes/`.
 
+## Switch by hand
+
+1. Gateway restart and update stop the live Hermes gateway, which interrupts
+   in-flight chats, cron, and delegated work. They stay manual.
+2. Stage the candidate without restarting anything. Run
+   `hermes update --check` and, for a branch, `hermes update --check --branch <name>`.
+   Record the upstream commit that the check reports.
+3. Brian gives an explicit go, either through the nightly restart window or with
+   a user_quote of `restart now` or `update now`. Then run `request_update` (code)
+   or `request_restart` (config only) from a gateway session. From a shell outside
+   the gateway, run `hermes update` or `hermes gateway restart`.
+4. Revert with the documented failure path in `upgrade.md`, not a manual kill.
+   Check out the recorded commit in the source checkout, repair dependencies
+   through the supported installer path, then run `hermes config check`,
+   `hermes doctor`, and `hermes status --all`. Restore the quick profile
+   snapshot only if state changed. Confirm every running gateway serves the
+   recorded commit.
+
 ## Routing Table
 
 | Area | Read | Covers |
