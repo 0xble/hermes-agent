@@ -206,7 +206,7 @@ def archive_dispositioned(observations: Path, db: Path, record_id: str | None = 
                 result = ArchiveResult(result.archived, result.pending, result.missing + 1)
                 continue
             raw = source.read_bytes()
-            if sha256_bytes(raw) != row["file_hash"] or raw.decode("utf-8") != row["payload"]:
+            if sha256_bytes(raw) != row["file_hash"]:
                 raise ValueError(f"source changed since indexing: {source}")
             target = _archive_path(observations, row)
             target.parent.mkdir(parents=True, exist_ok=True)
