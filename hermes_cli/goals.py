@@ -43,7 +43,10 @@ from hermes_cli.goals_contract_items import (
 )
 from hermes_cli.goal_evidence import (
     JUDGE_EVIDENCE_BLOCK_TEMPLATE,
+    JUDGE_BACKGROUND_BLOCK_TEMPLATE,
     _called_tool_names,
+    _render_background_block,
+    _truncate,
     _READ_ONLY_STATUS_CALL_RE,
     _READ_ONLY_STATUS_TOOLS,
     _read_only_status_call,
@@ -691,12 +694,6 @@ JUDGE_SYSTEM_PROMPT = (
 JUDGE_DELEGATIONS_BLOCK_TEMPLATE = (
     "Active delegations: the agent has {count} delegated subagent batch(es) still running; "
     "their results are delivered to it automatically when they finish.\n\n"
-)
-
-# Judge prompt block listing running background processes (WAIT vs CONTINUE, which pid).
-JUDGE_BACKGROUND_BLOCK_TEMPLATE = (
-    "Background processes the agent currently has running (it may be waiting "
-    "on one of these):\n{background_lines}\n\n"
 )
 
 # Judge prompt block for citations the runtime located verbatim in recorded tool results (empty when
@@ -1503,12 +1500,6 @@ def migrate_goal_to_session(old_session_id: str, new_session_id: str, *, reason:
 
 # ── Judge ─────────────────────────────────────────────────────────────
 
-def _truncate(text: str, limit: int) -> str:
-    if not text:
-        return ""
-    return text if len(text) <= limit else text[:limit] + "… [truncated]"
-
-
 def _pid_alive(pid: int) -> bool:
     """Liveness via ``gateway.status._pid_exists`` (psutil + ctypes/POSIX fallback). Never uses
     ``os.kill(pid, 0)``: on Windows that routes to CTRL_C_EVENT and hard-kills the target's console
@@ -1847,36 +1838,6 @@ def _parse_judge_response(raw: str) -> tuple[str, str, bool, Optional[dict[str, 
     if verdict == "wait" and _truthy(data.get("wait_on_user_message")):
         return "wait", reason, False, {"user_message": True}
     return "continue", f"{reason} (wait verdict had no target — continuing)", False, None
-
-
-def _render_background_block(background_processes: Optional[list[dict[str, Any]]]) -> str:
-    """Render RUNNING ``process_registry.list_sessions()`` entries for the judge prompt. Empty string
-    when nothing is running, so the prompt stays byte-identical to the no-background case."""
-    lines: list[str] = []
-    for p in background_processes or []:
-        if not isinstance(p, dict) or p.get("status") == "exited" or not p.get("pid"):
-            continue
-        cmd = _truncate(str(p.get("command") or "").replace("\n", " ").strip(), 120)
-        tail = _truncate(str(p.get("output_preview") or "").replace("\n", " ").strip(), 120)
-        line = f"- pid {p['pid']}"
-        if p.get("session_id"):
-            line += f" / session {p['session_id']}"
-        line += f": {cmd}"
-        if p.get("uptime_seconds") is not None:
-            line += f" (running {p['uptime_seconds']}s)"
-        # Surface the process's own trigger so the judge can wait on a mid-run signal, not just exit.
-        wps = p.get("watch_patterns")
-        if wps:
-            hit = " [already matched]" if p.get("watch_hit") else ""
-            line += f" | watch_patterns={wps}{hit}"
-        elif p.get("notify_on_complete"):
-            line += " | notify_on_complete"
-        if tail:
-            line += f" | recent output: {tail}"
-        lines.append(line)
-    if not lines:
-        return ""
-    return JUDGE_BACKGROUND_BLOCK_TEMPLATE.format(background_lines="\n".join(lines))
 
 
 def _evidence_tool_excluded(name: str) -> bool:
