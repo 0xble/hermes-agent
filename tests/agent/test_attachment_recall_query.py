@@ -49,7 +49,8 @@ def test_gateway_reply_and_trigger_wrappers_do_not_hide_attachment_caption(
     prompt = GatewayInboundMixin._prepend_inbound_reply_context(event, source, enrich(caption))
     if caption:
         assert prompt.index(caption) > 800
-    expected = DESCRIPTION.strip() if not caption else "" if caption == "thanks!" else caption
+    quote = 'Previous message with [brackets] and "quotes". More context.'
+    expected = DESCRIPTION.strip() if not caption else "" if caption == "thanks!" else f"{caption}\n\n{quote}"
     assert auto_recall_query(prompt, platform=platform) == expected
     assert human_prompt_text(prompt) == prompt
     agent = _turn_agent()
@@ -80,17 +81,20 @@ def test_reply_context_delimiter_collision_preserves_the_quote_and_caption(enric
     )
     source = SimpleNamespace(platform=Platform(platform))
     prompt = GatewayInboundMixin._prepend_inbound_reply_context(event, source, enrich(REQUEST))
-    assert auto_recall_query(prompt, platform=platform) == REQUEST
+    flat_quote = 'Available modes: ["front", "rear"] Use the rear defroster only for the rear window.'
+    assert auto_recall_query(prompt, platform=platform) == f"{REQUEST}\n\n{flat_quote}"
     pointer = prompt.split('[Replying to: ', 1)[1].split(']\n\n', 1)[0]
     assert json.loads(pointer) == quoted
     immediate = _turn_agent(platform=platform)
     _memory_turn_start_and_prefetch(immediate, prompt, turn_author=None, previous_message="")
-    immediate._memory_manager.prefetch_all.assert_called_once_with(REQUEST, session_id=immediate.session_id)
+    immediate._memory_manager.prefetch_all.assert_called_once_with(
+        f"{REQUEST}\n\n{flat_quote}", session_id=immediate.session_id)
     queued = _post_turn_agent(display_kind=None, platform=platform)
     queued._sync_external_memory_for_turn(
         original_user_message=prompt, final_response="answer", interrupted=False,
     )
-    queued._memory_manager.queue_prefetch_all.assert_called_once_with(REQUEST, session_id=queued.session_id)
+    queued._memory_manager.queue_prefetch_all.assert_called_once_with(
+        f"{REQUEST}\n\n{flat_quote}", session_id=queued.session_id)
 
 
 def test_discord_trigger_without_reply_does_not_hide_attachment_caption(enrich, monkeypatch):
@@ -422,3 +426,36 @@ def test_both_real_memory_call_sites_use_the_caption(enrich):
     agent._sync_external_memory_for_turn(original_user_message=prompt, final_response="Answer.", interrupted=False)
     agent._memory_manager.queue_prefetch_all.assert_called_once_with(REQUEST, session_id="s-1")
     assert agent._memory_manager.sync_all.call_args.args[0] == prompt
+
+
+def _reply_turn(quote, typed):
+    pointer = GatewayInboundMixin._prepend_inbound_reply_context(
+        SimpleNamespace(message_id="42", reply_to_message_id="41", reply_to_text=quote), None, typed,
+    )
+    return pointer
+
+
+def test_reply_recall_query_keeps_the_quoted_subject_after_the_human_text():
+    typed = "was it because we upgraded the plan?"
+    quote = "ElevenLabs at 0 credits until 2026-12-18…"
+    query = auto_recall_query(_reply_turn(quote, typed))
+    assert query == f"{typed}\n\n{quote}"
+
+
+def test_long_reply_quote_is_truncated_never_the_human_text():
+    typed = "was it because we upgraded the plan?"
+    query = auto_recall_query(_reply_turn("credits " * 400, typed))
+    assert query.startswith(typed + "\n\ncredits")
+    assert len(query) == 800
+
+
+def test_long_human_text_leaves_no_room_for_the_quote():
+    typed = "why " * 250
+    assert auto_recall_query(_reply_turn("ElevenLabs credits", typed)) == typed.strip()
+
+
+def test_turns_without_a_reply_pointer_or_synthetic_turns_ignore_the_quote():
+    assert auto_recall_query("was it because we upgraded the plan?") == "was it because we upgraded the plan?"
+    prompt = _reply_turn("ElevenLabs credits", "was it because we upgraded the plan?")
+    assert auto_recall_query(prompt, display_kind="internal_notification") == ""
+    assert "ElevenLabs" not in auto_recall_query(_goal_prompt() + "\n\n" + prompt, include_synthetic=True).split("\n\n")[0]
