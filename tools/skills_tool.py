@@ -45,13 +45,19 @@ _SIGNATURE_MAX_DEPTH = 6
 # Lookup candidates are indexed per root. The directory signature is cheap compared with repeated
 # recursive globs, and invalidates the index when a skill is installed or removed.
 _SKILL_LOCATION_LOCK = threading.Lock()
+# Bumped by clear_skills_cache so a background rebuild that started before the clear cannot
+# repopulate the cache with an index of the pre-clear tree.
+_SKILL_LOCATION_GEN = 0
 _SKILL_LOCATION_CACHE: dict[Path, tuple[tuple, dict[str, list[tuple[Optional[Path], Path]]], float]] = {}
 
 
 def clear_skills_cache() -> None:
     """Drop the scanned catalog and location indexes so explicit reloads re-scan immediately."""
+    global _SKILL_LOCATION_GEN
     _SKILLS_CACHE.clear()
+    _SKILL_LOCATION_GEN += 1
     _SKILL_LOCATION_CACHE.clear()
+    _FRONTMATTER_NAME_CACHE.clear()
     _SCAN_POLL.clear()
 
 
@@ -495,7 +501,7 @@ def _collect_skill_candidates(name, local_category_name, all_dirs):
 # Declared frontmatter name per SKILL.md keyed by (mtime_ns, size): an index rebuild (every TTL,
 # and on any install) re-parses only files that changed instead of every SKILL.md, which took
 # seconds under load.
-_FRONTMATTER_NAME_CACHE: dict[Path, tuple[tuple[int, int], Any]] = {}
+_FRONTMATTER_NAME_CACHE: dict[Path, tuple[tuple[int, ...], Any]] = {}
 
 
 def _frontmatter_name(skill_md: Path) -> Any:
@@ -503,7 +509,7 @@ def _frontmatter_name(skill_md: Path) -> Any:
         st = skill_md.stat()
     except OSError:
         return _safe_frontmatter(skill_md).get("name")
-    stamp = (st.st_mtime_ns, st.st_size)
+    stamp = (st.st_mtime_ns, st.st_ctime_ns, st.st_ino, st.st_size)  # ctime cannot be reset by utime
     hit = _FRONTMATTER_NAME_CACHE.get(skill_md)
     if hit is not None and hit[0] == stamp:
         return hit[1]
@@ -550,6 +556,7 @@ def _refresh_location_index_async(search_root: Path) -> None:
 
 def _build_location_index(search_root: Path, signature: tuple) -> dict[str, list[tuple[Optional[Path], Path]]]:
     now = time.monotonic()
+    gen = _SKILL_LOCATION_GEN
     from agent.skill_utils import iter_skill_index_files
     index: dict[str, list[tuple[Optional[Path], Path]]] = {}
 
@@ -566,7 +573,8 @@ def _build_location_index(search_root: Path, signature: tuple) -> dict[str, list
                 or _is_package_owned_markdown(skill_md, search_root)):
             continue
         add(skill_md.stem, None, skill_md)
-    _SKILL_LOCATION_CACHE[search_root] = (signature, index, now)
+    if gen == _SKILL_LOCATION_GEN:
+        _SKILL_LOCATION_CACHE[search_root] = (signature, index, now)
     return index
 
 
@@ -776,12 +784,15 @@ def _fast_fingerprint(ctx) -> tuple:
     def _st(path):
         try:
             st = os.stat(path)
-            return (st.st_mtime_ns, st.st_size)
+            return (st.st_mtime_ns, st.st_ctime_ns, st.st_ino, st.st_size)  # ctime cannot be reset by utime
         except OSError:
             return None
     paths = [skill_md]
     if skill_dir is not None:
-        paths += [skill_dir] + [skill_dir / d for d in sorted(SKILL_SUPPORT_DIRS)]
+        paths += [skill_dir]
+        for d in sorted(SKILL_SUPPORT_DIRS):  # every nested dir: a linked file added deep moves only its parent
+            paths.append(skill_dir / d)
+            paths += [Path(r) / sub for r, subs, _ in os.walk(skill_dir / d) for sub in subs]
         if file_path:
             paths.append(skill_dir / file_path)
     # Not the tree signature: every usage bump rewrites .usage.json in the skills root, which moves

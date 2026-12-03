@@ -125,3 +125,17 @@ def test_install_is_seen_immediately_despite_stale_index(roots):
     _skill(root, "cat/newcomer")
     st._SCAN_POLL.clear()
     assert locate_skill("newcomer", None, rs)[2] == root / "cat" / "newcomer" / "SKILL.md"
+
+
+def test_clear_cache_discards_a_rebuild_started_before_it(roots, monkeypatch):
+    root, rs = roots
+    _skill(root, "cat/alpha")
+    real = st._frontmatter_name
+
+    def clear_mid_build(skill_md):
+        st.clear_skills_cache()
+        return real(skill_md)
+
+    monkeypatch.setattr(st, "_frontmatter_name", clear_mid_build)
+    st._build_location_index(root, st._skills_scan_signature([root], set()))
+    assert root not in st._SKILL_LOCATION_CACHE
