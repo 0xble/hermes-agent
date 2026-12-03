@@ -1328,6 +1328,10 @@ the changes, not their qualification or the disposition of the coverage they tou
 - Fork patch identity for this sync's later repairs (resume fixtures from f3c3fb8fb427,
   typed-persistence test ports from 86e4ce447bd0): `sync-v0.23.5`, an alias of the
   release-sync adaptations above.
+- Upstream catalog parse-once fixes carried ahead of their release (08a4df96e2e,
+  d65ce2b785f without its `plugin_identity` half, 82bd558cb15, all in v0.23.6): without
+  them a profile rescan re-parses the whole in-tree catalog and outlasts the 5s
+  `rescan-profiles` answer bound. Retire at the next sync that includes v0.23.6.
 
 Fork-Patch-Backfill: 3fc894a2ea974cd3f28503c0729e7409fe8afd20; release-sync
 Fork-Patch-Backfill: a66e2192853d05e237a81479c4198c8745036219; release-sync
