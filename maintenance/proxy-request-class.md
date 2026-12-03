@@ -10,7 +10,9 @@ Retire when upstream can emit the same dynamic, route-scoped header without redi
 
 Managed Kanban can opt in with `kanban.background_request_class: true`. The gateway freezes the opt-in in the admitted claim's policy. Keep it off until background pacing and deferral have been verified; standalone dispatch is not covered.
 
-Contract tests: `tests/agent/test_proxy_request_class.py`, `tests/gateway/test_session_kanban.py`, and `tests/gateway/test_session_kanban_turn_recovery.py`. `test_origin_contract_on_wire_and_redirect` pins the header for `kanban`, `goal_loop`, `cron`, subagent and `side_question` turns, and that a redirect never carries it.
+Contract tests: `tests/agent/test_proxy_request_class.py`, `tests/agent/test_proxy_request_class.py::test_origin_contract_on_wire_and_redirect`, `tests/gateway/test_session_kanban.py`, and `tests/gateway/test_session_kanban_turn_recovery.py`.
+
+The origin contract test pins the header for Kanban, goal-loop, cron, subagent and side-question turns, and that a redirect never carries it.
 
 ## Upstream sync
 
