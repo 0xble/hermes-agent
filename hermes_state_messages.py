@@ -1857,7 +1857,7 @@ class SessionMessagesMixin(SessionMessageReactionsMixin, DisplayFoldMixin, Sessi
                 "UPDATE messages SET platform_message_id = ? WHERE id = ?",
                 (str(platform_message_id), row[0]),
             ).rowcount)
-            from plugins.platforms.telegram.reply_anchor import anchor_metadata
+            from gateway.reply_anchor import anchor_metadata
             meta = anchor_metadata(anchor)
             if bound and meta:  # Same row, same write: the name is stored only with its receipt.
                 conn.execute(
@@ -1868,7 +1868,7 @@ class SessionMessagesMixin(SessionMessageReactionsMixin, DisplayFoldMixin, Sessi
 
     def reply_anchor_binding(self, name: str) -> dict[str, Any] | None:
         """Binding for a reply anchor name, or None. Only a name held by exactly 1 visible row binds."""
-        from plugins.platforms.telegram.reply_anchor import is_reply_anchor
+        from gateway.reply_anchor import is_reply_anchor
         if not is_reply_anchor(name):
             return None
         rows = self._read_all(

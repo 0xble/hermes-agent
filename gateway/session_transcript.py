@@ -466,7 +466,7 @@ class SessionTranscriptMixin:
         key = (session_id, str(message.get("message_uid") or "")) if message.get("role") == "assistant" else None
         if key in pending:
             message = {**message, "platform_message_id": message.get("platform_message_id") or pending[key]}
-            from plugins.platforms.telegram.reply_anchor import anchor_metadata
+            from gateway.reply_anchor import anchor_metadata
             meta = anchor_metadata(self._lazy("_pending_outbound_reply_anchors", dict).get(key))
             if meta:
                 message["display_metadata"] = {**(message.get("display_metadata") or {}), **meta}
