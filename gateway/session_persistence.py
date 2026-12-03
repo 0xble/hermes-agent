@@ -44,6 +44,16 @@ def _is_live_system_guard(exc: BaseException) -> bool:
     return isinstance(exc, RuntimeError) and "live-system guard" in str(exc)
 
 
+def _is_cron_run_route(entry) -> bool:
+    """A local route minted for one cron run (origin user is the cron principal)."""
+    from hermes_state_keys import CRON_PRINCIPAL_ID
+
+    origin = getattr(entry, "origin", None)
+    platform = getattr(origin, "platform", None)
+    return (platform is not None and getattr(platform, "value", None) == "local"
+            and getattr(origin, "user_id", None) == CRON_PRINCIPAL_ID)
+
+
 class SessionPersistenceMixin:
     """SessionStore storage plumbing: SessionDB handle resolution and routing-index load/save."""
 
@@ -493,6 +503,10 @@ class SessionPersistenceMixin:
         """For a routing entry whose row has ended: ``"prune"``, a replacement entry (repoint), or
         None (keep as-is)."""
         from gateway.session_lifecycle import _now
+        if _is_cron_run_route(entry):
+            # One route per cron run, never reopened by a person: keeping ended ones grew the
+            # index by thousands a day and every full save rewrote them all.
+            return "prune"
         local_target = self._local_receipt_target(entry)
         if local_target is not None:
             # The authority's receipt names the route's target (a compression child after a
