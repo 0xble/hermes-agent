@@ -139,26 +139,35 @@ async def test_photo_burst_is_described_concurrently_in_order_with_bound():
     from gateway.run import GatewayRunner
 
     runner = GatewayRunner.__new__(GatewayRunner)
+    paths = [f"/tmp/img{i}.jpg" for i in range(6)]
+    release = {path: asyncio.Event() for path in paths}
     active = peak = 0
-    full = asyncio.Event()
 
     async def fake_vision(image_url, user_prompt):
         nonlocal active, peak
         active += 1
         peak = max(peak, active)
-        if active >= run_inbound._VISION_PREANALYSIS_CONCURRENCY:
-            full.set()
-        await full.wait()
-        for _ in range(5):
-            await asyncio.sleep(0)  # let any over-bound task start before this one finishes
-        active -= 1
+        try:
+            await asyncio.wait_for(release[image_url].wait(), timeout=5)
+        finally:
+            active -= 1
         return json.dumps({"success": True, "analysis": f"desc {image_url}"})
 
-    paths = [f"/tmp/img{i}.jpg" for i in range(6)]
-    with patch("tools.vision_tools.vision_analyze_tool", fake_vision):
-        out = await runner._enrich_message_with_vision("hi", paths)
+    async def settle():
+        for _ in range(20):
+            await asyncio.sleep(0)
 
-    assert peak == run_inbound._VISION_PREANALYSIS_CONCURRENCY == 4
+    with patch("tools.vision_tools.vision_analyze_tool", fake_vision):
+        task = asyncio.create_task(runner._enrich_message_with_vision("hi", paths))
+        await settle()
+        # A serial loop would have 1 image in flight here, an unbounded one 6.
+        assert active == peak == run_inbound._VISION_PREANALYSIS_CONCURRENCY == 4
+        for path in reversed(paths):  # finish out of order: the output must still follow send order
+            release[path].set()
+            await settle()
+        out = await asyncio.wait_for(task, timeout=5)
+
+    assert peak == 4
     positions = [out.index(f"desc {p}") for p in paths]
     assert positions == sorted(positions)
     assert out.endswith("\n\nhi")

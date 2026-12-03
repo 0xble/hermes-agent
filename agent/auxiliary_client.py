@@ -3727,22 +3727,36 @@ def _prepare_same_provider_retry(
 
 
 class _RouteQuarantined(Exception):
-    """Raised in place of a request to a primary route another caller already marked unhealthy.
-    Carries a 503 ``auth_unavailable`` shape so fallback labelling matches the failure that set the mark."""
-    status_code = 503
+    """Raised in place of a request to a primary route another caller already marked unhealthy. ``reason`` is the
+    mark's fallback label, so fallback selection follows the failure that set it, not a new classification."""
 
-    def __init__(self, provider: str, model: Optional[str]) -> None:
-        super().__init__(f"auth_unavailable: {provider} {model or ''} is marked unhealthy; skipped without a request")
+    def __init__(self, provider: str, model: Optional[str], reason: str) -> None:
+        super().__init__(f"{provider} {model or ''} is marked unhealthy ({reason}); skipped without a request")
+        self.reason = reason
+
+
+_LANE_FALLBACK_LABELS = {"auth": aux_errors.AUTH_ERROR, "quota": aux_errors.PAYMENT_ERROR,
+                         "rate_limit": "rate limit", "model": aux_errors.MODEL_INCOMPATIBLE}
 
 
 def _primary_route_quarantined(req: "_PreparedAuxRequest", task: Optional[str],
                                main_runtime: Optional[dict[str, Any]]) -> Optional[_RouteQuarantined]:
-    """A route mark written by any task or process applies to every task using that provider and model."""
+    """A route mark written by any task or process applies to every task using that provider and model. Never
+    claims the recovery probe: resolution may already have claimed it for this request."""
     provider = _health_provider_for_route(req.resolved_provider, req.client, main_runtime=main_runtime)
+    base_url = req.base_info or req.resolved_base_url
     if not provider or not _candidate_is_unhealthy(
-            provider, task=task, base_url=req.base_info or req.resolved_base_url, model=req.final_model):
+            provider, task=task, base_url=base_url, model=req.final_model, claim_probe=False):
         return None
-    return _RouteQuarantined(provider, req.final_model)
+    reasons = _local_health_caches()[2]
+    stored = next((reasons[key] for _m, key, _i in _health_route_candidates(provider, base_url, req.final_model)
+                   if key in reasons), "")
+    labels = set(_LANE_FALLBACK_LABELS.values()) | {"auth unavailable", "provider unavailable", "connection error",
+                                                    "request timed out", aux_errors.MODEL_NOT_FOUND}
+    from agent.auxiliary_health import _failure_lane
+    reason = stored if stored in labels else _LANE_FALLBACK_LABELS.get(_failure_lane(stored).value,
+                                                                       "provider unavailable")
+    return _RouteQuarantined(provider, req.final_model, reason)
 
 
 class _ClassifiedAttempt(Exception):
@@ -7486,7 +7500,8 @@ def _resolve_call_client(
             effective_provider, client, final_model = resolve_vision_provider_client(
                 provider="auto", model=resolved_model, async_mode=async_mode,
                 main_runtime=main_runtime)
-        if client is not None:
+        # The resolver returns the bare name; keep ``custom:<name>`` so health marks share one key with text tasks.
+        if client is not None and _normalize_vision_provider(resolved_provider) != effective_provider:
             resolved_provider = effective_provider or resolved_provider
     else:
         client, final_model = _get_cached_client(
@@ -7944,7 +7959,8 @@ def _ladder_provider_fallback(failure: aux_errors.Failure, route: _LadderRoute, 
     task's own configured fallback_chain; it never implies an unconfigured provider hop."""
     task, tag, resolved_provider, first_err = route.task, route.tag, route.resolved_provider, failure.error
     is_auto = resolved_provider in {"auto", "", None}
-    reason = aux_errors.fallback_label(failure, rung_spent=rung_spent)
+    reason = (first_err.reason if isinstance(first_err, _RouteQuarantined)
+              else aux_errors.fallback_label(failure, rung_spent=rung_spent))
     is_capacity_error = reason not in (None, aux_errors.AUTH_ERROR)
     task_chain = _get_auxiliary_task_config(task).get("fallback_chain") if task else None
     has_task_fallback_chain = isinstance(task_chain, list) and bool(task_chain)
@@ -8221,6 +8237,10 @@ def _should_retry_same_provider(task: Optional[str], failure: aux_errors.Failure
 
 
 def _primary_failure(req: _PreparedAuxRequest, exc: Exception) -> aux_errors.Failure:
+    if isinstance(exc, _RouteQuarantined):  # no request was sent: nothing to classify or report to the relay
+        from agent.error_classifier import ClassifiedError, FailoverReason
+        return aux_errors.Failure(exc, ClassifiedError(FailoverReason.unknown, message=str(exc), retryable=False,
+                                                       should_fallback=True), False, req.client)
     return _classify_failure(exc, req.resolved_provider, req.client, req.final_model,
                              req.base_info or req.resolved_base_url)
 
@@ -8422,7 +8442,9 @@ async def _async_call_llm_impl(
         fb_client, _ = _to_async_client(fb_client, fb_model or "", is_vision=(task == "vision"))
         return await _call_fallback_candidate_async(fb_client, fb_model, fb_label, classify_as=classify_as, **kw)
 
-    quarantined = _primary_route_quarantined(req, task, retry_kwargs["main_runtime"])
+    import asyncio
+    # The health store takes a cross-process file lock: keep it off the event loop.
+    quarantined = await asyncio.to_thread(_primary_route_quarantined, req, task, retry_kwargs["main_runtime"])
     if quarantined is not None:
         return await _drive_ladder_async(_start_recovery_ladder(
             _primary_failure(req, quarantined), req, retry_kwargs, task=task, async_mode=True,

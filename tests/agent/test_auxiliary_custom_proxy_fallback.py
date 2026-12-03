@@ -170,35 +170,73 @@ def test_custom_payment_failure_skips_same_label_other_models_but_not_sibling_la
 
 
 class TestMarkedUnhealthyPrimaryIsSkippedByEveryTask:
-    """A 503 auth_unavailable mark written by one task must stop vision (async) from re-trying that route."""
+    """A mark written by one task (labelled ``custom:openai-proxy``) must stop async vision, whose resolver
+    reports the bare ``openai-proxy``, from re-trying that route, and must keep the mark's fallback policy."""
 
-    def test_vision_async_skips_marked_primary_without_a_request(self):
-        import asyncio
-        from unittest.mock import AsyncMock, MagicMock, patch
+    MODEL = "gpt-6.2-sol"
 
-        from agent import auxiliary_client as aux
+    def _clients(self):
+        from unittest.mock import AsyncMock
 
         primary = MagicMock()
-        primary.base_url = "http://127.0.0.1:8317/v1"
-        primary.chat.completions.create = AsyncMock(side_effect=AssertionError("marked route must not be called"))
+        primary.base_url = BASE_URL
+        primary.chat.completions.create = AsyncMock(side_effect=_error(
+            503, "auth_unavailable: no auth available"))
         fallback = MagicMock()
         fallback.chat.completions.create = AsyncMock(return_value=MagicMock(
             choices=[MagicMock(message=MagicMock(content="fallback saw it"), finish_reason="stop")], usage=None))
-        aux._mark_provider_unhealthy(
-            "custom:openai-proxy", ttl=600, base_url="http://127.0.0.1:8317/v1", model="gpt-6.2-sol",
-            reason="auth unavailable")
-        try:
-            with patch("agent.auxiliary_client.resolve_vision_provider_client",
-                       return_value=("custom:openai-proxy", primary, "gpt-6.2-sol")), \
-                 patch("agent.auxiliary_client._resolve_task_provider_model",
-                       return_value=("custom:openai-proxy", "gpt-6.2-sol", "http://127.0.0.1:8317/v1", None, None)), \
-                 patch("agent.auxiliary_client._try_configured_fallback_chain",
-                       return_value=(fallback, "muse", "fallback_chain[1](custom:openai-proxy)")), \
-                 patch("agent.auxiliary_client._to_async_client", return_value=(fallback, "muse")), \
-                 patch("agent.auxiliary_client._transient_retry_count", return_value=2):
-                result = asyncio.run(aux.async_call_llm(
-                    task="vision", messages=[{"role": "user", "content": "describe"}]))
-        finally:
-            aux._reset_aux_unhealthy_cache()
+        return primary, fallback
+
+    def _vision(self, primary, fallback, *, chain=(), main_agent=None, task_chain=None):
+        import asyncio
+        from unittest.mock import patch
+
+        # The real vision resolver runs: it strips ``custom:`` and returns the bare provider name.
+        with patch.object(aux, "_get_cached_client", return_value=(primary, self.MODEL)), \
+             patch.object(aux, "_resolve_task_provider_model",
+                          return_value=("custom:openai-proxy", self.MODEL, None, None, None)), \
+             patch.object(aux, "_get_auxiliary_task_config",
+                          return_value={"fallback_chain": task_chain or []}), \
+             patch.object(aux, "_try_configured_fallback_chain",
+                          side_effect=list(chain) + [(None, None, "")] * 4), \
+             patch.object(aux, "_try_main_agent_model_fallback",
+                          side_effect=main_agent or AssertionError("main-agent hop is not allowed here")), \
+             patch.object(aux, "_next_fallback_after_quarantine", return_value=(None, None, "")), \
+             patch.object(aux, "_to_async_client", return_value=(fallback, "muse")), \
+             patch.object(aux, "_transient_retry_count", return_value=2):
+            return asyncio.run(aux.async_call_llm(task="vision", messages=[{"role": "user", "content": "describe"}]))
+
+    def teardown_method(self):
+        aux._reset_aux_unhealthy_cache()
+
+    def test_vision_async_skips_route_marked_under_prefixed_label(self):
+        primary, fallback = self._clients()
+        aux._mark_provider_unhealthy("custom:openai-proxy", ttl=600, base_url=BASE_URL, model=self.MODEL,
+                                     reason="auth unavailable")
+
+        result = self._vision(primary, fallback, chain=[(fallback, "muse", "fallback_chain[1](custom:openai-proxy)")])
+
         assert result.choices[0].message.content == "fallback saw it"
         primary.chat.completions.create.assert_not_called()
+
+    def test_skip_keeps_the_marks_auth_policy(self):
+        """An auth-error mark on an explicit provider may only use the task's own chain, never the main model."""
+        primary, fallback = self._clients()
+        aux._mark_provider_unhealthy("custom:openai-proxy", ttl=600, base_url=BASE_URL, reason="auth error")
+
+        with pytest.raises(aux._RouteQuarantined) as raised:
+            self._vision(primary, fallback, task_chain=[{"provider": "custom:claude-proxy"}])
+
+        assert raised.value.reason == "auth error"
+        primary.chat.completions.create.assert_not_called()
+
+    def test_first_call_after_expiry_reaches_the_primary_once_probe_is_claimed(self):
+        """Resolution may already hold the recovery probe: the skip check must not claim it again."""
+        primary, fallback = self._clients()
+        aux._mark_provider_unhealthy("custom:openai-proxy", ttl=0, base_url=BASE_URL, model=self.MODEL,
+                                     reason="auth unavailable")
+        assert aux._claim_recovery_probe("custom:openai-proxy", BASE_URL, self.MODEL) is True
+
+        self._vision(primary, fallback, chain=[(fallback, "muse", "fallback_chain[1](custom:openai-proxy)")])
+
+        assert primary.chat.completions.create.await_count >= 1
