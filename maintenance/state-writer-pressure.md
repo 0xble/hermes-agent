@@ -42,5 +42,5 @@ event-loop status writes spent 34 of the loop's 73 samples in the profile lookup
 ## Verification
 
 Contract tests: `tests/hermes_cli/test_writer_pressure.py`,
-`tests/monitoring/test_gateway_health_transitions.py`, and
-`tests/hermes_cli/test_kanban_core_functionality.py::test_pid_alive_detects_macos_zombie_in_process`.
+  `tests/monitoring/test_gateway_health_transitions.py`,
+  `tests/hermes_cli/test_kanban_core_functionality.py::test_pid_alive_detects_macos_zombie_in_process`.
