@@ -18,3 +18,5 @@ Fork patch identity: `gil-switch-interval`.
 Retire when the writer mutex is no longer held across GIL-contended work, or upstream ships an
 equivalent. Roll back by reverting the commit carrying `Fork-Patch: gil-switch-interval`, or set
 `runtime.gil_switch_interval_us: 0`.
+
+Contract tests: `tests/hermes_cli/test_resource_limits.py`.
