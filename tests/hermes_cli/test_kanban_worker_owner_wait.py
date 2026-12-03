@@ -98,7 +98,7 @@ async def test_admitted_worker_outlasts_the_update_fence_or_reads_its_result(mon
 
     async def advance(seconds):
         nonlocal elapsed
-        elapsed += 1 if seconds == .2 else kanban_worker_client.OWNER_WAIT_S
+        elapsed += 1 if seconds == kanban_worker_client.RECEIPT_POLL_S else kanban_worker_client.OWNER_WAIT_S
 
     def result(*args, require_bound=False):
         return observed_result if require_bound else {"exit_code": 0}
