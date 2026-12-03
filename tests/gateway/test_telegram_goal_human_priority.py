@@ -215,3 +215,35 @@ async def test_typed_message_passes_queued_goal_burst_after_preempting_first(top
     started = [r['timestamp'] for r in receipts if r['event'] == 'agent_start' and r['message_id'] == 'new']
     assert len(started) == 1
     assert 0 <= started[0] - received < 30
+
+
+@pytest.mark.asyncio
+async def test_typed_message_passes_queued_kanban_wake(topic, monkeypatch):
+    """A Kanban wake queued behind the running turn does not hold a person's message."""
+    from gateway.session_automation import admit_route_wake
+
+    runner, adapter, _, source, key, rows = topic
+    opener_running, release_opener = asyncio.Event(), asyncio.Event()
+    starts = []
+
+    async def run_agent(*args, **kwargs):
+        event = runner._session_state(key).turn.event
+        starts.append(event.message_id or 'wake')
+        if event.message_id == 'opener':
+            opener_running.set()
+            await release_opener.wait()
+        return {'final_response': 'Reply', 'messages': [], 'api_calls': 0}
+
+    monkeypatch.setattr(runner, '_run_agent', run_agent)
+    monkeypatch.setattr('gateway.wake.automatic_route_available', AsyncMock(return_value=True))
+    await adapter.handle_message(MessageEvent(text='Start', source=source, message_id='opener', reply_expected=True))
+    await asyncio.wait_for(opener_running.wait(), 5)
+    assert await admit_route_wake(runner, adapter, source, '[kanban] Task t_1 gave up', 'kanban-wake')
+    await adapter.handle_message(MessageEvent(text='Answer me', source=source, message_id='user',
+                                              reply_expected=True))
+    await async_wait_until(lambda: any(row['request_id'] == 'user' for row in rows()),
+                           timeout=5, what='user message committed')
+    release_opener.set()
+    await async_wait_until(lambda: len(starts) == 3, timeout=5, what='all turns start')
+    assert starts[:2] == ['opener', 'user']
+    assert len(starts) == 3
