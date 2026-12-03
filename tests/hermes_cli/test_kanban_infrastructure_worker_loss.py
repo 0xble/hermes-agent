@@ -268,7 +268,14 @@ _SAVE_FAILURE = (
 
 
 def _crash_with_output(board, tid: str, output: str, *, code: int = 1) -> int:
+    prior = board.conn.execute(
+        "SELECT consecutive_failures FROM tasks WHERE id = ?", (tid,)).fetchone()
+    if prior is not None:  # re-crash of a card: keep its run history and failure count
+        board.conn.execute("DELETE FROM tasks WHERE id = ?", (tid,))
     run_id = board.running(tid, claim_expires_in=900, heartbeat_age=30, owner=False)
+    if prior is not None:
+        board.conn.execute("UPDATE tasks SET consecutive_failures = ? WHERE id = ?",
+                           (prior["consecutive_failures"], tid))
     log = kb.worker_log_path(tid)
     log.parent.mkdir(parents=True, exist_ok=True)
     log.write_text(f"{output}\n{KANBAN_WORKER_EXIT_TRAILER}{code}\n", encoding="utf-8")
