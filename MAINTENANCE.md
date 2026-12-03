@@ -828,3 +828,7 @@ Verify the complete `tests/tui_gateway/test_tui_gateway_server.py` through `scri
 ## Tool completion log arguments
 
 Fork patch identity: `tool-completion-log-args`. Tool completion lines in agent.log carry a redacted summary of the call's identifying arguments, and skill_view logs per-stage timings. See [the maintenance unit](maintenance/tool-completion-log-args.md).
+
+## Tool search hosted deadline
+
+Fork patch identity: `tool-search-hosted-deadline`. `tool_search` caps its wait on the hosted connector search at 2.5 s and returns local hits with the unavailable hint past that. See [the maintenance unit](maintenance/tool-search-hosted-deadline.md).

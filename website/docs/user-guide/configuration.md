@@ -185,6 +185,17 @@ sandboxes
 where the limit cannot be changed, startup continues without changing the
 limit.
 
+Gateway start also shortens Python's thread switch interval so state.db writers are not starved by
+CPU-bound threads:
+
+```yaml
+runtime:
+  gil_switch_interval_us: 500
+```
+
+The default is `500` microseconds (CPython's own default is `5000`). Hermes never raises the
+interval. Set the value to `0`, `false`, or `null` to leave it unchanged.
+
 On Linux with glibc, the gateway, `hermes serve` and `hermes dashboard` also cap the number of
 malloc arenas the process may create:
 

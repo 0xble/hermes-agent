@@ -921,6 +921,8 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
 
     from hermes_cli.resource_limits import apply_nofile_soft_limit
     apply_nofile_soft_limit()
+    from hermes_cli.resource_limits import apply_gil_switch_interval
+    apply_gil_switch_interval()
 
     # Pin the launchd slot and active/standby role once, before any slot-scoped path is read.
     from gateway.gateway_slot import pin_gateway_slot
