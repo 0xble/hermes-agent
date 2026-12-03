@@ -1657,9 +1657,12 @@ class HindsightMemoryProvider(MemoryProvider):
         render as an empty reason."""
         detail = str(exc).strip()
         if isinstance(exc, TimeoutError):
+            if detail:
+                # Raised by the client itself (e.g. a socket timeout), not by our wait: keep its own words.
+                return f"timed out waiting for Hindsight: {detail}{timeout_caveat}"
+            # A bare TimeoutError is _run_sync's wait expiring at the configured limit.
             limit = self._timeout if self._timeout is not None else _DEFAULT_TIMEOUT
-            reason = f"timed out after {limit:g}s waiting for Hindsight"
-            return f"{reason}: {detail}{timeout_caveat}" if detail else f"{reason}{timeout_caveat}"
+            return f"timed out after {limit:g}s waiting for Hindsight{timeout_caveat}"
         return detail or type(exc).__name__
 
     def handle_tool_call(self, tool_name: str, args: dict, **kwargs) -> str:

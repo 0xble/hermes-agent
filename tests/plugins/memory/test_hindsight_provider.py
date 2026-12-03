@@ -683,6 +683,12 @@ class TestToolHandlers:
         result = json.loads(provider.handle_tool_call("hindsight_recall", {"query": "q"}))
         assert result["error"] == "Failed to search memory: ConnectionResetError"
 
+    def test_client_raised_timeout_keeps_its_message_without_claiming_our_limit(self, provider):
+        provider._client.aretain_batch.side_effect = TimeoutError("socket read timed out")
+        result = json.loads(provider.handle_tool_call("hindsight_retain", {"content": "x"}))
+        assert result["error"] == ("Failed to store memory: timed out waiting for Hindsight: "
+                                   "socket read timed out (the write may still finish on the server)")
+
 
 # ---------------------------------------------------------------------------
 # Prefetch tests
