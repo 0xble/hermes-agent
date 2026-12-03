@@ -334,7 +334,6 @@ _TRIGGER_RECALL_PREFIX = re.compile(
 )
 
 
-
 def _reply_quote_for_recall(text: str) -> str:
     """The quoted message of a leading gateway reply pointer, or ``""``."""
     trigger = _TRIGGER_RECALL_PREFIX.match(text)
