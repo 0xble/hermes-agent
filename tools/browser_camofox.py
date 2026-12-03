@@ -180,13 +180,18 @@ def _pinned_server(task_id: Optional[str]) -> Optional[str]:
 
 
 @contextlib.contextmanager
-def task_server(task_id: Optional[str]):
-    """Pin the call to the server the task's session was bound to at selection."""
-    token = _active_server.set(_pinned_server(task_id))
+def _on_server(server: Optional[str]):
+    """Pin the call to ``server`` (``None`` is the default server)."""
+    token = _active_server.set(server)
     try:
         yield
     finally:
         _active_server.reset(token)
+
+
+def task_server(task_id: Optional[str]):
+    """Pin the call to the server the task's session was bound to at selection."""
+    return _on_server(_pinned_server(task_id))
 
 
 def task_pinned(func: Callable) -> Callable:
@@ -258,18 +263,27 @@ def _vnc_url_from_health(url: str, resp: Any) -> Optional[str]:
     return None
 
 
+def _vnc_cached_per_server(url: str) -> bool:
+    """A dedicated server, or any server under a profile override, caches its own VNC URL."""
+    return get_hermes_home_override() is not None or url != get_default_camofox_url()
+
+
 def check_camofox_available() -> bool:
-    """Verify the Camofox server is reachable (and cache its VNC URL once)."""
+    """Verify the Camofox server is reachable (and cache its VNC URL once per server).
+
+    A dedicated server's health probe never follows a redirect, so another host's
+    ``vncPort`` cannot be trusted for it."""
     global _vnc_url, _vnc_url_checked
     url = get_camofox_url()
     if not url:
         return False
+    dedicated = url != get_default_camofox_url()
     try:
-        resp = requests.get(f"{url}/health", timeout=5)
+        resp = requests.get(f"{url}/health", timeout=5, allow_redirects=not dedicated)
     except Exception:
         return False
     if resp.status_code == 200:
-        if get_hermes_home_override() is not None:
+        if _vnc_cached_per_server(url):
             if url not in _vnc_url_by_camofox_url:
                 _vnc_url_by_camofox_url[url] = _vnc_url_from_health(url, resp)
         elif not _vnc_url_checked:
@@ -280,8 +294,8 @@ def check_camofox_available() -> bool:
 
 def get_vnc_url() -> Optional[str]:
     """Return the VNC URL if the Camofox server exposes one, or None."""
-    if get_hermes_home_override() is not None:
-        url = get_camofox_url()
+    url = get_camofox_url()
+    if _vnc_cached_per_server(url):
         if url not in _vnc_url_by_camofox_url:
             check_camofox_available()
         return _vnc_url_by_camofox_url.get(url)
@@ -688,6 +702,18 @@ def _delete_owned_tabs(task_id: Optional[str]) -> None:
             leases.release(server, record["user_id"], tab_id)
 
 
+def _refuse_account_switch(session: dict[str, Any], account: Optional[str]) -> None:
+    """The account is fixed within a turn. A binding carried over from an earlier turn, or an
+    empty one from a read-only preflight, yields to the requested account."""
+    bound_account = session.get("account")
+    if (account is not None and bound_account != account and not session.get("carried")
+            and (session.get("tab_id") or bound_account is not None)):
+        raise ValueError(
+            f"Camofox account is already bound to {bound_account or 'the default identity'} "
+            f"for this task; cannot switch to {account!r}. Start a new task instead."
+        )
+
+
 def _get_session(task_id: Optional[str], account: Optional[str] = None) -> dict[str, Any]:
     """Get or create the task's session. Identity precedence: external override
     (CAMOFOX_USER_ID / config) → profile-scoped identity when managed persistence
@@ -701,6 +727,10 @@ def _get_session(task_id: Optional[str], account: Optional[str] = None) -> dict[
         bound_account = prior.get("account") if prior is not None else None
         bound_user_id = prior.get("user_id") if prior is not None else None
     try:
+        # Refuse a fixed binding's switch before any identity lookup, so the requested
+        # account's server is never contacted for a task bound elsewhere.
+        if prior is not None:
+            _refuse_account_switch(prior, account)
         # Registry HTTP must not serialize unrelated tasks or their cleanup. Resolve before
         # dropping even a carried binding so a registry failure leaves it intact.
         identity_account = account if account is not None else bound_account
@@ -719,13 +749,7 @@ def _get_session(task_id: Optional[str], account: Optional[str] = None) -> dict[
                 session = _sessions[task_id]
                 bound_account = session.get("account")
                 if account is not None and bound_account != account:
-                    # The account is fixed within a turn. A binding carried over from an earlier turn,
-                    # or an empty one from a read-only preflight, yields to the requested account.
-                    if not session.get("carried") and (session.get("tab_id") or bound_account is not None):
-                        raise ValueError(
-                            f"Camofox account is already bound to {bound_account or 'the default identity'} "
-                            f"for this task; cannot switch to {account!r}. Start a new task instead."
-                        )
+                    _refuse_account_switch(session, account)
                     if session.get("tab_id"):
                         # Release the old tab on its own server, not the target server.
                         with task_server(task_id):
@@ -892,7 +916,8 @@ def carry_task_binding(old_task_id: str, new_task_id: str, *, move: bool = False
                     _owned_tabs.pop(key)
                     _owned_tabs[(key[0], new_task_id, key[2], key[3])] = record
         if move:
-            _drop_session_locked(old_task_id)
+            with _on_server(old.get("server")):
+                _drop_session_locked(old_task_id)
 
 
 def _release_retained_tab_ownership(task_ids: set[str]) -> None:
@@ -942,15 +967,13 @@ def release_task_bindings(task_ids: Iterable[str], *, close_created_tabs: bool =
             else:
                 _task_release_epochs.pop(key, None)
         for key in keys:
-            _drop_session_locked(key)  # quarantine before destroying tabs
+            with _on_server(pins.get(key)):  # release leases under the session's own server
+                _drop_session_locked(key)  # quarantine before destroying tabs
     # The DELETE calls must not run while the process-wide session lock is held.
     if close_created_tabs:
         for key in keys:
-            token = _active_server.set(pins.get(key))
-            try:
+            with _on_server(pins.get(key)):
                 _delete_owned_tabs(key)
-            finally:
-                _active_server.reset(token)
     # Surviving tabs (including failed DELETEs) no longer have an agent to retry cleanup.
     # Abandon ownership/leases without removing their protected-data quarantine.
     _release_retained_tab_ownership(keys)
