@@ -668,9 +668,10 @@ class GatewayTopicThreadsMixin:
     ) -> bool:
         """Report whether an explicit /title reached the bound Telegram topic.
 
-        The icon follows the new name under the same rules as an automatic rename (override, model
-        pick, keyword fallback) and rides the same Bot API call. Unlike an automatic rename it also
-        replaces a manually chosen icon: /title is the user saying the topic's subject changed.
+        The name is applied at once. The icon follows in the background under the same rules as an
+        automatic rename (override, model pick, keyword fallback), sent as an icon-only edit, so a slow
+        icon model never delays the rename or the reply. Unlike an automatic rename it also replaces a
+        manually chosen icon: /title is the user saying the topic's subject changed.
 
         ``session_key`` lets /title bind a topic nothing has bound yet: the first turn records the
         binding only when it starts, so a /title sent while that turn waits, or in a topic that only
@@ -688,29 +689,65 @@ class GatewayTopicThreadsMixin:
                 logger.info("Explicit /title rename skipped for topic %s: no Telegram adapter", thread)
                 return False
             topic_name = self._sanitize_telegram_topic_title(title)
-            options, model_icon = await self._explicit_title_icon_proposal(source, adapter, session_id, topic_name)
             async with self._telegram_topic_chat_lock(source):
-                icon_id, state_record, history_record, owner = None, None, None, "auto"
-                if options:
-                    icon_id, state_record, history_record, owner = await self._select_telegram_topic_icon(
-                        source, adapter, topic_name, model_icon=model_icon, options=options,
-                        preserve_manual=False)
-                # The icon pick awaits the model; the topic may have been rebound meanwhile.
                 if not await self._telegram_topic_bound_to(source, session_id):
-                    logger.info("Explicit /title rename skipped for topic %s: rebound during icon pick", thread)
+                    logger.info("Explicit /title rename skipped for topic %s: rebound", thread)
                     return False
-                kwargs = {"chat_id": str(source.chat_id), "thread_id": str(source.thread_id), "name": topic_name}
-                if icon_id:
-                    kwargs["icon_custom_emoji_id"] = icon_id
-                if await rename(**kwargs) is not True:
+                if await rename(chat_id=str(source.chat_id), thread_id=str(source.thread_id), name=topic_name) is not True:
                     logger.info("Explicit /title rename for topic %s was not accepted by Telegram", thread)
                     return False
-                with suppress(Exception):
-                    await self._persist_telegram_topic_icon_records(source, state_record, history_record, owner)
-                return True
+            self._schedule_explicit_title_icon(source, adapter, session_id, topic_name)
+            return True
         except Exception:
             logger.warning("Explicit Telegram topic rename failed after storing title", exc_info=True)
             return False
+
+    def _schedule_explicit_title_icon(self, source: SessionSource, adapter, session_id: str, topic_name: str) -> None:
+        """Pick and apply the icon for an explicit /title after the rename and reply have gone out.
+
+        A newer /title in the same topic cancels the pending pick so a stale icon never lands.
+        """
+        tasks = self.__dict__.setdefault("_explicit_title_icon_tasks", {})
+        key = (str(source.chat_id), str(source.thread_id))
+        previous = tasks.get(key)
+        if previous is not None and not previous.done():
+            previous.cancel()
+        task = asyncio.create_task(self._apply_explicit_title_icon(source, adapter, session_id, topic_name))
+        tasks[key] = task
+
+        def _done(finished: asyncio.Task) -> None:
+            if tasks.get(key) is finished:
+                tasks.pop(key, None)
+            if not finished.cancelled() and finished.exception() is not None:
+                logger.debug("Explicit /title icon failed", exc_info=finished.exception())
+
+        task.add_done_callback(_done)
+
+    async def _apply_explicit_title_icon(
+        self, source: SessionSource, adapter, session_id: str, topic_name: str,
+    ) -> None:
+        """Best-effort icon-only edit; the name is already applied, so every failure leaves the icon as is."""
+        rename = getattr(adapter, "rename_dm_topic", None)
+        if rename is None:
+            return
+        options, model_icon = await self._explicit_title_icon_proposal(source, adapter, session_id, topic_name)
+        if not options:
+            return
+        async with self._telegram_topic_chat_lock(source):
+            icon_id, state_record, history_record, owner = await self._select_telegram_topic_icon(
+                source, adapter, topic_name, model_icon=model_icon, options=options, preserve_manual=False)
+            if not icon_id:
+                return
+            # The pick awaits the model; the topic may have been rebound meanwhile.
+            if not await self._telegram_topic_bound_to(source, session_id):
+                logger.info("Explicit /title icon skipped for topic %s: rebound during icon pick", source.thread_id)
+                return
+            if await rename(chat_id=str(source.chat_id), thread_id=str(source.thread_id),
+                            name=None, icon_custom_emoji_id=icon_id) is not True:
+                logger.info("Explicit /title icon for topic %s was not accepted by Telegram", source.thread_id)
+                return
+            with suppress(Exception):
+                await self._persist_telegram_topic_icon_records(source, state_record, history_record, owner)
 
     async def _claim_telegram_topic_for_title(
         self, source: SessionSource, session_id: str, session_key: Optional[str],
@@ -783,7 +820,7 @@ class GatewayTopicThreadsMixin:
             except TimeoutError:
                 # No options, not options without a model icon: the latter would still run the
                 # keyword fallback and change the icon on the path that promised to leave it alone.
-                logger.info("Icon pick for explicit /title exceeded %ss; renaming without it",
+                logger.info("Icon pick for explicit /title exceeded %ss; leaving the icon unchanged",
                             _EXPLICIT_TITLE_ICON_TIMEOUT_S)
                 return None, None
         except Exception:
