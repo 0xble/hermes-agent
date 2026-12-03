@@ -3585,10 +3585,10 @@ class GoalManager(GoalPeersMixin, GoalAutonomyMixin, GoalStatusMixin, GoalRevisi
                 self._save()
             return gate_decision
 
+        judged_evidence = list(evidence)  # full tool history, so an older send can still be named
         # Keep the judge-facing ledger bounded even though progress classification needs the
         # complete current-turn slice. A bounded scan that omitted rows fails closed below.
         evidence = evidence[-_EVIDENCE_MAX_ENTRIES:]
-        judged_evidence = list(evidence)  # tool rows only, before synthetic gate rows are appended
         # Gates that just passed are deterministic evidence too, but their timestamp is a
         # presentation detail and must not affect no-progress identity.
         now = time.time()

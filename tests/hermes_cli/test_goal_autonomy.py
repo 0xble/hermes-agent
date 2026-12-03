@@ -644,3 +644,24 @@ def test_migration_does_not_turn_a_stored_blocked_reason_into_a_breach(home):
     mgr.state.last_reason = BREACH_REASON
     goals.save_goal("autonomy", mgr.state)
     assert _breaches(goals.GoalManager("autonomy")) == []
+
+
+def test_a_bridged_send_and_a_differently_cased_name_still_record_a_breach(home, monkeypatch):
+    _, db = home
+    mgr = manager()
+    agent_acts(db, name="tool_call", args='{"calls": [{"name": "mcp__slack__message_send"}]}', call_id="b1")
+    for n in range(9):
+        agent_acts(db, name="read_file", args='{"path": "a"}', call_id=f"r{n}")
+    _judge_blocked(monkeypatch, breach_tool="MCP__Slack__Message_Send")
+    mgr.evaluate_after_turn("you sent it", user_initiated=True)
+    assert len(_breaches(mgr)) == 1
+
+
+@pytest.mark.parametrize("raw, expected", [
+    ('{"verdict": "blocked", "reason": "r", "breach_tool": " terminal "}', {"breach_tool": "terminal"}),
+    ('{"verdict": "blocked", "reason": "r", "breach_tool": 5}', None),
+    ('{"verdict": "blocked", "reason": "r", "breach_tool": "  "}', None),
+    ('{"verdict": "blocked", "reason": "r"}', None),
+])
+def test_blocked_reply_parses_breach_tool(raw, expected):
+    assert goals._parse_judge_response(raw)[3] == expected

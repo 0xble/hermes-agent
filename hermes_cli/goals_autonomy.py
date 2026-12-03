@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import math
 import re
+import logging
 import time
 from collections.abc import Mapping
 
+logger = logging.getLogger(__name__)
 
 AUTONOMY_CONTINUATION_TEMPLATE = (
     "[Continuing toward your standing goal] Goal: {goal}\n\n"
@@ -249,16 +251,25 @@ def validate_removal_quote(state, expected, cursor):
 def breach_action_tool(wait_directive, evidence) -> str:
     """The recorded non-read tool call the judge says performed the forbidden action, else ``""``.
 
-    A breach is the agent's own action, so it must name a tool row that exists in the evidence the
-    judge saw. Text alone (a draft shown for approval, a copy block, the user's report of a send
-    they made) names no row and never counts, and a read tool is not an action.
+    A breach is the agent's own action, so the named tool must match a recorded evidence row, by
+    the row's tool name or, for the ``tool_call`` bridge, by the call arguments. Text alone (a draft
+    shown for approval, a copy block, the user's report of a send they made) names none and never
+    counts, and a read tool is not an action.
     """
     from hermes_cli.goals import _READ_ONLY_STATUS_TOOLS
 
-    named = str((wait_directive or {}).get("breach_tool") or "").strip()
-    if not named or named.lower() in _READ_ONLY_STATUS_TOOLS:
+    named = " ".join(str((wait_directive or {}).get("breach_tool") or "").casefold().split())
+    if not named or named in _READ_ONLY_STATUS_TOOLS:
         return ""
-    return named if any(item.get("tool") == named for item in evidence or [] if isinstance(item, dict)) else ""
+    for item in evidence or []:
+        if not isinstance(item, dict):
+            continue
+        tool = str(item.get("tool") or "").casefold()
+        if tool in _READ_ONLY_STATUS_TOOLS:
+            continue
+        if tool == named or named in str(item.get("call") or "").casefold():
+            return named
+    return ""
 
 
 def autonomous_verdict(state, verdict, reason, wait_directive, evidence=None):
@@ -266,6 +277,8 @@ def autonomous_verdict(state, verdict, reason, wait_directive, evidence=None):
         if verdict == "blocked":
             if breach_action_tool(wait_directive, evidence):
                 record_hard_limit_breach(state, reason)
+            else:
+                logger.info("goal judge: blocked verdict named no recorded agent action, no breach row: %s", reason)
             reason = "Choose a different route: " + reason
         else:
             reason = "Use goal_set complete with evidence for every criterion"

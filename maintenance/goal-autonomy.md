@@ -203,9 +203,11 @@ and installed plugin activation require the separately controlled rollout.
 ## Breach Evidence
 
 A BLOCKED judgment records a permanent `hard_limit_breach` row only when the judge names, in
-`breach_tool`, a non-read-only tool call present in the goal's recorded evidence. Text alone (a draft
+`breach_tool`, a non-read-only tool call present in the goal's recorded evidence, matched
+case-insensitively by tool name or, for bridged calls, by the call arguments. Text alone (a draft
 shown for approval, a copy block, the user's report that they sent something) names none and records
-nothing. Naming a call from any earlier turn works, so a send flagged a turn late still records.
+nothing. Any recorded call since the goal started can be named, so a send flagged a turn late still
+records. A blocked verdict that names none is logged and records no row.
 Migrating a legacy blocked goal no longer records a breach, since no action evidence is stored with
 its reason.
 
