@@ -221,7 +221,15 @@ async def test_post_turn_pierces_only_waits_predating_turn(
 
     state = goals.load_goal(entry.session_id)
     assert state is not None
-    if wait_offset < 0:
+    if wait_kind == "timed":
+        # A typed message or notice is answered normally, but it does not pierce an explicit timed wait.
+        # The durable deadline remains the sole owner of the next goal continuation.
+        judge.assert_not_called()
+        assert _queued_continuations(adapter) == 0
+        assert state.waiting_since == parked.waiting_since
+        assert state.waiting_until == parked.waiting_until
+        assert state.turns_used == parked.turns_used
+    elif wait_offset < 0:
         judge.assert_called_once()
         assert _queued_continuations(adapter) == 1
         assert state.waiting_since == 0
