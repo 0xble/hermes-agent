@@ -14,15 +14,15 @@ MERGIFY = yaml.safe_load((ROOT / ".mergify.yml").read_text(encoding="utf-8"))
 FULL_LANES = "needs.route.outputs.lane == 'batch' || needs.route.outputs.lane == 'legacy'"
 
 
-def test_queue_checks_two_batches_of_up_to_five_and_qualifies_the_batch():
+def test_queue_checks_one_batch_of_up_to_five_and_qualifies_the_batch():
     rule, = MERGIFY["queue_rules"]
-    assert rule["batch_size"] == {"min": 1, "max": 5}
-    assert MERGIFY["merge_queue"]["max_parallel_checks"] == 2
+    assert rule["batch_size"] == 5
+    assert MERGIFY["merge_queue"]["max_parallel_checks"] == 1
     assert rule["merge_method"] == "fast-forward"
     assert rule["merge_conditions"] == ["check-success = qualification"]
     assert "check-success = pr-checks" in rule["queue_conditions"]
     assert "check-success = qualification" not in rule["queue_conditions"]
-    assert "max_checks_retries" not in rule  # Mergify rejects it with fast-forward and parallel checks
+    assert rule["max_checks_retries"] == 0
 
 
 def test_only_batch_and_bootstrap_heads_run_every_test_lane():

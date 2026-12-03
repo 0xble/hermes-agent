@@ -199,7 +199,7 @@ carry different evidence and must not be confused:
 
 - **Two-step queue.** A PR push runs the quick lane (repository guards, static and Node gate, prompt-surface
   diff), aggregated as `pr-checks`, which admits the PR to the Mergify queue together with
-  `landing/reviewed-gated`. Mergify batches queued PRs (dynamic size 1 to 5, 2 batches at once) on a draft
+  `landing/reviewed-gated`. Mergify batches queued PRs (up to 5 per batch, 1 batch checked at a time because fast-forward requires it) on a draft
   `mergify/merge-queue/*` PR, and only that batch head runs the full gate, every Python and e2e shard
   included, aggregated as the required `qualification` check. Mergify then fast-forwards main to the exact
   qualified SHA. Branch protection requires `qualification` without strict up-to-date. While the base has no
