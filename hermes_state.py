@@ -93,7 +93,7 @@ from hermes_state_compression import SessionCompressionMixin
 from hermes_state_search import SessionSearchMixin
 from hermes_state_stored_reads import SessionStoredReadsMixin
 from hermes_state_missed_inbound import SessionMissedInboundMixin
-from hermes_state_transactions import execute_prune_write, finish_write_maintenance, settle_write_transaction
+from hermes_state_transactions import execute_prune_write, finish_write_maintenance, settle_write_transaction, stamped_admission
 from hermes_state_write_stalls import observe_write, write_attempt
 
 try:  # Hard dependency, but tolerate scaffold-phase imports before pip install.
@@ -1211,7 +1211,8 @@ class SessionDB(
             fn_started = False
             try:
                 acquisition_started = time.monotonic()
-                with write_attempt(), state_lock(self._lock, db_path=self.db_path, deadline=deadline, db=self, site=write_site(fn), patience_s=patience_s), write_admission(session_ids) as admitted:
+                stamps: dict[str, float] = {}
+                with write_attempt(), state_lock(self._lock, db_path=self.db_path, deadline=deadline, db=self, site=write_site(fn), patience_s=patience_s), stamped_admission(stamps, write_admission(session_ids), time) as admitted:
                     if not admitted:
                         return cast(T, skip_result)
                     if generation_clean:
@@ -1224,11 +1225,19 @@ class SessionDB(
                         self._reopen_after_close_locked(context="write")
                     conn = cast(sqlite3.Connection, self._conn)  # reopen succeeded under the writer guard
                     with prune_sql(conn, write=True):
+                        begin_started = time.monotonic()
                         conn.execute("BEGIN IMMEDIATE")
                         fn_started = True
+                        begin_done = time.monotonic()
+                        # Name the slow acquire stage: local mutex, privacy admission, generation probe, or SQLite BEGIN.
+                        mutex_at, admitted_at = stamps["mutex"], stamps["admitted"]
+                        stages = (f"mutex_wait_s={mutex_at - acquisition_started:.3f} "
+                                  f"admission_s={admitted_at - mutex_at:.3f} "
+                                  f"prebegin_s={begin_started - admitted_at:.3f} "
+                                  f"begin_s={begin_done - begin_started:.3f}")
                         result = settle_write_transaction(conn, fn, clock=time, logger=logger,
                             warn_s=self._WRITE_LOCK_WARN_S, acquire_s=time.monotonic() - acquisition_started,
-                            session_id=session_id, input_rows=input_rows)
+                            session_id=session_id, input_rows=input_rows, stages=stages)
                 finish_write_maintenance(self, bounded=budget is not None)
                 return result
             except SessionCompressionInProgressError as exc:
