@@ -1,6 +1,6 @@
 """/stop (and /new: the same hook) reaches a messaging input whose admission passed the route fence and is
-still waiting on the SQLite writer: it commits before /stop lists the queue, so /stop cancels it and it never
-runs after the Stop."""
+still waiting on the SQLite writer: the route fence is part of the admission gate the store reads inside the
+write, so the moved fence refuses the input there. It writes no row and never runs after the Stop."""
 import asyncio
 import sqlite3
 import threading
@@ -61,7 +61,7 @@ async def test_stop_cancels_an_input_that_passed_the_fence_and_waits_on_the_writ
         assert await asyncio.wait_for(x1, 10) is None  # dropped silently, as an input the fence refused
         rows = {row.request_id: row.status for sid in authority.sessions
                 for row in authority.persistence.admissions.list(session_id=sid, pending_only=False)}
-        assert rows == {'x0': 'terminal', 'x1': 'terminal'}, rows
+        assert rows == {'x0': 'terminal'}, rows  # x1 was refused inside its write: no row
     finally:
         if holder.in_transaction:
             holder.execute('COMMIT')

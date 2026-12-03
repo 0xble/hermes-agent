@@ -913,9 +913,11 @@ async def admit_automation(authority, adapter, event, identity, replaces=None, f
             # (its output already ran) refuses the replacement. A folded completion must also still be the
             # queued tail but for the finishing process's ticks. An existing-only replay's gate refuses the
             # new write the store would otherwise make; the gate is bypassed only by an exact existing row.
-            gate = authority.gate_refusal(check, owned_work=owned_work)
-            if gate is None and replay is not None and replay.existing_only:
-                gate = _EXISTING_ONLY
+            owner_gate = authority.gate_refusal(check, owned_work=owned_work)
+            existing_only = replay is not None and replay.existing_only
+
+            def gate():
+                return owner_gate() or (_EXISTING_ONLY if existing_only else None)
             row, created = store.admissions.admit(
                 epoch=authority.epoch, principal_id=principal, session_id=sid, request_id=identity,
                 payload=payload, gate=gate, supersedes=replaces if fold is None else None,

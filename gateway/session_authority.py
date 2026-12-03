@@ -273,18 +273,21 @@ class SessionAuthority:
                 raise AuthorityRefusal('runtime_draining')
 
     def gate_refusal(self, check=None, *, queue_only=False, owned_work=False):
-        """The admission gate as the ``gate`` an admission or claim verb takes, decided when this is called
-        (callers call it in the write's own thread right before the verb): the refusal
-        ``_require_admission_open`` (then *check*, a route fence) raises now, else None. A drain that
-        begins after this returns does not refuse the write. ``owned_work``: input this owner already
-        holds (an automation follow-up, the FIFO's own claim) a zero-cut handover keeps running."""
-        try:
-            self._require_admission_open(queue_only=queue_only, owned_work=owned_work)
-            if check is not None:
-                check()
-        except AuthorityRefusal as exc:
-            return GateRefusal(exc.reason, field=exc.field, detail=exc.detail)
-        return None
+        """The admission gate as the callable ``gate`` an admission, claim or binding verb takes. The store
+        reads it at the gate's point inside the write, on every attempt, so a drain, retirement or route
+        fence (*check*) that begins while the write waits on the writer still refuses it. It answers the
+        refusal ``_require_admission_open`` (then *check*) raises, else None, and reads owner memory only.
+        ``owned_work``: input this owner already holds (an automation follow-up, the FIFO's own claim) a
+        zero-cut handover keeps running."""
+        def gate():
+            try:
+                self._require_admission_open(queue_only=queue_only, owned_work=owned_work)
+                if check is not None:
+                    check()
+            except AuthorityRefusal as exc:
+                return GateRefusal(exc.reason, field=exc.field, detail=exc.detail)
+            return None
+        return gate
 
     def logical_owner(self, session_id):
         """The FIFO/admission identity of a route: the root of its compression lineage.
