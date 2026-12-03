@@ -1325,6 +1325,10 @@ the changes, not their qualification or the disposition of the coverage they tou
 | `86ea0e049c57` | Prompt surface snapshot regeneration |
 | `393bbbebc9fe` | Compression cooldown test port to the messages handle |
 
+- Fork patch identity for this sync's later repairs (resume fixtures from f3c3fb8fb427,
+  typed-persistence test ports from 86e4ce447bd0): `sync-v0.23.5`, an alias of the
+  release-sync adaptations above.
+
 Fork-Patch-Backfill: 3fc894a2ea974cd3f28503c0729e7409fe8afd20; release-sync
 Fork-Patch-Backfill: a66e2192853d05e237a81479c4198c8745036219; release-sync
 Fork-Patch-Backfill: f87a9b17ebc3e36dfae17fcd50b801d9218cb936; release-sync
