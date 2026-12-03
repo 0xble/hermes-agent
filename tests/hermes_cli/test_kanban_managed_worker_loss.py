@@ -356,6 +356,39 @@ def test_an_attempt_lost_to_an_owner_restart_is_requeued_without_a_charge(board,
     assert json.loads(run["metadata"])["owner_restart"] is True
 
 
+def _bound_exit(board, tid, run_id, code):
+    lock = board.state(tid)["claim_lock"]
+    binding = {"pid": _absent_pid(base=3_960_000), "claim_lock": lock}
+    board.event(tid, run_id, "worker_bound", binding, NOW - 100)
+    board.event(tid, run_id, "worker_result", {**binding, "exit_code": code, "last_output": ""}, NOW - 90)
+    board.conn.commit()
+
+
+def test_an_owner_restart_that_exits_code_1_is_not_charged_and_never_gives_up(board):
+    """The turn a restart cut short exits 1 after boot recovery recorded ``owner restarted``:
+    the card keeps 0 failures, is re-queued, and the systemic burst (limit 1) never gives up."""
+    run_ids = {}
+    for n in range(3):
+        tid = f"t_burst{n}"
+        run_ids[tid] = board.running(tid, claim_expires_in=900, heartbeat_age=30,
+                                     worker_lost="owner restarted", lost_to_restart=True)
+        _bound_exit(board, tid, run_ids[tid], 1)
+    result = board.tick(failure_limit=1)
+    for tid, run_id in run_ids.items():
+        row, run = board.state(tid), board.run(run_id)
+        assert (row["status"], row["consecutive_failures"], run["outcome"]) == ("ready", 0, "reclaimed")
+        assert json.loads(run["metadata"])["owner_restart"] is True
+    assert not result.crashed and not result.auto_blocked
+    assert not board.conn.execute("SELECT 1 FROM task_events WHERE kind='gave_up'").fetchone()
+
+
+def test_exit_code_1_without_an_owner_restart_record_is_still_charged(board):
+    run_id = board.running("t_real", claim_expires_in=900, heartbeat_age=30)
+    _bound_exit(board, "t_real", run_id, 1)
+    board.tick(failure_limit=5)
+    assert (board.state("t_real")["consecutive_failures"], board.run(run_id)["outcome"]) == (1, "crashed")
+
+
 @pytest.mark.parametrize("shape", [
     dict(claim_expires_in=900, heartbeat_age=30),
     dict(claim_expires_in=CLAIM_LAPSED, record_worker_pid=False),
