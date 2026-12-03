@@ -63,7 +63,7 @@ separate cold path; all three git worlds retain the download-sharing optimizatio
 
 `make_leg(root, template_home)` remains supported for other upgrade suites. Omitting the optional
 cache creates download storage under that leg's own root; only explicit fixture-cache callers share
-content and opt into the shared fixture deadline and PM archive preparation. Keep caller audits and a two-argument regression when extending shared test helpers.
+content and opt into PM archive preparation. Keep caller audits and a two-argument regression when extending shared test helpers.
 
 `test_upgrade_path` uses the same download-only fixture for its repeated N-1/update legs. Its
 bare origin advertises only the subject branch, like `_install_helpers.make_origin`, rather than
@@ -95,13 +95,19 @@ cache, and its archive entries disappeared after successful publication. PM runt
 and venv selection are separately scoped to each install, so this does not establish a runtime
 preparation deadlock.
 
-The three target files share a per-file fixture deadline of 840 seconds, leaving room for
-process-tree cleanup and pytest diagnostics before the unchanged 900-second file watchdog.
-Installer, update, passive checks, version probes, dependency staging and freeze-point waits
-use the remaining budget. Raw Git helper operations are bounded too. uv and npm HTTP requests
-receive explicit shorter transport limits. No assertion, clone shape, update scenario or outer
-watchdog is relaxed. A slow or failed setup produces an ordinary failure with subprocess output
-instead of losing every result to SIGKILL.
+Each step that uses the download cache has its own bound: archive requests and cache locks
+30 seconds, the historical installer 600, the retained clone 120, each `hermes update` 1200,
+passive checks 600 and version probes 180. Raw Git helper operations are bounded too. uv and
+npm HTTP requests receive explicit shorter transport limits. No assertion, clone shape, update
+scenario or outer watchdog is relaxed. A slow or failed step produces an ordinary failure with
+subprocess output.
+
+These files previously shared one 840-second budget per file, spent in parallel by every
+shape, and each later command got only what was left. On the hosted Linux nightly a whole
+file now takes up to about 980 seconds, so an update got 31-339 seconds and a version probe under 3
+seconds (nightlies 46998779908 and 47043525652). Per-step bounds need a file watchdog that
+fits the measured file, so the slow upgrade files carry their own bound in `FILE_TIMEOUTS`
+(see [ci-slow-file-timeouts.md](ci-slow-file-timeouts.md)).
 
 Contract tests: `tests/e2e/core/upgrade/test_install_downloads.py` `tests/e2e/core/upgrade/test_install_cache.py`
 
@@ -137,8 +143,8 @@ All 6 complete test-function ASTs (7 parametrized cases), assertions, guards and
 historical base selection remain identical. Each file owns its provider, seed,
 installed environments and user state. Only explicit download caches are shared.
 This adds 4 seed builds while removing serial aggregation under 1 file watchdog.
-The nightly command discovers the whole directory with retries disabled. Both the
-840-second diagnostic deadline and 900-second watchdog remain unchanged.
+The nightly command discovers the whole directory with retries disabled. The 900-second
+watchdog remains unchanged for these files.
 
 Retire this scheduling adaptation when the upstream harness schedules the same
 fresh-install scenarios within the existing finite budget. Rollback restores the

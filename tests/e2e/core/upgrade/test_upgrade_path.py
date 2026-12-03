@@ -282,7 +282,7 @@ class Leg:
     def run(self, *args: str, timeout: float = CLI_TIMEOUT, argv0: str | None = None,
             cwd: Path | None = None) -> subprocess.CompletedProcess:
         return H.run([argv0 or self.hermes, *args], env=self.env, cwd=cwd or self.install,
-                     writable=[self.root], timeout=self.cache.remaining(timeout) if self.cache else timeout)
+                     writable=[self.root], timeout=timeout)
 
     def popen(self, *args: str) -> subprocess.Popen:
         log = open(self.root / f"popen-{int(time.monotonic() * 1000)}.log", "w")
@@ -391,7 +391,7 @@ def make_leg(root: Path, template_home: Path | None, cache: InstallCache | None 
     uv_env.update(UV_PROJECT_ENVIRONMENT=str(install / "venv"), XDG_CONFIG_HOME=str(no_cfg), XDG_CONFIG_DIRS=str(no_cfg))
     cp = subprocess.run([uv, "sync", "-q", "--locked", "--extra", "all", "--managed-python",
                          "--python", base_python], cwd=str(install),
-                        env=uv_env, capture_output=True, text=True, timeout=cache.remaining(300) if cache else 1800, check=False)
+                        env=uv_env, capture_output=True, text=True, timeout=300 if cache else 1800, check=False)
     assert cp.returncode == 0, f"N-1 venv install from its uv.lock failed:\n{cp.stderr[-4000:]}"
     env_probe = H.isolated_env(root)
     hermes_home = Path(env_probe["HERMES_HOME"])
@@ -639,7 +639,7 @@ def _freeze_update_at(leg: Leg, marker: str) -> None:
     proc = leg.popen("update", "--yes", "--branch", "main")
     try:
         H.wait_for(lambda: (leg.root / marker).exists() or proc.poll() is not None,
-                   timeout=leg.cache.remaining(UPDATE_TIMEOUT) if leg.cache else UPDATE_TIMEOUT, interval=0.5, what=marker)
+                   timeout=UPDATE_TIMEOUT, interval=0.5, what=marker)
         assert (leg.root / marker).exists(), (
             f"update finished (rc={proc.returncode}) without reaching the {marker} point")
     finally:

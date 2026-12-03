@@ -200,7 +200,7 @@ class World:
         cp = subprocess.run(
             ["git", "clone", "-q", *clone_args, "--branch", "main", I.OFFICIAL_HTTPS, str(seed)],
             env=self.git_env(), capture_output=True, text=True,
-            timeout=self.cache.remaining(120) if self.cache is not None else 120, check=False,
+            timeout=120, check=False,
         )
         assert cp.returncode == 0, f"retained clone {args} failed: {cp.stderr}"
         assert I.git("rev-parse", "HEAD", cwd=seed, env=self.git_env()) == self.head()
@@ -247,7 +247,6 @@ class World:
     def update(self, *extra: str, timeout: float = 1200) -> subprocess.CompletedProcess:
         if self.cache is not None:
             self.cache.prepare(self.sb.env)
-            timeout = self.cache.remaining(timeout)
         cp = self.sb.cli("update", "--yes", "--branch", "main", *extra, timeout=timeout)
         self.transcripts.append(f"$ hermes update --yes --branch main {' '.join(extra)} -> rc={cp.returncode}\n"
                                 f"{(cp.stdout or '')[-8000:]}\n{(cp.stderr or '')[-4000:]}")
@@ -300,7 +299,6 @@ def world(root: Path, *, base: str, installer_ref: str | None = None,
     with GitHTTPServer(srv_root) as srv:
         sb = I.new_sandbox(root / "sb")
         if cache is not None:
-            sb.deadline = cache.deadline
             sb.env = cache.environment(sb.env, managed_uv=I.real_uv())
             cache.prepare(sb.env, installer_ref, bootstrap_uv=True)
             cache.prepare(sb.env)
@@ -316,7 +314,7 @@ def world(root: Path, *, base: str, installer_ref: str | None = None,
         # These worlds assert Git install/update behavior, not optional browser provisioning.
         # Use the real installers' supported seam; the independent fresh-install test stays cold.
         cp = sb.run(["bash", str(script), "--non-interactive", "--skip-browser"],
-                    timeout=cache.remaining(600) if cache is not None else 1800, input="",
+                    timeout=600 if cache is not None else 1800, input="",
                     env={**sb.env, "HERMES_INSTALL_CHANNEL": "main"})
         assert cp.returncode == 0, f"install ({installer_ref or 'HEAD'} installer, base {base[:12]}) failed:\n{w.diag(cp)}"
         head = w.head()
