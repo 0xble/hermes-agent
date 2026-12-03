@@ -40,6 +40,11 @@ def _isolated_env_config_is_neutral(env: dict[str, str]) -> bool:
     """
     from hermes_cli._subprocess_compat import _GIT_CONFIG_OVERRIDES
 
+    # The pairs are only neutral while the rest of the isolation block holds: a process that
+    # carries them but reads an external global/system config may include ownership-moving keys.
+    if (env.get("GIT_CONFIG_GLOBAL") != os.devnull or env.get("GIT_CONFIG_SYSTEM") != os.devnull
+            or env.get("GIT_CONFIG_NOSYSTEM") != "1"):
+        return False
     neutral = {f"{key.lower()}={value}" for key, value in _GIT_CONFIG_OVERRIDES.items()}
     try:
         count = int(env["GIT_CONFIG_COUNT"])

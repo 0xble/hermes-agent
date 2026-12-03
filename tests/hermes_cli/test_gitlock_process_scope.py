@@ -102,6 +102,23 @@ def test_isolated_config_env_keeps_vetoes_that_matter(scope, cwd_is_target, extr
     assert pack.exists()
 
 
+@pytest.mark.parametrize("marker,value", [
+    ("GIT_CONFIG_GLOBAL", "/elsewhere/gitconfig"),  # neutral pairs, but an external config is read
+    ("GIT_CONFIG_SYSTEM", "/elsewhere/gitconfig"),
+    ("GIT_CONFIG_NOSYSTEM", None),                  # isolation marker absent
+])
+def test_neutral_config_pairs_without_the_isolation_block_keep_the_veto(scope, marker, value):
+    table, ours, other = scope
+    env = [item for item in _isolated_env() if not item.startswith(f"{marker}=")]
+    if value is not None:
+        env.append(f"{marker}={value}")
+    _process(table, 123, other, env=tuple(env))
+    pack = _aged(ours / ".git" / "objects" / "pack" / "tmp_pack_live")
+
+    assert gitlock.clear_stale_tmp_packs(ours) == []
+    assert pack.exists()
+
+
 @pytest.mark.parametrize("state,threads,swept", [
     ("Z (zombie)", "1", True),     # exited Git awaiting reap: no cwd/environ/fd, holds nothing
     ("R (running)", "1", False),   # live but uninspectable: unknown ownership keeps the veto
