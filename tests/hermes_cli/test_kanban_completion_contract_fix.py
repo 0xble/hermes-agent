@@ -46,14 +46,17 @@ def test_create_task_refuses_owner_repo_placeholder(kanban_home):
 
 def test_cli_edit_corrects_contract_and_records_event(kanban_home):
     with kbc.connect() as conn:
-        tid = kb.create_task(conn, title="pr work", assignee="alice", completion_contract="acme/wrong")
+        tid = kb.create_task(conn, title="pr work", assignee="alice")
+        # Restore the state produced by an older create path that accepted the placeholder.
+        with kbc.write_txn(conn):
+            conn.execute("UPDATE tasks SET completion_contract = 'OWNER/REPO' WHERE id = ?", (tid,))
     out = kc.run_slash(f"edit {tid} --completion-contract acme/widgets")
     assert "Edited" in out
     with kbc.connect() as conn:
         assert kb.get_task(conn, tid).completion_contract == "acme/widgets"
         events = [e for e in kb.list_events(conn, tid) if e.kind == "contract_changed"]
     assert len(events) == 1
-    assert events[0].payload == {"from": "acme/wrong", "to": "acme/widgets"}
+    assert events[0].payload == {"from": "OWNER/REPO", "to": "acme/widgets"}
 
 
 def test_cli_edit_refuses_placeholder_contract(kanban_home):
@@ -73,3 +76,24 @@ def test_edit_contract_refused_on_done_task(kanban_home):
         assert kb.get_task(conn, tid).completion_contract in (None, "local-only")
     out = kc.run_slash(f"edit {tid} --completion-contract acme/widgets")
     assert "cannot edit" in out
+
+
+def test_completion_rechecks_contract_after_concurrent_edit(kanban_home, monkeypatch):
+    from hermes_cli import kanban_pr_acceptance_store as store
+
+    prepare = store.prepare_acceptance
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="publication", assignee="alice")
+
+        def prepare_then_edit(*args, **kwargs):
+            acceptance = prepare(*args, **kwargs)
+            with kbc.connect() as editor:
+                assert correct_contract(editor, tid, "acme/widgets")
+            return acceptance
+
+        monkeypatch.setattr(store, "prepare_acceptance", prepare_then_edit)
+        assert not kb.complete_task(conn, tid, result="done without PR proof")
+        card = kb.get_task(conn, tid)
+        assert card is not None
+        assert card.status != "done"
+        assert card.completion_contract == "acme/widgets"
