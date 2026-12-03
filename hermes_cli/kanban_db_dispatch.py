@@ -947,13 +947,14 @@ def _error_fingerprint(error_text: str) -> str:
 
 
 # A worker that died because the host's state.db could not take its writes (the save-failure /
-# writer-lock family) or because the gateway that owns its session stalled or restarted says
-# nothing about the card, and a retry after a cooldown usually works. Only these texts qualify:
-# a plain ``Kanban execution unknown`` may have repeated a non-idempotent effect and stays charged.
+# writer-lock family) says nothing about the card, and a retry after a cooldown usually works.
 _STORAGE_TRANSIENT_RE = re.compile(
-    r"couldn't save this conversation|holding the database|WriterMutexTimeout"
-    r"|gateway restarted or became unavailable"
-    r"|Kanban owner refused: storage_unavailable", re.IGNORECASE)
+    r"couldn't save this conversation|holding the database|WriterMutexTimeout", re.IGNORECASE)
+# An unavailable owner says nothing about the card only while the owner never admitted the attempt.
+# The text is a hint, not proof: a started turn the gateway lost reports the same words with "Do not
+# resend the turn", and its effects are unknown. Proof is the board, see ``_owner_never_admitted``.
+_OWNER_UNAVAILABLE_RE = re.compile(
+    r"gateway restarted or became unavailable|Kanban owner refused: storage_unavailable", re.IGNORECASE)
 # Consecutive uncharged storage retries per card before the next one is charged like any crash,
 # so a permanently broken database ends in a block instead of an endless loop.
 STORAGE_TRANSIENT_RETRY_LIMIT = 5
@@ -962,6 +963,16 @@ _STORAGE_TRANSIENT_SCAN_LIMIT = STORAGE_TRANSIENT_RETRY_LIMIT + 1
 
 def _is_storage_transient(error_text: str) -> bool:
     return bool(_STORAGE_TRANSIENT_RE.search(error_text or ""))
+
+
+def _owner_never_admitted(conn: sqlite3.Connection, task_id: str) -> bool:
+    """The current run carries no owner execution event. The owner writes ``owner_admitted`` in
+    the same board write transaction as its claim check, before it submits anything, and this
+    sweep holds the board write lock while it releases the claim: an admission either committed
+    first (and is seen here) or is refused as a stale claim afterwards."""
+    from hermes_cli.kanban_owner_recovery import _has_execution_event
+    return not _has_execution_event(
+        conn, task_id, ("owner_admitted", "worker_bound", "worker_result", "worker_lost"))
 
 
 def _storage_transient_streak(conn: sqlite3.Connection, task_id: str) -> int:
@@ -978,11 +989,14 @@ def _storage_transient_streak(conn: sqlite3.Connection, task_id: str) -> int:
 
 
 def _mark_storage_transient(conn: sqlite3.Connection, task_id: str, dead: "_DeadWorker") -> None:
-    """Book a crash whose output shows a transient state.db failure as infrastructure while the
-    card's streak is under :data:`STORAGE_TRANSIENT_RETRY_LIMIT`; past it the crash is charged."""
+    """Book a crash whose output shows a transient state.db failure, or an owner that was unavailable
+    before it admitted the attempt, as infrastructure while the card's streak is under
+    :data:`STORAGE_TRANSIENT_RETRY_LIMIT`; past it the crash is charged. An admitted attempt the owner
+    lost stays an ordinary crash whatever its output says: its effects are unknown."""
     if dead.event_kind != "crashed" or dead.rate_limited or dead.terminal_provider or dead.owner_restart:
         return
-    if not _is_storage_transient(dead.error_text):
+    if not (_is_storage_transient(dead.error_text) or (
+            _OWNER_UNAVAILABLE_RE.search(dead.error_text or "") and _owner_never_admitted(conn, task_id))):
         return
     dead.storage_transient = True
     dead.event_payload["storage_transient"] = True
@@ -990,7 +1004,7 @@ def _mark_storage_transient(conn: sqlite3.Connection, task_id: str, dead: "_Dead
         dead.infrastructure = True
         dead.event_payload["infrastructure"] = True
     else:
-        dead.error_text = (f"state.db save failed {STORAGE_TRANSIENT_RETRY_LIMIT + 1} times in a row; "
+        dead.error_text = (f"host storage or owner loss repeated {STORAGE_TRANSIENT_RETRY_LIMIT + 1} times in a row; "
                            f"charged as a failure. {dead.error_text}")
 
 
