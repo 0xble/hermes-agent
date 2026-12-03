@@ -126,7 +126,7 @@ async def test_queued_reaction_does_not_confirm_exact_draft(monkeypatch):
 
 def test_reaction_turn_policy_classifies_every_tool_and_denies_the_rest():
     import json
-    import model_tools  # noqa: F401  (registers every built-in tool)
+    import model_tools  # registers every built-in tool
     from agent.inline_tool_executors import _RAW_INLINE_TOOL_EXECUTORS
     from tools.hosted_tool_policy import (
         REACTION_TURN_ALLOWLIST, REACTION_TURN_DENYLIST, hosted_tool_refusal, reaction_origin_turn,
