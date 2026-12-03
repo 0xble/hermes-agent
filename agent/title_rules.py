@@ -44,19 +44,19 @@ _MINOR = frozenset("a an and as at but by for from in into of on or the to via v
 
 @lru_cache(maxsize=1)
 def _verbs() -> frozenset[str]:
-    lines = (_DATA / "verbs.txt").read_text(encoding="utf-8").splitlines()
+    lines = (_DATA / "verbs.txt").read_text(encoding="utf-8-sig").splitlines()
     return frozenset(w for w in lines if w and not w.startswith("#")) | _EXTRA_VERBS
 
 
 @lru_cache(maxsize=1)
 def _common_words() -> frozenset[str]:
-    with gzip.open(_DATA / "common_words.txt.gz", "rt", encoding="utf-8") as fh:
+    with gzip.open(_DATA / "common_words.txt.gz", "rt", encoding="utf-8-sig") as fh:
         return frozenset(w.strip() for w in fh if w.strip() and not w.startswith("#"))
 
 
 @lru_cache(maxsize=1)
 def _proper_nouns() -> frozenset[str]:
-    lines = (_DATA / "proper_nouns.txt").read_text(encoding="utf-8").splitlines()
+    lines = (_DATA / "proper_nouns.txt").read_text(encoding="utf-8-sig").splitlines()
     return frozenset(" ".join(line.lower().split()) for line in lines if line.strip() and not line.startswith("#"))
 
 
