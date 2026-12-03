@@ -231,7 +231,7 @@ async def test_a_delete_during_the_resume_prepare_answers_not_found(tmp_path, mo
 
     def connection():
         return AuthorityConnection(authority, object(), {
-            'provider': 'local', 'user_id': 'owner', 'profile_id': 'fixture', 'instance_id': authority.instance_id,
+            'provider': 'local', 'user_id': 'owner', 'profile_id': authority.profile_id, 'instance_id': authority.instance_id,
             'capabilities': ['session:create', 'session:read', 'session:control']})
     real, deleted = recovery.prepare_history, []
 
@@ -261,7 +261,7 @@ async def test_a_committed_but_unretired_delete_during_the_prepare_answers_not_f
 
     def connection():
         return AuthorityConnection(authority, object(), {
-            'provider': 'local', 'user_id': 'owner', 'profile_id': 'fixture', 'instance_id': authority.instance_id,
+            'provider': 'local', 'user_id': 'owner', 'profile_id': authority.profile_id, 'instance_id': authority.instance_id,
             'capabilities': ['session:create', 'session:read', 'session:control']})
     from gateway.session_persistence import authority_persistence
     from persistence.authority.runtime import Delete
