@@ -133,3 +133,40 @@ def test_unknown_receipt_uses_only_the_bound_interpreters_result(board, result_p
     else:
         with pytest.raises(gateway_client.GatewayClientError, match='execution unknown'):
             kanban_worker_client._exit_code(receipt, params, db)
+
+
+def _diagnostic_kinds(board, tid):
+    from hermes_cli import kanban_diagnostics as kd
+    row = board.conn.execute('SELECT * FROM tasks WHERE id=?', (tid,)).fetchone()
+    events = board.conn.execute('SELECT * FROM task_events WHERE task_id=? ORDER BY id', (tid,)).fetchall()
+    runs = board.conn.execute('SELECT * FROM task_runs WHERE task_id=? ORDER BY id', (tid,)).fetchall()
+    return [d.kind for d in kd.compute_task_diagnostics(row, events, runs, config={'crash_threshold': 1})]
+
+
+@pytest.mark.parametrize('infrastructure', [True, False], ids=['infrastructure-loss', 'proven-crash'])
+def test_infrastructure_loss_stays_out_of_crash_diagnostics(board, monkeypatch, infrastructure):
+    params, db = _attempt(board, admitted=not infrastructure)
+    # Below the failure limit, so the unified repeated_failures rule cannot mask the crash rule.
+    board.conn.execute('UPDATE tasks SET consecutive_failures=0 WHERE id=?', (params['task_id'],))
+    board.conn.commit()
+    monkeypatch.delenv('HERMES_TUI_GATEWAY_URL', raising=False)
+    monkeypatch.setattr(kanban_worker_client, 'OWNER_WAIT_S', 0)
+
+    @asynccontextmanager
+    async def silent_owner():
+        raise gateway_client.GatewayClientError('owner silent')
+        yield
+
+    monkeypatch.setattr(gateway_client, 'connect_gateway', silent_owner)
+    code = asyncio.run(kanban_worker_client.run(params, db))
+    assert code == KANBAN_OWNER_SILENT_EXIT_CODE
+    tid = params['task_id']
+    pid = board.state(tid)['worker_pid']
+    log = kb.worker_log_path(tid)
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text(f'{KANBAN_WORKER_EXIT_TRAILER}{code} pid={pid}\n', encoding='utf-8')
+    board.tick()
+    run = board.run(params['run_id'])
+    assert run['outcome'] == 'crashed'
+    assert bool(json.loads(run['metadata']).get('infrastructure')) is infrastructure
+    assert ('repeated_crashes' in _diagnostic_kinds(board, tid)) is not infrastructure
