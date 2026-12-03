@@ -292,7 +292,7 @@ async def _deliver_parts(
     ``None`` only when nothing is in the chat yet and the first part found rich unavailable."""
     for index, part in enumerate(parts):
         # Only the first part of the reply anchors it; later parts continue the same reply in order.
-        result = await adapter._try_send_rich(chat_id, part, None if sent else reply_to, metadata)
+        result = await adapter._try_send_rich(chat_id, part, None if sent else reply_to, metadata, anchor_ok=False)
         if result is None and not sent:
             return None  # nothing delivered — the legacy path may own the whole message
         if result is None:
@@ -362,7 +362,7 @@ async def edit_rich_parts(
     sent = [SendResult(success=True, message_id=str(message_id))]
     for part in parts[1:]:
         previous_id = sent[-1].message_id
-        outcome = await adapter._try_send_rich(chat_id, part, previous_id, metadata)
+        outcome = await adapter._try_send_rich(chat_id, part, previous_id, metadata, anchor_ok=False)
         if outcome is None:
             tail = await _send_legacy_tail(adapter, chat_id, parts[len(sent):], sent, metadata)
             if tail.success:

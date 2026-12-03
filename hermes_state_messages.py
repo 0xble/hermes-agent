@@ -1874,7 +1874,7 @@ class SessionMessagesMixin(SessionMessageReactionsMixin, DisplayFoldMixin, Sessi
         rows = self._read_all(
             "SELECT session_id, id, platform_message_id, "
             f"{_sql_json_extract('display_metadata', '$.reply_anchor_chat')} AS chat_id FROM messages "
-            f"WHERE {_VISIBLE_MESSAGE_SQL} AND role = 'assistant' AND platform_message_id IS NOT NULL "
+            f"WHERE {_VISIBLE_MESSAGE_SQL} AND active = 1 AND role = 'assistant' AND platform_message_id IS NOT NULL "
             f"AND {_sql_json_extract('display_metadata', '$.reply_anchor')} = ? LIMIT 2", (name,))
         if len(rows) != 1 or not rows[0]["chat_id"]:
             return None

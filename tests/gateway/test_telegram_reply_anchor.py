@@ -139,3 +139,25 @@ async def test_unanchored_paths_and_visible_text(tmp_path):
     assert project_rich_message({"blocks": [{"type": "paragraph", "text": "x"}, {"type": "anchor", "name": "hx-1"}]}).text == \
         project_rich_message({"blocks": [{"type": "paragraph", "text": "x"}]}).text
     print("PROOF (d): visible markdown identical once the anchor tag is removed")
+
+
+def test_binding_uses_only_the_active_generation(tmp_path):
+    db, uid = _db(tmp_path / "state.db")
+    try:
+        db.record_outbound_platform_message("s1", "123", "", message_uid=uid,
+                                            anchor={"name": "hx-bbbbbbbbbbbbbbbb", "chat_id": "12345"})
+        # a compaction/branch copy keeps the same anchor on an inactive row
+        db._conn.execute("INSERT INTO messages (session_id, role, content, timestamp, platform_message_id, display_metadata, active) "
+                         "SELECT session_id, role, content, timestamp, platform_message_id, display_metadata, 0 FROM messages")
+        db._conn.commit()
+        binding = db.reply_anchor_binding("hx-bbbbbbbbbbbbbbbb")
+        assert binding is not None and binding["platform_message_id"] == "123"
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_split_parts_carry_no_anchor():
+    adapter = _adapter()
+    await adapter._try_send_rich("12345", TEXT, "42", dict(TOPIC), anchor_ok=False)
+    assert all("<a name=" not in m for m in _sent_markdowns(adapter))

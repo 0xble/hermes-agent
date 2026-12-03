@@ -536,6 +536,10 @@ class SessionTranscriptMixin:
             for key in tuple(pending):
                 if key[0] == session_id:
                     pending.pop(key, None)
+            anchors = self._lazy("_pending_outbound_reply_anchors", dict)
+            for key in tuple(anchors):
+                if key[0] == session_id:
+                    anchors.pop(key, None)
 
     def record_outbound_platform_message(
         self, session_key: str, platform_message_id: str, content: str,

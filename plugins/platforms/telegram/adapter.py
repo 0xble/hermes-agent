@@ -1849,7 +1849,8 @@ class TelegramAdapter(TelegramDailyQuotaMixin, TelegramProgressMixin, TelegramCo
             logger.warning("[Telegram] failed to index sent message %s for quote-reply recovery", message_id)
 
     async def _try_send_rich(
-        self, chat_id: str, content: str, reply_to: Optional[str], metadata: Optional[dict[str, Any]]) -> Optional[SendResult]:
+        self, chat_id: str, content: str, reply_to: Optional[str], metadata: Optional[dict[str, Any]],
+        *, anchor_ok: bool = True) -> Optional[SendResult]:
         """Attempt a single ``sendRichMessage``. Returns a SendResult (success, or a transient failure the
         caller must NOT legacy-resend), or ``None`` = fall back to legacy MarkdownV2."""
         thread_id = self._metadata_thread_id(metadata)
@@ -1866,7 +1867,7 @@ class TelegramAdapter(TelegramDailyQuotaMixin, TelegramProgressMixin, TelegramCo
             payload["reply_parameters"] = {"message_id": reply_to_id}
         # An invisible anchor ties a later reaction on Brian's copy to this reply. Never required: a rejected
         # anchor retries once as the same message without it, so the send never depends on the marker.
-        anchor = new_reply_anchor() if self._wants_reply_anchor(chat_id, thread_id, metadata) else None
+        anchor = new_reply_anchor() if anchor_ok and self._wants_reply_anchor(chat_id, thread_id, metadata) else None
         request = self._standalone_rich_request or self._request_rich_message
         while True:
             attempt = payload
