@@ -47,6 +47,7 @@ from gateway.run_shutdown_external_drain import GatewayShutdownExternalDrainMixi
 
 # Log-record parity with the origin module.
 logger = logging.getLogger("gateway.run")
+_REPLAY_CLOSE_TIMEOUT_SECONDS = 3.0
 
 
 def _exit_with_failure_verdict(runner) -> bool:
@@ -2611,8 +2612,16 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
         if scheduler is not None:
             # Close after pre-drain marking: queued resume sentinels are skipped there,
             # and dropping them must leave their original durable markers untouched.
-            with suppress(Exception):
-                await scheduler.close()
+            # Workers or drop callbacks that resist cancellation must not hold adapter teardown.
+            _close = asyncio.ensure_future(scheduler.close())
+            _done, _ = await asyncio.wait({_close}, timeout=_REPLAY_CLOSE_TIMEOUT_SECONDS)
+            if _close in _done:
+                with suppress(Exception):
+                    _close.result()
+            else:
+                _close.cancel()
+                logger.warning("Replay scheduler close exceeded %.1fs; continuing to adapter teardown",
+                               _REPLAY_CLOSE_TIMEOUT_SECONDS)
             # Dropped scheduler items return to the restore queue after the first shutdown spool.
             # Persist those copies too before adapter teardown can be cancelled.
             _persist_shutdown_pending_messages(self)

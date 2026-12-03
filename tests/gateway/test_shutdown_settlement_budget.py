@@ -49,3 +49,30 @@ async def test_settle_cancels_api_listener_that_never_completes():
         run_runtime.settle_gateway_runtime(runner, budget=run_runtime.STOP_TAIL_RESERVE_SECONDS), 10)
     assert loop.time() - start < 2
     assert server.should_exit and task.cancelled()
+
+
+@pytest.mark.asyncio
+async def test_finalize_reaches_teardown_when_replay_scheduler_close_hangs(monkeypatch):
+    from gateway import run_shutdown
+
+    monkeypatch.setattr(run_shutdown, '_REPLAY_CLOSE_TIMEOUT_SECONDS', 0.05)
+
+    async def hang():
+        await asyncio.Event().wait()
+
+    runner = SimpleNamespace(
+        _replay_scheduler=SimpleNamespace(close=hang), _restart_requested=False, _restart_detached=False,
+        adapters={}, _profile_adapters={})
+    stop_event = threading.Event()
+    calls = []
+
+    def persist(_runner):
+        calls.append(1)
+        if len(calls) == 2:  # the spool after the scheduler step proves close() returned
+            stop_event.set()
+
+    monkeypatch.setattr(run_shutdown, '_persist_shutdown_pending_messages', persist)
+    ctx = SimpleNamespace(active_agents={}, timed_out=False)
+    await asyncio.wait_for(
+        run_shutdown.GatewayShutdownMixin._stop_finalize_agents_and_adapters(runner, ctx, stop_event=stop_event), 5)
+    assert len(calls) == 2
