@@ -1013,17 +1013,42 @@ try {
         )
         upgrade_files = [f for f in expected if f.startswith(ci.E2E_UPGRADE_ROOT + '/')]
         self.assertTrue(upgrade_files)
-        (upgrade, upgrade_timeout) = calls[-1]
-        ordinary = [(roots, timeout) for roots, timeout in calls[:-1]]
+        is_upgrade = lambda roots: all(f.startswith(ci.E2E_UPGRADE_ROOT + '/') for f in roots)
+        upgrade = [(roots, timeout) for roots, timeout in calls if is_upgrade(roots)]
+        ordinary = [(roots, timeout) for roots, timeout in calls if not is_upgrade(roots)]
         ordinary_files = [f for roots, _ in ordinary for f in roots]
-        # Every e2e file runs exactly once: the upgrade suite in its own bounded run.
-        self.assertEqual(sorted(ordinary_files + upgrade_files), expected)
+        # Every e2e file runs exactly once: the upgrade suite in its own bounded runs.
+        self.assertEqual(sorted(ordinary_files + [f for roots, _ in upgrade for f in roots]), expected)
         self.assertFalse(set(ordinary_files) & set(upgrade_files))
         # Ordinary e2e files keep the default unless FILE_TIMEOUTS names them.
         for roots, timeout in ordinary:
             self.assertEqual({ci.FILE_TIMEOUTS.get(f) for f in roots}, {timeout})
-        self.assertEqual((upgrade, upgrade_timeout), ([ci.E2E_UPGRADE_ROOT], ci.E2E_UPGRADE_FILE_TIMEOUT))
+        # Upgrade files keep the suite's bound unless FILE_TIMEOUTS names them.
+        for roots, timeout in upgrade:
+            self.assertEqual({ci.FILE_TIMEOUTS.get(f, ci.E2E_UPGRADE_FILE_TIMEOUT) for f in roots}, {timeout})
+        self.assertIn(ci.E2E_UPGRADE_FILE_TIMEOUT, {timeout for _, timeout in upgrade})
         self.assertGreater(ci.E2E_UPGRADE_FILE_TIMEOUT, 300)
+
+    def test_nightly_upgrade_suite_gives_listed_files_their_bound_and_the_rest_900s(self):
+        calls = []
+
+        def fake(env, roots, workers, pytest_args=None, file_timeout=None):
+            calls.append((list(roots), file_timeout))
+
+        with patch.object(ci, 'python_tests', side_effect=fake):
+            ci.nightly_only_e2e({}, 4)
+        upgrade = sorted(path.relative_to(ci.ROOT).as_posix()
+                         for path in (ci.ROOT / ci.E2E_UPGRADE_ROOT).rglob('test_*.py'))
+        listed = [f for f in upgrade if f in ci.FILE_TIMEOUTS]
+        self.assertTrue(listed)
+        by_bound = {timeout: roots for roots, timeout in calls[:-1]}
+        self.assertEqual(sorted(f for roots in by_bound.values() for f in roots), upgrade)
+        self.assertEqual(by_bound[ci.E2E_UPGRADE_FILE_TIMEOUT], [f for f in upgrade if f not in listed])
+        for f in listed:
+            self.assertIn(f, by_bound[ci.FILE_TIMEOUTS[f]])
+            self.assertGreater(ci.FILE_TIMEOUTS[f], ci.E2E_UPGRADE_FILE_TIMEOUT)
+        # The torture chamber keeps the runner default.
+        self.assertEqual(calls[-1], ([ci.NIGHTLY_ONLY_E2E[1]], None))
 
     def test_shard_gives_listed_slow_files_their_bound_and_every_other_file_the_default(self):
         live = 'tests/e2e/core/cli_tmux/test_classic_cli_live_session.py'
@@ -1040,6 +1065,8 @@ try {
 
         for slow in ci.FILE_TIMEOUTS:
             self.assertTrue((ci.ROOT / slow).is_file(), slow)
+            if ci.is_nightly_only(ci.ROOT / slow):
+                continue  # never sharded: the nightly upgrade suite applies its bound
             owner = next(i for i, bucket in enumerate(buckets, 1) if slow in bucket)
             calls.clear()
             with self.subTest(slow=slow), patch.object(ci, 'python_tests', side_effect=fake):
@@ -1075,7 +1102,7 @@ try {
             calls.clear()
             with self.assertRaises(RuntimeError):
                 ci.e2e_tests({}, 3)
-            self.assertEqual(calls[-1], ci.E2E_UPGRADE_FILE_TIMEOUT)  # upgrade suite still ran
+            self.assertIn(ci.E2E_UPGRADE_FILE_TIMEOUT, calls)  # upgrade suite still ran
 
     def test_python_tests_forwards_only_an_explicit_file_timeout(self):
         seen = []
