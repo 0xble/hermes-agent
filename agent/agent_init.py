@@ -2115,6 +2115,7 @@ def init_agent(
     side_agent: bool = False, memory_manager=None, memory_agent_context: str | None = None,
     tool_result_metadata_callback: Optional[Callable[..., dict]] = None,
     incognito: bool = False,
+    quota_admission: Any = None,
 ):
     from agent.safe_worker_policy import safe_worker_enabled
 
@@ -2191,6 +2192,8 @@ def init_agent(
     _init_prompt_cache_config(agent)
     _init_turn_state(agent, run_budget_seconds)
     _set_defaults(agent, _STREAM_STATE)
+    from agent.quota_routing import install
+    install(agent, quota_admission)
     fallback_chain = _pin_init_fallbacks(agent, fallback_model, model_pinned, fallback_chain_owned)
     _build_client(agent, api_key, base_url, fallback_chain)
     _init_fallback_chain(agent, fallback_chain)

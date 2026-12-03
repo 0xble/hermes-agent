@@ -1939,6 +1939,17 @@ DEFAULT_CONFIG = {
         # cron.scheduler.DEFAULT_FAILURE_REPEAT_ALERT_HOURS.
         "failure_repeat_alert_hours": 6,
     },
+    # Session-start family picker (website/docs/user-guide/features/quota-routing.md). Off by default.
+    "quota_routing": {
+        "enabled": False,
+        # One row per route: provider, model glob, family (sol|claude|grok) and billing lane
+        # (included|paid|unknown). Admission and every automatic recovery read this table.
+        "routes": [],
+        # The concrete Grok route admitted in its final 48 hours, and the burn job's state directory
+        # ("" = <HERMES_HOME>/state/quota-burn) with its sample interval.
+        "grok": {"provider": "", "model": "", "state_dir": "", "poll_interval_seconds": 300},
+    },
+
     "kanban": KANBAN_DEFAULTS,
     # Bot Mode cross-connection relay (tools/bot_relay.py): envelopes queued by message_agent for
     # agents on other connections wait in an on-disk outbox until the Desktop drains them.
