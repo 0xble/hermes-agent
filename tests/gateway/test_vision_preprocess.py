@@ -140,12 +140,17 @@ async def test_photo_burst_is_described_concurrently_in_order_with_bound():
 
     runner = GatewayRunner.__new__(GatewayRunner)
     active = peak = 0
+    full = asyncio.Event()
 
     async def fake_vision(image_url, user_prompt):
         nonlocal active, peak
         active += 1
         peak = max(peak, active)
-        await asyncio.sleep(0.05)
+        if active >= run_inbound._VISION_PREANALYSIS_CONCURRENCY:
+            full.set()
+        await full.wait()
+        for _ in range(5):
+            await asyncio.sleep(0)  # let any over-bound task start before this one finishes
         active -= 1
         return json.dumps({"success": True, "analysis": f"desc {image_url}"})
 

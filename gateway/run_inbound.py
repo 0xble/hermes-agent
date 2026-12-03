@@ -2827,8 +2827,8 @@ class GatewayInboundMixin(
                     "this time (>_<) You can try looking at it yourself "
                     f"with vision_analyze using image_url: {path}]"
                 )
-            except Exception as e:
-                logger.error("Vision auto-analysis error: %s", e)
+            except Exception:
+                logger.exception("Vision auto-analysis error")
                 return (
                     f"[The user sent an image but something went wrong when I "
                     f"tried to look at it~ You can try examining it yourself "

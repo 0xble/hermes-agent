@@ -185,7 +185,7 @@ class TestAuxiliaryFastModel:
         return picked, seen
 
     def test_hidden_model_is_not_selected(self, monkeypatch, policy):
-        import agent.auxiliary_client as aux
+        from agent.auxiliary_fast_model import model as aux
 
         monkeypatch.setattr(
             models_pricing, "nous_policy_allowed_ids", lambda **_k: {"vendor/allowed"}
