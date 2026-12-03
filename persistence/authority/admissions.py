@@ -400,8 +400,8 @@ class AdmissionRepository(Protocol):
         """The live row, else its terminal tombstone, else ``None``."""
         ...
 
-    def latest_admission(self, *, session_id: str, payload_marker: str) -> AdmissionRecord | None:
-        """The session's newest row by ``seq``, of any status, whose decoded payload holds the top-level key ``payload_marker``; ``None`` when no row does."""
+    def latest_admission(self, *, session_id: str, payload_marker: str, accept: Callable[[Mapping[str, Any]], bool] | None = None) -> AdmissionRecord | None:
+        """The session's newest row by ``seq``, of any status, whose decoded payload holds the top-level key ``payload_marker`` and, when ``accept`` is given, that ``accept`` takes; ``None`` when no row does."""
         ...
 
     def settled_result(self, *, admission_id: str, epoch: int | None = None, generation: int | None = None) -> AdmissionResult | None:

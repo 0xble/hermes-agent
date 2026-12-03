@@ -23,6 +23,17 @@ import time
 logger = logging.getLogger(__name__)
 
 OWNER_RESTART_TIMEOUT = 90.0
+# A slow canonical write (WAL checkpoint, writer-lock queue) can outlast one 20 s answer wait while
+# the owner is healthy. The store resends the SAME journal entry to the same owner with this backoff
+# (the last delay repeats); no resend starts past the budget. The owner's (execution, sequence,
+# digest) receipt resolves a resend to the original commit.
+PERSIST_ANSWER_RETRY_SECONDS = 120.0
+PERSIST_ANSWER_RETRY_DELAYS = (1.0, 2.0, 4.0, 8.0, 15.0)
+# Owner answers that mean its write failed for now (the writer lock's patience ran out), not that
+# the entry is wrong: a resend that joined that write and got this answer resends again.
+TRANSIENT_PERSIST_ANSWERS = frozenset({'storage_unavailable'})
+# How long the turn lease's ownership read waits behind another write before it reports contention.
+LEASE_READ_PATIENCE_S = 20.0
 
 _worker_process = False
 
@@ -59,6 +70,23 @@ class WorkerOwnerLinkLost(WorkerPersistenceError):
 
 class WorkerAnswerTimeout(TimeoutError):
     """The owner did not acknowledge a worker RPC within its receipt budget (a blocked gateway loop)."""
+
+
+def _resend_delays():
+    yield from PERSIST_ANSWER_RETRY_DELAYS
+    while True:
+        yield PERSIST_ANSWER_RETRY_DELAYS[-1]
+
+
+def _wait_for_stop(stop_watch, seconds):
+    """Wait ``seconds`` for the worker's Stop; True when it fired. A persist resend's backoff."""
+    return stop_watch.stopped.wait(seconds)
+
+
+class WorkerPersistBusy(WorkerPersistenceError):
+    """A bounded caller stopped waiting behind another write. The text reads as lock contention
+    (the turn-lease refresher counts a missed tick, never a lost lease); nothing was sent and
+    nothing is sticky."""
 
 
 class GatewayHandshakeTimeout(TimeoutError):
@@ -197,6 +225,9 @@ class WorkerRPC:
         self.link = None
         self.worker_scope = None
         self.request_id = 0
+        # The worker's Stop (execute() sets it): a redial through a restarting owner ends on it
+        # instead of outlasting the owner's Stop window.
+        self.stopped = None
 
     def _connection(self, deadline=None):
         if self.link is not None:
@@ -218,10 +249,15 @@ class WorkerRPC:
                     raise
                 self._drop()
                 self.endpoint = None
+                if self.stopped is not None and self.stopped.is_set():
+                    raise GatewayOwnerRestartError('owner_restart: Stop while redialing the gateway') from exc
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise GatewayOwnerRestartError('owner_restart: gateway did not return before the retry deadline') from exc
-                time.sleep(min(0.1, remaining))
+                if self.stopped is not None:
+                    self.stopped.wait(min(0.1, remaining))
+                else:
+                    time.sleep(min(0.1, remaining))
 
     def _dial(self, deadline):
         from hermes_cli.gateway_client import _session_ticket, gateway_ws_target
@@ -340,7 +376,9 @@ class WorkerRPC:
                                         ('execution_id', 'session_id', 'generation') if key in params)
                     raise WorkerAnswerTimeout(f'{method} phase=answer timeout=20s {identity}: {exc}') from exc
             except BaseException as exc:
-                # Outcome unknown once sent: surface the error and never resend; the next call redials.
+                # Outcome unknown once sent: surface the error; this call never resends, and the
+                # next call redials. Only the store resends, the identical journal entry, which the
+                # owner joins to its write in flight or resolves by its stored receipt.
                 self._drop()
                 if isinstance(exc, ConnectionClosed) or (
                         isinstance(exc, OSError) and not isinstance(exc, TimeoutError)):
@@ -380,6 +418,9 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
         self.lock = threading.RLock()
         self.failure = None
         self.failure_link_lost = False
+        # The worker's WorkerControls (its ``stopped`` and ``finish`` events), set by execute().
+        # A persist that got no answer is resent only while this Stop reader is watching.
+        self.stop_watch = None
         self.path = Path(outbox_dir) / 'pending.json'
         from agent.runtime_session_privacy import open_public_outbox
         self._outbox_owner = open_public_outbox(self)
@@ -444,18 +485,24 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
         if session_id != self.scope['session_id']:
             raise WorkerPersistenceError('permission_denied')
 
-    def _apply(self, operation, payload, *, best_effort=False):
-        with self.lock:
+    def _apply(self, operation, payload, *, best_effort=False, patience_s=None):
+        # The journal is strictly ordered, so a write behind an unanswered one can only wait. A
+        # bounded caller (the turn-lease refresher) gets contention after its patience instead.
+        if not self.lock.acquire(timeout=-1 if patience_s is None else max(0.0, patience_s)):
+            raise WorkerPersistBusy(f'worker_persist_busy: {operation} waited {patience_s:g}s behind another write')
+        try:
             from agent.runtime_session_privacy import journal_admission, queue_entry
             with journal_admission(self.scope, operation=operation, payload=payload):
                 queue_entry(self, operation, payload, best_effort=best_effort)
             return self.retry_pending(_first_send=True)[0]
+        finally:
+            self.lock.release()
 
-    def _persist_entry(self, entry):
+    def _persist_entry(self, entry, *, readopt=True):
         try:
             return self.rpc('worker.persist', **self.scope, **entry)
         except WorkerPersistenceError as exc:
-            if str(exc) != 'stale_epoch':
+            if str(exc) != 'stale_epoch' or not readopt:
                 raise
         # The owner refused before mutation. Adopt the existing assignment, then
         # retry the SAME journal entry, never a new sequence or an ambiguous send.
@@ -473,8 +520,11 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
                         discard_refused_entry, journal_admission)
                     with journal_admission(self.scope, self.journal):
                         pass
+                    started = time.monotonic()
                     try:
                         result = self._persist_entry(entry)
+                    except WorkerAnswerTimeout as exc:
+                        result = self._resend_unanswered(entry, exc, started + PERSIST_ANSWER_RETRY_SECONDS)
                     except Exception as exc:
                         # Reopened/retried entries may already have committed under
                         # a lost ACK. A later privacy refusal cannot disprove that.
@@ -495,6 +545,60 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
                 raise
             self.failure = None
             return results
+
+    def _resend_unanswered(self, entry, timeout, deadline):
+        """Resend ``entry``, which got no answer, to the same owner until it answers.
+
+        The owner may have committed it, so the resend is the identical entry and the owner's stored
+        receipt resolves it. Resends run only while the worker's Stop reader is watching (from
+        execute() until the owner's finish), so the owner's Stop is answered when the attempt in
+        flight returns. The backoff waits on that Stop. No resend starts after a Stop, after the
+        reader ends, or past ``deadline`` (the budget from the first send). Each of those ends with
+        the last answer timeout, which reports the owner link's loss as one unanswered persist does.
+        A resend refused as stale_epoch means the owner was replaced; that also ends with the last
+        timeout, never a re-adoption. Any other answer, including a refusal, ends the retry at once.
+        """
+        for attempt, delay in enumerate(_resend_delays(), start=2):
+            if not self._may_resend(deadline, delay):
+                logger.warning('worker_persist_answer_retry_ended execution_id=%s sequence=%s operation=%s '
+                               'attempts=%s: %s', self.scope.get('execution_id'), entry['sequence'],
+                               entry['operation'], attempt - 1, timeout)
+                raise timeout
+            logger.warning('worker_persist_answer_retry execution_id=%s sequence=%s operation=%s attempt=%s: %s',
+                           self.scope.get('execution_id'), entry['sequence'], entry['operation'], attempt, timeout)
+            try:
+                result = self._persist_entry(entry, readopt=False)
+            except WorkerAnswerTimeout as exc:
+                timeout = exc
+                continue
+            except WorkerPersistenceError as exc:
+                if str(exc) == 'stale_epoch':
+                    raise timeout  # the replaced owner settles this execution; never re-adopt here
+                if str(exc) in TRANSIENT_PERSIST_ANSWERS:
+                    # The write this resend joined failed for now and has ended; the next resend
+                    # starts a fresh one. If none can, the entry still never got its answer.
+                    logger.warning('worker_persist_answer_retry_transient execution_id=%s sequence=%s '
+                                   'operation=%s attempt=%s: %s', self.scope.get('execution_id'),
+                                   entry['sequence'], entry['operation'], attempt, exc)
+                    continue
+                raise
+            logger.info('worker_persist_answer_recovered execution_id=%s sequence=%s operation=%s attempts=%s',
+                        self.scope.get('execution_id'), entry['sequence'], entry['operation'], attempt)
+            return result
+
+    def _may_resend(self, deadline, delay):
+        """Back off ``delay`` (within ``deadline``), then say whether a resend may start: the Stop
+        reader is still watching, no Stop fired, and the budget is not spent."""
+        watch = self.stop_watch
+        if watch is None:
+            return False
+        remaining = deadline - time.monotonic()
+        if watch.stopped.is_set() or watch.finish.is_set() or remaining <= 0:
+            return False
+        if _wait_for_stop(watch, min(delay, remaining)):
+            return False
+        # The wait may have spent the budget or outlived the reader: recheck before sending.
+        return not watch.finish.is_set() and deadline - time.monotonic() > 0
 
     def adopt(self, epoch):
         """Install only a separately verified worker.adopt result; never self-adopt."""
@@ -555,14 +659,19 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
             on_contended=on_contended)
 
     def refresh_session_turn_lease(self, session_id, holder, *, ttl_seconds=300.0, patience_s=None):
+        # The refresher's patience bounds its wait behind another write, as on SessionDB: a busy
+        # result is a missed tick, so a resend can never hold the renewal past the lease's TTL.
         self._session(session_id)
-        return self._apply('turn.renew', {'holder': holder, 'ttl_seconds': ttl_seconds})['value']
+        return self._apply('turn.renew', {'holder': holder, 'ttl_seconds': ttl_seconds},
+                           patience_s=patience_s)['value']
 
     def session_turn_lease_expires_at(self, session_id, holder):
         if not session_id or not holder:
             return None
         self._session(session_id)
-        return self._apply('turn.expires', {'holder': holder})['value']
+        # Its callers read a busy answer as "not taken" or the admission floor, so the ownership read
+        # never waits out another write's resends.
+        return self._apply('turn.expires', {'holder': holder}, patience_s=LEASE_READ_PATIENCE_S)['value']
 
     def release_session_turn_lease(self, session_id, holder):
         # DurableTurnLease retains its admission target across physical rotation.

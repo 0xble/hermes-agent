@@ -515,17 +515,21 @@ def committed_route_envelope(authority, entry, *, human_only=False, user_id=None
     borrows), or ``None`` while no matching message was admitted there. ``human_only`` skips an
     automation wake's own envelope, so a reused route cannot launder a sender through it;
     ``user_id`` keeps a shared route's wake on the producer's own authenticated sender."""
-    # Admissions belong to the logical root; ``entry.session_id`` is only the transcript tip.
-    prior = authority_persistence(authority).admissions.list(session_id=authority.logical_owner(entry.session_id),
-                                                             pending_only=False)
-    for row in reversed(prior):
-        envelope = row.payload.get('native_text_v1')
+    def matches(payload):
+        envelope = payload.get('native_text_v1')
         if not envelope or (human_only and 'automation' in envelope):
-            continue
-        if user_id is not None and str((envelope.get('source') or {}).get('user_id') or '') != str(user_id):
-            continue
-        return envelope if 'provenance' in envelope else None
-    return None
+            return False
+        return user_id is None or str((envelope.get('source') or {}).get('user_id') or '') == str(user_id)
+    # Admissions belong to the logical root; ``entry.session_id`` is only the transcript tip. Newest
+    # first, stopping at the first match: every automation wake reads this, and loading (and
+    # decoding) the whole admission history held the owner loop.
+    row = authority_persistence(authority).admissions.latest_admission(
+        session_id=authority.logical_owner(entry.session_id), payload_marker='native_text_v1', accept=matches)
+    if row is None:
+        return None
+    # The newest matching envelope decides: one without provenance refuses rather than falling back.
+    envelope = row.payload['native_text_v1']
+    return envelope if 'provenance' in envelope else None
 
 
 _MAX_RESET_ANCESTORS = 64
@@ -628,7 +632,8 @@ def snapshot_automation(authority, adapter, event, identity, captured=None):
     from gateway.session_envelope import restore_native
     owner = captured[2] if captured is not None else authority.logical_owner(entry.session_id)
     requester = event.metadata.get('requester_user_id')
-    envelope = wake_route_envelope(authority, entry, requester)
+    # ``prepare`` reads the wake envelope in a worker; a direct caller reads it here.
+    envelope = captured[1] if captured is not None else wake_route_envelope(authority, entry, requester)
     if envelope is None and (requester or _reset_predecessor(authority_persistence(authority), owner, {owner})):
         # The pre-ledger bridge is not a substitute for a requester's human proof or a
         # reset lineage with no eligible envelope. A stored origin alone cannot supply either.
@@ -874,8 +879,10 @@ async def admit_automation(authority, adapter, event, identity, replaces=None, f
             from gateway.session_local_recovery import restore_local_session_async
             captured = await restore_local_session_async(authority, event.source.chat_id)
         else:
+            # The wake envelope read (state.db, possibly through reset predecessors) runs in a worker.
             captured, owner = await asyncio.to_thread(
-                lambda: (committed_route_envelope(authority, entry), authority.logical_owner(entry.session_id)))
+                lambda: (wake_route_envelope(authority, entry, event.metadata.get('requester_user_id')),
+                         authority.logical_owner(entry.session_id)))
         authority._require_admission_open(owned_work=owned_work)
         # Provenance/adapter identity and all live publication remain on the owner loop.
         payload, entry = snapshot_automation(authority, adapter, event, identity, (entry, captured, owner))

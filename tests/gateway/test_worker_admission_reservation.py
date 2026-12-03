@@ -29,7 +29,7 @@ def test_started_admission_binds_only_exact_owned_process_and_principal(tmp_path
     try:
         seed_session(db, 'owned', 'cli')
         epoch = begin_runtime_epoch(db, instance_id='owner')
-        authority = SimpleNamespace(epoch=epoch, profile_id=str(tmp_path), _require_admission_open=lambda: None,
+        authority = SimpleNamespace(worker_persist_flights={}, epoch=epoch, profile_id=str(tmp_path), _require_admission_open=lambda: None,
                                     persistence=db)
         admitted, _created = db.admissions.admit(epoch=epoch, principal_id='human', session_id='owned', request_id='input', payload={})
         kwargs = dict(admission_id=admitted.admission_id, process=process, principal_id='human', hello=hello(process))
@@ -67,7 +67,7 @@ async def test_reserved_process_uses_existing_authenticated_adoption_and_persist
     try:
         seed_session(db, 'owned', 'cli')
         epoch = begin_runtime_epoch(db, instance_id='owner')
-        authority = SimpleNamespace(epoch=epoch, profile_id=str(tmp_path), _require_admission_open=lambda: None,
+        authority = SimpleNamespace(worker_persist_flights={}, epoch=epoch, profile_id=str(tmp_path), _require_admission_open=lambda: None,
                                     wake_after_worker=lambda session_id: None, persistence=db)
         admitted, _created = db.admissions.admit(epoch=epoch, principal_id='human', session_id='owned', request_id='input', payload={})
         db.admissions.claim(epoch=epoch, session_id='owned')
@@ -176,7 +176,7 @@ def test_reservation_survives_a_clock_step_on_macos(tmp_path, stale_psutil_boot_
         assert psutil.Process(process.pid).create_time() != frame['birth']  # the step is real
         seed_session(db, 'owned', 'cli')
         epoch = begin_runtime_epoch(db, instance_id='owner')
-        authority = SimpleNamespace(epoch=epoch, profile_id=str(tmp_path), _require_admission_open=lambda: None,
+        authority = SimpleNamespace(worker_persist_flights={}, epoch=epoch, profile_id=str(tmp_path), _require_admission_open=lambda: None,
                                     persistence=db)
         admitted, _created = db.admissions.admit(epoch=epoch, principal_id='human', session_id='owned', request_id='input', payload={})
         db.admissions.claim(epoch=epoch, session_id='owned')
@@ -236,7 +236,7 @@ def test_reservation_survives_a_boot_time_reanchor_on_linux(tmp_path, monkeypatc
         assert psutil.Process(process.pid).create_time() != reported  # the re-anchor is real
         seed_session(db, 'owned', 'cli')
         epoch = begin_runtime_epoch(db, instance_id='owner')
-        authority = SimpleNamespace(epoch=epoch, profile_id=str(tmp_path), _require_admission_open=lambda: None,
+        authority = SimpleNamespace(worker_persist_flights={}, epoch=epoch, profile_id=str(tmp_path), _require_admission_open=lambda: None,
                                     persistence=db)
         admitted, _created = db.admissions.admit(epoch=epoch, principal_id='human', session_id='owned', request_id='input', payload={})
         db.admissions.claim(epoch=epoch, session_id='owned')

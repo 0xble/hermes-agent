@@ -111,6 +111,7 @@ async def test_adapter_icon_only_edit_omits_the_name():
     adapter = MagicMock()
     adapter._bot.edit_forum_topic = AsyncMock()
     adapter.name = "Telegram"
+    adapter._telegram_error_types = lambda: (OSError, None, None)
     assert await TelegramAdapter.rename_dm_topic(adapter, 42, 7, None, icon_custom_emoji_id="card-id") is True
     kwargs = adapter._bot.edit_forum_topic.await_args.kwargs
     assert "name" not in kwargs

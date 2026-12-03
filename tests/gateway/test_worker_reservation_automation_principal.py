@@ -29,7 +29,7 @@ def reserved(tmp_path):
     try:
         seed_session(db, 'owned', 'cli')
         epoch = begin_runtime_epoch(db, instance_id='owner')
-        authority = SimpleNamespace(persistence=db, epoch=epoch, profile_id=str(tmp_path),
+        authority = SimpleNamespace(worker_persist_flights={}, persistence=db, epoch=epoch, profile_id=str(tmp_path),
                                     _require_admission_open=lambda: None, wake_after_worker=lambda session_id: None)
         admitted, _ = db.admissions.admit(epoch=epoch, principal_id=AUTOMATION, session_id='owned',
                                           request_id='bot:dm', payload={})

@@ -15,6 +15,11 @@ Appending to a shared `<skill>.md` made every append a new record that repeated
 the older text, and `archive` refused the file because its hash no longer matched
 the indexed record.
 
+`archive` proves the source is unchanged by `file_hash` alone, the SHA-256 of the
+raw bytes at index time. The stored `payload` can be redacted at index time, so it
+is not compared with the file. Comparing it refused every observation containing a
+redacted string and left it pending forever.
+
 ## Provenance
 
 Fork-only. It extends the fork's observation inbox (`ce9b62321d`), which has no

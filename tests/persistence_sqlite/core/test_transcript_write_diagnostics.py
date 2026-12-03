@@ -191,3 +191,14 @@ def test_transcript_callback_rollback_and_retry_keep_row_markers(db, monkeypatch
     assert "private callback error" not in caplog.text
     assert "private rollback error" not in caplog.text
     assert "INSERT INTO" not in caplog.text
+
+
+def test_slow_write_warning_names_acquire_stages(db, monkeypatch, caplog):
+    clock = _Clock()
+    conn = _Connection(db._conn, clock, acquire=4.0)
+    monkeypatch.setattr(db, "_conn", conn)
+    monkeypatch.setattr(hermes_state, "time", clock)
+    with caplog.at_level("WARNING", logger="hermes_state"):
+        db.append_messages_batch("parent", [{"role": "user", "content": "x"}])
+    (warning,) = _warnings(caplog)
+    assert "stages[mutex_wait_s=0.000 admission_s=0.000 prebegin_s=0.000 begin_s=4.000]" in warning

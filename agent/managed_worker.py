@@ -480,6 +480,10 @@ def execute(frame, channel):
     from gateway.session_worker_construct import checkpoint_agent_kwargs, construct_kwargs, routing_agent_kwargs
     construct = {'ephemeral_system_prompt': policy.skills_prompt, **construct_kwargs(frame)}
     controls = WorkerControls(channel, frame['route'])
+    # From here until the owner's finish, a persist that got no answer is resent, and the
+    # owner's Stop, which this reader sees, ends the resends and any redial.
+    store.stop_watch = controls
+    rpc.stopped = controls.stopped
     register_gateway_notify(frame['route'], controls.approval)
     agent = None
     turn_done = threading.Event()  # ends forward_activity

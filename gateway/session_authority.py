@@ -163,6 +163,10 @@ class SessionAuthority:
         self.events = {}
         self.native_waiters = set()
         self.pending_results = {}
+        # (epoch, execution, generation, sequence, operation) -> (the worker persist write in flight,
+        # its (session, payload)). An identical resend joins it instead of queueing another
+        # (gateway/session_worker.py).
+        self.worker_persist_flights = {}
         # Replies of recovered no-waiter turns, sent only once their terminal outcome commits.
         self.pending_deliveries = {}
         # Stops accepted for a running generation whose agent does not exist yet
@@ -882,13 +886,16 @@ class SessionAuthority:
 
     async def receipt(self, actor, ref, admission_id):
         self.authorize(actor, ref, 'session:submit')
-        row = admission_row(authority_persistence(self).admissions.get(admission_id=admission_id))
+        # Taken before the read: authorize() proved the entry live, and the awaited read may outlast it.
+        live = self.sessions[ref.session_id]
+        # A worker read: receipt pollers hit this once per poll, and a state.db read on the owner loop
+        # stalled every session's turn (and workers' persist answers) under writer/prune contention.
+        row = admission_row(await asyncio.to_thread(authority_persistence(self).admissions.get, admission_id=admission_id))
         if row is None or row['target_session_id'] != ref.session_id:
             raise AuthorityRefusal('not_found')
         from gateway.owner_identity import same_owner
         if not same_owner(row['principal_id'], actor.subject) and 'session:control' not in actor.capabilities:
             raise AuthorityRefusal('permission_denied')
-        live = self.sessions[ref.session_id]
         with live.event_stream.lock:
             # Read after the row: a terminal row whose completion is not yet published reads as
             # its claim, so a receipt poller never replays events that lack the completion frame.

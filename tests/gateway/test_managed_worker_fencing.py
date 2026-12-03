@@ -29,7 +29,7 @@ def test_worker_loss_fences_same_generation_parent_result(tmp_path):
     with closing(open_persistence(profile_scope(home=tmp_path))) as db:
         seed_session(db, 'owned', 'cli')
         epoch = begin_runtime_epoch(db, instance_id='owner')
-        authority = SimpleNamespace(epoch=epoch, profile_id=str(tmp_path), _require_admission_open=lambda: None,
+        authority = SimpleNamespace(worker_persist_flights={}, epoch=epoch, profile_id=str(tmp_path), _require_admission_open=lambda: None,
                                     persistence=storage_handle(tmp_path))
         db.admissions.admit(epoch=epoch, principal_id='human', session_id='owned', request_id='input', payload={})
         row = admission_row(db.admissions.claim(epoch=epoch, session_id='owned'))
@@ -63,7 +63,7 @@ async def test_late_bootstrap_handshake_cannot_rearm_a_recovered_admission(tmp_p
     with closing(open_persistence(profile_scope(home=tmp_path))) as db:
         seed_session(db, 'owned', 'cli')
         epoch = begin_runtime_epoch(db, instance_id='owner')
-        authority = SimpleNamespace(epoch=epoch, profile_id=str(tmp_path), _require_admission_open=lambda: None,
+        authority = SimpleNamespace(worker_persist_flights={}, epoch=epoch, profile_id=str(tmp_path), _require_admission_open=lambda: None,
                                     persistence=storage_handle(tmp_path))
         lost, _ = db.admissions.admit(epoch=epoch, principal_id='human', session_id='owned', request_id='lost', payload={})
         row = admission_row(db.admissions.claim(epoch=epoch, session_id='owned'))
@@ -75,7 +75,7 @@ async def test_late_bootstrap_handshake_cannot_rearm_a_recovered_admission(tmp_p
                                              principal_id='human', hello=hello(child))
             restarted = begin_runtime_epoch(db, instance_id='restarted')
             db.admissions.recover(epoch=restarted)
-            owner = SimpleNamespace(epoch=restarted, profile_id=str(tmp_path), _require_admission_open=lambda: None,
+            owner = SimpleNamespace(worker_persist_flights={}, epoch=restarted, profile_id=str(tmp_path), _require_admission_open=lambda: None,
                                     persistence=storage_handle(tmp_path))
             actor = SimpleNamespace(subject='human', profile_id=str(tmp_path), capabilities={'worker:adopt'})
             identity = {k: v for k, v in scope.items() if k != 'epoch'}

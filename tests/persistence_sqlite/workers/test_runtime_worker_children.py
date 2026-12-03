@@ -139,7 +139,7 @@ async def test_child_reserve_verifies_the_parent_claim_and_refuses_while_drainin
     def admission_open():
         if draining:
             raise AuthorityRefusal('runtime_draining')
-    authority = SimpleNamespace(epoch=_begin_owned_runtime_epoch(holder, instance_id='owner'), profile_id='p', persistence=store,
+    authority = SimpleNamespace(epoch=_begin_owned_runtime_epoch(holder, instance_id='owner'), profile_id='p', persistence=store, worker_persist_flights={},
                                 _require_admission_open=admission_open, wake_after_worker=lambda session_id: None,
                                 authorize=lambda actor, ref, capability: None,
                                 sessions={}, logical_owner=lambda sid: sid)

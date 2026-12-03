@@ -953,7 +953,7 @@ class StoreHolder:
         # Privacy and the long-hold label share one session identity. Transcript transactions
         # pass the singular form, while batches pass session_ids.
         from hermes_state_incognito import private_write, write_admission
-        from hermes_state_transactions import settle_write_transaction
+        from hermes_state_transactions import settle_write_transaction, stamped_admission
         session_ids = (session_ids, session_id)
         while True:
             if private_write(session_ids):
@@ -974,6 +974,7 @@ class StoreHolder:
             fn_started = False
             try:
                 acquisition_started = time.monotonic()
+                stamps: dict[str, float] = {}
                 # Privacy admission is held through COMMIT, so entering incognito cannot race
                 # between the check and the disk write; rollback cannot unwrite WAL bytes.
                 # A retention pass spins on the in-process mutex in paced, deadline-checked yields
@@ -981,7 +982,7 @@ class StoreHolder:
                 # only its own patience for it; any other writer waits its write patience (``state_lock``).
                 mutex = state_lock(self._lock, db_path=self.db_path, deadline=deadline, db=self,
                                    site=write_site(fn), patience_s=patience_s)
-                with mutex, write_admission(session_ids) as admitted:
+                with mutex, stamped_admission(stamps, write_admission(session_ids), time) as admitted:
                     if not admitted:
                         return cast(T, skip_result)
                     if generation_clean:
@@ -996,13 +997,21 @@ class StoreHolder:
                     # A retention pass's write never queues behind a foreground writer and its SQL is
                     # interrupted at the unit's writer budget (no-op outside a pass).
                     with prune_sql(conn, write=True):
+                        begin_started = time.monotonic()
                         conn.execute("BEGIN IMMEDIATE")
                         fn_started = True
+                        begin_done = time.monotonic()
+                        # Name the slow acquire stage: local mutex, privacy admission, generation probe, or SQLite BEGIN.
+                        mutex_at, admitted_at = stamps["mutex"], stamps["admitted"]
+                        stages = (f"mutex_wait_s={mutex_at - acquisition_started:.3f} "
+                                  f"admission_s={admitted_at - mutex_at:.3f} "
+                                  f"prebegin_s={begin_started - admitted_at:.3f} "
+                                  f"begin_s={begin_done - begin_started:.3f}")
                         # Commits or rolls back; warns (callback, pid, bounded target, row count) when
                         # acquisition or the hold crosses _WRITE_LOCK_WARN_S.
                         result = settle_write_transaction(conn, fn, clock=time, logger=logger,
                             warn_s=self._WRITE_LOCK_WARN_S, acquire_s=time.monotonic() - acquisition_started,
-                            session_id=session_id, input_rows=input_rows)
+                            session_id=session_id, input_rows=input_rows, stages=stages)
                 # Success — periodic best-effort checkpoint + FTS merge. A retention pass pays the
                 # FTS cadence once at its end, while it still has time (finish_prune_maintenance).
                 self._write_count += 1

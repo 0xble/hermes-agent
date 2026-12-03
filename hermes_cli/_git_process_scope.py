@@ -30,6 +30,25 @@ def _neutral_config(item: str) -> bool:
     return bool(separator) and f"{key.lower()}={value}" in _OWNERSHIP_NEUTRAL_CONFIG
 
 
+def _isolated_env_config_is_neutral(env: dict[str, str]) -> bool:
+    """Whether GIT_CONFIG_COUNT carries only noninteractive_git_env's pairs.
+
+    Every Hermes-internal Git child exports that block (hardening values, plus the user's
+    safe.directory entries). Treating the bare count as unknown ownership let one unrelated
+    updater Git, anywhere on the host, veto a sweep for its whole retry budget. Any other
+    pair (core.worktree, include.path...) may move ownership and stays unknown.
+    """
+    from hermes_cli._subprocess_compat import _GIT_CONFIG_OVERRIDES
+
+    neutral = {f"{key.lower()}={value}" for key, value in _GIT_CONFIG_OVERRIDES.items()}
+    try:
+        count = int(env["GIT_CONFIG_COUNT"])
+        pairs = [(env[f"GIT_CONFIG_KEY_{i}"], env[f"GIT_CONFIG_VALUE_{i}"]) for i in range(count)]
+    except (KeyError, ValueError):
+        return False
+    return all(key.lower() == "safe.directory" or f"{key.lower()}={value}" in neutral for key, value in pairs)
+
+
 def _inherited_config_is_neutral(parameters: str) -> bool:
     # Git exports parent -c pairs to children as shell-quoted 'key=value' or 'key'='value'.
     try:
@@ -168,7 +187,9 @@ def _process_repository_dirs(proc: Path) -> set[Path]:
     # process writes packs into. Repository ownership still comes from cwd/GIT_DIR.
     redirected = ("GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR",
                   "GIT_CONFIG_COUNT")
-    if any(env.get(key) for key in redirected):
+    if any(env.get(key) for key in redirected if key != "GIT_CONFIG_COUNT"):
+        raise ValueError("explicit resource/config ownership")
+    if env.get("GIT_CONFIG_COUNT") and not _isolated_env_config_is_neutral(env):
         raise ValueError("explicit resource/config ownership")
     if env.get("GIT_CONFIG_PARAMETERS") and not _inherited_config_is_neutral(env["GIT_CONFIG_PARAMETERS"]):
         raise ValueError("explicit resource/config ownership")

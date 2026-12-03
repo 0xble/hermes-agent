@@ -10,7 +10,9 @@ org's private repos (#122689).
 
 A merged PR whose head is not green may still be accepted on the exact commit
 it landed as (two-step CI, where ``qualification`` runs only on the merge-queue
-batch commit): see :func:`_landed_proof`. Open PRs keep exact-head acceptance.
+batch commit): see :func:`_landed_proof`. When that commit is a nested merge inside a larger queue
+batch and carries no checks itself, the qualified batch tip is used instead (:func:`_batch_proof`).
+Open PRs keep exact-head acceptance.
 """
 from __future__ import annotations
 
@@ -188,10 +190,11 @@ def collect_acceptance(contract: str, published_pr: str | None,
         receipt["classification"] = _verdict(outcomes)
         if receipt["classification"] != "success" and pr["state"] == "MERGED" and current.get("merged") is True:
             # Two-step CI: the ordinary PR head is not qualified; the commit the queue landed is.
-            landed = _landed_proof(repo, current, sha, branch, required, profile_home)
+            landed = _landed_proof(repo, current, number, sha, branch, required, profile_home)
             receipt["landed"] = landed
             if landed["classification"] == "success":
-                receipt.update(classification="success", proof="landed-commit")
+                receipt.update(classification="success",
+                               proof="queue-batch" if landed.get("batch_pr") else "landed-commit")
             if receipt["classification"] != "unverifiable_app":
                 # An unattributable status keeps its own detail and recovery guidance.
                 receipt["detail"] = landed["detail"]
@@ -255,7 +258,7 @@ def _contains(repo: str, ancestor: str, descendant: str, profile_home: str | Non
     return compare.get("status") in {"ahead", "identical"} and compare.get("behind_by") == 0
 
 
-def _landed_proof(repo: str, pull: dict, head: str, branch: str, required: set,
+def _landed_proof(repo: str, pull: dict, number: int, head: str, branch: str, required: set,
                   profile_home: str | None) -> dict:
     """Required checks on the exact commit a merged PR landed as (merge or merge-queue batch commit).
 
@@ -278,11 +281,75 @@ def _landed_proof(repo: str, pull: dict, head: str, branch: str, required: set,
                 "detail": f"Landed commit {landed} is not on protected branch {branch}."}
     outcomes = _evaluate_commit(repo, landed, required, profile_home, proof)
     proof["classification"] = _verdict(outcomes)
+    if outcomes and set(outcomes) == {"missing"}:
+        # The queue landed this PR as a nested merge commit that carries no checks of its own
+        # (a later PR in the same batch moved main on to the tested tip): look for that batch.
+        batch = _batch_proof(repo, number, landed, branch, required, profile_home)
+        if batch is not None:
+            return {**proof, **batch, "sha": landed, "batch_sha": batch.get("sha")}  # checks are the batch tip's
     if proof["classification"] == "success":
         proof["detail"] = f"PR merged into {branch} as {landed}; required checks passed on that exact commit."
     else:
         proof["detail"] = f"PR merged into {branch} as {landed}, but its required checks are {proof['classification']} there."
     return proof
+
+
+_BATCH_BRANCH = "mergify/merge-queue/"
+_BATCH_NUMBER = re.compile(r"^\s*-\s+number:\s+([1-9][0-9]*)\s*$", re.MULTILINE)
+
+
+def _batch_proof(repo: str, number: int, landed: str, branch: str, required: set,
+                 profile_home: str | None) -> dict | None:
+    """Required checks on the one qualified merge-queue batch tip that contains ``landed``.
+
+    None when no queue batch is associated with the landed commit (caller keeps its own verdict).
+    Otherwise success only when exactly one merged draft PR opened by the queue bot from this
+    repository's ``mergify/merge-queue/`` branch holds the landed commit, its recorded tip is the
+    commit it merged as, that tip descends from ``landed`` and sits on the protected base, the
+    bot's own batch record lists this PR number, and every required context is pinned to an app
+    and green on exactly that tip with a run from the batch's own pull_request workflow run."""
+    pages = _api(f"repos/{repo}/commits/{landed}/pulls?per_page=100", paginate=True, profile_home=profile_home)
+    batches = [p for page in pages for p in page
+               if (p.get("user") or {}).get("login") == "mergify[bot]"
+               and str((p.get("head") or {}).get("ref", "")).startswith(_BATCH_BRANCH)]
+    if not batches:
+        return None
+    fail = {"classification": "stale", "checks": []}
+    if len(batches) != 1:
+        return {**fail, "detail": f"{len(batches)} queue batches claim landed commit {landed}; not attributable."}
+    batch = batches[0]
+    tip, ref = (batch.get("head") or {}).get("sha"), batch["head"]["ref"]
+    where = f"queue batch #{batch.get('number')}"
+    if not (isinstance(tip, str) and re.fullmatch(r"[0-9a-f]{40}", tip) and tip != landed
+            and (batch["head"].get("repo") or {}).get("full_name") == repo
+            and batch.get("merged_at") and (batch.get("base") or {}).get("ref") == branch
+            and batch.get("merge_commit_sha") == tip):
+        return {**fail, "detail": f"{where} is not a merged batch whose tip is the commit it landed as."}
+    if number not in {int(n) for n in _BATCH_NUMBER.findall(batch.get("body") or "")}:
+        return {**fail, "detail": f"{where} does not record PR #{number}."}
+    if not _contains(repo, landed, tip, profile_home) or not _contains(repo, tip, quote(branch, safe=""), profile_home):
+        return {**fail, "detail": f"{where} tip {tip} does not contain {landed} on protected branch {branch}."}
+    outcomes, checks = _evaluate_commit(repo, tip, required, profile_home)
+    result = {"sha": tip, "checks": checks, "batch_pr": batch.get("number"), "classification": _verdict(outcomes)}
+    if result["classification"] != "success":
+        return {**result, "detail": f"PR merged as {landed} inside {where} ({tip}), but its required checks are "
+                                    f"{result['classification']} there."}
+    for context, app_id in sorted(required, key=str):
+        if not any(c["name"] == context and c["classification"] == "success" and
+                   _batch_run(repo, c.get("url"), tip, ref, profile_home) for c in checks):
+            return {**result, "classification": "stale",
+                    "detail": f"{where} tip {tip} has no {context!r} run from the batch's own workflow run."}
+    return {**result, "detail": f"PR merged into {branch} as {landed}, inside {where} whose tip {tip} "
+                                "passed the required checks."}
+
+
+def _batch_run(repo: str, url: str | None, tip: str, ref: str, profile_home: str | None) -> bool:
+    match = re.fullmatch(rf"https://github\.com/{re.escape(repo)}/actions/runs/([0-9]+)/job/[0-9]+", url or "")
+    if not match:
+        return False
+    run = _api(f"repos/{repo}/actions/runs/{match[1]}", profile_home=profile_home)
+    return (run.get("head_sha") == tip and run.get("head_branch") == ref
+            and run.get("event") == "pull_request" and run.get("conclusion") == "success")
 
 
 def _record_unverifiable_status(receipt: dict, status: dict, sha: str, app_id: int) -> str:

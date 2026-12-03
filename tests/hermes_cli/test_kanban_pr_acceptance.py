@@ -359,7 +359,8 @@ QUEUE_APP = 15368
 def queue(tmp_path, monkeypatch):
     """GitHub as a Mergify-queued merge left it: the PR head's ordinary-event `qualification`
     is red, the 2-parent batch commit (parents BASE, HEAD) that landed on main is green."""
-    state = {"merged": True, "landed": LANDED, "app": QUEUE_APP, "requests": [],
+    state = {"merged": True, "landed": LANDED, "app": QUEUE_APP, "requests": [], "urls": {},
+             "commit_pulls": [], "run_meta": {},
              "runs": {HEAD: [("qualification", "failure", QUEUE_APP), ("pr-checks", "success", QUEUE_APP)],
                       LANDED: [("qualification", "success", QUEUE_APP), ("qualification", "success", QUEUE_APP)]},
              # GitHub compare: status of the second ref relative to the first.
@@ -375,13 +376,17 @@ def queue(tmp_path, monkeypatch):
                     "state": "MERGED" if state["merged"] else "OPEN",
                     "baseRef": {"branchProtectionRule": {"requiredStatusChecks": [
                         {"context": "qualification", "app": {"databaseId": state["app"]}}]}}}}}}
+            elif "/commits/" in path and path.endswith("/pulls"):
+                value = [state["commit_pulls"]]
+            elif "/actions/runs/" in path:
+                value = state["run_meta"].get(path.split("/")[-1], {})
             elif "/rules/branches/" in path or path.endswith("/statuses"):
                 value = [[]]
             elif path.endswith("/check-runs"):
                 sha = path.split("/")[-2]
                 runs = [{"id": 10 * i + 1, "name": name, "head_sha": state.get("run_sha", sha),
                          "app": {"id": app}, "status": "in_progress" if c is None else "completed",
-                         "conclusion": c, "html_url": f"https://github.com/acme/repo/runs/{i}"}
+                         "conclusion": c, "html_url": state["urls"].get(sha, f"https://github.com/acme/repo/runs/{i}")}
                         for i, (name, c, app) in enumerate(state["runs"].get(sha, []))]
                 value = [{"total_count": len(runs), "check_runs": runs}]
             elif "/compare/" in path:
@@ -479,3 +484,76 @@ def test_green_merged_head_needs_no_landed_lookup(queue):
     receipt = collect_acceptance("https://github.com/acme/repo/pull/7", None)
     assert receipt["ok"] and "proof" not in receipt and "landed" not in receipt
     assert not any("/compare/" in path or LANDED in path for path in queue["requests"])
+
+
+# --- Nested merge: the landed commit has no checks, a later queue batch tip does ---
+
+TIP, BATCH_REF, RUN = "5" * 40, "mergify/merge-queue/abc", "777"
+BATCH_BODY = "batch\n```yaml\npull_requests:\n  - number: 7\n    scopes: []\n  - number: 8\n    scopes: []\n```"
+
+
+@pytest.fixture
+def nested(queue):
+    """#1418 shape: PR 7 landed as LANDED (no checks); the draft batch PR's tip TIP contains it."""
+    queue["runs"] = {HEAD: [("pr-checks", "success", QUEUE_APP)], LANDED: [],
+                     TIP: [("qualification", "success", QUEUE_APP)]}
+    queue["urls"][TIP] = f"https://github.com/acme/repo/actions/runs/{RUN}/job/1"
+    queue["commit_pulls"] = [{"number": 9, "user": {"login": "mergify[bot]"}, "body": BATCH_BODY,
+                              "merged_at": "2026-12-01T00:00:00Z", "merge_commit_sha": TIP, "base": {"ref": "main"},
+                              "head": {"sha": TIP, "ref": BATCH_REF, "repo": {"full_name": "acme/repo"}}}]
+    queue["run_meta"][RUN] = {"head_sha": TIP, "head_branch": BATCH_REF, "event": "pull_request",
+                              "conclusion": "success"}
+    queue["compare"].update({(LANDED, TIP): ("ahead", 0), (TIP, "main"): ("identical", 0)})
+    return queue
+
+
+@pytest.mark.platforms("posix")
+def test_nested_merge_is_accepted_on_its_qualified_batch_tip(nested):
+    from hermes_cli.kanban_pr_acceptance import collect_acceptance
+
+    receipt = collect_acceptance("https://github.com/acme/repo/pull/7", None)
+    assert receipt["ok"], receipt
+    assert receipt["proof"] == "queue-batch"
+    assert receipt["landed"]["sha"] == LANDED and receipt["landed"]["batch_sha"] == TIP
+    assert {c["head_sha"] for c in receipt["landed"]["checks"]} == {TIP}
+
+
+def _drop(key, value=None):
+    def edit(state):
+        state["commit_pulls"][0].pop(key, None) if value is None else state["commit_pulls"][0].update({key: value})
+    return edit
+
+
+NESTED_FAIL_CLOSED = {
+    "batch tip qualification failed": lambda s: s["runs"].update({TIP: [("qualification", "failure", QUEUE_APP)]}),
+    "batch tip qualification pending": lambda s: s["runs"].update({TIP: [("qualification", None, QUEUE_APP)]}),
+    "batch tip check from another app": lambda s: s["runs"].update({TIP: [("qualification", "success", 999)]}),
+    "batch tip has no qualification": lambda s: s["runs"].update({TIP: []}),
+    "no queue batch holds the landed commit": lambda s: s.update(commit_pulls=[]),
+    "batch opened by someone else": lambda s: s["commit_pulls"][0].update(user={"login": "mallory"}),
+    "batch branch is not a queue branch": lambda s: s["commit_pulls"][0]["head"].update(ref="feature/x"),
+    "batch from a fork": lambda s: s["commit_pulls"][0]["head"].update(repo={"full_name": "fork/repo"}),
+    "batch never merged": _drop("merged_at"),
+    "batch merged as a different commit": _drop("merge_commit_sha", "6" * 40),
+    "batch targets another base": lambda s: s["commit_pulls"][0].update(base={"ref": "dev"}),
+    "batch does not record this PR": _drop("body", "pull_requests:\n  - number: 8\n"),
+    "batch tip is not a descendant of the landed commit": lambda s: s["compare"].pop((LANDED, TIP)),
+    "batch tip is not on the protected base": lambda s: s["compare"].pop((TIP, "main")),
+    "two batches claim the landed commit": lambda s: s["commit_pulls"].append(dict(s["commit_pulls"][0], number=10)),
+    "checks come from a non-batch workflow run": lambda s: s["run_meta"][RUN].update(event="push"),
+    "workflow run belongs to another sha": lambda s: s["run_meta"][RUN].update(head_sha="6" * 40),
+    "workflow run is on another branch": lambda s: s["run_meta"][RUN].update(head_branch="main"),
+    "workflow run did not succeed": lambda s: s["run_meta"][RUN].update(conclusion="failure"),
+    "check url is not an actions job of this repo": lambda s: s["urls"].update({TIP: "https://example.com/x"}),
+    "landed commit failed its own checks": lambda s: s["runs"].update({LANDED: [("qualification", "failure", QUEUE_APP)]}),
+}
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize("fault", list(NESTED_FAIL_CLOSED))
+def test_nested_merge_proof_fails_closed(nested, fault):
+    from hermes_cli.kanban_pr_acceptance import collect_acceptance
+
+    NESTED_FAIL_CLOSED[fault](nested)
+    receipt = collect_acceptance("https://github.com/acme/repo/pull/7", None)
+    assert not receipt["ok"] and receipt["classification"] != "success"

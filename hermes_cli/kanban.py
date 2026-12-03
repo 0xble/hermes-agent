@@ -9,8 +9,10 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import logging
 import os
 import shlex
+import sqlite3
 import sys
 import time
 from pathlib import Path
@@ -639,6 +641,28 @@ def _cmd_diagnostics(args: argparse.Namespace) -> int:
     diag_config = kd.config_from_runtime_config(load_config())
 
     with kbc.connect_closing() as conn:
+        # Latest admission reason per ready card, from the dispatcher's own gates.
+        from hermes_cli import kanban_db_admission as kba
+        try:
+            admission = kba.configured_ready_admission(conn)
+        except (sqlite3.Error, OSError, ValueError):
+            logging.getLogger(__name__).warning(
+                "admission reasons unavailable for diagnostics", exc_info=True)
+            admission = {}
+        ready_since = {}
+        if admission:
+            marks = ",".join("?" * len(admission))
+            for r in conn.execute(
+                f"SELECT t.id AS task_id, COALESCE(MAX(e.created_at), t.created_at) AS ts "
+                f"FROM tasks t LEFT JOIN task_events e ON e.task_id = t.id "
+                "AND e.kind IN ('created','promoted','reclaimed','unblocked') "
+                f"WHERE t.id IN ({marks}) GROUP BY t.id",
+                tuple(admission),
+            ):
+                ready_since[r["task_id"]] = int(r["ts"] or 0)
+        oldest_eligible = kba.oldest_eligible(admission, ready_since)
+        diag_config_for = lambda tid: ({**diag_config, "_admission": admission[tid]}
+                                       if tid in admission else diag_config)
         # Either one-task mode or fleet mode.
         if getattr(args, "task", None):
             task = kb.get_task(conn, args.task)
@@ -646,7 +670,7 @@ def _cmd_diagnostics(args: argparse.Namespace) -> int:
                 return _err(f"no such task: {args.task}")
             diags_by_task = {args.task: kd.compute_task_diagnostics(
                 task, kb.list_events(conn, args.task), kb.list_runs(conn, args.task),
-                graph=kb.task_graph_context(conn, args.task), config=diag_config)}
+                graph=kb.task_graph_context(conn, args.task), config=diag_config_for(args.task))}
         else:
             # Fleet mode: pull all non-archived tasks + their events/runs.
             rows = list(conn.execute("SELECT * FROM tasks WHERE status != 'archived'").fetchall())
@@ -659,15 +683,22 @@ def _cmd_diagnostics(args: argparse.Namespace) -> int:
                 for r in rows:
                     tid = r["id"]
                     dl = kd.compute_task_diagnostics(r, ev_by.get(tid, []), run_by.get(tid, []),
-                                                     graph=graph_by.get(tid), config=diag_config)
-                    if dl:
+                                                     graph=graph_by.get(tid), config=diag_config_for(tid))
+                    if dl or (r["status"] == "ready" and tid in admission):
                         diags_by_task[tid] = dl
 
         sev = getattr(args, "severity", None)
         if sev:
             floor = kd.SEVERITY_ORDER.index(sev)
-            diags_by_task = {tid: kept for tid, dl in diags_by_task.items()
-                             if (kept := [d for d in dl if kd.SEVERITY_ORDER.index(d.severity) >= floor])}
+            filtered: dict[str, list] = {}
+            for tid, dl in diags_by_task.items():
+                if tid in admission:
+                    filtered[tid] = dl
+                    continue
+                kept = [d for d in dl if kd.SEVERITY_ORDER.index(d.severity) >= floor]
+                if kept:
+                    filtered[tid] = kept
+            diags_by_task = filtered
 
         # Map task_id → title/status/assignee for the table output.
         meta: dict[str, dict] = {}
@@ -683,12 +714,19 @@ def _cmd_diagnostics(args: argparse.Namespace) -> int:
     if getattr(args, "json", False):
         # Per-task rows unchanged; the home-scope allowlist rides as a trailing row
         # (task_id null) so existing `payload[0]["diagnostics"]` consumers keep working.
-        _print_json([{"task_id": tid, **meta.get(tid, {}), "diagnostics": [d.to_dict() for d in dl]}
+        _print_json([{"task_id": tid, **meta.get(tid, {}),
+                      **({"admission": {**admission[tid], "oldest_eligible": tid == oldest_eligible}}
+                         if tid in admission else {}),
+                      "diagnostics": [d.to_dict() for d in dl]}
                      for tid, dl in diags_by_task.items()]
-                    + [{"task_id": None, "dispatch_profiles": allowlist, "diagnostics": []}])
+                    + [{"task_id": None, "dispatch_profiles": allowlist,
+                        **({"oldest_eligible": oldest_eligible} if oldest_eligible else {}),
+                        "diagnostics": []}])
         return 0
 
     print(f"kanban.dispatch_profiles: {allowlist}")
+    if oldest_eligible:
+        print(f"oldest eligible ready: {oldest_eligible}")
     if not diags_by_task:
         print("No active diagnostics on this board.")
         return 0
@@ -699,6 +737,8 @@ def _cmd_diagnostics(args: argparse.Namespace) -> int:
         m = meta.get(tid, {})
         print(f"  {tid}  {m.get('status') or '?':8s}  @{m.get('assignee') or '(unassigned)':18s}  "
               f"{m.get('title') or '(untitled)'}")
+        if tid in admission:
+            print(f"    admission: {admission[tid]['detail']}")
         _print_diagnostics(dl, "    ", with_kind=True)
         print()
     return 0

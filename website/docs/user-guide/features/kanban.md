@@ -66,7 +66,9 @@ acceptance, unreadable policy or GitHub API failures. A repository without requi
 checks needs a local-only contract. A merged PR whose head is not green is
 accepted only on the exact commit it landed as (merge or merge-queue batch commit):
 that commit must contain the reviewed head, be on the protected base, and pass every
-app-pinned required check itself. Open PRs keep exact-head acceptance. `gh` must be
+app-pinned required check itself. If that commit is a nested merge with no checks inside a
+Mergify queue batch, the batch's tip is used instead, under the same fail-closed checks plus
+proof that the bot's batch record lists the PR. Open PRs keep exact-head acceptance. `gh` must be
 authenticated with read access to the repository's checks and rules; no remote writes
 are performed by this gate.
 Acceptance reads run as the **assignee profile's** `gh` login — its `GH_TOKEN` /

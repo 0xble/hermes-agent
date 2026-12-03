@@ -335,6 +335,11 @@ class _Collector:
             conn, task_id=sub["task_id"], platform=sub["platform"], chat_id=sub["chat_id"],
             thread_id=sub.get("thread_id") or "", kinds=TERMINAL_KINDS,
         )
+        # A proven infrastructure loss is retried under its cooldown, not a worker crash. The
+        # cursor already moved past it, so dropping it here keeps it off the ticket's alert path
+        # while the run keeps its outcome and metadata for audit.
+        events = [ev for ev in events
+                  if not (ev.kind == "crashed" and (ev.payload or {}).get("infrastructure") is True)]
         if not events:
             return None
         task = self.kb.get_task(conn, sub["task_id"])

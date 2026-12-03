@@ -472,6 +472,16 @@ def _rule_repeated_crashes(task, events, runs, now, cfg) -> list[Diagnostic]:
     for r in _runs_newest_first(runs):
         outcome = _task_field(r, "outcome")
         if outcome == "crashed":
+            # A proven pre-admission loss is an infrastructure retry. Its run
+            # outcome remains ``crashed`` for auditability, but it must not be
+            # presented as a worker crash to operators.
+            metadata = _task_field(r, "metadata")
+            try:
+                metadata = json.loads(metadata) if isinstance(metadata, str) else metadata
+            except (TypeError, ValueError):
+                metadata = {}
+            if isinstance(metadata, dict) and metadata.get("infrastructure") is True:
+                continue
             consecutive += 1
             if last_err is None:
                 last_err = _task_field(r, "error")
@@ -706,6 +716,13 @@ def _rule_stranded_in_ready(task, events, runs, now, cfg) -> list[Diagnostic]:
 
     age_seconds = now - last_ready_ts
     if age_seconds < threshold_seconds:
+        return []
+
+    # With the dispatcher's current admission reason supplied, only a card the dispatcher
+    # would claim right now (so capacity is free) yet has not picked up is stranded.
+    # Held cards (caps, cooldown, guard, open parent) are not.
+    admission = cfg.get("_admission")
+    if isinstance(admission, dict) and admission.get("reason") != "eligible":
         return []
 
     age_str = f"{age_seconds / 3600:.1f}h" if age_seconds >= 3600 else f"{int(age_seconds / 60)}m"

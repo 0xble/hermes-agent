@@ -106,10 +106,53 @@ async def worker_request(connection, ref, params, *, operation):
     if operation == 'adopt':
         return asdict(await authority_persistence(authority).aio.worker_executions.adopt(
             epoch=authority.epoch, **scope, adoption_secret=claim))
-    result = await asyncio.to_thread(authority_persistence(authority).worker_executions.persist_operation,
-        epoch=params['epoch'], **scope, sequence=params['sequence'], operation=params['operation'],
-        payload=params['payload'])
-    if params['operation'] == 'execution.finish':
-        # Queued input parked behind this worker; nothing else would restart its FIFO.
-        authority.wake_after_worker(params['session_id'])
-    return result
+
+    async def persist():
+        result = await asyncio.to_thread(authority_persistence(authority).worker_executions.persist_operation,
+            epoch=params['epoch'], **scope, sequence=params['sequence'], operation=params['operation'],
+            payload=params['payload'])
+        if params['operation'] == 'execution.finish':
+            # Queued input parked behind this worker; nothing else would restart its FIFO.
+            authority.wake_after_worker(params['session_id'])
+        return result
+    return await _single_flight(authority, params, persist)
+
+
+async def _single_flight(authority, params, persist):
+    """Run one write per identical persist request; a duplicate joins the write in flight.
+
+    A worker that got no answer within its wait drops the link and resends the identical journal
+    entry, while the first write still runs (or waits for the writer lock) on the executor. The
+    resend awaits that same write instead of queueing another, so a slow state.db holds one
+    executor thread per entry, not one per resend, and every request gets the write's answer. The
+    write is shielded: a requester that disconnects does not cancel it for the others.
+
+    The key is the entry's identity: owner epoch, execution, generation, sequence and operation.
+    A request with that key but another payload (or session) never shares the write; the payload
+    is compared only when a write is already in flight, never serialized or hashed on this loop.
+    The owner's stored receipt still decides a resend that arrives after the write finished.
+    """
+    key = tuple(params[name] for name in ('epoch', 'execution_id', 'generation', 'sequence', 'operation'))
+    try:
+        hash(key)
+    except TypeError:  # a malformed request: the owner refuses it on its own write
+        return await persist()
+    flights = authority.worker_persist_flights
+    entry = (params['session_id'], params['payload'])
+    held = flights.get(key)
+    if held is not None and held[1] != entry:
+        return await persist()
+    if held is None:
+        flight = asyncio.ensure_future(persist())
+        flights[key] = (flight, entry)
+
+        def landed(done):
+            if flights.get(key, (None,))[0] is done:
+                del flights[key]
+            if not done.cancelled():
+                done.exception()  # mark it retrieved; every requester still receives it
+
+        flight.add_done_callback(landed)
+    else:
+        flight = held[0]
+    return await asyncio.shield(flight)
