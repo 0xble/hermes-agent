@@ -365,8 +365,7 @@ class TestSkillView:
 
         with (
             patch("tools.skills_tool.SKILLS_DIR", tmp_path),
-            patch("tools.skill_usage.bump_view") as bump_view,
-            patch("tools.skill_usage.bump_use") as bump_use,
+            patch("tools.skill_usage.record_view_async") as record,
         ):
             _make_skill(tmp_path, "my-skill")
             raw = _skill_view_with_bump(
@@ -376,8 +375,7 @@ class TestSkillView:
             )
 
         assert json.loads(raw)["success"] is True
-        bump_view.assert_called_once_with("my-skill")
-        bump_use.assert_called_once_with(
+        record.assert_called_once_with(
             "my-skill",
             task_id="task-view",
             session_id="session-view",

@@ -7,10 +7,14 @@ out of auto transitions, orthogonal to state."""
 
 from __future__ import annotations
 
+import atexit
+import contextvars
 import json
 import logging
 import os
+import queue
 import threading
+import time
 from contextlib import contextmanager, suppress
 from datetime import datetime, timezone, UTC
 from pathlib import Path
@@ -313,6 +317,7 @@ def list_unmanaged_skill_names() -> list[str]:
 def unmanaged_report() -> list[dict[str, Any]]:
     """Rows for :func:`list_unmanaged_skill_names`; ``has_provenance_key`` (False = pre-dates ``created_by``) explains
     WHY, it is not a signal to adopt on."""
+    flush_pending_bumps()
     usage = load_usage()
     return [_report_row(n, usage.get(n), has_provenance_key="created_by" in usage.get(n, {}), has_record=n in usage)
             for n in list_unmanaged_skill_names()]
@@ -401,6 +406,7 @@ def save_usage(data: dict[str, dict[str, Any]]) -> bool:
 
 def get_record(skill_name: str) -> dict[str, Any]:
     """The (backfilled) record for *skill_name*; fresh defaults if missing."""
+    flush_pending_bumps()
     return _backfilled(load_usage().get(skill_name))
 
 
@@ -726,10 +732,65 @@ def _find_external_skill_dir(skill_name: str) -> Optional[Path]:
                                                skill_name)) is not None), None)
 
 
+# --- Off-path recording for skill_view ---
+# Each bump is a cross-process flock + read-modify-write of .usage.json. skill_view must not wait on it (a held
+# lock stalled returns for minutes), so the view path enqueues and one daemon worker applies bumps in order.
+# Readers of the sidecar (reports, get_record) and process exit call flush_pending_bumps() so counts stay exact.
+_SLOW_BUMP_SECONDS = 2.0
+_pending: "queue.SimpleQueue[Any]" = queue.SimpleQueue()
+_worker_lock = threading.Lock()
+_worker: Optional[threading.Thread] = None
+
+
+def _bump_worker() -> None:
+    while True:
+        item = _pending.get()
+        if isinstance(item, threading.Event):
+            item.set()
+            continue
+        ctx, name, task_id, session_id = item
+        started = time.monotonic()
+        try:
+            ctx.run(_record_view_now, name, task_id, session_id)
+        except Exception:
+            logger.debug("skill_usage async bump failed for %s", name, exc_info=True)
+        if (elapsed := time.monotonic() - started) >= _SLOW_BUMP_SECONDS:
+            logger.warning("skill_usage bump for %s took %.1fs (usage lock contention)", name, elapsed)
+
+
+def _record_view_now(name: str, task_id: Optional[str], session_id: Optional[str]) -> None:
+    bump_view(name)
+    bump_use(name, task_id=task_id, session_id=session_id)
+
+
+def record_view_async(skill_name: str, *, task_id: Optional[str] = None, session_id: Optional[str] = None) -> None:
+    """Queue the view+use bumps for a skill_view and return at once. The caller's context is copied so the
+    incognito scope still gates the write."""
+    global _worker
+    with _worker_lock:
+        if _worker is None or not _worker.is_alive():
+            _worker = threading.Thread(target=_bump_worker, name="skill-usage-bumps", daemon=True)
+            _worker.start()
+    _pending.put((contextvars.copy_context(), skill_name, task_id, session_id))
+
+
+def flush_pending_bumps(timeout: float = 10.0) -> bool:
+    """Block until every bump queued before this call is applied; False on timeout. No-op from the worker."""
+    if _worker is None or not _worker.is_alive() or threading.current_thread() is _worker:
+        return True
+    done = threading.Event()
+    _pending.put(done)
+    return done.wait(timeout)
+
+
+atexit.register(flush_pending_bumps, 5.0)
+
+
 # --- Reporting — for the curator CLI / slash command ---
 def curated_report() -> list[dict[str, Any]]:
     """One backfilled row per curator-managed skill with ``provenance`` and ``_persisted`` (real record exists; fresh
     backfills get their inactivity clock seeded instead of counting as ancient)."""
+    flush_pending_bumps()
     data = load_usage()
     names = set(list_agent_created_skill_names())
     # Pinned-but-unmanaged skills stay visible or their pin silently vanishes from `curator status`; the local-dir
@@ -777,6 +838,7 @@ def provenance(skill_name: str) -> str:
 def usage_report() -> list[dict[str, Any]]:
     """Usage rows for EVERY skill on disk (built-ins and hub included) plus the enabled plugins' skills;
     ``curated_report()`` is the managed subset."""
+    flush_pending_bumps()
     data = load_usage()
     names = ({name for name, _md in _iter_skill_mds(base, local_only=False)}
              if (base := _skills_dir()).exists() else set())
