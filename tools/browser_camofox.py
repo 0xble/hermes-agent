@@ -11,6 +11,10 @@ scroll by ref, screenshots). Setup: ``npm start`` in a checkout or ``docker run 
 from __future__ import annotations
 
 import base64
+import contextlib
+import contextvars
+import functools
+import inspect
 import ipaddress
 import json
 import logging
@@ -29,7 +33,9 @@ from hermes_constants import get_hermes_home_override, hermes_home_key
 from tools.browser_camofox_state import (
     get_camofox_account_aliases,
     get_camofox_account_identity,
+    get_camofox_account_server,
     get_camofox_identity,
+    get_camofox_server_key_env,
 )
 from tools.registry import tool_error
 
@@ -138,15 +144,79 @@ def _get_command_timeout() -> int:
     return timeout
 
 
-def _auth_headers() -> dict[str, str]:
-    """Return Authorization header when CAMOFOX_API_KEY is set."""
-    key = (get_secret("CAMOFOX_API_KEY", "") or "").strip()
+def _auth_headers(server: Optional[str] = None) -> dict[str, str]:
+    """Bearer header for ``server`` (default: the active one). A dedicated server uses only its
+    own key and never the default ``CAMOFOX_API_KEY``, so a key cannot cross servers."""
+    url = get_camofox_url() if server is None else server
+    key_env = get_camofox_server_key_env(url)
+    if url != get_default_camofox_url() and key_env is None:
+        raise ValueError("Camofox server no longer has a dedicated key configuration")
+    if url == get_default_camofox_url() and key_env is not None:
+        raise ValueError("A dedicated Camofox server cannot share the default server URL")
+    key_env = key_env or "CAMOFOX_API_KEY"
+    key = (get_secret(key_env, "") or "").strip()
     return {"Authorization": f"Bearer {key}"} if key else {}
 
 
-def get_camofox_url() -> str:
-    """Return the configured Camofox server URL, or empty string."""
+# Server the current call is pinned to. Unset means the default ``CAMOFOX_URL``. A task bound to a
+# dedicated server (``browser.camofox.servers``) pins every request, tab key, lease and cleanup
+# to that URL for the whole call, so nothing can fall back to the default server.
+_active_server: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar("camofox_active_server", default=None)
+
+
+def get_default_camofox_url() -> str:
     return (get_secret("CAMOFOX_URL", "") or "").rstrip("/")
+
+
+def get_camofox_url() -> str:
+    """Return the Camofox server URL this call is pinned to, else the default URL (or "")."""
+    return _active_server.get() or get_default_camofox_url()
+
+
+def _pinned_server(task_id: Optional[str]) -> Optional[str]:
+    with _sessions_lock:
+        session = _sessions.get(task_id or "default")
+        return session.get("server") if session else None
+
+
+@contextlib.contextmanager
+def _on_server(server: Optional[str]):
+    """Pin the call to ``server`` (``None`` is the default server)."""
+    token = _active_server.set(server)
+    try:
+        yield
+    finally:
+        _active_server.reset(token)
+
+
+def task_server(task_id: Optional[str]):
+    """Pin the call to the server the task's session was bound to at selection."""
+    return _on_server(_pinned_server(task_id))
+
+
+def task_pinned(func: Callable) -> Callable:
+    """Run a public task-scoped entry point on the server its task is bound to. An explicit
+    ``account`` selects that account's dedicated server (or the default server); an existing
+    binding is never re-routed."""
+    sig = inspect.signature(func)
+
+    @functools.wraps(func)
+    def wrapper(*args: Any, **kwargs: Any):
+        bound = sig.bind_partial(*args, **kwargs).arguments
+        task_id, account = bound.get("task_id"), bound.get("account")
+        server = _pinned_server(task_id)
+        if account is not None:
+            try:
+                dedicated = get_camofox_account_server(_resolve_account(account))
+            except ValueError as exc:
+                return tool_error(str(exc), success=False)
+            server = dedicated["url"] if dedicated else None
+        token = _active_server.set(server)
+        try:
+            return func(*args, **kwargs)
+        finally:
+            _active_server.reset(token)
+    return wrapper
 
 
 def _config_cdp_url() -> str:
@@ -193,18 +263,27 @@ def _vnc_url_from_health(url: str, resp: Any) -> Optional[str]:
     return None
 
 
+def _vnc_cached_per_server(url: str) -> bool:
+    """A dedicated server, or any server under a profile override, caches its own VNC URL."""
+    return get_hermes_home_override() is not None or url != get_default_camofox_url()
+
+
 def check_camofox_available() -> bool:
-    """Verify the Camofox server is reachable (and cache its VNC URL once)."""
+    """Verify the Camofox server is reachable (and cache its VNC URL once per server).
+
+    A dedicated server's health probe never follows a redirect, so another host's
+    ``vncPort`` cannot be trusted for it."""
     global _vnc_url, _vnc_url_checked
     url = get_camofox_url()
     if not url:
         return False
+    dedicated = url != get_default_camofox_url()
     try:
-        resp = requests.get(f"{url}/health", timeout=5)
+        resp = requests.get(f"{url}/health", timeout=5, allow_redirects=not dedicated)
     except Exception:
         return False
     if resp.status_code == 200:
-        if get_hermes_home_override() is not None:
+        if _vnc_cached_per_server(url):
             if url not in _vnc_url_by_camofox_url:
                 _vnc_url_by_camofox_url[url] = _vnc_url_from_health(url, resp)
         elif not _vnc_url_checked:
@@ -215,8 +294,8 @@ def check_camofox_available() -> bool:
 
 def get_vnc_url() -> Optional[str]:
     """Return the VNC URL if the Camofox server exposes one, or None."""
-    if get_hermes_home_override() is not None:
-        url = get_camofox_url()
+    url = get_camofox_url()
+    if _vnc_cached_per_server(url):
         if url not in _vnc_url_by_camofox_url:
             check_camofox_available()
         return _vnc_url_by_camofox_url.get(url)
@@ -592,7 +671,7 @@ def _delete_owned_tabs(task_id: Optional[str]) -> None:
     for key, record, was_stale in candidates:
         _profile, owner, server, tab_id = key
         try:
-            _delete(f"/tabs/{tab_id}", params={"userId": record["user_id"]}, timeout=10)
+            _delete(f"/tabs/{tab_id}", params={"userId": record["user_id"]}, timeout=10, server=server)
         except Exception as exc:
             with _sessions_lock:
                 _owned_tabs.setdefault(key, record)
@@ -623,6 +702,18 @@ def _delete_owned_tabs(task_id: Optional[str]) -> None:
             leases.release(server, record["user_id"], tab_id)
 
 
+def _refuse_account_switch(session: dict[str, Any], account: Optional[str]) -> None:
+    """The account is fixed within a turn. A binding carried over from an earlier turn, or an
+    empty one from a read-only preflight, yields to the requested account."""
+    bound_account = session.get("account")
+    if (account is not None and bound_account != account and not session.get("carried")
+            and (session.get("tab_id") or bound_account is not None)):
+        raise ValueError(
+            f"Camofox account is already bound to {bound_account or 'the default identity'} "
+            f"for this task; cannot switch to {account!r}. Start a new task instead."
+        )
+
+
 def _get_session(task_id: Optional[str], account: Optional[str] = None) -> dict[str, Any]:
     """Get or create the task's session. Identity precedence: external override
     (CAMOFOX_USER_ID / config) → profile-scoped identity when managed persistence
@@ -636,9 +727,17 @@ def _get_session(task_id: Optional[str], account: Optional[str] = None) -> dict[
         bound_account = prior.get("account") if prior is not None else None
         bound_user_id = prior.get("user_id") if prior is not None else None
     try:
+        # Refuse a fixed binding's switch before any identity lookup, so the requested
+        # account's server is never contacted for a task bound elsewhere.
+        if prior is not None:
+            _refuse_account_switch(prior, account)
         # Registry HTTP must not serialize unrelated tasks or their cleanup. Resolve before
         # dropping even a carried binding so a registry failure leaves it intact.
         identity_account = account if account is not None else bound_account
+        if prior is not None and bound_account is not None and identity_account == bound_account:
+            configured = get_camofox_account_server(bound_account)
+            if (configured["url"] if configured else None) != prior.get("server"):
+                raise ValueError(f"Camofox account {bound_account!r} server changed; start a new task")
         identity = get_camofox_account_identity(identity_account, task_id) if identity_account is not None else None
         with _sessions_lock:
             if (_sessions.get(task_id) is not prior
@@ -650,15 +749,11 @@ def _get_session(task_id: Optional[str], account: Optional[str] = None) -> dict[
                 session = _sessions[task_id]
                 bound_account = session.get("account")
                 if account is not None and bound_account != account:
-                    # The account is fixed within a turn. A binding carried over from an earlier turn,
-                    # or an empty one from a read-only preflight, yields to the requested account.
-                    if not session.get("carried") and (session.get("tab_id") or bound_account is not None):
-                        raise ValueError(
-                            f"Camofox account is already bound to {bound_account or 'the default identity'} "
-                            f"for this task; cannot switch to {account!r}. Start a new task instead."
-                        )
+                    _refuse_account_switch(session, account)
                     if session.get("tab_id"):
-                        _drop_session_locked(task_id)  # quarantines the old tab if it holds protected data
+                        # Release the old tab on its own server, not the target server.
+                        with task_server(task_id):
+                            _drop_session_locked(task_id)
                     else:
                         _sessions.pop(task_id, None)
                 else:
@@ -688,7 +783,8 @@ def _get_session(task_id: Optional[str], account: Optional[str] = None) -> dict[
             # task's handoff) is rebound only by navigation, never silently replaced.
             session = {"user_id": identity["user_id"], "tab_id": None, "session_key": identity["session_key"],
                        "task_id": task_id or "default", "managed": managed, "adopt_existing_tab": adopt,
-                       "adopt_any": adopt_any, "hermes_identity": hermes_identity, "account": account, "fresh": True}
+                       "adopt_any": adopt_any, "hermes_identity": hermes_identity, "account": account, "fresh": True,
+                       "server": get_camofox_url() if get_camofox_account_server(account) else None}
             _sessions[task_id] = session
             return session
     finally:
@@ -766,6 +862,7 @@ def _drop_session(task_id: Optional[str]) -> Optional[dict[str, Any]]:
         return _drop_session_locked(task_id or "default")
 
 
+@task_pinned
 def camofox_soft_cleanup(task_id: Optional[str] = None) -> bool:
     """End-of-turn cleanup closes disposable owned tabs every turn.
 
@@ -819,7 +916,8 @@ def carry_task_binding(old_task_id: str, new_task_id: str, *, move: bool = False
                     _owned_tabs.pop(key)
                     _owned_tabs[(key[0], new_task_id, key[2], key[3])] = record
         if move:
-            _drop_session_locked(old_task_id)
+            with _on_server(old.get("server")):
+                _drop_session_locked(old_task_id)
 
 
 def _release_retained_tab_ownership(task_ids: set[str]) -> None:
@@ -857,6 +955,7 @@ def release_task_bindings(task_ids: Iterable[str], *, close_created_tabs: bool =
     """
     keys = {key or "default" for key in task_ids}
     with _sessions_lock:
+        pins = {key: session.get("server") for key, session in _sessions.items()}
         # Include unused compression continuations before closing their transferred ownership.
         while carried := {key for key, session in _sessions.items()
                           if key not in keys and session.get("carried")
@@ -868,11 +967,13 @@ def release_task_bindings(task_ids: Iterable[str], *, close_created_tabs: bool =
             else:
                 _task_release_epochs.pop(key, None)
         for key in keys:
-            _drop_session_locked(key)  # quarantine before destroying tabs
+            with _on_server(pins.get(key)):  # release leases under the session's own server
+                _drop_session_locked(key)  # quarantine before destroying tabs
     # The DELETE calls must not run while the process-wide session lock is held.
     if close_created_tabs:
         for key in keys:
-            _delete_owned_tabs(key)
+            with _on_server(pins.get(key)):
+                _delete_owned_tabs(key)
     # Surviving tabs (including failed DELETEs) no longer have an agent to retry cleanup.
     # Abandon ownership/leases without removing their protected-data quarantine.
     _release_retained_tab_ownership(keys)
@@ -880,10 +981,20 @@ def release_task_bindings(task_ids: Iterable[str], *, close_created_tabs: bool =
 
 # ---- HTTP helpers ----
 def _request(method: str, path: str, timeout: Optional[int] = None, *,
-             server: Optional[str] = None, **kwargs: Any) -> requests.Response:
+             server: Optional[str] = None, pinned_headers: Optional[dict[str, str]] = None,
+             **kwargs: Any) -> requests.Response:
     """Issue an authenticated request, optionally pinned to a captured server."""
-    resp = getattr(requests, method)(f"{get_camofox_url() if server is None else server}{path}", headers=_auth_headers(),
+    server = get_camofox_url() if server is None else server
+    if not server:
+        raise requests.ConnectionError("No Camofox server configured for this account")
+    dedicated = server != get_default_camofox_url()
+    if dedicated or pinned_headers is not None:
+        kwargs["allow_redirects"] = False
+    headers = _auth_headers(server) if pinned_headers is None else pinned_headers
+    resp = getattr(requests, method)(f"{server}{path}", headers=headers,
                                      timeout=_get_command_timeout() if timeout is None else timeout, **kwargs)
+    if dedicated and 300 <= resp.status_code < 400:
+        raise requests.HTTPError("Dedicated Camofox server redirected the request", response=resp)
     resp.raise_for_status()
     return resp
 
@@ -895,8 +1006,8 @@ def _post(path: str, body: dict, timeout: Optional[int] = None, *, allow_redirec
     return response.json()
 
 
-def _get(path: str, params: dict | None = None, timeout: Optional[int] = None) -> dict:
-    return _request("get", path, timeout, params=params).json()
+def _get(path: str, params: dict | None = None, timeout: Optional[int] = None, *, server: Optional[str] = None) -> dict:
+    return _request("get", path, timeout, params=params, server=server).json()
 
 
 def _get_raw(path: str, params: dict | None = None, timeout: Optional[int] = None) -> requests.Response:
@@ -904,8 +1015,9 @@ def _get_raw(path: str, params: dict | None = None, timeout: Optional[int] = Non
     return _request("get", path, timeout, params=params)
 
 
-def _delete(path: str, body: dict | None = None, timeout: Optional[int] = None, *, params: dict | None = None) -> dict:
-    return _request("delete", path, timeout, json=body, params=params).json()
+def _delete(path: str, body: dict | None = None, timeout: Optional[int] = None, *, params: dict | None = None,
+            server: Optional[str] = None) -> dict:
+    return _request("delete", path, timeout, json=body, params=params, server=server).json()
 
 
 # ---- Tool implementations ----
@@ -980,6 +1092,7 @@ def _navigate_tab(task_id: Optional[str], browser_url: str, account: Optional[st
     raise RuntimeError(_STALE_TAB_ERROR)  # unreachable
 
 
+@task_pinned
 def camofox_handoff(account: str, task_id: Optional[str] = None, release: bool = False) -> str:
     """Open/focus a shared identity, or release it back to headless-by-default."""
     from tools.browser_camofox_handoff import post_lifecycle
@@ -1093,6 +1206,7 @@ def _navigate_title(session: dict[str, Any], data: dict) -> str:
     return ""
 
 
+@task_pinned
 def camofox_navigate(url: str, task_id: Optional[str] = None, account: Optional[str] = None) -> str:
     """Navigate to a URL via Camofox."""
     try:
@@ -1183,6 +1297,7 @@ def _tab_action(task_id: Optional[str], guard_action: Optional[str], suffix: str
         result(_post(_tab_path(session, suffix), {"userId": session["user_id"], **body}))))
 
 
+@task_pinned
 def camofox_snapshot(full: bool = False, task_id: Optional[str] = None, user_task: Optional[str] = None) -> str:
     """Accessibility tree snapshot. ``user_task`` is deprecated and ignored —
     oversized snapshots always truncate-and-store (no LLM summarization)."""
@@ -1192,6 +1307,7 @@ def camofox_snapshot(full: bool = False, task_id: Optional[str] = None, user_tas
     return _with_tab(task_id, "read a page snapshot", body)
 
 
+@task_pinned
 def camofox_click(ref: str, task_id: Optional[str] = None) -> str:
     """Click an element by ref via Camofox."""
     clean_ref = ref.lstrip("@")  # our tool convention prefixes refs with @
@@ -1199,6 +1315,7 @@ def camofox_click(ref: str, task_id: Optional[str] = None) -> str:
                        lambda data: {"success": True, "clicked": clean_ref, "url": data.get("url", "")})
 
 
+@task_pinned
 def camofox_type(ref: str, text: str, task_id: Optional[str] = None) -> str:
     """Type text into an element by ref via Camofox."""
     from tools.browser_tool_typing import register_typed_card_value, typed_result
@@ -1227,6 +1344,7 @@ def camofox_type(ref: str, text: str, task_id: Optional[str] = None) -> str:
         return tool_error(typed_result(str(e), text, task, origin), success=False)
 
 
+@task_pinned
 def camofox_scroll(direction: str, task_id: Optional[str] = None) -> str:
     """Scroll the page via Camofox."""
     return _tab_action(task_id, None, "scroll", {"direction": direction},
@@ -1247,6 +1365,7 @@ _COUNT_TOP_FILE_INPUTS_JS = (
 )
 
 
+@task_pinned
 def camofox_upload(paths: list, ref: Optional[str] = None, selector: Optional[str] = None,
                    task_id: Optional[str] = None) -> str:
     """Attach Python-host files through the Camofox inline upload contract."""
@@ -1254,17 +1373,20 @@ def camofox_upload(paths: list, ref: Optional[str] = None, selector: Optional[st
     return upload(paths, ref, selector, task_id)
 
 
+@task_pinned
 def camofox_downloads(download_id: Optional[str] = None, task_id: Optional[str] = None) -> str:
     """List captured files, or save one on the Python host without exposing its bytes."""
     from tools.browser_camofox_files import downloads
     return downloads(download_id, task_id)
 
 
+@task_pinned
 def camofox_back(task_id: Optional[str] = None) -> str:
     """Navigate back via Camofox."""
     return _tab_action(task_id, None, "back", {}, lambda data: {"success": True, "url": data.get("url", "")})
 
 
+@task_pinned
 def camofox_press(key: str, task_id: Optional[str] = None) -> str:
     """Press a keyboard key via Camofox."""
     return _tab_action(task_id, "press", "press", {"key": key}, lambda data: {"success": True, "pressed": key})
@@ -1294,6 +1416,7 @@ def _ephemeral_session_delete_allowed(session: dict[str, Any]) -> bool:
     return isinstance(tabs, list) and not tabs
 
 
+@task_pinned
 def camofox_close_tab(task_id: Optional[str] = None, tab_id: Optional[str] = None) -> str:
     """Explicitly close one creator-owned tab, not an adopted tab or whole identity.
 
@@ -1345,14 +1468,17 @@ def camofox_close_tab(task_id: Optional[str] = None, tab_id: Optional[str] = Non
 
     error = None
     try:
+        # Resolve the credential once for the captured server. Configuration can
+        # change after DELETE, but reconciliation must use the same route and key.
+        headers = _auth_headers(server)
         try:
             # Never follow a redirect to another server for a destructive operation.
             _request("delete", f"/tabs/{quote(target, safe='')}", 10, server=server,
-                     params={"userId": user}, allow_redirects=False)
+                     params={"userId": user}, allow_redirects=False, pinned_headers=headers)
         except requests.RequestException as exc:  # the readback below decides the outcome
             logger.debug("Camofox explicit DELETE needs reconciliation: %s", exc)
         response = _request("get", "/tabs", 10, server=server,
-                            params={"userId": user}, allow_redirects=False)
+                            params={"userId": user}, allow_redirects=False, pinned_headers=headers)
         if response.status_code != 200:
             raise RuntimeError("Camofox closure readback did not return HTTP 200")
         data = response.json()
@@ -1389,6 +1515,7 @@ def camofox_close_tab(task_id: Optional[str] = None, tab_id: Optional[str] = Non
     return json.dumps({"success": True, "closed": True, "tab_id": target})
 
 
+@task_pinned
 def camofox_close(task_id: Optional[str] = None) -> str:
     """Close the browser session via Camofox."""
     try:
@@ -1401,6 +1528,7 @@ def camofox_close(task_id: Optional[str] = None) -> str:
         return json.dumps({"success": True, "closed": True, "warning": str(e)})
 
 
+@task_pinned
 def camofox_tabs(tab_id: Optional[str] = None, task_id: Optional[str] = None) -> str:
     """List or select only this task's tabs and opener-affine popups.
 
@@ -1480,6 +1608,7 @@ def camofox_tabs(tab_id: Optional[str] = None, task_id: Optional[str] = None) ->
         return tool_error(str(exc), success=False)
 
 
+@task_pinned
 def camofox_get_images(task_id: Optional[str] = None) -> str:
     """Get images on the current page via Camofox (parsed from the snapshot)."""
     def body(session):
@@ -1508,6 +1637,7 @@ def _save_screenshot(content: bytes) -> str:
     return screenshot_path
 
 
+@task_pinned
 def camofox_vision(question: str, annotate: bool = False, task_id: Optional[str] = None) -> str:
     """Take a screenshot and analyze it with vision AI via Camofox."""
     def body(session):
@@ -1560,6 +1690,7 @@ def camofox_vision(question: str, annotate: bool = False, task_id: Optional[str]
     return _with_tab(task_id, "capture a screenshot", body)
 
 
+@task_pinned
 def camofox_console(clear: bool = False, task_id: Optional[str] = None) -> str:
     """Do not represent unavailable console capture as an empty successful capture."""
     return json.dumps({
