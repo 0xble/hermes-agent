@@ -423,10 +423,7 @@ and dependency preparation and preserve the initialized fixture home's files.
   finish on the server, because the wait stops without cancelling the request. A timeout the
   client raises with its own message keeps that message and names no duration. Any other
   exception without a message falls back to its type name. Proof:
-  `TestToolHandlers::test_tool_timeout_reports_typed_reason`,
-  `TestToolHandlers::test_client_raised_timeout_keeps_its_message_without_claiming_our_limit` and
-  `TestToolHandlers::test_tool_failure_without_message_reports_exception_type` in
-  `tests/plugins/memory/test_hindsight_provider.py`. Upstream no longer bundles this plugin, so
+  `tests/plugins/memory/hindsight/test_tool_errors.py`. Upstream no longer bundles this plugin, so
   the patch has no upstream equivalent to wait for. Roll back by reverting its commit.
 - `HERMES-122` (`6878e95d58`, re-landed `65059fa22d`) defaults `_cron_skipped` in
   `__init__`. Its first landing was reverted hours later by `fc45821e1f`, a backup
