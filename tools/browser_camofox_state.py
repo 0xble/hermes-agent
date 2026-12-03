@@ -98,6 +98,16 @@ def _configured_servers() -> Dict[str, Dict[str, str]]:
         if name in servers or not valid or not remote or not re.fullmatch(r"CAMOFOX_API_KEY_[A-Z0-9_]+", key_env):
             url = ""
         servers[name] = {"url": url, "account": remote, "key_env": key_env}
+    # One bearer key must authenticate exactly one server. A key environment shared by aliases on
+    # different URLs (explicitly, or by derived-name collision such as foo-bar / foo_bar) would
+    # send that secret to both origins, so every alias using it fails closed.
+    key_urls: dict[str, set[str]] = {}
+    for entry in servers.values():
+        if entry["url"]:
+            key_urls.setdefault(entry["key_env"], set()).add(entry["url"])
+    for entry in servers.values():
+        if len(key_urls.get(entry["key_env"], ())) > 1:
+            entry["url"] = ""
     return servers
 
 

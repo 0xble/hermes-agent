@@ -440,6 +440,38 @@ def test_malformed_server_url_fails_closed(monkeypatch):
         state.get_camofox_account_server("lpg-home")
 
 
+_OTHER = "http://100.64.0.9:19577"
+
+
+@pytest.mark.parametrize("servers", [
+    {"lpg-home": {"url": _MAC, "api_key_env": "CAMOFOX_API_KEY_SHARED"},
+     "lpg-other": {"url": _OTHER, "api_key_env": "CAMOFOX_API_KEY_SHARED"}},
+    {"lpg-home": {"url": _MAC}, "lpg_home": {"url": _OTHER}},
+])
+def test_one_key_env_on_two_servers_fails_closed_for_both(monkeypatch, servers):
+    import tools.browser_camofox as camofox
+    import tools.browser_camofox_state as state
+
+    _servers_config(monkeypatch, servers)
+    monkeypatch.setattr(camofox, "get_secret", lambda name, default="": "shared-key")
+    for alias in servers:
+        with pytest.raises(ValueError, match="invalid server URL or key configuration"):
+            state.get_camofox_account_server(alias)
+    for url in (_MAC, _OTHER):
+        with pytest.raises(ValueError, match="no longer has a dedicated key"):
+            camofox._auth_headers(url)
+
+
+def test_aliases_on_one_server_may_share_its_key_env(monkeypatch):
+    import tools.browser_camofox_state as state
+
+    _servers_config(monkeypatch, {"lpg-home": {"url": _MAC, "api_key_env": "CAMOFOX_API_KEY_MAC"},
+                                  "lpg-mac2": {"url": _MAC + "/", "api_key_env": "CAMOFOX_API_KEY_MAC"}})
+    entry = state.get_camofox_account_server("lpg-mac2")
+    assert entry is not None and entry["url"] == _MAC
+    assert state.get_camofox_server_key_env(_MAC) == "CAMOFOX_API_KEY_MAC"
+
+
 def test_dedicated_server_uses_only_its_own_key(monkeypatch):
     import tools.browser_camofox as camofox
 
