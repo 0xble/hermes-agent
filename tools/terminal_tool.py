@@ -79,26 +79,10 @@ def _safe_parse_import_env(name: str, default: Any, converter, type_label: str):
 # Override via TERMINAL_MAX_FOREGROUND_TIMEOUT env var.
 FOREGROUND_MAX_TIMEOUT = _safe_parse_import_env("TERMINAL_MAX_FOREGROUND_TIMEOUT", 600, int, "integer")
 
-# Interactive foreground heavy-work budget: hand the live shell to the background registry.
-# The helper waits without expiry, so FIFO age and earlier shell side effects survive.
-_FOREGROUND_SEMAPHORE_WAIT_CAP = 120
-_FOREGROUND_SEMAPHORE_WAIT_FLOOR = 10
-
 # The backend starts its relative timer after shell setup, then polls (up to 0.2s)
 # and tears down the process tree / drains output before the cell RPC can reply.
 # Flooring alone can leave almost no slack; reserve a full second even then.
 _CRON_CELL_CLEANUP_MARGIN_S = 1.0
-def _foreground_semaphore_max_wait(effective_timeout: int) -> int:
-    """Bound foreground occupancy without cancelling semaphore admission."""
-    return min(_FOREGROUND_SEMAPHORE_WAIT_CAP, max(_FOREGROUND_SEMAPHORE_WAIT_FLOOR, effective_timeout // 3))
-
-
-def _semaphore_max_wait_for(*, background: bool, env_type: str, effective_timeout: int) -> Optional[int]:
-    """Foreground local heavy calls hand off at this budget without expiring their ticket."""
-    if background or env_type != "local" or bound_turn_origin() == "cron":
-        return None
-    return _foreground_semaphore_max_wait(effective_timeout)
-
 
 # Disk usage warning threshold (in GB)
 DISK_USAGE_WARNING_THRESHOLD_GB = _safe_parse_import_env("TERMINAL_DISK_WARNING_GB", 500.0, float, "number")
@@ -1099,7 +1083,6 @@ from tools.terminal_tool_guards import (
     _foreground_background_guidance, _safe_command_preview, _validate_workdir,
     gateway_lifecycle_block, locked_skill_block, self_repo_block, trailing_amp_background_command,
 )
-from tools.terminal_tool_semaphore import foreground_semaphore_command, wrap_semaphore_command
 from tools.terminal_tool_background import (
     _PTY_DISABLED_REASON, _command_requires_pipe_stdin,
     _resolve_notification_flag_conflict as _resolve_notification_flag_conflict,
@@ -1449,13 +1432,10 @@ def _run_foreground(
     command: str, env: Any, plan: _ExecPlan, *,
     task_id: Optional[str], session_id: Optional[str], session_key: str, cwd_key: str,
     workdir: Optional[str], approval_note: Optional[str], clear_interrupt: bool,
-    metered: bool = True, execution_command: Optional[str] = None,
-    yield_after_seconds: Optional[int] = None, yield_when: Optional[Callable[[], bool]] = None,
+    metered: bool = True,
 ) -> str:
     """Execute in the foreground with retry on transient errors, then finalize. ``metered``
-    is False for Hermes' own control-plane commands (``_host_local``). ``execution_command``
-    is what the shell runs (the semaphore rewrite); metrics, exit-code notes, verification
-    evidence and redaction keep describing the user's ``command``."""
+    is False for Hermes' own control-plane commands (``_host_local``)."""
     from hermes_cli.observability.shared_metrics_harness import record_terminal_outcome
     from tools.node_execution import current_execution
     max_retries = 0 if current_execution() else 3
@@ -1495,12 +1475,10 @@ def _run_foreground(
                         "Command not started: execute_code cell deadline expired", exit_code=124,
                     )
             result = env.execute(
-                execution_command or command, timeout=effective_timeout, cwd=command_cwd, bounded_capture=True,
+                command, timeout=effective_timeout, cwd=command_cwd, bounded_capture=True,
                 **_yield_kwargs(command, yield_to_background_handler, env_type=env_type,
                                 cwd=command_cwd, effective_task_id=eff,
                                 task_id=task_id, session_key=session_key),
-                **({"yield_after_seconds": yield_after_seconds, "yield_when": yield_when}
-                   if yield_after_seconds is not None else {}),
             )
             break
         except Exception as e:
@@ -1526,11 +1504,6 @@ def _run_foreground(
 
     if result.get("yielded_session_id"):
         return _yielded_result_json(result)
-    if (bound_turn_origin() == "cron" and result.get("hermes_timed_out")
-            and yield_when is not None and yield_when()):
-        result["output"] = result.get("output", "") + (
-            "\n[Heavy command not started: terminal timeout expired while waiting for semaphore admission]"
-        )
     from agent.incognito import is_incognito
     if metered and not is_incognito(session_id):
         record_terminal_outcome(command, env_type, result)
@@ -1739,20 +1712,9 @@ def terminal_tool(
                 # Promotion implies notify_on_complete; watch_patterns is a background-only flag the
                 # caller could not have meant for a foreground call, and the two are exclusive anyway.
                 background, notify_on_complete, watch_patterns = True, True, None
-            # Approval and pre-exec security checks above saw the user-supplied command; only the
-            # local execution is rewritten, putting semaphore in front of each recognized test or
-            # CI simple command. SEMAPHORE_HELD (a nested run) or HERMES_SEMAPHORE=off disables it.
-            # Keep helper admission unbounded. The local wait loop yields the original
-            # shell at the foreground budget only while admission is pending.
-            max_wait_seconds = _semaphore_max_wait_for(
-                background=background, env_type=env_type, effective_timeout=plan.effective_timeout,
-            )
             if background:
-                execution_command = wrap_semaphore_command(
-                    command, env_type=env_type, environment=getattr(env, "env", None),
-                )
                 result = spawn_background_process(
-                    command=execution_command, env=env, env_type=env_type, effective_task_id=effective_task_id,
+                    command=command, env=env, env_type=env_type, effective_task_id=effective_task_id,
                     task_id=task_id, session_key=session_key, cwd_key=cwd_key, workdir=workdir, cwd=cwd,
                     mounted_host=getattr(env, "host_cwd", None) or plan.host_cwd,
                     effective_pty=pty and not pty_disabled, notify_on_complete=notify_on_complete,
@@ -1767,17 +1729,12 @@ def terminal_tool(
                 if plan.promoted_from_foreground_timeout is not None:
                     result = _with_promoted_note(result, plan.promoted_from_foreground_timeout, cap=FOREGROUND_MAX_TIMEOUT)
                 return _metered(None if _host_local else plan, result)
-            with foreground_semaphore_command(
-                command, env_type=env_type, environment=getattr(env, "env", None),
-            ) as (execution_command, waiting_for_admission):
-                return _metered(None if _host_local else plan, _run_foreground(
-                    command, env, plan, execution_command=execution_command,
-                    yield_after_seconds=max_wait_seconds if execution_command != command else None,
-                    yield_when=waiting_for_admission,
-                    task_id=task_id, session_id=session_id, session_key=session_key, cwd_key=cwd_key,
-                    workdir=workdir, approval_note=verdict.note, clear_interrupt=verdict.approved_run,
-                    metered=not _host_local,
-                ))
+            return _metered(None if _host_local else plan, _run_foreground(
+                command, env, plan,
+                task_id=task_id, session_id=session_id, session_key=session_key, cwd_key=cwd_key,
+                workdir=workdir, approval_note=verdict.note, clear_interrupt=verdict.approved_run,
+                metered=not _host_local,
+            ))
     except _Rejected as r:
         return r.result_json
     except EnvironmentConnectionError as e:
@@ -1815,7 +1772,7 @@ TERMINAL_SCHEMA = {
             },
             "timeout": {
                 "type": "integer",
-                "description": f"Max seconds (default 180, interactive foreground max {FOREGROUND_MAX_TIMEOUT}). Finishing early returns at once, so set it generously. Interactive calls above {FOREGROUND_MAX_TIMEOUT}s run as tracked background processes with notify_on_complete=true (the result says so; do not re-run them). Cron foreground calls wait inline for semaphore admission and completion until their timeout, bounded by the enclosing code cell deadline when present; they are not automatically backgrounded.",
+                "description": f"Max seconds (default 180, interactive foreground max {FOREGROUND_MAX_TIMEOUT}). Finishing early returns at once, so set it generously. Interactive calls above {FOREGROUND_MAX_TIMEOUT}s run as tracked background processes with notify_on_complete=true (the result says so; do not re-run them). Cron foreground calls wait inline for completion until their timeout, bounded by the enclosing code cell deadline when present; they are not automatically backgrounded.",
                 "minimum": 1
             },
             "workdir": {
