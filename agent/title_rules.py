@@ -7,14 +7,13 @@ rename a topic with a bad name is refused before it is written. A name the user 
 word bypasses both with ``verbatim=true`` on the tool, or ``(verbatim)`` right after the name in a brief.
 
 Word knowledge lives in ``title_rules_data/``. From WordNet 3.1, ``verbs.txt`` decides whether the first
-word is a verb, and ``common_words.txt.gz`` holds words WordNet only writes in lowercase, so a
+word is a verb, and ``common_words.txt`` holds words WordNet only writes in lowercase, so a
 capitalized one of those mid-name reads as title case rather than a proper noun (Everguide, Io).
 ``proper_nouns.txt`` registers names that are also common words (Stripe, Mac Studio).
 """
 
 from __future__ import annotations
 
-import gzip
 import re
 from functools import lru_cache
 from pathlib import Path
@@ -50,8 +49,8 @@ def _verbs() -> frozenset[str]:
 
 @lru_cache(maxsize=1)
 def _common_words() -> frozenset[str]:
-    with gzip.open(_DATA / "common_words.txt.gz", "rt", encoding="utf-8") as fh:
-        return frozenset(w.strip() for w in fh if w.strip() and not w.startswith("#"))
+    lines = (_DATA / "common_words.txt").read_text(encoding="utf-8").splitlines()
+    return frozenset(w for w in lines if w and not w.startswith("#"))
 
 
 @lru_cache(maxsize=1)
