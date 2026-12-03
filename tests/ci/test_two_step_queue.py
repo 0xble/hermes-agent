@@ -33,6 +33,9 @@ def test_only_batch_and_bootstrap_heads_run_every_test_lane():
     for name in ("linux", "repository-guards", "prompt-surface"):
         assert "if" not in jobs[name]
     assert set(jobs["pr-checks"]["needs"]) == {"route", "repository-guards", "linux", "prompt-surface"}
+    # A batch qualifies only after every lane, every Python and e2e shard included, has finished.
+    assert set(jobs["qualification"]["needs"]) == {"route", "linux", "python-shard", "prompt-surface", "repository-guards"}
+    assert jobs["qualification"]["if"] == "always()"
 
 
 def test_route_trusts_only_the_queue_bot_draft_and_a_base_without_a_queue():
