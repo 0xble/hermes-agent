@@ -908,8 +908,9 @@ async def settle_gateway_runtime(runner, budget=None, reason=None):
     handle = getattr(runner, 'session_api', None)
     if handle is not None:
         # The listener owns no durable settlement. Give it only the unused authority deadline, then
-        # cancel it so adapter teardown retains the reserved tail.
-        remaining = max(0.0, deadline - asyncio.get_running_loop().time())
+        # cancel it so adapter teardown retains the reserved tail. A 1s floor lets uvicorn close its
+        # sockets even when settlement consumed the whole budget.
+        remaining = max(1.0, deadline - asyncio.get_running_loop().time())
         await stop_gateway_api(handle, remaining)
     logger.info('Shutdown phase: authority settlement done after %.2fs (budget=%s, tasks=%d)',
                 asyncio.get_running_loop().time() - started,
