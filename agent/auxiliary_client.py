@@ -3810,6 +3810,25 @@ def _prepare_same_provider_retry(
     return retry_client, retry_kwargs
 
 
+class _RouteQuarantined(Exception):
+    """Raised in place of a request to a primary route another caller already marked unhealthy.
+    Carries a 503 ``auth_unavailable`` shape so fallback labelling matches the failure that set the mark."""
+    status_code = 503
+
+    def __init__(self, provider: str, model: Optional[str]) -> None:
+        super().__init__(f"auth_unavailable: {provider} {model or ''} is marked unhealthy; skipped without a request")
+
+
+def _primary_route_quarantined(req: "_PreparedAuxRequest", task: Optional[str],
+                               main_runtime: Optional[dict[str, Any]]) -> Optional[_RouteQuarantined]:
+    """A route mark written by any task or process applies to every task using that provider and model."""
+    provider = _health_provider_for_route(req.resolved_provider, req.client, main_runtime=main_runtime)
+    if not provider or not _candidate_is_unhealthy(
+            provider, task=task, base_url=req.base_info or req.resolved_base_url, model=req.final_model):
+        return None
+    return _RouteQuarantined(provider, req.final_model)
+
+
 class _ClassifiedAttempt(Exception):
     """A failed request, raised where it was classified on the client/model it was sent to (a rebuilt same-provider
     retry, a judged stream negotiation, a credit-limited 402): recovery reads ``failure`` instead of classifying
@@ -8023,7 +8042,9 @@ def _ladder_provider_fallback(failure: aux_errors.Failure, route: _LadderRoute, 
     sender = _failure_sender(route, failure)
     health_provider = _health_provider_for_route(resolved_provider, sender, main_runtime=route.main_runtime)
     named_custom_route = health_provider.startswith("custom:")
-    if reason in {"payment error", "auth error", "rate limit"} or (reason == "auth unavailable" and named_custom_route):
+    # A skipped route keeps its existing mark: re-marking would extend it forever and never let a probe through.
+    if not isinstance(first_err, _RouteQuarantined) and (
+            reason in {"payment error", "auth error", "rate limit"} or (reason == "auth unavailable" and named_custom_route)):
         sender_url = "" if sender is route.client else str(getattr(sender, "base_url", "") or "")
         _mark_provider_unhealthy(
             health_provider,
@@ -8111,6 +8132,12 @@ def _aux_recovery_ladder(
         client, task, tag, async_mode, base_info, resolved_provider, resolved_model,
         resolved_base_url, resolved_api_key, resolved_api_mode, final_model, main_runtime, route_info,
         kwargs.get("timeout"))
+    if isinstance(getattr(first_err, "error", first_err), _RouteQuarantined):
+        # The route is already known bad: no parameter, credential or refresh rung can help, go to the fallbacks.
+        resp = yield from _ladder_provider_fallback(_failure(route, first_err), route)
+        if resp is not None:
+            return resp
+        raise getattr(first_err, "error", first_err)
     resp, first_err, kwargs, repairs = yield from _ladder_parameter_rungs(
         _failure(route, first_err), route, kwargs, max_tokens)
     if first_err is None:
@@ -8364,6 +8391,24 @@ def _call_llm_impl(
         _clear_provider_health(request_provider, req.base_info, req.final_model)
         return response
 
+    def _perform(step: _LadderStep) -> Any:
+        kind, args, kw = _ladder_step_call(step, req, retry_kwargs, candidate_kwargs)
+        if kind == "call":
+            response = _validate_llm_response(_relay_sync_completion(*args, **kw), task)
+            _clear_provider_health(req.request_provider, req.base_info, req.final_model)
+            return response
+        if kind == "retry":
+            response = _retry_same_provider_sync(**kw)
+            _clear_provider_health(req.request_provider, req.base_info, req.final_model)
+            return response
+        return _call_fallback_candidate_sync(*args, **kw)
+
+    quarantined = _primary_route_quarantined(req, task, retry_kwargs["main_runtime"])
+    if quarantined is not None:
+        return _drive_ladder(_start_recovery_ladder(
+            _primary_failure(req, quarantined), req, retry_kwargs, task=task, async_mode=False,
+            route_info=route_info), _perform)
+
     resp, exc = _outcome(_primary, provider=request_provider, base_url=req.base_info)
     if exc is None:
         return resp
@@ -8385,17 +8430,6 @@ def _call_llm_impl(
             if not aux_errors.same_provider_retry(failure.verdict):
                 break
 
-    def _perform(step: _LadderStep) -> Any:
-        kind, args, kw = _ladder_step_call(step, req, retry_kwargs, candidate_kwargs)
-        if kind == "call":
-            response = _validate_llm_response(_relay_sync_completion(*args, **kw), task)
-            _clear_provider_health(req.request_provider, req.base_info, req.final_model)
-            return response
-        if kind == "retry":
-            response = _retry_same_provider_sync(**kw)
-            _clear_provider_health(req.request_provider, req.base_info, req.final_model)
-            return response
-        return _call_fallback_candidate_sync(*args, **kw)
     return _drive_ladder(
         _start_recovery_ladder(failure, req, retry_kwargs, task=task, async_mode=False, route_info=route_info),
         _perform)
@@ -8455,6 +8489,29 @@ async def _async_call_llm_impl(
             client, kwargs, provider=request_provider, api_mode=req.resolved_api_mode, create=_acreate), task, **validate_kw)
         _clear_provider_health(request_provider, req.base_info, req.final_model)
         return response
+    async def _perform(step: _LadderStep) -> Any:
+        kind, args, kw = _ladder_step_call(step, req, retry_kwargs, candidate_kwargs)
+        if kind == "call":
+            import asyncio
+            response = await asyncio.to_thread(_validate_llm_response, await _relay_async_completion(*args, **kw), task)
+            _clear_provider_health(req.request_provider, req.base_info, req.final_model)
+            return response
+        if kind == "retry":
+            response = await _retry_same_provider_async(**kw)
+            _clear_provider_health(req.request_provider, req.base_info, req.final_model)
+            return response
+        fb_client, fb_model, fb_label = args
+        # The converted client drops the sync client's route tags: classify on the sync client's backend.
+        classify_as = _candidate_classification_provider(fb_client, fb_model, fb_label, task)
+        fb_client, _ = _to_async_client(fb_client, fb_model or "", is_vision=(task == "vision"))
+        return await _call_fallback_candidate_async(fb_client, fb_model, fb_label, classify_as=classify_as, **kw)
+
+    quarantined = _primary_route_quarantined(req, task, retry_kwargs["main_runtime"])
+    if quarantined is not None:
+        return await _drive_ladder_async(_start_recovery_ladder(
+            _primary_failure(req, quarantined), req, retry_kwargs, task=task, async_mode=True,
+            route_info=route_info), _perform)
+
     # Retry ONCE on the same provider for a transient blip before fallback (see call_llm()). (PR #16587)
     resp, exc = await _aoutcome(_primary(provider=request_provider, base_url=req.base_info))
     if exc is None:
@@ -8475,22 +8532,6 @@ async def _async_call_llm_impl(
             if not aux_errors.same_provider_retry(failure.verdict):
                 break
 
-    async def _perform(step: _LadderStep) -> Any:
-        kind, args, kw = _ladder_step_call(step, req, retry_kwargs, candidate_kwargs)
-        if kind == "call":
-            import asyncio
-            response = await asyncio.to_thread(_validate_llm_response, await _relay_async_completion(*args, **kw), task)
-            _clear_provider_health(req.request_provider, req.base_info, req.final_model)
-            return response
-        if kind == "retry":
-            response = await _retry_same_provider_async(**kw)
-            _clear_provider_health(req.request_provider, req.base_info, req.final_model)
-            return response
-        fb_client, fb_model, fb_label = args
-        # The converted client drops the sync client's route tags: classify on the sync client's backend.
-        classify_as = _candidate_classification_provider(fb_client, fb_model, fb_label, task)
-        fb_client, _ = _to_async_client(fb_client, fb_model or "", is_vision=(task == "vision"))
-        return await _call_fallback_candidate_async(fb_client, fb_model, fb_label, classify_as=classify_as, **kw)
     return await _drive_ladder_async(
         _start_recovery_ladder(failure, req, retry_kwargs, task=task, async_mode=True, route_info=route_info),
         _perform)

@@ -167,3 +167,38 @@ def test_custom_payment_failure_skips_same_label_other_models_but_not_sibling_la
 
     assert skip("custom:openai-proxy", "another-model", BASE_URL)
     assert not skip("custom:claude-proxy", "claude-opus-5-5", BASE_URL)
+
+
+class TestMarkedUnhealthyPrimaryIsSkippedByEveryTask:
+    """A 503 auth_unavailable mark written by one task must stop vision (async) from re-trying that route."""
+
+    def test_vision_async_skips_marked_primary_without_a_request(self):
+        import asyncio
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        from agent import auxiliary_client as aux
+
+        primary = MagicMock()
+        primary.base_url = "http://127.0.0.1:8317/v1"
+        primary.chat.completions.create = AsyncMock(side_effect=AssertionError("marked route must not be called"))
+        fallback = MagicMock()
+        fallback.chat.completions.create = AsyncMock(return_value=MagicMock(
+            choices=[MagicMock(message=MagicMock(content="fallback saw it"), finish_reason="stop")], usage=None))
+        aux._mark_provider_unhealthy(
+            "custom:openai-proxy", ttl=600, base_url="http://127.0.0.1:8317/v1", model="gpt-6.2-sol",
+            reason="auth unavailable")
+        try:
+            with patch("agent.auxiliary_client.resolve_vision_provider_client",
+                       return_value=("custom:openai-proxy", primary, "gpt-6.2-sol")), \
+                 patch("agent.auxiliary_client._resolve_task_provider_model",
+                       return_value=("custom:openai-proxy", "gpt-6.2-sol", "http://127.0.0.1:8317/v1", None, None)), \
+                 patch("agent.auxiliary_client._try_configured_fallback_chain",
+                       return_value=(fallback, "muse", "fallback_chain[1](custom:openai-proxy)")), \
+                 patch("agent.auxiliary_client._to_async_client", return_value=(fallback, "muse")), \
+                 patch("agent.auxiliary_client._transient_retry_count", return_value=2):
+                result = asyncio.run(aux.async_call_llm(
+                    task="vision", messages=[{"role": "user", "content": "describe"}]))
+        finally:
+            aux._reset_aux_unhealthy_cache()
+        assert result.choices[0].message.content == "fallback saw it"
+        primary.chat.completions.create.assert_not_called()
