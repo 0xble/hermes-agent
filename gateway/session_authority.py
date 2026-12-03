@@ -613,7 +613,7 @@ class SessionAuthority:
                 try:
                     return await attempt()
                 except WriterMutexTimeout:
-                    if not retry_busy:
+                    if not retry_busy():
                         raise
                     if delay == _CLAIM_RETRY_MIN_S:
                         logger.warning('Native message admission delayed by the state.db writer mutex; retrying')
@@ -655,7 +655,7 @@ class SessionAuthority:
         )
         source = restore_native_source(payload)  # no re-hash of the just-captured media on the loop
         from gateway.session_runtime_workers import tracked_write
-        retry = partial(self._retry_native_write, retry_busy=not internal_input(event), fence=fence)
+        retry = partial(self._retry_native_write, retry_busy=lambda: not internal_input(event), fence=fence)
         ref = self._publish_route(source, *await tracked_write(self, partial(self._reserve_route, source),
                                                              retry=retry))
         identity = json.dumps([source.profile, source.platform.value, source.chat_id,
