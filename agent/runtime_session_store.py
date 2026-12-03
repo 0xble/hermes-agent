@@ -34,12 +34,11 @@ def worker_answer_timeout_s():
     return SessionDB._TRANSCRIPT_WRITE_PATIENCE_S + _ANSWER_MARGIN_S
 
 
-# A slow canonical write (WAL checkpoint, writer-lock queue) can outlast one 20 s answer wait while
+# A slow canonical write (WAL checkpoint, writer-lock queue) can outlast one answer wait while
 # the owner is healthy. The store resends the SAME journal entry to the same owner with this backoff
 # (the last delay repeats); no resend starts past the budget. The owner's (execution, sequence,
 # digest) receipt resolves a resend to the original commit.
 PERSIST_ANSWER_RETRY_SECONDS = 120.0
-
 PERSIST_ANSWER_RETRY_DELAYS = (1.0, 2.0, 4.0, 8.0, 15.0)
 # Owner answers that mean its write failed for now (the writer lock's patience ran out), not that
 # the entry is wrong: a resend that joined that write and got this answer resends again.

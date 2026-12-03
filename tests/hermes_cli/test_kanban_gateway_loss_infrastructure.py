@@ -44,11 +44,12 @@ def test_a_burst_of_plain_unknown_outcomes_still_trips_sticky(board):
     assert all(_gave_up(board, f"t_unk{n}") for n in range(3))
 
 
-def test_gateway_losses_past_the_retry_cap_are_charged(board):
+@pytest.mark.parametrize('text', [GATEWAY_LOSS, STORAGE_REFUSED], ids=['gateway-unavailable', 'storage-refused'])
+def test_gateway_losses_past_the_retry_cap_are_charged(board, text):
     for attempt in range(kbd.STORAGE_TRANSIENT_RETRY_LIMIT):
-        _crash_with_output(board, "t_gwcap", GATEWAY_LOSS)
+        _crash_with_output(board, "t_gwcap", text)
         board.tick()
         assert board.state("t_gwcap")["consecutive_failures"] == 0, attempt
-    _crash_with_output(board, "t_gwcap", GATEWAY_LOSS)
+    _crash_with_output(board, "t_gwcap", text)
     board.tick()
     assert board.state("t_gwcap")["consecutive_failures"] == 1
