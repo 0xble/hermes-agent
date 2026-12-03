@@ -45,8 +45,8 @@ DEFAULT_CONFIG = {
         "wal_autocheckpoint": None,
         "journal_size_limit": None,
     },
-    # Server-process fd soft limit (clamped to the hard limit) + glibc arena cap; 0/false/null = off.
-    "runtime": {"nofile_soft_limit": 4096, "malloc_arena_max": 4},
+    # Server-process fd soft limit (clamped to the hard limit) + glibc arena cap; GIL switch interval in microseconds (CPython default 5000); 0/false/null = off.
+    "runtime": {"nofile_soft_limit": 4096, "malloc_arena_max": 4, "gil_switch_interval_us": 500},
     # Global active chat session cap across CLI, TUI/dashboard, and messaging. None/0 = unbounded.
     "max_concurrent_sessions": None,
     # Soft LRU cap on in-memory TUI/desktop/dashboard sessions. Above it the gateway evicts the

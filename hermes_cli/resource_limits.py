@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import logging
 import os
+import sys
 from collections.abc import Mapping
 from typing import Any
 
@@ -19,6 +20,7 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_NOFILE_SOFT_LIMIT = int(DEFAULT_CONFIG["runtime"]["nofile_soft_limit"])
 DEFAULT_MALLOC_ARENA_MAX = int(DEFAULT_CONFIG["runtime"]["malloc_arena_max"])
+DEFAULT_GIL_SWITCH_INTERVAL_US = int(DEFAULT_CONFIG["runtime"]["gil_switch_interval_us"])
 _M_ARENA_MAX = -8  # glibc <malloc.h> mallopt parameter
 _MISSING = object()
 
@@ -56,6 +58,28 @@ def configured_nofile_soft_limit(config: Mapping[str, Any] | None = None) -> int
     """``runtime.nofile_soft_limit`` (see :func:`_runtime_int`). Shared by the in-process floor and
     service-definition generators (launchd plist) so both use one knob."""
     return _runtime_int(config, "nofile_soft_limit", DEFAULT_NOFILE_SOFT_LIMIT)
+
+
+def apply_gil_switch_interval(config: Mapping[str, Any] | None = None) -> bool:
+    """Shorten the interpreter's GIL switch interval (``runtime.gil_switch_interval_us``).
+
+    state.db writers hold the in-process writer mutex while waiting for the GIL behind CPU-bound
+    threads. At the 5 ms default, each GIL handoff costs a full interval, so a ~0.01 s callback
+    held the mutex for ~0.15 s and ~25 queued writers waited ~4 s. A 0.5 ms interval cut the held
+    time about 9x in a reproduction. Never raises the interval; ``True`` iff changed.
+    """
+    target_us = _runtime_int(config, "gil_switch_interval_us", DEFAULT_GIL_SWITCH_INTERVAL_US)
+    if target_us is None:
+        return False
+    try:
+        target = target_us / 1_000_000
+        if target >= sys.getswitchinterval():
+            return False
+        sys.setswitchinterval(target)
+        return True
+    except Exception:
+        logger.debug("Could not set GIL switch interval", exc_info=True)
+        return False
 
 
 def apply_nofile_soft_limit(config: Mapping[str, Any] | None = None) -> bool:
@@ -183,5 +207,12 @@ def server_process_argv(argv: list[str]) -> bool:
 
 
 __all__ = [
-    "DEFAULT_MALLOC_ARENA_MAX", "DEFAULT_NOFILE_SOFT_LIMIT", "apply_malloc_arena_max",
-    "apply_nofile_soft_limit", "configured_nofile_soft_limit", "glibc_malloc", "server_process_argv"]
+    "DEFAULT_MALLOC_ARENA_MAX",
+    "DEFAULT_NOFILE_SOFT_LIMIT",
+    "apply_gil_switch_interval",
+    "apply_malloc_arena_max",
+    "apply_nofile_soft_limit",
+    "configured_nofile_soft_limit",
+    "glibc_malloc",
+    "server_process_argv",
+]
