@@ -13,24 +13,17 @@ import json
 import shutil
 import subprocess
 import tempfile
-import time
 
 
 class InstallCache:
     def __init__(self, root: Path, download_env: Mapping[str, str] | None = None):
         self.root = root
-        self.deadline = time.monotonic() + 840
         # The runner explicitly supplies isolated content caches. Do not discover a cache by
         # probing the user's HOME, and never inherit a venv, selection record or user config.
         source = download_env or {}
         self.downloads = {key: Path(source[key]) for key in
                           ("UV_CACHE_DIR", "UV_PYTHON_INSTALL_DIR", "npm_config_cache")
                           if source.get(key) and Path(source[key]).is_absolute()}
-
-    def remaining(self, timeout: float) -> float:
-        remaining = self.deadline - time.monotonic()
-        assert remaining > 0, "historical-install file exhausted its 840s diagnostic budget"
-        return min(timeout, remaining)
 
     def artifact(self, url: str, digest: str, *, timeout: float = 30) -> Path:
         """One bounded request, atomic publication, and no network on a verified cache hit."""
@@ -41,13 +34,12 @@ class InstallCache:
         root.mkdir(parents=True, exist_ok=True)
         target = root / digest
         with (root / f"{digest}.lock").open("a+b") as lock:
-            assert lock_fd(lock.fileno(), wait=True, timeout=self.remaining(30)), f"archive cache busy: {url}"
+            assert lock_fd(lock.fileno(), wait=True, timeout=30), f"archive cache busy: {url}"
             if target.exists():
                 with target.open("rb") as stream:
                     actual = hashlib.file_digest(stream, "sha256").hexdigest()
                 assert actual == digest, f"cached archive sha256 mismatch for {url}: {actual} != {digest}"
                 return target
-            timeout = self.remaining(timeout)
             with tempfile.NamedTemporaryFile(dir=root, prefix=".download-", delete=False) as stream:
                 staged = Path(stream.name)
             try:
@@ -55,7 +47,7 @@ class InstallCache:
                     ["curl", "--fail", "--silent", "--show-error", "--location", "--retry", "0",
                      "--connect-timeout", str(min(10, timeout)), "--max-time", str(timeout),
                      "--output", str(staged), url],
-                    capture_output=True, text=True, timeout=self.remaining(timeout + 5), check=False,
+                    capture_output=True, text=True, timeout=timeout + 5, check=False,
                 )
                 assert cp.returncode == 0, f"historical archive download failed: {url}: {cp.stderr}"
                 with staged.open("rb") as stream:
@@ -82,7 +74,7 @@ class InstallCache:
             packages = json.loads(lock.read_text(encoding="utf-8-sig"))["packages"]
         else:
             cp = subprocess.run(["git", "show", f"{ref}:pm/lock.json"], cwd=H.WORKTREE,
-                                capture_output=True, text=True, check=True, timeout=self.remaining(30))
+                                capture_output=True, text=True, check=True, timeout=30)
             packages = json.loads(cp.stdout)["packages"]
         names = source_install_packages(all_packages())
         names += [name for name in all_packages() if get_package(name).default]

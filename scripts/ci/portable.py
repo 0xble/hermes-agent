@@ -116,6 +116,15 @@ FILE_TIMEOUTS = {
     # Hosted macOS native runs were killed at 300 s with 385 of 394 tests passed and none
     # failed (nightlies 46097871114 and 46112075628, 2026-11-27).
     'tests/tools/test_search_filename_globs.py': 600,
+    # Upgrade files whose real N-1 installs and updates outgrew the suite's 900 s bound on the
+    # hosted Linux nightly: worst runs 907-981 s, and 2 files SIGKILLed at 900 s
+    # (nightlies 46952176795, 46998779908, 47043525652, 2026-12-02/03).
+    'tests/e2e/core/upgrade/git/test_hostile_pause.py': 1800,
+    'tests/e2e/core/upgrade/git/test_local_modifications.py': 1800,
+    'tests/e2e/core/upgrade/git/test_partial_clone.py': 1800,
+    'tests/e2e/core/upgrade/git/test_shallow_install.py': 1800,
+    'tests/e2e/core/upgrade/git/test_truthful_outcome.py': 1800,
+    'tests/e2e/core/upgrade/pm/test_configured_features.py': 1800,
 }
 
 
@@ -149,9 +158,11 @@ def run_all(parts) -> None:
 def nightly_only_e2e(env: dict[str, str], workers: int) -> None:
     failures = []
     for path in NIGHTLY_ONLY_TESTS:
-        timeout = E2E_UPGRADE_FILE_TIMEOUT if path == NIGHTLY_ONLY_E2E[0] else None
         try:
-            python_tests(env, [path], workers, file_timeout=timeout)
+            if path == E2E_UPGRADE_ROOT:
+                upgrade_tests(env, workers)
+            else:
+                python_tests(env, [path], workers)
         except subprocess.CalledProcessError as error:
             failures.append(error)
     if failures:
@@ -1145,7 +1156,17 @@ def e2e_tests(env: dict[str, str], workers: int) -> None:
         and not {'integration', 'docker'} & set(path.relative_to(ROOT).parts)
     )
     run_all((lambda: python_files(env, files, workers),
-             lambda: python_tests(env, [E2E_UPGRADE_ROOT], workers, file_timeout=E2E_UPGRADE_FILE_TIMEOUT)))
+             lambda: upgrade_tests(env, workers)))
+
+
+def upgrade_tests(env: dict[str, str], workers: int) -> None:
+    """Run the upgrade suite under its 900 s bound, and each FILE_TIMEOUTS group under its own."""
+    groups: dict[int, list[str]] = {}
+    for path in sorted(path.relative_to(ROOT).as_posix()
+                       for path in (ROOT / E2E_UPGRADE_ROOT).rglob('test_*.py')):
+        groups.setdefault(FILE_TIMEOUTS.get(path, E2E_UPGRADE_FILE_TIMEOUT), []).append(path)
+    run_all([lambda roots=roots, timeout=timeout: python_tests(env, roots, workers, file_timeout=timeout)
+             for timeout, roots in sorted(groups.items())])
 
 
 def native_os(env: dict[str, str], workers: int) -> None:
