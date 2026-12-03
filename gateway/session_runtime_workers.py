@@ -119,7 +119,7 @@ def track_mutation(authority, operation):
     return task
 
 
-async def tracked_write(authority, write, then=None, *, ordered=False, after=None, prepare=None):
+async def tracked_write(authority, write, then=None, *, ordered=False, after=None, prepare=None, retry=None):
     """Run a synchronous ledger write (``write()``) in a worker thread, off the owner loop.
 
     A held SQLite writer (``_WRITE_PATIENCE_S``) must not freeze every session, timer, socket,
@@ -132,6 +132,8 @@ async def tracked_write(authority, write, then=None, *, ordered=False, after=Non
     ``prepare()`` may asynchronously capture a producer input and return its synchronous write.
     It runs inside the SAME ordered reservation, before that write, and in the tracked/shielded
     task: a slow capture cannot let a later admission pass it or be lost on caller cancellation.
+    ``retry(attempt)`` retries within the same reservation, including if the inbound caller
+    disconnects. Releasing the reservation between attempts would let later inputs overtake.
 
     ``after(result)`` (an admission's drain scheduling) runs in the CALLER's own step once the
     write returns, as it did when admission was synchronous: the caller registers its delivery
@@ -144,7 +146,9 @@ async def tracked_write(authority, write, then=None, *, ordered=False, after=Non
 
     async def commit():
         operation = await prepare() if prepare is not None else write
-        return await asyncio.to_thread(operation)
+        async def attempt():
+            return await asyncio.to_thread(operation)
+        return await (retry(attempt) if retry is not None else attempt())
 
     async def run():
         if ordered:

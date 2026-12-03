@@ -10,6 +10,7 @@ import contextlib
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field
 from functools import partial
+import logging
 import sqlite3
 import threading
 from types import SimpleNamespace
@@ -28,6 +29,9 @@ from hermes_state_runtime import (
     cancel_session_input, claim_session_input, get_session_admission,
     list_session_admissions, recover_session_inputs, resolve_unknown_session_input,
 )
+from hermes_state_write import WriterMutexTimeout
+
+logger = logging.getLogger(__name__)
 
 # Capped backoff for a claim refused by transient storage (writer lock, full disk).
 _CLAIM_RETRY_MIN_S, _CLAIM_RETRY_MAX_S = 0.25, 5.0
@@ -600,9 +604,38 @@ class SessionAuthority:
         turn read before it (``_stop_epoch``), never commit."""
         self._route_epochs[route] = self.route_epoch(route) + 1
 
+    async def _retry_native_write(self, attempt, *, retry_busy, fence, scope=None):
+        """Retry a pre-write mutex refusal without recapturing bytes or retaking a /retry rewrite."""
+        from gateway.session_ingress_media import abandon_capture, drop_capture_lease
+        delay = _CLAIM_RETRY_MIN_S
+        try:
+            while True:
+                try:
+                    return await attempt()
+                except WriterMutexTimeout:
+                    if not retry_busy:
+                        raise
+                    if delay == _CLAIM_RETRY_MIN_S:
+                        logger.warning('Native message admission delayed by the state.db writer mutex; retrying')
+                    await asyncio.sleep(delay)
+                    self._require_admission_open()
+                    if fence is not None:
+                        fence()
+                    delay = min(delay * 2, _CLAIM_RETRY_MAX_S)
+        except Exception:
+            try:
+                await abandon_capture(scope)
+            except (OSError, sqlite3.Error):
+                logger.warning('Failed to release unadmitted native media; leaving it for the sweep', exc_info=True)
+            raise
+        finally:
+            if scope is not None:
+                drop_capture_lease(scope=scope)
+
     async def _admit_native(self, event, fence=None):
         import json
         from gateway.session_envelope import prepare_native, restore_native_source
+        from gateway.session_refusals import internal_input
         self._require_admission_open()
         payload = await prepare_native(self.runner, event)
         native = payload['native_text_v1']
@@ -622,7 +655,9 @@ class SessionAuthority:
         )
         source = restore_native_source(payload)  # no re-hash of the just-captured media on the loop
         from gateway.session_runtime_workers import tracked_write
-        ref = self._publish_route(source, *await tracked_write(self, partial(self._reserve_route, source)))
+        retry = partial(self._retry_native_write, retry_busy=not internal_input(event), fence=fence)
+        ref = self._publish_route(source, *await tracked_write(self, partial(self._reserve_route, source),
+                                                             retry=retry))
         identity = json.dumps([source.profile, source.platform.value, source.chat_id,
                                source.thread_id, source.user_id], separators=(',', ':'))
         request_id = str(native['event']['message_id'] or native.get('recovery_id') or uuid.uuid4().hex)
@@ -639,7 +674,8 @@ class SessionAuthority:
                 rewrite.on_commit()
             return self._admitted(committed[0], event, row)
         from gateway.session_ingress_media import _lease_scope
-        if (scope := _lease_scope.get()) is not None:
+        scope = _lease_scope.get()
+        if scope is not None:
             scope.write_started = True
         native_write_started.set(True)  # shielded from here: a cancelled caller may still commit
         return await tracked_write(self, partial(
@@ -647,24 +683,18 @@ class SessionAuthority:
             request_id=request_id, payload=payload,
             authorize=session_retry_admission.compose(rewrite, self._admission_gate(fence)),
             raw=getattr(event, 'raw_message', None)),
-            then=admitted, ordered=True, after=lambda _receipt: self._schedule_admitted(committed[0]))
+            then=admitted, ordered=True, after=lambda _receipt: self._schedule_admitted(committed[0]),
+            retry=partial(retry, scope=scope))
 
     def _admit_native_write(self, *, principal_id, session_id, request_id, payload, authorize, raw=None):
         # Off the loop and in admission order: the redelivery reconcile reads the ledger it decides
         # against, so a concurrent first delivery of the same message cannot slip between them.
-        from gateway.session_ingress_media import drop_capture_lease, reconcile_native_retry, release_unheld_media
-        fresh = payload.get('native_text_v1', {}).get('media', [])
+        from gateway.session_ingress_media import reconcile_native_retry
         session_id = self._current_owner(session_id)
-        try:
-            payload = reconcile_native_retry(self.db, principal_id=principal_id, session_id=session_id,
-                                             request_id=request_id, payload=payload, raw=raw)
-            return admit_session_input(self.db, epoch=self.epoch, principal_id=principal_id, session_id=session_id,
-                                       request_id=request_id, payload=payload, _authorize_write=authorize)
-        except Exception:
-            # A refused admission owns nothing it captured (unless another admission holds the same bytes).
-            drop_capture_lease()
-            release_unheld_media(self.db, fresh, retain_history=False)
-            raise
+        payload = reconcile_native_retry(self.db, principal_id=principal_id, session_id=session_id,
+                                         request_id=request_id, payload=payload, raw=raw)
+        return admit_session_input(self.db, epoch=self.epoch, principal_id=principal_id, session_id=session_id,
+                                   request_id=request_id, payload=payload, _authorize_write=authorize)
 
     def _current_owner(self, session_id):
         """``session_id`` unless the exhaustion auto-reset rotated it away after this admission

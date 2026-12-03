@@ -62,7 +62,9 @@ def capture_lease(authority=None):
     try:
         yield scope
     finally:
-        drop_capture_lease()
+        # A shielded native admission owns the lease through any retries, even if its caller exits.
+        if not scope.write_started:
+            drop_capture_lease()
         _lease_scope.reset(token)
 
 

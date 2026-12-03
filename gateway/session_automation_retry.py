@@ -165,12 +165,9 @@ async def claimable_head(authority, queued):
     """``(row, passing)``: the queued row the next claim validates and the ids it may pass.
 
     Normally the FIFO head. Any queued unattended turn (goal continuation, Kanban wake,
-    relay, process notice) yields to the first person's input queued behind it: a synthetic
-    turn can run for many minutes (a 595 s Kanban-wake turn held a voice note 11 min on
-    2026-12-03), so a typed message must never wait one turn each. An automation head
-    waiting out a proven refusal's backoff yields the same way: a refusal that persists (a broken model or credential route) must not hold
-    human turns behind it forever, and the human turn reports that failure itself. Later
-    automation rows keep their place behind the refused one.
+    relay, process notice) yields to the first person's input queued behind it. A synthetic
+    turn can run for many minutes, and neither its runtime nor a persistent automatic refusal
+    should hold a person behind it. Automation rows keep their relative order.
     """
     if not queued:
         return None, ()
