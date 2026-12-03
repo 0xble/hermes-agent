@@ -1073,3 +1073,33 @@ class TestNoAgentOwnerDelivery:
         allowed = json.loads(cronjob(action="update", job_id=job_id, no_agent=True,
                                      deliver="local"))
         assert allowed["success"] is True, allowed
+
+    def test_own_bot_chat_allowed_other_profile_needs_reason(self, monkeypatch):
+        monkeypatch.setattr("tools.cronjob_tools._validate_bot_chat_deliver", lambda d: None)
+        assert self._create(deliver="bot-chat")["success"] is True
+        refused = self._create(deliver="bot-chat:research")
+        assert refused["success"] is False and "user_delivery_reason" in refused["error"]
+        assert self._create(deliver="bot-chat:research", user_delivery_reason="research owns it")["success"]
+
+    def test_update_rechecks_merged_record_under_lock(self):
+        """A concurrent edit that lands between the snapshot and the write is still checked."""
+        from cron.jobs import get_job, update_job
+
+        created = json.loads(cronjob(action="create", schedule="every 1h", prompt="x",
+                                    deliver="local", script="watch.py"))
+        job_id = created["job_id"]
+        real_update = update_job
+
+        def racing_update(jid, updates, **kw):
+            real_update(jid, {"deliver": "telegram:1:2"})  # the other writer wins first
+            return real_update(jid, updates, **kw)
+
+        import tools.cronjob_tools as ct
+        ct_update = ct.update_job
+        ct.update_job = racing_update
+        try:
+            refused = json.loads(cronjob(action="update", job_id=job_id, no_agent=True))
+        finally:
+            ct.update_job = ct_update
+        assert refused["success"] is False and "user_delivery_reason" in refused["error"]
+        assert not get_job(job_id).get("no_agent")

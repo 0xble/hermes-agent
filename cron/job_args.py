@@ -288,14 +288,14 @@ def _noagent_delivery_error(
 ) -> Optional[str]:
     """A no-agent job's stdout is posted verbatim, so no agent screens it before a person sees
     it. Routing it to a chat needs an explicit per-job reason it is notable to that person;
-    otherwise it must stay with the owner (``local`` or ``bot-chat``)."""
+    otherwise it must stay with the owner (``local`` or the job's own ``bot-chat``)."""
     if isinstance(reason, str) and reason.strip():
         return None
     from cron.scheduler_delivery import parse_bot_chat_deliver_token
 
     targets = [part for lane in (deliver, failure_deliver)
                for part in _clean_str_list((lane or "").split(","))
-               if part.lower() != "local" and parse_bot_chat_deliver_token(part) is None]
+               if part.lower() != "local" and parse_bot_chat_deliver_token(part) != ""]
     if not targets:
         return None
     return (

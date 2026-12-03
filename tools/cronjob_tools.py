@@ -1113,13 +1113,23 @@ def _update_run_fields(job: dict[str, Any], a: dict[str, Any], updates: dict[str
     return None
 
 
-def _update_noagent_delivery(job: dict[str, Any], a: dict[str, Any], updates: dict[str, Any]) -> Optional[str]:
-    """Re-check the owner-route rule when an update touches mode or delivery."""
-    if not _pick(updates, job, "no_agent") or not {"deliver", "failure_deliver", "no_agent"}.intersection(updates):
+_NOAGENT_ROUTE_FIELDS = frozenset({"deliver", "failure_deliver", "no_agent"})
+
+
+def _merged_noagent_delivery_error(merged: dict[str, Any], reason: Optional[str]) -> Optional[str]:
+    if not merged.get("no_agent"):
         return None
     return _noagent_delivery_error(
-        _normalize_deliver_param(_pick(updates, job, "deliver")),
-        _normalize_deliver_param(_pick(updates, job, "failure_deliver")), a["user_delivery_reason"])
+        _normalize_deliver_param(merged.get("deliver")),
+        _normalize_deliver_param(merged.get("failure_deliver")), reason)
+
+
+def _update_noagent_delivery(job: dict[str, Any], a: dict[str, Any], updates: dict[str, Any]) -> Optional[str]:
+    """Re-check the owner-route rule when an update touches mode or delivery. update_job repeats
+    it on the locked merged record so a concurrent edit cannot combine into an unreasoned route."""
+    if not _NOAGENT_ROUTE_FIELDS.intersection(updates):
+        return None
+    return _merged_noagent_delivery_error({**job, **updates}, a["user_delivery_reason"])
 
 
 # Validation order is behavior (first failing field wins): keep this sequence.
@@ -1135,7 +1145,10 @@ def _action_update(job: dict[str, Any], a: dict[str, Any]) -> str:
             return tool_error(error, success=False)
     if not updates:
         return tool_error("No updates provided.", success=False)
-    updated = update_job(job["id"], updates)
+    reason = a["user_delivery_reason"]
+    updated = update_job(job["id"], updates, check_merged=(
+        (lambda merged: _merged_noagent_delivery_error(merged, reason))
+        if _NOAGENT_ROUTE_FIELDS.intersection(updates) else None))
     _notify_provider_jobs_changed_safe()
     # An update can switch modes or delivery — echo the same guidance as create.
     return _dumps(_with_guidance(
@@ -1320,7 +1333,7 @@ CRONJOB_SCHEMA = {
             },
             "deliver": {
                 "type": "string",
-                "description": "Where the job's output is POSTED as a one-way message (the job itself always runs in a fresh session with no chat context). Omit to address the chat/topic this job was created from. Otherwise: 'local' (save only, no delivery), 'all' (every connected home channel, resolved at fire time), 'bot-chat' or 'bot-chat:<profile>' (inject into a Bot Chat as a real message), 'room:<room_id>' (post into a Bot Mode Group Chat; it starts a round only for members the output @mentions), or platform:chat_id:thread_id (e.g. 'telegram:-1001234567890:17585'). Comma-combine like 'origin,all'. From a local chat (CLI, TUI or Desktop) the default writes the result into that chat's history as a note, seen when the chat is reopened and by its next turn, not as a live message."
+                "description": "Where the job's output is POSTED as a one-way message (the job itself always runs in a fresh session with no chat context). Omit to address the chat/topic this job was created from, except no_agent jobs, which default to 'local' and need user_delivery_reason for any chat or other-profile route. Otherwise: 'local' (save only, no delivery), 'all' (every connected home channel, resolved at fire time), 'bot-chat' or 'bot-chat:<profile>' (inject into a Bot Chat as a real message), 'room:<room_id>' (post into a Bot Mode Group Chat; it starts a round only for members the output @mentions), or platform:chat_id:thread_id (e.g. 'telegram:-1001234567890:17585'). Comma-combine like 'origin,all'. From a local chat (CLI, TUI or Desktop) the default writes the result into that chat's history as a note, seen when the chat is reopened and by its next turn, not as a live message."
             },
             "failure_deliver": {
                 "type": "string",

@@ -44,9 +44,14 @@ CLI and `cronjob` creates default `no_agent` jobs to `local`, even inside a cron
 turn with a chat destination. An omitted failure route follows the ordinary route.
 Creating or editing delivery to a chat on either lane, including converting an
 agent job with an existing chat route, requires a nonblank `user_delivery_reason`
-(`--user-delivery-reason` in the CLI). Local output and Bot Chat agent-turn routes
-do not require a reason. The reason is an explicit override on the operation, not
-a stored job field. Existing definitions are not migrated.
+(`--user-delivery-reason` in the CLI). Local output and the job's own Bot Chat
+do not require a reason. Another profile's Bot Chat does, because the output lands
+in that transcript before any agent reads it. The reason is an explicit override on
+the operation, not a stored job field. Tool updates recheck the merged record under
+the store lock. Existing definitions are not migrated. Missed-run and retired
+one-shot notices keep their origin backstop (see
+[cron admission](cron-admission.md)): they report a deadline the job never ran for,
+not script output.
 
 ## Upstream
 

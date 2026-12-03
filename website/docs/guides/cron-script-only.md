@@ -210,7 +210,7 @@ See the [cron feature reference](../user-guide/features/cron.md) for the full sy
 
 ## Delivery Targets
 
-Script-only jobs default to `local`, including failure notices unless you set a separate failure route. To send unscreened output or failures directly to chat, supply `--user-delivery-reason` on create or edit (`user_delivery_reason` in the `cronjob` tool). Explain why each unsilenced run matters to the recipient. If deciding what to surface takes judgment, use an agent-screened job instead.
+Script-only jobs default to `local`, including failure notices unless you set a separate failure route. To send unscreened output or failures to chat or to another profile's Bot Chat, supply `--user-delivery-reason` on create or edit (`user_delivery_reason` in the `cronjob` tool). The job's own `bot-chat` needs no reason. Scheduler notices about a missed run still reach the job's origin, because those report a deadline the job never ran for, not script output. Explain why each unsilenced run matters to the recipient. If deciding what to surface takes judgment, use an agent-screened job instead.
 
 `--deliver` accepts everything the gateway knows about. Some common shapes:
 
