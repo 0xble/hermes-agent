@@ -320,3 +320,30 @@ def test_delegation_child_of_grok_parent_after_reset_gets_the_non_grok_default(d
     route, kwargs = admit_child(_parent(db, grok), {"goal": "g", "option": "worker"}, 0, _task_route(), "deleg_c")
     assert route.creds["model"] == "gpt-6.2-sol" and resolved == []
     assert kwargs["quota_admission"].route == SOL
+
+
+# ── Kanban claim call site ─────────────────────────────────────────────────────────────────────
+
+def _kanban_call(db, override=None):
+    from gateway.session_kanban import _admit_kanban
+    connection = SimpleNamespace(authority=SimpleNamespace(profile_id="/p", db=db),
+                                 actor=SimpleNamespace(subject="owner"))
+    task = SimpleNamespace(id="t_k", model_override=override, provider_override=None)
+    policy = SimpleNamespace(provider=SOL.provider, model=SOL.model)
+    return _admit_kanban(connection, {"run_id": 7}, "board", task, policy, CONFIG)
+
+
+def test_kanban_claim_admits_and_the_worker_rebuilds_the_same_pin(db, monkeypatch):
+    burn_state(IN_WINDOW)
+    monkeypatch.setattr(qr, "read_quota_state", lambda cfg, store_ok: reader(IN_WINDOW)(store_ok))
+    payload = _kanban_call(db)
+    assert payload["route"]["family"] == "grok" and payload["owner_key"] == ["board", "t_k", "7"]
+    assert json.loads(json.dumps(payload)) == payload
+    pin = qr.pin_from_payload(payload, CONFIG)
+    assert pin.route == qr.grok_route(CONFIG) and pin.execution_id == payload["execution_id"]
+    burn_state(IN_WINDOW, fenced=False)
+    assert _kanban_call(db)["execution_id"] == payload["execution_id"]  # claim retry replays
+
+
+def test_kanban_card_override_is_never_managed(db):
+    assert _kanban_call(db, override="@sol") is None

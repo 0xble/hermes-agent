@@ -508,6 +508,26 @@ def agent_pin(admitted: Admitted, config: Mapping[str, Any], owner_key: Sequence
     return AgentPin(admitted.route, admitted.execution_id, dict(config), tuple(owner_key))
 
 
+def pin_payload(pin: Optional[AgentPin]) -> Optional[dict[str, Any]]:
+    """JSON form of a pin for a worker process (the config is the worker's own frozen snapshot)."""
+    if pin is None:
+        return None
+    route = pin.route
+    return {"route": None if route is None else {"family": route.family.value, "provider": route.provider,
+                                                 "model": route.model, "lane": route.lane.value},
+            "execution_id": pin.execution_id, "owner_key": list(pin.owner_key)}
+
+
+def pin_from_payload(payload: Any, config: Mapping[str, Any]) -> Optional[AgentPin]:
+    if not isinstance(payload, Mapping):
+        return None
+    raw = payload.get("route")
+    route = None
+    if isinstance(raw, Mapping):
+        route = Route(Family(raw["family"]), raw["provider"], raw["model"], Lane(raw["lane"]))
+    return AgentPin(route, payload.get("execution_id"), dict(config), tuple(payload.get("owner_key") or ()))
+
+
 def install(agent: Any, pin: Optional[AgentPin]) -> None:
     """Bind the automatic pin's fence and execution id before the init fallback chain is built."""
     agent._quota_fence = Fence(pin.route, pin.config) if pin is not None and pin.route is not None else None
