@@ -622,7 +622,11 @@ JUDGE_SYSTEM_PROMPT = (
     "out of scope, no valid path to the deliverable), or refuses to "
     "fabricate a deliverable that cannot exist, OR\n"
     "- A constraint was breached, or an irreversible action the goal forbids "
-    "has already happened, so the user must decide what happens next.\n"
+    "has already happened, so the user must decide what happens next. A breach is "
+    "an action the agent itself took: name that recorded tool call in ``breach_tool``. "
+    "A draft shown for approval, text inside a copy block, an offer or plan, and a "
+    "send the user says they made themselves are NOT breaches and take no "
+    "``breach_tool``.\n"
     "If progress only needs user input (an answer, approval or decision), that is "
     "NOT BLOCKED: return WAIT with ``wait_on_user_message`` instead. Before "
     "choosing BLOCKED, prefer CONTINUE if the agent can investigate, adapt its "
@@ -670,7 +674,8 @@ JUDGE_SYSTEM_PROMPT = (
     "order, tools or plan as it learns; hold it to the outcome.\n\n"
     "Reply ONLY with a single JSON object on one line. Shapes:\n"
     '{"verdict": "done", "reason": "<one sentence>"}\n'
-    '{"verdict": "blocked", "reason": "<one sentence>"}\n'
+    '{"verdict": "blocked", "reason": "<one sentence>", "breach_tool": "<tool name of the recorded '
+    'call that performed a forbidden action; omit when the agent took no such action>"}\n'
     '{"verdict": "continue", "reason": "<one sentence>"}\n'
     '{"verdict": "wait", "wait_on_session": "<id>", "reason": "<one sentence>"}\n'
     '{"verdict": "wait", "wait_on_pid": <int>, "reason": "<one sentence>"}\n'
@@ -808,8 +813,9 @@ JUDGE_USER_PROMPT_WITH_CONTRACT_TEMPLATE = (
     "process to satisfy the Verification criterion (e.g. CI is the "
     "verification and it's still running), return WAIT on that process "
     "instead of re-poking — re-poking now would be pure busy-work.\n"
-    "- If the response explains the work is genuinely unachievable, or a "
-    "constraint was breached, return BLOCKED with the reason describing it. "
+    "- If the response explains the work is genuinely unachievable, or the agent "
+    "itself breached a constraint (not a draft shown for approval or an action "
+    "the user reports taking), return BLOCKED with the reason describing it. "
     "If it hits the stated Stop condition and only needs user input, return "
     "WAIT with ``wait_on_user_message`` naming the decision.\n"
     "- Otherwise the goal is NOT done — CONTINUE.\n\n"
@@ -1803,6 +1809,10 @@ def _parse_judge_response(raw: str) -> tuple[str, str, bool, Optional[dict[str, 
         verdict = "done" if done else "continue"
     if verdict not in {"done", "blocked", "continue", "wait"}:
         verdict = "continue"
+    if verdict == "blocked":
+        breach_tool = data.get("breach_tool")
+        return verdict, reason, False, ({"breach_tool": breach_tool.strip()}
+                                        if isinstance(breach_tool, str) and breach_tool.strip() else None)
     if verdict != "wait":
         return verdict, reason, False, None
 
@@ -3578,6 +3588,7 @@ class GoalManager(GoalPeersMixin, GoalAutonomyMixin, GoalStatusMixin, GoalRevisi
         # Keep the judge-facing ledger bounded even though progress classification needs the
         # complete current-turn slice. A bounded scan that omitted rows fails closed below.
         evidence = evidence[-_EVIDENCE_MAX_ENTRIES:]
+        judged_evidence = list(evidence)  # tool rows only, before synthetic gate rows are appended
         # Gates that just passed are deterministic evidence too, but their timestamp is a
         # presentation detail and must not affect no-progress identity.
         now = time.time()
@@ -3605,7 +3616,8 @@ class GoalManager(GoalPeersMixin, GoalAutonomyMixin, GoalStatusMixin, GoalRevisi
         # Track attempts before early returns so successes reset the outage; parse failures stay silent.
         outage_notice = "" if parse_failed else _judge_outage_notice(failed=bool(transport_failed))
 
-        verdict, reason, wait_directive = autonomous_verdict(state, verdict, reason, wait_directive)
+        verdict, reason, wait_directive = autonomous_verdict(
+            state, verdict, reason, wait_directive, evidence=judged_evidence)
         state.last_verdict = verdict
         state.last_reason = reason
         if verdict == "continue" and not silent_automatic:

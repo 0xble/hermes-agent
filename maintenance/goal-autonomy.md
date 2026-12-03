@@ -200,6 +200,15 @@ change's implementation task. Source merge does not establish live adoption.
 Runtime installation and config enablement, real platform probes on each host,
 and installed plugin activation require the separately controlled rollout.
 
+## Breach Evidence
+
+A BLOCKED judgment records a permanent `hard_limit_breach` row only when the judge names, in
+`breach_tool`, a non-read-only tool call present in the goal's recorded evidence. Text alone (a draft
+shown for approval, a copy block, the user's report that they sent something) names none and records
+nothing. Naming a call from any earlier turn works, so a send flagged a turn late still records.
+Migrating a legacy blocked goal no longer records a breach, since no action evidence is stored with
+its reason.
+
 ## Retirement And Rollback
 
 Retire this fork patch when an upstream release provides the same opt-in

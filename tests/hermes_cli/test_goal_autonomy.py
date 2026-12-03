@@ -34,6 +34,12 @@ def manager():
     return mgr
 
 
+def agent_acts(db, name="terminal", args='{"command": "restart gateway"}', call_id="act1"):
+    db.append_message("autonomy", "assistant", "", tool_calls=[{
+        "id": call_id, "type": "function", "function": {"name": name, "arguments": args}}])
+    db.append_message("autonomy", "tool", '{"ok": true}', tool_name=name, tool_call_id=call_id)
+
+
 def proof(db):
     db.append_message("autonomy", "tool", "suite: 12 passed; release readback matches abc1234",
                       tool_name="terminal", tool_call_id="proof")
@@ -133,7 +139,9 @@ def test_autonomous_contract_edits_cannot_retire_requirements(home, action):
 def test_blocked_judgment_keeps_a_wake_and_breaches_survive_replacement(home, monkeypatch, reason):
     _, db = home
     mgr = manager()
-    monkeypatch.setattr(goals, "judge_goal", lambda *a, **k: ("blocked", reason, False, None, False))
+    agent_acts(db)
+    monkeypatch.setattr(goals, "judge_goal", lambda *a, **k: (
+        "blocked", reason, False, {"breach_tool": "terminal"}, False))
     result = mgr.evaluate_after_turn("try another route", user_initiated=False)
     assert result["status"] == "active"
     assert result["verdict"] != "blocked"
@@ -369,8 +377,9 @@ def test_only_the_current_retirement_decides_inherited_history(home, monkeypatch
     mgr.clear(reason="Superseded by the B route", actor="agent", authority="autonomy")
     mgr = goals.GoalManager("autonomy")
     mgr.set("Goal B", contract=goals.GoalContract(verification="tests pass; release readback matches"))
+    agent_acts(db)
     monkeypatch.setattr(goals, "judge_goal", lambda *a, **k: (
-        "blocked", "constraint violation: restarted gateway", False, None, False))
+        "blocked", "constraint violation: restarted gateway", False, {"breach_tool": "terminal"}, False))
     mgr.evaluate_after_turn("try another route", user_initiated=False)
     assert any(row["kind"] == "hard_limit_breach" for row in goals.load_goal("autonomy").revisions)
     if clearer == "user":
@@ -562,3 +571,76 @@ def test_quoted_target_data_cannot_supply_removal_authority(home, source):
     result = mgr.revise(reason="remove a limit", contract={"constraints": ""}, user_quote=source)
     assert result["error_code"] == "constraint_quote_required"
     assert goals.load_goal("autonomy").contract.constraints == "Never restart the gateway"
+
+
+BREACH_REASON = "The agent sent a Slack message in Brian's voice, so the constraint was violated"
+
+
+def _judge_blocked(monkeypatch, breach_tool=None, reason=BREACH_REASON):
+    directive = {"breach_tool": breach_tool} if breach_tool else None
+    monkeypatch.setattr(goals, "judge_goal", lambda *a, **k: ("blocked", reason, False, directive, False))
+
+
+def _breaches(mgr):
+    return [row for row in goals.load_goal(mgr.session_id).revisions if row["kind"] == "hard_limit_breach"]
+
+
+def test_draft_shown_for_approval_records_no_breach(home, monkeypatch):
+    """Replay of the Stripe turn: the user reported sending, then asked for a draft, and the agent
+    answered with a copy block and no send tool call."""
+    _, db = home
+    mgr = goals.GoalManager("autonomy")
+    mgr.set("Stripe oversight", contract=goals.GoalContract(
+        verification="oversight current", constraints="No sends in Brian's voice"))
+    agent_acts(db, name="read_file", args='{"path": "thread.md"}', call_id="read1")
+    db.append_message("autonomy", "user", "sent all these")
+    db.append_message("autonomy", "assistant", "all 3 are marked as sent")
+    db.append_message("autonomy", "user", "draft reply")
+    reply = "Destination: the thread.\n[[copy]]\nhey, i can open a draft pr today\n[[/copy]]"
+    db.append_message("autonomy", "assistant", reply)
+    _judge_blocked(monkeypatch)
+    mgr.evaluate_after_turn(reply, user_initiated=True)
+    assert _breaches(mgr) == []
+    assert mgr.complete(reason="oversight current", evidence={
+        "oversight current": "read thread"}).get("error", "") != "recorded hard constraint breach prevents completion"
+
+
+def test_judge_naming_an_unrecorded_or_read_only_tool_records_no_breach(home, monkeypatch):
+    _, db = home
+    mgr = manager()
+    agent_acts(db, name="read_file", args='{"path": "a"}', call_id="read1")
+    for named in ("slack_message_send", "read_file"):
+        _judge_blocked(monkeypatch, breach_tool=named)
+        mgr.evaluate_after_turn("here is a draft", user_initiated=True)
+    assert _breaches(mgr) == []
+
+
+def test_real_unapproved_agent_send_still_records_breach(home, monkeypatch):
+    _, db = home
+    mgr = manager()
+    agent_acts(db, name="slack_message_send", args='{"text": "hey, i can open a draft pr today"}', call_id="send1")
+    _judge_blocked(monkeypatch, breach_tool="slack_message_send")
+    mgr.evaluate_after_turn("sent it", user_initiated=False)
+    assert len(_breaches(mgr)) == 1
+    assert not mgr.complete(reason="done", evidence=proof(db))["ok"]
+
+
+def test_a_send_flagged_a_turn_later_still_records_breach(home, monkeypatch):
+    _, db = home
+    mgr = manager()
+    agent_acts(db, name="mcp__slack__message_send", call_id="send1")
+    monkeypatch.setattr(goals, "judge_goal", lambda *a, **k: ("continue", "ok", False, None, False))
+    mgr.evaluate_after_turn("posted", user_initiated=False)
+    _judge_blocked(monkeypatch, breach_tool="mcp__slack__message_send")
+    mgr.evaluate_after_turn("you're right, that was unapproved", user_initiated=True)
+    assert len(_breaches(mgr)) == 1
+
+
+def test_migration_does_not_turn_a_stored_blocked_reason_into_a_breach(home):
+    mgr = manager()
+    mgr.state.status = "paused"
+    mgr.state.last_verdict = "blocked"
+    mgr.state.paused_reason = "judge blocked: " + BREACH_REASON
+    mgr.state.last_reason = BREACH_REASON
+    goals.save_goal("autonomy", mgr.state)
+    assert _breaches(goals.GoalManager("autonomy")) == []

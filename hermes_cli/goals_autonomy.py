@@ -109,8 +109,6 @@ def migrate_autonomous_goal(state) -> bool:
         state.revisions.append({"at": time.time(), "kind": "budget_checkpoint", "reason": reason,
                                 "turns_used": state.turns_used, "actor": "system", "authority": "autonomy"})
         state.turns_used = 0
-    if state.last_verdict == "blocked":
-        record_hard_limit_breach(state, reason)
     state.status = "active"
     state.paused_reason = None
     state.last_verdict = "continue"
@@ -248,10 +246,26 @@ def validate_removal_quote(state, expected, cursor):
         raise GoalEvaluationConflict
 
 
-def autonomous_verdict(state, verdict, reason, wait_directive):
+def breach_action_tool(wait_directive, evidence) -> str:
+    """The recorded non-read tool call the judge says performed the forbidden action, else ``""``.
+
+    A breach is the agent's own action, so it must name a tool row that exists in the evidence the
+    judge saw. Text alone (a draft shown for approval, a copy block, the user's report of a send
+    they made) names no row and never counts, and a read tool is not an action.
+    """
+    from hermes_cli.goals import _READ_ONLY_STATUS_TOOLS
+
+    named = str((wait_directive or {}).get("breach_tool") or "").strip()
+    if not named or named.lower() in _READ_ONLY_STATUS_TOOLS:
+        return ""
+    return named if any(item.get("tool") == named for item in evidence or [] if isinstance(item, dict)) else ""
+
+
+def autonomous_verdict(state, verdict, reason, wait_directive, evidence=None):
     if goal_autonomy_enabled() and verdict in {"blocked", "done"}:
         if verdict == "blocked":
-            record_hard_limit_breach(state, reason)
+            if breach_action_tool(wait_directive, evidence):
+                record_hard_limit_breach(state, reason)
             reason = "Choose a different route: " + reason
         else:
             reason = "Use goal_set complete with evidence for every criterion"
