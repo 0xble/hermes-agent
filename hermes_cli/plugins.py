@@ -1270,8 +1270,8 @@ def _topic_title_refusal(tool_name: str, args: Optional[dict[str, Any]]) -> Opti
         from agent.title_rules import check_tool_call
 
         return check_tool_call(tool_name, args or {}, _title_preferences()["case_style"])
-    except Exception as exc:
-        logger.debug("topic title guard error for %s: %s", tool_name, exc)
+    except Exception:  # health: allow BLE001 -- a broken guard must never block every tool call
+        logger.exception("topic title guard failed for %s", tool_name)
         return None
 
 
