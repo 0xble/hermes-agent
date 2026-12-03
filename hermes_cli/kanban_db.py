@@ -3047,19 +3047,35 @@ def edit_task(
     body: Optional[str] = None, priority: Optional[int] = None,
     result: Optional[str] = None, summary: Optional[str] = None,
     metadata: Optional[dict] = None, board: Optional[str] = None,
+    completion_contract: Optional[str] = None, actor: Optional[str] = None,
 ) -> bool:
-    """Edit task fields, optionally backfilling a completed task's result."""
+    """Edit task fields, optionally backfilling a completed task's result.
+
+    ``completion_contract`` is re-validated, refused on a ``done``/``archived`` card, and
+    audited with the old and new value (``contract_changed``) so an orchestrator can repair
+    a contract the card's own author set wrong without touching the database."""
+    if completion_contract is not None:
+        from hermes_cli.kanban_pr_acceptance import validate_contract
+        completion_contract = validate_contract(completion_contract)
     changed_fields = [
-        field for field, value in (("title", title), ("body", body), ("priority", priority))
+        field for field, value in (("title", title), ("body", body), ("priority", priority),
+                                   ("completion_contract", completion_contract))
         if value is not None
     ]
     with write_txn(conn):
         status = _task_status(conn, task_id)
         if status is None or (result is not None and status != "done"):
             return False
+        if completion_contract is not None and status in ("done", "archived"):
+            return False
+        old_contract = None
+        if completion_contract is not None:
+            old_contract = conn.execute(
+                "SELECT completion_contract FROM tasks WHERE id = ?", (task_id,)).fetchone()[0]
         assignments = []
         params = []
-        for field, value in (("title", title), ("body", body), ("priority", priority)):
+        for field, value in (("title", title), ("body", body), ("priority", priority),
+                             ("completion_contract", completion_contract)):
             if value is not None:
                 assignments.append(f"{field} = ?")
                 params.append(value)
@@ -3075,8 +3091,12 @@ def edit_task(
         )
         if priority is not None:
             _append_event(conn, task_id, "reprioritized", {"priority": priority})
+        if completion_contract is not None:
+            _append_event(conn, task_id, "contract_changed", {
+                "from": old_contract, "to": completion_contract, "actor": actor})
         if result is None:
-            non_priority_fields = [field for field in changed_fields if field != "priority"]
+            non_priority_fields = [field for field in changed_fields
+                                   if field not in ("priority", "completion_contract")]
             if non_priority_fields:
                 _append_event(conn, task_id, "edited", {"fields": non_priority_fields})
         else:
@@ -3470,55 +3490,6 @@ def request_changes(
             run_id=run_id,
         )
     return True, implementer
-
-
-def promote_task(
-    conn: sqlite3.Connection, task_id: str, *, actor: str, reason: Optional[str] = None,
-    dry_run: bool = False,
-) -> tuple[bool, Optional[str]]:
-    """Operator promotion ``todo``/``blocked`` -> ``ready`` with an audit event.
-    Refused while a parent is unfinished; ``dry_run`` only validates.
-    Returns ``(ok, reason)``."""
-    cur_status = _task_status(conn, task_id)
-    if cur_status is None:
-        return False, f"task {task_id} not found"
-
-    if cur_status not in ("todo", "blocked"):
-        return False, (
-            f"task {task_id} is {cur_status!r}; promote only applies to "
-            f"'todo' or 'blocked'"
-        )
-
-    # No override: claim_task demotes ready -> todo on an undone parent whichever
-    # writer set 'ready', so a forced promotion would only report a success the
-    # first claim silently reverts (#106195). The dependency itself is the knob.
-    parents = conn.execute(
-        "SELECT t.id, t.status FROM tasks t "
-        "JOIN task_links l ON l.parent_id = t.id "
-        "WHERE l.child_id = ?", (task_id,),
-    ).fetchall()
-    unsatisfied = [p["id"] for p in parents if p["status"] not in ("done", "archived")]
-    if unsatisfied:
-        return False, (
-            f"unsatisfied parent dependencies: {', '.join(unsatisfied)} "
-            f"(the ready -> running claim re-checks parents, so promotion cannot "
-            f"bypass them; complete the parents or drop the link with "
-            f"`hermes kanban unlink <parent_id> {task_id}`)"
-        )
-
-    if dry_run:
-        return True, None
-
-    with write_txn(conn):
-        upd = conn.execute(
-            "UPDATE tasks SET status = 'ready' "
-            "WHERE id = ? AND status IN ('todo', 'blocked')", (task_id,),
-        )
-        if upd.rowcount != 1:
-            return False, f"task {task_id} status changed during promotion"
-        _append_event(conn, task_id, "promoted_manual", {"actor": actor, "reason": reason})
-
-    return True, None
 
 
 def _reclaim_dangling_run(
@@ -4180,6 +4151,7 @@ from hermes_cli.kanban_db_workspace import (
     _scratch_workspace,
 )
 from hermes_cli.kanban_db_schedule import schedule_task, wake_due_scheduled
+from hermes_cli.kanban_db_promote import promote_task
 from hermes_cli.kanban_db_dispatch import (
     DEFAULT_FAILURE_LIMIT,
     DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS,
