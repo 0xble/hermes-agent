@@ -4,7 +4,6 @@ A wait for a server's "ready" line or a test runner's summary used to run to its
 timeout while the process kept going, so a waiting worker held its slot for nothing.
 """
 
-import threading
 import time
 
 import pytest
@@ -42,18 +41,19 @@ def test_wait_returns_at_once_when_pattern_already_printed(registry):
 
 def test_wait_returns_when_pattern_appears_mid_wait_not_at_timeout(registry):
     session = _running(registry, "proc_later", output="collecting\n")
+    idle = session._completion_event.wait
+    idle_calls = []
 
-    def print_later():
-        time.sleep(0.3)
-        session.output_buffer += "91 passed in 3.2s\n"
+    def output_arrives_while_idle(timeout=None):
+        # The first idle tick is where the runner prints its summary mid-wait.
+        idle_calls.append(timeout)
+        if len(idle_calls) == 1:
+            session.output_buffer += "91 passed in 3.2s\n"
+        return idle(timeout=0)
 
-    writer = threading.Thread(target=print_later)
-    writer.start()
+    session._completion_event.wait = output_arrives_while_idle
     started = time.monotonic()
-    try:
-        result = registry.wait("proc_later", timeout=10, until_pattern=" passed in ")
-    finally:
-        writer.join(timeout=5)
+    result = registry.wait("proc_later", timeout=10, until_pattern=" passed in ")
 
     elapsed = time.monotonic() - started
     assert result["status"] == "matched", result

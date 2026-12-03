@@ -53,9 +53,10 @@ from tools.process_registry_results import (
     save_cut_pending_result,
 )
 from tools.process_registry_env_log import fallback_exit_code, log_delta_command, parse_log_delta_reply
-from tools.process_registry_wait import monotonic as _monotonic, plan_for as _wait_plan
+from tools.process_registry_wait import max_wait_timeout, monotonic as _monotonic, pattern_error as _wait_pattern_error
+from tools.process_registry_wait import pattern_seen as _wait_pattern_seen, plan_for as _wait_plan
+from tools.process_registry_wait import process_deadline_floor, timeout_result as _wait_timeout_result
 from tools.process_registry_wsl import _is_wsl_launcher_command
-from tools.process_registry_wait import max_wait_timeout, process_deadline_floor
 
 logger = logging.getLogger(__name__)
 
@@ -2035,14 +2036,11 @@ class ProcessRegistry(ProcessReadersMixin, ProcessTerminationMixin, ProcessCheck
         return result
 
     def wait(self, session_id: str, timeout: int | None = None, until_pattern: str | None = None) -> dict:
-        """Block until the process exits, ``until_pattern`` appears in its output, the
-        timeout elapses, the user interrupts, or a mid-turn user message (steer/redirect →
-        ``request_yield``) releases the wait.
-        ``timeout`` defaults per ``process_registry_wait.wait_plan`` and is clamped by
-        TERMINAL_TIMEOUT. ``until_pattern`` is a plain substring matched against the
-        retained output tail, so output that already appeared counts. Returns a dict
-        with status exited|matched|timeout|interrupted|not_found|error and an output snapshot."""
-        from tools.ansi_strip import strip_ansi
+        """Block until the process exits, ``until_pattern`` (plain substring, already-printed output
+        counts) appears, the timeout elapses, the user interrupts, or a mid-turn user message
+        (steer/redirect → ``request_yield``) releases the wait. ``timeout`` defaults per
+        ``process_registry_wait.wait_plan``, clamped by TERMINAL_TIMEOUT. Returns a dict with status
+        exited|matched|timeout|interrupted|not_found|error and an output snapshot."""
         from tools.interrupt import consume_yield as _consume_yield, is_interrupted as _is_interrupted
 
         max_timeout = max_wait_timeout()
@@ -2050,8 +2048,8 @@ class ProcessRegistry(ProcessReadersMixin, ProcessTerminationMixin, ProcessCheck
         # falsy and would silently fall through to the default wait.
         if timeout is not None and timeout <= 0:
             return {"status": "error", "error": f"timeout must be positive (got {timeout})"}
-        if until_pattern is not None and (not isinstance(until_pattern, str) or not until_pattern):
-            return {"status": "error", "error": "until_pattern must be a non-empty string"}
+        if (pattern_error := _wait_pattern_error(until_pattern)) is not None:
+            return pattern_error
         session = self.get(session_id)
         if session is None:
             return _not_found(session_id)
@@ -2072,10 +2070,9 @@ class ProcessRegistry(ProcessReadersMixin, ProcessTerminationMixin, ProcessCheck
                 self._completion_consumed.add(session_id)
                 self._completion_consumed.add(session.id)
                 result = self._exit_snapshot(session, "exited")
-            elif until_pattern and until_pattern in strip_ansi(session.output_buffer):
-                result = {
-                    "status": "matched", "command": session.command, "output": _output_tail(session, 1000),
-                    "process_running": True, "matched_pattern": until_pattern}
+            elif _wait_pattern_seen(session, until_pattern):
+                result = {"status": "matched", "command": session.command, "output": _output_tail(session, 1000),
+                          "process_running": True, "matched_pattern": until_pattern}
             elif _is_interrupted():
                 result = {
                     "status": "interrupted", "command": session.command, "output": _output_tail(session, 1000),
@@ -2098,17 +2095,7 @@ class ProcessRegistry(ProcessReadersMixin, ProcessTerminationMixin, ProcessCheck
             if remaining <= 0:
                 break
             session._completion_event.wait(timeout=min(1.0, remaining))
-        result = {
-            "status": "timeout", "command": session.command, "output": _output_tail(session, 1000),
-            # Not a failure — models re-issued identical waits after misreading this as an error.
-            "process_running": True}
-        base_note = (
-            f"Wait window of {effective_timeout}s elapsed — the process is still running. This is not an error.")
-        if session.started_at:
-            base_note += f" Uptime: {int(time.time() - session.started_at)}s."
-        base_note += guidance
-        result["timeout_note"] = f"{timeout_note}. {base_note}" if timeout_note else base_note
-        return result
+        return _wait_timeout_result(session, _output_tail(session, 1000), effective_timeout, guidance, timeout_note)
 
     @staticmethod
     def _exit_snapshot(session: ProcessSession, status: str) -> dict:
@@ -3129,10 +3116,7 @@ PROCESS_SCHEMA = {
                 "type": "integer",
                 "description": "Log line offset (default: last 200)."
             },
-            "until_pattern": {
-                "type": "string",
-                "description": "'wait' only: return status 'matched' as soon as this plain substring is in the process output (already-printed output counts), instead of waiting for exit or the timeout."
-            },
+            "until_pattern": {"type": "string", "description": "'wait' only: return status 'matched' as soon as this plain substring is in the process output (already-printed output counts), instead of waiting for exit or the timeout."},
             "acknowledge": {"type": "boolean", "description": "'poll' on an exited process: you handled its result, so skip its notify_on_complete turn."},
             "limit": {
                 "type": "integer",
@@ -3199,8 +3183,7 @@ def _list_processes(task_id, node=None) -> dict:
 _SESSION_ACTIONS = {
     "poll": (lambda sid, a: process_registry.poll(sid, acknowledge=a.get("acknowledge") is True), True),
     "log": (lambda sid, a: process_registry.read_log(sid, offset=a.get("offset"), limit=a.get("limit", 200)), True),
-    "wait": (lambda sid, a: process_registry.wait(
-        sid, timeout=a.get("timeout"), until_pattern=a.get("until_pattern")), True),
+    "wait": (lambda sid, a: process_registry.wait(sid, timeout=a.get("timeout"), until_pattern=a.get("until_pattern")), True),
     "kill": (lambda sid, a: process_registry.kill_process(sid), True),
     "write": (lambda sid, a: process_registry.write_stdin(sid, str(a.get("data", ""))), False),
     "submit": (lambda sid, a: process_registry.submit_stdin(sid, str(a.get("data", ""))), False),

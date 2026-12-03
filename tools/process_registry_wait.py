@@ -117,6 +117,32 @@ def wait_plan(
         reason = "The completion notice is not available to this session."
     return (max_timeout, f" {reason} Before finishing, wait again with a bounded timeout or kill it.")
 
+def pattern_error(until_pattern) -> dict | None:
+    """Error result for an ``until_pattern`` that is set but not a non-empty string."""
+    if until_pattern is None or (isinstance(until_pattern, str) and until_pattern):
+        return None
+    return {"status": "error", "error": "until_pattern must be a non-empty string"}
+
+
+def pattern_seen(session, until_pattern: str | None) -> bool:
+    """True when ``until_pattern`` is in the session's ANSI-stripped retained output."""
+    from tools.ansi_strip import strip_ansi
+
+    return bool(until_pattern) and until_pattern in strip_ansi(session.output_buffer)
+
+
+def timeout_result(session, output: str, effective_timeout: float, guidance: str, timeout_note: str | None) -> dict:
+    """Result for a wait whose window elapsed while the process kept running."""
+    # Not a failure: models re-issued identical waits after misreading this as an error.
+    result = {"status": "timeout", "command": session.command, "output": output, "process_running": True}
+    note = f"Wait window of {effective_timeout}s elapsed — the process is still running. This is not an error."
+    if session.started_at:
+        note += f" Uptime: {int(time.time() - session.started_at)}s."
+    note += guidance
+    result["timeout_note"] = f"{timeout_note}. {note}" if timeout_note else note
+    return result
+
+
 def max_wait_timeout() -> int:
     """``TERMINAL_TIMEOUT`` (capped at 60 s for a Kanban worker): the default wait, and the cap on a requested one."""
     try:
