@@ -123,6 +123,12 @@ async def telegram_topic_tool(args: dict, **_kwargs: Any) -> str:
     from gateway.telegram_topic_sessions import TopicSpec, create_topic_session, edit_topic_session
     from gateway.outbound.send import _dispatch_on_gateway_loop
 
+    name = str(args.get("name") or "").strip()
+    if str(args.get("action") or "").strip().lower() in {"create", "edit"} and name and not args.get("verbatim"):
+        from agent.title_generator import _title_preferences
+        refusal = check_topic_name(name, _title_preferences()["case_style"])
+        if refusal:
+            return tool_error(refusal)
     runner = _live_runner()
     if runner is None:
         return tool_error("telegram_topic needs the running gateway.")
@@ -134,11 +140,6 @@ async def telegram_topic_tool(args: dict, **_kwargs: Any) -> str:
         return tool_error("action must be create, edit, retire or cancel_retire.")
     spec = TopicSpec(**{field: str(args.get(field) or "").strip()
                         for field in ("name", "icon", "model", "provider", "reasoning", "message")})
-    if action in {"create", "edit"} and spec.name and not args.get("verbatim"):
-        from agent.title_generator import _title_preferences
-        refusal = check_topic_name(spec.name, _title_preferences()["case_style"])
-        if refusal:
-            return tool_error(refusal)
     if action in {"retire", "cancel_retire"}:
         from gateway.telegram_retire import request
         if args.get("thread_id") and str(args["thread_id"]) != str(source.thread_id):
