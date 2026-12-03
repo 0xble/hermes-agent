@@ -54,7 +54,7 @@ from hermes_cli.goal_evidence import (
 from hermes_cli.goals_revisions import GoalRevisionsMixin
 from hermes_cli.goals_autonomy import (
     AUTONOMY_CONTINUATION_TEMPLATE, GoalAutonomyMixin, goal_autonomy_enabled, migrate_autonomous_goal,
-    autonomous_verdict, retire_goal,
+    acted_tool_names, autonomous_verdict, retire_goal,
 )
 from hermes_cli.goals_status import GoalStatusMixin
 from hermes_cli.goals_peers import GoalPeersMixin, parse_pending_peers, validate_peer_completion
@@ -1878,6 +1878,24 @@ def _render_background_block(background_processes: Optional[list[dict[str, Any]]
     return JUDGE_BACKGROUND_BLOCK_TEMPLATE.format(background_lines="\n".join(lines))
 
 
+def _called_tool_names(tool: str, arguments: str) -> list[str]:
+    """Tool names one recorded call ran, read from its untruncated arguments.
+
+    A ``tool_call`` bridge row runs the tools named in ``calls``. Reading the full arguments, not
+    the clipped ``call`` text, keeps a long message body from hiding the name.
+    """
+    if tool != "tool_call":
+        return [tool]
+    try:
+        data = json.loads(arguments)
+    except (TypeError, ValueError):
+        return []
+    calls = data.get("calls") if isinstance(data, dict) else None
+    if not isinstance(calls, list):
+        calls = [data] if isinstance(data, dict) else []
+    return [str(c["name"]) for c in calls if isinstance(c, dict) and isinstance(c.get("name"), str)]
+
+
 def _evidence_tool_excluded(name: str) -> bool:
     return name in _EVIDENCE_EXCLUDED_TOOLS or name.startswith(_EVIDENCE_EXCLUDED_TOOL_PREFIXES)
 
@@ -1948,7 +1966,8 @@ def collect_goal_evidence(session_id: Optional[str], since: float = 0.0, *,
             call_text = redact_sensitive_text(call_text, force=True)
             output = redact_sensitive_text(output, force=True)
         entries.append({"tool": name, "call": call_text, "output": output,
-                        "timestamp": float(row.get("timestamp") or 0.0)})
+                        "timestamp": float(row.get("timestamp") or 0.0),
+                        "called": _called_tool_names(name, args)})
     selected = entries if max_entries is None else entries[-max_entries:]
     return _EvidenceRows(selected, truncated=scan_truncated)
 
@@ -3591,6 +3610,10 @@ class GoalManager(GoalPeersMixin, GoalAutonomyMixin, GoalStatusMixin, GoalRevisi
         # Gates that just passed are deterministic evidence too, but their timestamp is a
         # presentation detail and must not affect no-progress identity.
         now = time.time()
+        acted = sorted(acted_tool_names(turn_evidence))
+        if acted:
+            evidence.append({"tool": "tool calls this turn", "call": ", ".join(acted), "timestamp": now,
+                             "output": "non-read-only tools the agent called in this turn"})
         evidence += [
             {"tool": "quality gate", "call": f"$ {g.command}", "timestamp": now,
              "output": f"exit {g.last_exit_code} (passed)\n{_tail((g.last_output_tail or '').strip(), _EVIDENCE_OUTPUT_CHARS)}".strip()}
@@ -3616,7 +3639,8 @@ class GoalManager(GoalPeersMixin, GoalAutonomyMixin, GoalStatusMixin, GoalRevisi
         outage_notice = "" if parse_failed else _judge_outage_notice(failed=bool(transport_failed))
 
         verdict, reason, wait_directive = autonomous_verdict(
-            state, verdict, reason, wait_directive, evidence=turn_evidence)
+            state, verdict, reason, wait_directive, evidence=turn_evidence,
+            scan_truncated=evidence_scan_truncated_for_turn)
         state.last_verdict = verdict
         state.last_reason = reason
         if verdict == "continue" and not silent_automatic:

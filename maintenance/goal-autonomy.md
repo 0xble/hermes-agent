@@ -203,14 +203,15 @@ and installed plugin activation require the separately controlled rollout.
 ## Breach Evidence
 
 A BLOCKED judgment records a permanent `hard_limit_breach` row only when the judge names, in
-`breach_tool`, the exact name of a non-read-only tool call recorded in the evidence of the turn just
-judged (case-insensitive, with `tool_call` bridge calls unwrapped to their inner names). Text alone
-(a draft shown for approval, a copy block, the user's report that they sent something), a tool name
+`breach_tool`, the exact name of a non-read-only tool the agent called in the turn just judged
+(case-insensitive). Evidence rows carry the called tool names read from the untruncated call
+arguments, with `tool_call` bridge calls unwrapped, and the judge is shown that list. Text alone (a
+draft shown for approval, a copy block, the user's report that they sent something), a tool name
 that only appears inside another call's arguments, a bridge name and a read-only shell command name
-nothing. A blocked verdict that names none is logged and records no row. Call text is clipped to
-240 characters before matching, so a bridged batch whose later call falls past that is not matched.
-Migrating a legacy blocked goal no longer records a breach, since no action evidence is stored with
-its reason.
+nothing. When the 120-message evidence scan dropped rows from the turn, any non-bridge, non-read
+name stands, since a missing row cannot disprove the call. A blocked verdict that names none is
+logged and records no row, and a send flagged a turn late is not recorded. Migrating a legacy
+blocked goal no longer records a breach, since no action evidence is stored with its reason.
 
 ## Retirement And Rollback
 

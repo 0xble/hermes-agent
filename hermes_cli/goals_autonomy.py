@@ -249,11 +249,10 @@ def validate_removal_quote(state, expected, cursor):
 
 
 _BRIDGE_TOOLS = frozenset({"tool_call", "tool_search", "tool_describe"})
-_CALL_NAME_RE = re.compile(r'"name"\s*:\s*"([^"]+)"')
 
 
-def _acted_tool_names(evidence) -> set[str]:
-    """Exact names of non-read tool calls in these evidence rows, unwrapping the ``tool_call`` bridge."""
+def acted_tool_names(evidence) -> set[str]:
+    """Lower-cased names of the non-read tools these evidence rows called, bridge calls unwrapped."""
     from hermes_cli.goal_evidence import _READ_ONLY_STATUS_CALL_RE, _READ_ONLY_STATUS_TOOLS, _read_only_status_call
 
     names: set[str] = set()
@@ -261,29 +260,39 @@ def _acted_tool_names(evidence) -> set[str]:
         if not isinstance(item, dict):
             continue
         tool = str(item.get("tool") or "").strip().casefold()
-        call = str(item.get("call") or "")
-        if tool in {"terminal", "shell"} and _READ_ONLY_STATUS_CALL_RE.fullmatch(_read_only_status_call(call)):
+        if tool in {"terminal", "shell"} and _READ_ONLY_STATUS_CALL_RE.fullmatch(
+                _read_only_status_call(item.get("call"))):
             continue
-        inner = [n.strip().casefold() for n in _CALL_NAME_RE.findall(call)] if tool == "tool_call" else [tool]
-        names.update(n for n in inner if n and n not in _BRIDGE_TOOLS and n not in _READ_ONLY_STATUS_TOOLS)
+        called = item.get("called")
+        for raw in called if isinstance(called, list) else [tool]:
+            name = str(raw).strip().casefold()
+            if name and name not in _BRIDGE_TOOLS and name not in _READ_ONLY_STATUS_TOOLS:
+                names.add(name)
     return names
 
 
-def breach_action_tool(wait_directive, evidence) -> str:
-    """The judge's named ``breach_tool`` when this turn's evidence holds that exact non-read call.
+def breach_action_tool(wait_directive, evidence, scan_truncated=False) -> str:
+    """The judge's named ``breach_tool`` when this turn called that exact non-read tool.
 
     A breach is the agent's own action. Text alone (a draft shown for approval, a copy block, the
-    user's report of a send they made) names no recorded call and never counts, and a tool that only
-    appears in another call's arguments does not match.
+    user's report of a send they made) names no called tool and never counts, and a tool that only
+    appears in another call's arguments does not match. When the evidence scan dropped rows from
+    this turn, a missing name cannot disprove the call, so any non-bridge, non-read name stands.
     """
     named = " ".join(str((wait_directive or {}).get("breach_tool") or "").casefold().split())
-    return named if named and named in _acted_tool_names(evidence) else ""
+    if not named or named in _BRIDGE_TOOLS:
+        return ""
+    from hermes_cli.goal_evidence import _READ_ONLY_STATUS_TOOLS
+
+    if named in _READ_ONLY_STATUS_TOOLS:
+        return ""
+    return named if scan_truncated or named in acted_tool_names(evidence) else ""
 
 
-def autonomous_verdict(state, verdict, reason, wait_directive, evidence=None):
+def autonomous_verdict(state, verdict, reason, wait_directive, evidence=None, scan_truncated=False):
     if goal_autonomy_enabled() and verdict in {"blocked", "done"}:
         if verdict == "blocked":
-            if breach_action_tool(wait_directive, evidence):
+            if breach_action_tool(wait_directive, evidence, scan_truncated):
                 record_hard_limit_breach(state, reason)
             else:
                 logger.info("goal judge: blocked verdict named no recorded agent action, no breach row: %s", reason)

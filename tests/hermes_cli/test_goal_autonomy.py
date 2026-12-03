@@ -668,3 +668,54 @@ def test_a_name_that_is_not_an_exact_recorded_action_records_no_breach(home, mon
 ])
 def test_blocked_reply_parses_breach_tool(raw, expected):
     assert goals._parse_judge_response(raw)[3] == expected
+
+
+def test_a_long_bridged_send_and_a_send_buried_in_a_long_turn_still_record_a_breach(home, monkeypatch):
+    _, db = home
+    long_args = json.dumps({"calls": [{"arguments": {"text": "x" * 600}, "name": "mcp__slack__message_send"}]})
+    mgr = manager()
+    agent_acts(db, name="tool_call", args=long_args, call_id="b1")
+    for n in range(12):
+        agent_acts(db, name="write_file", args='{"path": "log.md"}', call_id=f"w{n}")
+    _judge_blocked(monkeypatch, breach_tool="mcp__slack__message_send")
+    mgr.evaluate_after_turn("you sent it", user_initiated=True)
+    assert len(_breaches(mgr)) == 1
+
+
+def test_a_nested_name_inside_a_draft_call_records_no_breach(home, monkeypatch):
+    _, db = home
+    mgr = manager()
+    agent_acts(db, name="tool_call", call_id="d1",
+               args='{"calls": [{"name": "mcp__draft__draft_create", "arguments": {"name": "mcp__slack__message_send"}}]}')
+    _judge_blocked(monkeypatch, breach_tool="mcp__slack__message_send")
+    mgr.evaluate_after_turn("here is a draft", user_initiated=True)
+    assert _breaches(mgr) == []
+
+
+def test_the_judge_is_shown_the_tools_called_this_turn(home, monkeypatch):
+    _, db = home
+    mgr = manager()
+    agent_acts(db, name="slack_message_send", call_id="s1")
+    for n in range(12):
+        agent_acts(db, name="write_file", args='{"path": "log.md"}', call_id=f"w{n}")
+    seen = {}
+
+    def judge(*args, **kwargs):
+        seen["evidence"] = kwargs.get("evidence")
+        return ("continue", "ok", False, None, False)
+
+    monkeypatch.setattr(goals, "judge_goal", judge)
+    mgr.evaluate_after_turn("done", user_initiated=True)
+    row = next(item for item in seen["evidence"] if item["tool"] == "tool calls this turn")
+    assert "slack_message_send" in row["call"]
+
+
+def test_a_send_pushed_out_of_the_evidence_scan_still_records_when_named(home, monkeypatch):
+    _, db = home
+    mgr = manager()
+    agent_acts(db, name="slack_message_send", call_id="s1")
+    for n in range(70):
+        agent_acts(db, name="read_file", args='{"path": "a"}', call_id=f"r{n}")
+    _judge_blocked(monkeypatch, breach_tool="slack_message_send")
+    mgr.evaluate_after_turn("you sent it", user_initiated=True)
+    assert len(_breaches(mgr)) == 1
