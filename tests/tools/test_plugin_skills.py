@@ -281,6 +281,8 @@ class TestSkillViewQualifiedName:
         )
 
         assert result["success"] is True
+        from tools.skill_usage import flush_pending_bumps
+        assert flush_pending_bumps()  # usage bumps (and their lifecycle hook) run off the return path
         [loaded] = [event for _, event in events if event["action"] == "loaded"]
         assert loaded["provenance"] == "installed"
 

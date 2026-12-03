@@ -28,7 +28,7 @@ async def test_receipt_reads_state_db_off_the_owner_loop(tmp_path, monkeypatch):
         row = rt.admit_session_input(db, epoch=authority.epoch, principal_id='u', session_id='s',
                                      request_id='r1', payload={'text': 'x'})
         loop_thread, reads = threading.get_ident(), []
-        real_get, real_result = rt.get_session_admission, session_results.admission_result
+        real_get = rt.get_session_admission
 
         def recorded_get(*args, **kwargs):
             reads.append(('admission', threading.get_ident()))
