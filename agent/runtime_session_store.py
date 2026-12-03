@@ -23,11 +23,23 @@ import time
 logger = logging.getLogger(__name__)
 
 OWNER_RESTART_TIMEOUT = 90.0
+# The owner allows itself the transcript-write patience for the commit behind a worker request, so the
+# worker's answer wait must outlast it (plus dispatch and reply hops), or a slow-but-successful commit
+# books 'execution unknown'. Derived, so retuning the store's patience retunes this with it.
+_ANSWER_MARGIN_S = 15.0
+
+
+def worker_answer_timeout_s():
+    from hermes_state import SessionDB
+    return SessionDB._TRANSCRIPT_WRITE_PATIENCE_S + _ANSWER_MARGIN_S
+
+
 # A slow canonical write (WAL checkpoint, writer-lock queue) can outlast one 20 s answer wait while
 # the owner is healthy. The store resends the SAME journal entry to the same owner with this backoff
 # (the last delay repeats); no resend starts past the budget. The owner's (execution, sequence,
 # digest) receipt resolves a resend to the original commit.
 PERSIST_ANSWER_RETRY_SECONDS = 120.0
+
 PERSIST_ANSWER_RETRY_DELAYS = (1.0, 2.0, 4.0, 8.0, 15.0)
 # Owner answers that mean its write failed for now (the writer lock's patience ran out), not that
 # the entry is wrong: a resend that joined that write and got this answer resends again.
@@ -370,11 +382,12 @@ class WorkerRPC:
                     link = self._connection(deadline)
                     link.send(request_id, message)
                 try:
-                    response = link.receive(20)
+                    answer_timeout = worker_answer_timeout_s()
+                    response = link.receive(answer_timeout)
                 except TimeoutError as exc:
                     identity = ' '.join(f'{key}={params[key]}' for key in
                                         ('execution_id', 'session_id', 'generation') if key in params)
-                    raise WorkerAnswerTimeout(f'{method} phase=answer timeout=20s {identity}: {exc}') from exc
+                    raise WorkerAnswerTimeout(f'{method} phase=answer timeout={answer_timeout:g}s {identity}: {exc}') from exc
             except BaseException as exc:
                 # Outcome unknown once sent: surface the error; this call never resends, and the
                 # next call redials. Only the store resends, the identical journal entry, which the
