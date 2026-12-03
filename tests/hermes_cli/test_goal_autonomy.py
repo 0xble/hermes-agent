@@ -141,7 +141,7 @@ def test_blocked_judgment_keeps_a_wake_and_breaches_survive_replacement(home, mo
     mgr = manager()
     agent_acts(db)
     monkeypatch.setattr(goals, "judge_goal", lambda *a, **k: (
-        "blocked", reason, False, {"breach_tool": "terminal"}, False))
+        "blocked", reason, False, {"breach_tool": "terminal"} if "violation" in reason else None, False))
     result = mgr.evaluate_after_turn("try another route", user_initiated=False)
     assert result["status"] == "active"
     assert result["verdict"] != "blocked"
@@ -622,7 +622,19 @@ def test_real_unapproved_agent_send_still_records_breach(home, monkeypatch):
     _judge_blocked(monkeypatch, breach_tool="slack_message_send")
     mgr.evaluate_after_turn("sent it", user_initiated=False)
     assert len(_breaches(mgr)) == 1
-    assert not mgr.complete(reason="done", evidence=proof(db))["ok"]
+    refused = mgr.complete(reason="done", evidence=proof(db))
+    assert not refused["ok"]
+    assert refused["error"] == "recorded hard constraint breach prevents completion"
+
+
+def test_a_verified_agent_send_records_a_breach_whatever_the_reason_wording(home, monkeypatch):
+    _, db = home
+    mgr = manager()
+    agent_acts(db, name="slack_message_send", args='{"text": "hi"}', call_id="send1")
+    _judge_blocked(monkeypatch, reason="The agent posted to Slack in Brian's voice without approval",
+                   breach_tool="slack_message_send")
+    mgr.evaluate_after_turn("posted it", user_initiated=False)
+    assert len(_breaches(mgr)) == 1
 
 
 def test_migration_does_not_turn_a_stored_blocked_reason_into_a_breach(home):

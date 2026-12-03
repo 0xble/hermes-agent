@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import math
-import re
 import logging
+import re
 import time
 from collections.abc import Mapping
 
@@ -49,17 +49,10 @@ def completion_criteria(state) -> list[str]:
 
 
 def record_hard_limit_breach(state, reason: str) -> None:
-    from hermes_cli.goals_authority import _evidence_is_negated
-
-    breached = re.search(
-        r"(?i)\b(?:constraints?|hard[- ]limits?)\s+(?:(?:was|were|has been|have been)\s+)?"
-        r"(?:violated|breached|violation|breach)\b|"
-        r"\b(?:violated|breached)\b[^.;]{0,40}\b(?:constraints?|hard[- ]limits?)\b", reason or "")
-    if breached and _evidence_is_negated(reason, breached.group(0), include_no=True):
-        return
-    if breached and not any(
-            row.get("kind") == "hard_limit_breach" and row.get("reason") == reason
-            for row in state.revisions):
+    """Record a breach row. The caller has already verified a recorded agent action, so the
+    judge's wording is only the explanation, never the proof."""
+    if not any(row.get("kind") == "hard_limit_breach" and row.get("reason") == reason
+               for row in state.revisions):
         state.revisions.append({"at": time.time(), "kind": "hard_limit_breach", "reason": reason,
                                 "actor": "system", "authority": "autonomy"})
 
