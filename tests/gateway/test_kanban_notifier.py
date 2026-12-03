@@ -852,3 +852,28 @@ def test_review_requested_does_not_wake_a_notify_only_subscription(
     assert adapter.handled == [], (
         "notify-only subscriptions must not be woken by a review handoff"
     )
+
+
+def _crashed_subscription(infrastructure):
+    conn = kbc.connect()
+    try:
+        tid = kb.create_task(conn, title="crash alert", assignee="worker")
+        kbn.add_notify_sub(conn, task_id=tid, platform="telegram", chat_id="chat-1")
+        with conn:
+            kb._append_event(conn, tid, "crashed", {"error": "lost", **({"infrastructure": True} if infrastructure else {})})
+        return tid
+    finally:
+        conn.close()
+
+
+def test_kanban_notifier_skips_infrastructure_loss_but_reports_crash(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "infra.db"))
+    kb.init_db()
+    _crashed_subscription(infrastructure=True)
+    adapter = RecordingAdapter()
+    asyncio.run(_run_one_notifier_tick(monkeypatch, _make_runner(adapter)))
+    assert adapter.sent == []
+    _crashed_subscription(infrastructure=False)
+    adapter = RecordingAdapter()
+    asyncio.run(_run_one_notifier_tick(monkeypatch, _make_runner(adapter)))
+    assert len(adapter.sent) == 1
