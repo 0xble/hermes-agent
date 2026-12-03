@@ -361,6 +361,7 @@ def queue(tmp_path, monkeypatch):
     is red, the 2-parent batch commit (parents BASE, HEAD) that landed on main is green."""
     state = {"merged": True, "landed": LANDED, "app": QUEUE_APP, "requests": [], "urls": {},
              "commit_pulls": [], "run_meta": {},
+             "listed_pulls": [],
              "runs": {HEAD: [("qualification", "failure", QUEUE_APP), ("pr-checks", "success", QUEUE_APP)],
                       LANDED: [("qualification", "success", QUEUE_APP), ("qualification", "success", QUEUE_APP)]},
              # GitHub compare: status of the second ref relative to the first.
@@ -378,6 +379,8 @@ def queue(tmp_path, monkeypatch):
                         {"context": "qualification", "app": {"databaseId": state["app"]}}]}}}}}}
             elif "/commits/" in path and path.endswith("/pulls"):
                 value = [state["commit_pulls"]]
+            elif path.endswith("/pulls"):
+                value = state["listed_pulls"]
             elif "/actions/runs/" in path:
                 value = state["run_meta"].get(path.split("/")[-1], {})
             elif "/rules/branches/" in path or path.endswith("/statuses"):
@@ -522,6 +525,33 @@ def _drop(key, value=None):
     def edit(state):
         state["commit_pulls"][0].pop(key, None) if value is None else state["commit_pulls"][0].update({key: value})
     return edit
+
+
+@pytest.mark.platforms("posix")
+def test_batch_omitted_by_commit_pulls_is_found_by_listing(nested):
+    """GitHub's commit-pulls lookup is eventually consistent and sometimes returns only the PR
+    itself. The batch must still be found (through the closed-PR listing) and fully verified."""
+    from hermes_cli.kanban_pr_acceptance import collect_acceptance
+
+    nested["listed_pulls"] = nested["commit_pulls"]
+    nested["commit_pulls"] = [{"number": 7, "user": {"login": "dev"}, "head": {"ref": "feature/x"}}]
+    receipt = collect_acceptance("https://github.com/acme/repo/pull/7", None)
+    assert receipt["ok"], receipt
+    assert receipt["proof"] == "queue-batch"
+    assert receipt["landed"]["batch_sha"] == TIP
+
+
+@pytest.mark.platforms("posix")
+def test_listed_batch_keeps_every_guard(nested):
+    from hermes_cli.kanban_pr_acceptance import collect_acceptance
+
+    nested["listed_pulls"] = nested["commit_pulls"]
+    nested["commit_pulls"] = []
+    nested["runs"][TIP] = [("qualification", "failure", QUEUE_APP)]
+    assert not collect_acceptance("https://github.com/acme/repo/pull/7", None)["ok"]
+    nested["runs"][TIP] = [("qualification", "success", QUEUE_APP)]
+    nested["listed_pulls"][0]["user"] = {"login": "mallory"}
+    assert not collect_acceptance("https://github.com/acme/repo/pull/7", None)["ok"]
 
 
 NESTED_FAIL_CLOSED = {
