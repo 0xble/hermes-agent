@@ -571,11 +571,8 @@ async def execute_admission(authority, ref, row):
         return await execute(authority, ref, row, policy)
     local_policy = policy
     from gateway.session_managed_worker import managed_policy, admit_managed
-    from gateway.run_plugin_injection import reaction_admission
     policy = managed_policy(authority, ref)
     if policy is not None:
-        if reaction_admission(row):
-            raise RuntimeStoreError('permission_denied')  # this prototype does not convey policy across processes
         return await admit_managed(authority, ref, row, policy)
     live = authority.sessions[ref.session_id]
     route = live.route
