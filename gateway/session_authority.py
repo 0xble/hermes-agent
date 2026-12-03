@@ -846,13 +846,16 @@ class SessionAuthority:
 
     async def receipt(self, actor, ref, admission_id):
         self.authorize(actor, ref, 'session:submit')
-        row = get_session_admission(self.db, admission_id=admission_id)
+        # Taken before the read: authorize() proved the entry live, and the awaited read may outlast it.
+        live = self.sessions[ref.session_id]
+        # A worker read: receipt pollers hit this once per poll, and a state.db read on the owner loop
+        # stalled every session's turn (and workers' persist answers) under writer/prune contention.
+        row = await asyncio.to_thread(get_session_admission, self.db, admission_id=admission_id)
         if row is None or row['target_session_id'] != ref.session_id:
             raise RuntimeStoreError('not_found')
         from gateway.owner_identity import same_owner
         if not same_owner(row['principal_id'], actor.subject) and 'session:control' not in actor.capabilities:
             raise RuntimeStoreError('permission_denied')
-        live = self.sessions[ref.session_id]
         with live.event_stream.lock:
             # Read after the row: a terminal row whose completion is not yet published reads as
             # its claim, so a receipt poller never replays events that lack the completion frame.

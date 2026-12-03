@@ -946,6 +946,50 @@ def _error_fingerprint(error_text: str) -> str:
     return fp.lower().strip()
 
 
+# A worker that died because the host's state.db could not take its writes (the save-failure /
+# writer-lock family) says nothing about the card, and a retry after a cooldown usually works.
+_STORAGE_TRANSIENT_RE = re.compile(
+    r"couldn't save this conversation|holding the database|WriterMutexTimeout", re.IGNORECASE)
+# Consecutive uncharged storage retries per card before the next one is charged like any crash,
+# so a permanently broken database ends in a block instead of an endless loop.
+STORAGE_TRANSIENT_RETRY_LIMIT = 5
+_STORAGE_TRANSIENT_SCAN_LIMIT = STORAGE_TRANSIENT_RETRY_LIMIT + 1
+
+
+def _is_storage_transient(error_text: str) -> bool:
+    return bool(_STORAGE_TRANSIENT_RE.search(error_text or ""))
+
+
+def _storage_transient_streak(conn: sqlite3.Connection, task_id: str) -> int:
+    """Trailing closed runs marked ``storage_transient`` (charged or not); any other run ends it."""
+    rows = conn.execute(
+        "SELECT metadata FROM task_runs WHERE task_id = ? AND ended_at IS NOT NULL "
+        "ORDER BY id DESC LIMIT ?", (task_id, _STORAGE_TRANSIENT_SCAN_LIMIT)).fetchall()
+    streak = 0
+    for row in rows:
+        if _kb._json_dict(row["metadata"]).get("storage_transient") is not True:
+            break
+        streak += 1
+    return streak
+
+
+def _mark_storage_transient(conn: sqlite3.Connection, task_id: str, dead: "_DeadWorker") -> None:
+    """Book a crash whose output shows a transient state.db failure as infrastructure while the
+    card's streak is under :data:`STORAGE_TRANSIENT_RETRY_LIMIT`; past it the crash is charged."""
+    if dead.event_kind != "crashed" or dead.rate_limited or dead.terminal_provider or dead.owner_restart:
+        return
+    if not _is_storage_transient(dead.error_text):
+        return
+    dead.storage_transient = True
+    dead.event_payload["storage_transient"] = True
+    if _storage_transient_streak(conn, task_id) < STORAGE_TRANSIENT_RETRY_LIMIT:
+        dead.infrastructure = True
+        dead.event_payload["infrastructure"] = True
+    else:
+        dead.error_text = (f"state.db save failed {STORAGE_TRANSIENT_RETRY_LIMIT + 1} times in a row; "
+                           f"charged as a failure. {dead.error_text}")
+
+
 # ~96% of "clean exit without a terminal tool call" tasks complete on a later
 # run, so a protocol violation gets a bounded retry before the breaker trips.
 # The budget is a violation-only STREAK (``_protocol_violation_streak``),
@@ -1023,6 +1067,9 @@ class _DeadWorker:
     """The profile owner stopped or restarted under the attempt: re-queued, never charged."""
     infrastructure: bool = False
     """The host failed before task execution was possible: no charge, no breaker."""
+    storage_transient: bool = False
+    """Worker output shows a transient state.db save/writer-lock failure: never part of the systemic
+    fingerprint; uncharged while under ``STORAGE_TRANSIENT_RETRY_LIMIT``."""
 
     @property
     def run_outcome(self) -> str:
@@ -1172,6 +1219,7 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
             exit_code = managed_run_exit_code(conn, row["id"], pid, row["claim_lock"])
             dead = _classify_dead_worker(pid, row["claim_lock"], exit_code, task_id=row["id"], board=board)
             apply_attempt_note(conn, row["id"], pid, dead, exit_code=exit_code)
+            _mark_storage_transient(conn, row["id"], dead)
             retry_status = _kb._retry_status_for_run(conn, row["id"])
             dead.event_payload["retry_status"] = retry_status
             cur = conn.execute(
@@ -1231,8 +1279,8 @@ def _account_crashes(conn: sqlite3.Connection, crash_details: list) -> list[str]
     auto_blocked: list[str] = []
     fp_counts: dict[str, int] = {}
     for _, _, _, dead in crash_details:
-        if dead.infrastructure:
-            continue  # one host fault is not a same-error pattern across cards
+        if dead.infrastructure or dead.storage_transient:
+            continue  # a host fault is not a same-error pattern across cards
         fp = _error_fingerprint(dead.error_text)
         fp_counts[fp] = fp_counts.get(fp, 0) + 1
     for tid, pid, claimer, dead in crash_details:
@@ -1293,9 +1341,11 @@ def _account_crashes(conn: sqlite3.Connection, crash_details: list) -> list[str]
                 release_claim=False,
                 end_run=False,
                 event_payload_extra={"pid": pid, "claimer": claimer, "terminal_provider": True},
+                reason="terminal_provider",
             )
         else:
-            is_systemic = fp_counts.get(_error_fingerprint(error_text), 0) >= 3
+            is_systemic = (not dead.storage_transient
+                           and fp_counts.get(_error_fingerprint(error_text), 0) >= 3)
             extra = {"pid": pid, "claimer": claimer}
             if is_systemic:
                 # Trips at 1, below any ``failure_limit``: hold it for an operator.
@@ -1308,6 +1358,7 @@ def _account_crashes(conn: sqlite3.Connection, crash_details: list) -> list[str]
                 release_claim=False,
                 end_run=False,
                 event_payload_extra=extra,
+                reason="systemic_burst" if is_systemic else "retry_budget",
             )
         if tripped:
             auto_blocked.append(tid)
@@ -1375,6 +1426,7 @@ def _record_task_failure(
     end_run: bool = False,
     event_payload_extra: Optional[dict] = None,
     infrastructure: bool = False,
+    reason: str = "retry_budget",
 ) -> bool:
     """Record a non-success outcome and maybe trip the circuit breaker; every
     non-success path funnels through here so ``consecutive_failures`` stays
@@ -1393,6 +1445,9 @@ def _record_task_failure(
     with ``infrastructure: true`` but ``consecutive_failures`` is left alone and
     the breaker never trips; the card stays retryable and
     :func:`check_respawn_guard` spaces the retries.
+
+    ``reason`` names why a trip happened (``systemic_burst``, ``retry_budget`` or
+    ``terminal_provider``); it rides on the ``gave_up`` event and the closed run.
     """
     if failure_limit is None:
         failure_limit = DEFAULT_FAILURE_LIMIT
@@ -1462,6 +1517,7 @@ def _record_task_failure(
             "error": error,
             "trigger_outcome": outcome,
             "retry_status": retry_status,
+            "reason": reason,
         }
         run_id = None
         if end_run:
@@ -1474,6 +1530,7 @@ def _record_task_failure(
                     "effective_limit": effective_limit,
                     "limit_source": limit_source,
                     "retry_status": retry_status,
+                    "reason": reason,
                 },
             )
         if force_trip:

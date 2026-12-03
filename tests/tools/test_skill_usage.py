@@ -655,3 +655,42 @@ def test_is_locked_ignores_malformed_records_but_never_relaxes_a_truthy_flag(ski
     assert mod.is_locked("b") is True
     assert mod.is_locked("c") is False
     assert mod.is_locked("missing") is False
+
+
+def test_record_view_async_returns_while_usage_lock_is_held(skills_home):
+    """skill_view's bumps must not wait on the .usage.json lock, and must still land once it frees."""
+    import threading
+    import time
+
+    import tools.skill_usage as mod
+
+    entered, release = threading.Event(), threading.Event()
+
+    def _holder():
+        with mod._usage_file_lock():
+            entered.set()
+            release.wait(10)
+
+    t = threading.Thread(target=_holder)
+    t.start()
+    assert entered.wait(5)
+    # A worker thread contends from another thread's perspective only across fds; flock on separate fds blocks.
+    started = time.monotonic()
+    mod.record_view_async("busy-skill", task_id="t", session_id="s")
+    assert time.monotonic() - started < 0.5
+    assert not mod.flush_pending_bumps(0.3)  # still blocked behind the holder
+    release.set()
+    t.join()
+    assert mod.flush_pending_bumps(10)
+    rec = mod.get_record("busy-skill")
+    assert rec["view_count"] == 1 and rec["use_count"] == 1
+
+
+def test_record_view_async_preserves_every_bump_in_order(skills_home):
+    import tools.skill_usage as mod
+
+    for _ in range(25):
+        mod.record_view_async("many", task_id=None, session_id=None)
+    assert mod.flush_pending_bumps(20)
+    rec = mod.get_record("many")
+    assert rec["view_count"] == 25 and rec["use_count"] == 25
