@@ -30,6 +30,7 @@ Contract tests: `tests/hermes_cli/test_kanban_host_cap.py`, `tests/hermes_cli/te
   cooldown spaces the next attempt. An unknown receipt, lost channel, or timed-out persistence
   acknowledgement is not startup proof. A matching bound interpreter's durable result can
   resolve an unknown receipt without inventing a successful run.
+- Worker exits reporting `gateway restarted or became unavailable` or `Kanban owner refused: storage_unavailable` use the existing storage-transient cooldown and 5-consecutive-retry limit. They do not trip or contribute to a systemic burst. A plain `Kanban execution unknown; retained by owner` stays charged and is not auto-replayed as infrastructure. Regression: `tests/hermes_cli/test_kanban_gateway_loss_infrastructure.py`.
 - A `completed` or `review_requested` wake carries the run's full summary (the task result for
   legacy rows), up to 16,000 characters with a pointer to `hermes kanban show` for the rest, and
   its guidance precedes the handoff. The event payload keeps its 400-character first line, which
