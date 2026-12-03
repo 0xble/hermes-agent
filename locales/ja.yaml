@@ -773,6 +773,7 @@ gateway:
     drain_queued: "⏳ ゲートウェイは{action}です — 復帰後の次のターンにキューしました。"
     drain_rejected: "⏳ ゲートウェイは{action}のため、現在は次のターンを受け付けていません。"
     drain_rejected_new_work: "⏳ ゲートウェイは{action}のため、現在は新しい作業を受け付けていません。"
+    storage_wait: "⏳ Hermes のストレージが現在混み合っています。メッセージはキューに入り、空き次第実行されます。"
     demoted_tail: " — メッセージは完了後に処理されるようキューしました (/stop ですべてキャンセルできます)。"
     deferred_dropped: "⚠️ `/{command}` は実行されませんでした：その前に Hermes が再起動または再接続しました。まだ必要なら再送してください。"
     elapsed_min: "{minutes} 分経過"

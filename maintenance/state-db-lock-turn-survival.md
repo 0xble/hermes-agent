@@ -2,7 +2,8 @@
 
 Load this unit when changing session turn-lease refresh (`agent/turn_facade_lease.py`,
 `SessionDB.refresh_session_turn_lease`, `session_turn_lease_expires_at`) or the
-silent-tool-tail branch of `agent/turn_finalizer.py`.
+silent-tool-tail branch of `agent/turn_finalizer.py`, or native admission's write retry
+(`SessionAuthority._through_writer_lock`).
 
 Fork patch identity: `state-db-lock-turn-survival`.
 
@@ -19,6 +20,24 @@ Fork patch identity: `state-db-lock-turn-survival`.
 - When the post-tool flush fails and the tool round exits `session_persistence_failed`,
   the finalizer keeps that reason and its cause (`session_persistence_failed:locked`).
   The silent-tool-tail close must not overwrite it with `pending_tool_result`.
+- A native admission whose route reservation or admission write is refused by a held writer
+  (`WriterMutexTimeout`, or SQLite busy past its patience) is retried, not failed. The refusal
+  comes before BEGIN, so nothing committed: `SessionAuthority._through_writer_lock` reruns the same
+  write (same request id, same media capture) with capped backoff (0.5 s to 5 s). The person's
+  chat gets one temporary `gateway.busy.storage_wait` notice, never `gateway.notify.turn_error`.
+  Drain, retirement and a later /stop or /new of the chat still end the wait through their own
+  refusals. Contract test: `tests/gateway/test_native_admission_writer_lock.py`.
+
+## 2026-12-03 dropped messages (#6594)
+
+At 8:48 AM, 9:25 AM and 12:55 PM PT, Telegram messages hit the in-process writer mutex past its
+20 s patience during state.db lock storms. `_process_message_background` logged
+`Error handling message: database is locked (in-process state.db writer mutex exceeded write
+patience)` and sent "Sorry, I encountered an error." The message was never run or retried.
+Upstream main (`823f78ec86f`) has the same unretried `tracked_write` admission, so this is a
+fork patch. Retire it when upstream retries a lock-refused native admission, or when writes no
+longer wait on an in-process mutex past the ingress's tolerance. Roll back by reverting the
+commit carrying `Fork-Patch: state-db-lock-turn-survival; retry lock-refused native admission`.
 
 ## 2026-10-09 incident
 
@@ -55,4 +74,5 @@ fork sync includes it. If upstream changes B before merging, take upstream's ver
 
 **Rollback:** revert the six backport commits. Each touches only the files above.
 
-Contract tests: `tests/agent/test_turn_facade_lease.py`, `tests/agent/test_turn_finalizer_interrupt_alternation.py`.
+Contract tests: `tests/agent/test_turn_facade_lease.py`, `tests/agent/test_turn_finalizer_interrupt_alternation.py`,
+`tests/gateway/test_native_admission_writer_lock.py`.
