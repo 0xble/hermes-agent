@@ -90,6 +90,10 @@ def _bootstrap(authority, ref, row, policy, scope, text=None):
     # This owner consumes the worker's ACTIVITY_FRAME, often enough for its wedge timeout.
     from gateway.run import _float_env
     request['activity_frames_v1'] = {'interval': activity_interval(_float_env("HERMES_AGENT_TIMEOUT", 1800))}
+    # Only the dispatcher's trusted marker makes a turn the card's own work; an operator's prompt
+    # on the same live card session is a person waiting on the reply.
+    if 'kanban_card_v1' in row['payload']:
+        request['kanban_card_v1'] = True
     config, model = _worker_config_and_model(authority, policy)
     hydrated = replace(policy, model=model, config_json=json.dumps(config), request_json=json.dumps(request),
                        terminal_json=json.dumps(terminal), credential_ref=None, config_secret_ref=None)
