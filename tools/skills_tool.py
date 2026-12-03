@@ -845,18 +845,21 @@ def _skill_view_with_bump(args, **kw):
     # possibly-pruned transcript copy (#95976). No dedup in the fork; None also keeps its views
     # out of the parent's bucket.
     dedup_task_id = None if is_background_review() else task_id
+    _t0 = time.monotonic()
     result = skill_view(name, file_path=args.get("file_path"), task_id=task_id)
+    if (_elapsed := time.monotonic() - _t0) >= 2.0:
+        logger.warning("skill_view(%s) read stage took %.1fs", name, _elapsed)
     with suppress(Exception):
         parsed = json.loads(result)
         if isinstance(parsed, dict) and parsed.get("success"):
             if (stub := dedup_skill_view(dedup_task_id, name, args.get("file_path"), parsed, result)) is not None:
                 return stub
             if resolved := parsed.get("name") or name:  # qualified forms return the canonical name
-                from tools.skill_usage import bump_use, bump_view
-                bump_view(str(resolved))
+                from tools.skill_usage import record_view_async
                 # Viewing is actively loading the skill to act on it — that counts as use
-                # (the curator's stale timer keys off last_used_at).
-                bump_use(str(resolved), task_id=kw.get("task_id"), session_id=kw.get("session_id"))
+                # (the curator's stale timer keys off last_used_at). Recorded off the return path:
+                # the .usage.json flock must never delay the skill text.
+                record_view_async(str(resolved), task_id=kw.get("task_id"), session_id=kw.get("session_id"))
     return result
 
 
