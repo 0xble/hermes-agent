@@ -253,15 +253,14 @@ _BRIDGE_TOOLS = frozenset({"tool_call", "tool_search", "tool_describe"})
 
 def acted_tool_names(evidence) -> set[str]:
     """Lower-cased names of the non-read tools these evidence rows called, bridge calls unwrapped."""
-    from hermes_cli.goal_evidence import _READ_ONLY_STATUS_CALL_RE, _READ_ONLY_STATUS_TOOLS, _read_only_status_call
+    from hermes_cli.goal_evidence import _READ_ONLY_STATUS_TOOLS, _evidence_only_read_only_status
 
     names: set[str] = set()
     for item in evidence or []:
         if not isinstance(item, dict):
             continue
         tool = str(item.get("tool") or "").strip().casefold()
-        if tool in {"terminal", "shell"} and _READ_ONLY_STATUS_CALL_RE.fullmatch(
-                _read_only_status_call(item.get("call"))):
+        if tool != "tool_call" and _evidence_only_read_only_status([item]):
             continue
         called = item.get("called")
         for raw in called if isinstance(called, list) else [tool]:

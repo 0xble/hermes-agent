@@ -650,6 +650,8 @@ def test_a_bridged_send_and_a_differently_cased_name_still_record_a_breach(home,
     ("tool_call", '{"calls": [{"name": "mcp__slack__messages"}]}', "tool_call"),
     ("terminal", '{"command": "git status"}', "terminal"),
     ("write_file", '{"path": "a", "content": "x"}', "a"),
+    ("browser_console", '{"clear": false}', "browser_console"),
+    ("tool_call", '{"calls": [{"name": "terminal", "arguments": {"command": "git status"}}]}', "terminal"),
 ])
 def test_a_name_that_is_not_an_exact_recorded_action_records_no_breach(home, monkeypatch, name, args, named):
     _, db = home

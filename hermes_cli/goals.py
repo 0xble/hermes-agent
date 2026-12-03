@@ -1893,7 +1893,17 @@ def _called_tool_names(tool: str, arguments: str) -> list[str]:
     calls = data.get("calls") if isinstance(data, dict) else None
     if not isinstance(calls, list):
         calls = [data] if isinstance(data, dict) else []
-    return [str(c["name"]) for c in calls if isinstance(c, dict) and isinstance(c.get("name"), str)]
+    names = []
+    for c in calls:
+        if not isinstance(c, dict) or not isinstance(c.get("name"), str):
+            continue
+        inner = c.get("arguments")
+        inner = inner if isinstance(inner, dict) else {}
+        # A bridged call is judged like a direct one, so a read-only shell command is no action.
+        if _evidence_only_read_only_status([{"tool": c["name"], "call": json.dumps(inner)}]):
+            continue
+        names.append(c["name"])
+    return names
 
 
 def _evidence_tool_excluded(name: str) -> bool:
