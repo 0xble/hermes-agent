@@ -96,10 +96,12 @@ async def test_queued_terminal_turn_owns_wait_age(
 
     persisted = goals.load_goal(entry.session_id)
     assert persisted is not None
-    if rearm_in_terminal:
+    if rearm_in_terminal or origin is None:
+        # A typed terminal turn does not lift an explicit timed wait either.
         judge.assert_not_called()
-        assert persisted.waiting_since == starts[-1] + 1
         assert persisted.waiting_until > clock[0]
+        if rearm_in_terminal:
+            assert persisted.waiting_since == starts[-1] + 1
     else:
         judge.assert_called_once()
         assert persisted.waiting_since == 0
