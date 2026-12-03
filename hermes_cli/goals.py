@@ -43,10 +43,7 @@ from hermes_cli.goals_contract_items import (
 )
 from hermes_cli.goal_evidence import (
     JUDGE_EVIDENCE_BLOCK_TEMPLATE,
-    JUDGE_BACKGROUND_BLOCK_TEMPLATE,
-    _called_tool_names,
-    _render_background_block,
-    _truncate,
+    JUDGE_BACKGROUND_BLOCK_TEMPLATE, _called_tool_names, _render_background_block, _truncate,
     _READ_ONLY_STATUS_CALL_RE,
     _READ_ONLY_STATUS_TOOLS,
     _read_only_status_call,
@@ -1808,9 +1805,8 @@ def _parse_judge_response(raw: str) -> tuple[str, str, bool, Optional[dict[str, 
     if verdict not in {"done", "blocked", "continue", "wait"}:
         verdict = "continue"
     if verdict == "blocked":
-        breach_tool = data.get("breach_tool")
-        return verdict, reason, False, ({"breach_tool": breach_tool.strip()}
-                                        if isinstance(breach_tool, str) and breach_tool.strip() else None)
+        named = data.get("breach_tool")
+        return verdict, reason, False, {"breach_tool": named.strip()} if isinstance(named, str) and named.strip() else None
     if verdict != "wait":
         return verdict, reason, False, None
 
@@ -1920,7 +1916,6 @@ def collect_goal_evidence(session_id: Optional[str], since: float = 0.0, *,
                         "called": _called_tool_names(name, args)})
     selected = entries if max_entries is None else entries[-max_entries:]
     return _EvidenceRows(selected, truncated=scan_truncated)
-
 
 
 def _evidence_for_turn(evidence: Optional[list[dict[str, Any]]], previous_turn_at: float) -> list[dict[str, Any]]:
