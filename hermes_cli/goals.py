@@ -3639,8 +3639,7 @@ class GoalManager(GoalPeersMixin, GoalAutonomyMixin, GoalStatusMixin, GoalRevisi
         outage_notice = "" if parse_failed else _judge_outage_notice(failed=bool(transport_failed))
 
         verdict, reason, wait_directive = autonomous_verdict(
-            state, verdict, reason, wait_directive, evidence=turn_evidence,
-            scan_truncated=evidence_scan_truncated_for_turn)
+            state, verdict, reason, wait_directive, evidence=turn_evidence)
         state.last_verdict = verdict
         state.last_reason = reason
         if verdict == "continue" and not silent_automatic:

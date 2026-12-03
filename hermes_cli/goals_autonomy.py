@@ -271,13 +271,13 @@ def acted_tool_names(evidence) -> set[str]:
     return names
 
 
-def breach_action_tool(wait_directive, evidence, scan_truncated=False) -> str:
+def breach_action_tool(wait_directive, evidence) -> str:
     """The judge's named ``breach_tool`` when this turn called that exact non-read tool.
 
     A breach is the agent's own action. Text alone (a draft shown for approval, a copy block, the
     user's report of a send they made) names no called tool and never counts, and a tool that only
-    appears in another call's arguments does not match. When the evidence scan dropped rows from
-    this turn, a missing name cannot disprove the call, so any non-bridge, non-read name stands.
+    appears in another call's arguments does not match. Fails closed: a call that fell outside the
+    bounded evidence scan is not recorded.
     """
     named = " ".join(str((wait_directive or {}).get("breach_tool") or "").casefold().split())
     if not named or named in _BRIDGE_TOOLS:
@@ -286,13 +286,13 @@ def breach_action_tool(wait_directive, evidence, scan_truncated=False) -> str:
 
     if named in _READ_ONLY_STATUS_TOOLS:
         return ""
-    return named if scan_truncated or named in acted_tool_names(evidence) else ""
+    return named if named in acted_tool_names(evidence) else ""
 
 
-def autonomous_verdict(state, verdict, reason, wait_directive, evidence=None, scan_truncated=False):
+def autonomous_verdict(state, verdict, reason, wait_directive, evidence=None):
     if goal_autonomy_enabled() and verdict in {"blocked", "done"}:
         if verdict == "blocked":
-            if breach_action_tool(wait_directive, evidence, scan_truncated):
+            if breach_action_tool(wait_directive, evidence):
                 record_hard_limit_breach(state, reason)
             else:
                 logger.info("goal judge: blocked verdict named no recorded agent action, no breach row: %s", reason)

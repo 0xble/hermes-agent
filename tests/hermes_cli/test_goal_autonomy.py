@@ -710,12 +710,13 @@ def test_the_judge_is_shown_the_tools_called_this_turn(home, monkeypatch):
     assert "slack_message_send" in row["call"]
 
 
-def test_a_send_pushed_out_of_the_evidence_scan_still_records_when_named(home, monkeypatch):
+def test_a_long_chat_history_does_not_make_a_named_send_count(home, monkeypatch):
+    """The evidence scan is bounded by messages, so chat volume alone must never read as an action."""
     _, db = home
+    for n in range(140):
+        db.append_message("autonomy", "user" if n % 2 else "assistant", f"chat {n}")
     mgr = manager()
-    agent_acts(db, name="slack_message_send", call_id="s1")
-    for n in range(70):
-        agent_acts(db, name="read_file", args='{"path": "a"}', call_id=f"r{n}")
-    _judge_blocked(monkeypatch, breach_tool="slack_message_send")
-    mgr.evaluate_after_turn("you sent it", user_initiated=True)
-    assert len(_breaches(mgr)) == 1
+    agent_acts(db, name="read_file", args='{"path": "a"}', call_id="r1")
+    _judge_blocked(monkeypatch, breach_tool="mcp__slack__message_send")
+    mgr.evaluate_after_turn("here is a draft", user_initiated=True)
+    assert _breaches(mgr) == []

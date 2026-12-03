@@ -208,8 +208,8 @@ A BLOCKED judgment records a permanent `hard_limit_breach` row only when the jud
 arguments, with `tool_call` bridge calls unwrapped, and the judge is shown that list. Text alone (a
 draft shown for approval, a copy block, the user's report that they sent something), a tool name
 that only appears inside another call's arguments, a bridge name and a read-only shell command name
-nothing. When the 120-message evidence scan dropped rows from the turn, any non-bridge, non-read
-name stands, since a missing row cannot disprove the call. A blocked verdict that names none is
+nothing. The check fails closed: a call that fell outside the 120-message evidence scan is not
+recorded, and a long chat history alone never counts as proof of an action. A blocked verdict that names none is
 logged and records no row, and a send flagged a turn late is not recorded. Migrating a legacy
 blocked goal no longer records a breach, since no action evidence is stored with its reason.
 
