@@ -814,14 +814,14 @@ async def test_tool_returns_icon_choices_then_accepts_a_corrected_create(home, m
     monkeypatch.setattr(tool, "_live_runner", lambda: runner)
     monkeypatch.setattr(tool, "_calling_source", lambda _runner: _source())
 
-    error = json.loads(await tool.telegram_topic_tool({"action": "create", "name": "Toolkit"}))
+    error = json.loads(await tool.telegram_topic_tool({"action": "create", "name": "Build toolkit"}))
     assert "icon is required" in error["error"]
     assert error["error"].endswith("Available icons: " + " ".join(item["emoji"] for item in ICONS))
     assert adapter.created == []
 
-    result = json.loads(await tool.telegram_topic_tool({"action": "create", "name": "Toolkit", "icon": "💡"}))
+    result = json.loads(await tool.telegram_topic_tool({"action": "create", "name": "Build toolkit", "icon": "💡"}))
     assert result["icon"] == "💡"
-    assert adapter.created == [{"chat_id": int(CHAT), "name": "Toolkit", "icon": "icon-idea"}]
+    assert adapter.created == [{"chat_id": int(CHAT), "name": "Build toolkit", "icon": "icon-idea"}]
 
 
 def test_tool_reaches_only_telegram_sessions():
@@ -851,7 +851,7 @@ async def test_tool_returns_json_and_rejects_non_dm_callers(monkeypatch):
 
     monkeypatch.setattr(tool, "_live_runner", lambda: SimpleNamespace(_get_cached_session_source=lambda key: None))
     monkeypatch.setenv("HERMES_SESSION_PLATFORM", "discord")
-    error = json.loads(await tool.telegram_topic_tool({"action": "create", "name": "x"}))["error"]
+    error = json.loads(await tool.telegram_topic_tool({"action": "create", "name": "Build toolkit"}))["error"]
     assert "only from a Telegram DM" in error
     monkeypatch.setenv("HERMES_SESSION_PLATFORM", "telegram")
     monkeypatch.setenv("HERMES_SESSION_CHAT_ID", CHAT)
