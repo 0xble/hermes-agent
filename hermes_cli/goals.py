@@ -3507,15 +3507,14 @@ class GoalManager(GoalPeersMixin, GoalAutonomyMixin, GoalStatusMixin, GoalRevisi
         # message still gets its own normal response, but it must not turn the wait into an
         # immediate goal continuation.  Otherwise every message while a goal is parked adds a
         # second delay and the scheduled wake is no longer the single owner of the next turn.
-        # External evidence remains an explicit wake source.  Live process/session barriers keep
-        # their older user-input behavior because the message can be the evidence they needed.
+        # Kanban notices and other delivered results get their own reply too, but the explicit
+        # deadline still owns the next continuation.  Live process/session barriers keep their
+        # older behavior because the message or event can be the evidence they needed.
         timed_wait_active = bool(
             state.waiting_explicit and state.waiting_until and state.waiting_until > time.time()
         )
         newer_than_wait = turn_started_at is None or state.waiting_since < turn_started_at
-        pierce_wait = newer_than_wait and (
-            external_event or (user_initiated and not timed_wait_active)
-        )
+        pierce_wait = newer_than_wait and not timed_wait_active and (external_event or user_initiated)
         if state.waiting_on_pid is not None or state.waiting_on_session is not None or getattr(state, "waiting_on_user_message", False):
             holds, age_notice, pause_reason = self._stage_live_barrier()
             # A real user message or delivered external event is fresh evidence: it pierces
