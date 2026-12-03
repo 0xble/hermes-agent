@@ -326,32 +326,26 @@ _ATTACHMENT_RECALL_NOTE = re.compile(
 # attachment notes, or a reply caption still lands beyond the provider's query cap.
 _REPLY_RECALL_PREFIX = re.compile(
     r'\[Replying to(?: your previous message)?: '
-    r'"(?:\\.|[^"\\])*"\]\n\n',
+    r'("(?:\\.|[^"\\])*")\]\n\n',
 )
 _TRIGGER_RECALL_PREFIX = re.compile(
     r"\[Triggering message id: `[^\n]+` — use as `message_id` for reply/react/pin "
     r"via the discord tools\.\]\n\n",
 )
-# The reply pointer is stripped from the recall query's human text, but its quote is appended after
-# that text so a short reply keeps its subject. The provider caps recall input (Hindsight's
-# ``recall_max_input_chars``, default 800), so the quote is cut to fit, never the human text.
-_REPLY_QUOTE_RECALL_BUDGET = 800
-_REPLY_QUOTE_AT_START = re.compile(
-    r'(?:' + _TRIGGER_RECALL_PREFIX.pattern + r')?'
-    r'\[Replying to(?: your previous message)?: "((?:\\.|[^"\\])*)"\]\n\n',
-)
+
 
 
 def _reply_quote_for_recall(text: str) -> str:
     """The quoted message of a leading gateway reply pointer, or ``""``."""
-    match = _REPLY_QUOTE_AT_START.match(text)
+    trigger = _TRIGGER_RECALL_PREFIX.match(text)
+    match = _REPLY_RECALL_PREFIX.match(text, trigger.end() if trigger else 0)
     if not match:
         return ""
     try:
-        quote = json.loads(f'"{match.group(1)}"')
+        quote = json.loads(match.group(1))
     except ValueError:
-        quote = match.group(1)
-    return " ".join(quote.split())
+        quote = match.group(1)[1:-1]
+    return quote.strip()
 
 
 _RECALL_CONTEXT_PREFIXES = (
@@ -374,7 +368,7 @@ def _strip_recall_context(text: str) -> tuple[str, list[str]]:
     return strip_recall_context(strip_inbound_recall_context(text), _RECALL_CONTEXT_PREFIXES)
 
 
-def _attachment_recall_text(text: str, *, include_synthetic: bool) -> str | None:
+def _attachment_recall_text(text: str, *, include_synthetic: bool, reply_quote: str) -> str | None:
     """Prefer the request over prepended attachment context, with an image-only fallback.
 
     This affects recall only, not human_prompt_text (retention) or the model's original prompt.
@@ -403,12 +397,18 @@ def _attachment_recall_text(text: str, *, include_synthetic: bool) -> str | None
             # The request already ends the text, so move it rather than repeat it.
             rest = text[:-len(human)].rstrip() if text.endswith(human) else text
             return f"{human}\n\n{rest}" if rest else human
+        if not human:
+            reply_quote = ""
     if descriptions and text and re.fullmatch(r"\[[^\]\n]*\]", text):
         # Image-only shared turns can leave just [sender]. Text cannot prove
         # attribution, so retain bracket-only captions too, after the description.
         descriptions.append(text)
         text = ""
     if text:
+        if reply_quote and not is_trivial_prompt(text):
+            # Keep the user's words first. Hindsight's existing cap truncates from the end
+            # after egress redaction, so the quote uses only the space left by the request.
+            return f"{text}\n\n{reply_quote}"
         return text
     fallback = "\n\n".join(descriptions)
     return fallback if include_synthetic else human_prompt_text(fallback)
@@ -424,24 +424,19 @@ def auto_recall_query(
     text is a poor semantic query and repeats verbatim across turns. A human suffix merged into one
     still recalls, keyed on that suffix alone. Attachment descriptions/path advice do not precede
     the human request in the query; meaningful image-only descriptions remain a fallback. Explicit
-    memory tools, retained content and the model's prompt are unaffected.
+    memory tools, retained content and the model's prompt are unaffected. For a human reply,
+    the quote follows the request so it supplies a subject without displacing the request.
     """
     from agent.attachment_context import strip_inbound_recall_context
 
     # Extract counted file frames before trimming: the file can itself end in
     # whitespace, and that whitespace is part of its producer-recorded length.
     text = strip_inbound_recall_context(content or "").strip()
-    query = text if include_synthetic else human_prompt_text(text, display_kind=display_kind, platform=platform)
-    quote = ""
+    human = human_prompt_text(text, display_kind=display_kind, platform=platform)
+    query = text if include_synthetic else human
     if query:
-        if not include_synthetic:
-            quote = _reply_quote_for_recall(query)
-        query = _attachment_recall_text(query, include_synthetic=include_synthetic)
+        quote = _reply_quote_for_recall(query) if human and (not include_synthetic or human == text) else ""
+        query = _attachment_recall_text(query, include_synthetic=include_synthetic, reply_quote=quote)
     if not query or is_trivial_prompt(query):
         return ""
-    # A short reply ("was it because we upgraded the plan?") has no subject without the message
-    # it answers. The quote follows the human text, so it is the part any cap trims.
-    budget = _REPLY_QUOTE_RECALL_BUDGET - len(query) - 2
-    if quote and budget > 0:
-        return f"{query}\n\n{quote[:budget]}"
     return query
