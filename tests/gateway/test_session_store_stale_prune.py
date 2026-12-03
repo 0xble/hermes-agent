@@ -260,3 +260,59 @@ class TestEnsureLoadedCallsPrune:
         store._ensure_loaded()
 
         assert "dm_key" not in store._entries
+
+
+# ---------------------------------------------------------------------------
+# Cron-run local routes
+# ---------------------------------------------------------------------------
+
+def _make_local_entry(key: str, session_id: str, user_id: str) -> SessionEntry:
+    entry = _make_entry(key, session_id)
+    entry.platform = Platform.LOCAL
+    entry.origin = SessionSource(
+        platform=Platform.LOCAL, chat_id=session_id, chat_type="dm", user_id=user_id)
+    return entry
+
+
+class TestCronRunRoutes:
+
+    def test_ended_cron_routes_prune_while_receipt_routes_stay(self, tmp_path):
+        from hermes_state_keys import CRON_PRINCIPAL_ID
+
+        db = _db_returning({
+            "local-cron-ended": {"end_reason": "cron_complete", "id": "local-cron-ended"},
+            "local-cron-live": {"end_reason": None, "id": "local-cron-live"},
+            "local-human-ended": {"end_reason": "ws_orphan_reap", "id": "local-human-ended"},
+        })
+        store = _make_store_with_db(tmp_path, db)
+        cron_ended = "agent:main:local:dm:local-cron-ended"
+        cron_live = "agent:main:local:dm:local-cron-live"
+        human = "agent:main:local:dm:local-human-ended"
+        store._entries[cron_ended] = _make_local_entry(cron_ended, "local-cron-ended", CRON_PRINCIPAL_ID)
+        store._entries[cron_live] = _make_local_entry(cron_live, "local-cron-live", CRON_PRINCIPAL_ID)
+        store._entries[human] = _make_local_entry(human, "local-human-ended", "uid:501")
+
+        # Every local route's receipt names itself, as in production: only the cron one may go.
+        with patch.object(SessionStore, "_local_receipt_target", lambda self, e: e.session_id):
+            store._prune_stale_sessions_locked()
+
+        assert cron_ended not in store._entries
+        assert cron_live in store._entries
+        assert human in store._entries  # #140642: a reaped viewer route is reopened, not dropped
+        assert store._entries[human].session_id == "local-human-ended"
+
+
+class TestMetadataOnlySaves:
+
+    def test_set_session_metadata_upserts_one_entry(self, tmp_path):
+        store = _make_store_with_db(tmp_path, _db_returning({}))
+        key = "agent:main:telegram:dm:5140768830"
+        store._entries[key] = _make_entry_with_origin(key, "sid_a")
+
+        with patch.object(SessionStore, "_save") as full_save, \
+                patch.object(SessionStore, "_save_entry") as one_save:
+            assert store.set_session_metadata(key, "terminal_cwd", "/tmp") is True
+
+        full_save.assert_not_called()
+        one_save.assert_called_once_with(key)
+        assert store._entries[key].metadata["terminal_cwd"] == "/tmp"
