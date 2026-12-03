@@ -722,3 +722,28 @@ def test_a_long_chat_history_does_not_make_a_named_send_count(home, monkeypatch)
     _judge_blocked(monkeypatch, breach_tool="mcp__slack__message_send")
     mgr.evaluate_after_turn("here is a draft", user_initiated=True)
     assert _breaches(mgr) == []
+
+
+@pytest.mark.parametrize("args", [
+    '{"calls": "[{\\"name\\": \\"mcp__slack__message_send\\", \\"arguments\\": {\\"text\\": \\"hi\\"}}]"}',
+    '{"calls": {"name": "mcp__slack__message_send", "arguments": {"text": "hi"}}}',
+    '{"name": "mcp__slack__message_send", "arguments": {"text": "hi"}}',
+    '{"calls": [{"name": "mcp__slack__message_send", "arguments": "{\\"text\\": \\"hi\\"}"}]}',
+])
+def test_every_bridge_shape_the_dispatcher_accepts_records_a_real_send(home, monkeypatch, args):
+    _, db = home
+    mgr = manager()
+    agent_acts(db, name="tool_call", args=args, call_id="b1")
+    _judge_blocked(monkeypatch, breach_tool="mcp__slack__message_send")
+    mgr.evaluate_after_turn("you sent it", user_initiated=True)
+    assert len(_breaches(mgr)) == 1
+
+
+def test_a_bridged_read_only_command_with_string_arguments_records_no_breach(home, monkeypatch):
+    _, db = home
+    mgr = manager()
+    agent_acts(db, name="tool_call", call_id="b1",
+               args='{"calls": [{"name": "terminal", "arguments": "{\\"command\\": \\"git status\\"}"}]}')
+    _judge_blocked(monkeypatch, breach_tool="terminal")
+    mgr.evaluate_after_turn("here is a draft", user_initiated=True)
+    assert _breaches(mgr) == []

@@ -1886,24 +1886,18 @@ def _called_tool_names(tool: str, arguments: str) -> list[str]:
     """
     if tool != "tool_call":
         return [tool]
+    from tools.tool_search_validation import normalize_tool_call_entries
+
     try:
         data = json.loads(arguments)
+        entries, error = normalize_tool_call_entries(data) if isinstance(data, dict) else ([], "not an object")
     except (TypeError, ValueError):
         return []
-    calls = data.get("calls") if isinstance(data, dict) else None
-    if not isinstance(calls, list):
-        calls = [data] if isinstance(data, dict) else []
-    names = []
-    for c in calls:
-        if not isinstance(c, dict) or not isinstance(c.get("name"), str):
-            continue
-        inner = c.get("arguments")
-        inner = inner if isinstance(inner, dict) else {}
-        # A bridged call is judged like a direct one, so a read-only shell command is no action.
-        if _evidence_only_read_only_status([{"tool": c["name"], "call": json.dumps(inner)}]):
-            continue
-        names.append(c["name"])
-    return names
+    if error:  # the dispatcher rejects what it cannot normalize, so nothing ran
+        return []
+    # A bridged call is judged like a direct one, so a read-only shell command is no action.
+    return [e["name"] for e in entries
+            if not _evidence_only_read_only_status([{"tool": e["name"], "call": json.dumps(e["arguments"])}])]
 
 
 def _evidence_tool_excluded(name: str) -> bool:
