@@ -50,7 +50,8 @@ def reaction_admission(row) -> bool:
     identity = _plugin_identity(row)
     return (len(identity) == 5 and identity[1] == _REACTION_PRODUCER
             and isinstance(identity[2], str) and row.get("principal_id") == "automation:" + identity[2]
-            and identity[3] == _REACTION_TAG)
+            and identity[3] == _REACTION_TAG and isinstance(identity[4], str)
+            and re.fullmatch(r"seen:[0-9a-f]{64}", identity[4]) is not None)
 
 
 def admission_turn_scope(authority, ref, live, row):
@@ -388,7 +389,7 @@ class GatewayPluginInjectionMixin:
         from hermes_cli.plugin_injection import active_delivery
         # The reaction producer names each reaction by its dedupe key (``seen:<sha256>``) as the
         # injection's correlation id. That key becomes the committed identity, so replay and restart
-        # keep reaction origin, and a repeat of the same reaction is refused as a duplicate admission.
+        # keep reaction origin, and a repeat of the same reaction is adopts the same admission row, so no second turn runs.
         # A reaction-prompts injection without a valid key never takes the ordinary plugin path.
         reaction = plugin_id == _REACTION_PRODUCER
         delivery = active_delivery()
@@ -583,9 +584,11 @@ class GatewayPluginInjectionMixin:
             return False
         if not self._plugin_injection_authorized(source, plugin_id=plugin_id, target=target):
             return False
+        from gateway.session_authorities import active_authority
+        if plugin_id == _REACTION_PRODUCER and active_authority(self) is None:
+            return False  # a reaction turn runs only from the committed FIFO identity, never unrestricted
         session_key = self._session_key_for_source(source)
         async with self._plugin_injection_scope(source):
-            from gateway.session_authorities import active_authority
             if active_authority(self) is not None:
                 # The FIFO admits a producer turn only into a session that already holds a
                 # committed human turn (its connector provenance is borrowed, never minted), so

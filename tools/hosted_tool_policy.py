@@ -95,12 +95,12 @@ REACTION_TURN_ALLOWLIST = frozenset({
     "skill_view", "skills_list", "skill_manage", "clarify", "compact_context",
     "web_search", "web_extract", "vision_analyze", "video_analyze",
     "kanban_attach", "kanban_attach_url", "kanban_attachments", "kanban_block", "kanban_comment",
-    "kanban_complete", "kanban_create", "kanban_heartbeat", "kanban_link", "kanban_list",
-    "kanban_request_changes", "kanban_request_review", "kanban_schedule", "kanban_show", "kanban_unblock",
+    "kanban_complete", "kanban_heartbeat", "kanban_link", "kanban_list",
+    "kanban_request_changes", "kanban_request_review", "kanban_show", "kanban_unblock",
 })
 # Registered tools that send to others, spend, book, drive a logged-in browser or delegate.
 REACTION_TURN_DENYLIST = frozenset({
-    "react", "telegram_topic", "message_agent", "discord", "discord_admin", "send_message",
+    "kanban_create", "kanban_schedule", "react", "telegram_topic", "message_agent", "discord", "discord_admin", "send_message",
     "feishu_doc_read", "feishu_drive_add_comment", "feishu_drive_list_comment_replies",
     "feishu_drive_list_comments", "feishu_drive_reply_comment",
     "browser_back", "browser_click", "browser_close", "browser_console", "browser_downloads",

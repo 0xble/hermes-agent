@@ -141,7 +141,7 @@ def test_reaction_turn_policy_classifies_every_tool_and_denies_the_rest():
     with reaction_origin_turn():
         for name in ("goal_set", "loop_set", "cronjob_manage", "todo_list", "read_file", "write_file", "patch"):
             assert hosted_tool_refusal(name) is None, name
-        for name in ("react", "telegram_topic", "message_agent", "browser_vault", "delegate_task",
+        for name in ("react", "kanban_create", "telegram_topic", "message_agent", "browser_vault", "delegate_task",
                      "mcp_gmail_send", "connector_pay", "brand_new_outbound_tool"):
             assert "emoji reaction" in hosted_tool_refusal(name), name
         assert json.loads(registry.dispatch("todo_list", {"todos": [{"id": "1", "content": "x", "status": "pending"}]}))
