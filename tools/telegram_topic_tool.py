@@ -13,6 +13,7 @@ from gateway.config import Platform
 from gateway.session import SessionSource
 from gateway.session_context import get_session_env
 from gateway.session_identity import replace_source
+from agent.title_rules import RULE_TEXT, check_topic_name
 from tools.registry import registry, tool_error
 
 TELEGRAM_TOPIC_SCHEMA = {
@@ -41,7 +42,7 @@ TELEGRAM_TOPIC_SCHEMA = {
         "runs after the active turn, with verified handoffs and confirmed closing delivery before deletion. "
         "A queued result is not proof of deletion. Set now=true only when interruption was explicitly requested. "
         "action=cancel_retire clears the pending request. "
-        "Only available in a Telegram DM session."
+        "Only available in a Telegram DM session. " + RULE_TEXT
     ),
     "parameters": {
         "type": "object",
@@ -56,6 +57,8 @@ TELEGRAM_TOPIC_SCHEMA = {
             "now": {"type": "boolean", "description": "retire only: interrupt the active turn only when the user explicitly requested it, preserving obligations."},
             "name": {"type": "string",
                      "description": "Topic name, also stored as the session title. Required for create."},
+            "verbatim": {"type": "boolean",
+                         "description": "Skip the name rule only for a name the user dictated word for word."},
             "icon": {"type": "string",
                      "description": "Required on create: one emoji from Telegram's topic icon set that fits the subject. Optional on edit."},
             "model": {"type": "string", "description": "Model for the topic's session, as accepted by /model."},
@@ -131,6 +134,11 @@ async def telegram_topic_tool(args: dict, **_kwargs: Any) -> str:
         return tool_error("action must be create, edit, retire or cancel_retire.")
     spec = TopicSpec(**{field: str(args.get(field) or "").strip()
                         for field in ("name", "icon", "model", "provider", "reasoning", "message")})
+    if action in {"create", "edit"} and spec.name and not args.get("verbatim"):
+        from agent.title_generator import _title_preferences
+        refusal = check_topic_name(spec.name, _title_preferences()["case_style"])
+        if refusal:
+            return tool_error(refusal)
     if action in {"retire", "cancel_retire"}:
         from gateway.telegram_retire import request
         if args.get("thread_id") and str(args["thread_id"]) != str(source.thread_id):
