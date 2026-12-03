@@ -30,8 +30,8 @@ _ANSWER_MARGIN_S = 15.0
 
 
 def worker_answer_timeout_s():
-    from persistence.sqlite._holder import StoreHolder
-    return StoreHolder._TRANSCRIPT_WRITE_PATIENCE_S + _ANSWER_MARGIN_S
+    from persistence.core.conventions import TRANSCRIPT_WRITE_PATIENCE_S
+    return TRANSCRIPT_WRITE_PATIENCE_S + _ANSWER_MARGIN_S
 
 
 # A slow canonical write (WAL checkpoint, writer-lock queue) can outlast one answer wait while

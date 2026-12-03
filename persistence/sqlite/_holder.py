@@ -63,6 +63,7 @@ from persistence.sqlite._state.dbfile import (
 )
 from persistence.sqlite._state.repair import _claim_repair_attempt, preflight_db_writability, repair_state_db_schema
 from persistence.conversation.messages import ReadCheck
+from persistence.core.conventions import TRANSCRIPT_WRITE_PATIENCE_S
 from persistence.core.errors import CompressionInProgress, DeclarativeDrift
 from sqlite_support import _on_disk_journal_mode, apply_database_pragmas, apply_wal_with_fallback
 from storage_errors import is_malformed_db_error, is_sqlite_lock_error
@@ -267,7 +268,7 @@ class StoreHolder:
     # optimize); attempt-counted budgets destroyed turns on a healthy store. Transcript
     # writes (failure aborts the turn) get the long budget; observation-only activity
     # writes sit on the response-critical path and get a sub-second one.
-    _WRITE_PATIENCE_S, _TRANSCRIPT_WRITE_PATIENCE_S, _ACTIVITY_WRITE_PATIENCE_S = 20.0, 60.0, 0.5
+    _WRITE_PATIENCE_S, _TRANSCRIPT_WRITE_PATIENCE_S, _ACTIVITY_WRITE_PATIENCE_S = 20.0, TRANSCRIPT_WRITE_PATIENCE_S, 0.5
     # Warn with callback and pid when one transaction holds the WAL write lock unusually long.
     _WRITE_LOCK_WARN_S = 3.0
     # A live compression lock gets a short wait (compression publishes in seconds), but the lease

@@ -15,7 +15,11 @@ from datetime import datetime, timezone, UTC
 from enum import Enum
 from typing import Any, Optional, SupportsIndex
 
-__all__ = ["UNTRUSTED_INSTANT", "RowVisibility", "ensure_utc", "stored_instant"]
+__all__ = ["TRANSCRIPT_WRITE_PATIENCE_S", "UNTRUSTED_INSTANT", "RowVisibility", "ensure_utc", "stored_instant"]
+
+#: How long a transcript write waits behind another writer before it fails the turn. A caller that waits on
+#: such a write (a managed worker's answer) budgets at least this long.
+TRANSCRIPT_WRITE_PATIENCE_S = 60.0
 
 logger = logging.getLogger(__name__)
 
