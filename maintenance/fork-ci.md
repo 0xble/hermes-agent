@@ -197,6 +197,13 @@ The current CI interface is owned by [repository-ci-contract.md](repository-ci-c
 this unit keeps the reliability rules that every profile must still satisfy. Two profiles
 carry different evidence and must not be confused:
 
+- **Two-step queue.** A PR push runs the quick lane (repository guards, static and Node gate, prompt-surface
+  diff), aggregated as `pr-checks`, which admits the PR to the Mergify queue together with
+  `landing/reviewed-gated`. Mergify batches queued PRs (dynamic size 1 to 5, 2 batches at once) on a draft
+  `mergify/merge-queue/*` PR, and only that batch head runs the full gate, every Python and e2e shard
+  included, aggregated as the required `qualification` check. Mergify then fast-forwards main to the exact
+  qualified SHA. Branch protection requires `qualification` without strict up-to-date. While the base has no
+  `.mergify.yml`, an ordinary ready PR qualifies directly, which is how the queue configuration itself landed.
 - **PR gate** (`./bin/ci gate <sha>`, run by `.github/workflows/gate.yml`, aggregated as the
   required `qualification` check): static policies, the focused Python files listed in
   `GATE_PYTHON_FILES` in `scripts/ci/portable.py`, and the bounded Node checks. It is
