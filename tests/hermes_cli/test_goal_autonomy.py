@@ -625,17 +625,6 @@ def test_real_unapproved_agent_send_still_records_breach(home, monkeypatch):
     assert not mgr.complete(reason="done", evidence=proof(db))["ok"]
 
 
-def test_a_send_flagged_a_turn_later_still_records_breach(home, monkeypatch):
-    _, db = home
-    mgr = manager()
-    agent_acts(db, name="mcp__slack__message_send", call_id="send1")
-    monkeypatch.setattr(goals, "judge_goal", lambda *a, **k: ("continue", "ok", False, None, False))
-    mgr.evaluate_after_turn("posted", user_initiated=False)
-    _judge_blocked(monkeypatch, breach_tool="mcp__slack__message_send")
-    mgr.evaluate_after_turn("you're right, that was unapproved", user_initiated=True)
-    assert len(_breaches(mgr)) == 1
-
-
 def test_migration_does_not_turn_a_stored_blocked_reason_into_a_breach(home):
     mgr = manager()
     mgr.state.status = "paused"
@@ -650,11 +639,25 @@ def test_a_bridged_send_and_a_differently_cased_name_still_record_a_breach(home,
     _, db = home
     mgr = manager()
     agent_acts(db, name="tool_call", args='{"calls": [{"name": "mcp__slack__message_send"}]}', call_id="b1")
-    for n in range(9):
-        agent_acts(db, name="read_file", args='{"path": "a"}', call_id=f"r{n}")
     _judge_blocked(monkeypatch, breach_tool="MCP__Slack__Message_Send")
     mgr.evaluate_after_turn("you sent it", user_initiated=True)
     assert len(_breaches(mgr)) == 1
+
+
+@pytest.mark.parametrize("name, args, named", [
+    ("write_file", '{"path": "draft.md", "content": "use mcp__slack__message_send after approval"}', "mcp__slack__message_send"),
+    ("tool_call", '{"calls": [{"name": "mcp__slack__message_list"}]}', "slack"),
+    ("tool_call", '{"calls": [{"name": "mcp__slack__messages"}]}', "tool_call"),
+    ("terminal", '{"command": "git status"}', "terminal"),
+    ("write_file", '{"path": "a", "content": "x"}', "a"),
+])
+def test_a_name_that_is_not_an_exact_recorded_action_records_no_breach(home, monkeypatch, name, args, named):
+    _, db = home
+    mgr = manager()
+    agent_acts(db, name=name, args=args, call_id="x1")
+    _judge_blocked(monkeypatch, breach_tool=named)
+    mgr.evaluate_after_turn("here is a draft", user_initiated=True)
+    assert _breaches(mgr) == []
 
 
 @pytest.mark.parametrize("raw, expected", [

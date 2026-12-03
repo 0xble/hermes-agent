@@ -3585,7 +3585,6 @@ class GoalManager(GoalPeersMixin, GoalAutonomyMixin, GoalStatusMixin, GoalRevisi
                 self._save()
             return gate_decision
 
-        judged_evidence = list(evidence)  # full tool history, so an older send can still be named
         # Keep the judge-facing ledger bounded even though progress classification needs the
         # complete current-turn slice. A bounded scan that omitted rows fails closed below.
         evidence = evidence[-_EVIDENCE_MAX_ENTRIES:]
@@ -3617,7 +3616,7 @@ class GoalManager(GoalPeersMixin, GoalAutonomyMixin, GoalStatusMixin, GoalRevisi
         outage_notice = "" if parse_failed else _judge_outage_notice(failed=bool(transport_failed))
 
         verdict, reason, wait_directive = autonomous_verdict(
-            state, verdict, reason, wait_directive, evidence=judged_evidence)
+            state, verdict, reason, wait_directive, evidence=turn_evidence)
         state.last_verdict = verdict
         state.last_reason = reason
         if verdict == "continue" and not silent_automatic:

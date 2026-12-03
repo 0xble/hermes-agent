@@ -248,28 +248,36 @@ def validate_removal_quote(state, expected, cursor):
         raise GoalEvaluationConflict
 
 
-def breach_action_tool(wait_directive, evidence) -> str:
-    """The recorded non-read tool call the judge says performed the forbidden action, else ``""``.
+_BRIDGE_TOOLS = frozenset({"tool_call", "tool_search", "tool_describe"})
+_CALL_NAME_RE = re.compile(r'"name"\s*:\s*"([^"]+)"')
 
-    A breach is the agent's own action, so the named tool must match a recorded evidence row, by
-    the row's tool name or, for the ``tool_call`` bridge, by the call arguments. Text alone (a draft
-    shown for approval, a copy block, the user's report of a send they made) names none and never
-    counts, and a read tool is not an action.
-    """
-    from hermes_cli.goals import _READ_ONLY_STATUS_TOOLS
 
-    named = " ".join(str((wait_directive or {}).get("breach_tool") or "").casefold().split())
-    if not named or named in _READ_ONLY_STATUS_TOOLS:
-        return ""
+def _acted_tool_names(evidence) -> set[str]:
+    """Exact names of non-read tool calls in these evidence rows, unwrapping the ``tool_call`` bridge."""
+    from hermes_cli.goal_evidence import _READ_ONLY_STATUS_CALL_RE, _READ_ONLY_STATUS_TOOLS, _read_only_status_call
+
+    names: set[str] = set()
     for item in evidence or []:
         if not isinstance(item, dict):
             continue
-        tool = str(item.get("tool") or "").casefold()
-        if tool in _READ_ONLY_STATUS_TOOLS:
+        tool = str(item.get("tool") or "").strip().casefold()
+        call = str(item.get("call") or "")
+        if tool in {"terminal", "shell"} and _READ_ONLY_STATUS_CALL_RE.fullmatch(_read_only_status_call(call)):
             continue
-        if tool == named or named in str(item.get("call") or "").casefold():
-            return named
-    return ""
+        inner = [n.strip().casefold() for n in _CALL_NAME_RE.findall(call)] if tool == "tool_call" else [tool]
+        names.update(n for n in inner if n and n not in _BRIDGE_TOOLS and n not in _READ_ONLY_STATUS_TOOLS)
+    return names
+
+
+def breach_action_tool(wait_directive, evidence) -> str:
+    """The judge's named ``breach_tool`` when this turn's evidence holds that exact non-read call.
+
+    A breach is the agent's own action. Text alone (a draft shown for approval, a copy block, the
+    user's report of a send they made) names no recorded call and never counts, and a tool that only
+    appears in another call's arguments does not match.
+    """
+    named = " ".join(str((wait_directive or {}).get("breach_tool") or "").casefold().split())
+    return named if named and named in _acted_tool_names(evidence) else ""
 
 
 def autonomous_verdict(state, verdict, reason, wait_directive, evidence=None):
