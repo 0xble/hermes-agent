@@ -1042,11 +1042,19 @@ def _cmd_edit(args: argparse.Namespace) -> int:
     if all(value is None for value in (title, body, priority, result, contract)):
         return _err("kanban edit: provide --title, --body, --priority, --result, or --completion-contract", 2)
     if contract is not None:
-        from hermes_cli.kanban_pr_acceptance import validate_contract
+        from hermes_cli.kanban_pr_acceptance import correct_contract
+        if any(value is not None for value in (title, body, priority, result)):
+            return _err("kanban edit: --completion-contract cannot be combined with other edit flags", 2)
         try:
-            contract = validate_contract(contract)
+            with kbc.connect_closing() as conn:
+                ok = correct_contract(conn, args.task_id, contract)
         except ValueError as exc:
             return _err(f"kanban edit: {exc}", 2)
+        return _ok_or_err(
+            ok,
+            f"cannot edit {args.task_id} (unknown id, or a done or archived card)",
+            f"Edited {args.task_id}",
+        )
     metadata, rc = _parse_metadata_flag(raw_metadata)
     if rc:
         return rc
@@ -1054,12 +1062,10 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         ok = kb.edit_task(
             conn, args.task_id, title=title, body=body, priority=priority,
             result=result, summary=summary, metadata=metadata,
-            completion_contract=contract,
         )
     return _ok_or_err(
         ok,
-        f"cannot edit {args.task_id} (unknown id, --result used on a task that is not done, "
-        "or --completion-contract used on a done or archived task)",
+        f"cannot edit {args.task_id} (unknown id, or --result used on a task that is not done)",
         f"Edited {args.task_id}",
     )
 

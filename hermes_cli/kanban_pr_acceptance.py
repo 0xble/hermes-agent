@@ -58,6 +58,28 @@ def validate_contract(value: str | None) -> str:
     return value
 
 
+def correct_contract(conn, task_id: str, value: str) -> bool:
+    """Replace a card's completion contract and record a ``contract_changed`` event.
+
+    Validated like creation. Returns False for an unknown id or a ``done`` or
+    ``archived`` card, whose contract is settled.
+    """
+    from hermes_cli.kanban_db import _append_event
+    from hermes_cli.kanban_db_connect import write_txn
+
+    contract = validate_contract(value)
+    with write_txn(conn):
+        row = conn.execute(
+            "SELECT status, completion_contract FROM tasks WHERE id = ?", (task_id,)
+        ).fetchone()
+        if row is None or row["status"] in ("done", "archived"):
+            return False
+        conn.execute("UPDATE tasks SET completion_contract = ? WHERE id = ?", (contract, task_id))
+        _append_event(conn, task_id, "contract_changed",
+                      {"from": row["completion_contract"] or "local-only", "to": contract})
+    return True
+
+
 def _api(endpoint: str, *, query: str | None = None, paginate: bool = False,
          profile_home: str | None = None):
     command = ["gh", "api", endpoint, "--hostname", "github.com"]

@@ -9,7 +9,7 @@ import pytest
 from hermes_cli import kanban as kc
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
-from hermes_cli.kanban_pr_acceptance import validate_contract
+from hermes_cli.kanban_pr_acceptance import correct_contract, validate_contract
 
 
 @pytest.fixture
@@ -69,5 +69,7 @@ def test_edit_contract_refused_on_done_task(kanban_home):
     with kbc.connect() as conn:
         tid = kb.create_task(conn, title="finished", assignee="alice")
         kb.complete_task(conn, tid, result="ok")
-        assert kb.edit_task(conn, tid, completion_contract="acme/widgets") is False
+        assert correct_contract(conn, tid, "acme/widgets") is False
         assert kb.get_task(conn, tid).completion_contract in (None, "local-only")
+    out = kc.run_slash(f"edit {tid} --completion-contract acme/widgets")
+    assert "cannot edit" in out
