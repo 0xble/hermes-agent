@@ -12,8 +12,9 @@ from plugins.memory.hindsight import HindsightMemoryProvider, _get_loop
 
 @pytest.fixture()
 def provider(tmp_path, monkeypatch):
+    # An explicit timeout keeps an inherited HINDSIGHT_TIMEOUT from racing the mocks.
     config = {"mode": "cloud", "apiKey": "test-key", "api_url": "http://localhost:9999",
-              "bank_id": "test-bank", "budget": "mid", "memory_mode": "hybrid"}
+              "bank_id": "test-bank", "budget": "mid", "memory_mode": "hybrid", "timeout": 120}
     config_path = tmp_path / "hindsight" / "config.json"
     config_path.parent.mkdir(parents=True)
     config_path.write_text(json.dumps(config))
