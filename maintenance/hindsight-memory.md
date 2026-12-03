@@ -413,8 +413,19 @@ and dependency preparation and preserve the initialized fixture home's files.
 - Fork patch identities: `HERMES-122`, `hindsight-retain-strategy`,
   `hindsight-cron-retention`, `hindsight-bundled-provider`,
   `memory-note-not-authoritative`, `synthetic-prompt-memory-gate`,
-  `hindsight-generated-turn-retention`, `hindsight-owner-subject-recall`. Local narrow patches
+  `hindsight-generated-turn-retention`, `hindsight-owner-subject-recall`,
+  `hindsight-tool-error-reason`. Local narrow patches
   on the `v2026.9.14` baseline.
+- `hindsight-tool-error-reason` makes a failed `hindsight_retain`, `hindsight_recall` or
+  `hindsight_reflect` call name its reason. The client wait raises a bare `TimeoutError()`,
+  which rendered as `Failed to store memory: ` with nothing after it. A timeout now reads
+  `timed out after <N>s waiting for Hindsight`, and a retain adds that the write may still
+  finish on the server, because the wait stops without cancelling the request. Any other
+  exception without a message falls back to its type name. Proof:
+  `TestToolHandlers::test_tool_timeout_reports_typed_reason` and
+  `TestToolHandlers::test_tool_failure_without_message_reports_exception_type` in
+  `tests/plugins/memory/test_hindsight_provider.py`. Upstream no longer bundles this plugin, so
+  the patch has no upstream equivalent to wait for. Roll back by reverting its commit.
 - `HERMES-122` (`6878e95d58`, re-landed `65059fa22d`) defaults `_cron_skipped` in
   `__init__`. Its first landing was reverted hours later by `fc45821e1f`, a backup
   change authored in a worktree created before the fix, whose tree still held the

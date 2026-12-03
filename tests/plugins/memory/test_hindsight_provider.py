@@ -33,6 +33,7 @@ from plugins.memory.hindsight import (
     _load_config,
     _load_simple_env,
     _build_embedded_profile_env,
+    _get_loop,
     _normalize_observation_scopes,
     _normalize_retain_tags,
     _resolve_bank_id_template,
@@ -647,6 +648,40 @@ class TestToolHandlers:
         assert provider._client is second_client
         first_client.arecall.assert_called_once()
         second_client.arecall.assert_called_once()
+
+    @pytest.mark.parametrize("tool_name, args, client_method, expected", [
+        ("hindsight_retain", {"content": "x"}, "aretain_batch",
+         "Failed to store memory: timed out after 0.05s waiting for Hindsight "
+         "(the write may still finish on the server)"),
+        ("hindsight_recall", {"query": "q"}, "arecall",
+         "Failed to search memory: timed out after 0.05s waiting for Hindsight"),
+        ("hindsight_reflect", {"query": "q"}, "areflect",
+         "Failed to reflect: timed out after 0.05s waiting for Hindsight"),
+    ])
+    def test_tool_timeout_reports_typed_reason(self, provider, caplog, tool_name, args, client_method, expected):
+        """A client-side timeout raises a bare TimeoutError(); the reply must still say what happened."""
+        release = asyncio.Event()
+
+        async def _slow(**_kwargs):
+            await release.wait()
+
+        getattr(provider._client, client_method).side_effect = _slow
+        provider._timeout = 0.05
+        loop = _get_loop()
+        try:
+            with caplog.at_level("WARNING", logger="plugins.memory.hindsight"):
+                result = json.loads(provider.handle_tool_call(tool_name, args))
+        finally:
+            loop.call_soon_threadsafe(release.set)
+
+        assert result["error"] == expected
+        record = next(r for r in caplog.records if r.getMessage().startswith(f"{tool_name} failed"))
+        assert record.exc_info is not None and record.exc_info[0] is TimeoutError
+
+    def test_tool_failure_without_message_reports_exception_type(self, provider):
+        provider._client.arecall.side_effect = ConnectionResetError()
+        result = json.loads(provider.handle_tool_call("hindsight_recall", {"query": "q"}))
+        assert result["error"] == "Failed to search memory: ConnectionResetError"
 
 
 # ---------------------------------------------------------------------------
