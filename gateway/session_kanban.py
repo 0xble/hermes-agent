@@ -329,9 +329,10 @@ def _run_worker_turns(agent, frame, history, owner_stopped=lambda: False):
     from hermes_cli.turn_exit import credential_failure_flags, turn_exit_code
     code, last_output = 1, ''
     try:
-        # Do not change proxy pacing until the operator opts in. The admitted
-        # frame supplies the origin for the whole run, including continuations.
-        enabled = context.get('background_request_class') is True
+        # Do not change proxy pacing until the operator opts in. Only a dispatcher admission is
+        # the card's work; it supplies the origin for the whole run, including continuations.
+        request = json.loads(frame['policy'].get('request_json') or '{}')
+        enabled = context.get('background_request_class') is True and request.get('kanban_card_v1') is True
         with turn_origin_scope('kanban') if enabled else contextlib.nullcontext():
             result = _run_task_turns(agent, frame, history, context)
         code = turn_exit_code(result, kanban_worker=True)

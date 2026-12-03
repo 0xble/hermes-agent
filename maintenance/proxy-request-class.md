@@ -8,7 +8,7 @@ In-turn compression follows the parent turn’s class because it blocks the repl
 
 Retire when upstream can emit the same dynamic, route-scoped header without redirect leakage, or CLIProxyAPI no longer consumes it. Unset `hermes_request_class` to disable without reverting the commit.
 
-Managed Kanban can opt in with `kanban.background_request_class: true`. The gateway freezes the opt-in in the admitted claim's policy. Keep it off until background pacing and deferral have been verified; standalone dispatch is not covered.
+Managed Kanban can opt in with `kanban.background_request_class: true`. The gateway freezes the opt-in in the admitted claim's policy, and only turns admitted with the dispatcher's `kanban_card_v1` marker run as background, so an operator's prompt on a live card session stays interactive. Keep it off until background pacing and deferral have been verified; standalone dispatch is not covered.
 
 Contract tests: `tests/agent/test_proxy_request_class.py`, `tests/agent/test_proxy_request_class.py::test_origin_contract_on_wire_and_redirect`, `tests/gateway/test_session_kanban.py`, and `tests/gateway/test_session_kanban_turn_recovery.py`.
 
@@ -23,6 +23,7 @@ On every sync, conflict-review these files by hand, even when they merge cleanly
 - `agent/proxy_request_class.py`: origin and fork classification, redirect stripping, route opt-in.
 - `gateway/session_context.py`: the accepted turn origins. An origin missing here normalizes to `unknown` and silently runs interactive.
 - `gateway/session_kanban.py`: the Kanban opt-in and the worker's origin binding.
+- `gateway/session_managed_worker.py`: the dispatcher-marker flag the owner forwards to the worker.
 - `agent/conversation_loop.py`: origin normalization at turn start.
 - Redirect guard call sites in `agent/agent_runtime_helpers.py`, `agent/auxiliary_client.py` and `agent/anthropic_adapter.py`.
 

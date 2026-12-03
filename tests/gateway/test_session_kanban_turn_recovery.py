@@ -44,7 +44,7 @@ class _Agent:
         return self.results.pop(0)
 
 
-def _claimed_frame(tmp_path, monkeypatch, *, expired=False, goal_mode=False, background=False):
+def _claimed_frame(tmp_path, monkeypatch, *, expired=False, goal_mode=False, background=False, card=True):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.delenv("HERMES_KANBAN_TURN_RECOVERY", raising=False)
     # The owner/gateway process carries a FOREIGN (stale) env carrier: the proof must ignore it.
@@ -69,7 +69,9 @@ def _claimed_frame(tmp_path, monkeypatch, *, expired=False, goal_mode=False, bac
                "skills": [], "context": "", "goal_mode": goal_mode, "goal_text": "g", "goal_max_turns": 2}
     if background:
         context["background_request_class"] = True
-    return path, context, {"text": "work", "policy": {"kanban_json": json.dumps(context)}}
+    request = {"kanban_card_v1": True} if card else {}
+    return path, context, {"text": "work", "policy": {"kanban_json": json.dumps(context),
+                                                      "request_json": json.dumps(request)}}
 
 
 def test_failed_turn_retries_in_place_from_frame_carrier(tmp_path, monkeypatch):
@@ -101,6 +103,18 @@ def test_request_class_for_kanban_goal_turns_does_not_leak(tmp_path, monkeypatch
 
     assert agent.classes == ["background", "background"]
     assert bound_turn_origin() == "unknown"
+
+
+def test_operator_prompt_on_a_live_card_session_stays_interactive(tmp_path, monkeypatch):
+    # An attached operator's prompt reaches the worker with the same frozen opt-in, but no
+    # dispatcher marker: a person is waiting on it, so it must not be paced as background.
+    _, _, frame = _claimed_frame(tmp_path, monkeypatch, background=True, card=False)
+    agent = _Agent([{"completed": True, "final_response": "ok"}])
+
+    with _proxy_config():
+        session_kanban.run_worker_turns(agent, frame, [])
+
+    assert agent.classes == ["interactive"]
 
 
 def test_unprovable_claim_denies_retry_and_goal_continuation(tmp_path, monkeypatch):
