@@ -264,7 +264,12 @@ def _restart_metadata(conn, task_id, lost, exit_code):
         exit_code is None and lost.get('restart') is True and lost.get('drain_stop') is True
     ):
         return {'owner_restart': True, 'infrastructure': True}
-    if exit_code is None and lost.get('restart') is True and owner_restart_streak(conn, task_id) < OWNER_RESTART_LIMIT:
+    # The turn the restart cut short returns exit 1 ("gateway restarted, no reply") after boot
+    # recovery recorded ``owner restarted``; that pair is the restart, not a card failure.
+    # Any other code stays the card's: terminal and provider failures are never reinterpreted.
+    cut_short = exit_code == 1 and lost.get('reason') == 'owner restarted'
+    if (exit_code is None or cut_short) and lost.get('restart') is True \
+            and owner_restart_streak(conn, task_id) < OWNER_RESTART_LIMIT:
         return {'owner_restart': True}
     return {}
 
