@@ -123,6 +123,10 @@ async def _discard(events):
         await events.get()
 
 
+# Every poll is an RPC the owner serves on its loop: N workers at 5/s is the load that stalls a busy host.
+RECEIPT_POLL_S = 1.0
+
+
 async def _await_receipt(client, params, board_db, claim):
     """Submit the claim (or, on a later connection, re-read the admission it got) and return its
     settled receipt, recording each owner answer on *claim*."""
@@ -143,7 +147,7 @@ async def _await_receipt(client, params, board_db, claim):
         receipt = await _receipt(client, claim)
     claim.answered = time.monotonic()
     while receipt['status'] not in {'terminal', 'unknown'}:
-        await asyncio.sleep(.2)
+        await asyncio.sleep(RECEIPT_POLL_S)
         receipt = await _receipt(client, claim)
         claim.answered = time.monotonic()
     return receipt

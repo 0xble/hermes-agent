@@ -928,7 +928,8 @@ class SessionAuthority:
         except AuthorityRefusal as exc:
             if exc.reason != 'stale_generation':
                 raise
-        row = admission_row(authority_persistence(self).admissions.get(admission_id=admission_id))
+        store = authority_persistence(self)
+        row = admission_row(await asyncio.to_thread(store.admissions.get, admission_id=admission_id))
         if row is None or row['status'] != 'started':
             raise AuthorityRefusal('stale_generation')
         return row

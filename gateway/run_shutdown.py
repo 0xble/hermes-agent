@@ -2609,8 +2609,7 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
         if scheduler is not None:
             # Close after pre-drain marking: queued resume sentinels are skipped there,
             # and dropping them must leave their original durable markers untouched.
-            with suppress(Exception):
-                await scheduler.close()
+            await scheduler.close_bounded(agent_deadline, tolerate_cancel=stop_event is not None)
             # Dropped scheduler items return to the restore queue after the first shutdown spool.
             # Persist those copies too before adapter teardown can be cancelled.
             _persist_shutdown_pending_messages(self)

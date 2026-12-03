@@ -948,9 +948,13 @@ def _error_fingerprint(error_text: str) -> str:
 
 
 # A worker that died because the host's state.db could not take its writes (the save-failure /
-# writer-lock family) says nothing about the card, and a retry after a cooldown usually works.
+# writer-lock family) or because the gateway that owns its session stalled or restarted says
+# nothing about the card, and a retry after a cooldown usually works. Only these texts qualify:
+# a plain ``Kanban execution unknown`` may have repeated a non-idempotent effect and stays charged.
 _STORAGE_TRANSIENT_RE = re.compile(
-    r"couldn't save this conversation|holding the database|WriterMutexTimeout", re.IGNORECASE)
+    r"couldn't save this conversation|holding the database|WriterMutexTimeout"
+    r"|gateway restarted or became unavailable"
+    r"|Kanban owner refused: storage_unavailable", re.IGNORECASE)
 # Consecutive uncharged storage retries per card before the next one is charged like any crash,
 # so a permanently broken database ends in a block instead of an endless loop.
 STORAGE_TRANSIENT_RETRY_LIMIT = 5

@@ -409,12 +409,23 @@ async def session_socket_handler():
     return (await asyncio.to_thread(importlib.import_module, _SESSION_SOCKET_MODULE)).handle_ws
 
 
-async def stop_gateway_api(handle: GatewayAPIHandle) -> None:
-    """Drain sockets without stopping the session authority or taking signals."""
+async def stop_gateway_api(handle: GatewayAPIHandle, timeout: float | None = None) -> None:
+    """Drain sockets without stopping the session authority or taking signals. A listener still
+    running after *timeout* is cancelled (it owns no durable state) so the stop sequence always
+    reaches adapter teardown."""
     handle.server.should_exit = True
     # The bootstrap supervisor reports listener failure. Cleanup must still
     # reach adapter/worker settlement when that listener raised or was cancelled.
-    await asyncio.shield(asyncio.gather(handle.task, return_exceptions=True))
+    if timeout is None:
+        await asyncio.shield(asyncio.gather(handle.task, return_exceptions=True))
+        return
+    done, _ = await asyncio.wait({handle.task}, timeout=timeout)
+    if handle.task not in done:
+        logger.warning('API listener did not stop within %.1fs; cancelling it', timeout)
+        handle.task.cancel()
+        await asyncio.wait({handle.task}, timeout=1.0)  # cancel is prompt or abandoned
+    if handle.task.done() and not handle.task.cancelled():
+        handle.task.exception()  # consume: the supervisor already reported it
 
 
 def _embedded_chat_enabled() -> bool:

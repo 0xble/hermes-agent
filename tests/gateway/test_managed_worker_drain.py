@@ -91,7 +91,7 @@ async def test_listener_and_tickets_live_until_settlement(tmp_path, monkeypatch)
     tickets = TicketStore('owner', [str(tmp_path)])
     ticket = tickets.mint(profile_id=str(tmp_path), subject='human', purpose='worker-adoption')
     closed = []
-    async def stop_api(handle): closed.append(handle)
+    async def stop_api(handle, timeout=None): closed.append(handle)
     async def stop_service(runner): pass
     monkeypatch.setattr('gateway.run_api.stop_gateway_api', stop_api)
     monkeypatch.setattr('gateway.session_hosted_service.stop_hosted_service', stop_service)

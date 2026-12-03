@@ -103,7 +103,7 @@ async def test_whole_runtime_settle_logs_late_work_and_finishes_shutdown(monkeyp
                              session_ticket_store=SimpleNamespace(revoke=lambda: revoked.append(True)),
                              session_api=SimpleNamespace())
     authority.runner = runner
-    async def stop_api(handle):
+    async def stop_api(handle, timeout=None):
         stopped.append(handle)
     monkeypatch.setattr('gateway.run_api.stop_gateway_api', stop_api)
     monkeypatch.setattr(run_runtime, 'TURN_SETTLE_SECONDS', 0.05)
