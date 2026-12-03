@@ -3062,8 +3062,17 @@ def edit_task(
     body: Optional[str] = None, priority: Optional[int] = None,
     result: Optional[str] = None, summary: Optional[str] = None,
     metadata: Optional[dict] = None, board: Optional[str] = None,
+    completion_contract: Optional[str] = None,
 ) -> bool:
-    """Edit task fields, optionally backfilling a completed task's result."""
+    """Edit task fields, optionally backfilling a completed task's result.
+
+    ``completion_contract`` corrects a card's contract and is refused on a
+    ``done`` or ``archived`` card; it is validated like creation and recorded
+    as a ``contract_changed`` event.
+    """
+    if completion_contract is not None:
+        from hermes_cli.kanban_pr_acceptance import validate_contract
+        completion_contract = validate_contract(completion_contract)
     changed_fields = [
         field for field, value in (("title", title), ("body", body), ("priority", priority))
         if value is not None
@@ -3072,9 +3081,18 @@ def edit_task(
         status = _task_status(conn, task_id)
         if status is None or (result is not None and status != "done"):
             return False
+        if completion_contract is not None and status in ("done", "archived"):
+            return False
+        old_contract = None
+        if completion_contract is not None:
+            row = conn.execute(
+                "SELECT completion_contract FROM tasks WHERE id = ?", (task_id,)
+            ).fetchone()
+            old_contract = (row[0] if row else None) or "local-only"
         assignments = []
         params = []
-        for field, value in (("title", title), ("body", body), ("priority", priority)):
+        for field, value in (("title", title), ("body", body), ("priority", priority),
+                             ("completion_contract", completion_contract)):
             if value is not None:
                 assignments.append(f"{field} = ?")
                 params.append(value)
@@ -3088,6 +3106,10 @@ def edit_task(
             f"UPDATE tasks SET {', '.join(assignments)} WHERE id = ?",
             (*params, task_id),
         )
+        if completion_contract is not None:
+            changed_fields.append("completion_contract")
+            _append_event(conn, task_id, "contract_changed",
+                          {"from": old_contract, "to": completion_contract})
         if priority is not None:
             _append_event(conn, task_id, "reprioritized", {"priority": priority})
             if status == "scheduled":
