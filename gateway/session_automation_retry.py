@@ -214,21 +214,40 @@ def _clear_refusal(authority, row):
 async def claimable_head(authority, queued):
     """``(row, passing)``: the queued row the next claim validates and the ids it may pass.
 
-    Normally the FIFO head. Any queued unattended turn (goal continuation, Kanban wake,
-    relay, process notice) yields to the first person's input queued behind it. A synthetic
+    Normally the FIFO head. A queued unattended turn (goal continuation, Kanban wake, relay,
+    cron or process notice) yields to the first person's input queued behind it: a synthetic
     turn can run for many minutes, and neither its runtime nor a persistent automatic refusal
     should hold a person behind it. Automation rows keep their relative order.
+
+    Two kinds keep their FIFO place because the person's turn depends on them running first:
+    a local completion written as a note (no model call, and the person's turn should see it),
+    and a plugin-injected turn, which a person's queued input already cuts short by ending its
+    background wait.
     """
     if not queued:
         return None, ()
     head = queued[0]
-    from gateway.session_unattended_unknown import is_unattended
-    if await retry_ready(authority, head) and not is_unattended(head):
+    if await retry_ready(authority, head) and not _yields_to_person(head):
         return head, ()
     for index, row in enumerate(queued[1:], 1):
-        if not is_unattended(row):
-            return row, tuple(item['admission_id'] for item in queued[:index])
+        if not _yields_to_person(row):
+            if _person_input(row):
+                return row, tuple(item['admission_id'] for item in queued[:index])
+            break
     return head, ()
+
+
+def _person_input(row):
+    from gateway.session_unattended_unknown import is_unattended
+    return not is_unattended(row)
+
+
+def _yields_to_person(row):
+    """An unattended row a person's later input may pass (see ``claimable_head``)."""
+    from gateway.run_plugin_injection import _plugin_admission
+    from gateway.session_completion_notes import noted_completion
+    from gateway.session_unattended_unknown import is_unattended
+    return is_unattended(row) and not noted_completion(row) and not _plugin_admission(row)
 
 
 async def retry_ready(authority, row):
