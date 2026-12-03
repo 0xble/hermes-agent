@@ -20,6 +20,7 @@ Provenance is read in this order:
 
 from __future__ import annotations
 
+import json
 import re
 from string import Formatter
 from typing import Optional
@@ -331,6 +332,28 @@ _TRIGGER_RECALL_PREFIX = re.compile(
     r"\[Triggering message id: `[^\n]+` — use as `message_id` for reply/react/pin "
     r"via the discord tools\.\]\n\n",
 )
+# The reply pointer is stripped from the recall query's human text, but its quote is appended after
+# that text so a short reply keeps its subject. The provider caps recall input (Hindsight's
+# ``recall_max_input_chars``, default 800), so the quote is cut to fit, never the human text.
+_REPLY_QUOTE_RECALL_BUDGET = 800
+_REPLY_QUOTE_AT_START = re.compile(
+    r'(?:' + _TRIGGER_RECALL_PREFIX.pattern + r')?'
+    r'\[Replying to(?: your previous message)?: "((?:\\.|[^"\\])*)"\]\n\n',
+)
+
+
+def _reply_quote_for_recall(text: str) -> str:
+    """The quoted message of a leading gateway reply pointer, or ``""``."""
+    match = _REPLY_QUOTE_AT_START.match(text)
+    if not match:
+        return ""
+    try:
+        quote = json.loads(f'"{match.group(1)}"')
+    except ValueError:
+        quote = match.group(1)
+    return " ".join(quote.split())
+
+
 _RECALL_CONTEXT_PREFIXES = (
     _TRIGGER_RECALL_PREFIX, _REPLY_RECALL_PREFIX, _IMAGE_RECALL_PREFIX,
     _IMAGE_REFERENCE_RECALL_PREFIX, _ATTACHMENT_RECALL_NOTE,
@@ -409,6 +432,16 @@ def auto_recall_query(
     # whitespace, and that whitespace is part of its producer-recorded length.
     text = strip_inbound_recall_context(content or "").strip()
     query = text if include_synthetic else human_prompt_text(text, display_kind=display_kind, platform=platform)
+    quote = ""
     if query:
+        if not include_synthetic:
+            quote = _reply_quote_for_recall(query)
         query = _attachment_recall_text(query, include_synthetic=include_synthetic)
-    return "" if not query or is_trivial_prompt(query) else query
+    if not query or is_trivial_prompt(query):
+        return ""
+    # A short reply ("was it because we upgraded the plan?") has no subject without the message
+    # it answers. The quote follows the human text, so it is the part any cap trims.
+    budget = _REPLY_QUOTE_RECALL_BUDGET - len(query) - 2
+    if quote and budget > 0:
+        return f"{query}\n\n{quote[:budget]}"
+    return query
