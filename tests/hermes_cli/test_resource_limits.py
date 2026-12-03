@@ -359,3 +359,14 @@ def test_dashboard_lifecycle_flags_skip_limit_adjustment(monkeypatch, lifecycle_
         cli_main.cmd_dashboard(args)
 
     assert calls == []
+
+
+def test_gil_switch_interval_lowers_but_never_raises(monkeypatch):
+    monkeypatch.setattr(resource_limits.sys, "getswitchinterval", lambda: 0.005)
+    seen = []
+    monkeypatch.setattr(resource_limits.sys, "setswitchinterval", seen.append)
+    assert resource_limits.apply_gil_switch_interval({"runtime": {"gil_switch_interval_us": 500}})
+    assert seen == [0.0005]
+    assert not resource_limits.apply_gil_switch_interval({"runtime": {"gil_switch_interval_us": 20000}})
+    assert not resource_limits.apply_gil_switch_interval({"runtime": {"gil_switch_interval_us": 0}})
+    assert seen == [0.0005]
