@@ -499,18 +499,20 @@ class AgentPin:
     route: Optional[Route]
     execution_id: Optional[str]
     config: Mapping[str, Any]
+    owner_key: tuple[str, ...] = ()
 
 
-def agent_pin(admitted: Admitted, config: Mapping[str, Any]) -> Optional[AgentPin]:
+def agent_pin(admitted: Admitted, config: Mapping[str, Any], owner_key: Sequence[str] = ()) -> Optional[AgentPin]:
     if admitted.route is None and not admitted.execution_id:
         return None
-    return AgentPin(admitted.route, admitted.execution_id, dict(config))
+    return AgentPin(admitted.route, admitted.execution_id, dict(config), tuple(owner_key))
 
 
 def install(agent: Any, pin: Optional[AgentPin]) -> None:
     """Bind the automatic pin's fence and execution id before the init fallback chain is built."""
     agent._quota_fence = Fence(pin.route, pin.config) if pin is not None and pin.route is not None else None
     agent._quota_execution_id = pin.execution_id if pin is not None else None
+    agent._quota_owner_key = pin.owner_key if pin is not None else ()
 
 
 def recovery_allowed(agent: Any, provider: str, model: str) -> bool:

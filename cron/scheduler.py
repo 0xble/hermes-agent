@@ -2463,7 +2463,7 @@ def _admit_cron_route(job: dict, job_id: str, jc: _CronJobConfig, setup: _CronAg
     except Exception:
         db = None
     admitted = qr.admit(work, jc.cfg, db, lambda ok: qr.read_quota_state(jc.cfg, store_ok=ok))
-    setup.quota_pin = qr.agent_pin(admitted, jc.cfg)
+    setup.quota_pin = qr.agent_pin(admitted, jc.cfg, work.key)
     route = admitted.route
     if route is None:
         return jc

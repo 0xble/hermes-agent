@@ -43,8 +43,11 @@ def burn_state(now, *, fenced=True, active=False, age=timedelta(0), used=(1.0, 1
     (directory / "state.json").write_text(json.dumps(state))
 
 
+_READ = qr.read_quota_state
+
+
 def reader(now, credentials=(True, False)):
-    return lambda ok: qr.read_quota_state(CONFIG, store_ok=ok, now=now, credentials=credentials)
+    return lambda ok: _READ(CONFIG, store_ok=ok, now=now, credentials=credentials)
 
 
 def work(surface=qr.Surface.KANBAN, key=("board", "t_1", "1"), role="kanban_worker", session_id: str | None = "s1",
@@ -254,3 +257,66 @@ def test_execution_id_header_leaves_prompt_cache_key_byte_for_byte():
     assert out["prompt_cache_key"] == kwargs["prompt_cache_key"]
     assert out["extra_headers"] == {qr.EXECUTION_HEADER: "hx_1"}
     assert qr.with_execution_id(SimpleNamespace(), kwargs) is kwargs
+
+
+# ── delegation call site ───────────────────────────────────────────────────────────────────────
+
+def _task_route(provider="custom:openai-proxy", model="gpt-6.2-sol", label="worker"):
+    from tools.delegate_tool_routes import TaskRoute
+    return TaskRoute(creds={"provider": provider, "model": model}, routing_cfg={}, label=label)
+
+
+def _parent(db, fence_route=None, key=("board", "t_1", "1")):
+    parent = SimpleNamespace(session_id="parent", _session_db=db, _quota_owner_key=key)
+    if fence_route is not None:
+        qr.install(parent, qr.AgentPin(fence_route, None, CONFIG, key))
+    return parent
+
+
+def _delegation(monkeypatch):
+    from tools import delegate_tool_quota, delegate_tool_routes
+    monkeypatch.setattr(delegate_tool_routes, "_full_config", lambda: CONFIG)
+    monkeypatch.setattr("agent.runtime_session_store.is_worker_process", lambda: False)
+    resolved = []
+
+    def route_for_config(cfg, parent_agent):
+        resolved.append((cfg["provider"], cfg["model"]))
+        return _task_route(cfg["provider"], cfg["model"])
+
+    monkeypatch.setattr(delegate_tool_routes, "route_for_config", route_for_config)
+    return delegate_tool_quota.admit_child, resolved
+
+
+def test_delegation_child_admitted_to_grok_gets_its_own_pin(db, monkeypatch):
+    admit_child, resolved = _delegation(monkeypatch)
+    burn_state(IN_WINDOW)
+    monkeypatch.setattr(qr, "read_quota_state", lambda cfg, store_ok: reader(IN_WINDOW)(store_ok))
+    parent = _parent(db)
+    route, kwargs = admit_child(parent, {"goal": "g", "option": "worker"}, 0, _task_route(), "deleg_a")
+    pin = kwargs["quota_admission"]
+    assert resolved == [("xai-oauth", "grok-4.3")] and route.creds["model"] == "grok-4.3"
+    assert pin.route.family is qr.Family.GROK and pin.owner_key == ("board", "t_1", "1", "deleg_a", "0")
+    _, sibling = admit_child(parent, {"goal": "g", "option": "worker"}, 1, _task_route(), "deleg_a")
+    assert sibling["quota_admission"].execution_id != pin.execution_id
+
+
+def test_delegation_alias_and_attended_role_are_untouched(db, monkeypatch):
+    admit_child, resolved = _delegation(monkeypatch)
+    burn_state(IN_WINDOW)
+    monkeypatch.setattr(qr, "read_quota_state", lambda cfg, store_ok: reader(IN_WINDOW)(store_ok))
+    route = _task_route()
+    assert admit_child(_parent(db), {"goal": "g", "model": "sol"}, 0, route, "deleg_b") == (route, {})
+    assert admit_child(_parent(db), {"goal": "g", "option": "attended"}, 0, _task_route(label="attended"),
+                       "deleg_b") == (_task_route(label="attended"), {})
+    assert resolved == []
+
+
+def test_delegation_child_of_grok_parent_after_reset_gets_the_non_grok_default(db, monkeypatch):
+    admit_child, resolved = _delegation(monkeypatch)
+    after = RESET + timedelta(hours=1)
+    burn_state(after)
+    monkeypatch.setattr(qr, "read_quota_state", lambda cfg, store_ok: reader(after)(store_ok))
+    grok = qr.grok_route(CONFIG)
+    route, kwargs = admit_child(_parent(db, grok), {"goal": "g", "option": "worker"}, 0, _task_route(), "deleg_c")
+    assert route.creds["model"] == "gpt-6.2-sol" and resolved == []
+    assert kwargs["quota_admission"].route == SOL
