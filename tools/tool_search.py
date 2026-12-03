@@ -474,7 +474,11 @@ def _hosted_leg_with_deadline(queries: list[str], *, connector_search: Optional[
                               call: Optional[Any]) -> tuple[list[list[CatalogEntry]], Optional[str]]:
     from tools.connectors.gateway.bridge import UNREACHABLE
 
-    pool = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="tool-search-hosted")
+    from tools.daemon_pool import DaemonThreadPoolExecutor
+
+    # Daemon workers keep a wedged hosted call from blocking interpreter exit, and submit()
+    # carries the caller's ContextVars (profile scope, session) onto the worker.
+    pool = DaemonThreadPoolExecutor(max_workers=1, thread_name_prefix="tool-search-hosted")
     future = pool.submit(connector_entries_by_group, queries, connector_search=connector_search, call=call)
     try:
         return future.result(timeout=HOSTED_LEG_DEADLINE_SECONDS)
