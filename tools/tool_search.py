@@ -12,6 +12,8 @@ import functools
 import json
 import logging
 import math
+import time
+import concurrent.futures
 from collections import Counter
 from dataclasses import dataclass
 from typing import Any, Dict, Iterable, List, Optional, Tuple
@@ -463,6 +465,27 @@ def _string_list_arg(args: dict[str, Any], key: str, *, dedupe: bool, max_items:
     return out, None
 
 
+# The hosted-connector leg is a network call (client timeout 30 s). Local results must not wait
+# on it: past this deadline the search returns local hits plus the connectors-unavailable hint.
+HOSTED_LEG_DEADLINE_SECONDS = 2.5
+
+
+def _hosted_leg_with_deadline(queries: list[str], *, connector_search: Optional[Any],
+                              call: Optional[Any]) -> tuple[list[list[CatalogEntry]], Optional[str]]:
+    from tools.connectors.gateway.bridge import UNREACHABLE
+
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="tool-search-hosted")
+    future = pool.submit(connector_entries_by_group, queries, connector_search=connector_search, call=call)
+    try:
+        return future.result(timeout=HOSTED_LEG_DEADLINE_SECONDS)
+    except concurrent.futures.TimeoutError:
+        logger.warning("tool_search hosted connector leg exceeded %.1fs; returning local results",
+                       HOSTED_LEG_DEADLINE_SECONDS)
+        return [[] for _ in queries], UNREACHABLE
+    finally:
+        pool.shutdown(wait=False)
+
+
 def dispatch_tool_search(args: dict[str, Any], *, current_tool_defs: list[dict[str, Any]],
                          config: Optional[ToolSearchConfig] = None,
                          connector_search: Optional[Any] = None, call: Optional[Any] = None) -> str:
@@ -475,12 +498,15 @@ def dispatch_tool_search(args: dict[str, Any], *, current_tool_defs: list[dict[s
     raw_limit = args.get("limit")
     limit = (config.search_default_limit if raw_limit is None
              else _clamped_int(raw_limit, config.search_default_limit, 1, config.max_search_limit))
+    t0 = time.monotonic()
     catalog = build_catalog(_deferrable_in(current_tool_defs))
+    t_catalog = time.monotonic()
     remote_entries: list[list[CatalogEntry]] = [[] for _ in queries]
     hosted_failure: Optional[str] = None
     if connections_in_scope(current_tool_defs):
-        remote_entries, hosted_failure = connector_entries_by_group(
+        remote_entries, hosted_failure = _hosted_leg_with_deadline(
             queries, connector_search=connector_search, call=call)
+    t_hosted = time.monotonic()
     results: list[dict[str, Any]] = []
     tools_map: dict[str, dict[str, Any]] = {}
     available_sources = _available_source_summary(catalog)
@@ -500,6 +526,9 @@ def dispatch_tool_search(args: dict[str, Any], *, current_tool_defs: list[dict[s
                 "object before concluding the capability is unavailable.")
         results.append(group)
     remote_count = sum(1 for name in tools_map if is_connector_name(name))
+    logger.info("tool_search stages_ms: catalog=%d hosted=%d rank=%d total_ms=%d queries=%d hosted_failure=%s",
+                (t_catalog - t0) * 1000, (t_hosted - t_catalog) * 1000, (time.monotonic() - t_hosted) * 1000,
+                (time.monotonic() - t0) * 1000, len(queries), hosted_failure or "-")
     payload: dict[str, Any] = {"queries": queries, "total_available": len(catalog) + remote_count,
                                "results": results, "tools": tools_map}
     if hosted_failure:
