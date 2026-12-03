@@ -253,13 +253,49 @@ async def test_newer_explicit_title_cancels_the_pending_icon_pick(tmp_path, monk
     monkeypatch.setattr("agent.title_generator.pick_topic_icon", lambda *a, **k: (release.wait(5), "📈")[1])
     try:
         assert await runner._rename_telegram_topic_explicit(_source(), "sess-1", "First Name") is True
-        first = next(iter(runner._explicit_title_icon_tasks.values()))
+        first = next(iter(runner.__dict__["_explicit_title_icon_tasks"].values()))
         assert await runner._rename_telegram_topic_explicit(_source(), "sess-1", "Second Name") is True
         await asyncio.sleep(0)
         assert first.cancelled() or first.done()
     finally:
         release.set()
         await _settle_icon(runner)
+
+
+@pytest.mark.anyio
+async def test_newer_explicit_title_does_not_wait_on_an_in_flight_icon_edit(tmp_path, monkeypatch):
+    """A stalled icon-only edit holding the chat lock must not delay a later /title's rename."""
+    runner, adapter, _ = _runner(tmp_path, extra={"auto_topic_icons": True})
+    monkeypatch.setattr("agent.title_generator.pick_topic_icon", lambda *a, **k: "📈")
+    edit_started, release_edit = asyncio.Event(), asyncio.Event()
+
+    async def rename(**kwargs):
+        if kwargs.get("name") is None:
+            edit_started.set()
+            await release_edit.wait()
+        return True
+
+    adapter.rename_dm_topic = AsyncMock(side_effect=rename)
+    try:
+        assert await runner._rename_telegram_topic_explicit(_source(), "sess-1", "First Name") is True
+        await asyncio.wait_for(edit_started.wait(), 5)
+        first = next(iter(runner.__dict__["_explicit_title_icon_tasks"].values()))
+        assert await asyncio.wait_for(
+            runner._rename_telegram_topic_explicit(_source(), "sess-1", "Second Name"), 1.0) is True
+        names = [c.kwargs["name"] for c in adapter.rename_dm_topic.await_args_list]
+        assert names[:3] == ["First Name", None, "Second Name"]
+        await asyncio.sleep(0)
+        assert first.cancelled()
+    finally:
+        release_edit.set()
+        await _settle_icon(runner)
+
+
+def test_pending_icon_picks_are_keyed_per_profile(tmp_path):
+    runner, _adapter, _ = _runner(tmp_path, extra={})
+    other = _source()
+    other.profile = "work"
+    assert runner._explicit_title_icon_key(_source()) != runner._explicit_title_icon_key(other)
 
 
 def _unbound_runner(tmp_path):

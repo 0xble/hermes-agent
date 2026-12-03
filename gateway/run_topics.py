@@ -689,29 +689,32 @@ class GatewayTopicThreadsMixin:
                 logger.info("Explicit /title rename skipped for topic %s: no Telegram adapter", thread)
                 return False
             topic_name = self._sanitize_telegram_topic_title(title)
-            async with self._telegram_topic_chat_lock(source):
-                if not await self._telegram_topic_bound_to(source, session_id):
-                    logger.info("Explicit /title rename skipped for topic %s: rebound", thread)
-                    return False
-                if await rename(chat_id=str(source.chat_id), thread_id=str(source.thread_id), name=topic_name) is not True:
-                    logger.info("Explicit /title rename for topic %s was not accepted by Telegram", thread)
-                    return False
+            # A name-only edit touches no icon history, so it skips the per-chat icon lock: an
+            # earlier /title's icon edit holding that lock must not delay this rename or reply.
+            self._cancel_explicit_title_icon(source)
+            if await rename(chat_id=str(source.chat_id), thread_id=str(source.thread_id), name=topic_name) is not True:
+                logger.info("Explicit /title rename for topic %s was not accepted by Telegram", thread)
+                return False
             self._schedule_explicit_title_icon(source, adapter, session_id, topic_name)
             return True
         except Exception:
             logger.warning("Explicit Telegram topic rename failed after storing title", exc_info=True)
             return False
 
-    def _schedule_explicit_title_icon(self, source: SessionSource, adapter, session_id: str, topic_name: str) -> None:
-        """Pick and apply the icon for an explicit /title after the rename and reply have gone out.
+    def _explicit_title_icon_key(self, source: SessionSource) -> tuple:
+        return (self._telegram_topic_profile_name(source), str(source.chat_id), str(source.thread_id))
 
-        A newer /title in the same topic cancels the pending pick so a stale icon never lands.
-        """
-        tasks = self.__dict__.setdefault("_explicit_title_icon_tasks", {})
-        key = (str(source.chat_id), str(source.thread_id))
-        previous = tasks.get(key)
+    def _cancel_explicit_title_icon(self, source: SessionSource) -> None:
+        """Cancel a pending icon pick for this topic so a newer /title's icon is the one that lands."""
+        previous = self.__dict__.get("_explicit_title_icon_tasks", {}).get(self._explicit_title_icon_key(source))
         if previous is not None and not previous.done():
             previous.cancel()
+
+    def _schedule_explicit_title_icon(self, source: SessionSource, adapter, session_id: str, topic_name: str) -> None:
+        """Pick and apply the icon for an explicit /title after the rename and reply have gone out."""
+        tasks = self.__dict__.setdefault("_explicit_title_icon_tasks", {})
+        key = self._explicit_title_icon_key(source)
+        self._cancel_explicit_title_icon(source)
         task = asyncio.create_task(self._apply_explicit_title_icon(source, adapter, session_id, topic_name))
         tasks[key] = task
 
