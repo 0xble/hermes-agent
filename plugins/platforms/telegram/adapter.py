@@ -206,6 +206,7 @@ _MEDIA_KIND_KEYS = {
 
 from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome
 from plugins.platforms.telegram.rich_messages import project_rich_message
+from plugins.platforms.telegram.reply_anchor import REPLY_ANCHOR_KEY, new_reply_anchor, with_reply_anchor
 from plugins.platforms.telegram.rich_delivery import is_rich_capability_error, is_rich_fallback_error, rich_message_payload
 from plugins.platforms.telegram.rich_markdown import RICH_EMAIL_TOKEN_RE
 from plugins.platforms.telegram.telegram_audio_meta import (
@@ -1863,18 +1864,29 @@ class TelegramAdapter(TelegramDailyQuotaMixin, TelegramProgressMixin, TelegramCo
         if reply_to_id is not None:
             # sendRichMessage takes reply_parameters, NOT reply_to_message_id (silently ignored → anchor dropped).
             payload["reply_parameters"] = {"message_id": reply_to_id}
-        try:
-            # Raw Bot API result: return_type=Message would make PTB deserialize a 10.1 shape it doesn't
-            # fully model; a post-delivery parse error ≠ send failure.
-            request = self._standalone_rich_request or self._request_rich_message
-            msg = await request(payload)
-        except Exception as exc:
-            if self._rich_rejected(exc, "sendRichMessage", "MarkdownV2"):
-                return None
-            wait = _telegram_retry_after(exc)
-            if wait is not None:
-                return self._record_send_flood_cooldown(chat_id, wait)
-            return self._rich_transient_result(exc, "sendRichMessage")
+        # An invisible anchor ties a later reaction on Brian's copy to this reply. Never required: a rejected
+        # anchor retries once as the same message without it, so the send never depends on the marker.
+        anchor = new_reply_anchor() if self._wants_reply_anchor(chat_id, thread_id, metadata) else None
+        request = self._standalone_rich_request or self._request_rich_message
+        while True:
+            attempt = payload
+            if anchor:
+                attempt = {**payload, "rich_message": with_reply_anchor(payload["rich_message"], anchor)}
+            try:
+                # Raw Bot API result: return_type=Message would make PTB deserialize a 10.1 shape it doesn't
+                # fully model; a post-delivery parse error ≠ send failure.
+                msg = await request(attempt)
+                break
+            except Exception as exc:
+                if self._rich_rejected(exc, "sendRichMessage", "MarkdownV2"):
+                    if anchor:
+                        anchor = None
+                        continue
+                    return None
+                wait = _telegram_retry_after(exc)
+                if wait is not None:
+                    return self._record_send_flood_cooldown(chat_id, wait)
+                return self._rich_transient_result(exc, "sendRichMessage")
         if isinstance(msg, dict):
             message_id = msg.get("message_id")
             if message_id is None:
@@ -1887,8 +1899,17 @@ class TelegramAdapter(TelegramDailyQuotaMixin, TelegramProgressMixin, TelegramCo
         if message_id is None:
             from plugins.platforms.telegram.telegram_send_errors import idless_send_result
             return idless_send_result(self.name, chat_id, "sendRichMessage")
+        if anchor:
+            result.raw_response = {**(result.raw_response or {}), REPLY_ANCHOR_KEY: {
+                "name": anchor, "chat_id": str(chat_id), "message_id": str(message_id)}}
         await self._record_sent_text(chat_id, message_id, content)
         return result
+
+    def _wants_reply_anchor(self, chat_id: str, thread_id: Optional[str], metadata: Optional[dict[str, Any]]) -> bool:
+        """Anchor only a final reply into a DM topic, never progress or notice sends."""
+        if isinstance(metadata, dict) and (metadata.get("_interim_send") or metadata.get("copy_block")):
+            return False
+        return self._is_private_dm_topic_send(chat_id, thread_id, metadata)
 
     async def _request_rich_message(self, payload: dict[str, Any]):
         bot = self._bot
