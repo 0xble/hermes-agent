@@ -48,7 +48,6 @@ Contract tests: `tests/hermes_cli/test_kanban_host_cap.py`, `tests/hermes_cli/te
   and an open PR, an unpinned context or any missing, pending, failed, foreign-app or off-base
   landed evidence stays non-green. The receipt keeps the PR head and adds the landed commit and its
   checks. Brian asked for this on 2026-12-02 to land the CI rollout (Kanban card `t_307dc7a2`).
-<<<<<<< HEAD
 - When that landed commit is a nested merge inside a larger Mergify batch and has no check at all,
   acceptance uses the batch tip instead (Everguide #1418, landed `b38fe72c`, tip `2a94bf5f`). Exactly
   one merged `mergify/merge-queue/` draft PR opened by `mergify[bot]` in the same repository must
@@ -58,8 +57,6 @@ Contract tests: `tests/hermes_cli/test_kanban_host_cap.py`, `tests/hermes_cli/te
   `pull_request` workflow run on its queue branch. Anything partial, ambiguous or failing, or a
   landed commit with failing or pending checks of its own, stays non-green. The receipt proof is
   `queue-batch` and names both commits (Kanban card `t_c5d24a5d`).
-||||||| parent of aec4b1781d8 (fix(kanban): accept verified merged PRs without required checks)
-=======
 - PR completion acceptance judges only each app's newest same-name check run on a head, so a
   draft-era failed or cancelled run superseded on the same SHA no longer outvotes the newer pass.
   Runs from other apps, a newer failure and a newer unfinished run still block. A repository that
@@ -67,7 +64,6 @@ Contract tests: `tests/hermes_cli/test_kanban_host_cap.py`, `tests/hermes_cli/te
   head, with a `merge_commit_sha` on that base branch. An open PR or missing merge evidence stays
   refused. A non-string `metadata.published_pr` is refused with a plain reason, not as an
   unavailable-evidence infrastructure error. Brian approved this on 2026-12-02 (issue #6328).
->>>>>>> aec4b1781d8 (fix(kanban): accept verified merged PRs without required checks)
 
 ## Scope and retirement
 
