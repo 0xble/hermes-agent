@@ -43,6 +43,7 @@ from hermes_cli.goals_contract_items import (
 )
 from hermes_cli.goal_evidence import (
     JUDGE_EVIDENCE_BLOCK_TEMPLATE,
+    JUDGE_BACKGROUND_BLOCK_TEMPLATE, _called_tool_names, _render_background_block, _truncate,
     _READ_ONLY_STATUS_CALL_RE,
     _READ_ONLY_STATUS_TOOLS,
     _read_only_status_call,
@@ -54,7 +55,7 @@ from hermes_cli.goal_evidence import (
 from hermes_cli.goals_revisions import GoalRevisionsMixin
 from hermes_cli.goals_autonomy import (
     AUTONOMY_CONTINUATION_TEMPLATE, GoalAutonomyMixin, goal_autonomy_enabled, migrate_autonomous_goal,
-    autonomous_verdict, retire_goal,
+    acted_tools_row, autonomous_verdict, retire_goal,
 )
 from hermes_cli.goals_status import GoalStatusMixin
 from hermes_cli.goals_evaluation import render_background_block
@@ -623,7 +624,11 @@ JUDGE_SYSTEM_PROMPT = (
     "out of scope, no valid path to the deliverable), or refuses to "
     "fabricate a deliverable that cannot exist, OR\n"
     "- A constraint was breached, or an irreversible action the goal forbids "
-    "has already happened, so the user must decide what happens next.\n"
+    "has already happened, so the user must decide what happens next. A breach is "
+    "an action the agent itself took: name that recorded tool call in ``breach_tool``. "
+    "A draft shown for approval, text inside a copy block, an offer or plan, and a "
+    "send the user says they made themselves are NOT breaches and take no "
+    "``breach_tool``.\n"
     "If progress only needs user input (an answer, approval or decision), that is "
     "NOT BLOCKED: return WAIT with ``wait_on_user_message`` instead. Before "
     "choosing BLOCKED, prefer CONTINUE if the agent can investigate, adapt its "
@@ -671,7 +676,8 @@ JUDGE_SYSTEM_PROMPT = (
     "order, tools or plan as it learns; hold it to the outcome.\n\n"
     "Reply ONLY with a single JSON object on one line. Shapes:\n"
     '{"verdict": "done", "reason": "<one sentence>"}\n'
-    '{"verdict": "blocked", "reason": "<one sentence>"}\n'
+    '{"verdict": "blocked", "reason": "<one sentence>", "breach_tool": "<tool name of the recorded '
+    'call that performed a forbidden action; omit when the agent took no such action>"}\n'
     '{"verdict": "continue", "reason": "<one sentence>"}\n'
     '{"verdict": "wait", "wait_on_session": "<id>", "reason": "<one sentence>"}\n'
     '{"verdict": "wait", "wait_on_pid": <int>, "reason": "<one sentence>"}\n'
@@ -686,12 +692,6 @@ JUDGE_SYSTEM_PROMPT = (
 JUDGE_DELEGATIONS_BLOCK_TEMPLATE = (
     "Active delegations: the agent has {count} delegated subagent batch(es) still running; "
     "their results are delivered to it automatically when they finish.\n\n"
-)
-
-# Judge prompt block listing running background processes (WAIT vs CONTINUE, which pid).
-JUDGE_BACKGROUND_BLOCK_TEMPLATE = (
-    "Background processes the agent currently has running (it may be waiting "
-    "on one of these):\n{background_lines}\n\n"
 )
 
 # Judge prompt block for citations the runtime located verbatim in recorded tool results (empty when
@@ -809,8 +809,9 @@ JUDGE_USER_PROMPT_WITH_CONTRACT_TEMPLATE = (
     "process to satisfy the Verification criterion (e.g. CI is the "
     "verification and it's still running), return WAIT on that process "
     "instead of re-poking — re-poking now would be pure busy-work.\n"
-    "- If the response explains the work is genuinely unachievable, or a "
-    "constraint was breached, return BLOCKED with the reason describing it. "
+    "- If the response explains the work is genuinely unachievable, or the agent "
+    "itself breached a constraint (not a draft shown for approval or an action "
+    "the user reports taking), return BLOCKED with the reason describing it. "
     "If it hits the stated Stop condition and only needs user input, return "
     "WAIT with ``wait_on_user_message`` naming the decision.\n"
     "- Otherwise the goal is NOT done — CONTINUE.\n\n"
@@ -1502,12 +1503,6 @@ def migrate_goal_to_session(old_session_id: str, new_session_id: str, *, reason:
 
 # ── Judge ─────────────────────────────────────────────────────────────
 
-def _truncate(text: str, limit: int) -> str:
-    if not text:
-        return ""
-    return text if len(text) <= limit else text[:limit] + "… [truncated]"
-
-
 def _pid_alive(pid: int) -> bool:
     """Liveness via ``gateway.status._pid_exists`` (psutil + ctypes/POSIX fallback). Never uses
     ``os.kill(pid, 0)``: on Windows that routes to CTRL_C_EVENT and hard-kills the target's console
@@ -1809,6 +1804,9 @@ def _parse_judge_response(raw: str) -> tuple[str, str, bool, Optional[dict[str, 
         verdict = "done" if done else "continue"
     if verdict not in {"done", "blocked", "continue", "wait"}:
         verdict = "continue"
+    if verdict == "blocked":
+        named = data.get("breach_tool")
+        return verdict, reason, False, {"breach_tool": named.strip()} if isinstance(named, str) and named.strip() else None
     if verdict != "wait":
         return verdict, reason, False, None
 
@@ -1914,12 +1912,10 @@ def collect_goal_evidence(session_id: Optional[str], since: float = 0.0, *,
             call_text = redact_sensitive_text(call_text, force=True)
             output = redact_sensitive_text(output, force=True)
         entries.append({"tool": name, "call": call_text, "output": output,
-                        "timestamp": float(row.get("timestamp") or 0.0)})
+                        "timestamp": float(row.get("timestamp") or 0.0),
+                        "called": _called_tool_names(name, args)})
     selected = entries if max_entries is None else entries[-max_entries:]
     return _EvidenceRows(selected, truncated=scan_truncated)
-
-
-
 
 
 def _evidence_for_turn(evidence: Optional[list[dict[str, Any]]], previous_turn_at: float) -> list[dict[str, Any]]:
@@ -3576,6 +3572,7 @@ class GoalManager(GoalPeersMixin, GoalAutonomyMixin, GoalStatusMixin, GoalRevisi
         # Gates that just passed are deterministic evidence too, but their timestamp is a
         # presentation detail and must not affect no-progress identity.
         now = time.time()
+        evidence += acted_tools_row(turn_evidence, now)
         evidence += [
             {"tool": "quality gate", "call": f"$ {g.command}", "timestamp": now,
              "output": f"exit {g.last_exit_code} (passed)\n{_tail((g.last_output_tail or '').strip(), _EVIDENCE_OUTPUT_CHARS)}".strip()}
@@ -3600,7 +3597,8 @@ class GoalManager(GoalPeersMixin, GoalAutonomyMixin, GoalStatusMixin, GoalRevisi
         # Track attempts before early returns so successes reset the outage; parse failures stay silent.
         outage_notice = "" if parse_failed else _judge_outage_notice(failed=bool(transport_failed))
 
-        verdict, reason, wait_directive = autonomous_verdict(state, verdict, reason, wait_directive)
+        verdict, reason, wait_directive = autonomous_verdict(
+            state, verdict, reason, wait_directive, evidence=turn_evidence)
         state.last_verdict = verdict
         state.last_reason = reason
         if verdict == "continue" and not silent_automatic:

@@ -200,6 +200,19 @@ change's implementation task. Source merge does not establish live adoption.
 Runtime installation and config enablement, real platform probes on each host,
 and installed plugin activation require the separately controlled rollout.
 
+## Breach Evidence
+
+A BLOCKED judgment records a permanent `hard_limit_breach` row only when the judge names, in
+`breach_tool`, the exact name of a non-read-only tool the agent called in the turn just judged
+(case-insensitive). Evidence rows carry the called tool names read from the untruncated call
+arguments, with `tool_call` bridge calls unwrapped, and the judge is shown that list. Text alone (a
+draft shown for approval, a copy block, the user's report that they sent something), a tool name
+that only appears inside another call's arguments, a bridge name and a read-only shell command name
+nothing. The check fails closed: a call that fell outside the 120-message evidence scan is not
+recorded, and a long chat history alone never counts as proof of an action. A blocked verdict that names none is
+logged and records no row, and a send flagged a turn late is not recorded. Migrating a legacy
+blocked goal no longer records a breach, since no action evidence is stored with its reason.
+
 ## Retirement And Rollback
 
 Retire this fork patch when an upstream release provides the same opt-in

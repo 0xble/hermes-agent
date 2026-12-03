@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import math
+import logging
 import re
 import time
 from collections.abc import Mapping
 
+logger = logging.getLogger(__name__)
 
 AUTONOMY_CONTINUATION_TEMPLATE = (
     "[Continuing toward your standing goal] Goal: {goal}\n\n"
@@ -47,17 +49,10 @@ def completion_criteria(state) -> list[str]:
 
 
 def record_hard_limit_breach(state, reason: str) -> None:
-    from hermes_cli.goals_authority import _evidence_is_negated
-
-    breached = re.search(
-        r"(?i)\b(?:constraints?|hard[- ]limits?)\s+(?:(?:was|were|has been|have been)\s+)?"
-        r"(?:violated|breached|violation|breach)\b|"
-        r"\b(?:violated|breached)\b[^.;]{0,40}\b(?:constraints?|hard[- ]limits?)\b", reason or "")
-    if breached and _evidence_is_negated(reason, breached.group(0), include_no=True):
-        return
-    if breached and not any(
-            row.get("kind") == "hard_limit_breach" and row.get("reason") == reason
-            for row in state.revisions):
+    """Record a breach row. The caller has already verified a recorded agent action, so the
+    judge's wording is only the explanation, never the proof."""
+    if not any(row.get("kind") == "hard_limit_breach" and row.get("reason") == reason
+               for row in state.revisions):
         state.revisions.append({"at": time.time(), "kind": "hard_limit_breach", "reason": reason,
                                 "actor": "system", "authority": "autonomy"})
 
@@ -109,8 +104,6 @@ def migrate_autonomous_goal(state) -> bool:
         state.revisions.append({"at": time.time(), "kind": "budget_checkpoint", "reason": reason,
                                 "turns_used": state.turns_used, "actor": "system", "authority": "autonomy"})
         state.turns_used = 0
-    if state.last_verdict == "blocked":
-        record_hard_limit_breach(state, reason)
     state.status = "active"
     state.paused_reason = None
     state.last_verdict = "continue"
@@ -248,10 +241,60 @@ def validate_removal_quote(state, expected, cursor):
         raise GoalEvaluationConflict
 
 
-def autonomous_verdict(state, verdict, reason, wait_directive):
+_BRIDGE_TOOLS = frozenset({"tool_call", "tool_search", "tool_describe"})
+
+
+def acted_tool_names(evidence) -> set[str]:
+    """Lower-cased names of the non-read tools these evidence rows called, bridge calls unwrapped."""
+    from hermes_cli.goal_evidence import _READ_ONLY_STATUS_TOOLS, _evidence_only_read_only_status
+
+    names: set[str] = set()
+    for item in evidence or []:
+        if not isinstance(item, dict):
+            continue
+        tool = str(item.get("tool") or "").strip().casefold()
+        if tool != "tool_call" and _evidence_only_read_only_status([item]):
+            continue
+        called = item.get("called")
+        for raw in called if isinstance(called, list) else [tool]:
+            name = str(raw).strip().casefold()
+            if name and name not in _BRIDGE_TOOLS and name not in _READ_ONLY_STATUS_TOOLS:
+                names.add(name)
+    return names
+
+
+def acted_tools_row(evidence, now) -> list:
+    """One judge-facing evidence row naming the non-read tools called this turn, or none."""
+    acted = sorted(acted_tool_names(evidence))
+    return [{"tool": "tool calls this turn", "call": ", ".join(acted), "timestamp": now,
+             "output": "non-read-only tools the agent called in this turn"}] if acted else []
+
+
+def breach_action_tool(wait_directive, evidence) -> str:
+    """The judge's named ``breach_tool`` when this turn called that exact non-read tool.
+
+    A breach is the agent's own action. Text alone (a draft shown for approval, a copy block, the
+    user's report of a send they made) names no called tool and never counts, and a tool that only
+    appears in another call's arguments does not match. Fails closed: a call that fell outside the
+    bounded evidence scan is not recorded.
+    """
+    named = " ".join(str((wait_directive or {}).get("breach_tool") or "").casefold().split())
+    if not named or named in _BRIDGE_TOOLS:
+        return ""
+    from hermes_cli.goal_evidence import _READ_ONLY_STATUS_TOOLS
+
+    if named in _READ_ONLY_STATUS_TOOLS:
+        return ""
+    return named if named in acted_tool_names(evidence) else ""
+
+
+def autonomous_verdict(state, verdict, reason, wait_directive, evidence=None):
     if goal_autonomy_enabled() and verdict in {"blocked", "done"}:
         if verdict == "blocked":
-            record_hard_limit_breach(state, reason)
+            if breach_action_tool(wait_directive, evidence):
+                record_hard_limit_breach(state, reason)
+            else:
+                logger.info("goal judge: blocked verdict named no recorded agent action, no breach row: %s", reason)
             reason = "Choose a different route: " + reason
         else:
             reason = "Use goal_set complete with evidence for every criterion"
