@@ -93,7 +93,7 @@ def test_reply_context_delimiter_collision_preserves_the_quote_and_caption(enric
         original_user_message=prompt, final_response="answer", interrupted=False,
     )
     queued._memory_manager.queue_prefetch_all.assert_called_once_with(
-        f"{REQUEST}\n\n{quoted}", session_id=getattr(queued, "session_id"))
+        f"{REQUEST}\n\n{quoted}", session_id=queued.session_id)
 
 
 def test_discord_trigger_without_reply_does_not_hide_attachment_caption(enrich, monkeypatch):
@@ -456,6 +456,18 @@ def test_hindsight_trims_a_long_reply_quote_to_its_configured_cap(cap):
     provider._recall = Mock(return_value=[])
     provider._do_recall(query)
     provider._recall.assert_called_once_with(f"{typed}\n\n{quote}"[:cap])
+
+
+@pytest.mark.parametrize("quote", ['C:\\Users\\brian said "hi"', "line one\nline two"])
+def test_reply_recall_query_decodes_escaped_quotes(quote):
+    typed = "was it because we upgraded the plan?"
+    assert auto_recall_query(_reply_turn(quote, typed)) == f"{typed}\n\n{quote}"
+
+
+def test_reply_recall_query_keeps_raw_framing_that_is_not_json():
+    # Cron and redaction pointers keep a raw multiline quote when it has no quote or backslash.
+    prompt = '[Replying to: "first line\nsecond line"]\n\nwas it because we upgraded the plan?'
+    assert auto_recall_query(prompt) == "was it because we upgraded the plan?\n\nfirst line\nsecond line"
 
 
 def test_turns_without_a_reply_pointer_or_synthetic_turns_ignore_the_quote():
