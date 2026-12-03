@@ -178,15 +178,22 @@ class SessionLifecycleMixin:
         """Only explicit suspension replaces a routed conversation; time never does."""
         return "suspended" if entry.suspended else None
 
-    def _update_entry(self, session_key: str, mutate) -> bool:
-        """Apply ``mutate(entry)`` under ``_lock`` and full-save; False when the entry is missing
-        or *mutate* returned False (nothing to persist)."""
+    def _update_entry(self, session_key: str, mutate, *, metadata_only: bool = False) -> bool:
+        """Apply ``mutate(entry)`` under ``_lock`` and save; False when the entry is missing
+        or *mutate* returned False (nothing to persist).
+
+        A full save rewrites every route under ``_lock``, which on a large index starves the
+        gateway. ``metadata_only`` callers leave the key -> session_id mapping alone, so they take
+        the single-entry upsert after the lock is released."""
         with self._lock:
             entry = self._entry_locked(session_key)
             if entry is None or mutate(entry) is False:
                 return False
-            self._save()
-            return True
+            if not metadata_only:
+                self._save()
+                return True
+        self._save_entry(session_key)
+        return True
 
     def _update_all_entries_locked(self, mutate) -> int:
         """Apply ``mutate(entry) -> bool`` to every entry under ``_lock``; save once if any
