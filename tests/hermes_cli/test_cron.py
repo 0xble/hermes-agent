@@ -461,6 +461,27 @@ def test_cron_create_failure_returns_nonzero(monkeypatch, capsys):
     assert "Failed to create job: boom" in out
 
 
+def test_cli_no_agent_requires_reason_for_chat(tmp_cron_dir, monkeypatch, capsys):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_cron_dir))
+    scripts = tmp_cron_dir / "scripts"
+    scripts.mkdir(exist_ok=True)
+    (scripts / "watch.py").write_text("print('watch probe')\n", encoding="utf-8")
+    parser = argparse.ArgumentParser(prog="hermes")
+    build_cron_parser(parser.add_subparsers(dest="command"), cmd_cron=cron_command)
+    create = ["cron", "create", "every 1h", "--no-agent", "--script", "watch.py", "--paused"]
+    assert cron_command(parser.parse_args([*create, "--deliver", "origin"])) == 1
+    assert "--user-delivery-reason" in capsys.readouterr().out
+    assert not load_jobs()
+
+    assert cron_command(parser.parse_args(create)) == 0
+    (job,) = load_jobs()
+    assert job["deliver"] == "local"
+    edit = ["cron", "edit", job["id"], "--failure-deliver", "origin"]
+    assert cron_command(parser.parse_args(edit)) == 1
+    assert cron_command(parser.parse_args([*edit, "--user-delivery-reason", "On-call action required"])) == 0
+    assert load_jobs()[0]["failure_deliver"] == "origin"
+
+
 class TestCronRunBackgroundDispatch:
     """`hermes cron run` must not report 'failed' when the run was dispatched
     to the background delegation worker.

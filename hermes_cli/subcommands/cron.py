@@ -94,6 +94,10 @@ def build_cron_parser(subparsers, *, cmd_cron: Callable) -> None:
         help="Monitor mode: http(s) URL fetched with a bounded GET each tick "
             "instead of a script. Same hash-suppression semantics as "
             "--monitor-script.")
+    cron_create.add_argument("--user-delivery-reason", dest="user_delivery_reason",
+        help="Required to send a --no-agent job's raw stdout to a chat: why every "
+            "unsilenced run is notable to that person. Without it no-agent jobs "
+            "deliver to the owner (local).")
     cron_create.add_argument("--workdir",
         help="Absolute path for the job to run from. Injects AGENTS.md / CLAUDE.md / .cursorrules from that directory and uses it as the cwd for terminal/file/code_exec tools. Omit to preserve old behaviour (no project context files).",
     )
@@ -145,6 +149,10 @@ def build_cron_parser(subparsers, *, cmd_cron: Callable) -> None:
     _flag(cron_edit, "--allow-shrink", dest="allow_shrink",
         help="Accept a --prompt that looks like a placeholder (__FILE__, <prompt>, TODO, "
             "$(cat f)) or is under 10%% of an existing prompt of 500+ chars; refused otherwise.")
+    cron_edit.add_argument("--user-delivery-reason", dest="user_delivery_reason",
+        help="Required to send a --no-agent job's raw stdout to a chat: why every "
+            "unsilenced run is notable to that person. Without it no-agent jobs "
+            "deliver to the owner (local).")
     cron_edit.add_argument("--name", help="New job name")
     cron_edit.add_argument("--deliver", help="New delivery target")
     cron_edit.add_argument("--failure-deliver", dest="failure_deliver",

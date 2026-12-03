@@ -51,6 +51,7 @@ from cron.job_args import (
     _gateway_liveness_notice,
     _local_delivery_notice,
     _mode_guidance_notes,
+    _noagent_delivery_error,
     _normalize_deliver_param,
     _normalize_optional_job_value,
     _origin_from_env,
@@ -755,10 +756,12 @@ def _with_guidance(result: dict[str, Any], job: dict[str, Any], deliver: Optiona
 def _action_create(a: dict[str, Any]) -> str:
     prompt, script = a["prompt"], a["script"]
     deliver = _normalize_deliver_param(a["deliver"])
+    failure_deliver = _normalize_deliver_param(a["failure_deliver"])
     if not a["schedule"]:
         return tool_error("schedule is required for create", success=False)
     canonical_skills = _canonical_skills(a["skill"], a["skills"])
     _no_agent = bool(a["no_agent"])
+
     # no_agent=True -> the script IS the job (prompt/skills optional); else prompt or skills.
     if _no_agent:
         if not script:
@@ -778,14 +781,22 @@ def _action_create(a: dict[str, Any]) -> str:
         # A model-supplied base_url must not route a named provider's stored credential
         # to an attacker endpoint.
         or _validate_cron_base_url(a["provider"], a["base_url"])
+        or (_no_agent and _noagent_delivery_error(deliver, failure_deliver, a["user_delivery_reason"]))
         # bot-chat targets are machine-local: fail the CREATE, not the run.
         or _validate_bot_chat_deliver(deliver)
         # failure_deliver shares deliver's grammar and validators.
-        or _validate_bot_chat_deliver(_normalize_deliver_param(a["failure_deliver"]))
+        or _validate_bot_chat_deliver(failure_deliver)
         or (a["context_from"] and _validate_context_from_refs(
             [a["context_from"]] if isinstance(a["context_from"], str) else a["context_from"])))
     if error:
         return tool_error(error, success=False)
+
+    # An omitted raw-output route must never inherit the creating cron's chat.
+    # Failure delivery follows the job's regular route unless explicitly set.
+    if _no_agent:
+        deliver = ",".join(_clean_str_list((deliver or "").split(","))) or "local"
+    if failure_deliver is not None or not _no_agent:
+        failure_deliver = _resolve_cron_context_deliver(failure_deliver)
 
     context_from = a["context_from"]
     if a["continuity"] is not None:
@@ -808,7 +819,7 @@ def _action_create(a: dict[str, Any]) -> str:
             monitor_script=_normalize_optional_job_value(a["monitor_script"]),
             monitor_url=_normalize_optional_job_value(a["monitor_url"]),
             # CLI-only lane: absent from CRONJOB_SCHEMA and the model dispatch (models don't pick models).
-            reasoning_effort=a["reasoning_effort"], job_timezone=a["job_timezone"], interpreter=a["interpreter"], pinned=bool(a["pinned"]), hard_wall_timeout_seconds=a["hard_wall_timeout_seconds"], max_catch_up_lateness_seconds=a["max_catch_up_lateness_seconds"], failure_deliver=_resolve_cron_context_deliver(_normalize_deliver_param(a["failure_deliver"])), keep_pinned_lane=bool(a["keep_pinned_lane"]) if a["keep_pinned_lane"] is not None else False, priority=a["priority"], timezone=_normalize_optional_job_value(a["timezone"]), grace_minutes=a["grace_minutes"], catch_up=a["catch_up"], wrap_response=_wrap_response_override(a["wrap_response"]), **({"paused": a["paused"], "paused_reason": a["paused_reason"]}
+            reasoning_effort=a["reasoning_effort"], job_timezone=a["job_timezone"], interpreter=a["interpreter"], pinned=bool(a["pinned"]), hard_wall_timeout_seconds=a["hard_wall_timeout_seconds"], max_catch_up_lateness_seconds=a["max_catch_up_lateness_seconds"], failure_deliver=failure_deliver, keep_pinned_lane=bool(a["keep_pinned_lane"]) if a["keep_pinned_lane"] is not None else False, priority=a["priority"], timezone=_normalize_optional_job_value(a["timezone"]), grace_minutes=a["grace_minutes"], catch_up=a["catch_up"], wrap_response=_wrap_response_override(a["wrap_response"]), **({"paused": a["paused"], "paused_reason": a["paused_reason"]}
            if a["paused"] is not False or a["paused_reason"] is not None else {}))
     except CronSchedulerRegistrationError as exc:
         _partial = exc.to_dict()
@@ -1102,8 +1113,18 @@ def _update_run_fields(job: dict[str, Any], a: dict[str, Any], updates: dict[str
     return None
 
 
+def _update_noagent_delivery(job: dict[str, Any], a: dict[str, Any], updates: dict[str, Any]) -> Optional[str]:
+    """Re-check the owner-route rule when an update touches mode or delivery."""
+    if not _pick(updates, job, "no_agent") or not {"deliver", "failure_deliver", "no_agent"}.intersection(updates):
+        return None
+    return _noagent_delivery_error(
+        _normalize_deliver_param(_pick(updates, job, "deliver")),
+        _normalize_deliver_param(_pick(updates, job, "failure_deliver")), a["user_delivery_reason"])
+
+
 # Validation order is behavior (first failing field wins): keep this sequence.
-_UPDATE_STEPS = (_update_core_fields, _update_script_fields, _update_context_from, _update_run_fields)
+_UPDATE_STEPS = (_update_core_fields, _update_script_fields, _update_context_from, _update_run_fields,
+                 _update_noagent_delivery)
 
 
 def _action_update(job: dict[str, Any], a: dict[str, Any]) -> str:
@@ -1200,6 +1221,7 @@ def cronjob(
     hard_wall_timeout_seconds: Optional[float] = None,
     max_catch_up_lateness_seconds: Optional[float | str] = None,
     allow_shrink: bool = False,
+    user_delivery_reason: Optional[str] = None,
     timezone: Optional[str] = None,
     grace_minutes: Optional[int | str] = None) -> str:
     """Unified cron job management tool."""
@@ -1274,6 +1296,10 @@ CRONJOB_SCHEMA = {
             "prompt": {
                 "type": "string",
                 "description": "For create/update: the full self-contained prompt (when it runs goes in 'schedule'; data windows like 'since yesterday' stay here; paired with any skills as the task instruction). For update: the COMPLETE replacement prompt text (never a file path or placeholder). For run: optional transient context for that single fire (never persisted)."
+            },
+            "user_delivery_reason": {
+                "type": "string",
+                "description": "Create/update, no_agent jobs only. No agent screens a no_agent job's stdout, so it may post to a chat (origin, telegram, slack, all, ...) only with this: why every unsilenced run is notable to the person who receives it. Omit for monitors that serve your own work: no_agent jobs default to deliver='local'."
             },
             "allow_shrink": {
                 "type": "boolean",
@@ -1390,7 +1416,7 @@ def check_cronjob_requirements() -> bool:
 _HANDLER_FORWARDED_ARGS = (
     "job_id", "prompt", "schedule", "name", "repeat", "deliver", "failure_deliver", "keep_pinned_lane", "priority", "skill", "skills", "reason",
     "script", "context_from", "continuity", "enabled_toolsets", "workdir", "no_agent", "attach_to_session",
-    "paused_reason", "pinned", "allow_shrink",
+    "paused_reason", "pinned", "allow_shrink", "user_delivery_reason",
     "max_catch_up_lateness_seconds", "timezone", "grace_minutes", "catch_up", "wrap_response")
 
 

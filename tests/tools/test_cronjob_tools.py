@@ -1001,3 +1001,75 @@ class TestScheduleKnobToolSurface:
             action="create", prompt="x", schedule="every 2h", grace_minutes=30))
         assert created["success"] is False
         assert "grace_minutes" in created["error"]
+
+
+class TestNoAgentOwnerDelivery:
+    """A no_agent job's stdout is posted unscreened, so chat delivery needs a stated reason."""
+
+    def _create(self, **kw):
+        return json.loads(cronjob(action="create", schedule="every 1h", no_agent=True,
+                                  script="watch.py", **kw))
+
+    @pytest.fixture(autouse=True)
+    def _script(self, monkeypatch):
+        monkeypatch.setattr("tools.cronjob_tools._validate_cron_script_path", lambda p: None)
+
+    def test_default_is_local_even_with_origin(self, monkeypatch):
+        monkeypatch.setattr("tools.cronjob_tools._origin_from_env",
+                            lambda *_: {"platform": "telegram", "chat_id": "1"})
+        created = self._create()
+        assert created["success"] is True and created["deliver"] == "local"
+
+    @pytest.mark.parametrize("deliver", [None, ", ,"])
+    def test_nested_create_keeps_both_lanes_local(self, monkeypatch, deliver):
+        from cron.jobs import get_job
+        from cron.scheduler_delivery import _resolve_delivery_targets
+
+        monkeypatch.setenv("HERMES_CRON_SESSION", "1")
+        monkeypatch.setenv("HERMES_CRON_AUTO_DELIVER_PLATFORM", "telegram")
+        monkeypatch.setenv("HERMES_CRON_AUTO_DELIVER_CHAT_ID", "1")
+        created = self._create(deliver=deliver)
+        assert created["success"], created
+        job = get_job(created["job_id"])
+        assert job is not None
+        assert job["deliver"] == "local"
+        assert _resolve_delivery_targets(job) == []
+        assert _resolve_delivery_targets(job, for_failure=True) == []
+
+    @pytest.mark.parametrize("deliver", ["origin", "telegram:1:2", "all", "local,slack:C1"])
+    def test_chat_delivery_refused_without_reason(self, deliver):
+        created = self._create(deliver=deliver)
+        assert created["success"] is False and "user_delivery_reason" in created["error"]
+
+    def test_failure_deliver_to_chat_refused(self):
+        assert self._create(deliver="local", failure_deliver="origin")["success"] is False
+
+    def test_reason_and_owner_routes_allowed(self):
+        assert self._create(deliver="telegram:1:2", user_delivery_reason="payroll late")["success"]
+        assert self._create(deliver="local")["success"]
+
+    def test_agent_jobs_unaffected(self):
+        created = json.loads(cronjob(action="create", schedule="every 1h", prompt="x", deliver="telegram:1:2"))
+        assert created["success"] is True
+
+    @pytest.mark.parametrize("lane", ["output", "failure"])
+    def test_update_to_chat_refused(self, lane):
+        job_id = self._create()["job_id"]
+        refused = json.loads(cronjob(action="update", job_id=job_id,
+                                     deliver="origin" if lane == "output" else None,
+                                     failure_deliver="origin" if lane == "failure" else None))
+        assert refused["success"] is False
+        ok = json.loads(cronjob(action="update", job_id=job_id, deliver="origin",
+                                user_delivery_reason="notable"))
+        assert ok["success"] is True
+
+    def test_conversion_to_no_agent_rechecks_existing_chat_route(self):
+        created = json.loads(cronjob(action="create", schedule="every 1h", prompt="x",
+                                    deliver="origin", script="watch.py"))
+        assert created["success"], created
+        job_id = created["job_id"]
+        refused = json.loads(cronjob(action="update", job_id=job_id, no_agent=True))
+        assert refused["success"] is False
+        allowed = json.loads(cronjob(action="update", job_id=job_id, no_agent=True,
+                                     deliver="local"))
+        assert allowed["success"] is True, allowed
