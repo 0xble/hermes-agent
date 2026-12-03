@@ -465,9 +465,17 @@ def test_reply_recall_query_decodes_escaped_quotes(quote):
 
 
 def test_reply_recall_query_keeps_raw_framing_that_is_not_json():
-    # Cron and redaction pointers keep a raw multiline quote when it has no quote or backslash.
+    # Redaction pointers keep a raw multiline quote when it has no quote or backslash.
     prompt = '[Replying to: "first line\nsecond line"]\n\nwas it because we upgraded the plan?'
     assert auto_recall_query(prompt) == "was it because we upgraded the plan?\n\nfirst line\nsecond line"
+
+
+@pytest.mark.parametrize("report", ["Cronjob Response: ElevenLabs at 0 credits\nuntil 2026-12-18", 'Cronjob Response: "quoted"'])
+def test_reply_to_a_cron_report_keeps_the_request_first(report):
+    typed = "was it because we upgraded the plan?"
+    prompt = _reply_turn(report, typed)
+    assert prompt.startswith("[Replying to an earlier scheduled cron delivery (")
+    assert auto_recall_query(prompt) == f"{typed}\n\n{report}"
 
 
 def test_turns_without_a_reply_pointer_or_synthetic_turns_ignore_the_quote():

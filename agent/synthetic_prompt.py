@@ -325,7 +325,7 @@ _ATTACHMENT_RECALL_NOTE = re.compile(
 # GatewayInboundMixin._prepend_inbound_reply_context. It must be peeled before the
 # attachment notes, or a reply caption still lands beyond the provider's query cap.
 _REPLY_RECALL_PREFIX = re.compile(
-    r'\[Replying to(?: your previous message)?: '
+    r'\[Replying to(?: your previous message| an earlier scheduled cron delivery \([^)\n]*\))?: '
     r'("(?:\\.|[^"\\])*")\]\n\n',
 )
 _TRIGGER_RECALL_PREFIX = re.compile(
