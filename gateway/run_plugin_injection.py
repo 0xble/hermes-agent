@@ -28,14 +28,26 @@ logger = logging.getLogger("gateway.run")
 _PLUGIN_PRODUCER = "plugin"
 
 
-def _plugin_admission(row) -> bool:
+def _plugin_identity(row):
     import json
     request_id, identity = row.get("request_id"), None
     if (isinstance(request_id, str) and request_id.startswith("[")
             and str(row.get("principal_id")).startswith("automation:")):
         with contextlib.suppress(ValueError):
             identity = json.loads(request_id)
-    return isinstance(identity, list) and identity[:1] == [_PLUGIN_PRODUCER]
+    return identity if isinstance(identity, list) and identity[:1] == [_PLUGIN_PRODUCER] else ()
+
+
+def _plugin_admission(row) -> bool:
+    return bool(_plugin_identity(row))
+
+
+def reaction_admission(row) -> bool:
+    """Only the private producer's committed identity, never the prompt or adapter metadata."""
+    identity = _plugin_identity(row)
+    return (len(identity) == 5 and identity[1] == "reaction-prompts"
+            and isinstance(identity[2], str) and row.get("principal_id") == "automation:" + identity[2]
+            and identity[3] == "telegram-reaction-v1")
 
 
 def admission_turn_scope(authority, ref, live, row):
@@ -363,7 +375,7 @@ class GatewayPluginInjectionMixin:
 
     async def _admit_plugin_injection(
         self, adapter, source: SessionSource, *, session_key: str, session_id: str, content: str,
-        plugin_id: str,
+        plugin_id: str, reaction_id: str | None = None,
     ) -> Optional[bool]:
         """Under a session authority, commit the plugin turn into the session's durable FIFO as a
         trusted producer admission (the heartbeat / completion seam) instead of running it on the
@@ -371,15 +383,24 @@ class GatewayPluginInjectionMixin:
         the caller keeps the standalone adapter path; a refused admission is ``False``, logged."""
         from agent.incognito import is_incognito
         if is_incognito(session_id):
-            return None
+            return False if reaction_id is not None else None
         from gateway.session_authorities import active_authority
         authority = active_authority(self)
         if authority is None:
-            return None
+            return False if reaction_id is not None else None
         import json
         import uuid
         from hermes_state_runtime import RuntimeStoreError
-        identity = json.dumps([_PLUGIN_PRODUCER, plugin_id, session_key, uuid.uuid4().hex], separators=(",", ":"))
+        if reaction_id is not None:
+            import re
+            if (plugin_id != "reaction-prompts" or source.platform != Platform.TELEGRAM
+                    or source.chat_type != "dm" or not session_id
+                    or not re.fullmatch(r"seen:[0-9a-f]{64}", reaction_id)):
+                return False
+            components = [_PLUGIN_PRODUCER, plugin_id, session_key, "telegram-reaction-v1", reaction_id]
+        else:
+            components = [_PLUGIN_PRODUCER, plugin_id, session_key, uuid.uuid4().hex]
+        identity = json.dumps(components, separators=(",", ":"))
         event = MessageEvent(
             text=content, message_type=MessageType.TEXT, source=source, internal=True,
             allow_gateway_control=False, message_id=identity,

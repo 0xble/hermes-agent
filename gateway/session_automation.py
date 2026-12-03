@@ -649,6 +649,10 @@ def snapshot_automation(authority, adapter, event, identity, captured=None):
     notification = (automation_notification_metadata(event.metadata) | automation_display_metadata(event.metadata)
                     | _tick_metadata(event.metadata) | automation_retry_metadata(event.metadata))
     entry = captured[0] if captured is not None else _owner(runner, event, authority)
+    from gateway.run_plugin_injection import reaction_admission
+    reaction = reaction_admission({'principal_id': 'automation:' + entry.session_key, 'request_id': identity})
+    if reaction and entry.session_id != event.metadata.get('gateway_session_id'):
+        raise RuntimeStoreError('admission_conflict')
     from gateway.session_detached import detached_route_of
     if event.source.platform == Platform.LOCAL or detached_route_of(event.source):
         return snapshot_local_automation(authority, adapter, event, identity, entry,
@@ -695,6 +699,9 @@ def snapshot_automation(authority, adapter, event, identity, captured=None):
         'automation': {'identity': identity, 'owner': owner},
         'absorbed_synthetic': []}  # Producer wakes never absorb native ingress merges.
     envelope['automation'].update(notification)
+    if reaction:
+        envelope['event']['allow_gateway_control'] = False
+        envelope['automation']['reaction_session_id'] = entry.session_id
     if synthetic is not None:
         envelope['synthetic'] = synthetic
         envelope['event'].update(reply_expected=event.reply_expected,
@@ -715,7 +722,9 @@ def _check_automation_route(runner, payload, session_id, available_source, adapt
     authority = active_authority(runner)
     if authority is None:
         raise RuntimeStoreError('not_found')
+    reaction_pin = envelope['automation'].get('reaction_session_id')
     if (entry.session_id != session_id
+            or (reaction_pin is not None and reaction_pin != session_id)
             or envelope['automation']['owner'] != authority.logical_owner(session_id)
             or runner.session_store._generate_session_key(available_source) != entry.session_key
             or adapter is None or runner._adapter_for_source(event.source) is not adapter):
