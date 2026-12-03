@@ -10,7 +10,19 @@ Retire when upstream can emit the same dynamic, route-scoped header without redi
 
 Managed Kanban can opt in with `kanban.background_request_class: true`. The gateway freezes the opt-in in the admitted claim's policy. Keep it off until background pacing and deferral have been verified; standalone dispatch is not covered.
 
-Contract tests: `tests/agent/test_proxy_request_class.py`, `tests/gateway/test_session_kanban.py`, and `tests/gateway/test_session_kanban_turn_recovery.py`.
+Contract tests: `tests/agent/test_proxy_request_class.py`, `tests/gateway/test_session_kanban.py`, and `tests/gateway/test_session_kanban_turn_recovery.py`. `test_origin_contract_on_wire_and_redirect` pins the header for `kanban`, `goal_loop`, `cron`, subagent and `side_question` turns, and that a redirect never carries it.
+
+## Upstream sync
+
+Base commit: the accepted release baseline in `MAINTENANCE.md` (`5c1abd257d0cc1b531ffee6e50bef0621aa49dc4` when the Kanban origin was added on 2026-12-03). Upstream had no request-class code at that baseline or at upstream `main` `f46aa83e73d30eda6dadecb5283882a78cceb11b`.
+
+On every sync, conflict-review these files by hand, even when they merge cleanly, then run the contract tests:
+
+- `agent/proxy_request_class.py`: origin and fork classification, redirect stripping, route opt-in.
+- `gateway/session_context.py`: the accepted turn origins. An origin missing here normalizes to `unknown` and silently runs interactive.
+- `gateway/session_kanban.py`: the Kanban opt-in and the worker's origin binding.
+- `agent/conversation_loop.py`: origin normalization at turn start.
+- Redirect guard call sites in `agent/agent_runtime_helpers.py`, `agent/auxiliary_client.py` and `agent/anthropic_adapter.py`.
 
 ## Verification
 
