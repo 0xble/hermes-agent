@@ -51,28 +51,55 @@ async def test_settle_cancels_api_listener_that_never_completes():
     assert server.should_exit and task.cancelled()
 
 
-@pytest.mark.asyncio
-async def test_finalize_reaches_teardown_when_replay_scheduler_close_hangs(monkeypatch):
-    from gateway import run_shutdown
-
-    monkeypatch.setattr(run_shutdown, '_REPLAY_CLOSE_TIMEOUT_SECONDS', 0.05)
-
-    async def hang():
+class _HangingScheduler:
+    async def close(self):
         await asyncio.Event().wait()
 
-    runner = SimpleNamespace(
-        _replay_scheduler=SimpleNamespace(close=hang), _restart_requested=False, _restart_detached=False,
-        adapters={}, _profile_adapters={})
+
+def _replay_scheduler():
+    from gateway.replay_scheduler import ReplayScheduler
+    scheduler = ReplayScheduler.__new__(ReplayScheduler)
+    scheduler.close = _HangingScheduler().close
+    return scheduler
+
+
+@pytest.mark.asyncio
+async def test_replay_close_bounded_returns_when_close_hangs():
+    loop = asyncio.get_running_loop()
+    start = loop.time()
+    await asyncio.wait_for(_replay_scheduler().close_bounded(limit=0.05), 5)
+    assert loop.time() - start < 2
+
+
+@pytest.mark.asyncio
+async def test_finalize_reaches_adapter_teardown_when_replay_close_hangs_and_task_is_cancelled(monkeypatch):
+    from gateway import run_shutdown
+
+    started = asyncio.Event()
+    scheduler = _replay_scheduler()
+    hang = scheduler.close
+
+    async def signalling_close():
+        started.set()
+        await hang()
+
+    scheduler.close = signalling_close
     stop_event = threading.Event()
     calls = []
 
     def persist(_runner):
         calls.append(1)
-        if len(calls) == 2:  # the spool after the scheduler step proves close() returned
+        if len(calls) == 2:  # second spool runs only after the scheduler step returned
             stop_event.set()
 
     monkeypatch.setattr(run_shutdown, '_persist_shutdown_pending_messages', persist)
+    runner = SimpleNamespace(
+        _replay_scheduler=scheduler, _restart_requested=False, _restart_detached=False,
+        adapters={}, _profile_adapters={})
     ctx = SimpleNamespace(active_agents={}, timed_out=False)
-    await asyncio.wait_for(
-        run_shutdown.GatewayShutdownMixin._stop_finalize_agents_and_adapters(runner, ctx, stop_event=stop_event), 5)
+    task = asyncio.ensure_future(run_shutdown.GatewayShutdownMixin._stop_finalize_agents_and_adapters(
+        runner, ctx, stop_event=stop_event))
+    await asyncio.wait_for(started.wait(), 5)
+    task.cancel()  # the bounded restart cancels finalize before the scheduler limit elapses
+    await asyncio.wait_for(task, 5)
     assert len(calls) == 2
