@@ -165,7 +165,7 @@ async def test_slice_2_delivered_event_mid_wait_makes_exactly_one_judge_call(her
     if delivery == "cron":
         event = MessageEvent(text="Cron job 'numbers-watch' output: Q3 numbers posted.",
                              message_type=MessageType.TEXT, source=src, internal=True,
-                             metadata={"notification_category": "result"})
+                             metadata={"notification_category": "result", "notification_origin": "cron_delivery"})
     else:
         event = MessageEvent(text="[process finished]", message_type=MessageType.TEXT, source=src,
                              internal=True, metadata={"notification_origin": "process_registry_synthetic"})

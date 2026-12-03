@@ -407,7 +407,7 @@ class GoalAutonomyMixin:
 
         self.state.last_verdict = "continue"
         self.state.last_reason = reason
-        self.wait_for_seconds(self._autonomy_wait_seconds(), reason="Try a new route: " + reason)
+        self.wait_for_seconds(self._autonomy_wait_seconds(), reason="Try a new route: " + reason, explicit=False)
         self._save()
         return _decision("active", False, None, "wait", reason, "")
 

@@ -191,8 +191,9 @@ class GatewayGoalManager(_Remote):
     def wait_on_session(self, session_id, reason=""):
         return self._rpc("wait_on_session", session_id, reason=reason)
 
-    def wait_for_seconds(self, seconds, reason="", *, on_delegations=0):
-        return self._rpc("wait_for_seconds", int(seconds), reason=reason, on_delegations=on_delegations)
+    def wait_for_seconds(self, seconds, reason="", *, on_delegations=0, explicit=True):
+        return self._rpc("wait_for_seconds", int(seconds), reason=reason,
+                         on_delegations=on_delegations, explicit=explicit)
 
     def stop_waiting(self):
         return bool(self._rpc("stop_waiting"))
