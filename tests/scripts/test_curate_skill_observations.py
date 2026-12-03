@@ -123,3 +123,62 @@ def test_per_observation_files_disposition_and_archive_independently(tmp_path):
     with sqlite3.connect(db) as conn:
         rows = conn.execute("SELECT skill, disposition FROM observations ORDER BY source_path").fetchall()
     assert rows == [("deploy", "rejected"), ("deploy", "pending")]
+
+
+def test_cli_archive_accepts_index_time_redaction_when_file_hash_matches(tmp_path, capsys):
+    module = load_module()
+    observations = tmp_path / "observations"
+    observations.mkdir()
+    raw_payload = "A secret from the source file.\n"
+    source = observations / "reader@ef3af31c52145843.md"
+    source.write_text(raw_payload, encoding="utf-8")
+    db = tmp_path / "observations.sqlite3"
+    module.index_observations(observations, db)
+    record_id = module.observation_id("reader", raw_payload)
+
+    # Indexing redacts sensitive content in the stored payload, but file_hash
+    # remains the hash of the exact source bytes used for archival.
+    with sqlite3.connect(db) as conn:
+        conn.execute(
+            "UPDATE observations SET payload = ? WHERE id = ?",
+            (raw_payload.replace("secret", "[REDACTED]"), record_id),
+        )
+        conn.commit()
+    assert module.set_disposition(db, record_id, "rejected", reason="sensitive")
+
+    assert module.main([
+        "--observations", str(observations),
+        "--db", str(db),
+        "archive", "--id", record_id,
+    ]) == 0
+    output = capsys.readouterr().out
+    assert '"archived": 1' in output
+    assert not source.exists()
+
+    with sqlite3.connect(db) as conn:
+        archive_path, archived_at, disposition_at = conn.execute(
+            "SELECT archive_path, archived_at, disposition_at FROM observations WHERE id = ?",
+            (record_id,),
+        ).fetchone()
+    archived = Path(archive_path)
+    day = disposition_at.replace(":", "").replace("-", "")[:8]
+    assert archived == observations / "archive" / "rejected" / day / archived.name
+    assert archived.read_text(encoding="utf-8") == raw_payload
+    assert archived_at
+
+
+def test_archive_still_refuses_a_source_edited_after_indexing(tmp_path):
+    module = load_module()
+    observations = tmp_path / "observations"
+    observations.mkdir()
+    source = observations / "reader@aaaa.md"
+    source.write_text("Original text.\n", encoding="utf-8")
+    db = tmp_path / "observations.sqlite3"
+    module.index_observations(observations, db)
+    record_id = module.observation_id("reader", "Original text.\n")
+    assert module.set_disposition(db, record_id, "rejected")
+    source.write_text("Edited text.\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="source changed since indexing"):
+        module.archive_dispositioned(observations, db, record_id)
+    assert source.exists()
