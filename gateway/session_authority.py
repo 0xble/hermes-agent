@@ -560,12 +560,12 @@ class SessionAuthority:
         schedule_pause_announcement(self, ref, reason)
 
     async def admit_automation(self, adapter, event, identity, replaces=None, fold=None, *, replay=None, owned_work=False,
-                               goal_wait=None):
+                               goal_wait=None, check=None):
         from gateway.admission_canary import refusal_evidence
         from gateway.session_automation import admit_automation
         with refusal_evidence('automation', identity):
             return await admit_automation(self, adapter, event, identity, replaces, fold, replay=replay,
-                                          owned_work=owned_work, goal_wait=goal_wait)
+                                          owned_work=owned_work, goal_wait=goal_wait, check=check)
 
     async def admit_native(self, event):
         """Await current connector policy, then commit before ACK or scheduling execution."""

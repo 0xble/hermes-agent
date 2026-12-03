@@ -11,13 +11,14 @@ from persistence.core.errors import AuthorityRefusal
 
 async def admit_route_wake_receipt(runner, adapter, source, text, producer, metadata=None, *,
                                    event=None, identity=None, request_id=None, replay=None,
-                                   goal_wait_factory=None):
+                                   goal_wait_factory=None, check=None):
     """Return a committed receipt, or None without borrowing a classic adapter path.
 
     Strict producers keep their original session pin. On a transient route miss, refresh
     once; automation's owner check and the producer's typed write check retain their fences.
     ``request_id`` names the wake's identity (its replay dedupe; ``replay`` reads created-versus-
-    existing); ``goal_wait_factory()`` builds the ``GoalWaitAck`` committed with the admission.
+    existing); ``goal_wait_factory()`` builds the ``GoalWaitAck`` committed with the admission. ``check()`` runs inside the admission gate and raises
+    ``AuthorityRefusal`` to refuse the write (a producer's own fence, such as a pending privacy switch).
     """
     from gateway.session_authorities import active_authority
     from gateway.session_local_recovery import restore_completion_route
@@ -43,7 +44,8 @@ async def admit_route_wake_receipt(runner, adapter, source, text, producer, meta
             # Refresh the immutable check snapshot for each route retry, outside
             # the writer. The transaction will reject any later durable change.
             goal_wait = None if goal_wait_factory is None else await asyncio.to_thread(goal_wait_factory)
-            return await authority.admit_automation(adapter, wake, identity, replay=replay, goal_wait=goal_wait)
+            return await authority.admit_automation(adapter, wake, identity, replay=replay, goal_wait=goal_wait,
+                                                    check=check)
         except AuthorityRefusal as exc:
             if exc.reason != 'not_found' or attempt:
                 raise

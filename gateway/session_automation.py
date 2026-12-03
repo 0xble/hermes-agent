@@ -859,7 +859,7 @@ def restore_local_automation(authority, ref, row):
 
 
 async def admit_automation(authority, adapter, event, identity, replaces=None, fold=None, *, replay=None,
-                           owned_work=False, goal_wait=None):
+                           owned_work=False, goal_wait=None, check=None):
     """Capture and commit within the existing ordered tracked admission reservation.
 
     ``replaces``: a queued automation row of the same session this input supersedes (a liveness
@@ -868,7 +868,8 @@ async def admit_automation(authority, adapter, event, identity, replaces=None, f
     batch absorbs (``QueuedFold``), given the tick admission ids it may sit behind. ``replay``: an
     ``AdmissionReplay`` the write stamps with created-versus-existing. ``owned_work``: input this
     owner already holds, which a zero-cut handover keeps admitting. ``goal_wait``: a ``GoalWaitAck``
-    the store acknowledges in this admission's own write (a NEW row only; an exact replay runs none)."""
+    the store acknowledges in this admission's own write (a NEW row only; an exact replay runs none).
+    ``check``: the producer's fence, run in the admission gate and raising ``AuthorityRefusal``."""
     import asyncio
     from gateway.session_authority import LiveSession, admission_row
     from gateway.session_runtime_workers import tracked_write
@@ -912,7 +913,7 @@ async def admit_automation(authority, adapter, event, identity, replaces=None, f
             # (its output already ran) refuses the replacement. A folded completion must also still be the
             # queued tail but for the finishing process's ticks. An existing-only replay's gate refuses the
             # new write the store would otherwise make; the gate is bypassed only by an exact existing row.
-            gate = authority.gate_refusal(owned_work=owned_work)
+            gate = authority.gate_refusal(check, owned_work=owned_work)
             if gate is None and replay is not None and replay.existing_only:
                 gate = _EXISTING_ONLY
             row, created = store.admissions.admit(

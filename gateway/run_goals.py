@@ -808,20 +808,20 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin):
             if active_authority(self) is not None or source.platform == Platform.LOCAL:
                 # The adapter slot would jump ahead of already durable human rows.
                 from gateway.session_route_wake import admit_route_wake_receipt
-                from hermes_state_runtime import RuntimeStoreError
+                from persistence.core.errors import AuthorityRefusal
                 if _goal_suspended_while_private(session_entry):
                     return
                 event.metadata.update(gateway_session_strict=True, gateway_session_id=mgr.session_id)
                 route = runner._session_key_for_source(source)
 
-                def authorize_write(_conn):
+                def incognito_fence():
                     # /incognito fences its pending-row read with a transition marker. If
                     # admission commits first, that read sees this row and refuses the switch.
                     if session_private(mgr.session_id, route):
-                        raise RuntimeStoreError('admission_conflict', field='incognito')
+                        raise AuthorityRefusal('admission_conflict', field='incognito')
 
                 if await admit_route_wake_receipt(self, adapter, source, prompt, "goal-continuation",
-                                                  event=event, _authorize_write=authorize_write) is None:
+                                                  event=event, check=incognito_fence) is None:
                     logger.warning("goal continuation: no durable admission for session %s", mgr.session_id)
                 return
             _quick_key = self._session_key_for_source(source)

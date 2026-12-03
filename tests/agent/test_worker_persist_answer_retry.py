@@ -88,7 +88,7 @@ class Owner:
     def reserve(self, payload):
         """The gateway reserves the worker's row with its routing identity before launch; a worker
         may only restate it. Stamp the identity this test's agent derives (cwd, repo, profile)."""
-        from hermes_state_worker_lifecycle import _IDENTITY_FIELDS
+        from persistence.sqlite.workers._lifecycle import _IDENTITY_FIELDS
         fields = {key: payload[key] for key in sorted(_IDENTITY_FIELDS) if payload.get(key) is not None}
         if fields:
             assignments = ','.join(f'{key}=?' for key in fields)

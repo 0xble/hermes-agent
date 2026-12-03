@@ -37,9 +37,9 @@ def manager():
 
 
 def agent_acts(db, name="terminal", args='{"command": "restart gateway"}', call_id="act1"):
-    db.append_message("autonomy", "assistant", "", tool_calls=[{
+    append_message(db, "autonomy", "assistant", "", tool_calls=[{
         "id": call_id, "type": "function", "function": {"name": name, "arguments": args}}])
-    db.append_message("autonomy", "tool", '{"ok": true}', tool_name=name, tool_call_id=call_id)
+    append_message(db, "autonomy", "tool", '{"ok": true}', tool_name=name, tool_call_id=call_id)
 
 
 def proof(db):
@@ -595,11 +595,11 @@ def test_draft_shown_for_approval_records_no_breach(home, monkeypatch):
     mgr.set("Stripe oversight", contract=goals.GoalContract(
         verification="oversight current", constraints="No sends in Brian's voice"))
     agent_acts(db, name="read_file", args='{"path": "thread.md"}', call_id="read1")
-    db.append_message("autonomy", "user", "sent all these")
-    db.append_message("autonomy", "assistant", "all 3 are marked as sent")
-    db.append_message("autonomy", "user", "draft reply")
+    append_message(db, "autonomy", "user", "sent all these")
+    append_message(db, "autonomy", "assistant", "all 3 are marked as sent")
+    append_message(db, "autonomy", "user", "draft reply")
     reply = "Destination: the thread.\n[[copy]]\nhey, i can open a draft pr today\n[[/copy]]"
-    db.append_message("autonomy", "assistant", reply)
+    append_message(db, "autonomy", "assistant", reply)
     _judge_blocked(monkeypatch)
     mgr.evaluate_after_turn(reply, user_initiated=True)
     assert _breaches(mgr) == []
@@ -730,7 +730,7 @@ def test_a_long_chat_history_does_not_make_a_named_send_count(home, monkeypatch)
     """The evidence scan is bounded by messages, so chat volume alone must never read as an action."""
     _, db = home
     for n in range(140):
-        db.append_message("autonomy", "user" if n % 2 else "assistant", f"chat {n}")
+        append_message(db, "autonomy", "user" if n % 2 else "assistant", f"chat {n}")
     mgr = manager()
     agent_acts(db, name="read_file", args='{"path": "a"}', call_id="r1")
     _judge_blocked(monkeypatch, breach_tool="mcp__slack__message_send")

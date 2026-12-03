@@ -149,7 +149,7 @@ def test_memory_pressure_elevated_allows_one(conn, monkeypatch):
 
 
 def test_writer_pressure(conn, monkeypatch):
-    import hermes_state_write
+    from persistence.sqlite._state import write as hermes_state_write
 
     monkeypatch.setattr(hermes_state_write, "writer_pressure_remaining_s", lambda: 30.0)
     tid = _ready(conn, "a")
