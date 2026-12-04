@@ -12,8 +12,9 @@ ticker runs again, and the test may cancel it first. ``LoopProgressProbe`` decid
   cannot run them within ``patience`` (blocked behind the call, say waiting on its result or a lock it
   holds) is recorded too.
 
-``patience`` only bounds how long a genuinely blocked loop is waited for. A loaded runner is slow, not
-stopped, so it never decides a passing run.
+No maximum tick lag is asserted: each callback the call schedules only has to run within ``patience``,
+which bounds how long a genuinely blocked loop is waited for. A loaded runner delays those callbacks by
+milliseconds to seconds, far inside it.
 """
 from __future__ import annotations
 
@@ -47,7 +48,9 @@ class LoopProgressProbe:
             try:
                 self.loop.call_soon_threadsafe(ran.set)
             except RuntimeError:
-                return  # the loop closed: nothing is left for it to serve
+                # Closed under the call: unmeasured, so it cannot count as kept serving.
+                self.stalls.append(f'{what} ran after the event loop closed')
+                return
             if not ran.wait(self.patience):
                 self.stalls.append(f'the event loop made no progress for {self.patience:.0f}s while {what} waited')
                 return

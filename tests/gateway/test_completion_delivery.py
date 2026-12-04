@@ -1096,6 +1096,8 @@ def test_slow_ledger_transaction_does_not_block_the_event_loop(monkeypatch, isol
         return await runner._deliver_async_delegation_group([dict(e) for e in events])
 
     result = asyncio.run(_exercise())
+    # The loop is gone: the ledger reads below verify the outcome and are not the stall under test.
+    monkeypatch.setattr(sqlite_util, "transaction", real_transaction)
 
     assert result is True
     adapter.handle_message.assert_awaited_once()

@@ -67,6 +67,16 @@ async def test_cron_owner_polls_keep_the_loop_ticking_on_slow_storage(tmp_path, 
     runner, _authority = await _owner(tmp_path, monkeypatch, run_job)
     slow, probe = threading.Event(), LoopProgressProbe()
     _slow_store(monkeypatch, slow, probe)
+    from gateway import session_cron
+    read_admission, polled = session_cron._read_admission, set()
+
+    def _read_admission(db, admission_id, with_result):
+        # Which owner operation a slowed admission read served: ``status`` reads the result, ``cancel`` never does.
+        if slow.is_set():
+            polled.add('status' if with_result else 'cancel')
+        return read_admission(db, admission_id, with_result)
+    monkeypatch.setattr(session_cron, '_read_admission', _read_admission)
+    wanted = {'status', 'cancel'} if cancelled else {'status'}
     cancel = threading.Event()
     firer = asyncio.create_task(asyncio.to_thread(
         run_canonical_job, {'id': 'job'}, execution_id='fire', cancel_event=cancel))
@@ -76,8 +86,9 @@ async def test_cron_owner_polls_keep_the_loop_ticking_on_slow_storage(tmp_path, 
         if cancelled:
             cancel.set()  # the firer now sends cancel + status on every poll
         slow.set()
-        # Several polls each wait on slowed storage; a stall is recorded the moment one happens.
-        await async_wait_until(lambda: probe.proven >= 4 or probe.stalls, timeout=30,
+        # Several polls, including every operation under test, wait on slowed storage; a stall is
+        # recorded the moment one happens.
+        await async_wait_until(lambda: (probe.proven >= 4 and polled >= wanted) or probe.stalls, timeout=30,
                                what='cron polls to read slowed storage')
     finally:
         slow.clear()
