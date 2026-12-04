@@ -141,19 +141,28 @@ def _minutes(seconds: float) -> int:
     return max(1, round(seconds / 60))
 
 
-def _offered_tiers(model: Any, runtime: Mapping[str, Any]) -> set[str]:
-    """The static tiers this route and account actually send: the route gate, the Codex account
-    catalog, and the transport's own vocabulary (codex app-server has no word for ``ultrafast``)."""
-    from agent.codex_service_tiers import priority_offered, ultrafast_offered
+def _tier_offers(runner: Any, session_key: str, model: Any, runtime: Mapping[str, Any]) -> dict[str, bool | None]:
+    """Per static tier, whether this session's next request carries it: the route gate and Codex
+    account catalog (``None`` when that catalog can't be read), the transport's own vocabulary
+    (codex app-server has no word for ``ultrafast``), and the running agent's record of Anthropic
+    refusing Fast this session (``agent.fast_mode.mark_fast_mode_unavailable``)."""
+    from agent.codex_service_tiers import route_tier_offer
     from agent.fast_mode import CODEX_TIER_WORDS
+    from hermes_cli.models import resolve_fast_mode_overrides
 
-    kwargs = {"provider": runtime.get("provider"), "base_url": runtime.get("base_url"),
-              "access_token": runtime.get("api_key")}
-    tiers = {tier for tier, offered in (("priority", priority_offered), ("ultrafast", ultrafast_offered))
-             if offered(model, **kwargs)}
+    kwargs = {"provider": runtime.get("requested_provider") or runtime.get("provider"),
+              "base_url": runtime.get("base_url"), "access_token": runtime.get("api_key")}
+    offers = {tier: route_tier_offer(model, tier, **kwargs) for tier in EXPIRY_KEYS}
     if _transport(runtime.get("api_mode")) == "codex_app_server":
-        tiers &= set(CODEX_TIER_WORDS)
-    return tiers
+        offers = {tier: offer if tier in CODEX_TIER_WORDS else False for tier, offer in offers.items()}
+    agent = runner._live_agent_for_session_control(session_key)
+    if model in (getattr(agent, "_fast_mode_unavailable_models", None) or ()):
+        for tier in offers:
+            overlay = resolve_fast_mode_overrides(model, provider=kwargs["provider"],
+                                                  base_url=kwargs["base_url"], tier=tier) or {}
+            if "speed" in overlay:  # stripped from every request for the rest of the session
+                offers[tier] = False
+    return offers
 
 
 def request_fast_mode(runner: Any, session_key: str, source: Any, tier: str, minutes: Any) -> dict[str, Any]:
@@ -179,7 +188,9 @@ def request_fast_mode(runner: Any, session_key: str, source: Any, tier: str, min
         logger.warning("fast_mode could not resolve the session route", exc_info=True)
         return {"error": "Couldn't resolve this session's model route, so nothing was switched."}
     route = route_of(model, runtime)
-    provider, base_url = runtime.get("provider"), runtime.get("base_url")
+    # The named custom identity (``requested_provider``) decides opt-in, as the request builders do;
+    # the bare ``custom`` adapter would collapse every entry sharing the URL.
+    provider, base_url = runtime.get("requested_provider") or runtime.get("provider"), runtime.get("base_url")
     if fast_mode_route_ignored(model, provider, base_url):
         return {"error": f"No effect: this route sends {model} without fast-mode parameters, so Fast "
                          "changes nothing here. Nothing was switched."}
@@ -187,14 +198,18 @@ def request_fast_mode(runner: Any, session_key: str, source: Any, tier: str, min
         runner._set_session_service_tier_override(session_key, None)
         runner._apply_live_service_tier(session_key, None)
         return {"success": True, "tier": "normal", "message": "Fast mode is off for this session."}
-    offered = _offered_tiers(model, runtime)
-    fast, ultrafast = "priority" in offered, "ultrafast" in offered
+    offers = _tier_offers(runner, session_key, model, runtime)
+    fast, ultrafast = offers["priority"] is True, offers["ultrafast"] is True
+    wanted = {"fast": "priority", "ultrafast": "ultrafast"}.get(tier) or ("ultrafast" if ultrafast else "priority")
+    if offers[wanted] is None or (tier == "fastest" and not ultrafast and offers["ultrafast"] is None):
+        return {"error": f"Couldn't read this account's speed tiers for {model}, so it can't be "
+                         "verified that Fast would apply. Nothing was switched; try again shortly."}
     if tier == "ultrafast" and not ultrafast:
         offer = " Fast is; call again with tier=fast to use it." if fast else ""
         return {"error": f"Ultrafast isn't available for {model} on this route.{offer} Nothing was switched.",
                 "fast_available": fast}
     if tier == "fast" and not fast or tier == "fastest" and not (fast or ultrafast):
-        return {"error": f"{model} has no Fast mode on this route. Nothing was switched."}
+        return {"error": f"{model} has no Fast mode on this route now. Nothing was switched."}
     service_tier = "ultrafast" if tier == "ultrafast" or (tier == "fastest" and ultrafast) else "priority"
 
     config = _load_gateway_config()

@@ -1568,7 +1568,7 @@ class GatewayModelCommandsMixin:
         fast_overlay: dict = {}
         if tier in ("priority", "ultrafast"):
             fast_overlay = dict(resolve_fast_mode_overrides(
-                agent.model, provider=getattr(agent, "provider", None),
+                agent.model, provider=getattr(agent, "requested_provider", None) or getattr(agent, "provider", None),
                 base_url=getattr(agent, "base_url", None), tier=tier,
             ) or {})
             overrides.update(fast_overlay)
@@ -1623,7 +1623,8 @@ class GatewayModelCommandsMixin:
             model, runtime = self._resolve_session_agent_runtime(session_key=session_key)
         except Exception:
             return ""
-        if not fast_mode_route_ignored(model, runtime.get("provider"), runtime.get("base_url")):
+        if not fast_mode_route_ignored(
+            model, runtime.get("requested_provider") or runtime.get("provider"), runtime.get("base_url")):
             return ""
         return "\n" + t("gateway.fast.route_ignored")
 
@@ -1684,8 +1685,18 @@ class GatewayModelCommandsMixin:
         if expiry_notice:
             status += "\n\n" + expiry_notice
 
+        profile_home = None
+        if getattr(getattr(self, "config", None), "multiplex_profiles", False):
+            profile_home = self._resolve_profile_home_for_source(event.source)
+
         async def _on_fast_choice(_chat_id: str, value: str) -> str:
-            return self._apply_fast_selection(session_key, value, persist=persist_global, route=route)
+            if profile_home is None:
+                return self._apply_fast_selection(session_key, value, persist=persist_global, route=route)
+            # Picker taps arrive after the command's profile scope has exited; the route's timer
+            # and the config write must read the opener's profile.
+            from gateway.run import _profile_runtime_scope
+            with _profile_runtime_scope(profile_home):
+                return self._apply_fast_selection(session_key, value, persist=persist_global, route=route)
 
         picker_sent = await self._try_send_choice_picker(
             event,

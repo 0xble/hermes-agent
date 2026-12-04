@@ -111,7 +111,8 @@ def _gateway_fast_overlay(agent: Any, tier: str | None) -> dict[str, Any]:
     if getattr(agent, "api_mode", None) == "anthropic_messages":
         base_url = getattr(agent, "_anthropic_base_url", None) or base_url
     return dict(resolve_fast_mode_overrides(
-        getattr(agent, "model", None), provider=getattr(agent, "provider", None),
+        getattr(agent, "model", None),
+        provider=getattr(agent, "requested_provider", None) or getattr(agent, "provider", None),
         base_url=base_url, tier=tier,
     ) or {})
 
@@ -148,9 +149,10 @@ def effective_request_overrides(agent: Any) -> dict[str, Any]:
         base_url = getattr(agent, "base_url", None)
         if getattr(agent, "api_mode", None) == "anthropic_messages":
             base_url = getattr(agent, "_anthropic_base_url", None) or base_url
-        overrides.update(
-            resolve_fast_mode_overrides(getattr(agent, "model", None), provider=getattr(agent, "provider", None), base_url=base_url) or {}
-        )
+        overrides.update(resolve_fast_mode_overrides(
+            getattr(agent, "model", None),
+            provider=getattr(agent, "requested_provider", None) or getattr(agent, "provider", None),
+            base_url=base_url) or {})
     if "speed" in overrides and getattr(agent, "model", None) in (getattr(agent, "_fast_mode_unavailable_models", None) or ()):
         overrides.pop("speed", None)
     from agent.codex_service_tiers import apply_daybreak, negotiate_request_tier
