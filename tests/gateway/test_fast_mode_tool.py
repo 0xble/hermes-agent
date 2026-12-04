@@ -90,10 +90,12 @@ def _tool_runner(monkeypatch, *, model="gpt-6-astra", ultrafast=False, ignored=F
     runtime = {"provider": "custom", "requested_provider": "custom:openai-proxy",
                "base_url": PROXY, "api_mode": "codex_responses"}
     monkeypatch.setattr(runner, "_resolve_session_agent_runtime", lambda **_: (model, runtime), raising=False)
-    monkeypatch.setattr("agent.codex_service_tiers.ultrafast_offered", lambda *a, **k: ultrafast)
+    monkeypatch.setattr("agent.codex_service_tiers.route_tier_offer",
+                        lambda model, tier, **k: ultrafast if tier == "ultrafast" else fast)
     monkeypatch.setattr("hermes_cli.models.fast_mode_route_ignored", lambda *a: ignored)
     monkeypatch.setattr("hermes_cli.models.resolve_fast_mode_overrides",
-                        lambda *a, **k: {"service_tier": k.get("tier") or "priority"}
+                        lambda *a, **k: {"speed": "fast"} if k.get("tier") == "priority" else
+                        {"service_tier": k.get("tier") or "priority"}
                         if overlay and (fast or k.get("tier")) else None)
     monkeypatch.setattr("gateway.run_config_loaders.time.time", lambda: 1000.0)
     source = _make_source()
@@ -142,6 +144,7 @@ def test_ultrafast_only_route_needs_no_priority(monkeypatch):
     assert request_fast_mode(runner, key, source, "fastest", 10)["tier"] == "ultrafast"
     assert request_fast_mode(runner, key, source, "ultrafast", 10)["tier"] == "ultrafast"
     assert "no Fast mode" in request_fast_mode(runner, key, source, "fast", 10)["error"]
+    assert runner._resolve_session_service_tier(session_key=key) == "ultrafast"
 
 
 def test_ultrafast_refusal_offers_fast_only_when_fast_exists(monkeypatch):
@@ -175,14 +178,15 @@ def test_checks_use_the_running_agents_route(monkeypatch):
 
 
 def test_fast_refused_when_the_codex_account_lacks_priority(monkeypatch):
+    from types import SimpleNamespace
     runner, key, source = _tool_runner(monkeypatch)
     runtime = {"provider": "openai-codex", "base_url": "https://chatgpt.com/backend-api/codex",
                "api_mode": "codex_responses", "api_key": "jwt"}
     monkeypatch.setattr(runner, "_resolve_session_agent_runtime", lambda **_: ("gpt-6-astra", runtime), raising=False)
-    monkeypatch.setattr("agent.codex_service_tiers.codex_account_offers_tier",
-                        lambda model, tier, **_: tier != "priority")
+    monkeypatch.setattr("agent.codex_service_tiers.route_tier_offer", lambda *a, **k: False)
     for tier in ("fast", "fastest"):
-        assert "no Fast mode" in request_fast_mode(runner, key, source, tier, 10)["error"]
+        result = request_fast_mode(runner, key, source, tier, 10)
+        assert "no Fast mode" in result["error"]
     refusal = request_fast_mode(runner, key, source, "ultrafast", 10)
     assert refusal["fast_available"] is False and "tier=fast" not in refusal["error"]
     assert runner._resolve_session_service_tier(session_key=key) is None
@@ -193,9 +197,36 @@ def test_codex_app_server_never_confirms_ultrafast(monkeypatch):
     runtime = {"provider": "openai-codex", "base_url": "https://chatgpt.com/backend-api/codex",
                "api_mode": "codex_app_server"}
     monkeypatch.setattr(runner, "_resolve_session_agent_runtime", lambda **_: ("gpt-6-astra", runtime), raising=False)
-    monkeypatch.setattr("agent.codex_service_tiers.codex_account_offers_tier", lambda *a, **k: True)
+    monkeypatch.setattr("agent.codex_service_tiers.route_tier_offer", lambda *a, **k: True)
     assert request_fast_mode(runner, key, source, "fastest", 10)["tier"] == "fast"
     assert "Ultrafast isn't available" in request_fast_mode(runner, key, source, "ultrafast", 10)["error"]
+
+
+def test_unreadable_codex_catalog_switches_nothing(monkeypatch):
+    runner, key, source = _tool_runner(monkeypatch)
+    monkeypatch.setattr("agent.codex_service_tiers.route_tier_offer", lambda *a, **k: None)
+    assert "Couldn't read" in request_fast_mode(runner, key, source, "fast", 10)["error"]
+    assert runner._resolve_session_service_tier(session_key=key) is None
+
+
+def test_anthropic_refusal_stops_offering_fast(monkeypatch):
+    runner, key, source = _tool_runner(monkeypatch)
+    from types import SimpleNamespace
+    agent = SimpleNamespace(model="gpt-6-astra", _fast_mode_unavailable_models={"gpt-6-astra"})
+    monkeypatch.setattr(runner, "_live_agent_for_session_control", lambda _key: agent, raising=False)
+    for tier in ("fast", "fastest"):
+        result = request_fast_mode(runner, key, source, tier, 10)
+        assert "no Fast mode" in result["error"]
+    assert runner._resolve_session_service_tier(session_key=key) is None
+
+
+def test_named_custom_provider_decides_opt_in(monkeypatch):
+    runner, key, source = _tool_runner(monkeypatch)
+    seen = []
+    monkeypatch.setattr("hermes_cli.models.fast_mode_route_ignored",
+                        lambda model, provider, base: seen.append(provider) or False)
+    assert request_fast_mode(runner, key, source, "fast", 10)["success"] is True
+    assert seen == ["custom:openai-proxy"]
 
 
 def test_confirmation_clock_is_portable(monkeypatch):

@@ -162,12 +162,13 @@ def apply_daybreak(agent: Any, overrides: dict[str, Any]) -> None:
     overrides["extra_body"] = extra_body
 
 
-def _route_offers_tier(model: Any, tier: str, provider: Any, base_url: Any, access_token: Any) -> bool:
-    """The route gate for ``tier`` plus, on the ChatGPT/Codex subscription, the account's own Codex
-    catalog. That backend accepts a tier from a plan without the entitlement and silently serves the
-    default, and :func:`negotiate_request_tier` drops a tier the catalog omits, so the catalog the
-    official client reads is the authority. An unreadable catalog never blocks (request-time
-    negotiation still clamps per credential)."""
+def route_tier_offer(model: Any, tier: str, *, provider: Any = None, base_url: Any = None,
+                     access_token: Any = None) -> bool | None:
+    """Whether ``tier`` reaches the wire on this route: the route gate plus, on the ChatGPT/Codex
+    subscription, the account's own Codex catalog. That backend accepts a tier from a plan without
+    the entitlement and silently serves the default, and :func:`negotiate_request_tier` drops a
+    tier the catalog omits, so the catalog the official client reads is the authority. ``None``
+    when the route allows it but that catalog can't be read."""
     from urllib.parse import urlparse
 
     from hermes_cli.models import normalize_provider, resolve_fast_mode_overrides
@@ -176,18 +177,16 @@ def _route_offers_tier(model: Any, tier: str, provider: Any, base_url: Any, acce
         return False
     on_codex_sub = (provider and normalize_provider(provider) == "openai-codex") or (
         (urlparse(str(base_url or "")).hostname or "").lower() == "chatgpt.com")
-    return not on_codex_sub or codex_account_offers_tier(
-        model, tier, base_url=base_url, access_token=access_token) is not False
+    if not on_codex_sub:
+        return True
+    return codex_account_offers_tier(model, tier, base_url=base_url, access_token=access_token)
 
 
 def ultrafast_offered(model: Any, *, provider: Any = None, base_url: Any = None, access_token: Any = None) -> bool:
-    """Whether ``/fast ultrafast`` (and the Ultrafast picker row) is offered on this route."""
-    return _route_offers_tier(model, "ultrafast", provider, base_url, access_token)
-
-
-def priority_offered(model: Any, *, provider: Any = None, base_url: Any = None, access_token: Any = None) -> bool:
-    """Whether Fast (``priority``) reaches the wire on this route and account."""
-    return _route_offers_tier(model, "priority", provider, base_url, access_token)
+    """Whether ``/fast ultrafast`` (and the Ultrafast picker row) is offered on this route. An
+    unreadable catalog never hides it (request-time negotiation still clamps per credential)."""
+    return route_tier_offer(model, "ultrafast", provider=provider, base_url=base_url,
+                            access_token=access_token) is not False
 
 
 def ultrafast_offered_for(cli: Any, model: Any) -> bool:

@@ -452,7 +452,8 @@ class GatewayTurnPrepareMixin:
             return route
         try:
             overrides = resolve_fast_mode_overrides(
-                route["model"], provider=runtime["provider"], base_url=runtime["base_url"], tier=tier,
+                route["model"], provider=runtime.get("requested_provider") or runtime["provider"],
+                base_url=runtime["base_url"], tier=tier,
             )
         except Exception:
             overrides = None
