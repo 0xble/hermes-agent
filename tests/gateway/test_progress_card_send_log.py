@@ -1,8 +1,4 @@
-"""Every progress or status card send logs what became of its message id.
-
-A card that lingers after ``cleanup_progress`` ran (2026-12-02, topic 457437: cleanup requested=0) can only be
-traced if each send records its result and whether the id joined the turn's cleanup list.
-"""
+"""Temporary progress and status cards log what became of their message ids."""
 import asyncio
 import logging
 from types import SimpleNamespace
@@ -95,14 +91,35 @@ async def test_send_fenced_off_by_a_stale_turn_is_logged_skipped(caplog):
 
 
 @pytest.mark.asyncio
-async def test_split_card_tracks_every_chunk_id_not_only_the_last(caplog):
-    """A send split in two leaves two cards in the chat: both must reach cleanup."""
+@pytest.mark.parametrize("result", [
+    SendResult(success=True, message_id="61", raw_response={"message_ids": ["61", "62"]}),
+    SendResult(success=False, raw_response={
+        "partial_overflow": True, "last_message_id": "62", "continuation_message_ids": ("62",),
+        "delivered_message_ids": ("61", "62"),
+    }),
+])
+async def test_telegram_chunk_receipts_track_every_delivered_card(caplog, result):
     caplog.set_level(logging.INFO, logger="gateway.run")
     ctx, adapter = _ctx(), SimpleNamespace()
-    split = SendResult(success=True, message_id="62", continuation_message_ids=("61",))
-    await _send(_delivery(ctx, adapter), adapter, split)
+    await _send(_delivery(ctx, adapter), adapter, result)
 
     assert ctx._cleanup_msg_ids == ["61", "62"]
+    (line,) = _cards(caplog)
+    assert f"success={result.success}" in line
+    assert "message_ids=61,62" in line and "outcome=tracked" in line
+
+
+@pytest.mark.asyncio
+async def test_late_card_is_not_logged_as_deleted_when_delete_refuses(caplog):
+    caplog.set_level(logging.INFO, logger="gateway.run")
+    ctx, adapter = _ctx(), SimpleNamespace(delete_message=AsyncMock(return_value=False))
+    delivery = _delivery(ctx, adapter)
+    delivery.cleaned = True
+    await _send(delivery, adapter, SendResult(success=True, message_id="56"))
+    await asyncio.gather(*delivery.tasks)
+
+    (line,) = _cards(caplog)
+    assert "outcome=cleaned-late-delete-failed reason=delete_refused" in line
 
 
 @pytest.mark.asyncio
@@ -115,6 +132,7 @@ async def test_tool_progress_bubble_send_is_logged_and_cleanup_off_is_not_tracke
         ctx = _ctx(cleanup)
         runner = object.__new__(TurnRunner)
         runner._ctx = ctx
-        runner._track_progress_result(SendResult(success=True, message_id="77"))
+        adapter = SimpleNamespace(send=AsyncMock(return_value=SendResult(success=True, message_id="77")))
+        await runner._send_progress_text(SimpleNamespace(adapter=adapter), "Working")
         assert ctx._cleanup_msg_ids == tracked
         assert "event=tool_progress" in _cards(caplog)[0] and outcome in _cards(caplog)[0]
