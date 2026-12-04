@@ -8,26 +8,26 @@ Managed-worker receipts (`apply_worker_receipt`, every `worker.persist` family) 
 for the state.db writer at the same moment share one transaction and one commit
 (`hermes_state_receipt_batch.submit`). The first receipt with nothing in flight leads: it takes the
 writer through the ordinary `SessionDB._execute_write` path and, inside the transaction, drains
-up to `MAX_BATCH` (32) queued receipts, each in its own savepoint. Each caller is answered only
-after that commit. The oldest receipt still queued then leads the next batch.
+up to `MAX_BATCH` (32) queued receipts, each in its own savepoint. A batch has at most 1 receipt
+per execution. The oldest receipt still queued leads only after the earlier batch has settled.
 
 Patience is per receipt, as before. A receipt still queued when its own patience runs out leaves
 the queue and gets the previous path's `WriterMutexTimeout`, however long the backlog. A receipt a
-leader has drained is committing and always waits for that transaction's answer, so a timeout is
-never reported for a receipt that may already be durable. Its wait past its own patience is
-bounded by the leader's patience plus one transaction.
+leader has drained waits for that transaction to settle, even past its own patience. An expired
+receipt is never admitted to a batch or to a solo recovery write.
 
 - `synchronous=FULL` and the WAL settings are unchanged. A crash loses only receipts that were
   never acknowledged, which the worker journal resends.
 - Each receipt keeps its own sequence, epoch and `(execution, sequence, digest)` fence SQL. Its
   callback runs in the caller's own `contextvars` context, so the in-transaction privacy check sees
-  the caller's incognito scope, not the leader's. The leader holds privacy admission through COMMIT.
-- A receipt whose callback raises rolls back to its savepoint and retries alone on the previous
-  path in its own thread, so it reports the error it would have reported alone. The others commit.
-- A failure of the shared transaction itself (I/O, commit, patience, a privacy refusal of the
-  batch) sends every member back to the previous path. A member that did commit replays its stored
-  answer from the digest fence.
-- A batch of 1 is the previous transaction, with errors raised unchanged.
+  the caller's incognito scope, not the leader's. Under shared privacy admission, each member
+  checks its captured and current owners. A privacy refusal is final even if the registry changes.
+- A failed callback rolls back to its savepoint. It can retry alone within its original deadline
+  unless it already has a definitive refusal. Peers can still commit.
+- If a callback aborts the shared transaction before COMMIT, admitted members can retry alone
+  before the next batch. If COMMIT or post-commit processing raises, callers receive an unsettled
+  result (`storage_unavailable`). The journal keeps each unacknowledged entry, so a later resend
+  can resolve it through the original digest fence without starting a different write.
 - `compression.archive`, `compression.publish` and `execution.finish` never batch: their callbacks
   alone can hold the writer for seconds.
 
@@ -46,11 +46,9 @@ and a 214 ms p50 receipt latency on the previous path, and 14 commits, 0.5 s and
 Contract tests: `tests/hermes_state/test_worker_receipt_group_commit.py`.
 
 The tests cover a burst committing once, a failing member failing alone with its solo error, the
-sequence and digest fences inside one batch, per-worker order across batches, a member that turned
-private while queued, caller-context privacy, a failed shared commit falling back per member, heavy
-operations staying solo, a backlog draining in batches of `MAX_BATCH`, queued receipts timing out
-at their own patience under a stalled writer, a committing receipt never reporting a timeout, and
-the burst benchmark.
+sequence and digest fences for overlapping receipts, caller context and write metrics, a queued
+owner turning private, confirmed rollback with ordered recovery, a lost answer after COMMIT,
+operations staying solo, deadline expiry under backlog, and a burst benchmark.
 
 ## Retirement and rollback
 

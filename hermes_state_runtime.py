@@ -1232,5 +1232,5 @@ def apply_worker_receipt(db, *, epoch, execution_id, session_id, generation, seq
     owners, guarded = prepare_owned_write(
         db, write, declared, resolve=lambda conn: resolve_worker_owners(conn, declared, operation, payload, execution_id))
     # Concurrent receipts share one commit; any member that cannot is answered by this solo path.
-    return submit(db, guarded, owners, operation, patience_s=db._TRANSCRIPT_WRITE_PATIENCE_S,
-                  solo=lambda patience_s: run_owned_write(db, guarded, owners, patience_s=patience_s))
+    return submit(db, guarded, owners, operation, execution_id, patience_s=db._TRANSCRIPT_WRITE_PATIENCE_S,
+                  solo=lambda **options: run_owned_write(db, guarded, owners, **options))

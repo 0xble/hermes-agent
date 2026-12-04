@@ -1,4 +1,6 @@
 """Concurrent worker receipts share one commit without changing any receipt's answer."""
+from contextvars import ContextVar
+import sqlite3
 import threading
 import time
 from functools import partial
@@ -51,7 +53,7 @@ def _commits(db):
     return lambda: sum(1 for sql in statements if sql.strip().upper() == 'COMMIT')
 
 
-def _burst(db, calls, *, queued=None):
+def _burst(db, calls, *, queued=None, ordered=False):
     """Queue every call behind a held writer, then release it once all are waiting.
 
     ``queued()`` runs after every receipt passed its preflight and joined the queue, while the
@@ -66,11 +68,13 @@ def _burst(db, calls, *, queued=None):
             errors[index] = exc
 
     threads = [threading.Thread(target=run, args=(i, fn)) for i, fn in enumerate(calls)]
+    queue = batching._queue(db)
     with db._lock:
-        for thread in threads:
+        for count, thread in enumerate(threads, 1):
             thread.start()
-        queue = batching._queue(db)
-        wait_until(lambda: queue.leading and len(queue.pending) == len(calls), timeout=10)
+            if ordered:
+                assert wait_until(lambda: len(queue.pending) == count, timeout=10)
+        assert wait_until(lambda: queue.leading and len(queue.pending) == len(calls), timeout=10)
         if queued is not None:
             queued()
     for thread in threads:
@@ -115,7 +119,7 @@ def test_one_failing_receipt_fails_alone_with_its_solo_error(store):
                             (bad['execution_id'],)).fetchone()[0] == 0
 
 
-def test_sequence_and_digest_fences_hold_inside_a_batch(store):
+def test_sequence_and_digest_fences_hold_for_overlapping_receipts(store):
     db, epoch = store
     scope = _worker(db, epoch, 'w')
     calls = [
@@ -127,7 +131,7 @@ def test_sequence_and_digest_fences_hold_inside_a_batch(store):
         # A gap in the sequence is refused.
         _receipt(db, scope, 3, _activity(30)),
     ]
-    results, errors = _burst(db, calls)
+    results, errors = _burst(db, calls, ordered=True)
     assert results[:2] == [{'value': None}] * 2 and errors[:2] == [None, None]
     assert errors[2].reason == 'admission_conflict'
     assert errors[3].reason == 'invalid_params'
@@ -173,39 +177,144 @@ def test_member_turned_private_while_queued_is_refused_and_the_rest_commit(store
 def test_member_callback_runs_in_its_callers_context_not_the_leaders():
     """The batched callback sees its caller's incognito scope, so its in-transaction privacy
     check is the one the solo path would run, whichever thread leads."""
-    from agent.incognito import incognito_scope, is_incognito
-    with incognito_scope(True, session_id='scoped'):
-        member = batching._Member(lambda conn: is_incognito(), ('scoped',), 1.0)
-    seen = []
-    leader = threading.Thread(target=lambda: seen.append((is_incognito(), batching._run(member, None))))
-    leader.start()
-    leader.join(5)
-    assert seen == [(False, True)]
+    from hermes_state_write_metrics import WriteMetrics, add_write_rows, current_write_metrics
+    scope = ContextVar('test_receipt_scope', default='leader')
+    token = scope.set('follower')
+    def callback(conn):
+        add_write_rows('probe', 1)
+        return scope.get()
+    try:
+        member = batching._Member(callback, ('scoped',), 1.0, 'execution', pytest.fail)
+    finally:
+        scope.reset(token)
+    metrics = WriteMetrics()
+    token = current_write_metrics.set(metrics)
+    try:
+        assert scope.get() == 'leader' and batching._run(member, None) == 'follower'
+        assert metrics.rows['probe'] == 1
+    finally:
+        current_write_metrics.reset(token)
 
 
-def test_a_failed_shared_commit_sends_every_member_to_its_solo_write(store, monkeypatch):
+def test_a_confirmed_rollback_settles_predecessor_before_successor(store, monkeypatch):
     db, epoch = store
     scopes = [_worker(db, epoch, f'c{i}') for i in range(3)]
-    real = db._execute_write
-    failed = []
+    real_run = batching._run
+    rollback = threading.Event()
 
-    def fail_batches_once(fn, *args, **kwargs):
-        if getattr(fn, '_state_operation', None) == 'worker.receipt_batch' and not failed:
-            def fail_after(conn):
-                fn(conn)
-                failed.append(True)
-                raise OSError('simulated I/O failure after the batch ran')
-            setattr(fail_after, '_state_operation', fn._state_operation)
-            return real(fail_after, *args, **kwargs)
-        return real(fn, *args, **kwargs)
+    def fail_second_member(member, conn):
+        if member.execution_id == scopes[1]['execution_id'] and not rollback.is_set():
+            rollback.set()
+            raise sqlite3.OperationalError('injected callback error before COMMIT')
+        return real_run(member, conn)
 
-    monkeypatch.setattr(db, '_execute_write', fail_batches_once)
+    monkeypatch.setattr(batching, '_run', fail_second_member)
     calls = [_receipt(db, scope, 1, _activity(3)) for scope in scopes]
-    results, errors = _burst(db, calls)
-    assert failed == [True]
-    assert errors == [None] * 3 and results == [{'value': None}] * 3
-    for scope in scopes:
+    calls.append(_receipt(db, scopes[0], 2, _activity(4)))
+    results, errors = _burst(db, calls, ordered=True)
+    assert rollback.is_set()
+    assert errors == [None] * 4 and results == [{'value': None}] * 4
+    assert db.get_session(scopes[0]['session_id'])['last_activity_at'] == 4
+    for scope in scopes[1:]:
         assert db.get_session(scope['session_id'])['last_activity_at'] == 3
+
+
+def test_commit_landed_with_lost_answer_is_not_replayed_through_privacy_gate(store, monkeypatch):
+    from agent.incognito import register_session
+    db, epoch = store
+    scopes = [_worker(db, epoch, f'unknown{i}') for i in range(3)]
+    real = db._execute_write
+
+    def lose_ack(fn, *args, **kwargs):
+        result = real(fn, *args, **kwargs)
+        if getattr(fn, '_state_operation', None) == 'worker.receipt_batch':
+            register_session(scopes[1]['session_id'])
+            raise sqlite3.OperationalError('injected error after COMMIT')
+        return result
+
+    try:
+        with monkeypatch.context() as m:
+            m.setattr(db, '_execute_write', lose_ack)
+            _, errors = _burst(db, [_receipt(db, scope, 1, _activity(5)) for scope in scopes])
+        assert [getattr(error, 'reason', None) for error in errors] == ['storage_unavailable'] * 3
+        with db._read_ctx() as conn:
+            assert conn.execute('SELECT count(*) FROM worker_receipts').fetchone()[0] == 3
+    finally:
+        register_session(scopes[1]['session_id'], enabled=False)
+    assert [_receipt(db, scope, 1, _activity(5))() for scope in scopes] == [{'value': None}] * 3
+    assert db.get_session(scopes[1]['session_id'])['last_activity_at'] == 5
+
+
+def test_follower_refuses_private_captured_owner_after_lineage_change(store):
+    from agent.incognito import register_session
+    db, epoch = store
+    public = _worker(db, epoch, 'public')
+    follower = _worker(db, epoch, 'follower')
+    table_update = 'UPDATE sessions SET session_key=? WHERE id=?'
+    db._write_sql(table_update, ('old-owner', 'follower'))
+
+    def change_lineage():
+        # _burst holds the non-reentrant writer mutex for this synthetic update.
+        db._conn.execute(table_update, ('new-owner', 'follower'))
+        db._conn.commit()
+        register_session('old-owner')
+
+    try:
+        _, errors = _burst(db, [_receipt(db, s, 1, _activity(5)) for s in (public, follower)],
+                           queued=change_lineage, ordered=True)
+    finally:
+        register_session('old-owner', enabled=False)
+    assert errors[0] is None and getattr(errors[1], 'reason', None) == 'privacy_denied'
+    with db._read_ctx() as conn:
+        assert conn.execute('SELECT count(*) FROM worker_receipts WHERE execution_id=?',
+                            (follower['execution_id'],)).fetchone()[0] == 0
+
+
+def test_follower_privacy_denial_is_final_after_commit(store, monkeypatch):
+    from agent.incognito import register_session
+    db, epoch = store
+    public = _worker(db, epoch, 'leader')
+    follower = _worker(db, epoch, 'private-then-public')
+    sid = follower['session_id']
+    real_write = db._execute_write
+
+    def clear_privacy_after_commit(fn, *args, **kwargs):
+        result = real_write(fn, *args, **kwargs)
+        if getattr(fn, '_state_operation', None) == 'worker.receipt_batch':
+            register_session(sid, enabled=False)
+        return result
+
+    monkeypatch.setattr(db, '_execute_write', clear_privacy_after_commit)
+    try:
+        _, errors = _burst(db, [_receipt(db, s, 1, _activity(5)) for s in (public, follower)],
+                           queued=lambda: register_session(sid), ordered=True)
+    finally:
+        register_session(sid, enabled=False)
+    assert errors[0] is None and getattr(errors[1], 'reason', None) == 'privacy_denied'
+    with db._read_ctx() as conn:
+        assert conn.execute('SELECT count(*) FROM worker_receipts WHERE execution_id=?',
+                            (follower['execution_id'],)).fetchone()[0] == 0
+
+
+def test_deadline_that_expires_during_generation_probe_refuses_write(store, monkeypatch):
+    db, epoch = store
+    scope = _worker(db, epoch, 'expired')
+    real_probe = db._db_generation_probe_clean
+    expired = threading.Event()
+    clock = batching.time.monotonic
+    before = clock()
+
+    def expire_on_probe():
+        is_clean = real_probe()
+        expired.set()
+        return is_clean
+
+    monkeypatch.setattr(db, '_db_generation_probe_clean', expire_on_probe)
+    monkeypatch.setattr(batching.time, 'monotonic', lambda: before + 60 if expired.is_set() else before)
+    with pytest.raises(batching.WriterMutexTimeout):
+        _receipt(db, scope, 1, _activity(5))()
+    with db._read_ctx() as conn:
+        assert conn.execute('SELECT count(*) FROM worker_receipts').fetchone()[0] == 0
 
 
 def test_heavy_operations_never_join_a_batch(store, monkeypatch):
@@ -251,8 +360,7 @@ def test_burst_benchmark_commits_fewer_times_than_one_per_receipt(tmp_path, monk
             scopes = [_worker(db, epoch, f'{mode}-{i}') for i in range(workers)]
             with monkeypatch.context() as patch:
                 if mode == 'solo':
-                    patch.setattr(batching, 'submit', lambda db, guarded, owners, operation, *, patience_s, solo:
-                                  solo(patience_s))
+                    patch.setattr(batching, 'submit', lambda *args, patience_s, solo: solo(patience_s=patience_s))
                 commits, wall, latencies = _burst_rounds(db, scopes, rounds)
             for scope in scopes:
                 assert db.get_session(scope['session_id'])['last_activity_at'] == rounds
