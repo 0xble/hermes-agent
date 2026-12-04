@@ -135,6 +135,20 @@ async def test_typed_message_redirects_autonomous_turn(opener) -> None:
 
 
 @pytest.mark.asyncio
+async def test_steer_mode_redirects_autonomous_turn_like_queue() -> None:
+    """Steer mode must not wait for a machine turn's next tool boundary either."""
+    runner = _runner()
+    runner._busy_input_mode = runner._busy_text_mode = "steer"
+    agent = _agent()
+    key = _start_turn(runner, _relay(), agent)
+
+    assert await runner._handle_active_session_busy_message(_typed(), key) is True
+
+    agent.redirect.assert_called_once()
+    agent.interrupt.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_redirect_miss_steers_instead_of_queueing() -> None:
     """Between a model response and its tool batch redirect() declines; the text still lands."""
     runner = _runner()

@@ -54,7 +54,7 @@ from gateway.attended_model import is_genuine_user_message
 from gateway.session import SessionSource, build_session_context, label_shared_sender
 from gateway.turn_lease import TurnLeaseTimeoutError
 from gateway.zero_cut_handover_drain import handover_accepts_received, handover_runs_admission
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, cast
 from hermes_cli.observability.shared_metrics_busy import (
     note_busy_admitting, note_busy_outcome, settle_busy_arrival, stamp_busy_arrival)
 
@@ -1192,11 +1192,14 @@ class GatewayInboundMixin(
         # event may carry text and media while still being a bot, webhook, notification or relay.
         human_preempts = (_is_human_event(event)
                           and self._human_preempts_autonomous_turn(event, state))
-        media_preempts = (event.message_type in _PREEMPTING_MEDIA_TYPES and mode == "queue"
-                          and not superseded and not getattr(source, "is_bot", False)
-                          and human_preempts)
-        text_busy = (event.message_type == MessageType.TEXT and mode != "steer"
-                     and not superseded and self._effective_busy_text_mode(source) == "queue")
+        # Steer folds input into the person's own turn. Folded into a machine turn it waits for
+        # that turn's next tool boundary, so steer cuts machine turns exactly like queue does.
+        cuts_machine = mode in ("queue", "steer") and not superseded and human_preempts
+        media_preempts = (event.message_type in _PREEMPTING_MEDIA_TYPES and cuts_machine
+                          and not getattr(source, "is_bot", False))
+        text_busy = (event.message_type == MessageType.TEXT and not superseded
+                     and (mode != "steer" or cuts_machine)
+                     and (cuts_machine or cast("GatewayRunner", self)._effective_busy_text_mode(source) == "queue"))
 
         def yield_machine_to_durable_input():
             from gateway.run_turn_pending_preemption import schedule_authority_machine_preemption
@@ -1210,7 +1213,7 @@ class GatewayInboundMixin(
         preemptible_input = event.message_type == MessageType.TEXT or event.message_type in _PREEMPTING_MEDIA_TYPES
         if (running_agent is _AGENT_PENDING_SENTINEL or media_preempts or text_busy):
             if human_preempts:
-                if ((mode == "queue" and (event.message_type == MessageType.TEXT or media_preempts))
+                if ((cuts_machine and (event.message_type == MessageType.TEXT or media_preempts))
                         or (mode == "steer" and preemptible_input)):
                     # Keep the user message as a durable FIFO row and cut the machine turn
                     # cooperatively; admission never awaits publication or the interrupt.

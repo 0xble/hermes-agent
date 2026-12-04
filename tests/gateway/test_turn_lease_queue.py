@@ -257,11 +257,14 @@ async def test_pending_internal_holder_publishes_then_is_preempted_once(monkeypa
     ack = AsyncMock(side_effect=lambda event, *_args: setattr(event, "_gateway_busy_ack_sent", True))
     runner._send_busy_ack_reply = ack  # type: ignore[reportAttributeAccessIssue]
 
-    async def busy_mode(*_args):
-        callback_entered.set()
-        return "queue"
+    import gateway.run_turn_pending_preemption as preemption
+    eligible = preemption._eligible_machine_waiter
 
-    monkeypatch.setattr("gateway.meeting_lane.busy_input_mode", busy_mode)
+    def eligible_entered(*args):
+        callback_entered.set()
+        return eligible(*args)
+
+    monkeypatch.setattr(preemption, "_eligible_machine_waiter", eligible_entered)
     user_event = SimpleNamespace(internal=False, text="hello", source=object())
     task = asyncio.create_task(runner._hmwa_acquire_turn_lease(
         "topic", 2, SimpleNamespace(session_id="session"), None, user_event,

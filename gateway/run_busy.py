@@ -1136,7 +1136,7 @@ class GatewayBusySessionMixin(GatewayBusyRestartMixin):
             self._queue_or_replace_pending_event(session_key, event)
             return True
         _busy_state = self._peek_session_state(session_key)
-        preempt = effective_mode == "queue" and self._human_preempts_autonomous_turn(event, _busy_state)
+        preempt = effective_mode in ("queue", "steer") and self._human_preempts_autonomous_turn(event, _busy_state)
         if preempt:
             logger.info("Typed message preempts autonomous turn for session %s", session_key)
             effective_mode = "steer"
