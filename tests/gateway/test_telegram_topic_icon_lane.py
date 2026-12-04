@@ -486,6 +486,29 @@ async def test_queued_automatic_rename_skips_its_name_when_the_topic_is_rebound_
     assert applied == []
 
 
+@pytest.mark.anyio
+async def test_older_title_cannot_cancel_a_newer_titles_pending_icon(tmp_path, monkeypatch):
+    """Scheduling is where the generation is checked, so a stale caller leaves the newer pick alone."""
+    import threading
+
+    runner, adapter, _ = _runner(tmp_path, extra={"auto_topic_icons": True})
+    release = threading.Event()
+    monkeypatch.setattr("agent.title_generator.pick_topic_icon", lambda *a, **k: (release.wait(5), "📈")[1])
+    try:
+        assert await runner._rename_telegram_topic_explicit(_source(), "sess-1", "First Name") is True
+        assert await runner._rename_telegram_topic_explicit(_source(), "sess-1", "Second Name") is True
+        newest = next(iter(runner.__dict__["_explicit_title_icon_tasks"].values()))
+        runner._schedule_explicit_title_icon(_source(), adapter, "sess-1", "First Name", 1)
+        await asyncio.sleep(0)
+        assert not newest.done(), "a stale /title must not cancel the newer pending icon"
+        assert next(iter(runner.__dict__["_explicit_title_icon_tasks"].values())) is newest
+    finally:
+        release.set()
+        await _settle_icon(runner)
+    icon_edits = [c for c in adapter.rename_dm_topic.await_args_list if c.kwargs["name"] is None]
+    assert len(icon_edits) == 1 and icon_edits[0].kwargs["icon_custom_emoji_id"] == "id-chart"
+
+
 def test_pending_icon_picks_are_keyed_per_profile(tmp_path):
     runner, _adapter, _ = _runner(tmp_path, extra={})
     other = _source()

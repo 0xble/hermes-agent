@@ -704,8 +704,7 @@ class GatewayTopicThreadsMixin:
             if accepted is not True:
                 logger.info("Explicit /title rename for topic %s was not accepted by Telegram", thread)
                 return False
-            if self._telegram_topic_name_generation(source) == generation:
-                self._schedule_explicit_title_icon(source, adapter, session_id, topic_name, generation)
+            self._schedule_explicit_title_icon(source, adapter, session_id, topic_name, generation)
             return True
         except Exception:
             logger.warning("Explicit Telegram topic rename failed after storing title", exc_info=True)
@@ -743,7 +742,13 @@ class GatewayTopicThreadsMixin:
     def _schedule_explicit_title_icon(
         self, source: SessionSource, adapter, session_id: str, topic_name: str, generation: int,
     ) -> None:
-        """Pick and apply the icon for an explicit /title after the rename and reply have gone out."""
+        """Pick and apply the icon for an explicit /title after the rename and reply have gone out.
+
+        Synchronous on purpose: the generation check and the task swap run with no await between
+        them, so an older /title can never cancel or replace a newer one's pending icon.
+        """
+        if self._telegram_topic_name_generation(source) != generation:
+            return
         tasks = self.__dict__.setdefault("_explicit_title_icon_tasks", {})
         key = self._explicit_title_icon_key(source)
         self._cancel_explicit_title_icon(source)
