@@ -158,12 +158,17 @@ class PatternWatch:
         visible = redact_terminal_output(transform_process_output(
             strip_ansi(buffer), command=session.command, returncode=None,
             task_id=str(getattr(session, "task_id", "") or "")), session.command)
-        if self.pattern not in visible:
+        start = visible.rfind(self.pattern)
+        if start < 0:
             return None
         # The output is already the caller's view; OUTPUT_FINAL keeps the dispatcher from
         # running the hook over it a second time.
-        return {"status": "matched", "command": session.command, "output": visible[-1000:],
-                "process_running": True, "matched_pattern": self.pattern, OUTPUT_FINAL: True}
+        result = {"status": "matched", "command": session.command, "output": visible[-1000:],
+                  "process_running": True, "matched_pattern": self.pattern, OUTPUT_FINAL: True}
+        if start < len(visible) - 1000:
+            # The match scrolled out of the tail; show it so the caller sees what matched.
+            result["match_context"] = visible[max(0, start - 200):start + len(self.pattern) + 200]
+        return result
 
 
 def pattern_watch(until_pattern: str | None) -> PatternWatch | None:

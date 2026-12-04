@@ -271,18 +271,34 @@ def test_public_timeout_output_is_the_owners_masked_view(registry, monkeypatch):
 def test_final_check_after_deadline_does_not_refresh_ssh(registry, monkeypatch):
     session = _running(registry, "proc_ssh", output="booting\n")
     session.pid_scope = "ssh"
+    clock = [0.0]
     calls = []
-    monkeypatch.setattr(registry, "_refresh_detached_session", lambda s: calls.append(s.pid_scope) or s)
-    clock = {"n": 0}
 
-    def fake():
-        clock["n"] += 1
-        return 0.0 if clock["n"] == 1 else 1000.0
+    def idle(timeout=None):
+        # The idle tick outlasts the window, so the final checks run past the deadline.
+        clock[0] = 1000.0
+        return False
 
-    monkeypatch.setattr(module, "_monotonic", fake)
+    def refresh(s):
+        calls.append("late" if clock[0] >= 1000.0 else "in_window")
+        return s
+
+    monkeypatch.setattr(registry, "_refresh_detached_session", refresh)
+    monkeypatch.setattr(module, "_monotonic", lambda: clock[0])
+    session._completion_event.wait = idle
 
     result = registry.wait("proc_ssh", timeout=1, until_pattern="READY")
 
     assert result["status"] == "timeout", result
-    # The first pass refreshes; the final pass, already past the deadline, does not.
-    assert calls == ["ssh"], calls
+    # Lookup and the first pass refresh inside the window; the final pass, past the deadline, does not.
+    assert calls and "late" not in calls, calls
+
+
+def test_match_outside_the_output_tail_is_shown_to_the_caller(registry):
+    _running(registry, "proc_scrolled", output="SERVER_READY on :8080\n" + "log line\n" * 300)
+
+    result = registry.wait("proc_scrolled", timeout=1, until_pattern="SERVER_READY")
+
+    assert result["status"] == "matched", result
+    assert "SERVER_READY" not in result["output"]
+    assert "SERVER_READY on :8080" in result["match_context"]
