@@ -10,6 +10,8 @@ The finite one-shot dispatch is already claimed before `run_job`. Its failed pre
 
 A canonical fire runs inside the session `gateway.session_cron` creates before its wake gate decides. Upstream v0.23.5 ends that owned row with `cron_suppressed` when the fire ends before any agent turn (`cron/scheduler_session_cleanup.py::finish_cron_run`), so the fork's own `cron_no_agent` end (#1449) is retired in favor of it. Legacy fires own no row yet and only release.
 
+Each fire's local routing entry (origin user `cron-owner`) is never reopened by a person, so the stale-route prune at load drops it once its row has ended (`gateway/session_persistence.py::_is_cron_run_route`). Other local routes keep the receipt protection from #140642. Kept, those routes grew the routing index to 84,493 entries by 2026-12-03, and every full save serialized all of them and a 152 MB `sessions.json` under the store lock. Metadata-only route edits (`set_session_metadata`, the turn's terminal cwd) persist through the single-entry upsert after the lock is released, not a full rewrite. Proof: `tests/gateway/test_session_store_stale_prune.py::TestCronRunRoutes` and `TestMetadataOnlySaves`.
+
 Post-run finalization is best-effort and cannot change a run's outcome. A SessionDB call that outlives the cleanup timeout disables the bounded proxy, and every later finalization step, including the title fallbacks, absorbs that failure. `run_job` still returns the run's own success or failure, and agent teardown still runs.
 
 ## Source and Adoption
@@ -20,4 +22,4 @@ Source surfaces: `cron/scheduler.py`, `cron/scheduler_session_store.py`, `cron/j
 
 Retire this divergence when an upstream release satisfies those contracts. Reverting it restores sessionless execution, including its persistence and caller-identity failure. This unit does not introduce shared gateway identity fallback or model-supplied session identity, and publication does not imply runtime adoption.
 
-Contract tests: `tests/cron/test_session_store_required.py`, `tests/cron/test_sessiondb_init_hang.py`, `tests/cron/test_finalize_title_timeout.py`.
+Contract tests: `tests/gateway/test_session_store_stale_prune.py`, `tests/cron/test_session_store_required.py`, `tests/cron/test_sessiondb_init_hang.py`, `tests/cron/test_finalize_title_timeout.py`.
