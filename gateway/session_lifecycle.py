@@ -718,6 +718,27 @@ class SessionLifecycleMixin:
         return self._update_entry(session_key, _apply)
 
 
+    def drop_ended_cron_route(self, session_key: str) -> bool:
+        """Drop a finished cron run's local route from the routing index; True when dropped.
+
+        Every cron fire mints its own local session and route, and nothing addresses that route
+        once its row has ended. The load-time prune only runs at startup, so between restarts the
+        index still grew by one entry per run. The receipt rebuilds the route if a viewer restores
+        the session (``_restore_local_entry``)."""
+        from gateway.session_persistence import _is_cron_run_route
+        with self._lock:
+            entry = self._entries.get(session_key)
+        if entry is None or not _is_cron_run_route(entry) or entry.active_turn_token:
+            return False
+        if not self._is_session_ended_in_db(entry.session_id, session_key):
+            return False
+        with self._lock:
+            if self._entries.get(session_key) is not entry:
+                return False
+            del self._entries[session_key]
+        self._save_entries()
+        return True
+
     def prune_old_entries(self, max_age_days: int) -> int:
         """Drop routing entries idle (by ``updated_at``) for more than max_age_days; suspended
         entries and entries with active background processes are kept. Only the key -> session_id
