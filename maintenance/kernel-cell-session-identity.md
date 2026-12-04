@@ -22,4 +22,5 @@
 - **Focused regression:** `python -m pytest tests/tools/test_code_kernel_session_identity.py
   tests/tools/test_code_kernel.py -q`. The rotation, delegated-child and scrub tests fail
   without the patch, and the mirror-leak test guards the engaged-gateway rule.
+- **Contract tests:** `tests/tools/test_code_kernel_session_identity.py`.
 - **Retire when:** upstream binds calling-session identity into execute_code children.
