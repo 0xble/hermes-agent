@@ -361,17 +361,3 @@ async def execute(authority, ref, row, policy):
         owner_progress.pop(execution_id, None)
         _execution.reset(token)
         cancellations.pop(row['admission_id'], None)
-        await _drop_finished_route(authority, ref)
-
-
-async def _drop_finished_route(authority, ref):
-    """Take the run's ended route out of the routing index (``drop_ended_cron_route``)."""
-    live = authority.sessions.get(ref.session_id)
-    if live is None or not live.route:
-        return
-    from gateway.session_store_async import run_store_call
-    try:
-        await run_store_call(authority.runner.session_store.drop_ended_cron_route, live.route)
-    except Exception:  # health: allow BLE001 -- the run already finished: a failed prune must not fail it; startup prunes it
-        import logging
-        logging.getLogger(__name__).warning('Could not drop the finished cron route %s', live.route, exc_info=True)

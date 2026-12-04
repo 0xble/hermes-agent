@@ -1,9 +1,10 @@
-"""A finished cron run drops its own route at run end (#6565).
+"""A live gateway sweeps finished cron runs' routes out of the routing index (#6565).
 
 Every cron fire mints its own local session and route. The load-time prune removes ended cron routes
 only at startup, so a long-lived gateway still gained one dead route per run, and every full save
-serialized and rewrote all of them under the store lock. Other local routes keep the #140642
-protection.
+serialized and rewrote all of them under the store lock. A run whose detached worker outlived
+``run_job`` ends its row later, so the sweep must catch it on a later pass. Other local routes keep
+the #140642 protection.
 """
 from datetime import datetime
 from types import SimpleNamespace
@@ -47,22 +48,24 @@ def _add_cron_route(store, sid):
 
 
 @pytest.mark.asyncio
-async def test_a_finished_cron_run_drops_only_its_own_ended_route(tmp_path, monkeypatch):
+async def test_the_sweep_drops_only_ended_cron_routes(tmp_path, monkeypatch):
     store, authority, connection, ref = await _store_with_person_session(tmp_path, monkeypatch)
     try:
         person = authority.sessions[ref.session_id].route
         authority.db.end_session(ref.session_id, 'ws_orphan_reap')
         done = _add_cron_route(store, 'cron-done')
-        running = _add_cron_route(store, 'cron-running')
+        late = _add_cron_route(store, 'cron-late')
         store._db.end_session('cron-done', 'cron_complete')
 
-        assert store.drop_ended_cron_route(done)
-        assert not store.drop_ended_cron_route(running), 'a run still open keeps its route'
-        assert not store.drop_ended_cron_route(person), 'a person\'s ended local route stays (#140642)'
-
-        assert set(store._entries) == {person, running}
+        assert store.prune_ended_cron_routes() == 1
+        assert set(store._entries) == {person, late}, 'an open run and a person\'s ended local route stay (#140642)'
         assert done not in store._db.load_gateway_routing_entries(scope=store._routing_scope())
+
+        # A detached worker finalizes its row after run_job returned: the next sweep takes it.
+        store._db.end_session('cron-late', 'cron_complete')
+        assert store.prune_ended_cron_routes() == 1
+        assert set(store._entries) == {person}
+        assert late not in store._db.load_gateway_routing_entries(scope=store._routing_scope())
     finally:
         await connection.close()
         authority.db.close()
-

@@ -718,26 +718,32 @@ class SessionLifecycleMixin:
         return self._update_entry(session_key, _apply)
 
 
-    def drop_ended_cron_route(self, session_key: str) -> bool:
-        """Drop a finished cron run's local route from the routing index; True when dropped.
+    def prune_ended_cron_routes(self) -> int:
+        """Drop the routes of cron runs whose rows have ended; returns the count dropped.
 
         Every cron fire mints its own local session and route, and nothing addresses that route
         once its row has ended. The load-time prune only runs at startup, so between restarts the
-        index still grew by one entry per run. The receipt rebuilds the route if a viewer restores
-        the session (``_restore_local_entry``)."""
+        index grew by one entry per run. A sweep rather than a run-end hook: a run whose worker
+        outlived ``run_job`` ends its row later, from the worker's own callback. The receipt
+        rebuilds the route if a viewer restores the session (``_restore_local_entry``)."""
         from gateway.session_persistence import _is_cron_run_route
         with self._lock:
-            entry = self._entries.get(session_key)
-        if entry is None or not _is_cron_run_route(entry) or entry.active_turn_token:
-            return False
-        if not self._is_session_ended_in_db(entry.session_id, session_key):
-            return False
+            self._ensure_loaded_locked()
+            candidates = [(key, entry) for key, entry in self._entries.items()
+                          if _is_cron_run_route(entry) and not entry.active_turn_token]
+        ended = [(key, entry) for key, entry in candidates
+                 if self._is_session_ended_in_db(entry.session_id, key)
+                 and not self._has_active_processes_safe(key, context="cron route prune")]
+        if not ended:
+            return 0
         with self._lock:
-            if self._entries.get(session_key) is not entry:
-                return False
-            del self._entries[session_key]
-        self._save_entries()
-        return True
+            removed = [key for key, entry in ended
+                       if self._entries.get(key) is entry and not entry.active_turn_token]
+            for key in removed:
+                del self._entries[key]
+        if removed:
+            self._save_entries()
+        return len(removed)
 
     def prune_old_entries(self, max_age_days: int) -> int:
         """Drop routing entries idle (by ``updated_at``) for more than max_age_days; suspended
