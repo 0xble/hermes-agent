@@ -5,7 +5,10 @@ session's turn, and workers' persist answers, whenever the writer or a prune pas
 Real SessionAuthority + SessionDB; the reads only record which thread ran them.
 """
 import threading
+from dataclasses import dataclass
+from functools import partial
 from types import SimpleNamespace
+from typing import cast
 
 import pytest
 
@@ -74,3 +77,44 @@ async def test_receipt_keeps_the_settling_claim_over_a_terminal_row(tmp_path):
     finally:
         db.close()
     assert receipt.status == 'started'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('initial_status', ['queued', 'started'])
+async def test_cancel_claim_lookup_runs_off_the_owner_loop(monkeypatch, initial_status):
+    import hermes_state_runtime as rt
+    from gateway import session_authority
+    from gateway.session_controls import AuthorityConnection
+
+    loop_thread = threading.get_ident()
+    reads, interrupts = [], []
+
+    def get_admission(db, *, admission_id):
+        reads.append((admission_id, threading.get_ident()))
+        return {'status': 'started', 'generation': 2}
+
+    async def cancel_queued(*args):
+        raise rt.RuntimeStoreError('stale_generation')
+
+    async def receipt(*args):
+        return Response(initial_status if not interrupts else 'terminal', 2)
+
+    async def interrupt(ref, params):
+        interrupts.append(params['execution_generation'])
+
+    @dataclass
+    class Response:
+        status: str
+        execution_generation: int
+
+    monkeypatch.setattr(rt, 'get_session_admission', get_admission)
+    monkeypatch.setattr(session_authority, 'get_session_admission', get_admission)
+    authority = SimpleNamespace(db=None, receipt=receipt, cancel_queued=cancel_queued)
+    authority.cancel_or_claimed = partial(session_authority.SessionAuthority.cancel_or_claimed,
+                                          cast(session_authority.SessionAuthority, authority))
+    connection = cast(AuthorityConnection, SimpleNamespace(authority=authority, actor=object(), interrupt=interrupt))
+    result = await AuthorityConnection.cancel(connection, object(), {'admission_id': 'a'})
+
+    assert result['status'] == 'terminal'
+    assert interrupts == [2]
+    assert len(reads) == 1 and reads[0][0] == 'a' and reads[0][1] != loop_thread

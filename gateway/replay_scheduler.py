@@ -17,7 +17,7 @@ import heapq
 import itertools
 import logging
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Iterable, Optional
 
@@ -466,3 +466,28 @@ class ReplayScheduler:
                 await asyncio.gather(*pending, return_exceptions=True)
         if self._wake_tasks:
             await asyncio.gather(*tuple(self._wake_tasks), return_exceptions=True)
+
+    async def close_bounded(
+        self, deadline: float | None = None, limit: float = 3.0, *, tolerate_cancel: bool = False,
+    ) -> None:
+        """Close, but never hold shutdown past *limit* seconds or the monotonic *deadline*.
+
+        Workers or drop callbacks that resist cancellation must not block adapter teardown,
+        and a caller cancelled at its deadline (*tolerate_cancel*) must still reach teardown."""
+        if deadline is not None:
+            limit = min(limit, max(0.0, deadline - time.monotonic()))
+        task = asyncio.ensure_future(self.close())
+        try:
+            done, _ = await asyncio.wait({task}, timeout=limit)
+        except asyncio.CancelledError:
+            task.cancel()
+            if not tolerate_cancel:
+                raise
+            logger.warning("Replay scheduler close was cancelled; continuing to adapter teardown")
+            return
+        if task in done:
+            with suppress(Exception):
+                task.result()
+            return
+        task.cancel()
+        logger.warning("Replay scheduler close exceeded %.1fs; continuing to adapter teardown", limit)
