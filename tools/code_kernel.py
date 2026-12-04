@@ -1345,7 +1345,7 @@ def _run_cell(kernel: SessionKernel, key: tuple, code: str, *, task_id: str, chi
             _log_kernel_lifecycle(kernel, "cell_start", task_id=task_id, caller=kernel.current_caller, reason="execute")
             started = True
             from tools.code_execution_env import session_identity_env
-            request = {"id": uuid.uuid4().hex, "code": code, "env": session_identity_env()}
+            request = {"id": uuid.uuid4().hex, "code": code, "env": session_identity_env(session_id)}
             kernel.proc.stdin.write((json.dumps(request) + "\n").encode("utf-8"))
             kernel.proc.stdin.flush()
             status, payload = _await_cell(kernel, timeout, is_interrupted)

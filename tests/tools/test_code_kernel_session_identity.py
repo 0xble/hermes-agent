@@ -12,9 +12,10 @@ import os
 import pytest
 
 from gateway import session_context
-from gateway.session_context import scoped_current_session_id
+from gateway.session_context import scoped_current_session_id, scoped_session_key
 from tools.approval_context import reset_current_session_key, set_current_session_key
-from tools.code_execution_env import _scrub_child_env
+from tools import code_kernel_remote
+from tools.code_execution_env import _scrub_child_env, session_identity_env
 from tools.code_execution_tool import execute_code
 from tools.code_kernel import shutdown_all_kernels
 
@@ -24,12 +25,19 @@ PROBE = (
     "\"import os; print(os.environ.get('HERMES_SESSION_ID', '<unset>'))\"], "
     "capture_output=True, text=True, env=None).stdout.strip())\n"
 )
+IDENTITY_PROBE = (
+    "import subprocess, sys\n"
+    "print(subprocess.run([sys.executable, '-c', \"import os; print('|'.join(os.environ.get(n, '<unset>') "
+    "for n in ('HERMES_SESSION_ID', 'HERMES_SESSION_KEY', 'HERMES_KANBAN_WORKSPACE')))\"], "
+    "capture_output=True, text=True).stdout.strip())\n"
+)
 
 
 @pytest.fixture(autouse=True)
 def _local_kernels(monkeypatch):
     monkeypatch.setenv("TERMINAL_ENV", "local")
-    for name in ("HERMES_SESSION_ID", "HERMES_SESSION_KEY", "HERMES_SESSION_PROFILE", "HERMES_KANBAN_TASK"):
+    for name in ("HERMES_SESSION_ID", "HERMES_SESSION_KEY", "HERMES_SESSION_PROFILE", "HERMES_KANBAN_TASK",
+                 "HERMES_KANBAN_WORKSPACE", "HERMES_KANBAN_WORKSPACES_ROOT"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr("tools.code_execution_tool._load_config", lambda: {"mode": "strict", "timeout": 30})
     shutdown_all_kernels()
@@ -92,7 +100,67 @@ def test_delegated_child_cell_carries_its_own_id_not_the_parents():
     assert result["output"].strip() == "child-sess"
 
 
-def test_scrub_passes_workspace_location_but_not_worker_identity_or_secrets():
+def _identity_turn(*, session_id=None, gateway_key=None, explicit_id=None):
+    def turn():
+        token = set_current_session_key("conv-key")
+        try:
+            with scoped_current_session_id(session_id):
+                if gateway_key is None:
+                    return json.loads(execute_code(IDENTITY_PROBE, task_id="turn", session_id=explicit_id))
+                with scoped_session_key(gateway_key):
+                    return json.loads(execute_code(IDENTITY_PROBE, task_id="turn", session_id=explicit_id))
+        finally:
+            reset_current_session_key(token)
+    result = contextvars.copy_context().run(turn)
+    assert result["status"] == "success", result
+    return result["output"].strip()
+
+
+def test_spawned_process_carries_the_session_key_and_worker_workspace(monkeypatch):
+    monkeypatch.setenv("HERMES_KANBAN_WORKSPACE", "/ws/t_1")
+    assert _identity_turn(session_id="sess", gateway_key="agent:main:telegram:dm:1") == (
+        "sess|agent:main:telegram:dm:1|/ws/t_1")
+
+
+def test_explicit_call_session_id_names_the_caller_when_none_is_bound(monkeypatch):
+    monkeypatch.setattr(session_context, "_session_context_engaged", True)
+    assert _identity_turn(explicit_id="from-the-call").split("|")[0] == "from-the-call"
+
+
+def test_bound_id_wins_over_the_call_argument():
+    from agent.delegation_context import delegated_child_context
+
+    def child_turn():
+        token = set_current_session_key("conv-key")
+        try:
+            with delegated_child_context("child-sess"):
+                return session_identity_env("parent-sess")["HERMES_SESSION_ID"]
+        finally:
+            reset_current_session_key(token)
+    assert contextvars.copy_context().run(child_turn) == "child-sess"
+
+
+def test_key_without_a_session_id_carries_no_partial_identity(monkeypatch):
+    monkeypatch.setattr(session_context, "_session_context_engaged", True)
+    monkeypatch.setenv("HERMES_KANBAN_WORKSPACE", "/ws/t_1")
+    _identity_turn(session_id="first", gateway_key="k")
+    assert _identity_turn(gateway_key="k") == "<unset>|<unset>|<unset>"
+
+
+def test_remote_kernel_cell_request_carries_the_overlay(monkeypatch):
+    written = {}
+
+    def fake_write(_env, path, body, **_):
+        written[path] = json.loads(body)
+    monkeypatch.setattr(code_kernel_remote, "_remote_write", fake_write)
+    kernel = code_kernel_remote.RemoteKernel(None, "ssh", "/k", "1", "token", "owner")
+    monkeypatch.setattr(kernel, "sh", lambda *_a, **_k: json.dumps({"status": "ok"}))
+    code_kernel_remote._run_remote_cell(kernel, "pass", 5, {"HERMES_SESSION_ID": "remote-sess"})
+    (request,) = written.values()
+    assert request["env"] == {"HERMES_SESSION_ID": "remote-sess"}
+
+
+def test_scrub_keeps_stripping_session_identity_workspace_and_secrets():
     env = _scrub_child_env({
         "PATH": "/usr/bin",
         "HERMES_KANBAN_WORKSPACE": "/ws/t_1",
@@ -101,7 +169,6 @@ def test_scrub_passes_workspace_location_but_not_worker_identity_or_secrets():
         "HERMES_SESSION_ID": "spawn-time-id",
         "OPENAI_API_KEY": "sk-secret",
     }, is_passthrough=lambda _name: False)
-    assert env["HERMES_KANBAN_WORKSPACE"] == "/ws/t_1"
-    assert env["HERMES_KANBAN_WORKSPACES_ROOT"] == "/ws"
-    for dropped in ("HERMES_KANBAN_TASK", "HERMES_SESSION_ID", "OPENAI_API_KEY"):
+    for dropped in ("HERMES_KANBAN_WORKSPACE", "HERMES_KANBAN_WORKSPACES_ROOT", "HERMES_KANBAN_TASK",
+                    "HERMES_SESSION_ID", "OPENAI_API_KEY"):
         assert dropped not in env
