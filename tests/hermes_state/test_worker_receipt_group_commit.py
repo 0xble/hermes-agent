@@ -6,6 +6,8 @@ from typing import Any
 
 import pytest
 
+from tests.waiting import wait_until
+
 from hermes_state import SessionDB
 import hermes_state_receipt_batch as batching
 import hermes_state_runtime as rt
@@ -49,11 +51,11 @@ def _commits(db):
     return lambda: sum(1 for sql in statements if sql.strip().upper() == 'COMMIT')
 
 
-def _burst(db, calls, *, queued=None, hold_s=0.0):
+def _burst(db, calls, *, queued=None):
     """Queue every call behind a held writer, then release it once all are waiting.
 
-    ``queued()`` runs after every receipt passed its preflight and joined the queue. ``hold_s``
-    keeps the writer stalled that much longer after they queued."""
+    ``queued()`` runs after every receipt passed its preflight and joined the queue, while the
+    writer is still held."""
     results: list[Any] = [None] * len(calls)
     errors: list[Any] = [None] * len(calls)
 
@@ -68,17 +70,9 @@ def _burst(db, calls, *, queued=None, hold_s=0.0):
         for thread in threads:
             thread.start()
         queue = batching._queue(db)
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline:
-            with queue.lock:
-                if queue.leading and len(queue.pending) == len(calls):
-                    break
-            time.sleep(0.005)
-        else:
-            pytest.fail('receipts did not queue behind the held writer')
+        wait_until(lambda: queue.leading and len(queue.pending) == len(calls), timeout=10)
         if queued is not None:
             queued()
-        time.sleep(hold_s)
     for thread in threads:
         thread.join(30)
     return results, errors
@@ -293,22 +287,21 @@ def test_queued_receipts_time_out_at_their_own_patience_under_a_stalled_writer(s
     monkeypatch.setattr(batching, 'MAX_BATCH', 2)
     db._TRANSCRIPT_WRITE_PATIENCE_S = 1.0
     scopes = [_worker(db, epoch, f't{i}') for i in range(BURST)]
-    finished: list[float] = []
+    finished = [threading.Event() for _ in scopes]
 
-    def timed(call):
+    def timed(index, call):
         def run():
             try:
                 return call()
             finally:
-                finished.append(time.monotonic())
+                finished[index].set()
         return run
 
-    started = time.monotonic()
-    results, errors = _burst(db, [timed(_receipt(db, scope, 1, _activity(8))) for scope in scopes], hold_s=3.0)
+    calls = [timed(i, _receipt(db, scope, 1, _activity(8))) for i, scope in enumerate(scopes)]
+    results, errors = _burst(db, calls, queued=lambda: wait_until(
+        lambda: all(event.is_set() for event in finished), timeout=10))
     assert all(isinstance(error, WriterMutexTimeout) for error in errors), (
-        [type(e).__name__ for e in errors], results, [round(t - started, 2) for t in finished])
-    # Every receipt answered while the writer was still stalled (held about 3 s past queueing).
-    assert max(finished) - started < 3.0
+        [type(e).__name__ for e in errors], results)
     with db._read_ctx() as conn:
         assert conn.execute('SELECT COUNT(*) FROM worker_receipts').fetchone()[0] == 0
     assert batching._queue(db).pending == [] and not batching._queue(db).leading
@@ -324,17 +317,41 @@ def test_a_receipt_already_committing_never_reports_a_timeout(store, monkeypatch
     db._TRANSCRIPT_WRITE_PATIENCE_S = 1.0
     scopes = [_worker(db, epoch, f'k{i}') for i in range(3)]
     real_run = batching._run
-    slowed = []
+    running = threading.Event()
+    release = threading.Event()
 
     def slow_run(member, conn):
-        if not slowed:
-            slowed.append(True)
-            time.sleep(2.0)  # the transaction outlasts every member's 1 s patience
+        # The transaction outlasts every member's 1 s patience, then commits normally.
+        if not running.is_set():
+            running.set()
+            release.wait()
         return real_run(member, conn)
 
     monkeypatch.setattr(batching, '_run', slow_run)
-    results, errors = _burst(db, [_receipt(db, scope, 1, _activity(6)) for scope in scopes])
-    assert slowed == [True]
+    calls = [_receipt(db, scope, 1, _activity(6)) for scope in scopes]
+    results, errors = [None] * len(calls), [None] * len(calls)
+
+    def run(index, fn):
+        try:
+            results[index] = fn()
+        except Exception as exc:  # the test asserts on each receipt's own answer
+            errors[index] = exc
+
+    threads = [threading.Thread(target=run, args=(i, fn)) for i, fn in enumerate(calls)]
+    try:
+        with db._lock:
+            for thread in threads:
+                thread.start()
+            queue = batching._queue(db)
+            assert wait_until(lambda: len(queue.pending) == len(calls) and queue.leading, timeout=10)
+        # The lock is released, so the leader can start the transaction and signal it is running.
+        assert running.wait(timeout=10)
+        time.sleep(1.2)  # health: allow HX013 -- the delay is the behaviour under test: the transaction outlasts the receipt's patience
+    finally:
+        release.set()
+    for thread in threads:
+        thread.join(30)
+    assert running.is_set()
     assert errors == [None] * 3 and results == [{'value': None}] * 3
     for scope in scopes:
         assert db.get_session(scope['session_id'])['last_activity_at'] == 6
