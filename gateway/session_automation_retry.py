@@ -1,4 +1,4 @@
-"""Retry proven pre-execution refusals in the existing durable automation FIFO.
+"""Retry proven pre-execution failures in the existing durable automation FIFO.
 
 A producer ACK commits input, not inference. Only the actual executor can prove a runtime
 refusal: admission must not resolve a model for notes or a separately configured worker.
@@ -33,7 +33,9 @@ async def defer_claimed_refusal(authority, ref, row, result):
     if not is_automation(row):
         return
     from gateway.session_runtime_workers import tracked_write
-    if not (isinstance(result, dict) and result.get('pre_execution_runtime_refusal')):
+    runtime_refusal = isinstance(result, dict) and result.get('pre_execution_runtime_refusal')
+    unseen = _unseen_delegation_result(row, result)
+    if not (runtime_refusal or unseen):
         # A claim does not prove execution. Keep the attempt count until the executor
         # succeeds, so repeated refusals grow the same admission's backoff.
         try:
@@ -47,7 +49,7 @@ async def defer_claimed_refusal(authority, ref, row, result):
                 'Retry clock of admission %s not cleared; the next settle sweeps it',
                 row['admission_id'], exc_info=True)
         return
-    if result.get('api_calls') or result.get('tools') or result.get('messages'):
+    if runtime_refusal and (result.get('api_calls') or result.get('tools') or result.get('messages')):
         raise AssertionError('only a proven pre-execution refusal may requeue an admission')
     if not await _commit_refusal(authority, ref, row):
         # A Stop this claim accepted ends the work: it settles interrupted, never retried later
@@ -55,7 +57,34 @@ async def defer_claimed_refusal(authority, ref, row, result):
         result.pop('failed', None)
         result.update(interrupted=True, completed=False)
         return
+    if unseen:
+        logging.getLogger(__name__).info('Requeued unseen delegation completion admission=%s', row['admission_id'])
     raise AutomationRuntimeDeferred()
+
+
+def _unseen_delegation_result(row, result):
+    """Retry the admitted input, not the producer event, which deduplicates to this row."""
+
+    # Only private automation envelopes reach this check. The request identity survives
+    # serialization even when the producer's optional routing metadata does not.
+    try:
+        identity = json.loads(row['request_id'])
+    except (KeyError, TypeError, ValueError):
+        return False
+    return (isinstance(identity, list) and len(identity) == 3
+            and identity[0] == 'async_delegation' and bool(identity[1]) and identity[2] == ''
+            and unseen_completion(result))
+
+
+def unseen_completion(result: object) -> bool:
+    """Prove no model call happened. Never replay a turn that may have run tools."""
+    if not isinstance(result, dict) or result.get('api_calls') != 0 or result.get('tools'):
+        return False
+    if result.get('interrupted'):
+        # User-turn preemption can produce a runtime placeholder, not a model answer.
+        # An explicit Stop, reset, or other interrupt is not a replay signal.
+        return result.get('interrupt_source') == 'gateway_user_turn_preemption'
+    return not str(result.get('final_response') or '').strip()
 
 
 async def _commit_refusal(authority, ref, row):

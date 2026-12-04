@@ -30,24 +30,6 @@ logger = logging.getLogger("gateway.run")
 _MAX_DELEGATE_PROVENANCE_HOPS = 16
 
 
-def unseen_completion_ids(agent_result: dict, *, internal: bool, completion_ids: Sequence[str]) -> list[str]:
-    """Completions whose receiving turn never showed them to the model.
-
-    Admission acks delivery before the model runs. A user message that preempts
-    that turn, or a turn that ends with no API call and no reply, must not
-    consume the result. A turn the model actually answered, including NO_REPLY,
-    is seen and stays acked.
-    """
-    ids = [str(item) for item in completion_ids if str(item or "").strip()]
-    if not internal or not ids or not isinstance(agent_result, dict):
-        return []
-    if agent_result.get("interrupt_source") == "gateway_user_turn_preemption":
-        return ids
-    if not agent_result.get("api_calls") and not str(agent_result.get("final_response") or "").strip():
-        return ids
-    return []
-
-
 def owns_notice_work(deliver):
     """Keep the existing consumer task visible while a detached notice awaits admission.
 

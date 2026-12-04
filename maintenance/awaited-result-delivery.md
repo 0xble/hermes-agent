@@ -1,12 +1,12 @@
 # Awaited result delivery
 
-Load when a background result Brian is waiting on never reaches his topic.
+Load when an awaited background result never reaches its topic.
 
 ## Required behavior
 
-A wake-only Kanban completion does not show Brian the raw status line. The wake text tells the owning session to post 1 short line with the proof link when it promised the result, or the card is work he is waiting on in that topic. Otherwise the session replies NO_REPLY. The text must not say the board delivered the result, or that he never wants the result reported.
+A wake-only Kanban completion does not show the subscriber the raw status line. The wake tells the owning session to post a short result with the proof link when it promised the result or the user is waiting for it. Otherwise the session replies NO_REPLY. The card template should not claim that the board always posts the result.
 
-An async completion is not delivered merely because its injection was admitted. If that internal turn is preempted by a user message, or ends with no API call and no reply, the completion is offered again. A turn the model answered, including NO_REPLY, stays acked.
+Producer acknowledgment proves a durable delegation result was queued, not that the model saw it. The queue retries the same admission if it made no API calls and was either preempted by a user turn or returned no reply. Do not reopen the producer event: its identity deduplicates to the original admission. A turn that called the model, including a turn that returned NO_REPLY, is not automatically replayed. Explicit Stop still wins.
 
 ## Source and adoption
 
@@ -16,6 +16,6 @@ Upstream search on 2026-12-04 found no `quiet_guidance` text in NousResearch/her
 
 ## Verification and rollback
 
-Contract tests: `tests/gateway/test_kanban_wake_scope.py`, `tests/gateway/test_unseen_completion.py`.
+Contract tests: `tests/gateway/test_kanban_wake_scope.py`, `tests/gateway/test_unseen_completion.py`, and `tests/gateway/test_automation_runtime_retry.py`. The gateway logs `Requeued unseen delegation completion` with the admission ID. Check that admission's terminal outcome and the destination's delivery receipt separately.
 
 Rollback is a source revert. Do not rewrite live delivery rows.

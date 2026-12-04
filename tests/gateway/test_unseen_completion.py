@@ -1,34 +1,73 @@
-"""A completion the model never saw must be offered again."""
+"""Replay an unseen completion from the durable inbox, not the producer."""
+from types import SimpleNamespace
 
-from gateway.run_notifications_ownership import unseen_completion_ids
+import pytest
 
-
-def test_preempted_internal_completion_is_unseen():
-    ids = unseen_completion_ids(
-        {"interrupted": True, "interrupt_source": "gateway_user_turn_preemption", "api_calls": 2,
-         "final_response": "partial"},
-        internal=True, completion_ids=["deleg_904a3834"],
-    )
-    assert ids == ["deleg_904a3834"]
+from gateway.session_automation_retry import unseen_completion
+from gateway.session_contract import SessionRef
+from hermes_state_runtime import list_session_admissions
+from tests.gateway.test_automation_notification_category import _native_owner
 
 
-def test_empty_turn_with_no_api_call_is_unseen():
-    ids = unseen_completion_ids(
-        {"api_calls": 0, "final_response": ""},
-        internal=True, completion_ids=["deleg_904a3834", ""],
-    )
-    assert ids == ["deleg_904a3834"]
+_PREEMPTED = {'interrupted': True, 'interrupt_source': 'gateway_user_turn_preemption',
+              'api_calls': 0, 'final_response': 'Runtime placeholder, not a model answer.'}
 
 
-def test_a_model_reply_including_silence_is_seen():
-    assert unseen_completion_ids(
-        {"api_calls": 1, "final_response": "NO_REPLY"},
-        internal=True, completion_ids=["deleg_904a3834"],
-    ) == []
+@pytest.mark.parametrize('result, expected', [
+    (_PREEMPTED, True),
+    ({'api_calls': 0, 'final_response': ''}, True),
+    ({**_PREEMPTED, 'api_calls': 1}, False),
+    ({'api_calls': 1, 'final_response': 'NO_REPLY'}, False),
+    ({'api_calls': 0, 'interrupted': True, 'final_response': ''}, False),
+    ({'final_response': ''}, False),
+])
+def test_only_proven_unseen_results_retry(result, expected):
+    assert unseen_completion(result) is expected
 
 
-def test_a_user_turn_is_not_a_completion():
-    assert unseen_completion_ids(
-        {"api_calls": 0, "final_response": ""},
-        internal=False, completion_ids=["deleg_904a3834"],
-    ) == []
+@pytest.mark.asyncio
+async def test_preempted_delegation_replays_the_same_native_admission(tmp_path, monkeypatch):
+    from gateway import session_automation_retry as retry
+    from gateway.session_results import execution_result
+    runner, authority, _adapter, _source, metadata = await _native_owner(tmp_path, monkeypatch, 'seed')
+    ref = SessionRef(authority.profile_id, metadata['gateway_session_id'])
+    clock = SimpleNamespace(now=1000.0)
+    monkeypatch.setattr(retry, 'time', SimpleNamespace(time=lambda: clock.now))
+    seen = []
+
+    async def execute(event):
+        if not event.internal:
+            return
+        # Producer metadata is not serialized on a Telegram/Discord admission.
+        assert 'gateway_completion_ids' not in event.metadata
+        if clock.now == 1000.0:
+            execution_result.get()['result'] = dict(_PREEMPTED)
+            return
+        seen.append(event.text)
+        execution_result.get()['result'] = {'api_calls': 1, 'final_response': 'NO_REPLY'}
+
+    monkeypatch.setattr(runner, '_handle_message', execute)
+    try:
+        await authority._drain(ref)
+        event = dict(type='async_delegation', delegation_id='fixture-delegation',
+                     session_key=metadata['gateway_session_key'], parent_session_id=ref.session_id,
+                     completion_ids=['fixture-delegation'])
+        assert await runner._inject_watch_notification('Finished research', event) is True
+        first, _ = await authority._claim_next(ref, authority.sessions[ref.session_id])
+        assert await authority._execute_claimed(ref, authority.sessions[ref.session_id], first) == (None, 'deferred')
+        queued, = list_session_admissions(authority.db, session_id=ref.session_id)
+        assert queued['admission_id'] == first['admission_id']
+        assert queued['status'] == 'queued'
+        assert retry.retry_state(authority.db, first['admission_id']) == {'attempt': 1, 'due_at': 1010.0}
+        assert seen == []
+
+        clock.now = 1010.0
+        await authority._drain(ref)
+        assert len(seen) == 1 and 'Finished research' in seen[0]
+        assert list_session_admissions(authority.db, session_id=ref.session_id) == []
+        assert retry.retry_state(authority.db, first['admission_id']) == {}
+        assert await runner._inject_watch_notification('Finished research', event) is True
+        await authority._drain(ref)
+        assert len(seen) == 1
+    finally:
+        authority.db.close()
