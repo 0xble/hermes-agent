@@ -379,20 +379,32 @@ def test_retry_keeps_going_when_the_row_outlives_the_cached_deadline(monkeypatch
     assert reads["n"] == 2
 
 
-def test_lease_wait_is_logged_with_holder_and_outcome(caplog):
-    class _HeldDb(_Db):
-        def session_turn_lease_row(self, session_id):
-            return ("pid=42:turn=s1:t:prev:platform=telegram", time.time() + 60)
+def test_lease_wait_is_logged_with_holder_and_outcome(tmp_path, monkeypatch, caplog):
+    from hermes_state import SessionDB
 
-        def acquire_session_turn_lease(self, session_id, holder, **kwargs):
-            kwargs["on_wait"](0.5)
-            return True
+    owner = "pid=na:turn=s1:t:prev:platform=telegram"
+    db = SessionDB(tmp_path / "state.db")
+    try:
+        assert db.try_acquire_session_turn_lease("s1", owner)
 
-    agent = _agent(_HeldDb(exists=False))  # no row to reload: this test is about the wait log
-    with caplog.at_level("INFO", logger="run_agent"):
-        admission = _admit(agent)
-    assert admission.lease is not None
-    text = "\n".join(r.getMessage() for r in caplog.records)
-    assert "lease wait started" in text and "pid=42:turn=s1:t:prev:platform=telegram" in text
-    assert "outcome=acquired" in text
-    assert any("previous turn" in str(s) for s in agent.statuses)
+        def no_reader(**kwargs):
+            raise AssertionError("lease waiting must not depend on a diagnostic database read")
+
+        monkeypatch.setattr(db, "_read_ctx", no_reader)
+        monkeypatch.setattr("agent.turn_facade_lease.LEASE_WAIT_SECONDS", 5.0)
+        agent = _agent(db)
+
+        def stop_on_notice(notice):
+            agent.statuses.append(notice)
+            agent._interrupt_requested = True
+
+        agent.clear_interrupt = lambda: None
+        agent._emit_status = stop_on_notice
+        with caplog.at_level("INFO", logger="run_agent"):
+            admission = _admit(agent)
+        assert admission.early_result is not None
+        assert any("previous turn" in str(s) for s in agent.statuses)
+        assert f"holder={owner}" in caplog.text
+        assert "outcome=aborted" in caplog.text
+    finally:
+        db.close()

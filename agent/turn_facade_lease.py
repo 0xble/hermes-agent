@@ -79,25 +79,19 @@ class _LeaseWaitLog:
     platform from its holder string) and end (waited seconds, outcome). The user only ever saw a
     status line, so waits could not be attributed or counted from the logs."""
 
-    def __init__(self, db, session_id: str, waiter: str) -> None:
-        self.db, self.session_id, self.waiter = db, session_id, waiter
+    def __init__(self, session_id: str, waiter: str) -> None:
+        self.session_id, self.waiter = session_id, waiter
         self.started_at: Optional[float] = None
         self.holder: Optional[str] = None
+
+    def record_holder(self, holder: str) -> None:
+        if self.started_at is None:
+            self.holder = holder
 
     def started(self) -> None:
         if self.started_at is not None:
             return
         self.started_at = time.monotonic()
-        read_row = getattr(self.db, "session_turn_lease_row", None)
-        row: object = None
-        try:
-            if callable(read_row):
-                row = read_row(self.session_id)
-        except (sqlite3.Error, OSError, TimeoutError):
-            # A busy read must not delay the wait itself: the log names the holder "unknown".
-            logger.debug("session turn lease holder read failed: %s", self.session_id, exc_info=True)
-        if isinstance(row, tuple) and len(row) == 2:
-            self.holder = str(row[0])
         logger.info("session turn lease wait started: session=%s waiter=%s holder=%s",
                     self.session_id, self.waiter, self.holder or "unknown")
 
@@ -424,7 +418,7 @@ def admit_durable_turn_lease(
         f":platform={task_context['platform'] or 'unknown'}"
     )
     reload_needed = announced = False
-    wait_log = _LeaseWaitLog(db, session_id, holder)
+    wait_log = _LeaseWaitLog(session_id, holder)
 
     def _on_contended() -> None:
         # A busy state.db, not a known holder: say nothing, but still reload after admission,
@@ -447,7 +441,7 @@ def admit_durable_turn_lease(
     try:
         if not db.acquire_session_turn_lease(
             session_id, holder, ttl_seconds=LEASE_TTL_SECONDS, wait_seconds=LEASE_WAIT_SECONDS,
-            on_wait=_on_wait, on_contended=_on_contended,
+            on_wait=_on_wait, on_contended=_on_contended, on_held=wait_log.record_holder,
             should_abort=lambda: getattr(agent, "_interrupt_requested", False),
         ):
             wait_log.finished("aborted" if getattr(agent, "_interrupt_requested", False) else "timed_out")
