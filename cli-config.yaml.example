@@ -1436,10 +1436,14 @@ agent:
   # Fast defaults to 30 minutes, Ultrafast to 5 minutes; 0 disables that tier's expiry.
   # CLI/TUI sessions do not expire.
   # Expiry changes the session to normal, even if the configured default is fast.
+  # fast_max_seconds caps the window the fast_mode tool may request (0 = no cap).
+  # All 3 timer keys can also be set per route under providers.<name> and
+  # providers.<name>.models.<model>; the most specific one wins.
   service_tier: ""
   fast_auto_seconds: 60
   fast_expiry_seconds: 1800
   ultrafast_expiry_seconds: 300
+  fast_max_seconds: 7200
 
   # OpenAI Daybreak (Trusted Access for Cyber) on the ChatGPT/Codex
   # subscription. Sent only on models your account's Codex catalog lists for
