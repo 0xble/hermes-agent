@@ -5,9 +5,10 @@ Contract tests: `tests/gateway/test_kanban_notifier_burst_wake.py`.
 
 ## Required behavior
 
-- Kanban wakes bound for the same chat or topic in one notifier tick run 1 agent turn that names
-  every card, with each card's status, review detail and handoff, instead of 1 turn per card.
-- While 2 or more cards have unseen wake events for one topic and the newest is under
+- Kanban wakes bound for the same session in one notifier tick run 1 agent turn that names
+  every card instead of 1 turn per card. If details exceed the transport's text budget, keep the
+  card list and status lines. A self-post splits only when the compact list itself won't fit.
+- While 2 or more cards across boards have unseen wake events for one topic and the newest is under
   `WAKE_QUIET_SECONDS` (8 s) old, the notifier leaves their claims for a later tick, never past
   `WAKE_MAX_HOLD_SECONDS` (30 s) after the oldest. A lone card wakes on the next tick as before.
 - Each card keeps its own passive ping, ping checkpoint and cursor. A shared wake that fails
