@@ -1,0 +1,205 @@
+"""Session Fast windows: per-route timer limits and the agent-requested switch.
+
+``/fast`` and the ``fast_mode`` tool share one lifecycle: the session override and its deadline
+(``run_config_loaders._set_session_service_tier_override``), the live-agent overlay
+(``slash_commands_model._apply_live_service_tier``), lazy expiry, status countdown and the one
+expiry notice. This module adds only what they lack: limits that differ per route, and the
+tool's request handling.
+
+Timer limits resolve most specific first::
+
+    providers:
+      claude-proxy:
+        fast_expiry_seconds: 600        # default /fast timer on this route
+        fast_max_seconds: 3600          # longest window the tool may request
+        models:
+          claude-opus-5-5:
+            fast_max_seconds: 1800      # one model narrower still
+
+then ``agent.<key>``, then the built-in default. ``0`` disables the deadline or the cap.
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+import time
+from typing import Any, Mapping
+
+logger = logging.getLogger(__name__)
+
+EXPIRY_KEYS = {"priority": "fast_expiry_seconds", "ultrafast": "ultrafast_expiry_seconds"}
+TOOL_TIERS = ("fastest", "fast", "ultrafast", "normal")
+
+
+def _seconds(raw: Any, where: str) -> float:
+    """A non-negative finite number of seconds; anything else warns and reads as ``0``."""
+    try:
+        if isinstance(raw, bool):
+            raise ValueError(raw)
+        value = float(raw)
+        if value < 0 or not math.isfinite(value):
+            raise ValueError(raw)
+    except (TypeError, ValueError, OverflowError):
+        logger.warning("%s=%r is not a non-negative finite number; using 0", where, raw)
+        return 0.0
+    return value
+
+
+def _provider_entry(config: Mapping[str, Any], route: Mapping[str, Any]) -> tuple[str, dict] | None:
+    """The ``providers.<name>`` entry behind a session route: by name, else by URL and transport.
+
+    A custom route resolves to ``provider: custom`` plus ``requested_provider: custom:<name>``;
+    a bare ``custom`` route is known only by its URL, and several entries often share one proxy
+    URL (one per transport), so only an unambiguous URL and transport match counts.
+    """
+    from hermes_cli.providers import custom_provider_aliases
+    from hermes_cli.route_identity import normalize_route_base_url
+
+    providers = config.get("providers") if isinstance(config, Mapping) else None
+    if not isinstance(providers, Mapping):
+        return None
+    wanted = {str(route.get(k) or "").strip().lower() for k in ("requested_provider", "provider")} - {"", "custom"}
+    for name, entry in providers.items():
+        if isinstance(entry, dict) and wanted & custom_provider_aliases(str(name), str(name)):
+            return str(name), entry
+    target = normalize_route_base_url(route.get("base_url"))
+    if not target:
+        return None
+    transport = _transport(route.get("api_mode"))
+    matches = [
+        (str(name), entry) for name, entry in providers.items()
+        if isinstance(entry, dict)
+        and normalize_route_base_url(entry.get("base_url") or entry.get("url") or entry.get("api")) == target
+        and _transport(entry.get("api_mode") or entry.get("transport")) in {"", transport}
+    ]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _transport(api_mode: Any) -> str:
+    """Canonical transport name; an entry without one matches any route on its URL."""
+    from hermes_cli.config_providers import _canonical_api_mode
+
+    return _canonical_api_mode(str(api_mode or ""))
+
+
+def fast_limit_seconds(config: Mapping[str, Any], key: str, route: Mapping[str, Any] | None = None) -> float:
+    """``key`` for this route: model entry, then provider entry, then ``agent``, then the default."""
+    from hermes_cli.config_defaults import DEFAULT_CONFIG
+
+    found = _provider_entry(config, route) if route else None
+    if found is not None:
+        name, entry = found
+        model = str((route or {}).get("model") or "")
+        models = entry.get("models")
+        model_entry = models.get(model) if isinstance(models, Mapping) and model else None
+        if isinstance(model_entry, Mapping) and key in model_entry:
+            return _seconds(model_entry[key], f"providers.{name}.models.{model}.{key}")
+        if key in entry:
+            return _seconds(entry[key], f"providers.{name}.{key}")
+    agent = config.get("agent") if isinstance(config, Mapping) else None
+    if isinstance(agent, Mapping) and key in agent:
+        return _seconds(agent[key], f"agent.{key}")
+    return float(DEFAULT_CONFIG["agent"][key])
+
+
+def route_of(model: Any, runtime: Mapping[str, Any] | None) -> dict[str, Any]:
+    """The fields that identify a session route for limit lookup."""
+    runtime = runtime or {}
+    return {"model": model, **{k: runtime.get(k) for k in ("provider", "requested_provider", "base_url", "api_mode")}}
+
+
+_ROUTE_FIELDS = ("provider", "requested_provider", "base_url", "api_mode", "api_key")
+
+
+def _serving_route(runner: Any, session_key: str, source: Any) -> tuple[Any, dict[str, Any]]:
+    """The route this session's requests use now: the running agent's own (after any in-turn
+    fallback), else the route its next turn would resolve."""
+    agent = runner._live_agent_for_session_control(session_key)
+    if agent is not None:
+        return agent.model, {k: getattr(agent, k, None) for k in _ROUTE_FIELDS}
+    return runner._resolve_session_agent_runtime(source=source, session_key=session_key, record_notice=False)
+
+
+def _clock(seconds: float) -> str:
+    """12-hour wall clock, built by hand because ``%-I`` is not portable (Windows CRT)."""
+    at = time.localtime(time.time() + seconds)
+    return f"{at.tm_hour % 12 or 12}:{at.tm_min:02d} {'AM' if at.tm_hour < 12 else 'PM'}"
+
+
+def _positive_minutes(raw: Any) -> float | None:
+    try:
+        value = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return value if math.isfinite(value) and value > 0 else None
+
+
+def _minutes(seconds: float) -> int:
+    return max(1, round(seconds / 60))
+
+
+def request_fast_mode(runner: Any, session_key: str, source: Any, tier: str, minutes: Any) -> dict[str, Any]:
+    """Switch this session's tier for a bounded window, the way ``/fast`` does for its timer.
+
+    Returns a result dict; ``error`` is set when nothing changed. Ultrafast never falls back to
+    Fast silently, and a route that never receives fast params reports that instead of claiming
+    the switch applied.
+    """
+    from agent.codex_service_tiers import ultrafast_offered
+    from gateway.run import _load_gateway_config
+    from hermes_cli.models import fast_mode_route_ignored, resolve_fast_mode_overrides
+
+    tier = str(tier or "fastest").strip().lower()
+    if tier not in TOOL_TIERS:
+        return {"error": f"tier must be one of {', '.join(TOOL_TIERS)}."}
+    minutes_value = _positive_minutes(minutes)
+    if tier != "normal" and minutes_value is None:
+        return {"error": "minutes is required: a positive number of minutes for the fast window."}
+    requested_seconds = (minutes_value or 0.0) * 60
+
+    try:
+        model, runtime = _serving_route(runner, session_key, source)
+    except Exception:  # health: allow BLE001 -- route resolution can fail many ways (credentials, OAuth refresh, config); the tool must report, not switch
+        logger.warning("fast_mode could not resolve the session route", exc_info=True)
+        return {"error": "Couldn't resolve this session's model route, so nothing was switched."}
+    route = route_of(model, runtime)
+    provider, base_url = runtime.get("provider"), runtime.get("base_url")
+    if fast_mode_route_ignored(model, provider, base_url):
+        return {"error": f"No effect: this route sends {model} without fast-mode parameters, so Fast "
+                         "changes nothing here. Nothing was switched."}
+    if tier == "normal":
+        runner._set_session_service_tier_override(session_key, None)
+        runner._apply_live_service_tier(session_key, None)
+        return {"success": True, "tier": "normal", "message": "Fast mode is off for this session."}
+    fast = resolve_fast_mode_overrides(model, provider=provider, base_url=base_url) is not None
+    ultrafast = ultrafast_offered(model, provider=provider, base_url=base_url, access_token=runtime.get("api_key"))
+    if tier == "ultrafast" and not ultrafast:
+        offer = " Fast is; call again with tier=fast to use it." if fast else ""
+        return {"error": f"Ultrafast isn't available for {model} on this route.{offer} Nothing was switched.",
+                "fast_available": fast}
+    if tier == "fast" and not fast or tier == "fastest" and not (fast or ultrafast):
+        return {"error": f"{model} has no Fast mode on this route. Nothing was switched."}
+    service_tier = "ultrafast" if tier == "ultrafast" or (tier == "fastest" and ultrafast) else "priority"
+
+    config = _load_gateway_config()
+    seconds = requested_seconds
+    max_seconds = fast_limit_seconds(config, "fast_max_seconds", route)
+    capped = bool(max_seconds) and seconds > max_seconds
+    if capped:
+        seconds = max_seconds
+    runner._set_session_service_tier_override(session_key, service_tier, expiry_seconds=seconds)
+    runner._apply_live_service_tier(session_key, service_tier)
+
+    label = "Ultrafast" if service_tier == "ultrafast" else "Fast"
+    message = f"{label} is on for this session until {_clock(seconds)} ({_minutes(seconds)} min), then normal."
+    if capped:
+        message += (f" Requested {_minutes(requested_seconds)} min, capped at this route's "
+                    f"{_minutes(max_seconds)} min max.")
+    result: dict[str, Any] = {
+        "success": True, "tier": service_tier.replace("priority", "fast"), "model": model,
+        "minutes": round(seconds / 60, 2), "until": _clock(seconds), "capped": capped, "message": message,
+    }
+    if capped:
+        result["max_minutes"] = round(max_seconds / 60, 2)
+    return result
