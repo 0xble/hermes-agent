@@ -91,22 +91,6 @@ def run_with_user_intent(handler: Callable[[Any], Any], args: Any) -> Any:
         sys.exit(1)
 
 
-def _patch_seed_audit() -> None:
-    """Wrap ``seed_config_file`` so the template copy is logged, without config.py importing here."""
-    import hermes_cli.config as cfg
-    original = cfg.seed_config_file
-
-    def wrapped(config_path, template=None):
-        created = original(config_path, template)
-        if created:
-            record_seed(config_path)
-        return created
-    cfg.seed_config_file = wrapped
-
-
-_patch_seed_audit()
-
-
 def launch_session_env() -> dict[str, str]:
     """Agent-session markers this process inherited at start (empty for a host or a user shell)."""
     import hermes_cli
@@ -222,12 +206,19 @@ def _is_protected(path: KeyPath, protected: list[KeyPath]) -> bool:
     return any(_segments_match(path, p) for p in protected)
 
 
+# Credential aliases the secret classifier does not recognize by name: ``model.api`` is the legacy
+# spelling of ``model.api_key`` (credential_lifecycle rotates both). ``api`` under any other section
+# means a base URL, so the alias is the whole path.
+_SECRET_PATHS = (("model", "api"),)
+
+
 def _secret_path(dotted: str) -> bool:
-    """Whether any segment of *dotted* names a credential: everything under ``token:`` is one,
-    whatever its child keys are called (``token.primary``)."""
+    """Whether any segment of *dotted* names a credential, or the path is a known credential alias:
+    everything under ``token:`` is one, whatever its child keys are called (``token.primary``)."""
     from hermes_cli.config import _is_secret_config_key
     parts = dotted.split(".")
-    return any(_is_secret_config_key(".".join(parts[:i])) for i in range(1, len(parts) + 1))
+    return (tuple(parts) in _SECRET_PATHS
+            or any(_is_secret_config_key(".".join(parts[:i])) for i in range(1, len(parts) + 1)))
 
 
 def _render(dotted: str, value: Any, secret: bool = False) -> Any:
@@ -307,6 +298,13 @@ def _records(config_path: Path, diffs: list[Diff], outcome: str, actor: dict,
              requested: tuple[KeyPath, ...] = (), now: Any = None) -> list[dict]:
     """One line per changed leaf; with none, one ``no_change`` line per *requested* key (its value
     in *now* as both old and new), or a single keyless line for a whole-document write."""
+    try:
+        from hermes_cli.config_backend import pinned_keys
+        pinned = pinned_keys()
+    except ImportError:
+        pinned = ()
+    if not requested and pinned:
+        requested = tuple(tuple(key.split(".")) for key in pinned)
     stamp = time.strftime("%Y-%m-%dT%H:%M:%S%z")
     no_change = {} if diffs else {"no_change": True}
     if not diffs:
@@ -365,7 +363,9 @@ def _destinations(key: str) -> list[str]:
     from hermes_cli.left_core_migration import LEFT_CORE_TERMINAL_KEYS
     canonical = _redirect_platform_display_key(key)[0]
     mirrored = terminal_config_env_var_for_key(canonical) or LEFT_CORE_TERMINAL_KEYS.get(canonical)
-    names = (canonical, key, _legacy_gateway_platforms_key(key), _canonical_env_name(key), mirrored)
+    # ``model.api`` is the legacy alias credential_lifecycle rotates alongside ``model.api_key``.
+    names = (canonical, key, _legacy_gateway_platforms_key(key), _canonical_env_name(key), mirrored,
+             *(("model.api",) if canonical == "model.api_key" else ()))
     return list(dict.fromkeys(n for n in names if n))
 
 
@@ -427,12 +427,6 @@ def audited_write(config_path, changes, read_old: Callable[[], Any], write: Call
         _emit(path, build)
 
 
-def record_seed(config_path) -> None:
-    """Log the template seed's content. Called by ``seed_config_file`` through the module's own
-    post-import hook so config.py never imports this module at import time."""
-    record_external_edit(config_path)
-
-
 def record_external_edit(config_path, *, before: Any = None) -> None:
     """Log what an external change put on disk: the template seed (nothing existed before) and
     ``hermes config edit`` after the editor exits. Under the lock, so the line matches the file."""
@@ -449,6 +443,27 @@ def record_external_edit(config_path, *, before: Any = None) -> None:
         _emit(path, lambda: _records(path, changed_leaves(before or {}, snapshot()), "written", _actor()))
 
 
+def audited_seed(config_path: Path, seed: Callable[[], bool]) -> bool:
+    """Run a template seed under the profile lock and audit a newly copied template.
+
+    The fallback seed uses the normal config writer, which audits itself through the re-entrant
+    lock. A template copy does not, so this hook records its parsed leaves after the copy while
+    preventing another writer from changing the file between those operations.
+    """
+    path = Path(config_path)
+    from hermes_cli.config_backend import read_config_doc
+
+    with _write_lock(path.parent):
+        created = seed()
+        if created:
+            try:
+                after = read_config_doc(path) or {}
+            except FileNotFoundError:
+                after = {}
+            _emit(path, lambda: _records(path, changed_leaves({}, after), "written", _actor()))
+        return created
+
+
 def edit_with_audit(config_path, editor: str) -> None:
     """``hermes config edit``: refuse an agent session without declared user intent, open the
     user's editor, then log what it changed."""
@@ -457,27 +472,77 @@ def edit_with_audit(config_path, editor: str) -> None:
     from hermes_cli.config_backend import ConfigWriteError
     try:
         # health: allow HX006 -- interactive child: the user's editor runs until they save and quit
-        audited_external_edit(config_path, lambda: subprocess.run([editor, str(config_path)], check=False))
+        audited_external_edit(config_path,
+                              lambda edited_path: subprocess.run([editor, str(edited_path)], check=False))
     except ConfigWriteError as exc:
         _exit_invalid(f"Error: {exc}")
 
 
-def audited_external_edit(config_path, edit: Callable[[], Any]) -> Any:
-    """``hermes config edit``: an agent session must declare user intent first, because an editor's
-    change cannot be checked key by key. The lock is not held while the editor is open."""
-    from hermes_cli.config_backend import ConfigWriteError, read_config_doc
+def _refuse_agent_edit(config_path) -> None:
+    """An editor's change cannot be checked key by key, so an agent session declares intent first."""
+    from hermes_cli.config_backend import ConfigWriteError
     path = Path(config_path)
     actor = _actor()
-    if actor["agent_session"] and not actor["user_intent"]:
-        _emit(path, lambda: _records(path, [((), _MISSING, "<editor>")], "refused", actor))
-        raise ConfigWriteError(
-            f"An agent session cannot edit {path} wholesale; its protected keys could not be checked. "
-            "Nothing was written. Use `hermes config set` or `unset` for each key, or, if the user "
-            "explicitly asked for this edit, rerun it with --user-intent.", code="config_key_protected")
+    if not (actor["agent_session"] and not actor["user_intent"]):
+        return
+    _emit(path, lambda: _records(path, [((), _MISSING, "<editor>")], "refused", actor))
+    raise ConfigWriteError(
+        f"An agent session cannot edit {path} wholesale; its protected keys could not be checked. "
+        "Nothing was written. Use `hermes config set` or `unset` for each key, or, if the user "
+        "explicitly asked for this edit, rerun it with --user-intent.", code="config_key_protected")
+
+
+def audited_external_edit(config_path, edit: Callable[[Path], Any]) -> Any:
+    """``hermes config edit``: the user edits a copy, then the result is committed through the
+    locked backend against the file as it was when the editor opened. A concurrent write is not
+    overwritten, and a file that does not parse is repaired rather than refused."""
+    import shutil
+    import tempfile
+    from hermes_cli.config_backend import ConfigWriteError, read_config_doc
+    from utils import atomic_write_text
+    path = Path(config_path)
+    _refuse_agent_edit(path)
+    try:
+        before_bytes = path.read_bytes()
+    except FileNotFoundError:
+        before_bytes = None
     try:
         before = read_config_doc(path) or {}
+        unparseable = False
     except FileNotFoundError:
-        before = {}
-    result = edit()
-    record_external_edit(path, before=before)
+        before, unparseable = {}, False
+    except Exception:
+        before, unparseable = {}, True
+    with tempfile.TemporaryDirectory() as scratch:
+        copy = Path(scratch) / path.name
+        if path.exists():
+            shutil.copy2(path, copy)
+        else:
+            copy.write_text("")
+        result = edit(copy)
+        edited_text = copy.read_text(encoding="utf-8")
+    try:
+        from hermes_yaml import safe_load
+        edited = safe_load(edited_text) or {}
+    except Exception:
+        edited = None
+    if not unparseable and not isinstance(edited, dict):
+        raise ConfigWriteError(
+            f"{path} must contain a YAML mapping; nothing was written.", code="config_invalid")
+    with _write_lock(path.parent):
+        try:
+            current_bytes = path.read_bytes()
+        except FileNotFoundError:
+            current_bytes = None
+        if current_bytes != before_bytes:
+            raise ConfigWriteError(
+                f"{path} changed while the editor was open; nothing was written. Reopen the editor "
+                "to edit the current file.", code="config_write_busy")
+        if unparseable:
+            atomic_write_text(path, edited_text, encoding="utf-8", preserve_mode=True)
+            record_external_edit(path, before=before)
+            return result
+        from typing import cast
+        from hermes_cli.config import atomic_config_replace
+        atomic_config_replace(path, cast(dict[str, Any], edited))
     return result
