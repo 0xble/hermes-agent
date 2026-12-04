@@ -104,3 +104,58 @@ def test_tool_dispatch_passes_until_pattern(monkeypatch):
     assert handler("proc_x", {"timeout": 5, "until_pattern": "READY"}) == {"status": "matched"}
     assert seen == {"sid": "proc_x", "timeout": 5, "until_pattern": "READY"}
     assert "until_pattern" in module.PROCESS_SCHEMA["parameters"]["properties"]
+
+
+def test_pattern_never_confirms_a_redacted_secret(registry, monkeypatch):
+    from agent import redact
+
+    monkeypatch.setattr(redact, "_REDACT_ENABLED", True)
+    secret = "sk-proj-" + "G" * 40
+    _running(registry, "proc_secret", output=f"key {secret}\n")
+
+    result = registry.wait("proc_secret", timeout=1, until_pattern=secret[:24])
+
+    assert result["status"] == "timeout", result
+
+
+def test_exited_session_on_final_drain_never_matches(registry):
+    class _Draining:
+        @staticmethod
+        def is_alive():
+            return True
+
+    session = _running(registry, "proc_drain", output="READY\n")
+    session.exited, session.exit_code = True, 0
+    session._reader_finish_requested.set()
+    session._reader_thread = _Draining()
+
+    result = registry.wait("proc_drain", timeout=1, until_pattern="READY")
+
+    assert result["status"] != "matched", result
+
+
+def test_output_arriving_shortly_after_wait_starts_matches_within_short_timeout(registry):
+    import threading
+
+    session = _running(registry, "proc_server", output="booting\n")
+    timer = threading.Timer(0.1, session.append_output, args=("READY\n",))
+    timer.start()
+    try:
+        result = registry.wait("proc_server", timeout=1, until_pattern="READY")
+    finally:
+        timer.cancel()
+
+    assert result["status"] == "matched", result
+
+
+def test_output_arriving_in_the_final_interval_still_matches(registry):
+    from tools.process_registry_wait import pattern_watch, timeout_result
+
+    session = _running(registry, "proc_late", output="booting\n")
+    watch = pattern_watch("READY")
+    assert not watch.seen(session)
+    session.append_output("READY\n")
+
+    result = timeout_result(session, "booting\nREADY\n", 1, "", None, watch)
+
+    assert result["status"] == "matched", result

@@ -54,7 +54,7 @@ from tools.process_registry_results import (
 )
 from tools.process_registry_env_log import fallback_exit_code, log_delta_command, parse_log_delta_reply
 from tools.process_registry_wait import max_wait_timeout, monotonic as _monotonic, pattern_error as _wait_pattern_error
-from tools.process_registry_wait import pattern_seen as _wait_pattern_seen, plan_for as _wait_plan
+from tools.process_registry_wait import PATTERN_POLL_SECONDS, pattern_watch as _wait_pattern_watch, plan_for as _wait_plan
 from tools.process_registry_wait import process_deadline_floor, timeout_result as _wait_timeout_result
 from tools.process_registry_wsl import _is_wsl_launcher_command
 
@@ -2059,7 +2059,7 @@ class ProcessRegistry(ProcessReadersMixin, ProcessTerminationMixin, ProcessCheck
         if timeout and timeout > max_timeout:
             effective_timeout = max_timeout
             timeout_note = f"Requested wait of {timeout}s was clamped to configured limit of {max_timeout}s"
-        deadline = _monotonic() + effective_timeout
+        deadline, watch = _monotonic() + effective_timeout, _wait_pattern_watch(until_pattern)
         while _monotonic() < deadline:
             session = self._refresh_detached_session(session)
             if session is None:
@@ -2070,9 +2070,8 @@ class ProcessRegistry(ProcessReadersMixin, ProcessTerminationMixin, ProcessCheck
                 self._completion_consumed.add(session_id)
                 self._completion_consumed.add(session.id)
                 result = self._exit_snapshot(session, "exited")
-            elif _wait_pattern_seen(session, until_pattern):
-                result = {"status": "matched", "command": session.command, "output": _output_tail(session, 1000),
-                          "process_running": True, "matched_pattern": until_pattern}
+            elif watch is not None and watch.seen(session):
+                result = watch.result(session, _output_tail(session, 1000))
             elif _is_interrupted():
                 result = {
                     "status": "interrupted", "command": session.command, "output": _output_tail(session, 1000),
@@ -2094,8 +2093,8 @@ class ProcessRegistry(ProcessReadersMixin, ProcessTerminationMixin, ProcessCheck
             remaining = deadline - _monotonic()
             if remaining <= 0:
                 break
-            session._completion_event.wait(timeout=min(1.0, remaining))
-        return _wait_timeout_result(session, _output_tail(session, 1000), effective_timeout, guidance, timeout_note)
+            session._completion_event.wait(timeout=min(PATTERN_POLL_SECONDS if watch else 1.0, remaining))
+        return _wait_timeout_result(session, _output_tail(session, 1000), effective_timeout, guidance, timeout_note, watch)
 
     @staticmethod
     def _exit_snapshot(session: ProcessSession, status: str) -> dict:

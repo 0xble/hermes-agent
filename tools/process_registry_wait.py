@@ -124,15 +124,48 @@ def pattern_error(until_pattern) -> dict | None:
     return {"status": "error", "error": "until_pattern must be a non-empty string"}
 
 
-def pattern_seen(session, until_pattern: str | None) -> bool:
-    """True when ``until_pattern`` is in the session's ANSI-stripped retained output."""
-    from tools.ansi_strip import strip_ansi
-
-    return bool(until_pattern) and until_pattern in strip_ansi(session.output_buffer)
+# Output appends do not signal the completion event, so a pattern wait re-checks this often.
+PATTERN_POLL_SECONDS = 0.1
 
 
-def timeout_result(session, output: str, effective_timeout: float, guidance: str, timeout_note: str | None) -> dict:
-    """Result for a wait whose window elapsed while the process kept running."""
+class PatternWatch:
+    """Matches ``until_pattern`` against what the caller is allowed to see: the retained output,
+    ANSI-stripped and redacted the way the wait result is, so a match never confirms a masked
+    secret. Only a running session matches: an exit, even one whose reader is still draining,
+    belongs to the exit result."""
+
+    def __init__(self, pattern: str):
+        self.pattern = pattern
+        self._scanned = None
+
+    def seen(self, session) -> bool:
+        with session._lock:  # exit state and output from one snapshot
+            if session.exited:
+                return False
+            buffer = session.output_buffer
+        if buffer is self._scanned:
+            return False
+        self._scanned = buffer
+        from agent.redact import redact_terminal_output
+        from tools.ansi_strip import strip_ansi
+
+        return self.pattern in redact_terminal_output(strip_ansi(buffer), session.command)
+
+    def result(self, session, output: str) -> dict:
+        return {"status": "matched", "command": session.command, "output": output, "process_running": True,
+                "matched_pattern": self.pattern}
+
+
+def pattern_watch(until_pattern: str | None) -> PatternWatch | None:
+    return PatternWatch(until_pattern) if until_pattern else None
+
+
+def timeout_result(session, output: str, effective_timeout: float, guidance: str, timeout_note: str | None,
+                   watch: PatternWatch | None = None) -> dict:
+    """Result for a wait whose window elapsed while the process kept running. Output that arrived
+    during the last poll interval still counts as a match."""
+    if watch is not None and watch.seen(session):
+        return {**watch.result(session, output), **({"timeout_note": timeout_note} if timeout_note else {})}
     # Not a failure: models re-issued identical waits after misreading this as an error.
     result = {"status": "timeout", "command": session.command, "output": output, "process_running": True}
     note = f"Wait window of {effective_timeout}s elapsed — the process is still running. This is not an error."
