@@ -1352,6 +1352,58 @@ class TestMultiplexProfileWebhookAuthentication:
         assert seen[0][0] == "worker"
         assert "Body of worker-only." in seen[0][1]
 
+    @pytest.mark.asyncio
+    async def test_bare_path_script_runs_under_default_profile_scope(
+        self, tmp_path, monkeypatch
+    ):
+        """A bare ``/webhooks/<route>`` script route is bound to the default profile, so under
+        multiplexing its script must run in that profile's secret scope. Before the fix the scope
+        was a no-op and the passthrough read raised ``UnscopedSecretError``, dropping the event."""
+        from agent.secret_scope import set_multiplex_active
+        from hermes_constants import get_hermes_home
+        from tools.env_passthrough import clear_env_passthrough, register_env_passthrough
+
+        home = get_hermes_home()
+        scripts = home / "scripts"
+        scripts.mkdir(parents=True, exist_ok=True)
+        (scripts / "check_secret.py").write_text(
+            "import json, os, sys\n"
+            "json.load(sys.stdin)\n"
+            "print(json.dumps({'has_secret': os.environ.get('ROUTE_SCRIPT_SECRET') == 'launch-value'}))\n"
+        )
+        register_env_passthrough(["ROUTE_SCRIPT_SECRET"])
+        # Under multiplex the process env is the default profile's launch env.
+        monkeypatch.setenv("ROUTE_SCRIPT_SECRET", "launch-value")
+        route_secret = "default-route-secret-abc123"
+        adapter = _make_adapter(
+            routes={"hc": {"secret": route_secret, "script": "check_secret.py", "prompt": "{has_secret}"}},
+            host="127.0.0.1",
+        )
+        self._configure_profiles(adapter, home, monkeypatch)
+        seen = []
+
+        async def _capture(request, route_config, route_name, profile, payload, prompt,
+                           event_type, delivery_id, now):
+            seen.append((profile, payload))
+            return web.Response(status=202)
+
+        adapter._dispatch_agent_run = _capture
+        # No durable-authority fixture: its GatewayRunner binds a launch scope this path lacks live.
+        app = web.Application()
+        app.router.add_post("/webhooks/{route_name}", adapter._handle_webhook)
+        body = b'{"check":"ok"}'
+        set_multiplex_active(True)
+        try:
+            async with TestClient(TestServer(app)) as cli:
+                resp = await cli.post("/webhooks/hc", data=body,
+                                      headers={"Content-Type": "application/json",
+                                               "X-Hub-Signature-256": _github_signature(body, route_secret)})
+                assert resp.status == 202, await resp.text()
+        finally:
+            set_multiplex_active(False)
+            clear_env_passthrough()
+        assert seen == [(None, {"has_secret": True})]
+
 
 def test_route_profile_validation_fails_closed():
     assert WebhookAdapter._route_allows_profile({}, None) is True
