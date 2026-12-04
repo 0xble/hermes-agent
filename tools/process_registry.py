@@ -53,9 +53,8 @@ from tools.process_registry_results import (
     save_cut_pending_result,
 )
 from tools.process_registry_env_log import fallback_exit_code, log_delta_command, parse_log_delta_reply
-from tools.process_registry_wait import max_wait_timeout, monotonic as _monotonic, pattern_error as _wait_pattern_error
-from tools.process_registry_wait import PATTERN_POLL_SECONDS, pattern_watch as _wait_pattern_watch, plan_for as _wait_plan
-from tools.process_registry_wait import process_deadline_floor, timeout_result as _wait_timeout_result
+from tools import process_registry_wait as _wait
+_monotonic = _wait.monotonic  # tests patch this module's clock
 from tools.process_registry_wsl import _is_wsl_launcher_command
 
 logger = logging.getLogger(__name__)
@@ -2043,23 +2042,23 @@ class ProcessRegistry(ProcessReadersMixin, ProcessTerminationMixin, ProcessCheck
         exited|matched|timeout|interrupted|not_found|error and an output snapshot."""
         from tools.interrupt import consume_yield as _consume_yield, is_interrupted as _is_interrupted
 
-        max_timeout = max_wait_timeout()
+        max_timeout = _wait.max_wait_timeout()
         # The schema says minimum=1 but not every caller enforces it; timeout=0 is
         # falsy and would silently fall through to the default wait.
         if timeout is not None and timeout <= 0:
             return {"status": "error", "error": f"timeout must be positive (got {timeout})"}
-        if (pattern_error := _wait_pattern_error(until_pattern)) is not None:
+        if (pattern_error := _wait.pattern_error(until_pattern)) is not None:
             return pattern_error
         session = self.get(session_id)
         if session is None:
             return _not_found(session_id)
         timeout_note = None
-        default_timeout, guidance = _wait_plan(session, max_timeout)
+        default_timeout, guidance = _wait.plan_for(session, max_timeout)
         effective_timeout = default_timeout if timeout is None else timeout
         if timeout and timeout > max_timeout:
             effective_timeout = max_timeout
             timeout_note = f"Requested wait of {timeout}s was clamped to configured limit of {max_timeout}s"
-        deadline, watch = _monotonic() + effective_timeout, _wait_pattern_watch(until_pattern)
+        deadline, watch = _monotonic() + effective_timeout, _wait.pattern_watch(until_pattern)
         while True:  # checks run once more after the final idle tick, so exit and match win at the deadline
             # An SSH refresh starts a synchronous transport request. Skip it once the deadline has
             # passed; exit and match are judged from state already collected.
@@ -2096,8 +2095,8 @@ class ProcessRegistry(ProcessReadersMixin, ProcessTerminationMixin, ProcessCheck
             remaining = deadline - _monotonic()
             if remaining <= 0:
                 break
-            session._completion_event.wait(timeout=min(PATTERN_POLL_SECONDS if watch else 1.0, remaining))
-        return _wait_timeout_result(session, str(session.task_id or ""), effective_timeout, guidance, timeout_note)
+            session._completion_event.wait(timeout=min(_wait.PATTERN_POLL_SECONDS if watch else 1.0, remaining))
+        return _wait.timeout_result(session, str(session.task_id or ""), effective_timeout, guidance, timeout_note)
 
     @staticmethod
     def _exit_snapshot(session: ProcessSession, status: str) -> dict:
@@ -3153,9 +3152,7 @@ def _redact_process_result(result: dict) -> dict:
     if not isinstance(result, dict):
         return result
     from agent.redact import redact_sensitive_text, redact_terminal_output
-    from tools.process_registry_wait import OUTPUT_FINAL
-
-    final = result.pop(OUTPUT_FINAL, False)
+    final = result.pop(_wait.OUTPUT_FINAL, False)
     command = result.get("command") or ""
     # The hook's task_id is the process OWNER's (poll/log/wait results carry only session_id).
     task_id = str(result.get("task_id") or "")
@@ -3216,5 +3213,5 @@ registry.register(
     schema=PROCESS_SCHEMA,
     handler=_handle_process,
     emoji="⚙️",
-    deadline_floor=process_deadline_floor,
+    deadline_floor=_wait.process_deadline_floor,
 )
