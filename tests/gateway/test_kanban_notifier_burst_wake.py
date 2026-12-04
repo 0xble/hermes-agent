@@ -39,10 +39,10 @@ class RecordingAdapter:
         event._gateway_accepted = True
 
 
-def _runner(adapter):
+def _runner(adapter, platform=Platform.TELEGRAM):
     runner = GatewayRunner.__new__(GatewayRunner)
     runner._running = True
-    runner.adapters = {Platform.TELEGRAM: adapter}
+    runner.adapters = {platform: adapter}
     runner._kanban_sub_fail_counts = {}
     runner._kanban_dispatcher_lock_handle = object()
     return runner
@@ -64,14 +64,16 @@ async def _tick(monkeypatch, runner, *, at=None):
     await runner._kanban_notifier_watcher(interval=1)
 
 
-def _cards(n, *, mode="wake", thread=THREAD, chat=CHAT):
-    conn = kbc.connect()
+def _cards(n, *, mode="wake", thread=THREAD, chat=CHAT, board=None,
+           platform="telegram", chat_type="dm", user_id=None, delivery_metadata=None):
+    conn = kbc.connect(board=board)
     try:
         tids = []
         for i in range(n):
             tid = kb.create_task(conn, title=f"card {i}", assignee="worker", session_id="agent:main:telegram:dm:chat-1")
-            kbn.add_notify_sub(conn, task_id=tid, platform="telegram", chat_id=chat, thread_id=thread,
-                               chat_type="dm", delivery_mode=mode)
+            kbn.add_notify_sub(conn, task_id=tid, platform=platform, chat_id=chat, thread_id=thread,
+                               chat_type=chat_type, delivery_mode=mode, user_id=user_id,
+                               delivery_metadata=delivery_metadata)
             kb.complete_task(conn, tid, summary=f"handoff {i}")
             tids.append(tid)
         return tids
@@ -132,6 +134,40 @@ def test_notify_and_wake_cards_keep_their_own_pings_but_share_the_turn(tmp_path,
     asyncio.run(_tick(monkeypatch, _runner(adapter)))
     assert len(adapter.sent) == 3
     assert len(adapter.turns) == 1 and all(tid in adapter.turns[0] for tid in tids)
+
+
+def test_one_topic_settles_and_wakes_together_across_boards(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.delenv("HERMES_KANBAN_DB", raising=False)
+    kb.create_board("first")
+    kb.create_board("second")
+    tids = _cards(2, board="first", user_id="first-owner") + _cards(1, board="second", user_id="second-owner")
+    adapter = RecordingAdapter()
+    runner = _runner(adapter)
+    now = time.time()
+
+    asyncio.run(_tick(monkeypatch, runner, at=now))
+    assert adapter.turns == []
+
+    asyncio.run(_tick(monkeypatch, runner, at=now + QUIET + 1))
+    assert len(adapter.turns) == 1 and all(tid in adapter.turns[0] for tid in tids)
+
+
+def test_matching_slack_thread_ids_do_not_batch_across_workspaces(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "slack.db"))
+    kb.init_db()
+    first = _cards(2, platform="slack", chat_type="group", delivery_metadata={"scope_id": "T1"})
+    second = _cards(1, platform="slack", chat_type="group", delivery_metadata={"scope_id": "T2"})
+    adapter = RecordingAdapter()
+    runner = _runner(adapter, Platform.SLACK)
+    _age_events(QUIET + 1)
+
+    asyncio.run(_tick(monkeypatch, runner))
+    assert len(adapter.turns) == 2
+    first_turn = next(turn for turn in adapter.turns if first[0] in turn)
+    second_turn = next(turn for turn in adapter.turns if second[0] in turn)
+    assert first_turn != second_turn and first[1] in first_turn
+    assert all(tid not in second_turn for tid in first)
 
 
 def test_a_lone_card_wakes_at_once_with_the_single_card_text(tmp_path, monkeypatch):
@@ -201,3 +237,15 @@ def test_a_large_batch_keeps_every_card_inside_the_self_post_limit():
     assert len(turn) <= notifier.WAKE_BATCH_TEXT_LIMIT
     assert all(part.task_id in turn for part in parts)
     assert turn.count("Result cut at") == len(parts)
+
+
+def test_large_card_bodies_are_compacted_before_any_cards_are_split(monkeypatch):
+    monkeypatch.setattr(notifier, "WAKE_BATCH_TEXT_LIMIT", 2500)
+    parts = [notifier._WakePart(f"card-{i}", f"status-{i}\n" + "x" * 1000, "",
+                                False, False, frozenset({"completed"})) for i in range(4)]
+    members = [(None, part) for part in parts]
+
+    [(batch, _, turn)] = notifier._render_wake_batches(members, push=False)
+    assert batch == members
+    assert len(turn) <= notifier.WAKE_BATCH_TEXT_LIMIT
+    assert all(part.task_id in turn and part.body.split("\n")[0] in turn for part in parts)
