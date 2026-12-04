@@ -11,7 +11,7 @@ Fork patch identity: `tool-search-hosted-deadline`.
 `tools/connectors/search_gate.py` skips the real gateway leg in 2 cases:
 
 1. No hosted app is connected. The count comes from the connector list, is kept per profile for 5 min, and is refreshed by any `manage_connections` status read. Any hosted `manage_connections` action, and any app that finishes connecting, forgets it, so the next search reads it again. An unknown count never skips.
-2. The last real search returned `unreachable`. The search is skipped for 5 min and reports the unavailable hint. The first search after the cooldown probes again.
+2. The last real search returned `unreachable` or ran past the deadline. The search is skipped for 5 min and reports the unavailable hint. The first search after the cooldown probes again.
 
 Each search logs `tool_search stages_ms: catalog=.. hosted=.. rank=.. total_ms=.. hosted_failure=.. hosted_skip=..`. `hosted` is the extra wait after the local catalog was built.
 

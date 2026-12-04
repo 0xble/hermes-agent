@@ -123,6 +123,10 @@ def test_a_slow_connected_search_is_cut_at_the_deadline(monkeypatch):
         release.set()
     assert time.monotonic() - started < 1.5
     assert out["connectors"]["status"] == "unavailable"
+    # A stalled gateway opens the breaker, so the next call does not wait out the deadline again.
+    assert search_gate.skip_reason() == search_gate.BREAKER_OPEN
+    _search()
+    assert gw.searches == 1
 
 
 def test_hosted_leg_runs_while_the_local_catalog_builds(monkeypatch):

@@ -501,7 +501,7 @@ def _start_hosted_leg(queries: list[str], *, connector_search: Optional[Any],
 
 
 def _await_hosted_leg(future: concurrent.futures.Future, queries: list[str],
-                      started: float) -> tuple[list[list[CatalogEntry]], Optional[str]]:
+                      started: float, *, record_failure: bool) -> tuple[list[list[CatalogEntry]], Optional[str]]:
     from tools.connectors.gateway.bridge import UNREACHABLE
 
     remaining = max(0.0, HOSTED_LEG_DEADLINE_SECONDS - (time.monotonic() - started))
@@ -510,6 +510,10 @@ def _await_hosted_leg(future: concurrent.futures.Future, queries: list[str],
     except concurrent.futures.TimeoutError:
         logger.warning("tool_search hosted connector leg exceeded %.1fs; returning local results",
                        HOSTED_LEG_DEADLINE_SECONDS)
+        if record_failure:
+            from tools.connectors import search_gate
+
+            search_gate.record_search_outcome(UNREACHABLE)
         return [[] for _ in queries], UNREACHABLE
 
 
@@ -522,6 +526,7 @@ def dispatch_tool_search(args: dict[str, Any], *, current_tool_defs: list[dict[s
     if err:
         _record_search_metric(current_tool_defs, hits=0, outcome="error")
         return err
+    assert queries is not None
     raw_limit = args.get("limit")
     limit = (config.search_default_limit if raw_limit is None
              else _clamped_int(raw_limit, config.search_default_limit, 1, config.max_search_limit))
@@ -545,7 +550,8 @@ def dispatch_tool_search(args: dict[str, Any], *, current_tool_defs: list[dict[s
     catalog = build_catalog(_deferrable_in(current_tool_defs))
     t_catalog = time.monotonic()
     if hosted is not None:
-        remote_entries, hosted_failure = _await_hosted_leg(hosted, queries, t0)
+        remote_entries, hosted_failure = _await_hosted_leg(
+            hosted, queries, t0, record_failure=connector_search is None)
     t_hosted = time.monotonic()
     results: list[dict[str, Any]] = []
     tools_map: dict[str, dict[str, Any]] = {}
