@@ -126,6 +126,13 @@ async def _settle_icon(runner):
     await asyncio.gather(*list(runner.__dict__.get("_explicit_title_icon_tasks", {}).values()))
 
 
+async def _queued_behind_name_write(runner, generation: int) -> None:
+    """Wait until /title number ``generation`` has reserved its generation. Nothing awaits between
+    that reservation and the per-topic name lock, so the request is now queued on the lock."""
+    from tests.waiting import async_wait_until
+    await async_wait_until(lambda: runner._telegram_topic_name_generation(_source()) >= generation, timeout=5)
+
+
 @pytest.mark.anyio
 async def test_explicit_title_renames_first_then_applies_icon_only_edit(tmp_path, monkeypatch):
     """/title renames at once; the icon follows as an icon-only edit."""
@@ -264,13 +271,17 @@ async def test_newer_explicit_title_cancels_the_pending_icon_pick(tmp_path, monk
 
 @pytest.mark.anyio
 async def test_newer_explicit_title_does_not_wait_on_an_in_flight_icon_edit(tmp_path, monkeypatch):
-    """A stalled icon-only edit holding the chat lock must not delay a later /title's rename."""
-    runner, adapter, _ = _runner(tmp_path, extra={"auto_topic_icons": True})
+    """A stalled icon-only edit holding the chat lock must not delay a later /title's rename.
+
+    The edit was already sent, so it is left to finish and record what Telegram now shows."""
+    runner, adapter, db = _runner(tmp_path, extra={"auto_topic_icons": True})
+    db.record_telegram_topic_icon_state(CHAT, THREAD, custom_emoji_id="id-bug", emoji="🔥", owner="manual")
+    type(adapter).get_manual_topic_icon = lambda self, chat, thread: "id-bug"
     monkeypatch.setattr("agent.title_generator.pick_topic_icon", lambda *a, **k: "📈")
     edit_started, release_edit = asyncio.Event(), asyncio.Event()
 
     async def rename(**kwargs):
-        if kwargs.get("name") is None:
+        if kwargs.get("name") is None and not edit_started.is_set():
             edit_started.set()
             await release_edit.wait()
         return True
@@ -285,10 +296,16 @@ async def test_newer_explicit_title_does_not_wait_on_an_in_flight_icon_edit(tmp_
         names = [c.kwargs["name"] for c in adapter.rename_dm_topic.await_args_list]
         assert names[:3] == ["First Name", None, "Second Name"]
         await asyncio.sleep(0)
-        assert first.cancelled()
+        assert not first.done(), "an icon edit already sent must not be cancelled"
+        release_edit.set()
+        await asyncio.wait_for(first, 5)
+        assert not first.cancelled()
     finally:
         release_edit.set()
         await _settle_icon(runner)
+    state = db.get_telegram_topic_icon_state(CHAT, THREAD)
+    assert state is not None
+    assert (state["emoji"], state["owner"]) == ("📈", "auto"), "the sent icon must be recorded as auto-owned"
 
 
 @pytest.mark.anyio
@@ -340,16 +357,75 @@ async def test_overlapping_explicit_titles_apply_the_newest_requests_icon(tmp_pa
     first = asyncio.create_task(runner._rename_telegram_topic_explicit(_source(), "sess-1", "Name A"))
     try:
         await asyncio.wait_for(a_sent.wait(), 5)
-        assert await runner._rename_telegram_topic_explicit(_source(), "sess-1", "Name B") is True
-        b_task = next(iter(runner.__dict__["_explicit_title_icon_tasks"].values()))
+        second = asyncio.create_task(runner._rename_telegram_topic_explicit(_source(), "sess-1", "Name B"))
+        await _queued_behind_name_write(runner, 2)
         release_a.set()
         assert await first is True
-        assert next(iter(runner.__dict__["_explicit_title_icon_tasks"].values()), b_task) is b_task
+        assert await second is True
     finally:
         release_a.set()
         await _settle_icon(runner)
     assert picked == ["Name B"]
     assert adapter.rename_dm_topic.await_args.kwargs["icon_custom_emoji_id"] == "id-chart"
+
+
+@pytest.mark.anyio
+async def test_overlapping_explicit_titles_reach_telegram_in_send_order(tmp_path, monkeypatch):
+    """If A's edit is slow in transport, B must not be applied first and then overwritten by A."""
+    runner, adapter, _ = _runner(tmp_path, extra={})
+    applied = []
+    a_sent, release_a = asyncio.Event(), asyncio.Event()
+
+    async def rename(**kwargs):
+        if kwargs.get("name") == "Name A":
+            a_sent.set()
+            await release_a.wait()
+        applied.append(kwargs.get("name"))
+        return True
+
+    adapter.rename_dm_topic = AsyncMock(side_effect=rename)
+    first = asyncio.create_task(runner._rename_telegram_topic_explicit(_source(), "sess-1", "Name A"))
+    try:
+        await asyncio.wait_for(a_sent.wait(), 5)
+        second = asyncio.create_task(runner._rename_telegram_topic_explicit(_source(), "sess-1", "Name B"))
+        await _queued_behind_name_write(runner, 2)
+        assert applied == [], "B must wait for A's edit to finish rather than race it"
+        release_a.set()
+        assert await first is True and await second is True
+    finally:
+        release_a.set()
+        await _settle_icon(runner)
+    assert applied == ["Name A", "Name B"]
+
+
+@pytest.mark.anyio
+async def test_automatic_rename_in_transport_does_not_overwrite_a_later_explicit_title(tmp_path, monkeypatch):
+    """An automatic edit already past its generation check finishes before /title's name goes out."""
+    runner, adapter, _ = _runner(tmp_path, extra={})
+    applied = []
+    auto_sent, release_auto = asyncio.Event(), asyncio.Event()
+
+    async def rename(**kwargs):
+        if kwargs.get("name") == "Automatic Name":
+            auto_sent.set()
+            await release_auto.wait()
+        if kwargs.get("name") is not None:
+            applied.append(kwargs["name"])
+        return True
+
+    adapter.rename_dm_topic = AsyncMock(side_effect=rename)
+    auto = asyncio.create_task(runner._rename_telegram_topic_for_session_title(_source(), "sess-1", "Automatic Name"))
+    try:
+        await asyncio.wait_for(auto_sent.wait(), 5)
+        explicit = asyncio.create_task(runner._rename_telegram_topic_explicit(_source(), "sess-1", "User Name"))
+        await _queued_behind_name_write(runner, 1)
+        release_auto.set()
+        await auto
+        assert await explicit is True
+    finally:
+        release_auto.set()
+        await _settle_icon(runner)
+    assert applied == ["Automatic Name", "User Name"]
 
 
 def test_pending_icon_picks_are_keyed_per_profile(tmp_path):

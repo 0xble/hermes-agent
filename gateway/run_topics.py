@@ -691,11 +691,13 @@ class GatewayTopicThreadsMixin:
             topic_name = self._sanitize_telegram_topic_title(title)
             # A name-only edit touches no icon history, so it skips the per-chat icon lock: an
             # earlier /title's icon edit holding that lock must not delay this rename or reply.
-            # Reserving a generation first makes any older rename still in flight (an automatic
-            # one picking its icon, or an earlier /title awaiting Telegram) stand down.
+            # Reserving a generation first makes any older rename still picking its icon stand down.
+            # Name writes for one topic go out one at a time, so they reach Telegram in send order.
             generation = self._bump_telegram_topic_name_generation(source)
             self._cancel_explicit_title_icon(source)
-            if await rename(chat_id=str(source.chat_id), thread_id=str(source.thread_id), name=topic_name) is not True:
+            async with self._telegram_topic_name_lock(source):
+                accepted = await rename(chat_id=str(source.chat_id), thread_id=str(source.thread_id), name=topic_name)
+            if accepted is not True:
                 logger.info("Explicit /title rename for topic %s was not accepted by Telegram", thread)
                 return False
             if self._telegram_topic_name_generation(source) == generation:
@@ -718,10 +720,20 @@ class GatewayTopicThreadsMixin:
         generations[key] = generations.get(key, 0) + 1
         return generations[key]
 
+    def _telegram_topic_name_lock(self, source: SessionSource) -> asyncio.Lock:
+        """Per-topic lock ordering name writes; held only for the Bot API call, never an icon pick."""
+        locks = self.__dict__.setdefault("_telegram_topic_name_locks", {})
+        return locks.setdefault(self._explicit_title_icon_key(source), asyncio.Lock())
+
     def _cancel_explicit_title_icon(self, source: SessionSource) -> None:
-        """Cancel a pending icon pick for this topic so a newer /title's icon is the one that lands."""
+        """Cancel a pending icon pick for this topic so a newer /title's icon is the one that lands.
+
+        An icon edit already sent to Telegram is left to finish and record its result: cancelling
+        it could leave Telegram showing that icon while the stored icon state still names the old one.
+        """
         previous = self.__dict__.get("_explicit_title_icon_tasks", {}).get(self._explicit_title_icon_key(source))
-        if previous is not None and not previous.done():
+        committing = self.__dict__.get("_explicit_title_icon_committing", set())
+        if previous is not None and not previous.done() and previous not in committing:
             previous.cancel()
 
     def _schedule_explicit_title_icon(
@@ -757,18 +769,25 @@ class GatewayTopicThreadsMixin:
                 source, adapter, topic_name, model_icon=model_icon, options=options, preserve_manual=False)
             if not icon_id:
                 return
-            if self._telegram_topic_name_generation(source) != generation:
-                return
             # The pick awaits the model; the topic may have been rebound meanwhile.
             if not await self._telegram_topic_bound_to(source, session_id):
                 logger.info("Explicit /title icon skipped for topic %s: rebound during icon pick", source.thread_id)
                 return
-            if await rename(chat_id=str(source.chat_id), thread_id=str(source.thread_id),
-                            name=None, icon_custom_emoji_id=icon_id) is not True:
-                logger.info("Explicit /title icon for topic %s was not accepted by Telegram", source.thread_id)
+            # Checked after the last await so a newer /title cannot slip in before this is marked committing.
+            if self._telegram_topic_name_generation(source) != generation:
                 return
-            with suppress(Exception):
-                await self._persist_telegram_topic_icon_records(source, state_record, history_record, owner)
+            committing = self.__dict__.setdefault("_explicit_title_icon_committing", set())
+            current = asyncio.current_task()
+            committing.add(current)
+            try:
+                if await rename(chat_id=str(source.chat_id), thread_id=str(source.thread_id),
+                                name=None, icon_custom_emoji_id=icon_id) is not True:
+                    logger.info("Explicit /title icon for topic %s was not accepted by Telegram", source.thread_id)
+                    return
+                with suppress(Exception):
+                    await self._persist_telegram_topic_icon_records(source, state_record, history_record, owner)
+            finally:
+                committing.discard(current)
 
     async def _claim_telegram_topic_for_title(
         self, source: SessionSource, session_id: str, session_key: Optional[str],
@@ -1120,39 +1139,45 @@ class GatewayTopicThreadsMixin:
         # immediately before the write so a stale title/icon cannot cross sessions.
         if not await self._telegram_topic_still_bound(source, session_db, session_id, "final rename"):
             return
-        # An explicit /title skips this lock, so it can land while the awaits above run. Writing
-        # this older name afterward would silently undo the user's rename.
-        if self._telegram_topic_name_generation(source) != generation:
-            logger.info("Automatic rename skipped for topic %s: /title renamed it meanwhile", source.thread_id)
-            return
-        async def _persist_icon_records() -> None:
+        # An explicit /title skips the icon lock, so it can land while the awaits above run. Writing
+        # this older name afterward would silently undo the user's rename. Checking under the
+        # name lock also keeps a /title that arrives mid-write from being overtaken by it.
+        async with self._telegram_topic_name_lock(source):
+            if self._telegram_topic_name_generation(source) != generation:
+                logger.info("Automatic rename skipped for topic %s: /title renamed it meanwhile", source.thread_id)
+                return
+            try:
+                if not await self._send_automatic_topic_rename(source, adapter, topic_name, icon_custom_emoji_id):
+                    return
+            except Exception:
+                logger.debug("Failed to rename Telegram topic for auto-generated title", exc_info=True)
+                return
+        with suppress(Exception):
             await self._persist_telegram_topic_icon_records(
                 source, icon_state_to_record, icon_history_to_record, icon_state_owner)
 
-        try:
-            rename_topic = getattr(adapter, "rename_dm_topic", None)
-            if rename_topic is not None:
-                kwargs = {"chat_id": str(source.chat_id), "thread_id": str(source.thread_id), "name": topic_name}
-                if icon_custom_emoji_id:
-                    kwargs["icon_custom_emoji_id"] = icon_custom_emoji_id
-                if await rename_topic(**kwargs) is not True:
-                    return
-                await _persist_icon_records()
-                return
-            bot = getattr(adapter, "_bot", None)
-            edit_forum_topic = getattr(bot, "edit_forum_topic", None) or getattr(bot, "editForumTopic", None)
-            if edit_forum_topic is None:
-                return
-            kwargs = {"name": topic_name}
+    async def _send_automatic_topic_rename(
+        self, source: SessionSource, adapter, topic_name: str, icon_custom_emoji_id: Optional[str],
+    ) -> bool:
+        """Send one name-and-icon edit; True when Telegram accepted it."""
+        rename_topic = getattr(adapter, "rename_dm_topic", None)
+        if rename_topic is not None:
+            kwargs = {"chat_id": str(source.chat_id), "thread_id": str(source.thread_id), "name": topic_name}
             if icon_custom_emoji_id:
                 kwargs["icon_custom_emoji_id"] = icon_custom_emoji_id
-            try:
-                await edit_forum_topic(chat_id=int(source.chat_id), message_thread_id=int(source.thread_id), **kwargs)
-            except (TypeError, ValueError):
-                await edit_forum_topic(chat_id=source.chat_id, message_thread_id=source.thread_id, **kwargs)
-            await _persist_icon_records()
-        except Exception:
-            logger.debug("Failed to rename Telegram topic for auto-generated title", exc_info=True)
+            return await rename_topic(**kwargs) is True
+        bot = getattr(adapter, "_bot", None)
+        edit_forum_topic = getattr(bot, "edit_forum_topic", None) or getattr(bot, "editForumTopic", None)
+        if edit_forum_topic is None:
+            return False
+        kwargs = {"name": topic_name}
+        if icon_custom_emoji_id:
+            kwargs["icon_custom_emoji_id"] = icon_custom_emoji_id
+        try:
+            await edit_forum_topic(chat_id=int(str(source.chat_id)), message_thread_id=int(str(source.thread_id)), **kwargs)
+        except (TypeError, ValueError):
+            await edit_forum_topic(chat_id=source.chat_id, message_thread_id=source.thread_id, **kwargs)
+        return True
 
     # ── /topic command bodies ───────────────────────────────────────────────────────────────
 
