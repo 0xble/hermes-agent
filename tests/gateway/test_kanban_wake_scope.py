@@ -245,3 +245,6 @@ def test_only_a_wake_only_subscription_carries_the_quiet_guidance(mode, quiet):
     n.build_wake_text()
     assert t("gateway.kanban.wake.guidance") in n.synth
     assert (t("gateway.kanban.wake.quiet_guidance") in n.synth) is quiet
+    if quiet:
+        assert "post 1 short line with the proof link" in n.synth
+        assert "never report" not in n.synth
