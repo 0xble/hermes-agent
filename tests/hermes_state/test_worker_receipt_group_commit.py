@@ -175,46 +175,68 @@ def test_member_turned_private_while_queued_is_refused_and_the_rest_commit(store
                             (private['execution_id'],)).fetchone()[0] == 0
 
 
-def test_late_receipt_waits_for_pending_privacy_transition(store):
-    from agent.incognito import _gate, register_session
+def test_late_receipt_waits_for_pending_privacy_transition(store, monkeypatch):
+    from contextlib import contextmanager
+    import agent.incognito as incognito
+
     db, epoch = store
     leader = _worker(db, epoch, 'lead-public')
     late = _worker(db, epoch, 'late-receipt')
-    began, resume = threading.Event(), threading.Event()
+    incognito.register_session(late['session_id'], enabled=False)
     queue = batching._queue(db)
-
-    def trace(sql):
-        if sql == 'BEGIN IMMEDIATE' and not began.is_set():
-            began.set()
-            resume.wait(10)
+    admission_entered = threading.Event()
+    late_outcome: dict[str, Any] = {}
+    late_thread_holder: dict[str, threading.Thread] = {}
+    switched_thread_holder: dict[str, threading.Thread] = {}
+    original_admission = incognito.persistence_admission
 
     def boundary_pending():
-        with _gate._cond:
-            return _gate._pending > 0
+        with incognito._gate._cond:
+            return incognito._gate._pending > 0
 
-    def late_queued():
+    def queued_late():
         with queue.lock:
             return any(member.execution_id == late['execution_id'] for member in queue.pending)
 
-    db._conn.set_trace_callback(trace)
-    try:
-        with ThreadPoolExecutor(max_workers=3) as threads:
-            try:
-                first = threads.submit(_receipt(db, leader, 1, _activity(7)))
-                assert began.wait(10)
-                switched = threads.submit(register_session, late['session_id'])
+    def run_late():
+        try:
+            late_outcome['result'] = _receipt(db, late, 1, _activity(8))()
+        except Exception as exc:  # the assertion below checks this receipt's answer
+            late_outcome['error'] = exc
+
+    @contextmanager
+    def admission_barrier():
+        # The shared gate is acquired first. Then queue a private transition and a
+        # late receipt before yield, which is exactly the ordering that production
+        # must protect. _prepare_admission() already froze the leader's cohort.
+        with original_admission() as admitted:
+            if not admission_entered.is_set():
+                admission_entered.set()
+                switched = threading.Thread(target=incognito.register_session,
+                                             args=(late['session_id'],))
+                switched.start()
+                switched_thread_holder['thread'] = switched
                 assert wait_until(boundary_pending, timeout=5)
-                second = threads.submit(_receipt(db, late, 1, _activity(8)))
-                assert wait_until(late_queued, timeout=5)
-            finally:
-                resume.set()
-            assert first.result(timeout=10) == {'value': None}
-            switched.result(timeout=10)
-            with pytest.raises(rt.RuntimeStoreError, match='privacy_denied'):
-                second.result(timeout=10)
+                late_thread = threading.Thread(target=run_late)
+                late_thread.start()
+                assert wait_until(queued_late, timeout=5)
+                late_thread_holder['thread'] = late_thread
+            yield admitted
+        switched = switched_thread_holder.get('thread')
+        if switched is not None:
+            switched.join(10)
+            assert not switched.is_alive()
+
+    monkeypatch.setattr(incognito, 'persistence_admission', admission_barrier)
+    try:
+        assert _receipt(db, leader, 1, _activity(7))() == {'value': None}
+        late_thread = late_thread_holder['thread']
+        late_thread.join(10)
+        assert not late_thread.is_alive()
+        assert isinstance(late_outcome.get('error'), rt.RuntimeStoreError)
+        assert late_outcome['error'].reason == 'privacy_denied'
     finally:
-        register_session(late['session_id'], enabled=False)
-        db._conn.set_trace_callback(None)
+        incognito.register_session(late['session_id'], enabled=False)
     assert db.get_session(late['session_id'])['last_activity_at'] is None
     with db._read_ctx() as conn:
         assert conn.execute('SELECT COUNT(*) FROM worker_receipts WHERE execution_id=?',
