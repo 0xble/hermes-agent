@@ -75,22 +75,6 @@ fi
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
-# Even targeted runs compile the whole checkout. Acquire host admission before
-# activation or compilation, not through spelling-dependent shell wrappers.
-# The re-exec marker also handles semaphore's disabled / ancestor-reuse paths,
-# which can exec the payload without setting SEMAPHORE_HELD.
-if [ -z "${SEMAPHORE_HELD:-}${__HERMES_TESTS_SEMAPHORE:-}" ]; then
-  # Match the terminal resolver when a service PATH omits ~/.local/bin.
-  SEMAPHORE_BIN="$(command -v semaphore || true)"
-  if [ -z "$SEMAPHORE_BIN" ] && [ -f "$HOME/.local/bin/semaphore" ] && [ -x "$HOME/.local/bin/semaphore" ]; then
-    SEMAPHORE_BIN="$HOME/.local/bin/semaphore"
-  fi
-  if [ -n "$SEMAPHORE_BIN" ]; then
-    exec "$SEMAPHORE_BIN" --label "scripts/run_tests.sh (in $REPO_ROOT)" -- \
-      env __HERMES_TESTS_SEMAPHORE=1 "$BASH" "$SCRIPT_DIR/run_tests.sh" "$@"
-  fi
-fi
-
 # ── Locate python ───────────────────────────────────────────────────────────
 # The suite runs under the checkout's isolated test environment (pm.testenv),
 # and only there: unless the inherited environment is current for this
