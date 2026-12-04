@@ -32,8 +32,10 @@ class Gateway:
 
     def _count(self, call=None):
         self.count_reads += 1
-        return search_gate.note_connector_rows([{"connector": f"app{i}", "connected": True}
-                                                for i in range(self.connected)])
+        return search_gate.note_connector_rows(
+            [{"connector": f"app{i}", "connected": True} for i in range(self.connected)],
+            invalidate=False,
+        )
 
     def _search(self, queries, connector_search=None, call=None):
         self.searches += 1
@@ -58,6 +60,16 @@ def test_connecting_an_app_searches_on_the_next_call(monkeypatch):
     search_gate.forget_connected_count()  # what manage_connections does on any hosted action
     _search()
     assert (gw.count_reads, gw.searches) == (2, 1)
+
+
+def test_connection_invalidation_probes_even_while_breaker_is_open(monkeypatch):
+    gw = Gateway(monkeypatch, connected=1, failure="unreachable")
+    assert _search()["connectors"]["reason"] == "unreachable"
+    assert search_gate.skip_reason() == search_gate.BREAKER_OPEN
+    gw.failure = None
+    search_gate.forget_connected_count()
+    assert "connectors" not in _search()
+    assert gw.searches == 2
 
 
 def test_manage_connections_action_forgets_the_count(monkeypatch):
@@ -89,6 +101,35 @@ def test_unknown_count_never_skips(monkeypatch):
     monkeypatch.setattr(search_gate, "read_connected_count", lambda call=None: None)
     _search()
     assert gw.searches == 1
+
+
+def test_stale_inflight_count_cannot_overwrite_new_status(monkeypatch):
+    started, release = threading.Event(), threading.Event()
+
+    class Client:
+        def __init__(self, **_):
+            pass
+
+        def list_connectors(self, **_):
+            started.set()
+            release.wait(2)
+            return []
+
+    from tools.connectors.gateway import client as gateway_client
+    from tools.connectors.gateway import config as gateway_config
+
+    monkeypatch.setattr(gateway_client, "ConnectorClient", Client)
+    monkeypatch.setattr(gateway_config, "connectors_available", lambda: True)
+    monkeypatch.setattr(gateway_config, "guest_identity_pending", lambda: False)
+    worker = threading.Thread(target=search_gate.read_connected_count)
+    worker.start()
+    assert started.wait(1)
+    search_gate.note_connector_rows([{"connector": "gmail", "connected": True}])
+    release.set()
+    worker.join(1)
+    assert not worker.is_alive()
+    assert search_gate.skip_reason() is None
+    assert not search_gate.needs_count()
 
 
 def test_unreachable_gateway_opens_the_breaker_then_probes_after_cooldown(monkeypatch):
@@ -135,8 +176,8 @@ def test_hosted_leg_runs_while_the_local_catalog_builds(monkeypatch):
     started = threading.Event()
 
     def search(queries, connector_search=None, call=None):
-        started.set()
         order.append("hosted")
+        started.set()
         return [[] for _ in queries], None
 
     real_build = ts.build_catalog

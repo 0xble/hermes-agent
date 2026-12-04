@@ -471,22 +471,34 @@ def _string_list_arg(args: dict[str, Any], key: str, *, dedupe: bool, max_items:
 HOSTED_LEG_DEADLINE_SECONDS = 1.5
 
 
-def _gated_hosted_leg(queries: list[str], *, call: Optional[Any]) -> tuple[list[list[CatalogEntry]], Optional[str]]:
+def _gated_hosted_leg(queries: list[str], *, call: Optional[Any],
+                      search_token: tuple[int, int]) -> tuple[list[list[CatalogEntry]], Optional[str]]:
     """The real gateway leg behind the search gate: no search when no hosted app is connected.
-    Runs on the worker, so a stale count is read there and never holds up local results."""
+    Runs on the worker, so a stale count is refreshed beside the hosted search and never holds up
+    local results. If the count finishes first and says zero, discard the hosted response."""
     from tools.connectors import search_gate
 
     if search_gate.needs_count():
-        search_gate.read_connected_count(call=call)
+        from tools.daemon_pool import DaemonThreadPoolExecutor
+
+        count_pool = DaemonThreadPoolExecutor(max_workers=1, thread_name_prefix="tool-search-count")
+        try:
+            count_pool.submit(search_gate.read_connected_count, call=call)
+        finally:
+            count_pool.shutdown(wait=False)
     if search_gate.skip_reason() == search_gate.NONE_CONNECTED:
         return [[] for _ in queries], None
     entries, failure = connector_entries_by_group(queries, call=call)
-    search_gate.record_search_outcome(failure)
+    # Another concurrent search may have completed the shared count refresh.
+    # Recheck the gate so a late zero cannot leak hosted entries into results.
+    if search_gate.skip_reason() == search_gate.NONE_CONNECTED:
+        entries, failure = [[] for _ in queries], None
+    search_gate.record_search_outcome(failure, search_token)
     return entries, failure
 
 
 def _start_hosted_leg(queries: list[str], *, connector_search: Optional[Any],
-                      call: Optional[Any]) -> Optional[concurrent.futures.Future]:
+                      call: Optional[Any], search_token: Optional[tuple[int, int]] = None) -> Optional[concurrent.futures.Future]:
     from tools.daemon_pool import DaemonThreadPoolExecutor
 
     # Daemon workers keep a wedged hosted call from blocking interpreter exit, and submit()
@@ -494,14 +506,16 @@ def _start_hosted_leg(queries: list[str], *, connector_search: Optional[Any],
     pool = DaemonThreadPoolExecutor(max_workers=1, thread_name_prefix="tool-search-hosted")
     try:
         if connector_search is None:
-            return pool.submit(_gated_hosted_leg, queries, call=call)
+            assert search_token is not None
+            return pool.submit(_gated_hosted_leg, queries, call=call, search_token=search_token)
         return pool.submit(connector_entries_by_group, queries, connector_search=connector_search, call=call)
     finally:
         pool.shutdown(wait=False)
 
 
 def _await_hosted_leg(future: concurrent.futures.Future, queries: list[str],
-                      started: float, *, record_failure: bool) -> tuple[list[list[CatalogEntry]], Optional[str]]:
+                      started: float, *, record_failure: bool,
+                      search_token: Optional[tuple[int, int]] = None) -> tuple[list[list[CatalogEntry]], Optional[str]]:
     from tools.connectors.gateway.bridge import UNREACHABLE
 
     remaining = max(0.0, HOSTED_LEG_DEADLINE_SECONDS - (time.monotonic() - started))
@@ -513,7 +527,8 @@ def _await_hosted_leg(future: concurrent.futures.Future, queries: list[str],
         if record_failure:
             from tools.connectors import search_gate
 
-            search_gate.record_search_outcome(UNREACHABLE)
+            assert search_token is not None
+            search_gate.record_search_timeout(search_token)
         return [[] for _ in queries], UNREACHABLE
 
 
@@ -535,6 +550,7 @@ def dispatch_tool_search(args: dict[str, Any], *, current_tool_defs: list[dict[s
     hosted_failure: Optional[str] = None
     hosted_skip = "-"
     hosted: Optional[concurrent.futures.Future] = None
+    search_token: Optional[tuple[int, int]] = None
     if connections_in_scope(current_tool_defs):
         from tools.connectors import search_gate
 
@@ -545,13 +561,17 @@ def dispatch_tool_search(args: dict[str, Any], *, current_tool_defs: list[dict[s
 
             hosted_failure = UNREACHABLE
         elif hosted_skip == "-":
-            hosted = _start_hosted_leg(queries, connector_search=connector_search, call=call)
+            if connector_search is None:
+                search_token = search_gate.begin_search()
+            hosted = _start_hosted_leg(
+                queries, connector_search=connector_search, call=call, search_token=search_token)
     # The local catalog builds while the hosted leg is in flight.
     catalog = build_catalog(_deferrable_in(current_tool_defs))
     t_catalog = time.monotonic()
     if hosted is not None:
         remote_entries, hosted_failure = _await_hosted_leg(
-            hosted, queries, t0, record_failure=connector_search is None)
+            hosted, queries, t0, record_failure=connector_search is None,
+            search_token=search_token)
     t_hosted = time.monotonic()
     results: list[dict[str, Any]] = []
     tools_map: dict[str, dict[str, Any]] = {}
