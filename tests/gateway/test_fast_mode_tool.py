@@ -312,4 +312,3 @@ def test_plugin_platform_bundles_include_the_tool(monkeypatch):
     from toolsets import _plugin_platform_bundle
     monkeypatch.setattr(platform_registry, "is_registered", lambda name: name == "examplechat")
     assert "fast_mode" in _plugin_platform_bundle("hermes-examplechat")
-
