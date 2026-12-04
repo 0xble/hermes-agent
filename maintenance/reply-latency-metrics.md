@@ -52,6 +52,20 @@ ends that clock. Only JSONL receives `admitted`, `first_visible`, `final_deliver
 parses the log contract, and `src/hermes/factory_kpis.py::reply_evidence` consumes
 the JSONL contract. Unknown JSONL events are ignored by the KPI reader.
 
+`gateway.log` also carries 1 `gateway_turn_timing` JSON line per human turn,
+emitted at final delivery or intentional silence. It names the turn by profile,
+platform, chat, thread and inbound message ID. `marks` holds offsets in seconds from
+receipt for `admitted`, `agent_start`, `executor_entry`, `agent_ready`,
+`lease_admitted`, `prompt_built`, `context_loaded`, `turn_start_persisted`,
+`history_loaded`, the first `api_dispatch` and `api_first_response`,
+`response_ready`, `send_enqueue`, `first_reply` and `final_delivery`. `waits` sums
+state.db writer-mutex and token-flush waits under the mark that preceded them.
+`startup_s` is `agent_start` to `api_dispatch`, and `delivery_s` is
+`response_ready` to `final_delivery`. A mark records only its first occurrence. The
+timing lives on the receipt in memory and reaches executor and tool threads through
+copied context ([`agent/turn_timing.py`](../agent/turn_timing.py)), so instrumented
+paths add no disk write. The `gateway_reply_latency` parsers do not read this line.
+
 Every JSONL row has `schema: 1`, `process_id`, `profile`, a positive process
 `sequence`, `observed_at` and `started_at`. The first use writes an
 `instrumentation_start`. Confirmations and the existing 60-second housekeeping
