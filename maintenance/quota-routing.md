@@ -16,4 +16,6 @@ Retire when the legacy burn job and its static chain pins are gone and upstream 
 
 ## Verification
 
+Contract tests: `tests/agent/test_quota_routing_e2e.py`, `tests/agent/test_quota_admission.py`, `tests/agent/test_proxy_request_class.py`.
+
 Run `scripts/run_tests.sh tests/agent/test_quota_routing_e2e.py tests/agent/test_quota_admission.py tests/agent/test_proxy_request_class.py tests/ci/test_docs_drift.py`. Qualify the exact PR head with the repository gate.
