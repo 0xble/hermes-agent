@@ -1313,7 +1313,7 @@ def build_turn_context(
         persist_user_timestamp, persist_user_platform_id,
     )
     _reset_per_turn_agent_state(agent)
-    # Provenance of this turn (user/relay/process/goal_loop/cron/unknown); distinct from the fork-turn
+    # Provenance of this turn; distinct from the fork-turn
     # tag ``_turn_origin``. The guardrail halt reads it to avoid asking an absent user to continue.
     agent._turn_provenance = turn_origin
     agent._unattended_guardrail_halts = 0
