@@ -3,8 +3,9 @@
 The in-process writer mutex refuses before BEGIN (``WriterMutexTimeout``), so nothing committed. The
 admission reruns the same write in its worker thread instead of failing the turn with "Sorry, I
 encountered an error.", tells the chat once that the message is queued, and the message then runs
-once and is answered. A writer still held past the admission's own patience gets a plain "not saved"
-notice, never the generic turn error.
+once and is answered, even after the ingress caller stopped waiting on it. A writer still held past
+the admission's whole retry window gets a plain "not saved" notice for every such message, never the
+generic turn error.
 """
 import pytest
 
@@ -75,20 +76,78 @@ async def test_writer_mutex_refusals_still_run_the_message_once(monkeypatch, qui
 
 
 @pytest.mark.asyncio
-async def test_writer_held_past_admission_patience_says_not_saved(monkeypatch, quick_backoff):
+async def test_writer_freed_after_the_caller_stopped_waiting_still_answers_once(monkeypatch, quick_backoff):
+    # The ingress caller gives up long before the writer frees: the admission finishes on its own
+    # and the drain sends the reply, with no resend.
+    monkeypatch.setattr(session_authority, '_ADMIT_CALLER_PATIENCE_S', 0.05)
+    admit = _refuse(monkeypatch, session_authority, 'admit_session_input', 15)
+    runs = []
+    import gateway.session_finite as finite
+    real_execute = finite.execute_finite_admission
+    authority, adapter, source = await _busy_owner(monkeypatch, {})
+    # The real claim path, so the drain itself owes and sends the reply (``deliver_settled``): only
+    # the model turn is a stand-in.
+    monkeypatch.setattr(finite, 'execute_finite_admission', real_execute)
+    runner, ingress = authority.runner, authority.runner._handle_message
+
+    async def handle(event):
+        from gateway.session_ingress import executing_admission
+        if not executing_admission.get():
+            return await ingress(event)
+        runs.append(event.text)
+        return 'ANSWERED'
+    monkeypatch.setattr(runner, '_handle_message', handle)
+    try:
+        await adapter.handle_message(MessageEvent(text='hello', source=source, message_id='m1'))
+        await async_wait_until(lambda: 'ANSWERED' in adapter.sent, timeout=15, what='the late answer')
+        assert len(admit) == 15 and runs == ['hello']
+        assert adapter.sent.count('ANSWERED') == 1
+        assert [(row['request_id'], row['status']) for row in _rows(authority)] == [('m1', 'terminal')]
+        assert not [text for text in adapter.sent if t('gateway.notify.turn_error') in text]
+        assert not [text for text in adapter.sent if t('gateway.busy.storage_unsaved') in text]
+        assert len([text for text in adapter.sent if t('gateway.busy.storage_wait') in text]) == 1
+    finally:
+        authority.db.close()
+
+
+@pytest.mark.asyncio
+async def test_writer_held_past_admission_patience_says_not_saved_each_time(monkeypatch, quick_backoff):
     monkeypatch.setattr(session_authority, '_ADMIT_LOCK_PATIENCE_S', 0.05)
     _refuse(monkeypatch, session_authority, 'admit_session_input', 10_000)
 
     async def answer():
         return 'ANSWERED'
-    authority, adapter, source = await _busy_owner(monkeypatch, {'hello': answer})
+    authority, adapter, source = await _busy_owner(monkeypatch, {'hello': answer, 'again': answer})
+    unsaved = t('gateway.busy.storage_unsaved')
     try:
-        await adapter.handle_message(MessageEvent(text='hello', source=source, message_id='m1'))
-        unsaved = t('gateway.busy.storage_unsaved')
-        await async_wait_until(lambda: unsaved in adapter.sent and not adapter._background_tasks,
-                               timeout=15, what='the not-saved notice')
+        for text, message_id in (('hello', 'm1'), ('again', 'm2')):
+            await adapter.handle_message(MessageEvent(text=text, source=source, message_id=message_id))
+            await async_wait_until(lambda: not adapter._background_tasks, timeout=15, what=f'{text} settled')
+        assert adapter.sent.count(unsaved) == 2, adapter.sent
         assert 'ANSWERED' not in adapter.sent
         assert not [text for text in adapter.sent if t('gateway.notify.turn_error') in text]
         assert _rows(authority) == []
+    finally:
+        authority.db.close()
+
+
+@pytest.mark.asyncio
+async def test_lock_after_the_commit_still_runs_the_message(monkeypatch):
+    # The row is durable before the viewer refresh reads the queue: a lock there must not report
+    # the message unsaved or strand it without a drain.
+    published = _refuse(monkeypatch, session_authority.SessionAuthority, '_publish_pending', 1)
+    runs = []
+
+    async def answer():
+        runs.append('hello')
+        return 'ANSWERED'
+    authority, adapter, source = await _busy_owner(monkeypatch, {'hello': answer})
+    try:
+        await adapter.handle_message(MessageEvent(text='hello', source=source, message_id='m1'))
+        await async_wait_until(lambda: 'ANSWERED' in adapter.sent and not adapter._background_tasks,
+                               timeout=15, what='the answer')
+        assert published == ['_publish_pending'] and runs == ['hello']
+        assert adapter.sent == ['ANSWERED']
+        assert [(row['request_id'], row['status']) for row in _rows(authority)] == [('m1', 'terminal')]
     finally:
         authority.db.close()

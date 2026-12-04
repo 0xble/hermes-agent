@@ -34,10 +34,13 @@ from hermes_state_runtime import (
 # Capped backoff for a claim refused by transient storage (writer lock, full disk).
 _CLAIM_RETRY_MIN_S, _CLAIM_RETRY_MAX_S = 0.25, 5.0
 # A native admission refused by a held state.db writer (before BEGIN: nothing committed) is retried in
-# its worker thread with capped backoff for up to this long after the first refusal (#6594). Each
-# attempt already waited out the write patience. Observed lock storms last about 1 minute, and a
-# serial reader's next frame (an IRC PING) waits on this admission, so the wait stays bounded.
-_ADMIT_RETRY_MIN_S, _ADMIT_RETRY_MAX_S, _ADMIT_LOCK_PATIENCE_S = 0.5, 5.0, 120.0
+# its worker thread with capped backoff for up to ``_ADMIT_LOCK_PATIENCE_S`` after the first refusal
+# (#6594). Each attempt already waited out the write patience. The ingress caller waits only
+# ``_ADMIT_CALLER_PATIENCE_S`` of that (a serial reader's next frame, such as an IRC PING, waits on
+# it), then the admission finishes in the background and its reply goes out when the turn settles.
+# Observed lock storms last about 1 minute.
+_ADMIT_RETRY_MIN_S, _ADMIT_RETRY_MAX_S, _ADMIT_LOCK_PATIENCE_S = 0.5, 5.0, 300.0
+_ADMIT_CALLER_PATIENCE_S = 60.0
 # Longest a settled turn's adapter may hold its adopted crash marker before the follower is claimed.
 _MARKER_RELEASE_WAIT_S = 60.0
 # True in the admitting task once ``admit_native``'s shielded ledger write began: a caller cancelled
@@ -48,6 +51,10 @@ native_write_started = ContextVar('native_write_started', default=False)
 # released once the input queues behind an earlier one of its chat, so a serial reader moves on
 # while acceptance itself still waits for the commit.
 messaging_admission = ContextVar('messaging_admission', default=None)
+
+
+class AdmissionStorageBusy(RuntimeError):
+    """The state.db writer stayed held past the admission's whole retry window: nothing committed."""
 
 
 @dataclass
@@ -121,8 +128,9 @@ def _patient_write(write, recheck, on_wait):
     """``write()`` in a worker thread, waiting out a held state.db writer (#6594). A writer held past its
     patience refuses before BEGIN, and a lock at COMMIT rolls back, so nothing committed and the same
     write (same request id, same capture) is safe to rerun. ``on_wait()`` runs on each refusal;
-    ``recheck()`` runs before each rerun and raises to end the wait. The last refusal is raised once
-    ``_ADMIT_LOCK_PATIENCE_S`` has passed. Callbacks that follow a commit run once, outside this loop."""
+    ``recheck()`` runs before each rerun and raises to end the wait. Once ``_ADMIT_LOCK_PATIENCE_S``
+    has passed, no further attempt starts and ``AdmissionStorageBusy`` is raised, so only a refusal
+    before any commit carries that type. Callbacks that follow a commit run once, outside this loop."""
     import time
     deadline, backoff = None, 0.0
     while True:
@@ -134,13 +142,15 @@ def _patient_write(write, recheck, on_wait):
             now = time.monotonic()
             deadline = now + _ADMIT_LOCK_PATIENCE_S if deadline is None else deadline
             if now >= deadline:
-                raise
+                raise AdmissionStorageBusy(str(exc)) from exc
             backoff = min(max(backoff * 2, _ADMIT_RETRY_MIN_S), _ADMIT_RETRY_MAX_S)
             logging.getLogger(__name__).warning(
                 'Native admission waiting on the state.db writer (%s); retrying in %.1fs', exc, backoff)
             on_wait()
             time.sleep(min(backoff, max(0.0, deadline - now)))
             recheck()
+            if time.monotonic() >= deadline:  # the sleep used up the window: start no new attempt
+                raise AdmissionStorageBusy(str(exc)) from exc
 
 
 async def _best_effort(awaitable):
@@ -721,11 +731,13 @@ class SessionAuthority:
         task.add_done_callback(tasks.discard)
 
     async def _send_waiting_notice(self, event):
-        """A temporary notice, deleted once the message's own reply lands."""
+        """A temporary notice, deleted once the message's own reply lands. An admission its caller
+        stopped waiting on (``_admit_within_patience``) answers later, so its notice stays."""
         adapter = self.runner._delivery_adapter_for(event.source)
         if adapter is not None:
             from agent.i18n import t
-            await self.runner._send_busy_reply(event, adapter, t('gateway.busy.storage_wait'), temporary=True)
+            await self.runner._send_busy_reply(event, adapter, t('gateway.busy.storage_wait'),
+                                               temporary=not getattr(event, '_admission_detached', False))
 
     def _admit_native_write(self, *, principal_id, session_id, request_id, payload, authorize, raw=None,
                             recheck=None, on_wait=None):
@@ -777,7 +789,15 @@ class SessionAuthority:
             if row['status'] == 'queued' and (committed := getattr(event, '_on_commit', None)) is not None:
                 committed()  # a queued slash command's ack follows its commit (``_queue_command_turn``)
             mark_producer_admission(self, event, row)
-        self._publish_pending(ref)
+        try:
+            self._publish_pending(ref)
+        except sqlite3.OperationalError as exc:
+            if not is_sqlite_lock_error(exc):
+                raise
+            # The row is committed and its drain still gets scheduled: only this viewer refresh of
+            # the queue is skipped, never the input itself (#6594).
+            logging.getLogger(__name__).warning('Admitted input %s not published to viewers: %s',
+                                                row['admission_id'], exc)
         return self._receipt(row)
 
     def _schedule_admitted(self, ref, _receipt=None):

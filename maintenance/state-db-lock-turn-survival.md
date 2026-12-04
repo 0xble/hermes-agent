@@ -24,21 +24,27 @@ Fork patch identity: `state-db-lock-turn-survival`.
   (`WriterMutexTimeout`, or SQLite busy past its patience) is retried, not failed. The refusal
   comes before BEGIN, and a lock at COMMIT rolls back, so nothing committed. `_patient_write`
   reruns only the write itself (same request id, same media capture) inside its worker thread,
-  with capped backoff (0.5 s to 5 s) for up to `_ADMIT_LOCK_PATIENCE_S` (120 s). Post-commit
-  callbacks (`_on_commit`, the /retry rewrite's `on_commit`, publication, drain scheduling) run
-  once, outside the retry. The route's FIFO lock stays held, so a later message from the same
-  chat cannot overtake. Before each rerun, drain, retirement and a later /stop or /new of the
-  chat end the wait through their own refusals.
-- The person's chat gets 1 temporary `gateway.busy.storage_wait` notice, sent by a tracked task
-  that never gates the retry, and deleted once the reply lands. A /retry re-send waits silently,
-  because its event does not own the reply's notice cleanup. If the writer is still held after
-  the patience window, `admit_message` answers `gateway.busy.storage_unsaved` (nothing was saved,
-  send it again), never `gateway.notify.turn_error`. A refused admission whose media cleanup hits
-  the same held writer keeps its original refusal. Contract test:
-  `tests/gateway/test_native_admission_writer_lock.py`.
-- The wait is bounded because a serial-reader adapter (IRC, Matrix, Signal and others) does not
-  read its next frame, including a lifecycle command or an IRC `PING`, until this admission
-  settles.
+  with capped backoff (0.5 s to 5 s) for up to `_ADMIT_LOCK_PATIENCE_S` (300 s), and starts no
+  attempt once that window has passed. Post-commit callbacks (`_on_commit`, the /retry rewrite's
+  `on_commit`, publication, drain scheduling) run once, outside the retry, and a lock while
+  publishing the queue to viewers after the commit is logged, never reported as a refusal. The
+  route's FIFO lock stays held, so a later message from the same chat cannot overtake. Before each
+  rerun, drain, retirement and a later /stop or /new of the chat end the wait through their own
+  refusals.
+- The messaging caller (`admit_message`) waits at most `_ADMIT_CALLER_PATIENCE_S` (60 s), because
+  a serial-reader adapter (IRC, Matrix, Signal and others) does not read its next frame, including
+  a lifecycle command or an IRC `PING`, until it returns. Past that, the admission finishes in its
+  own task: a commit registers no delivery waiter, so the drain sends the reply when the turn
+  settles (`deliver_settled`), and a refusal is sent as the caller would have sent it. Internal
+  inputs (wakes, restart replays) always wait for the outcome, since they decide whether to retire
+  their own durable copy from it.
+- The person's chat gets 1 `gateway.busy.storage_wait` notice, sent by a tracked task that never
+  gates the retry. It is deleted once the reply lands, unless the caller stopped waiting, in which
+  case it stays. A /retry re-send waits silently, because its event does not own the reply's notice
+  cleanup. Only when the writer is still held after the whole retry window does the chat get
+  `gateway.busy.storage_unsaved` (nothing was saved, send it again), once per message, never
+  `gateway.notify.turn_error`. A refused admission whose media cleanup hits the same held writer
+  keeps its original refusal. Contract test: `tests/gateway/test_native_admission_writer_lock.py`.
 
 ## 2026-12-03 dropped messages (#6594)
 
