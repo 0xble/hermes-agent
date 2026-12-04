@@ -2443,7 +2443,8 @@ class _CronAgentSetup:
     quota_pin: Any = None
 
 
-def _admit_cron_route(job: dict, job_id: str, jc: _CronJobConfig, setup: _CronAgentSetup) -> _CronJobConfig:
+def _admit_cron_route(job: dict, job_id: str, jc: _CronJobConfig, setup: _CronAgentSetup,
+                      session_db: Any = None) -> _CronJobConfig:
     """Session-start family pick for one fire, before resolution walks any fallback chain. A
     refusal installs the fenced non-Grok default as the automatic pin (plan Definitions, R3-01)."""
     from agent import quota_routing as qr
@@ -2457,12 +2458,8 @@ def _admit_cron_route(job: dict, job_id: str, jc: _CronJobConfig, setup: _CronAg
     provider = jc.cron_default_provider or str(model_cfg.get("provider") or "")
     default = qr.route_for(provider, jc.model, jc.cfg)
     work = qr.Work(qr.Surface.CRON, (job_id, str(execution[3])), "cron", execution[1], False, default)
-    from hermes_state import SessionDB
-    try:
-        db = SessionDB()
-    except Exception:
-        db = None
-    admitted = qr.admit(work, jc.cfg, db, lambda ok: qr.read_quota_state(jc.cfg, store_ok=ok))
+    # The run's canonical owner store; without one the admission refuses Grok (store_down).
+    admitted = qr.admit(work, jc.cfg, session_db, lambda ok: qr.read_quota_state(jc.cfg, store_ok=ok))
     setup.quota_pin = qr.agent_pin(admitted, jc.cfg, work.key)
     route = admitted.route
     if route is None:
@@ -2470,7 +2467,7 @@ def _admit_cron_route(job: dict, job_id: str, jc: _CronJobConfig, setup: _CronAg
     return replace(jc, model=route.model, cron_default_provider=route.provider, route=None)
 
 
-def _resolve_cron_agent_setup(job: dict, job_id: str, job_name: str, jc) -> _CronAgentSetup:
+def _resolve_cron_agent_setup(job: dict, job_id: str, job_name: str, jc, session_db: Any = None) -> _CronAgentSetup:
     """Resolve model/runtime/reasoning/pool for the run, in the original gate order: exfil guard ->
     preflight (may block) -> runtime (+ fallback chain) -> credential pool -> MCP."""
     _cfg = jc.cfg
@@ -2492,7 +2489,7 @@ def _resolve_cron_agent_setup(job: dict, job_id: str, job_name: str, jc) -> _Cro
     if setup.blocked is not None:
         return setup
 
-    jc = _admit_cron_route(job, job_id, jc, setup)
+    jc = _admit_cron_route(job, job_id, jc, setup, session_db)
     from agent.quota_routing import Fence
     pin = setup.quota_pin
     fence = Fence(pin.route, jc.cfg) if pin is not None and pin.route is not None else None
@@ -2659,7 +2656,7 @@ def run_job(
         jc = _load_cron_job_config(job, job_id, job_name)
         _cfg = jc.cfg
         model = jc.model
-        setup = _resolve_cron_agent_setup(job, job_id, job_name, jc)
+        setup = _resolve_cron_agent_setup(job, job_id, job_name, jc, _session_db)
         if setup.blocked is not None:
             return _merge_script_failure(setup.blocked, script_error, job=job)
         model = setup.model

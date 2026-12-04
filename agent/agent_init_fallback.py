@@ -19,9 +19,12 @@ def _fallback_entries(fallback_model) -> list[dict[str, Any]]:
     ]
 
 
-def _pin_init_fallbacks(agent, fallback_model, model_pinned, fallback_chain_owned=False):
+def _pin_init_fallbacks(agent, fallback_model, model_pinned, fallback_chain_owned=False, quota_admission=None):
     from hermes_cli.fallback_config import same_model_fallbacks
 
+    if quota_admission is not None:
+        from agent.quota_routing import install
+        install(agent, quota_admission)  # the fence must exist before the chain below is filtered
     fence = getattr(agent, "_quota_fence", None)
     if fence is not None:
         # A picker-admitted session keeps its family, model and included lane on every fallback.

@@ -15,7 +15,6 @@ Everything is off unless ``quota_routing.enabled`` is true.
 
 from __future__ import annotations
 
-import fcntl
 import json
 import logging
 import time
@@ -384,6 +383,11 @@ def admit(work: Work, config: Mapping[str, Any], db: Any, read_state: Any) -> Ad
 @contextmanager
 def _shared_lock(path: Path) -> Iterator[bool]:
     try:
+        import fcntl  # POSIX only: without it the burn lock cannot be shared, so Grok stays refused
+    except ImportError:
+        yield False
+        return
+    try:
         handle = open(path, "a+", encoding="utf-8")
     except OSError:
         yield False
@@ -431,7 +435,7 @@ def read_quota_state(config: Mapping[str, Any], *, store_ok: bool, now: Optional
         if not locked:
             return base
         try:
-            state = json.loads((directory / "state.json").read_text())
+            state = json.loads((directory / "state.json").read_text(encoding="utf-8-sig"))
         except (OSError, ValueError):
             return base
     pool = (state.get("pools") or {}).get("grok") if isinstance(state, dict) else None

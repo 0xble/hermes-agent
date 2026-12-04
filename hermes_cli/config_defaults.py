@@ -6,7 +6,7 @@ docs of config.yaml.
 
 from hermes_cli.config_defaults_auxiliary import _aux
 from hermes_cli.config_defaults_vault import DEFAULT_VAULT_CONFIG
-from hermes_cli.config_defaults_runtime import DEFAULT_CRON_MAX_PARALLEL_JOBS, KANBAN_DEFAULTS
+from hermes_cli.config_defaults_runtime import DEFAULT_CRON_MAX_PARALLEL_JOBS, DEFAULT_QUOTA_ROUTING, KANBAN_DEFAULTS
 from hermes_cli.config_defaults_voice import VOICE_DEFAULTS
 from hermes_cli.config_defaults_sandbox import (
     DEFAULT_SANDBOX_IMAGE, DEFAULT_VERCEL_IMAGE, LEGACY_SANDBOX_IMAGE, LEGACY_SANDBOX_IMAGES, LEGACY_VERCEL_RUNTIME,
@@ -1939,16 +1939,7 @@ DEFAULT_CONFIG = {
         # cron.scheduler.DEFAULT_FAILURE_REPEAT_ALERT_HOURS.
         "failure_repeat_alert_hours": 6,
     },
-    # Session-start family picker (website/docs/user-guide/features/quota-routing.md). Off by default.
-    "quota_routing": {
-        "enabled": False,
-        # One row per route: provider, model glob, family (sol|claude|grok) and billing lane
-        # (included|paid|unknown). Admission and every automatic recovery read this table.
-        "routes": [],
-        # The concrete Grok route admitted in its final 48 hours, and the burn job's state directory
-        # ("" = <HERMES_HOME>/state/quota-burn) with its sample interval.
-        "grok": {"provider": "", "model": "", "state_dir": "", "poll_interval_seconds": 300},
-    },
+    "quota_routing": DEFAULT_QUOTA_ROUTING,
 
     "kanban": KANBAN_DEFAULTS,
     # Bot Mode cross-connection relay (tools/bot_relay.py): envelopes queued by message_agent for
