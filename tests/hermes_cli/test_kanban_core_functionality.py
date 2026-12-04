@@ -652,6 +652,8 @@ def test_pid_alive_detects_macos_zombie_in_process(kanban_home, monkeypatch):
         wait_until(lambda: kb._pid_alive(proc.pid) is False, timeout=5)
     finally:
         monkeypatch.undo()
+        if proc.poll() is None:
+            proc.kill()
         proc.wait(timeout=5)
 
 

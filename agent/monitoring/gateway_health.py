@@ -301,9 +301,14 @@ def emit_runtime_status_transition(previous: Optional[dict[str, Any]], current: 
             # Nearly every status write (the per-tick heartbeat, active-agent counts) changes no state.
             # The profile lookup resolves paths, and on the event loop that cost every writer the GIL.
             return
-        profile, version = _safe_profile(), _safe_version()
+        ambient, version = None, _safe_version()
         for ev in events:
-            ev.profile, ev.version = profile, version
+            # A multiplexed secondary's platform is keyed ``<profile>:<platform>`` and is often
+            # written outside that profile's scope, so the key names its owner, not the ambient scope.
+            owner, qualified, _ = (getattr(ev, "platform", None) or "").partition(":")
+            if not (qualified and owner) and ambient is None:
+                ambient = _safe_profile()
+            ev.profile, ev.version = (owner if qualified and owner else ambient), version
             emitter.emit(ev)
     except Exception:
         logger.debug("gateway runtime status transition emit failed", exc_info=True)

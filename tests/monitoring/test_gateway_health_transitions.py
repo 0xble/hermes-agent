@@ -34,3 +34,14 @@ def test_state_change_emits_with_profile_and_version(monkeypatch):
     assert "gateway.lifecycle" in names and "platform.fatal" in names
     assert {(ev.profile, ev.version) for ev in emitted} == {("work", "9.9.9")}
     assert lookups == ["profile"]
+
+
+def test_secondary_profile_platform_event_names_its_owner(monkeypatch):
+    emitted, lookups = _capture(monkeypatch)
+    previous = {"gateway_state": "running", "platforms": {}}
+    current = {"gateway_state": "running", "platforms": {"ops:whatsapp": {"state": "disabled"}}}
+
+    gateway_health.emit_runtime_status_transition(previous, current)
+
+    assert [(ev.name, ev.profile) for ev in emitted] == [("platform.state_change", "ops")]
+    assert lookups == []
