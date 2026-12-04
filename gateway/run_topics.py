@@ -12,7 +12,7 @@ import threading
 import time
 from contextlib import contextmanager, suppress
 from pathlib import Path
-from typing import TYPE_CHECKING, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Optional, Tuple
 
 from agent.compaction_display import project_compaction_message_for_display
 from agent.i18n import t
@@ -1059,6 +1059,22 @@ class GatewayTopicThreadsMixin:
                 name_generation=generation,
             )
 
+    async def _telegram_topic_still_bound(
+        self, source: SessionSource, session_db: Any, session_id: str, stage: str,
+    ) -> bool:
+        """True when the topic is still bound to ``session_id`` (or no session DB is wired)."""
+        if session_db is None:
+            return True
+        try:
+            binding = await session_db.get_telegram_topic_binding(
+                chat_id=str(source.chat_id), thread_id=str(source.thread_id),
+                profile_name=self._telegram_topic_profile_name(source),
+            )
+        except Exception:
+            logger.debug("Failed to verify Telegram topic binding before %s", stage, exc_info=True)
+            return False
+        return bool(binding) and str(binding.get("session_id") or "") == str(session_id)
+
     async def _rename_telegram_topic_for_session_title_unlocked(
         self,
         source: SessionSource,
@@ -1090,17 +1106,8 @@ class GatewayTopicThreadsMixin:
             if isinstance(operator_topic, dict):
                 return
         session_db = await asyncio.to_thread(lambda: getattr(self, "_session_db", None))
-        if session_db is not None:
-            try:
-                binding = await session_db.get_telegram_topic_binding(
-                    chat_id=str(source.chat_id), thread_id=str(source.thread_id),
-                    profile_name=self._telegram_topic_profile_name(source),
-                )
-                if not binding or str(binding.get("session_id") or "") != str(session_id):
-                    return
-            except Exception:
-                logger.debug("Failed to verify Telegram topic binding before rename", exc_info=True)
-                return
+        if not await self._telegram_topic_still_bound(source, session_db, session_id, "rename"):
+            return
         if adapter is None:
             return
         topic_name = self._sanitize_telegram_topic_title(title)
@@ -1111,18 +1118,8 @@ class GatewayTopicThreadsMixin:
 
         # The binding can change while icon discovery is awaiting Telegram. Recheck
         # immediately before the write so a stale title/icon cannot cross sessions.
-        if session_db is not None:
-            try:
-                binding = await session_db.get_telegram_topic_binding(
-                    chat_id=str(source.chat_id),
-                    thread_id=str(source.thread_id),
-                    profile_name=self._telegram_topic_profile_name(source),
-                )
-                if not binding or str(binding.get("session_id") or "") != str(session_id):
-                    return
-            except Exception:
-                logger.debug("Failed to verify Telegram topic binding before final rename", exc_info=True)
-                return
+        if not await self._telegram_topic_still_bound(source, session_db, session_id, "final rename"):
+            return
         # An explicit /title skips this lock, so it can land while the awaits above run. Writing
         # this older name afterward would silently undo the user's rename.
         if self._telegram_topic_name_generation(source) != generation:
