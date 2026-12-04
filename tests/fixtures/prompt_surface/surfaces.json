@@ -341,7 +341,7 @@
       "stable": 1244,
       "volatile": 1269
     },
-    "tool_tokens": 15158,
+    "tool_tokens": 15182,
     "tools": [
       "browser_back",
       "browser_cdp",
@@ -390,7 +390,7 @@
       "stable": 1388,
       "volatile": 1270
     },
-    "tool_tokens": 15196,
+    "tool_tokens": 15220,
     "tools": [
       "browser_back",
       "browser_cdp",

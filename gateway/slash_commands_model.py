@@ -1566,10 +1566,10 @@ class GatewayModelCommandsMixin:
             agent._gateway_base_request_overrides = dict(baseline)
         overrides = dict(baseline)
         fast_overlay: dict = {}
-        if tier == "priority":
+        if tier in ("priority", "ultrafast"):
             fast_overlay = dict(resolve_fast_mode_overrides(
                 agent.model, provider=getattr(agent, "provider", None),
-                base_url=getattr(agent, "base_url", None),
+                base_url=getattr(agent, "base_url", None), tier=tier,
             ) or {})
             overrides.update(fast_overlay)
         agent.request_overrides = overrides
@@ -1584,8 +1584,11 @@ class GatewayModelCommandsMixin:
         agent._fast_until = (time.monotonic() + getattr(agent, "fast_auto_seconds", DEFAULT_WINDOW_SECONDS)
                              if tier == "auto" else 0.0)
 
-    def _apply_fast_selection(self, session_key: str, value: str, persist: bool = False) -> str:
-        """Apply a /fast argument (typed or picked) and return the reply."""
+    def _apply_fast_selection(
+        self, session_key: str, value: str, persist: bool = False, route: Optional[dict] = None,
+    ) -> str:
+        """Apply a /fast argument (typed or picked) and return the reply. ``route`` selects the
+        session route's own Fast timer (``gateway.fast_mode_control.fast_limit_seconds``)."""
         selection = _FAST_SELECTIONS.get(value)
         if selection is None:
             return t("gateway.fast.unknown_arg", arg=value)
@@ -1602,7 +1605,10 @@ class GatewayModelCommandsMixin:
             self._apply_live_service_tier(session_key, tier)
             return ContextNotice(t("gateway.fast.saved", label=label) + self._fast_route_ignored_note(session_key, tier))
         # Session override — also the fallback after a failed config write (as /reasoning --global).
-        self._set_session_service_tier_override(session_key, tier)
+        if route:
+            self._set_session_service_tier_override(session_key, tier, route=route)
+        else:
+            self._set_session_service_tier_override(session_key, tier)
         self._apply_live_service_tier(session_key, tier)
         return ContextNotice(t("gateway.fast.session_only", label=label) + self._fast_route_ignored_note(session_key, tier))
 
@@ -1658,8 +1664,10 @@ class GatewayModelCommandsMixin:
         if args == "ultrafast" and not ultrafast:
             reply = t("gateway.fast.ultrafast_not_supported", model=model)
             return reply + ("\n\n" + expiry_notice if expiry_notice else "")
+        from gateway.fast_mode_control import route_of
+        route = route_of(model, runtime)
         if args and args != "status":
-            reply = self._apply_fast_selection(session_key, args, persist=persist_global)
+            reply = self._apply_fast_selection(session_key, args, persist=persist_global, route=route)
             if expiry_notice:
                 combined = expiry_notice + "\n\n" + reply
                 return ContextNotice(combined) if getattr(reply, "notice_style", None) == "context" else combined
@@ -1677,7 +1685,7 @@ class GatewayModelCommandsMixin:
             status += "\n\n" + expiry_notice
 
         async def _on_fast_choice(_chat_id: str, value: str) -> str:
-            return self._apply_fast_selection(session_key, value, persist=persist_global)
+            return self._apply_fast_selection(session_key, value, persist=persist_global, route=route)
 
         picker_sent = await self._try_send_choice_picker(
             event,

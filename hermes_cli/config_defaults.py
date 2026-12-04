@@ -149,13 +149,13 @@ DEFAULT_CONFIG = {
             # drops from 3 to 1. Unknown pricing / missing usage leaves it untouched.
             "cost_threshold_usd": 0.25,
         },
-        # Fast: ""/normal (off), fast (always), auto (first fast_auto_seconds each turn),
-        # cold (first turn only). Gateway sessions expire per tier: Fast 30m, Ultrafast 5m.
-        # Zero disables that tier's expiry. CLI/TUI sessions do not expire.
+        # Fast: ""/normal, fast, auto (first fast_auto_seconds/turn), cold (first turn). Gateway expiry: Fast 30m,
+        # Ultrafast 5m (0 = never); fast_mode tool max fast_max_seconds; providers.<n>[.models.<m>] override.
         "service_tier": "",
         "fast_auto_seconds": 60,
         "fast_expiry_seconds": 1800,
         "ultrafast_expiry_seconds": 300,
+        "fast_max_seconds": 7200,
         # Responses-only `text.verbosity` (never chat_completions): "" = not sent, or low | medium | high.
         "text_verbosity": "",
         "daybreak": False,  # opt-in; only catalog-listed Codex models (agent/codex_service_tiers.py)
