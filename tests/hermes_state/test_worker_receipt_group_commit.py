@@ -1,4 +1,5 @@
 """Concurrent worker receipts share one commit without changing any receipt's answer."""
+from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar
 import sqlite3
 import threading
@@ -172,6 +173,52 @@ def test_member_turned_private_while_queued_is_refused_and_the_rest_commit(store
     with db._read_ctx() as conn:
         assert conn.execute('SELECT COUNT(*) FROM worker_receipts WHERE execution_id=?',
                             (private['execution_id'],)).fetchone()[0] == 0
+
+
+def test_late_receipt_waits_for_pending_privacy_transition(store):
+    from agent.incognito import _gate, register_session
+    db, epoch = store
+    leader = _worker(db, epoch, 'lead-public')
+    late = _worker(db, epoch, 'late-receipt')
+    began, resume = threading.Event(), threading.Event()
+    queue = batching._queue(db)
+
+    def trace(sql):
+        if sql == 'BEGIN IMMEDIATE' and not began.is_set():
+            began.set()
+            resume.wait(10)
+
+    def boundary_pending():
+        with _gate._cond:
+            return _gate._pending > 0
+
+    def late_queued():
+        with queue.lock:
+            return any(member.execution_id == late['execution_id'] for member in queue.pending)
+
+    db._conn.set_trace_callback(trace)
+    try:
+        with ThreadPoolExecutor(max_workers=3) as threads:
+            try:
+                first = threads.submit(_receipt(db, leader, 1, _activity(7)))
+                assert began.wait(10)
+                switched = threads.submit(register_session, late['session_id'])
+                assert wait_until(boundary_pending, timeout=5)
+                second = threads.submit(_receipt(db, late, 1, _activity(8)))
+                assert wait_until(late_queued, timeout=5)
+            finally:
+                resume.set()
+            assert first.result(timeout=10) == {'value': None}
+            switched.result(timeout=10)
+            with pytest.raises(rt.RuntimeStoreError, match='privacy_denied'):
+                second.result(timeout=10)
+    finally:
+        register_session(late['session_id'], enabled=False)
+        db._conn.set_trace_callback(None)
+    assert db.get_session(late['session_id'])['last_activity_at'] is None
+    with db._read_ctx() as conn:
+        assert conn.execute('SELECT COUNT(*) FROM worker_receipts WHERE execution_id=?',
+                            (late['execution_id'],)).fetchone()[0] == 0
 
 
 def test_member_callback_runs_in_its_callers_context_not_the_leaders():

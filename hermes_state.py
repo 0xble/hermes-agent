@@ -1160,18 +1160,20 @@ class SessionDB(
         *, session_id: Optional[str] = None, input_rows: Optional[int] = None,
         session_ids: Any = (), skip_result: Any = None,
         write_deadline: Optional[float] = None, retry_callback: bool = True,
+        prepare_admission: Callable[[], Callable[[], None]] | None = None,
     ) -> T:
         """Run *fn(conn)* in a write transaction; see :meth:`_execute_write_marked`."""
         with observe_write(self.db_path, fn), _storage_write_in_progress(), measure_write():
             return cast(T, execute_prune_write(self, fn, patience_s, session_ids=session_ids,
                 skip_result=skip_result, session_id=session_id, input_rows=input_rows,
-                write_deadline=write_deadline, retry_callback=retry_callback))
+                write_deadline=write_deadline, retry_callback=retry_callback, prepare_admission=prepare_admission))
 
     def _execute_write_marked(
         self, fn: Callable[[sqlite3.Connection], T], patience_s: Optional[float] = None,
         *, session_id: Optional[str] = None, input_rows: Optional[int] = None,
         session_ids: Any = (), skip_result: Any = None,
         write_deadline: Optional[float] = None, retry_callback: bool = True,
+        prepare_admission: Callable[[], Callable[[], None]] | None = None,
     ) -> T:
         """Run *fn(conn)* inside BEGIN IMMEDIATE with jittered lock retry; commit
         is handled here (callers must not commit). Returns *fn*'s result.
@@ -1206,7 +1208,7 @@ class SessionDB(
                 stamps: dict[str, float] = {}
                 with write_attempt(), state_lock(self._lock, db_path=self.db_path, deadline=deadline, db=self,
                         site=write_site(fn), patience_s=patience_s, strict=write_deadline is not None), \
-                        stamped_admission(stamps, write_admission(session_ids), time) as admitted:
+                        stamped_admission(stamps, write_admission(session_ids), time, prepare=prepare_admission) as admitted:
                     if not admitted:
                         return cast(T, skip_result)
                     if generation_clean:

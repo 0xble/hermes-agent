@@ -91,26 +91,52 @@ def _time_out(member: _Member) -> WriterMutexTimeout:
         'database is locked (in-process state.db writer mutex exceeded write patience)')
 
 
-def _drain(queue: _Queue, leader: _Member, batch: list[_Member]) -> None:
+def _drain(queue: _Queue, leader: _Member, cohort: set[_Member], batch: list[_Member]) -> None:
     # The worker journal sends one entry per execution at a time. Keep any duplicate or
     # successor in the queue until its predecessor answers, including during solo recovery.
     with queue.lock:
         queue.pending.remove(leader)
-        if time.monotonic() >= leader.deadline:
-            raise _time_out(leader)
         batch.append(leader)
         executions = {leader.execution_id}
         remaining = []
         for member in queue.pending:
-            if time.monotonic() >= member.deadline:
+            if member not in cohort or len(batch) == MAX_BATCH or member.execution_id in executions:
+                remaining.append(member)
+            elif time.monotonic() >= member.deadline:
                 member.error = _time_out(member)
                 member.done.set()
-            elif len(batch) == MAX_BATCH or member.execution_id in executions:
-                remaining.append(member)
             else:
                 batch.append(member)
                 executions.add(member.execution_id)
         queue.pending = remaining
+
+
+def _prepare_admission(queue: _Queue, leader: _Member, batch: list[_Member]) -> Callable[[], None]:
+    # Freeze membership before shared admission, not inside it. A receipt that arrives
+    # after this point must enter a fresh gate, behind any pending private boundary.
+    with queue.lock:
+        cohort = set(queue.pending) if not batch else set()
+
+    def admit_members():
+        from hermes_state_runtime import RuntimeStoreError
+        if time.monotonic() >= leader.deadline:
+            raise _time_out(leader)
+        if not batch:
+            _drain(queue, leader, cohort, batch)
+        # Only a BEGIN that never ran the callback may retry this admission. Recheck
+        # captured owners, preserving final refusals and the original cohort on retry.
+        for member in batch:
+            if member.error is not None:
+                continue
+            if time.monotonic() >= member.deadline:
+                member.error = _time_out(member)
+                continue
+            try:
+                member.context.run(require_public, member.owners)
+            except RuntimeStoreError as exc:
+                member.error = exc
+
+    return admit_members
 
 
 def _run(member: _Member, conn) -> Any:
@@ -129,19 +155,16 @@ def _run(member: _Member, conn) -> Any:
     return member.context.run(guarded)
 
 
-def _is_privacy_refusal(exc: BaseException | None) -> bool:
+def _definitive_refusal(exc: BaseException | None) -> bool:
     from hermes_state_runtime import RuntimeStoreError
-    return isinstance(exc, RuntimeStoreError) and exc.reason == 'privacy_denied'
-
-
-def _is_retryable_member_failure(exc: BaseException) -> bool:
-    from hermes_state_runtime import RuntimeStoreError
-    return not isinstance(exc, RuntimeStoreError)
+    return isinstance(exc, (RuntimeStoreError, WriterMutexTimeout))
 
 
 def _execute_members(conn, batch: list[_Member]) -> None:
     add_write_rows('receipt_batch', len(batch))
     for member in batch:
+        if member.error is not None:
+            continue  # Refused at admission, before SQLite saw this member.
         conn.execute(f'SAVEPOINT {_SAVEPOINT}')
         try:
             member.result = _run(member, conn)
@@ -154,7 +177,7 @@ def _execute_members(conn, batch: list[_Member]) -> None:
 
 
 def _retry_member(member: _Member) -> None:
-    if member.error is not None and not _is_retryable_member_failure(member.error):
+    if _definitive_refusal(member.error):
         return  # A definitive refusal cannot become an ACK on a later privacy or state change.
     remaining = member.deadline - time.monotonic()
     if remaining <= 0:
@@ -178,7 +201,6 @@ def _lead(db, queue: _Queue, leader: _Member) -> None:
 
     def write(conn):
         nonlocal callback_finished
-        _drain(queue, leader, batch)
         _execute_members(conn, batch)
         callback_finished = True
 
@@ -187,7 +209,8 @@ def _lead(db, queue: _Queue, leader: _Member) -> None:
         try:
             result = db._execute_write(write, session_ids=leader.owners, skip_result=skipped,
                                        patience_s=leader.deadline - leader.started,
-                                       write_deadline=leader.deadline, retry_callback=False)
+                                       write_deadline=leader.deadline, retry_callback=False,
+                                       prepare_admission=lambda: _prepare_admission(queue, leader, batch))
         # health: allow BLE001 -- Settle all waiting callers, never log an exception containing receipt data.
         except Exception as exc:
             if not batch:
@@ -196,7 +219,7 @@ def _lead(db, queue: _Queue, leader: _Member) -> None:
                 # COMMIT or post-commit maintenance raised. A later timeout or privacy refusal
                 # cannot prove non-commit. Keep the worker's exact entry pending for reconciliation.
                 for member in batch:
-                    if not _is_privacy_refusal(member.error):
+                    if not _definitive_refusal(member.error):
                         member.error = RuntimeStoreError('storage_unavailable')
             else:
                 for member in batch:
@@ -204,14 +227,13 @@ def _lead(db, queue: _Queue, leader: _Member) -> None:
         else:
             if result is skipped:
                 leader.error = RuntimeStoreError('privacy_denied')
-            else:
-                for member in batch:
-                    if member.error is not None:
-                        _retry_member(member)
+            for member in batch:
+                if result is skipped or member.error is not None:
+                    _retry_member(member)
     except BaseException:
         # An interrupted leader cannot vouch for any follower it has not answered.
         for member in batch:
-            if member is not leader and not _is_privacy_refusal(member.error):
+            if member is not leader and not _definitive_refusal(member.error):
                 member.error = RuntimeStoreError('storage_unavailable')
         raise
     finally:

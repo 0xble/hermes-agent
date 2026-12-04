@@ -6,10 +6,11 @@ Fork patch identity: `worker-receipt-group-commit`.
 
 Managed-worker receipts (`apply_worker_receipt`, every `worker.persist` family) that are waiting
 for the state.db writer at the same moment share one transaction and one commit
-(`hermes_state_receipt_batch.submit`). The first receipt with nothing in flight leads: it takes the
-writer through the ordinary `SessionDB._execute_write` path and, inside the transaction, drains
-up to `MAX_BATCH` (32) queued receipts, each in its own savepoint. A batch has at most 1 receipt
-per execution. The oldest receipt still queued leads only after the earlier batch has settled.
+(`hermes_state_receipt_batch.submit`). The first receipt with nothing in flight leads. It takes the
+writer mutex through `SessionDB._execute_write` and freezes up to `MAX_BATCH` (32) queued receipts
+before entering shared privacy admission. Later receipts must wait for the next admission. Each
+admitted member runs in its own savepoint. A batch has at most 1 receipt per execution. The oldest
+receipt still queued leads only after the earlier batch has settled.
 
 Patience is per receipt, as before. A receipt still queued when its own patience runs out leaves
 the queue and gets the previous path's `WriterMutexTimeout`, however long the backlog. A receipt a
