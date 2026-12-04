@@ -523,9 +523,9 @@ def audited_external_edit(config_path, edit: Callable[[Path], Any]) -> Any:
         if path.exists():
             shutil.copy2(path, copy)
         else:
-            copy.write_text("")
+            copy.write_text("", encoding="utf-8")
         result = edit(copy)
-        edited_text = copy.read_text(encoding="utf-8")
+        edited_text = copy.read_text(encoding="utf-8-sig")
     try:
         edited = safe_load(edited_text) or {}
     except (OSError, UnicodeError, ValueError, TypeError, YAMLError):
