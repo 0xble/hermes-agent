@@ -3150,14 +3150,16 @@ def _redact_process_result(result: dict) -> dict:
     if not isinstance(result, dict):
         return result
     from agent.redact import redact_sensitive_text, redact_terminal_output
+    from tools.process_registry_wait import OUTPUT_FINAL
 
+    final = result.pop(OUTPUT_FINAL, False)
     command = result.get("command") or ""
     # The hook's task_id is the process OWNER's (poll/log/wait results carry only session_id).
     task_id = str(result.get("task_id") or "")
     if not task_id and (session := process_registry.get(str(result.get("session_id") or ""))) is not None:
         task_id = str(getattr(session, "task_id", "") or "")
     for key in ("output", "output_preview"):
-        if isinstance(value := result.get(key), str) and value:
+        if not final and isinstance(value := result.get(key), str) and value:
             value = transform_process_output(value, command=command, returncode=result.get("exit_code"), task_id=task_id)
             result[key] = redact_terminal_output(value, command)
     if isinstance(command, str) and command:

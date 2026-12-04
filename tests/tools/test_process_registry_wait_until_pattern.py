@@ -209,15 +209,45 @@ def test_matched_output_is_the_snapshot_that_matched(registry, monkeypatch):
 
 
 def _hook(monkeypatch, transform):
+    """Install a transform_terminal_output hook; *transform* gets (output, task_id)."""
     import hermes_cli.lifecycle as lifecycle
 
-    monkeypatch.setattr(lifecycle, "invoke_hook", lambda name, **kw: [transform(kw["output"])]
+    monkeypatch.setattr(lifecycle, "invoke_hook", lambda name, **kw: [transform(kw["output"], kw["task_id"])]
                         if name == "transform_terminal_output" else [])
 
 
+def _public_wait(registry, monkeypatch, sid, **args):
+    """process_manage(action='wait') as the dispatcher returns it: handler, then public redaction."""
+    monkeypatch.setattr(module, "process_registry", registry)
+    handler, redact = module._SESSION_ACTIONS["wait"]
+    result = handler(sid, args)
+    return module._redact_process_result(result) if redact else result
+
+
 def test_pattern_never_confirms_text_the_output_hook_hides(registry, monkeypatch):
-    _hook(monkeypatch, lambda out: out.replace("acct-77731", "[hidden]"))
+    _hook(monkeypatch, lambda out, _task: out.replace("acct-77731", "[hidden]"))
     _running(registry, "proc_hook", output="user acct-77731 ready\n")
 
     assert registry.wait("proc_hook", timeout=1, until_pattern="acct-77731")["status"] == "timeout"
     assert registry.wait("proc_hook", timeout=1, until_pattern="user [hidden] ready")["status"] == "matched"
+
+
+def test_pattern_never_confirms_an_ansi_formatted_identifier_the_hook_hides(registry, monkeypatch):
+    # The public path strips ANSI before the hook, so the hook sees and masks the whole identifier.
+    _hook(monkeypatch, lambda out, _task: out.replace("acct-77731", "[hidden]"))
+    _running(registry, "proc_ansi", output="user acct-\x1b[1m77731\x1b[0m ready\n")
+
+    assert _public_wait(registry, monkeypatch, "proc_ansi", timeout=1, until_pattern="acct-77731")["status"] == "timeout"
+
+
+def test_public_matched_output_is_the_owners_masked_view(registry, monkeypatch):
+    # The hook masks only for the process owner's task; the public result must keep that mask.
+    _hook(monkeypatch, lambda out, task: out.replace("acct-77731", "[hidden]") if task == "task" else out)
+    _running(registry, "proc_owner", output="user acct-77731\nSERVER_READY\n")
+
+    result = _public_wait(registry, monkeypatch, "proc_owner", timeout=1, until_pattern="SERVER_READY")
+
+    assert result["status"] == "matched", result
+    assert "acct-77731" not in result["output"]
+    assert "user [hidden]" in result["output"]
+    assert not any(key.startswith("_") for key in result)

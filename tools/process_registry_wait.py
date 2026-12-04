@@ -127,6 +127,9 @@ def pattern_error(until_pattern) -> dict | None:
 # Output appends do not signal the completion event, so a pattern wait re-checks this often.
 PATTERN_POLL_SECONDS = 0.1
 
+# Private result key: ``output`` already went through the public transform and redaction.
+OUTPUT_FINAL = "_output_final"
+
 
 class PatternWatch:
     """Matches ``until_pattern`` against what the caller is allowed to see: the retained output
@@ -151,12 +154,16 @@ class PatternWatch:
         from tools.ansi_strip import strip_ansi
         from tools.process_registry import transform_process_output
 
-        visible = transform_process_output(buffer, command=session.command, returncode=None,
-                                           task_id=str(getattr(session, "task_id", "") or ""))
-        if self.pattern not in redact_terminal_output(strip_ansi(visible), session.command):
+        # The public result pipeline, in its order: ANSI strip, the owner's output hook, redaction.
+        visible = redact_terminal_output(transform_process_output(
+            strip_ansi(buffer), command=session.command, returncode=None,
+            task_id=str(getattr(session, "task_id", "") or "")), session.command)
+        if self.pattern not in visible:
             return None
-        return {"status": "matched", "command": session.command, "output": strip_ansi(buffer[-1000:]),
-                "process_running": True, "matched_pattern": self.pattern}
+        # The output is already the caller's view; OUTPUT_FINAL keeps the dispatcher from
+        # running the hook over it a second time.
+        return {"status": "matched", "command": session.command, "output": visible[-1000:],
+                "process_running": True, "matched_pattern": self.pattern, OUTPUT_FINAL: True}
 
 
 def pattern_watch(until_pattern: str | None) -> PatternWatch | None:
