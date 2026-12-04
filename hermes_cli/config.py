@@ -521,17 +521,22 @@ def seed_config_file(config_path: Path, template: Optional[Path] = None) -> bool
     merges no defaults, so every written display key becomes a global that beats each platform's own default
     (#121230). Shared by ``hermes config edit`` and ``hermes doctor --fix`` so the seeders cannot drift.
     Returns True when the template was copied (the fallback, like save_config, writes get_config_path())."""
-    from hermes_cli.release_config_owner import ensure_release_owns_config_write
+    from hermes_cli.config_audit import audited_seed
 
-    ensure_release_owns_config_write(config_path)
-    template = template or get_project_root() / "cli-config.yaml.example"
-    config_path.parent.mkdir(parents=True, exist_ok=True)
-    if template.exists():
-        shutil.copy2(template, config_path)
-        _secure_file(config_path)
-        return True
-    save_config(DEFAULT_CONFIG)
-    return False
+    def seed() -> bool:
+        from hermes_cli.release_config_owner import ensure_release_owns_config_write
+
+        ensure_release_owns_config_write(config_path)
+        selected_template = template or get_project_root() / "cli-config.yaml.example"
+        config_path.parent.mkdir(parents=True, exist_ok=True)
+        if selected_template.exists():
+            shutil.copy2(selected_template, config_path)
+            _secure_file(config_path)
+            return True
+        save_config(DEFAULT_CONFIG)
+        return False
+
+    return audited_seed(config_path, seed)
 
 
 def _ensure_default_soul_md(home: Path) -> None:
