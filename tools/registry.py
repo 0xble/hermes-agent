@@ -1102,6 +1102,9 @@ class ToolRegistry:
         entry = self.get_entry(name, scope=scope)
         if not entry:
             return tool_error(f"Unknown tool: {name}")
+        from tools.hosted_tool_policy import reaction_turn_active, reaction_turn_refusal
+        if reaction_turn_active() and not self.is_builtin(entry):
+            return tool_error(reaction_turn_refusal(f"{name} (not the built-in implementation)"))
         if not entry.incognito_safe:
             from agent.incognito import is_incognito
             if is_incognito(kwargs.get("session_id")):

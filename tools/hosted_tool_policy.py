@@ -89,10 +89,13 @@ def _message(what: str, why: str) -> str:
 # registered tool is in neither set, so a new tool must be classified on purpose.
 #   terminal / process_manage / execute_code run local code; a command that itself sends
 #   (curl, a mail CLI) is outside what a name-level policy can see.
+#   cronjob_manage only creates or lists a job delivering to this chat (reaction_cron_refusal).
+# ToolRegistry.dispatch also refuses an allowlisted name whose registered handler is not built in
+# (an operator-approved plugin override was never classified here).
 REACTION_TURN_ALLOWLIST = frozenset({
     "read_file", "search_files", "write_file", "patch", "terminal", "process_manage", "execute_code",
     "todo_list", "goal_set", "loop_set", "cronjob_manage", "session_state", "session_search", "memory",
-    "skill_view", "skills_list", "skill_manage", "clarify", "compact_context",
+    "skill_view", "skills_list", "clarify", "compact_context",
     "web_search", "web_extract", "vision_analyze", "video_analyze",
     "kanban_attach", "kanban_attach_url", "kanban_attachments", "kanban_block", "kanban_comment",
     "kanban_complete", "kanban_heartbeat", "kanban_link", "kanban_list",
@@ -100,7 +103,7 @@ REACTION_TURN_ALLOWLIST = frozenset({
 })
 # Registered tools that send to others, spend, book, drive a logged-in browser or delegate.
 REACTION_TURN_DENYLIST = frozenset({
-    "kanban_create", "kanban_schedule", "react", "telegram_topic", "message_agent", "discord", "discord_admin", "send_message",
+    "kanban_create", "kanban_schedule", "react", "skill_manage", "telegram_topic", "message_agent", "discord", "discord_admin", "send_message",
     "feishu_doc_read", "feishu_drive_add_comment", "feishu_drive_list_comment_replies",
     "feishu_drive_list_comments", "feishu_drive_reply_comment",
     "browser_back", "browser_click", "browser_close", "browser_console", "browser_downloads",
@@ -127,11 +130,39 @@ def reaction_origin_turn():
         _reaction_turn.reset(token)
 
 
+def reaction_turn_active() -> bool:
+    return _reaction_turn.get()
+
+
+def reaction_turn_refusal(what: str) -> str:
+    return (f"{what} cannot run in a turn started by an emoji reaction: a reaction is not approval "
+            "to send, spend, book or delete. Draft or stage it and wait for explicit human approval.")
+
+
+_REACTION_CRON_ACTIONS = frozenset({"create", "list"})
+_REACTION_CRON_TARGETS = frozenset({"", "origin", "local"})
+
+
+def reaction_cron_refusal(args: dict) -> Optional[str]:
+    """A reaction may set a reminder for this chat, not run, change or remove a job, or address
+    its output anywhere else."""
+    if not _reaction_turn.get():
+        return None
+    action = str(args.get("action") or "").strip().lower()
+    if action not in _REACTION_CRON_ACTIONS:
+        return reaction_turn_refusal(f"cronjob_manage action={action or '(none)'}")
+    for field in ("deliver", "failure_deliver"):
+        value = args.get(field)
+        targets = value if isinstance(value, (list, tuple)) else str(value or "").split(",")
+        if any(str(target).strip().lower() not in _REACTION_CRON_TARGETS for target in targets):
+            return reaction_turn_refusal(f"cronjob_manage {field}={value!r}")
+    return None
+
+
 def hosted_tool_refusal(tool_name: str) -> Optional[str]:
     """Why the current scope may not run *tool_name*, or ``None``."""
     if _reaction_turn.get() and tool_name not in REACTION_TURN_ALLOWLIST:
-        return (f"{tool_name} cannot run in a turn started by an emoji reaction: a reaction is not approval "
-                "to send, spend, book or delete. Draft or stage it and wait for explicit human approval.")
+        return reaction_turn_refusal(tool_name)
     if not _hosted() or tool_name in HOSTED_TOOL_ALLOWLIST:
         return None
     return _message(tool_name, "only tools that act solely through the agent's sandbox are enabled")

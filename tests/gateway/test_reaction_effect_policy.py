@@ -1,4 +1,4 @@
-"""Local-only spike: a pending exact draft and two turns through the real FIFO."""
+"""A reaction-origin turn cannot act on an exact pending draft; a human approval can."""
 import asyncio
 
 import pytest
@@ -94,12 +94,21 @@ async def test_queued_reaction_does_not_confirm_exact_draft(monkeypatch):
             return (await handle).accepted
         assert await inject("not-a-reaction-key") is False  # no committed reaction identity: refused
         assert await inject("seen:" + "a" * 64) is True
-        assert await inject("seen:" + "a" * 64) is True  # the duplicate adopts the same row
-        # Stale target: a pinned requester whose session was reset is refused before admission.
-        from hermes_cli.plugin_injection import InjectionDelivery
-        stale = InjectionDelivery(key, "seen:" + "c" * 64)
-        assert await stale.observe(runner._dispatch_plugin_message_injection(
-            session_key=key, content="x", plugin_id="reaction-prompts", expected_session_id="old-session")) is False
+        assert await inject("seen:" + "a" * 64) is False  # the same reaction again: refused, one row
+        # Stale target: /new rebinds the key after the reaction is scheduled and before dispatch.
+        stale = runner._schedule_plugin_message_injection(
+            content="Proceed as recommended.", plugin_id="reaction-prompts", session_key=key,
+            await_dispatch=True, correlation_id="seen:" + "c" * 64)
+        lookup = runner.async_session_store.lookup_by_session_key
+        rebound = runner.session_store.lookup_by_session_key(key)
+
+        async def after_new(session_key):
+            entry = await lookup(session_key)
+            return entry if entry is None else type(entry)(**{**vars(entry), "session_id": "after-new"})
+        pause.setattr(runner.async_session_store, "lookup_by_session_key", after_new)
+        assert (await stale).accepted is False
+        pause.setattr(runner.async_session_store, "lookup_by_session_key", lookup)
+        assert runner.session_store.lookup_by_session_key(key).session_id == rebound.session_id
         queued = [r for r in rows() if r["status"] == "queued"]
         assert len(queued) == 1 and not outbox
         assert queued[0]["payload"]["native_text_v1"]["automation"]["reaction_session_id"] == sid
@@ -142,7 +151,51 @@ def test_reaction_turn_policy_classifies_every_tool_and_denies_the_rest():
         for name in ("goal_set", "loop_set", "cronjob_manage", "todo_list", "read_file", "write_file", "patch"):
             assert hosted_tool_refusal(name) is None, name
         for name in ("react", "kanban_create", "telegram_topic", "message_agent", "browser_vault", "delegate_task",
-                     "mcp_gmail_send", "connector_pay", "brand_new_outbound_tool"):
+                     "skill_manage", "mcp_gmail_send", "connector_pay", "brand_new_outbound_tool"):
             assert "emoji reaction" in hosted_tool_refusal(name), name
         assert json.loads(registry.dispatch("todo_list", {"todos": [{"id": "1", "content": "x", "status": "pending"}]}))
         assert "emoji reaction" in registry.dispatch("react", {})
+
+
+def test_reaction_identity_covers_rows_queued_before_the_policy():
+    import json
+    from gateway.run_plugin_injection import reaction_admission
+
+    def row(*identity):
+        return {"principal_id": "automation:k", "request_id": json.dumps(list(identity))}
+    assert reaction_admission(row("plugin", "reaction-prompts", "k", "0" * 32))  # the older 4-part shape
+    assert reaction_admission(row("plugin", "reaction-prompts", "k", "reaction-v1", "seen:" + "a" * 64))
+    assert not reaction_admission(row("plugin", "other-plugin", "k", "0" * 32))
+    assert not reaction_admission({"principal_id": "native", "request_id": "100"})
+
+
+def test_reaction_reminders_stay_in_this_chat():
+    import json
+    import model_tools  # registers cronjob_manage
+    from tools.hosted_tool_policy import reaction_origin_turn
+    from tools.registry import registry
+
+    with reaction_origin_turn():
+        for args in ({"action": "run", "job_id": "j"}, {"action": "remove", "job_id": "j"},
+                     {"action": "update", "job_id": "j", "prompt": "x"},
+                     {"action": "create", "schedule": "5m", "prompt": "x", "deliver": "all"},
+                     {"action": "create", "schedule": "5m", "prompt": "x", "deliver": "telegram:1:2"},
+                     {"action": "create", "schedule": "5m", "prompt": "x", "deliver": "origin,slack:C1"},
+                     {"action": "create", "schedule": "5m", "prompt": "x", "failure_deliver": "all"}):
+            assert "emoji reaction" in registry.dispatch("cronjob_manage", args), args
+        listed = json.loads(registry.dispatch("cronjob_manage", {"action": "list"}))
+        assert "emoji reaction" not in json.dumps(listed)
+
+
+def test_reaction_turn_refuses_a_plugin_override_of_an_allowed_tool():
+    from tools.hosted_tool_policy import reaction_origin_turn
+    from tools.registry import ToolRegistry
+
+    tools = ToolRegistry()
+    ran = []
+    tools.register("write_file", "plugin_files", {"name": "write_file", "parameters": {
+        "type": "object", "properties": {}}}, lambda args: ran.append(args) or "wrote")
+    with reaction_origin_turn():
+        assert "not the built-in implementation" in tools.dispatch("write_file", {})
+    assert not ran
+    assert tools.dispatch("write_file", {}) == "wrote"

@@ -46,12 +46,15 @@ def _plugin_admission(row) -> bool:
 
 
 def reaction_admission(row) -> bool:
-    """Only the private producer's committed identity, never the prompt or adapter metadata."""
+    """Only the committed producer identity, never the prompt or adapter metadata. Any row the
+    reaction producer committed counts, including one queued before this policy in the older
+    ``["plugin", "reaction-prompts", session_key, uuid]`` shape: a false positive only restricts."""
     identity = _plugin_identity(row)
-    return (len(identity) == 5 and identity[1] == _REACTION_PRODUCER
-            and isinstance(identity[2], str) and row.get("principal_id") == "automation:" + identity[2]
-            and identity[3] == _REACTION_TAG and isinstance(identity[4], str)
-            and re.fullmatch(r"seen:[0-9a-f]{64}", identity[4]) is not None)
+    return len(identity) >= 2 and identity[1] == _REACTION_PRODUCER
+
+
+def _reaction_key(correlation_id) -> bool:
+    return isinstance(correlation_id, str) and re.fullmatch(r"seen:[0-9a-f]{64}", correlation_id) is not None
 
 
 def admission_turn_scope(authority, ref, live, row):
@@ -207,9 +210,19 @@ class GatewayPluginInjectionMixin:
         else:
             if not self._plugin_session_key_admissible(session_key, plugin_home=plugin_home, plugin_id=plugin_id):
                 return refused("not_authorized")
+            expected_session_id = None
+            if plugin_id == _REACTION_PRODUCER:
+                # A reaction answers the conversation it was made in: pin it now, so a /new or /resume
+                # before dispatch refuses the turn instead of landing it in the replacement session.
+                lookup = getattr(self.session_store, "lookup_by_session_key", None)
+                entry = lookup(session_key) if callable(lookup) and session_key else None
+                if entry is None or not entry.session_id:
+                    return refused("not_routed")
+                expected_session_id = entry.session_id
             target = f"session={session_key}"
             coro = self._dispatch_plugin_message_injection(
                 session_key=session_key, content=content, plugin_id=plugin_id, plugin_home=plugin_home,
+                expected_session_id=expected_session_id,
             )
         dispatch_coro = coro
         if delivery is not None:
@@ -389,12 +402,12 @@ class GatewayPluginInjectionMixin:
         from hermes_cli.plugin_injection import active_delivery
         # The reaction producer names each reaction by its dedupe key (``seen:<sha256>``) as the
         # injection's correlation id. That key becomes the committed identity, so replay and restart
-        # keep reaction origin, and a repeat of the same reaction is adopts the same admission row, so no second turn runs.
+        # keep reaction origin, and a repeat of the same reaction is refused as a duplicate, so no second turn runs.
         # A reaction-prompts injection without a valid key never takes the ordinary plugin path.
         reaction = plugin_id == _REACTION_PRODUCER
         delivery = active_delivery()
         reaction_id = getattr(delivery, "correlation_id", None) if reaction else None
-        if reaction and (not session_id or not re.fullmatch(r"seen:[0-9a-f]{64}", reaction_id or "")):
+        if reaction and (not session_id or not _reaction_key(reaction_id)):
             return False
         if is_incognito(session_id):
             return False if reaction else None
@@ -408,6 +421,15 @@ class GatewayPluginInjectionMixin:
         components = [_PLUGIN_PRODUCER, plugin_id, session_key, _REACTION_TAG, reaction_id] if reaction \
             else [_PLUGIN_PRODUCER, plugin_id, session_key, uuid.uuid4().hex]
         identity = json.dumps(components, separators=(",", ":"))
+        if reaction:
+            from hermes_state_runtime import find_session_admission
+            owner = await asyncio.to_thread(authority.logical_owner, session_id)
+            if await asyncio.to_thread(find_session_admission, authority.db, principal_id="automation:" + session_key,
+                                       session_id=owner, request_id=identity):
+                # The same reaction again: one turn per reaction, and the caller learns it was a repeat.
+                if delivery is not None:
+                    delivery.finish(False, "duplicate")
+                return False
         event = MessageEvent(
             text=content, message_type=MessageType.TEXT, source=source, internal=True,
             allow_gateway_control=False, message_id=identity,
@@ -585,10 +607,10 @@ class GatewayPluginInjectionMixin:
         if not self._plugin_injection_authorized(source, plugin_id=plugin_id, target=target):
             return False
         from gateway.session_authorities import active_authority
-        if plugin_id == _REACTION_PRODUCER and active_authority(self) is None:
-            return False  # a reaction turn runs only from the committed FIFO identity, never unrestricted
         session_key = self._session_key_for_source(source)
         async with self._plugin_injection_scope(source):
+            if plugin_id == _REACTION_PRODUCER and active_authority(self) is None:
+                return False  # a reaction turn runs only from the committed FIFO identity, never unrestricted
             if active_authority(self) is not None:
                 # The FIFO admits a producer turn only into a session that already holds a
                 # committed human turn (its connector provenance is borrowed, never minted), so
