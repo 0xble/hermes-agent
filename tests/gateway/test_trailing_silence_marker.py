@@ -107,7 +107,7 @@ async def test_internal_preemption_shape_suppresses_partial_and_retry_copy(monke
         },
         source, history=[], session_entry=SimpleNamespace(session_id="session-1", incognito=False),
         session_key=None, _quick_key=None, run_generation=0, _run_start_session_id="session-1",
-        _platform_name="telegram", _msg_start_time=0.0, internal=True,
+        _platform_name="telegram", _msg_start_time=0.0, machine_origin=True,
     )
     assert response == ""
     assert intentional is True

@@ -112,7 +112,7 @@ class GatewayTurnPersistenceMixin:
         persist_user_display_kind: Optional[str] = None,
         reply_expected: Optional[bool] = None,
         loop_identity: Optional[tuple] = None,
-        internal: bool = False,
+        machine_origin: bool = False,
     ):
         """Turn the raw agent result into the outbound text: sentinel/silence handling, response
         logging, resume-pending clear, empty-response normalization, and identity-guarded
@@ -129,13 +129,14 @@ class GatewayTurnPersistenceMixin:
             response = ""
         _intentional_silence = self._is_intentional_silence(agent_result, response)
         _internal_preemption_silence = (
-            internal
+            machine_origin
             and agent_result.get("interrupted")
             and agent_result.get("interrupt_source") == "gateway_user_turn_preemption"
         )
-        # A cold-path user admission stops an internal machine turn cooperatively. Its partial model
-        # output is transcript evidence, never a chat reply, and must not become the generic
-        # "send it again" response used for an unstarted human turn.
+        # A typed user message stops a machine turn (a wake, a notification, a goal continuation)
+        # cooperatively and is queued as the next turn. The machine turn's partial model output is
+        # transcript evidence, never a chat reply, and must not become the generic "send it again"
+        # response used for an unstarted human turn: the person's message is answered next.
         if _internal_preemption_silence:
             response = ""
             _intentional_silence = True
