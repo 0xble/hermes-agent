@@ -704,6 +704,12 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
                 _handoff(conversation={"last_api_call_at": time.time()})
             agent._gateway_attended_decision = decision
             desired_key = decision.decision_key
+            refresh_chain = getattr(runner, "_refresh_fallback_model", None)
+            from gateway.session_api_turn import api_runtime_locked
+            if callable(refresh_chain) and api_runtime_locked() is None:
+                from gateway.attended_model import attended_fallback_chain
+                runner._apply_fallback_chain_to_agent(
+                    agent, attended_fallback_chain(refresh_chain(), decision, boundary_config))
 
             def _persist_committed_route_marker():
                 if not commit or not ctx.session_key:
