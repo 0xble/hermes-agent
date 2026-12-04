@@ -2806,9 +2806,9 @@ def edit_config():
         print("No editor found. Config file is at:")
         print(f"  {config_path}")
         return
-
     print(f"Opening {config_path} in {editor}...")
-    subprocess.run([editor, str(config_path)], check=False)
+    from hermes_cli.config_audit import edit_with_audit
+    edit_with_audit(config_path, editor)
 
 
 def _default_value_for_key(dotted_key: str):
@@ -3438,7 +3438,7 @@ def _run_write_command(fn, *args) -> None:
 _USAGE_GET = ("Usage: hermes config get <key> [--json] [--raw]", [
     "hermes config get model", "hermes config get terminal.backend",
     "hermes config get skills.config --json"], None)
-_USAGE_SET = ("Usage: hermes config set [--force] <key> <value>", [
+_USAGE_SET = ("Usage: hermes config set [--force] [--user-intent] <key> <value>", [
     "hermes config set model anthropic/claude-sonnet-4", "hermes config set terminal.backend docker",
     "hermes config set OPENROUTER_API_KEY sk-or-..."], [
     "", "  --force: skip the unknown-key notice for unrecognized keys,",
