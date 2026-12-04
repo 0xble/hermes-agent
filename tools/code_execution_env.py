@@ -141,7 +141,7 @@ def session_identity_env() -> dict[str, str | None]:
     context binds its own id, so its cells never carry the parent's."""
     try:
         from gateway.session_context import _UNSET, _bound_session_value, session_context_engaged
-    except Exception:
+    except ImportError:
         return {}
     engaged = session_context_engaged()
     overlay: dict[str, str | None] = {}
