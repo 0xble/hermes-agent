@@ -73,6 +73,7 @@ def read_connected_count(call: Optional[Any] = None) -> Optional[int]:
     """Read and remember how many hosted apps are connected; None when it cannot be known.
     Never creates an identity: with none yet, or connectors off, it reads nothing."""
     from tools.connectors.gateway.config import connectors_available, guest_identity_pending
+    from tools.connectors.gateway.errors import ToolGatewayError
 
     try:
         if not connectors_available() or guest_identity_pending():
@@ -80,8 +81,12 @@ def read_connected_count(call: Optional[Any] = None) -> Optional[int]:
         from tools.connectors.gateway.client import ConnectorClient
 
         rows = ConnectorClient(call=call).list_connectors(timeout=COUNT_READ_TIMEOUT_SECONDS)
-    except Exception as exc:
+    except ToolGatewayError as exc:
         logger.debug("connected-app count for tool_search failed: %s", exc)
+        return None
+    except Exception:
+        # Best-effort boundary: an unknown count only means "search", so log and carry on.
+        logger.warning("connected-app count for tool_search failed unexpectedly", exc_info=True)
         return None
     return note_connector_rows(rows)
 
