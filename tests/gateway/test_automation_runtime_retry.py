@@ -102,6 +102,8 @@ async def test_refuse_runtime_once_then_recover_one_durable_delivery(tmp_path, m
         # not an unknown/started turn and must survive recovery with the same retry deadline.
         from tests.fakes.runtime_owner import initialize_session_authority
         from gateway.session_route_recovery import restore_routed_session
+        from persistence_assembly import close_stores_under
+        close_stores_under(tmp_path)  # the recovered owner reads a cold store, not the live handle's cache
         db = storage_handle(tmp_path)
         authority = await initialize_session_authority(runner, profile_id=ref.profile_id,
             instance_id='recovered-owner', persistence=db)

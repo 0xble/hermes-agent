@@ -402,6 +402,7 @@ class StoreHolder:
         self._checkpoint_deferred = False
         self._checkpoint_lag_logged_at = float("-inf")
         self._maintenance_db: Optional[sqlite3.Connection] = None
+        self._maintenance_db_writer: Optional[sqlite3.Connection] = None  # the writer it was opened beside
         # Async token accounting; distinct from self._lock so enqueue/flush never contends with writes.
         self._token_queue: deque = deque()
         self._token_queue_cond = threading.Condition(threading.Lock())
@@ -914,7 +915,8 @@ class StoreHolder:
         from persistence.sqlite.admin.prune_budget import run_prune_write
         token = current_observation.set(_DIRECT_WARNINGS)
         try:
-            with storage_write_in_progress():
+            from persistence.sqlite.admin.publication import measure_write
+            with storage_write_in_progress(), measure_write():
                 # Inside a retention pass every write is a bounded unit: a contended, interrupted or
                 # over-budget attempt rolls back and is retried, shrunk or deferred (no-op otherwise).
                 return run_prune_write(
@@ -1508,21 +1510,7 @@ class StoreHolder:
             yield None
             return
         try:
-            with self._lock:
-                conn = None
-                if self._conn is not None and not self.read_only and self._quarantine_reason() is None:
-                    self._raise_if_db_replaced()
-                    if self._maintenance_db is None:
-                        opened = self._open_writer_conn()
-                        try:
-                            if self._wal_lock_guard:
-                                _lockguard.hold(self.db_path, self._wal_lock_guard)
-                        except BaseException:
-                            self._close_connection_quietly(opened)
-                            raise
-                        self._maintenance_db = opened
-                    conn = self._maintenance_db
-            yield conn
+            yield self._maintenance_conn_for_current_writer()
         finally:
             self._maintenance_lock.release()
             if not checkpoint and self._checkpoint_deferred:
@@ -1552,6 +1540,31 @@ class StoreHolder:
             "(read pool: %d idle connections, search slots held: %d)",
             behind_pages, self._read_pool.qsize(), active_searches(self))
 
+    def _maintenance_conn_for_current_writer(self) -> Optional[sqlite3.Connection]:
+        """The maintenance connection beside the live writer, (re)opened when the writer was replaced.
+        Caller holds ``_maintenance_lock``. A warm borrow reads no writer state under ``self._lock``, so a
+        periodic checkpoint never queues behind a long write; opening and closing descriptors on state.db
+        happens under ``self._lock`` so it pairs with the WAL lock guard exactly like a writer reopen."""
+        conn = self._maintenance_db
+        if conn is not None and self._maintenance_db_writer is self._conn and self._conn is not None:
+            return conn
+        with self._lock:
+            if self._conn is None or self.read_only or self._quarantine_reason() is not None:
+                return None
+            self._raise_if_db_replaced()
+            stale, self._maintenance_db = self._maintenance_db, None
+            if stale is not None:
+                self._close_connection_quietly(stale)
+            opened = self._open_writer_conn()
+            try:
+                if self._wal_lock_guard:
+                    _lockguard.hold(self.db_path, self._wal_lock_guard)
+            except BaseException:
+                self._close_connection_quietly(opened)
+                raise
+            self._maintenance_db, self._maintenance_db_writer = opened, self._conn
+            return opened
+
     def _try_wal_checkpoint(self) -> None:
         """Run a best-effort PASSIVE checkpoint outside the writer lock.
 
@@ -1569,7 +1582,7 @@ class StoreHolder:
                     logger.debug("WAL checkpoint: %d/%d pages checkpointed", result[2], result[1])
                     self._note_checkpoint_lag(result[1] - result[2])
         except Exception as exc:  # health: allow BLE001 -- a failed checkpoint is logged; the write has committed
-            logger.warning("WAL checkpoint (PASSIVE) failed: %s", exc)
+            logger.warning("WAL checkpoint (PASSIVE) failed: %s", exc, exc_info=True)
 
     def __enter__(self) -> "StoreHolder":
         """``with StoreHolder(path) as holder:`` closes on exit; owners must release deterministically.
