@@ -32,6 +32,8 @@ extra model call, and the nudge budget is 1 per turn.
 `tests/agent/test_promise_stop.py` uses the verbatim 2026-12-03 reply. It fails
 on the base and passes with the gate.
 
+Contract tests: `tests/agent/test_promise_stop.py`.
+
 ## Related
 
 Upstream issue [#161272](https://github.com/NousResearch/hermes-agent/issues/161272)
