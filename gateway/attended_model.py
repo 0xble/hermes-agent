@@ -393,7 +393,7 @@ def attended_fallback_chain(
 
     try:
         route = resolve_default_route(dict(config or {}))
-    except Exception:  # health: allow BLE001 -- an unresolvable default keeps the configured chain
+    except (ValueError, TypeError):
         logger.warning("attended fallback: configured default route unavailable; keeping fallback chain")
         return chain
     default_model, default_provider = str(route.model or ""), str(route.provider or "")
