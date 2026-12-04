@@ -37,9 +37,12 @@ def is_secret_env_name(name: str) -> bool:
 # Non-secret runtime-location flags that repo-root modules a sandbox script
 # imports may read at import time. HERMES_DELEGATED_CHILD_CONTEXT must ride
 # along or a child that imports Hermes code loses the Kanban mutation guard
-# while still inheriting HERMES_HOME.
+# while still inheriting HERMES_HOME. A Kanban worker's workspace location
+# names its card for attribution tools (trail), as it does for terminal()
+# children; it grants nothing, unlike HERMES_KANBAN_TASK, which stays stripped.
 _HERMES_CHILD_ALLOWED = frozenset({
     "HERMES_HOME", "HERMES_PROFILE", "HERMES_CONFIG", "HERMES_ENV", "HERMES_DELEGATED_CHILD_CONTEXT",
+    "HERMES_KANBAN_WORKSPACE", "HERMES_KANBAN_WORKSPACES_ROOT",
 })
 
 # Windows-only: without these the CRT itself fails — socket.socket() raises
@@ -121,6 +124,34 @@ def _scrub_child_env(source_env, is_passthrough=None, is_windows=None, toolchain
             if key in scoped:
                 scrubbed[key] = scoped[key]
     return delegated_child_subprocess_env(scrubbed)
+
+
+#: Session identity a cell's processes carry, so attribution tools (trail whoami) name the
+#: session that ran the cell. Routing ids only, no credentials; bound per cell, not at spawn.
+CELL_IDENTITY_ENV = ("HERMES_SESSION_ID", "HERMES_SESSION_KEY", "HERMES_SESSION_PROFILE")
+
+
+def session_identity_env() -> dict[str, str | None]:
+    """The calling turn's session identity for one execute_code cell: name -> value, ``None``
+    meaning unset. The kernel outlives turns and serves one conversation whose session id rotates
+    on compaction, so identity is bound per cell, never baked in at spawn. Same rule as a
+    ``terminal()`` child (``tools.environments.local._inject_session_context_env``): once the session
+    context is engaged the ContextVar is authoritative and an unbound name is unset, because the
+    gateway's ``os.environ`` mirrors whichever concurrent turn wrote last. A delegated child's
+    context binds its own id, so its cells never carry the parent's."""
+    try:
+        from gateway.session_context import _UNSET, _bound_session_value, session_context_engaged
+    except Exception:
+        return {}
+    engaged = session_context_engaged()
+    overlay: dict[str, str | None] = {}
+    for name in CELL_IDENTITY_ENV:
+        value = _bound_session_value(name)
+        if value is _UNSET:
+            overlay[name] = None if engaged else (os.environ.get(name) or None)
+        else:
+            overlay[name] = str(value) if value else None
+    return overlay
 
 
 def _build_child_env(*, rpc_endpoint: str, rpc_token: str, tmpdir: str,
