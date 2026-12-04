@@ -696,6 +696,10 @@ class GatewayTopicThreadsMixin:
             generation = self._bump_telegram_topic_name_generation(source)
             self._cancel_explicit_title_icon(source)
             async with self._telegram_topic_name_lock(source):
+                # Waiting on the lock can outlast a rebind; recheck so this title cannot cross sessions.
+                if not await self._telegram_topic_bound_to(source, session_id):
+                    logger.info("Explicit /title rename skipped for topic %s: rebound while queued", thread)
+                    return False
                 accepted = await rename(chat_id=str(source.chat_id), thread_id=str(source.thread_id), name=topic_name)
             if accepted is not True:
                 logger.info("Explicit /title rename for topic %s was not accepted by Telegram", thread)
@@ -1135,16 +1139,16 @@ class GatewayTopicThreadsMixin:
             await self._select_telegram_topic_icon(
                 source, adapter, topic_name, user_message=user_message, model_icon=model_icon))
 
-        # The binding can change while icon discovery is awaiting Telegram. Recheck
-        # immediately before the write so a stale title/icon cannot cross sessions.
-        if not await self._telegram_topic_still_bound(source, session_db, session_id, "final rename"):
-            return
         # An explicit /title skips the icon lock, so it can land while the awaits above run. Writing
         # this older name afterward would silently undo the user's rename. Checking under the
         # name lock also keeps a /title that arrives mid-write from being overtaken by it.
         async with self._telegram_topic_name_lock(source):
             if self._telegram_topic_name_generation(source) != generation:
                 logger.info("Automatic rename skipped for topic %s: /title renamed it meanwhile", source.thread_id)
+                return
+            # The binding can change while icon discovery or the name lock is awaited. Recheck
+            # immediately before the write so a stale title/icon cannot cross sessions.
+            if not await self._telegram_topic_still_bound(source, session_db, session_id, "final rename"):
                 return
             try:
                 if not await self._send_automatic_topic_rename(source, adapter, topic_name, icon_custom_emoji_id):

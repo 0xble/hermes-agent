@@ -277,7 +277,9 @@ async def test_newer_explicit_title_does_not_wait_on_an_in_flight_icon_edit(tmp_
     runner, adapter, db = _runner(tmp_path, extra={"auto_topic_icons": True})
     db.record_telegram_topic_icon_state(CHAT, THREAD, custom_emoji_id="id-bug", emoji="🔥", owner="manual")
     type(adapter).get_manual_topic_icon = lambda self, chat, thread: "id-bug"
-    monkeypatch.setattr("agent.title_generator.pick_topic_icon", lambda *a, **k: "📈")
+    # Only the first pick yields an icon, so the second task cannot write the state asserted below.
+    monkeypatch.setattr("agent.title_generator.pick_topic_icon",
+                        lambda title, *a, **k: "📈" if title == "First Name" else None)
     edit_started, release_edit = asyncio.Event(), asyncio.Event()
 
     async def rename(**kwargs):
@@ -300,12 +302,14 @@ async def test_newer_explicit_title_does_not_wait_on_an_in_flight_icon_edit(tmp_
         release_edit.set()
         await asyncio.wait_for(first, 5)
         assert not first.cancelled()
+        state = db.get_telegram_topic_icon_state(CHAT, THREAD)
+        assert state is not None
+        assert (state["emoji"], state["owner"]) == ("📈", "auto"), "the sent icon must be recorded as auto-owned"
     finally:
         release_edit.set()
         await _settle_icon(runner)
-    state = db.get_telegram_topic_icon_state(CHAT, THREAD)
-    assert state is not None
-    assert (state["emoji"], state["owner"]) == ("📈", "auto"), "the sent icon must be recorded as auto-owned"
+    icon_edits = [c for c in adapter.rename_dm_topic.await_args_list if c.kwargs["name"] is None]
+    assert len(icon_edits) == 1, "only the first request's icon edit reached Telegram"
 
 
 @pytest.mark.anyio
@@ -426,6 +430,60 @@ async def test_automatic_rename_in_transport_does_not_overwrite_a_later_explicit
         release_auto.set()
         await _settle_icon(runner)
     assert applied == ["Automatic Name", "User Name"]
+
+
+@pytest.mark.anyio
+async def test_queued_explicit_title_skips_its_name_when_the_topic_is_rebound_meanwhile(tmp_path):
+    """B queued behind A's slow name edit must not send its old-session title after a rebind."""
+    runner, adapter, db = _runner(tmp_path, extra={})
+    db.create_session("replacement", source="telegram")
+    applied = []
+    a_sent, release_a = asyncio.Event(), asyncio.Event()
+
+    async def rename(**kwargs):
+        if kwargs.get("name") == "Name A":
+            a_sent.set()
+            await release_a.wait()
+        if kwargs.get("name") is not None:
+            applied.append(kwargs["name"])
+        return True
+
+    adapter.rename_dm_topic = AsyncMock(side_effect=rename)
+    first = asyncio.create_task(runner._rename_telegram_topic_explicit(_source(), "sess-1", "Name A"))
+    try:
+        await asyncio.wait_for(a_sent.wait(), 5)
+        second = asyncio.create_task(runner._rename_telegram_topic_explicit(_source(), "sess-1", "Name B"))
+        await _queued_behind_name_write(runner, 2)
+        db.bind_telegram_topic(chat_id=CHAT, thread_id=THREAD, user_id=USER, session_key="k",
+                               session_id="replacement")
+        release_a.set()
+        assert await first is True
+        assert await second is False
+    finally:
+        release_a.set()
+        await _settle_icon(runner)
+    assert applied == ["Name A"]
+
+
+@pytest.mark.anyio
+async def test_queued_automatic_rename_skips_its_name_when_the_topic_is_rebound_meanwhile(tmp_path):
+    """An automatic rename waiting on the name lock rechecks the binding before it sends."""
+    runner, adapter, db = _runner(tmp_path, extra={})
+    db.create_session("replacement", source="telegram")
+    applied = []
+    lock = runner._telegram_topic_name_lock(_source())
+    await lock.acquire()
+    adapter.rename_dm_topic = AsyncMock(side_effect=lambda **kw: (applied.append(kw.get("name")), True)[1])
+    auto = asyncio.create_task(runner._rename_telegram_topic_for_session_title(_source(), "sess-1", "Automatic Name"))
+    try:
+        from tests.waiting import async_wait_until
+        await async_wait_until(lambda: bool(getattr(lock, "_waiters", None)), timeout=5)
+        db.bind_telegram_topic(chat_id=CHAT, thread_id=THREAD, user_id=USER, session_key="k",
+                               session_id="replacement")
+    finally:
+        lock.release()
+        await auto
+    assert applied == []
 
 
 def test_pending_icon_picks_are_keyed_per_profile(tmp_path):
