@@ -1975,11 +1975,13 @@ class SessionDB(
 
     def list_meta_prefix(self, prefix: str) -> list[tuple[str, str]]:
         """``[(key, value), ...]`` for state_meta keys starting with the literal
-        ``prefix`` (LIKE wildcards escaped) — e.g. ``loop:<session_id>`` rows."""
+        ``prefix`` — e.g. ``loop:<session_id>`` rows. A key range, so the primary-key index
+        serves it: a LIKE here scanned every state_meta row on each call."""
         if not prefix:
             return []
+        from hermes_state_keys import prefix_range
         rows = self._read_all(
-            "SELECT key, value FROM state_meta WHERE key LIKE ? ESCAPE '\\'", (_escape_like(prefix) + "%",),
+            "SELECT key, value FROM state_meta WHERE key >= ? AND key < ?", prefix_range(prefix),
         )
         return [(row[0], row[1]) for row in rows]
 
