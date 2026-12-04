@@ -13,7 +13,7 @@ import httpx
 HEADER = "X-Hermes-Request-Class"
 _HTTP_MODES = {"chat_completions", "codex_responses", "anthropic_messages"}
 logger = logging.getLogger(__name__)
-_BACKGROUND_ORIGINS = ("cron", "relay", "process", "goal_loop")
+_BACKGROUND_ORIGINS = ("cron", "relay", "process", "goal_loop", "kanban")
 _BACKGROUND_TASKS = ("compression", "goal_judge", "review")
 _AUX_REQUEST_CLASS: ContextVar[str | Callable[[], str] | None] = ContextVar("aux_request_class", default=None)
 

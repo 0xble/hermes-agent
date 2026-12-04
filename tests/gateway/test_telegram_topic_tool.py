@@ -274,9 +274,6 @@ async def test_create_validates_everything_before_touching_telegram(home):
     adapter = FakeTelegram()
     runner = _runner(home, adapter)
 
-    with pytest.raises(TopicRequestError, match="Unsupported topic icon.*Available icons:") as error:
-        await create_topic_session(runner, _source(), TopicSpec(name="Room", icon="🚀"))
-    assert str(error.value).endswith("Available icons: " + " ".join(item["emoji"] for item in ICONS))
     with pytest.raises(TopicRequestError, match="reasoning"):
         await create_topic_session(runner, _source(), TopicSpec(name="Room", icon="💡", reasoning="extreme"))
     runner._perform_model_switch = AsyncMock(return_value=(None, "Unknown model nope"))
@@ -288,17 +285,45 @@ async def test_create_validates_everything_before_touching_telegram(home):
 
 
 @pytest.mark.asyncio
+async def test_unsupported_icon_creates_the_topic_once_with_a_warning(home):
+    """Regression for #6710: an icon outside Telegram's set never refuses the create, so the caller
+    does not retry and re-send its whole brief."""
+    adapter = FakeTelegram()
+    runner = _runner(home, adapter)
+
+    result = await create_topic_session(runner, _source(), TopicSpec(name="Room", icon="🔑", message="start here"))
+
+    assert adapter.created == [{"chat_id": int(CHAT), "name": "Room", "icon": None}]
+    assert result["thread_id"] == "4242" and result["brief_delivered"] and result["icon"] is None
+    assert any("'🔑'" in warning and "no icon" in warning for warning in result["warnings"])
+    assert home.db.get_telegram_topic_binding(chat_id=CHAT, thread_id="4242")["session_id"] == result["session_id"]
+    assert len(adapter.admitted) == 1
+
+
+@pytest.mark.asyncio
+async def test_unsupported_icon_falls_back_to_a_fitting_catalog_icon(home):
+    adapter = FakeTelegram()
+    runner = _runner(home, adapter)
+
+    result = await create_topic_session(runner, _source(), TopicSpec(name="Brainstorm launch ideas", icon="🔑"))
+
+    assert adapter.created == [{"chat_id": int(CHAT), "name": "Brainstorm launch ideas", "icon": "icon-idea"}]
+    assert result["icon"] == "💡"
+    assert any("'🔑'" in warning and "💡" in warning for warning in result["warnings"])
+    # A fallback is not the caller's pick, so automatic icon selection may still replace it.
+    assert home.db.get_telegram_topic_icon_state(CHAT, "4242")["owner"] == "auto"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("auto_icons", [False, True])
-async def test_create_requires_an_icon_before_creating_a_topic(home, auto_icons):
+async def test_create_without_an_icon_still_creates_the_topic(home, auto_icons):
     adapter = FakeTelegram()
     runner = _runner(home, adapter, auto_icons=auto_icons)
 
-    with pytest.raises(TopicRequestError, match="icon is required.*Available icons:") as error:
-        await create_topic_session(runner, _source(), TopicSpec(name="Toolkit"))
+    result = await create_topic_session(runner, _source(), TopicSpec(name="Toolkit"))
 
-    assert str(error.value).endswith("Available icons: " + " ".join(item["emoji"] for item in ICONS))
-    assert adapter.created == []
-    assert home.db.list_telegram_topic_bindings_for_chat(chat_id=CHAT) == []
+    assert adapter.created == [{"chat_id": int(CHAT), "name": "Toolkit", "icon": None}]
+    assert any("No topic icon was given" in warning for warning in result["warnings"])
 
 
 @pytest.mark.asyncio
@@ -806,7 +831,7 @@ async def test_a_call_fails_closed_when_the_profile_has_no_telegram_adapter(home
 
 
 @pytest.mark.asyncio
-async def test_tool_returns_icon_choices_then_accepts_a_corrected_create(home, monkeypatch):
+async def test_tool_creates_once_with_an_unsupported_icon(home, monkeypatch):
     from tools import telegram_topic_tool as tool
 
     adapter = FakeTelegram()
@@ -814,14 +839,10 @@ async def test_tool_returns_icon_choices_then_accepts_a_corrected_create(home, m
     monkeypatch.setattr(tool, "_live_runner", lambda: runner)
     monkeypatch.setattr(tool, "_calling_source", lambda _runner: _source())
 
-    error = json.loads(await tool.telegram_topic_tool({"action": "create", "name": "Toolkit"}))
-    assert "icon is required" in error["error"]
-    assert error["error"].endswith("Available icons: " + " ".join(item["emoji"] for item in ICONS))
-    assert adapter.created == []
-
-    result = json.loads(await tool.telegram_topic_tool({"action": "create", "name": "Toolkit", "icon": "💡"}))
-    assert result["icon"] == "💡"
-    assert adapter.created == [{"chat_id": int(CHAT), "name": "Toolkit", "icon": "icon-idea"}]
+    result = json.loads(await tool.telegram_topic_tool({"action": "create", "name": "Build toolkit", "icon": "🔑"}))
+    assert "error" not in result and result["thread_id"] == "4242"
+    assert any("'🔑'" in warning for warning in result["warnings"])
+    assert len(adapter.created) == 1
 
 
 def test_tool_reaches_only_telegram_sessions():
@@ -833,7 +854,6 @@ def test_tool_reaches_only_telegram_sessions():
     assert "telegram_topic" not in resolve_toolset("hermes-discord")
     assert TELEGRAM_TOPIC_SCHEMA["parameters"]["additionalProperties"] is False
     assert TELEGRAM_TOPIC_SCHEMA["parameters"]["required"] == ["action"]
-    assert "Required on create" in TELEGRAM_TOPIC_SCHEMA["parameters"]["properties"]["icon"]["description"]
 
 
 def test_saved_telegram_tool_list_gains_the_tool_without_a_config_edit():
@@ -851,7 +871,7 @@ async def test_tool_returns_json_and_rejects_non_dm_callers(monkeypatch):
 
     monkeypatch.setattr(tool, "_live_runner", lambda: SimpleNamespace(_get_cached_session_source=lambda key: None))
     monkeypatch.setenv("HERMES_SESSION_PLATFORM", "discord")
-    error = json.loads(await tool.telegram_topic_tool({"action": "create", "name": "x"}))["error"]
+    error = json.loads(await tool.telegram_topic_tool({"action": "create", "name": "Build toolkit"}))["error"]
     assert "only from a Telegram DM" in error
     monkeypatch.setenv("HERMES_SESSION_PLATFORM", "telegram")
     monkeypatch.setenv("HERMES_SESSION_CHAT_ID", CHAT)

@@ -37,6 +37,7 @@ from hermes_state_common import (
     stat_db_file_identity as _stat_db_file_identity,
 )
 from hermes_state_holders import read_only_db_uri
+from hermes_state_keys import prefix_range
 from hermes_state_pidns import holder_pid_checkable
 from hermes_state_health import (
     STORAGE_CORRUPT, mark_storage_corrupt, note_storage_error, storage_corrupt_reason, storage_state,
@@ -1974,12 +1975,11 @@ class SessionDB(
         return bool(rows)
 
     def list_meta_prefix(self, prefix: str) -> list[tuple[str, str]]:
-        """``[(key, value), ...]`` for state_meta keys starting with the literal
-        ``prefix`` (LIKE wildcards escaped) — e.g. ``loop:<session_id>`` rows."""
+        """state_meta ``(key, value)`` rows under literal ``prefix``, by index range (LIKE scanned all)."""
         if not prefix:
             return []
         rows = self._read_all(
-            "SELECT key, value FROM state_meta WHERE key LIKE ? ESCAPE '\\'", (_escape_like(prefix) + "%",),
+            "SELECT key, value FROM state_meta WHERE key >= ? AND key < ?", prefix_range(prefix),
         )
         return [(row[0], row[1]) for row in rows]
 

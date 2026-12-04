@@ -183,21 +183,24 @@ def test_close_does_not_expose_another_task_to_inflight_delete(camofox):
 
 def test_close_pins_server_and_disables_redirects(camofox, monkeypatch):
     c = camofox
+    monkeypatch.setenv("CAMOFOX_API_KEY", "original-test-key")
     _open(c)
     request = c.cf._request
     seen = []
 
     def change_server(method, path, *args, **kwargs):
-        seen.append((method, kwargs["server"], kwargs["allow_redirects"]))
+        seen.append((method, kwargs["server"], kwargs["allow_redirects"], kwargs["pinned_headers"]))
         response = request(method, path, *args, **kwargs)
         if method == "delete":
             monkeypatch.setenv("CAMOFOX_URL", "https://other-server.invalid")
+            monkeypatch.setenv("CAMOFOX_API_KEY", "replacement-test-key")
         return response
 
     with patch.object(c.cf, "_request", side_effect=change_server):
         result = _dispatch("browser_close", {}, "owner")
     assert result.get("success") is True and result["closed"], result
-    assert seen == [("delete", c.server.url, False), ("get", c.server.url, False)]
+    headers = {"Authorization": "Bearer original-test-key"}
+    assert seen == [("delete", c.server.url, False, headers), ("get", c.server.url, False, headers)]
 
 
 def test_close_schema_toolset_and_backend_gate(camofox, monkeypatch):

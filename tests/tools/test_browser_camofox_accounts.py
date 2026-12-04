@@ -410,3 +410,244 @@ def test_handoff_gated_to_camofox_and_refuses_switch(tmp_path, monkeypatch):
     assert "already bound" in second["error"]
     assert post.call_count == 1
     assert camofox._get_session("t")["tab_id"] == "visible-tab"
+
+
+_MAC = "http://127.0.0.1:19477"
+_VPS = "http://127.0.0.1:9377"
+
+
+def _servers_config(monkeypatch, servers):
+    monkeypatch.setattr("hermes_cli.config.load_config", lambda *a, **k: {
+        "browser": {"camofox": {"accounts": ["lpg", "lpg-home"], "servers": servers}}})
+
+
+def test_dedicated_server_alias_resolves_remote_account_and_key_env(monkeypatch):
+    import tools.browser_camofox_state as state
+
+    _servers_config(monkeypatch, {"lpg-home": {"url": _MAC + "/", "account": "lpg"}})
+    entry = state.get_camofox_account_server("lpg-home")
+    assert entry == {"url": _MAC, "account": "lpg", "key_env": "CAMOFOX_API_KEY_LPG_HOME"}
+    assert state.get_camofox_account_server("lpg") is None
+    assert state.get_camofox_server_key_env(_MAC) == "CAMOFOX_API_KEY_LPG_HOME"
+    assert state.get_camofox_server_key_env(_VPS) is None
+
+
+def test_malformed_server_url_fails_closed(monkeypatch):
+    import tools.browser_camofox_state as state
+
+    _servers_config(monkeypatch, {"lpg-home": {"url": "not a url"}})
+    with pytest.raises(ValueError, match="invalid server URL"):
+        state.get_camofox_account_server("lpg-home")
+
+
+_OTHER = "http://100.64.0.9:19577"
+
+
+@pytest.mark.parametrize("servers", [
+    {"lpg-home": {"url": _MAC, "api_key_env": "CAMOFOX_API_KEY_SHARED"},
+     "lpg-other": {"url": _OTHER, "api_key_env": "CAMOFOX_API_KEY_SHARED"}},
+    {"lpg-home": {"url": _MAC}, "lpg_home": {"url": _OTHER}},
+])
+def test_one_key_env_on_two_servers_fails_closed_for_both(monkeypatch, servers):
+    import tools.browser_camofox as camofox
+    import tools.browser_camofox_state as state
+
+    _servers_config(monkeypatch, servers)
+    monkeypatch.setattr(camofox, "get_secret", lambda name, default="": "shared-key")
+    for alias in servers:
+        with pytest.raises(ValueError, match="invalid server URL or key configuration"):
+            state.get_camofox_account_server(alias)
+    for url in (_MAC, _OTHER):
+        with pytest.raises(ValueError, match="no longer has a dedicated key"):
+            camofox._auth_headers(url)
+
+
+def test_aliases_on_one_server_may_share_its_key_env(monkeypatch):
+    import tools.browser_camofox_state as state
+
+    _servers_config(monkeypatch, {"lpg-home": {"url": _MAC, "api_key_env": "CAMOFOX_API_KEY_MAC"},
+                                  "lpg-mac2": {"url": _MAC + "/", "api_key_env": "CAMOFOX_API_KEY_MAC"}})
+    entry = state.get_camofox_account_server("lpg-mac2")
+    assert entry is not None and entry["url"] == _MAC
+    assert state.get_camofox_server_key_env(_MAC) == "CAMOFOX_API_KEY_MAC"
+
+
+def test_dedicated_server_uses_only_its_own_key(monkeypatch):
+    import tools.browser_camofox as camofox
+
+    _servers_config(monkeypatch, {"lpg-home": {"url": _MAC, "account": "lpg"}})
+    secrets = {"CAMOFOX_API_KEY": "vps-key", "CAMOFOX_API_KEY_LPG_HOME": "mac-key", "CAMOFOX_URL": _VPS}
+    monkeypatch.setattr(camofox, "get_secret", lambda name, default="": secrets.get(name, default))
+    assert camofox._auth_headers(_MAC) == {"Authorization": "Bearer mac-key"}
+    assert camofox._auth_headers(_VPS) == {"Authorization": "Bearer vps-key"}
+    secrets.pop("CAMOFOX_API_KEY_LPG_HOME")
+    assert camofox._auth_headers(_MAC) == {}  # never falls back to the VPS key
+
+
+def test_unreachable_mac_fails_closed_without_touching_vps(monkeypatch):
+    import tools.browser_camofox as camofox
+    import requests
+
+    _servers_config(monkeypatch, {"lpg-home": {"url": _MAC, "account": "lpg"}})
+    monkeypatch.setenv("CAMOFOX_URL", _VPS)
+    monkeypatch.delenv("HERMES_HOME", raising=False)
+    hosts = []
+
+    def get(url, **kw):
+        hosts.append(url)
+        raise requests.ConnectionError("mac down")
+
+    monkeypatch.setattr(camofox, "_get", lambda path, *a, server=None, **k: get((server or camofox.get_camofox_url()) + path))
+    out = json.loads(camofox.camofox_navigate("https://example.com", task_id="t-mac", account="lpg-home"))
+    assert out["success"] is False
+    assert "does not fall back" in out["error"]
+    assert hosts and all(h.startswith(_MAC) for h in hosts)
+
+
+def test_default_and_dedicated_requests_hit_their_own_servers(monkeypatch):
+    import tools.browser_camofox as camofox
+
+    _servers_config(monkeypatch, {"lpg-home": {"url": _MAC, "account": "lpg"}})
+    monkeypatch.setenv("CAMOFOX_URL", _VPS)
+    urls = []
+
+    def post(url, **kw):
+        urls.append(url)
+        return _response({"tabId": "tab-1", "url": "https://example.com"})
+
+    with patch("tools.browser_camofox.requests.post", side_effect=post):
+        json.loads(camofox.camofox_navigate("https://example.com", task_id="t-mac", account="lpg-home"))
+        json.loads(camofox.camofox_navigate("https://example.com", task_id="t-vps", account="lpg"))
+    assert any(u.startswith(_MAC) for u in urls)
+    assert any(u.startswith(_VPS) for u in urls)
+    assert camofox._sessions["t-mac"]["server"] == _MAC
+    assert camofox._sessions["t-vps"]["server"] is None
+
+
+@pytest.mark.parametrize("entry", [None, [], {"url": "http://host:65536"},
+                                    {"url": _MAC, "api_key_env": "CAMOFOX_API_KEY"}])
+def test_invalid_dedicated_alias_entry_never_requests_default(monkeypatch, entry):
+    from tools import browser_camofox as camofox
+
+    _servers_config(monkeypatch, {"lpg-home": entry})
+    with patch.object(camofox, "_request") as request:
+        result = json.loads(camofox.camofox_navigate("https://example.com", task_id="t-mac", account="lpg-home"))
+    assert result["success"] is False
+    request.assert_not_called()
+
+
+def test_unreadable_server_config_never_requests_default(monkeypatch):
+    from hermes_cli.config_read_errors import FailedConfigRead
+    from tools import browser_camofox as camofox
+
+    fallback = FailedConfigRead(error=OSError("unreadable browser config"))
+    monkeypatch.setattr("hermes_cli.config.load_config", lambda: fallback)
+    with patch.object(camofox, "_request") as request:
+        result = json.loads(camofox.camofox_navigate("https://example.com", task_id="t-mac", account="lpg"))
+    assert result["success"] is False
+    assert "Cannot read Camofox server configuration" in result["error"]
+    request.assert_not_called()
+
+
+def test_dedicated_requests_reject_api_redirects(monkeypatch):
+    import requests
+    from tools import browser_camofox as camofox
+
+    _servers_config(monkeypatch, {"lpg-home": {"url": _MAC}})
+    monkeypatch.setenv("CAMOFOX_URL", _VPS)
+    response = _response()
+    response.status_code = 307
+    with patch.object(camofox.requests, "get", return_value=response) as get:
+        with pytest.raises(requests.HTTPError, match="redirected"):
+            camofox._get("/tabs", server=_MAC)
+    get.assert_called_once()
+    assert get.call_args.kwargs["allow_redirects"] is False
+    assert get.call_args.args == (_MAC + "/tabs",)
+
+
+def test_explicit_account_never_calls_other_backends(monkeypatch):
+    from tools import browser_tool
+
+    monkeypatch.setattr(browser_tool._task_cdp, "use_camofox", lambda _task_id: False)
+    result = json.loads(browser_tool.browser_navigate("https://example.com", account="lpg-home"))
+    assert "No other browser was used" in result["error"]
+
+
+def test_refused_switch_never_contacts_the_requested_accounts_server(monkeypatch):
+    import tools.browser_camofox as camofox
+
+    _servers_config(monkeypatch, {"lpg-home": {"url": _MAC, "account": "lpg"}})
+    monkeypatch.setenv("CAMOFOX_URL", _VPS)
+    hosts = []
+
+    def post(url, **kw):
+        hosts.append(url)
+        return _response({"tabId": "tab-mac", "url": "https://example.com"})
+
+    with patch("tools.browser_camofox.requests.post", side_effect=post):
+        first = json.loads(camofox.camofox_navigate("https://example.com", task_id="t", account="lpg-home"))
+    assert first["success"] is True
+    lookups = []
+    original = camofox._get
+    monkeypatch.setattr(camofox, "_get", lambda path, *a, server=None, **k: (
+        lookups.append((server, path)), original(path, *a, server=server, **k))[1])
+    with patch("tools.browser_camofox.requests.post") as post, \
+            patch("tools.browser_camofox.requests.get") as get:
+        second = json.loads(camofox.camofox_navigate("https://example.com", task_id="t", account="lpg"))
+    assert second["success"] is False
+    assert "already bound" in second["error"]
+    assert lookups == []
+    post.assert_not_called()
+    get.assert_not_called()
+    assert camofox._sessions["t"]["server"] == _MAC
+
+
+def test_dedicated_health_probe_refuses_redirects_and_caches_vnc_per_server(monkeypatch):
+    import tools.browser_camofox as camofox
+
+    _servers_config(monkeypatch, {"lpg-home": {"url": _MAC, "account": "lpg"}})
+    monkeypatch.setenv("CAMOFOX_URL", _VPS)
+    monkeypatch.setattr(camofox, "get_hermes_home_override", lambda: None)
+    monkeypatch.setattr(camofox, "_vnc_url", None)
+    monkeypatch.setattr(camofox, "_vnc_url_checked", False)
+    monkeypatch.setattr(camofox, "_vnc_url_by_camofox_url", {})
+    ports = {_VPS: 5901, _MAC: 5902}
+    calls = []
+
+    def get(url, **kw):
+        calls.append((url, kw.get("allow_redirects")))
+        return _response({"vncPort": ports[url.removesuffix("/health")]})
+
+    with patch("tools.browser_camofox.requests.get", side_effect=get):
+        with camofox._on_server(None):
+            assert camofox.get_vnc_url() == "http://127.0.0.1:5901"
+        with camofox._on_server(_MAC):
+            assert camofox.get_vnc_url() == "http://127.0.0.1:5902"
+        with camofox._on_server(None):
+            assert camofox.get_vnc_url() == "http://127.0.0.1:5901"
+    assert (_MAC + "/health", False) in calls
+    assert (_VPS + "/health", True) in calls
+
+    redirect = _response()
+    redirect.status_code = 307
+    monkeypatch.setattr(camofox, "_vnc_url_by_camofox_url", {})
+    with patch("tools.browser_camofox.requests.get", return_value=redirect):
+        with camofox._on_server(_MAC):
+            assert camofox.check_camofox_available() is False
+            assert camofox.get_vnc_url() is None
+
+
+def test_release_drops_dedicated_leases_under_their_own_server(monkeypatch):
+    import tools.browser_camofox as camofox
+    from tools import browser_camofox_leases as leases
+
+    _servers_config(monkeypatch, {"lpg-home": {"url": _MAC, "account": "lpg"}})
+    monkeypatch.setenv("CAMOFOX_URL", _VPS)
+    released = []
+    monkeypatch.setattr(leases, "release", lambda server, user_id, tab_id: released.append((server, tab_id)))
+    with camofox._sessions_lock:
+        camofox._sessions["t"] = {"user_id": "hermes_camofox_" + "a" * 24, "tab_id": "adopted", "session_key": "k",
+                                  "task_id": "t", "managed": True, "account": "lpg-home", "server": _MAC}
+    camofox.release_task_bindings({"t"})
+    assert ("" + _MAC, "adopted") in released
+    assert all(server == _MAC for server, _tab in released)

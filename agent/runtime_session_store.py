@@ -648,14 +648,15 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
         apply_row_annotations(messages, result['annotations'])
         return result['count']
 
-    def try_acquire_session_turn_lease(self, session_id, holder, *, ttl_seconds=300.0, patience_s=None):
+    def try_acquire_session_turn_lease(self, session_id, holder, *, ttl_seconds=300.0, patience_s=None, on_held=None):
+        # The RPC returns a boolean only. Do not make another RPC just for the wait log.
         self._session(session_id)
         return self._apply('turn.acquire', {'holder': holder, 'ttl_seconds': ttl_seconds})['value']
 
     def acquire_session_turn_lease(self, session_id, holder, *, ttl_seconds=300.0,
             wait_seconds=1800.0, poll_interval_seconds=1.0, on_wait=None,
             wait_notice_interval_seconds=15.0, should_abort=None, acquire_patience_s=0.5,
-            on_contended=None):
+            on_contended=None, on_held=None):
         # Reuse only the local polling orchestrator, not the SQLite mixin surface. Same signature
         # as the owner's (``on_contended``: a busy-database notice; the RPC try never raises it).
         from hermes_state_compression import SessionCompressionMixin
@@ -664,7 +665,7 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
             poll_interval_seconds=poll_interval_seconds, on_wait=on_wait,
             wait_notice_interval_seconds=wait_notice_interval_seconds,
             should_abort=should_abort, acquire_patience_s=acquire_patience_s,
-            on_contended=on_contended)
+            on_contended=on_contended, on_held=on_held)
 
     def refresh_session_turn_lease(self, session_id, holder, *, ttl_seconds=300.0, patience_s=None):
         # The refresher's patience bounds its wait behind another write, as on SessionDB: a busy

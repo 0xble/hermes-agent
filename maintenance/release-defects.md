@@ -1459,3 +1459,17 @@ Contract tests: `tests/gateway/test_admission_canary.py`, `tests/hermes_cli/test
   `tests/gateway/test_turn_executor_reuse.py`.
 - Upstream-origin (`gateway/turn_thread_reset.py` came with the turn-executor reuse change).
   Retire when upstream guards the reset against partially imported modules.
+
+
+## Kanban auth evidence after a restart or handoff
+
+- Fork patch identity: `release-defects`.
+- A prior quota failure leaves a task-level error stamp. An uncharged owner restart or a
+  successful review handoff can supersede the rate-limited run without clearing that stamp.
+  Reading the stamp as current evidence stranded ready cards in `blocker_auth`.
+- Adapt [upstream PR #161725](https://github.com/NousResearch/hermes-agent/pull/161725).
+  Use the latest run's error as evidence, retain the operator reset and legacy failure
+  fallbacks, and ignore worker output attached to a neutral reclaim as well as a crash.
+  Keep the fork's existing cooldown order and dispatch locations.
+- Guard: `tests/hermes_cli/kanban_db/test_respawn_guard.py`.
+- Retire on sync once the upstream guard passes the fork's neutral-reclaim regression.

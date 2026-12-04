@@ -782,6 +782,8 @@ gateway:
     drain_queued: "⏳ Gateway {action} — queued for the next turn after it comes back."
     drain_rejected: "⏳ Gateway is {action} and is not accepting another turn right now."
     drain_rejected_new_work: "⏳ Gateway is {action} and is not accepting new work right now."
+    storage_wait: "⏳ Hermes storage is busy right now. Your message is queued and will run as soon as it frees up."
+    storage_unsaved: "⚠️ Hermes storage stayed busy, so this message was not saved. Send it again in a minute."
     demoted_tail: " — your message is queued for when it finishes (use /stop to cancel everything)."
     deferred_dropped: "⚠️ `/{command}` didn't run: Hermes restarted or reconnected first. Send it again if you still need it."
     elapsed_min: "{minutes} min elapsed"

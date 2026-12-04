@@ -13,7 +13,8 @@ def handoff(tmp_path, monkeypatch):
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setenv("CAMOFOX_URL", "http://camofox.test")
-    session = {"account": "test", "user_id": "throwaway", "tab_id": "owned-tab"}
+    monkeypatch.setattr(cf, "get_camofox_account_aliases", lambda: ("test",))
+    session = {"account": "test", "user_id": "throwaway", "tab_id": "owned-tab", "server": None}
     monkeypatch.setattr(cf, "_get_session", lambda *_args: session)
     monkeypatch.setattr(cf, "keep_task_tabs", Mock())
     monkeypatch.setattr(cf, "_release_unused_tab_lease", Mock())
