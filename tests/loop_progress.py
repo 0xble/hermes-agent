@@ -13,8 +13,9 @@ ticker runs again, and the test may cancel it first. ``LoopProgressProbe`` decid
   holds) is recorded too.
 
 No maximum tick lag is asserted: each callback the call schedules only has to run within ``patience``,
-which bounds how long a genuinely blocked loop is waited for. A loaded runner delays those callbacks by
-milliseconds to seconds, far inside it.
+which bounds how long a genuinely blocked loop is waited for. Ordinary scheduling delays on a loaded
+runner are expected to fit well inside it. A runner descheduled for longer than ``patience`` is
+indistinguishable from a blocked loop.
 """
 from __future__ import annotations
 
