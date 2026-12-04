@@ -35,8 +35,25 @@ def test_refusal_suggests_fix(name, fix):
     assert refusal is not None and f"Suggested fix: {fix}" in refusal
 
 
-def test_title_case_check_follows_case_style():
-    assert check_topic_name("Run Everguide Lead Router", case_style="title_case") is None
+@pytest.mark.parametrize(("name", "fix"), [
+    ("Attend AI Marketing events", "'Attend AI marketing events'"),
+    ("Run Everguide Router", "'Run Everguide router'"),
+])
+def test_one_capitalized_common_word_is_title_case(name, fix):
+    refusal = check_topic_name(name)
+    assert refusal is not None and f"Suggested fix: {fix}" in refusal
+
+
+@pytest.mark.parametrize("name", ["Research Codex polling tools", "Config Donut browser", "Config models"])
+def test_registered_names_and_job_verbs_pass(name):
+    assert check_topic_name(name) is None
+
+
+def test_short_and_long_fixes_name_the_length_problem():
+    short = check_topic_name("Triage")
+    long = check_topic_name("Fix the login button on the mobile app today now")
+    assert short is not None and "add the object" in short
+    assert long is not None and "cut to 6 words" in long
 
 
 INCIDENT_BRIEF = 'Create a new Hermes Telegram DM topic titled "Everguide Lead Router" with telegram_topic action=create.'
@@ -47,6 +64,7 @@ INCIDENT_BRIEF = 'Create a new Hermes Telegram DM topic titled "Everguide Lead R
     "Rename the topic to “Daily Brief”.",
     "Split this into a new topic called 'Website Operations'.",
     'Call telegram_topic action=edit name="Pendant Buzzes and App Redesign".',
+    'Rename the topic "Run Everguide lead router" to "Everguide Lead Router".',
 ])
 def test_finds_and_refuses_proposed_names_in_briefs(text):
     refusal = check_brief_topic_names([text])
@@ -58,6 +76,7 @@ def test_finds_and_refuses_proposed_names_in_briefs(text):
     'Create a topic named "Everguide Lead Router" (verbatim), Brian dictated it.',
     'Create a new topic titled "Run Everguide lead router".',
     'The PR is titled "Fix Router Bounce Test".',
+    'Rename the existing topic "Everguide Lead Router" to "Run Everguide lead router".',
 ])
 def test_leaves_mentions_verbatim_and_good_names_alone(text):
     assert check_brief_topic_names([text]) is None
@@ -72,6 +91,8 @@ def test_proposed_topic_names_extracts_name():
     ("kanban_comment", {"task_id": "t_1", "body": INCIDENT_BRIEF}),
     ("delegate_task", {"tasks": [{"goal": "Set up router", "context": INCIDENT_BRIEF}]}),
     ("session_relay", {"target": "x", "text": INCIDENT_BRIEF}),
+    ("kanban_complete", {"result": INCIDENT_BRIEF}),
+    ("kanban_request_review", {"summary": INCIDENT_BRIEF}),
 ])
 def test_handoff_tools_refuse_bad_brief(tool, args):
     assert check_tool_call(tool, args)

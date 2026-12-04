@@ -37,7 +37,10 @@ RULE_TEXT = (
 _DATA = Path(__file__).with_name("title_rules_data")
 
 # Job verbs WordNet lists only as nouns or phrasal verbs ("set up").
-_EXTRA_VERBS = frozenset("setup triage dedupe onboard rerun retarget reprice backfill autotitle untangle".split())
+_EXTRA_VERBS = frozenset(
+    "setup triage dedupe onboard rerun retarget reprice backfill autotitle untangle host refactor rebrand scope "
+    "prototype benchmark instrument dockerize containerize config".split()
+)
 
 _MINOR = frozenset("a an and as at but by for from in into of on or the to via vs with".split())
 
@@ -102,17 +105,14 @@ def _is_verb(word: str) -> bool:
 
 
 def _title_case_words(words: list[str]) -> list[str]:
-    """Capitalized common words after the first word, when they read as Title Case.
+    """Capitalized common words after the first word that are not part of a registered proper noun.
 
-    Two or more mark title case. A single one counts only when it is the whole object ("Review
-    Skills"), so one capitalized word inside a product name ("Mac Studio") is left alone.
+    Any one marks title case ("Run Everguide Router"). A product name made of common words
+    ("Mac Studio") belongs in ``proper_nouns.txt``.
     """
     proper = _proper_positions(words)
-    rest = [(i, w) for i, w in enumerate(words) if i and _bare(w).lower() not in _MINOR]
-    caps = [w for i, w in rest if i not in proper and _is_capitalized_common(w)]
-    if len(caps) >= 2 or (len(caps) == 1 and len(rest) == 1):
-        return caps
-    return []
+    return [w for i, w in enumerate(words)
+            if i and i not in proper and _bare(w).lower() not in _MINOR and _is_capitalized_common(w)]
 
 
 def _sentence_case(words: list[str]) -> list[str]:
@@ -131,22 +131,30 @@ def _suggest(words: list[str]) -> str:
     return " ".join(["Run", *body][:MAX_WORDS])
 
 
-def check_topic_name(name: str, case_style: str = "sentence_case") -> Optional[str]:
-    """Return a refusal message naming the rule and a suggested fix, or None when the name conforms."""
+def check_topic_name(name: str) -> Optional[str]:
+    """Return a refusal message naming the rule and a suggested fix, or None when the name conforms.
+
+    Topic names are always sentence case. The session title generator's ``case_style`` does not apply.
+    """
     words = name.strip().split()
     problems = []
     if not MIN_WORDS <= len(words) <= MAX_WORDS:
         problems.append(f"use {MIN_WORDS}-{MAX_WORDS} words (got {len(words)})")
     if words and not _is_verb(words[0]):
         problems.append(f"start with the job verb ({words[0]!r} is not a verb, e.g. Review, Fix, Run)")
-    if case_style == "sentence_case" and _title_case_words(words):
+    if _title_case_words(words):
         problems.append("use sentence case, not Title Case")
     if not problems:
         return None
     hint = _suggest(words)
+    hint_words = len(hint.split())
     if hint and not _is_verb(words[0]):
         tail = f" Suggested fix: '<verb> {' '.join(hint.split()[1:])}', e.g. {hint!r}."
-    elif hint and hint != name.strip():
+    elif hint_words < MIN_WORDS:
+        tail = f" Suggested fix: add the object, e.g. '{hint} <object>'."
+    elif hint_words > MAX_WORDS:
+        tail = f" Suggested fix: {hint!r}, cut to {MAX_WORDS} words or fewer."
+    elif hint != name.strip():
         tail = f" Suggested fix: {hint!r}."
     else:
         tail = ""
@@ -154,13 +162,19 @@ def check_topic_name(name: str, case_style: str = "sentence_case") -> Optional[s
 
 
 # A topic name proposed in free text: a create/rename instruction naming a topic, then the quoted name.
+# A quote followed by `to "..."` is the old name of a rename, so the rename pattern takes the new one.
 _QUOTE = r"[\"“'‘]([^\"”'’\n]{2,80})[\"”'’]"
 _PROPOSAL = re.compile(
-    r"\b(?:create|creating|open|opening|start|starting|spin up|new|split|rename|renaming|retitle|retitling|call it|name it)\b"
-    r"[^.\n]{0,80}?\btopic\b[^.\n\"“'‘]{0,40}?"
-    r"(?:\b(?:titled|named|called|title|name|to|as)\b\s*[:=]?\s*)" + _QUOTE,
+    r"\b(?:create|creating|start|starting|spin up|new|split|rename|renaming|retitle|retitling|call it|name it)\b"
+    r"[^.\n]{0,80}?\btopic\b[^.\n\"“'‘]{0,40}?" + _QUOTE + r"(?!\s*(?:to|as|into)\s*[\"“'‘])",
     re.IGNORECASE,
 )
+_RENAME = re.compile(
+    r"\b(?:rename|renaming|retitle|retitling)\b[^.\n]{0,80}?\btopic\b[^.\n]{0,120}?\b(?:to|as|into)\s*[:=]?\s*" + _QUOTE,
+    re.IGNORECASE,
+)
+# A brief that points at a topic that already exists proposes no name.
+_EXISTING = re.compile(r"\b(?:existing|current|this)\s+topic\b", re.IGNORECASE)
 _TOOL_ARG = re.compile(
     r"\b(?:telegram_topic|topic_create|topic_edit)\b[^\n]{0,120}?\b(?:name|title)\s*[:=]\s*" + _QUOTE,
     re.IGNORECASE,
@@ -171,9 +185,11 @@ _VERBATIM_AFTER = re.compile(r"^\s*\(?\s*verbatim\b", re.IGNORECASE)
 def proposed_topic_names(text: str) -> list[str]:
     """Topic names a brief proposes to create or rename, skipping ones marked (verbatim)."""
     names: list[str] = []
-    for pattern in (_PROPOSAL, _TOOL_ARG):
+    for pattern in (_PROPOSAL, _RENAME, _TOOL_ARG):
         for match in pattern.finditer(text or ""):
             if _VERBATIM_AFTER.match(text[match.end():match.end() + 20]):
+                continue
+            if pattern is _PROPOSAL and _EXISTING.search(match.group(0)):
                 continue
             name = match.group(1).strip()
             if name and name not in names:
@@ -181,11 +197,11 @@ def proposed_topic_names(text: str) -> list[str]:
     return names
 
 
-def check_brief_topic_names(texts: Iterable[str], case_style: str = "sentence_case") -> Optional[str]:
+def check_brief_topic_names(texts: Iterable[str]) -> Optional[str]:
     """Refusal for the first non-conforming topic name proposed in brief text, else None."""
     for text in texts:
         for name in proposed_topic_names(text):
-            refusal = check_topic_name(name, case_style)
+            refusal = check_topic_name(name)
             if refusal:
                 return (f"This brief proposes a topic name that breaks the naming rule. Fix the name in the "
                         f"brief, or mark a name the user dictated with (verbatim) after it. {refusal}")
@@ -196,9 +212,11 @@ def check_brief_topic_names(texts: Iterable[str], case_style: str = "sentence_ca
 BRIEF_TEXT_FIELDS: dict[str, tuple[str, ...]] = {
     "kanban_create": ("title", "body"),
     "kanban_comment": ("body",),
-    "kanban_complete": ("summary",),
+    "kanban_complete": ("summary", "result"),
     "kanban_block": ("reason",),
-    "delegate_task": ("goal", "context", "tasks"),
+    "kanban_request_review": ("summary",),
+    "kanban_request_changes": ("reason",),
+    "delegate_task": ("goal", "context", "tasks", "message"),
     "session_relay": ("message", "text", "body"),
     "send_message": ("message",),
 }
@@ -214,9 +232,9 @@ def _strings(value: Any) -> list[str]:
     return []
 
 
-def check_tool_call(function_name: str, args: dict[str, Any], case_style: str = "sentence_case") -> Optional[str]:
+def check_tool_call(function_name: str, args: dict[str, Any]) -> Optional[str]:
     """Refusal for a handoff tool call whose text proposes a bad topic name, else None."""
     fields = BRIEF_TEXT_FIELDS.get(function_name)
     if not fields or not isinstance(args, dict):
         return None
-    return check_brief_topic_names([s for f in fields for s in _strings(args.get(f))], case_style)
+    return check_brief_topic_names([s for f in fields for s in _strings(args.get(f))])

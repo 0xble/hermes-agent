@@ -1266,10 +1266,9 @@ def _topic_title_refusal(tool_name: str, args: Optional[dict[str, Any]]) -> Opti
     enforces. Every dispatch path runs pre_tool_call hooks through here, so this is the one place a bad
     name in a Kanban card, relay or delegation brief is refused before another agent acts on it."""
     try:
-        from agent.title_generator import _title_preferences
         from agent.title_rules import check_tool_call
 
-        return check_tool_call(tool_name, args or {}, _title_preferences()["case_style"])
+        return check_tool_call(tool_name, args or {})
     except Exception:  # health: allow BLE001 -- a broken guard must never block every tool call
         logger.exception("topic title guard failed for %s", tool_name)
         return None

@@ -3,6 +3,7 @@
 # topic-name check flags a real proper noun as title case.
 Apple Notes
 Claude Code
+Codex
 Donut
 Google Drive
 Hindsight

@@ -124,9 +124,8 @@ async def telegram_topic_tool(args: dict, **_kwargs: Any) -> str:
     from gateway.outbound.send import _dispatch_on_gateway_loop
 
     name = str(args.get("name") or "").strip()
-    if str(args.get("action") or "").strip().lower() in {"create", "edit"} and name and not args.get("verbatim"):
-        from agent.title_generator import _title_preferences
-        refusal = check_topic_name(name, _title_preferences()["case_style"])
+    if str(args.get("action") or "").strip().lower() in {"create", "edit"} and name and args.get("verbatim") is not True:
+        refusal = check_topic_name(name)
         if refusal:
             return tool_error(refusal)
     runner = _live_runner()
