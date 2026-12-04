@@ -114,6 +114,35 @@ def resolve_model_alias(value: Any, config: Mapping[str, Any] | None = None, *, 
                       api_key=resolved.api_key)
 
 
+def expand_alias_entry(entry: Mapping[str, Any], config: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """Wire form of one fallback entry: an alias name becomes its model, provider and endpoint.
+
+    The entry's own ``reasoning_effort`` wins. An alias with no effort of its own leaves the key
+    absent so the walker's per-model/global resolution still applies. A raw model id passes through.
+    An alias the config no longer defines is returned as written (validation reports it).
+    """
+    item = dict(entry or {})
+    model = str(item.get("model") or "").strip()
+    if not model:
+        return item
+    try:
+        resolved = resolve_model_alias(model, config or {})
+    except Exception:
+        return item
+    if not (resolved.name and resolved.model):
+        return item
+    item["model"] = resolved.model
+    if not str(item.get("provider") or "").strip() and resolved.provider:
+        item["provider"] = resolved.provider
+    if not str(item.get("base_url") or "").strip() and resolved.base_url:
+        item["base_url"] = resolved.base_url
+    if "reasoning_effort" not in item and resolved.reasoning_effort != "":
+        item["reasoning_effort"] = resolved.reasoning_effort
+    if not str(item.get("api_key") or "").strip() and resolved.api_key:
+        item["api_key"] = resolved.api_key
+    return item
+
+
 def resolve_default_route(config: Mapping[str, Any] | None) -> AliasRoute:
     cfg = dict(config or {})
     model = cfg.get("model")

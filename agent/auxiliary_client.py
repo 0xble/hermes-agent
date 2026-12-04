@@ -2451,13 +2451,25 @@ def _read_main_field(field: str, *, readonly: bool, lower: bool = False) -> str:
         cfg = (_cfg_mod.load_config_readonly if readonly else _cfg_mod.load_config)()
         model_cfg = cfg.get("model", {})
         if field == "model" and isinstance(model_cfg, str) and model_cfg.strip():
-            return model_cfg.strip()
+            return _expand_main_alias(model_cfg.strip(), cfg)
         if isinstance(model_cfg, dict):
+            if field == "model":
+                from hermes_cli.model_alias_runtime import resolve_default_route
+                route = resolve_default_route(cfg)
+                if route.name and route.model:
+                    return route.model
             value = model_cfg.get("default" if field == "model" else field, "")
             if isinstance(value, str) and value.strip():
                 value = value.strip()
                 return value.lower() if lower else value
     return ""
+
+
+def _expand_main_alias(value: str, cfg: dict) -> str:
+    """A ``model: <alias>`` shorthand reads as the alias's wire model; a raw id passes through."""
+    from hermes_cli.model_alias_runtime import resolve_model_alias
+    route = resolve_model_alias(value, cfg)
+    return route.model if route.name and route.model else value
 
 
 # Module-level callables (tests patch them): model/provider (lowercased) read the readonly config;
@@ -3949,8 +3961,10 @@ def _fallback_chain_entry(task: Optional[str], fb_label: str) -> Optional[dict[s
     if not m:
         return None
     try:
+        from hermes_cli.fallback_config import expand_fallback_chain
         chain = _get_auxiliary_task_config(task).get("fallback_chain")
-        entry = chain[int(m.group(1))] if isinstance(chain, list) else None
+        expanded = expand_fallback_chain(chain)
+        entry = expanded[int(m.group(1))] if isinstance(chain, list) else None
     except Exception:
         return None
     return entry if isinstance(entry, dict) else None
@@ -4450,8 +4464,9 @@ def _try_configured_fallback_chain(
     model-scoped failure); this walk's ``skip_lanes`` are passed over. Returns (client, model, label)."""
     if not task:
         return None, None, ""
-    chain = _get_auxiliary_task_config(task).get("fallback_chain")
-    if not chain or not isinstance(chain, list):
+    from hermes_cli.fallback_config import expand_fallback_chain
+    chain = expand_fallback_chain(_get_auxiliary_task_config(task).get("fallback_chain"))
+    if not chain:
         return None, None, ""
     skip = _failed_backend_skip(
         failed_provider, failed_model, failed_base_url=failed_base_url, failure_scope=failure_scope)

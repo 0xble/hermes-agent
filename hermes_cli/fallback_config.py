@@ -198,22 +198,43 @@ def pre_agent_fallback_notice(
 
 
 
-def _iter_fallback_entries(raw: Any) -> list[dict[str, Any]]:
+def _iter_fallback_entries(raw: Any, config: Mapping[str, Any] | None = None) -> list[dict[str, Any]]:
+    """Normalize raw chain entries, expanding a model-alias name to its wire route first.
+
+    An alias supplies its own provider, so an entry that names only the alias (no provider) survives.
+    Entries that still lack a provider or model after expansion are dropped, as before.
+    """
+    from hermes_cli.model_alias_runtime import expand_alias_entry
     candidates = [raw] if isinstance(raw, dict) else raw if isinstance(raw, list) else []
     entries: list[dict[str, Any]] = []
     for entry in candidates:
         if not isinstance(entry, dict):
             continue
-        provider = str(entry.get("provider") or "").strip()
-        model = str(entry.get("model") or "").strip()
+        expanded = expand_alias_entry(entry, config)
+        provider = str(expanded.get("provider") or "").strip()
+        model = str(expanded.get("model") or "").strip()
         if not provider or not model:
             continue
-        normalized = {**entry, "provider": provider, "model": model}
-        base_url = _normalized_base_url(entry.get("base_url"))
+        normalized = {**expanded, "provider": provider, "model": model}
+        base_url = _normalized_base_url(expanded.get("base_url"))
         if base_url:
             normalized["base_url"] = base_url
         entries.append(normalized)
     return entries
+
+
+def expand_fallback_chain(raw: Any, config: Mapping[str, Any] | None = None) -> list[dict[str, Any]]:
+    """Alias names in an auxiliary chain expanded to wire routes, fresh copies, order kept.
+
+    Unlike :func:`_iter_fallback_entries` this drops nothing: an entry that names only a provider
+    (model resolved later by the provider router) stays, and the walker applies its own rules.
+    """
+    from hermes_cli.model_alias_runtime import expand_alias_entry
+    if isinstance(raw, dict):
+        raw = [raw]
+    if not isinstance(raw, list):
+        return []
+    return [expand_alias_entry(entry, config) if isinstance(entry, dict) else entry for entry in raw]
 
 
 def _entry_identity(entry: dict[str, Any]) -> tuple[str, str, str]:
@@ -256,7 +277,7 @@ def get_fallback_chain(config: dict[str, Any] | None) -> list[dict[str, Any]]:
     chain: list[dict[str, Any]] = []
     seen: set[tuple[str, str, str]] = set()
     for key in ("fallback_providers", "fallback_model"):
-        for entry in _iter_fallback_entries(config.get(key)):
+        for entry in _iter_fallback_entries(config.get(key), config):
             identity = _entry_identity(entry)
             if identity not in seen:
                 seen.add(identity)
@@ -276,9 +297,9 @@ def get_cron_fallback_chain(config: dict[str, Any] | None) -> list[dict[str, Any
     declared = cron.get("fallback_providers") if isinstance(cron, dict) else None
     if declared is None:
         return get_fallback_chain(config)
-    return get_fallback_chain({
-        "fallback_providers": declared,
-    })
+    # The cron chain is resolved against the full config: an entry naming an alias needs the
+    # alias table, which lives outside the cron block.
+    return get_fallback_chain({**config, "fallback_providers": declared, "fallback_model": None})
 
 def scoped_fallback_chain(
     inherited: list[dict[str, Any]] | None, declared: Any, *, pinned: bool, owner: str,

@@ -222,8 +222,15 @@ def _route_is_usage_stamp(row):
     return str(row.get('billing_provider') or '').strip().lower() == 'custom'
 
 
-def _profile_default(model_cfg):
-    return str(model_cfg.get('default') or '').strip() if isinstance(model_cfg, dict) else str(model_cfg or '').strip()
+def _profile_default(model_cfg, config=None):
+    """The profile's configured model, with a model-alias name expanded to its wire model."""
+    raw = str(model_cfg.get('default') or '').strip() if isinstance(model_cfg, dict) else str(model_cfg or '').strip()
+    if config is not None and raw:
+        from hermes_cli.model_alias_runtime import resolve_default_route
+        route = resolve_default_route(config)
+        if route.name and route.model:
+            return route.model
+    return raw
 
 
 def _configured_owner(saved, config):
@@ -297,7 +304,7 @@ def adopt_legacy_session(authority, actor, row):
     params, api_mode = legacy_bot_chat_launch(row, params, api_mode, config)
     model_cfg = config.get('model')
     healed = None
-    if 'provider' not in params and params.get('model') and params['model'] != _profile_default(model_cfg):
+    if 'provider' not in params and params.get('model') and params['model'] != _profile_default(model_cfg, config):
         # A row with a model but no provider would run on the profile's slot, which serves another model
         # (#132648); its saved URL/wire may be stamps of exactly those misrouted turns.
         from hermes_cli.runtime_provider_custom import empty_provider_identity
