@@ -1557,7 +1557,7 @@ class GatewayModelCommandsMixin:
             self._evict_idle_agent_after_session_control(session_key)
             return
         from hermes_cli.models import resolve_fast_mode_overrides
-        from agent.fast_mode import DEFAULT_WINDOW_SECONDS
+        from agent.fast_mode import DEFAULT_WINDOW_SECONDS, fast_mode_provider_identity
         import time
 
         baseline = getattr(agent, "_gateway_base_request_overrides", None)
@@ -1568,7 +1568,8 @@ class GatewayModelCommandsMixin:
         fast_overlay: dict = {}
         if tier in ("priority", "ultrafast"):
             fast_overlay = dict(resolve_fast_mode_overrides(
-                agent.model, provider=getattr(agent, "requested_provider", None) or getattr(agent, "provider", None),
+                agent.model, provider=fast_mode_provider_identity(
+                    getattr(agent, "provider", None), getattr(agent, "requested_provider", None)),
                 base_url=getattr(agent, "base_url", None), tier=tier,
             ) or {})
             overrides.update(fast_overlay)
@@ -1617,6 +1618,7 @@ class GatewayModelCommandsMixin:
         accepted but changes nothing, so the reply must not imply it applied."""
         if not tier:
             return ""
+        from agent.fast_mode import fast_mode_provider_identity
         from hermes_cli.models import fast_mode_route_ignored
 
         try:
@@ -1624,7 +1626,8 @@ class GatewayModelCommandsMixin:
         except Exception:
             return ""
         if not fast_mode_route_ignored(
-            model, runtime.get("requested_provider") or runtime.get("provider"), runtime.get("base_url")):
+            model, fast_mode_provider_identity(runtime.get("provider"), runtime.get("requested_provider")),
+                runtime.get("base_url")):
             return ""
         return "\n" + t("gateway.fast.route_ignored")
 

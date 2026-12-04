@@ -36,6 +36,20 @@ SERVICE_TIER_WORDS: dict[str, str] = {
 FAST_ARG_ALIASES: dict[str, str] = {"ultra": "ultrafast"}
 
 
+def fast_mode_provider_identity(provider: Any, requested_provider: Any) -> str | None:
+    """Use a named custom entry when present, otherwise the resolved adapter.
+
+    ``requested_provider`` is ``auto`` for provider auto-detection, not a route
+    identity. Treating it as one makes the Fast gate disagree with the route
+    that actually serves the request.
+    """
+    resolved = str(provider or "").strip()
+    requested = str(requested_provider or "").strip()
+    if requested and requested.lower() not in {"auto", "custom"}:
+        return requested
+    return resolved or None
+
+
 def parse_service_tier(raw: Any) -> str | None:
     """``agent.service_tier`` for a user/config word; None for normal and for unknown words."""
     value = str(raw or "").strip().lower()
@@ -112,7 +126,8 @@ def _gateway_fast_overlay(agent: Any, tier: str | None) -> dict[str, Any]:
         base_url = getattr(agent, "_anthropic_base_url", None) or base_url
     return dict(resolve_fast_mode_overrides(
         getattr(agent, "model", None),
-        provider=getattr(agent, "requested_provider", None) or getattr(agent, "provider", None),
+        provider=fast_mode_provider_identity(
+            getattr(agent, "provider", None), getattr(agent, "requested_provider", None)),
         base_url=base_url, tier=tier,
     ) or {})
 
@@ -151,7 +166,8 @@ def effective_request_overrides(agent: Any) -> dict[str, Any]:
             base_url = getattr(agent, "_anthropic_base_url", None) or base_url
         overrides.update(resolve_fast_mode_overrides(
             getattr(agent, "model", None),
-            provider=getattr(agent, "requested_provider", None) or getattr(agent, "provider", None),
+            provider=fast_mode_provider_identity(
+                getattr(agent, "provider", None), getattr(agent, "requested_provider", None)),
             base_url=base_url) or {})
     if "speed" in overrides and getattr(agent, "model", None) in (getattr(agent, "_fast_mode_unavailable_models", None) or ()):
         overrides.pop("speed", None)

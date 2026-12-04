@@ -249,6 +249,17 @@ def test_live_turn_gets_the_ultrafast_overlay(monkeypatch):
     assert agent.request_overrides == {"service_tier": "ultrafast"}
 
 
+def test_auto_detected_provider_still_gets_the_fast_overlay(monkeypatch):
+    """``requested_provider: auto`` names no route; the resolved adapter decides Fast."""
+    from types import SimpleNamespace
+    runner = _make_runner()
+    agent = SimpleNamespace(model="gpt-6-astra", provider="openai-codex", requested_provider="auto",
+                            base_url="https://chatgpt.com/backend-api/codex", request_overrides={}, service_tier=None)
+    monkeypatch.setattr(runner, "_live_agent_for_session_control", lambda _key: agent, raising=False)
+    runner._apply_live_service_tier(runner._session_key_for_source(_make_source()), "priority")
+    assert agent.request_overrides == {"service_tier": "priority"}
+
+
 @pytest.mark.parametrize("minutes", [None, 0, -5, "soon", float("inf"), 1e308])
 def test_minutes_required_unless_normal(monkeypatch, minutes):
     runner, key, source = _tool_runner(monkeypatch)

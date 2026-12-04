@@ -147,10 +147,10 @@ def _tier_offers(runner: Any, session_key: str, model: Any, runtime: Mapping[str
     (codex app-server has no word for ``ultrafast``), and the running agent's record of Anthropic
     refusing Fast this session (``agent.fast_mode.mark_fast_mode_unavailable``)."""
     from agent.codex_service_tiers import route_tier_offer
-    from agent.fast_mode import CODEX_TIER_WORDS
+    from agent.fast_mode import CODEX_TIER_WORDS, fast_mode_provider_identity
     from hermes_cli.models import resolve_fast_mode_overrides
 
-    kwargs = {"provider": runtime.get("requested_provider") or runtime.get("provider"),
+    kwargs = {"provider": fast_mode_provider_identity(runtime.get("provider"), runtime.get("requested_provider")),
               "base_url": runtime.get("base_url"), "access_token": runtime.get("api_key")}
     offers = {tier: route_tier_offer(model, tier, **kwargs) for tier in EXPIRY_KEYS}
     if _transport(runtime.get("api_mode")) == "codex_app_server":
@@ -172,6 +172,7 @@ def request_fast_mode(runner: Any, session_key: str, source: Any, tier: str, min
     Fast silently, and a route that never receives fast params reports that instead of claiming
     the switch applied.
     """
+    from agent.fast_mode import fast_mode_provider_identity
     from gateway.run import _load_gateway_config
     from hermes_cli.models import fast_mode_route_ignored
 
@@ -190,7 +191,8 @@ def request_fast_mode(runner: Any, session_key: str, source: Any, tier: str, min
     route = route_of(model, runtime)
     # The named custom identity (``requested_provider``) decides opt-in, as the request builders do;
     # the bare ``custom`` adapter would collapse every entry sharing the URL.
-    provider, base_url = runtime.get("requested_provider") or runtime.get("provider"), runtime.get("base_url")
+    provider = fast_mode_provider_identity(runtime.get("provider"), runtime.get("requested_provider"))
+    base_url = runtime.get("base_url")
     if fast_mode_route_ignored(model, provider, base_url):
         return {"error": f"No effect: this route sends {model} without fast-mode parameters, so Fast "
                          "changes nothing here. Nothing was switched."}
