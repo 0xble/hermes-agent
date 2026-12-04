@@ -660,6 +660,16 @@ browser:
   # the terminal reaches); set false to refuse private URLs instead.
   # auto_local_for_private_urls: true
 
+  # Named Camofox servers are opt-in and fail closed. Keep bearer keys out of YAML.
+  # cloud_provider: camofox
+  # camofox:
+  #   accounts: [public, home]
+  #   servers:
+  #     home:
+  #       url: https://browser.example.net:19577
+  #       account: home-browser
+  #       api_key_env: CAMOFOX_API_KEY_HOME
+
 # =============================================================================
 # Tool Loop Guardrails
 # =============================================================================

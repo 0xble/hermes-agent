@@ -40,6 +40,12 @@ def _exact_origin(value: str) -> str:
 
 def _evaluate(task_id: str, body: dict) -> tuple[object, tuple]:
     from tools import browser_camofox as backend
+    with backend.task_server(task_id):
+        return _evaluate_pinned(task_id, body)
+
+
+def _evaluate_pinned(task_id: str, body: dict) -> tuple[object, tuple]:
+    from tools import browser_camofox as backend
 
     if not backend.is_camofox_mode():
         raise PaymentFrameError(_ERROR)
