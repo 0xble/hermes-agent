@@ -209,6 +209,9 @@ class SessionAuthority:
         # Stops accepted for a running generation whose agent does not exist yet
         # (first-turn construction); consumed by adopt_agent, keyed session -> generation.
         self.pending_stops = {}
+        # admission id -> monotonic time a relay, cron or Kanban head first waited for an attended
+        # topic (gateway/session_attended_hold.py).
+        self.attended_holds = {}
         # session -> (generation, reason): a gateway restart/shutdown Stop latched before that
         # generation's managed worker existed; its pre-bootstrap result carries the cause (GW-22).
         self.pending_stop_causes = {}
@@ -1359,8 +1362,8 @@ class SessionAuthority:
                 # waits queued, as main's pending slot did; /stop and /new still cancel it.
                 return 'classic_busy', first
             if first is not None:
-                from gateway.session_automation_retry import retry_ready
-                if not await retry_ready(self, first):
+                from gateway.session_attended_hold import head_waits
+                if await head_waits(self, live, first):
                     return 'automation_wait', first
             self._require_admission_open(owned_work=True)
             from gateway.session_runtime_workers import tracked_write

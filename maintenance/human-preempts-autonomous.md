@@ -44,6 +44,11 @@ classification.
   first person's row behind them. Machine rows keep their order among
   themselves.
 - Relays and other agent-origin messages never preempt.
+- While a person is attended in a topic, a queued relay, cron delivery or Kanban
+  wake at the FIFO head waits unclaimed until the topic goes idle or 10 minutes
+  pass, so a message typed a moment later is not stuck behind a turn claimed
+  first. The topic's own delegation and process completions, goal and loop wakes,
+  and any relay or cron whose title starts with the urgent marker run at once.
 
 - While a person is attended in a topic (genuine message inside the attended idle
   window, or a pin), every main-agent request there carries the `interactive`
@@ -56,11 +61,12 @@ in `_handle_active_session_busy_message` and `_resolve_busy_steer_or_redirect`.
 `gateway/run_inbound.py` and `gateway/run_turn_pending_preemption.py`: the authority-owned busy path.
 `gateway/run_goals.py`: post-turn continuation admission.
 `gateway/session_automation_retry.py`: `claimable_head`.
+`gateway/session_attended_hold.py`: `hold_head`, checked through `head_waits` in `SessionAuthority._claim_next`.
 `gateway/run_turn_runner_attended.py`: `topic_attended`; `agent/proxy_request_class.py`: `turn_request_class`.
 
 ## Verification
 
-`scripts/run_tests.sh tests/gateway/test_busy_human_preempts_autonomous.py tests/gateway/test_late_steer_reply_obligation.py tests/gateway/test_authority_busy_preempt_parity.py tests/gateway/test_authority_automation.py tests/gateway/test_telegram_goal_human_priority.py`
+`scripts/run_tests.sh tests/gateway/test_busy_human_preempts_autonomous.py tests/gateway/test_late_steer_reply_obligation.py tests/gateway/test_authority_busy_preempt_parity.py tests/gateway/test_authority_automation.py tests/gateway/test_telegram_goal_human_priority.py tests/gateway/test_attended_automation_hold.py`
 
 The late-steer regression covers declined redirects, buffered successor delivery
 exactly once, incorporated steering through busy/priority/slash/tool-redirect
@@ -84,4 +90,4 @@ routes, and a prior human obligation surviving a later leftover.
   admission.
 - Rollback: revert the commit; behavior returns to plain queue semantics.
 
-Contract tests: `tests/gateway/test_busy_human_preempts_autonomous.py`, `tests/gateway/test_late_steer_reply_obligation.py`, `tests/gateway/test_authority_busy_preempt_parity.py`, `tests/gateway/test_telegram_goal_human_priority.py`, `tests/gateway/test_unknown_synthetic_settles.py`, `tests/agent/test_proxy_request_class.py`.
+Contract tests: `tests/gateway/test_busy_human_preempts_autonomous.py`, `tests/gateway/test_late_steer_reply_obligation.py`, `tests/gateway/test_authority_busy_preempt_parity.py`, `tests/gateway/test_telegram_goal_human_priority.py tests/gateway/test_attended_automation_hold.py`, `tests/gateway/test_unknown_synthetic_settles.py`, `tests/agent/test_proxy_request_class.py`.
