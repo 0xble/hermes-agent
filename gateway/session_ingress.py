@@ -106,6 +106,8 @@ def _finish_detached(authority, event, task):
         except asyncio.CancelledError:
             return
         except Exception as exc:
+            logger.warning('Detached native admission %s ended without a commit',
+                           getattr(event, 'message_id', None), exc_info=True)
             try:
                 notice = _refusal_reply(authority, event, exc)
             except Exception:
