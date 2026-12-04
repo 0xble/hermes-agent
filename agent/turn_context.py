@@ -1375,6 +1375,8 @@ def build_turn_context(
     if agent._cached_system_prompt is None:
         restore_or_build_system_prompt(agent, system_message, conversation_history)
     active_system_prompt = agent._cached_system_prompt
+    from agent.turn_timing import mark
+    mark("prompt_built")
     # `/delegation <backend> --now`: after the pin restore, so a fresh agent rebuilds too.
     from agent.delegation_backends import apply_requested_tool_rebuild
     apply_requested_tool_rebuild(agent)
@@ -1472,7 +1474,9 @@ def build_turn_context(
                 plugin_user_context, preflight_compressed=compaction.compressed,
             )
 
+    mark("context_loaded")
     _persist_turn_start(agent, messages, conversation_history, pending_cli_message)
+    mark("turn_start_persisted")
 
     return TurnContext(
         user_message=user_message, original_user_message=original_user_message, messages=messages,
