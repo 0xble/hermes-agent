@@ -3,7 +3,9 @@
 When the model stops with a text answer, four gates may instead append the answer as an
 interim row plus a user-role nudge and continue the turn: late language-server verdicts on this
 turn's edits (a durable row, see ``_late_lsp_verdicts``), verify-on-stop (#65919),
-the ``pre_verify`` plugin hook after code edits, and the kanban worker terminal-tool guard.
+the ``pre_verify`` plugin hook after code edits, the kanban worker terminal-tool guard, and the
+promise guard (a messaging reply promising a later update with no wake handle, see
+``agent.promise_stop``).
 Each keeps the candidate answer as a budget-exhaustion fallback
 (``pending_verification_response``) and clears ``final_response`` so the finalizer can tell
 this gate from error exits (#61631). Nothing here imports ``agent.conversation_loop`` at
@@ -91,6 +93,19 @@ def _kanban_stop_nudge(agent, messages) -> Optional[str]:
         )
     except Exception:
         logger.debug("kanban stop-loop check failed", exc_info=True)
+        return None
+
+
+def _promise_stop_nudge(agent, final_response, messages) -> Optional[str]:
+    """A messaging reply that promises a later update must have a wake handle this turn."""
+    try:
+        from agent.promise_stop import build_promise_stop_nudge
+
+        return build_promise_stop_nudge(
+            agent, final_response, messages, attempts=getattr(agent, "_promise_stop_nudges", 0)
+        )
+    except Exception:
+        logger.debug("promise stop check failed", exc_info=True)
         return None
 
 
@@ -217,6 +232,18 @@ def apply_stop_gates(
             ContextNotice("⚠️ Kanban worker tried to exit without a terminal board call "
             "(kanban_complete/kanban_request_review/kanban_block) — nudging to finish"),
         )
+        return verdict
+
+    _promise_nudge = _promise_stop_nudge(agent, final_response, messages)
+    if _promise_nudge:
+        # Not shown: the candidate stays out of the chat and out of durable history (scaffolding
+        # flag), and is kept only as the budget fallback.
+        agent._promise_stop_nudges = getattr(agent, "_promise_stop_nudges", 0) + 1
+        final_msg["finish_reason"] = "followup_handle_required"
+        final_msg["_promise_stop_synthetic"] = True
+        append_message(messages, final_msg)
+        verdict = _continue(_promise_nudge, "_promise_stop_synthetic")
+        logger.info("promise stop nudge issued (attempt %d)", agent._promise_stop_nudges)
         return verdict
     return StopGateVerdict(
         continue_turn=False, final_response=final_response,
