@@ -3,7 +3,7 @@
 Load this unit when changing session turn-lease refresh (`agent/turn_facade_lease.py`,
 `SessionDB.refresh_session_turn_lease`, `session_turn_lease_expires_at`) or the
 silent-tool-tail branch of `agent/turn_finalizer.py`, or native admission's write retry
-(`SessionAuthority._through_writer_lock`).
+(`_patient_write` in `gateway/session_authority.py`).
 
 Fork patch identity: `state-db-lock-turn-survival`.
 
@@ -22,11 +22,23 @@ Fork patch identity: `state-db-lock-turn-survival`.
   The silent-tool-tail close must not overwrite it with `pending_tool_result`.
 - A native admission whose route reservation or admission write is refused by a held writer
   (`WriterMutexTimeout`, or SQLite busy past its patience) is retried, not failed. The refusal
-  comes before BEGIN, so nothing committed: `SessionAuthority._through_writer_lock` reruns the same
-  write (same request id, same media capture) with capped backoff (0.5 s to 5 s). The person's
-  chat gets one temporary `gateway.busy.storage_wait` notice, never `gateway.notify.turn_error`.
-  Drain, retirement and a later /stop or /new of the chat still end the wait through their own
-  refusals. Contract test: `tests/gateway/test_native_admission_writer_lock.py`.
+  comes before BEGIN, and a lock at COMMIT rolls back, so nothing committed. `_patient_write`
+  reruns only the write itself (same request id, same media capture) inside its worker thread,
+  with capped backoff (0.5 s to 5 s) for up to `_ADMIT_LOCK_PATIENCE_S` (120 s). Post-commit
+  callbacks (`_on_commit`, the /retry rewrite's `on_commit`, publication, drain scheduling) run
+  once, outside the retry. The route's FIFO lock stays held, so a later message from the same
+  chat cannot overtake. Before each rerun, drain, retirement and a later /stop or /new of the
+  chat end the wait through their own refusals.
+- The person's chat gets 1 temporary `gateway.busy.storage_wait` notice, sent by a tracked task
+  that never gates the retry, and deleted once the reply lands. A /retry re-send waits silently,
+  because its event does not own the reply's notice cleanup. If the writer is still held after
+  the patience window, `admit_message` answers `gateway.busy.storage_unsaved` (nothing was saved,
+  send it again), never `gateway.notify.turn_error`. A refused admission whose media cleanup hits
+  the same held writer keeps its original refusal. Contract test:
+  `tests/gateway/test_native_admission_writer_lock.py`.
+- The wait is bounded because a serial-reader adapter (IRC, Matrix, Signal and others) does not
+  read its next frame, including a lifecycle command or an IRC `PING`, until this admission
+  settles.
 
 ## 2026-12-03 dropped messages (#6594)
 

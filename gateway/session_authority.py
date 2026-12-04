@@ -10,6 +10,7 @@ import contextlib
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field
 from functools import partial
+import logging
 import sqlite3
 import threading
 from types import SimpleNamespace
@@ -32,9 +33,11 @@ from hermes_state_runtime import (
 
 # Capped backoff for a claim refused by transient storage (writer lock, full disk).
 _CLAIM_RETRY_MIN_S, _CLAIM_RETRY_MAX_S = 0.25, 5.0
-# Capped backoff between native admission attempts refused by a held state.db writer. Each attempt
-# already waited out the write patience, so the person was told after the first one.
-_ADMIT_RETRY_MIN_S, _ADMIT_RETRY_MAX_S = 0.5, 5.0
+# A native admission refused by a held state.db writer (before BEGIN: nothing committed) is retried in
+# its worker thread with capped backoff for up to this long after the first refusal (#6594). Each
+# attempt already waited out the write patience. Observed lock storms last about 1 minute, and a
+# serial reader's next frame (an IRC PING) waits on this admission, so the wait stays bounded.
+_ADMIT_RETRY_MIN_S, _ADMIT_RETRY_MAX_S, _ADMIT_LOCK_PATIENCE_S = 0.5, 5.0, 120.0
 # Longest a settled turn's adapter may hold its adopted crash marker before the follower is claimed.
 _MARKER_RELEASE_WAIT_S = 60.0
 # True in the admitting task once ``admit_native``'s shielded ledger write began: a caller cancelled
@@ -112,6 +115,40 @@ class LiveSession:
         it alone, on its own key, and reach its app viewers only (gateway/session_detached.py)."""
         from gateway.session_detached import detached_route_of
         return detached_route_of(self.source) is not None
+
+
+def _patient_write(write, recheck, on_wait):
+    """``write()`` in a worker thread, waiting out a held state.db writer (#6594). A writer held past its
+    patience refuses before BEGIN, and a lock at COMMIT rolls back, so nothing committed and the same
+    write (same request id, same capture) is safe to rerun. ``on_wait()`` runs on each refusal;
+    ``recheck()`` runs before each rerun and raises to end the wait. The last refusal is raised once
+    ``_ADMIT_LOCK_PATIENCE_S`` has passed. Callbacks that follow a commit run once, outside this loop."""
+    import time
+    deadline, backoff = None, 0.0
+    while True:
+        try:
+            return write()
+        except sqlite3.OperationalError as exc:
+            if not is_sqlite_lock_error(exc):
+                raise
+            now = time.monotonic()
+            deadline = now + _ADMIT_LOCK_PATIENCE_S if deadline is None else deadline
+            if now >= deadline:
+                raise
+            backoff = min(max(backoff * 2, _ADMIT_RETRY_MIN_S), _ADMIT_RETRY_MAX_S)
+            logging.getLogger(__name__).warning(
+                'Native admission waiting on the state.db writer (%s); retrying in %.1fs', exc, backoff)
+            on_wait()
+            time.sleep(min(backoff, max(0.0, deadline - now)))
+            recheck()
+
+
+async def _best_effort(awaitable):
+    """Await cleanup or a notice whose failure must not replace the caller's own outcome."""
+    try:
+        await awaitable
+    except Exception:
+        logging.getLogger(__name__).warning('Best-effort admission follow-up failed', exc_info=True)
 
 
 def _log_drain_failure(task):
@@ -561,7 +598,7 @@ class SessionAuthority:
                         # Before the shielded write starts, no row can own these bytes. A cancelled copy
                         # arranges its own completion cleanup in prepare_native; other failures clean here.
                         if not scope.write_started:
-                            await abandon_capture(scope)
+                            await _best_effort(abandon_capture(scope))
                         raise
 
     @contextlib.asynccontextmanager
@@ -626,8 +663,17 @@ class SessionAuthority:
         )
         source = restore_native_source(payload)  # no re-hash of the just-captured media on the loop
         from gateway.session_runtime_workers import tracked_write
-        ref = self._publish_route(source, *await self._through_writer_lock(
-            event, fence, partial(tracked_write, self, partial(self._reserve_route, source))))
+        from gateway import session_retry_admission
+        rewrite = session_retry_admission.take(event, self.db)
+        # A held writer refuses before BEGIN: both writes wait it out in their worker thread (#6594).
+        on_wait = self._waiting_notice(event, fence, rewrite)
+
+        def recheck():  # a drain, retirement, or a later /stop or /new of the chat ends the wait
+            self._require_admission_open()
+            if fence is not None:
+                fence()
+        ref = self._publish_route(source, *await tracked_write(
+            self, partial(_patient_write, partial(self._reserve_route, source), recheck, on_wait)))
         identity = json.dumps([source.profile, source.platform.value, source.chat_id,
                                source.thread_id, source.user_id], separators=(',', ':'))
         request_id = str(native['event']['message_id'] or native.get('recovery_id') or uuid.uuid4().hex)
@@ -635,8 +681,6 @@ class SessionAuthority:
             request_id += ':edit:' + revision  # an edit is its own input, not a changed replay of the send
         committed = [ref]  # the row's target: the write may retarget a rotated-away reservation
         # A /retry re-send carries its transcript rewrite: it commits in this admission's own write.
-        from gateway import session_retry_admission
-        rewrite = session_retry_admission.take(event, self.db)
 
         def admitted(row):
             committed[0] = SessionRef(self.profile_id, row.get('target_session_id') or ref.session_id)
@@ -644,82 +688,70 @@ class SessionAuthority:
                 rewrite.on_commit()
             return self._admitted(committed[0], event, row)
         from gateway.session_ingress_media import _lease_scope
+        if (scope := _lease_scope.get()) is not None:
+            scope.write_started = True
+        native_write_started.set(True)  # shielded from here: a cancelled caller may still commit
+        return await tracked_write(self, partial(
+            self._admit_native_write, principal_id='messaging:' + identity, session_id=ref.session_id,
+            request_id=request_id, payload=payload,
+            authorize=session_retry_admission.compose(rewrite, self._admission_gate(fence)),
+            raw=getattr(event, 'raw_message', None), recheck=recheck, on_wait=on_wait),
+            then=admitted, ordered=True, after=lambda _receipt: self._schedule_admitted(committed[0]))
 
-        def commit():
-            if (scope := _lease_scope.get()) is not None:
-                scope.write_started = True
-            native_write_started.set(True)  # shielded from here: a cancelled caller may still commit
-            return tracked_write(self, partial(
-                self._admit_native_write, principal_id='messaging:' + identity, session_id=ref.session_id,
-                request_id=request_id, payload=payload,
-                authorize=session_retry_admission.compose(rewrite, self._admission_gate(fence)),
-                raw=getattr(event, 'raw_message', None)),
-                then=admitted, ordered=True, after=lambda _receipt: self._schedule_admitted(committed[0]))
-        return await self._through_writer_lock(event, fence, commit)
-
-    async def _through_writer_lock(self, event, fence, write):
-        """``await write()`` until the state.db writer lets it through. A writer held past its patience
-        refuses before BEGIN, so nothing committed and the same write (same request id, same capture)
-        is retried with capped backoff: a person's message is never dropped on a busy store (#6594).
-        A messaging input's chat is told once that it is waiting. A drain, retirement, or a later
-        /stop or /new of the chat ends the wait through its own refusal."""
-        from gateway.session_ingress_media import _lease_scope
-        backoff, told = 0.0, False
-        while True:
-            try:
-                return await write()
-            except sqlite3.OperationalError as exc:
-                if not is_sqlite_lock_error(exc):
-                    raise
-                if (scope := _lease_scope.get()) is not None:
-                    scope.write_started = False  # nothing owns the capture: a cancel now releases it
-                native_write_started.set(False)
-                backoff = min(max(backoff * 2, _ADMIT_RETRY_MIN_S), _ADMIT_RETRY_MAX_S)
-                import logging
-                logging.getLogger(__name__).warning(
-                    'Native admission waiting on the state.db writer (%s); retrying in %.1fs', exc, backoff)
-                if not told:
-                    told = True
-                    await self._tell_admission_waiting(event, fence)
-                await asyncio.sleep(backoff)
-                self._require_admission_open()
-                if fence is not None:
-                    fence()
-
-    async def _tell_admission_waiting(self, event, fence):
-        """A temporary notice in the person's chat, deleted once the message's own reply lands."""
+    def _waiting_notice(self, event, fence, rewrite):
+        """Called from a worker thread when a held writer refused this admission: the person's chat is
+        told once, by a task that never gates the retry. Only a fenced messaging input has a chat
+        waiting on it (its route's /stop and /new end the wait); a /retry re-send's notice would
+        outlive its delivery, so it waits silently."""
         from gateway.session_refusals import internal_input
-        if fence is None or internal_input(event):
-            return  # only a person's messaging input has a chat waiting on it
-        adapter_for = getattr(self.runner, '_delivery_adapter_for', None)
-        send = getattr(self.runner, '_send_busy_reply', None)
-        adapter = adapter_for(event.source) if adapter_for is not None else None
-        if adapter is None or send is None:
-            return
-        from agent.i18n import t
-        try:
-            await send(event, adapter, t('gateway.busy.storage_wait'), temporary=True)
-        except Exception:
-            import logging
-            logging.getLogger(__name__).warning('Storage-wait notice failed', exc_info=True)
+        if fence is None or rewrite is not None or internal_input(event):
+            return lambda: None
+        loop, told = asyncio.get_running_loop(), threading.Event()
 
-    def _admit_native_write(self, *, principal_id, session_id, request_id, payload, authorize, raw=None):
+        def on_wait():
+            if not told.is_set():
+                told.set()
+                loop.call_soon_threadsafe(self._spawn_waiting_notice, event)
+        return on_wait
+
+    def _spawn_waiting_notice(self, event):
+        tasks = self.__dict__.setdefault('_waiting_notice_tasks', set())
+        task = asyncio.get_running_loop().create_task(_best_effort(self._send_waiting_notice(event)))
+        tasks.add(task)
+        task.add_done_callback(tasks.discard)
+
+    async def _send_waiting_notice(self, event):
+        """A temporary notice, deleted once the message's own reply lands."""
+        adapter = self.runner._delivery_adapter_for(event.source)
+        if adapter is not None:
+            from agent.i18n import t
+            await self.runner._send_busy_reply(event, adapter, t('gateway.busy.storage_wait'), temporary=True)
+
+    def _admit_native_write(self, *, principal_id, session_id, request_id, payload, authorize, raw=None,
+                            recheck=None, on_wait=None):
         # Off the loop and in admission order: the redelivery reconcile reads the ledger it decides
         # against, so a concurrent first delivery of the same message cannot slip between them.
         from gateway.session_ingress_media import drop_capture_lease, reconcile_native_retry, release_unheld_media
         fresh = payload.get('native_text_v1', {}).get('media', [])
         session_id = self._current_owner(session_id)
-        try:
-            payload = reconcile_native_retry(self.db, principal_id=principal_id, session_id=session_id,
-                                             request_id=request_id, payload=payload, raw=raw)
+
+        def write():
+            reconciled = reconcile_native_retry(self.db, principal_id=principal_id, session_id=session_id,
+                                                request_id=request_id, payload=payload, raw=raw)
             return admit_session_input(self.db, epoch=self.epoch, principal_id=principal_id, session_id=session_id,
-                                       request_id=request_id, payload=payload, _authorize_write=authorize)
-        except Exception as exc:
-            if isinstance(exc, sqlite3.OperationalError) and is_sqlite_lock_error(exc):
-                raise  # refused before commit: the retry reuses this capture (``_through_writer_lock``)
+                                       request_id=request_id, payload=reconciled, _authorize_write=authorize)
+        try:
+            return _patient_write(write, recheck, on_wait) if recheck is not None else write()
+        except Exception:
             # A refused admission owns nothing it captured (unless another admission holds the same bytes).
             drop_capture_lease()
-            release_unheld_media(self.db, fresh, retain_history=False)
+            try:
+                release_unheld_media(self.db, fresh, retain_history=False)
+            except sqlite3.OperationalError as exc:  # the refusal stands; the writer is still held
+                if not is_sqlite_lock_error(exc):
+                    raise
+                logging.getLogger(__name__).warning(
+                    'Refused native admission kept %d captured file(s): state.db writer busy', len(fresh))
             raise
 
     def _current_owner(self, session_id):

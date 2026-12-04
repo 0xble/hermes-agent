@@ -774,6 +774,7 @@ gateway:
     drain_rejected: "⏳ O gateway está {action} e não está aceitando outro turno agora."
     drain_rejected_new_work: "⏳ O gateway está {action} e não está aceitando novo trabalho agora."
     storage_wait: "⏳ O armazenamento do Hermes está ocupado agora. Sua mensagem está na fila e será processada assim que ele liberar."
+    storage_unsaved: "⚠️ O armazenamento do Hermes continuou ocupado, então esta mensagem não foi salva. Envie de novo em um minuto."
     demoted_tail: " — sua mensagem está na fila para quando ele terminar (use /stop para cancelar tudo)."
     deferred_dropped: "⚠️ `/{command}` não foi executado: o Hermes reiniciou ou reconectou antes. Envie novamente se ainda precisar."
     elapsed_min: "{minutes} min decorridos"

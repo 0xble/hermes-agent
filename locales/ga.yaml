@@ -774,6 +774,7 @@ gateway:
     drain_rejected: "⏳ Tá an gateway {action} agus ní ghlacann sé le seal eile faoi láthair."
     drain_rejected_new_work: "⏳ Tá an gateway {action} agus ní ghlacann sé le hobair nua faoi láthair."
     storage_wait: "⏳ Tá stóráil Hermes gnóthach anois. Tá do theachtaireacht sa scuaine agus rithfidh sí a luaithe a bheidh sí saor."
+    storage_unsaved: "⚠️ D'fhan stóráil Hermes gnóthach, mar sin níor sábháladh an teachtaireacht seo. Seol arís í i gceann nóiméid."
     demoted_tail: " — tá do theachtaireacht i scuaine go dtí go gcríochnóidh sé (úsáid /stop chun gach rud a chealú)."
     deferred_dropped: "⚠️ Níor ritheadh `/{command}`: atosaíodh nó athcheanglaíodh Hermes roimhe sin. Seol arís é más gá duit fós."
     elapsed_min: "{minutes} nóim caite"

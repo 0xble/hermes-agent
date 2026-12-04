@@ -1,6 +1,7 @@
 """Trusted messaging admission and the existing TurnRunner invocation boundary."""
 import asyncio
 import logging
+import sqlite3
 from contextvars import ContextVar
 from contextlib import asynccontextmanager, nullcontext
 from dataclasses import replace
@@ -85,6 +86,18 @@ async def admit_message(authority, event):
             raise
         # Nothing was committed (main's busy-queue cap): say so instead of a generic turn error.
         return QUEUE_FULL_REPLY if user_notice_due(authority, event, exc.reason) else None
+    except sqlite3.OperationalError as exc:
+        from hermes_state_errors import is_sqlite_lock_error
+        if not is_sqlite_lock_error(exc):
+            raise
+        # The writer stayed held past the admission's own retries (``_patient_write``): nothing was
+        # committed. Say so plainly instead of a generic turn error (#6594).
+        logger.warning('Native message %s not admitted: state.db writer still held (%s)',
+                       getattr(event, 'message_id', None), exc)
+        if internal_input(event) or not user_notice_due(authority, event, 'storage_busy'):
+            return None
+        from agent.i18n import t
+        return t('gateway.busy.storage_unsaved')
     finally:
         messaging_admission.reset(ingress)
     if receipt.status == 'terminal':

@@ -774,6 +774,7 @@ gateway:
     drain_rejected: "⏳ Gateway {action} und nimmt gerade keinen weiteren Zug an."
     drain_rejected_new_work: "⏳ Gateway {action} und nimmt gerade keine neue Arbeit an."
     storage_wait: "⏳ Der Hermes-Speicher ist gerade ausgelastet. Deine Nachricht ist eingereiht und läuft, sobald er frei ist."
+    storage_unsaved: "⚠️ Der Hermes-Speicher blieb ausgelastet, daher wurde diese Nachricht nicht gespeichert. Sende sie in einer Minute erneut."
     demoted_tail: " — Ihre Nachricht ist eingereiht, bis der Vorgang abgeschlossen ist (mit /stop alles abbrechen)."
     deferred_dropped: "⚠️ `/{command}` wurde nicht ausgeführt: Hermes wurde vorher neu gestartet oder neu verbunden. Sende es erneut, falls du es noch brauchst."
     elapsed_min: "{minutes} Min. vergangen"
