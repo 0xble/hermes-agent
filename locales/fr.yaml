@@ -891,6 +891,8 @@ gateway:
     drain_queued: "⏳ Gateway {action} — mis en file pour le prochain tour, une fois qu'il sera de retour."
     drain_rejected: "⏳ Le gateway est {action} et n'accepte pas d'autre tour pour le moment."
     drain_rejected_new_work: "⏳ Le gateway est {action} et n'accepte pas de nouveau travail pour le moment."
+    storage_wait: "⏳ Le stockage de Hermes est occupé pour le moment. Ton message est en file d'attente et sera traité dès qu'il se libère."
+    storage_unsaved: "⚠️ Le stockage de Hermes est resté occupé, ce message n'a donc pas été enregistré. Renvoie-le dans une minute."
     demoted_tail: " — votre message est mis en file jusqu'à ce qu'il termine (utilisez /stop pour tout annuler)."
     deferred_dropped: "⚠️ `/{command}` n'a pas été exécuté : Hermes a redémarré ou s'est reconnecté avant. Renvoyez-le si vous en avez encore besoin."
     elapsed_min: "{minutes} min écoulées"

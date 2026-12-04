@@ -100,6 +100,8 @@ def writer_mutex_until(lock, deadline, *, db=None, site=None, strict=False):
     recorded: no SQL, parameters or frame locals."""
     waited_from = time.monotonic()
     acquired = not (strict and deadline <= waited_from) and lock.acquire(timeout=max(0.0, deadline - waited_from))
+    from agent.turn_timing import add_wait
+    add_wait("state_mutex", time.monotonic() - waited_from)
     if acquired and strict and time.monotonic() >= deadline:
         lock.release()
         acquired = False

@@ -5019,10 +5019,11 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
             (obligation_id, event, delivery_adapter) if obligation_id is not None else None)
         outbound_stamp = None
         try:
-            from gateway.reply_latency import delivery_scope, record_final_reply
+            from gateway.reply_latency import delivery_scope, mark_send_enqueued, record_final_reply
             from gateway.outbound_reply import reply_uid_for_final
             receipt = getattr(event, "_terminal_reply_latency_receipt",
                               getattr(event, "_reply_latency_receipt", None))
+            mark_send_enqueued(receipt)
             with delivery_scope(receipt, "text_send"):
                 result = await delivery_adapter._send_with_retry(
                     chat_id=event.source.chat_id, content=text_content, reply_to=reply_to, metadata=metadata)
