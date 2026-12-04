@@ -2327,8 +2327,6 @@ class GatewayInboundMixin(
                     await asyncio.to_thread(
                         retire_lease_wait, self, event, discard=not _preserve_lease_wait_on_shutdown,
                     )
-            if not getattr(event, "_turn_marker_handoff", False):
-                await self._clear_durable_active_turn(event)
             # Release only this turn's generation. Eviction may immediately admit a replacement
             # through the cold path; an unconditional release here would then clear the replacement
             # sentinel/agent and lease. Reset/stop release their stale slot before installing a
@@ -2337,6 +2335,10 @@ class GatewayInboundMixin(
             # Turn lease is keyed by (routing key, run generation) so this unwind can only free
             # the lease its own turn acquired, never a newer turn's.
             self._release_turn_lease(_quick_key, _run_generation)
+            # Marker cleanup awaits state.db: a cancellation there must not skip the two releases
+            # above (port of upstream #130341). Its CAS token keeps it from clearing a successor's.
+            if not getattr(event, "_turn_marker_handoff", False):
+                await self._clear_durable_active_turn(event)
             # Deferred commands wait for the runner's turn, not the adapter task that received them:
             # the two can diverge (an internal wake running after /stop), so resume them here.
             _deferred_adapter = self._delivery_adapter_for(source)

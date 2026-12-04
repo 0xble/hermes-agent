@@ -823,6 +823,18 @@ class SessionCompressionMixin:
                 last_notice_at = now
             time.sleep(min(max(0.01, float(poll_interval_seconds)), remaining))
 
+    def session_turn_lease_row(self, session_id: str) -> Optional[tuple[str, float]]:
+        """``(holder, expires_at)`` of the conversation's turn lease (live or expired), or None.
+        Diagnostic only: lease-wait logs name who the waiter queued behind."""
+        if not session_id:
+            return None
+        with self._read_ctx() as conn:
+            row = conn.execute(
+                "SELECT holder, expires_at FROM session_turn_leases WHERE conversation_id = ?",
+                (self._session_turn_lease_key_on_conn(conn, session_id),),
+            ).fetchone()
+        return None if row is None else (str(row[0]), float(row[1]))
+
     def session_turn_lease_expires_at(self, session_id: str, holder: str) -> Optional[float]:
         """Committed ``expires_at`` of ``holder``'s turn lease, or None when it does not hold it."""
         if not session_id or not holder:

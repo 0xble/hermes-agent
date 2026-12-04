@@ -316,3 +316,55 @@ def test_interrupt_turn_only_while_active():
     assert calls == ["lost"] and lease.interrupt_message == "lost"
     lease.deactivate_after_liveness_abort()
     assert lease.stop.is_set() and lease.is_turn_active() is False
+
+
+def test_release_refused_by_a_busy_db_retries_until_the_row_is_gone(tmp_path, monkeypatch):
+    """Real SessionDB + a real second-connection write lock: one locked DELETE used to log
+    "Failed to release" and leave the row for its full TTL, so the session's next turn waited
+    up to 5 min behind a finished one. The refused release now lands once the lock clears."""
+    import hermes_state
+    from agent import turn_facade_lease
+
+    monkeypatch.setattr(turn_facade_lease, "_RELEASE_RETRY_INTERVAL_S", 0.05)
+    path = tmp_path / "state.db"
+    db = hermes_state.SessionDB(path)
+    db.create_session("s1", source="test")
+    assert db.try_acquire_session_turn_lease("s1", "h")
+    monkeypatch.setattr(db, "_WRITE_PATIENCE_S", 0.2)
+    agent = SimpleNamespace(session_id="s1", _active_session_turn_lease_holder="h",
+                            _active_session_turn_lease_ttl_seconds=LEASE_TTL_SECONDS)
+    lease = DurableTurnLease(agent, db, "s1", "h", expires_at=db.session_turn_lease_expires_at("s1", "h"))
+
+    blocker = sqlite3.connect(path, timeout=0)  # health: allow HX015 -- test-owned lock holder on a tmp db
+    blocker.execute("BEGIN IMMEDIATE")
+    try:
+        lease.release()
+        assert db.session_turn_lease_expires_at("s1", "h") is not None, "the lock must have refused the first release"
+        assert agent._active_session_turn_lease_holder is None
+    finally:
+        blocker.rollback()
+        blocker.close()
+    deadline = time.monotonic() + 10
+    while db.session_turn_lease_expires_at("s1", "h") is not None and time.monotonic() < deadline:
+        threading.Event().wait(0.05)
+    assert db.session_turn_lease_expires_at("s1", "h") is None
+    assert db.try_acquire_session_turn_lease("s1", "successor")
+
+
+def test_lease_wait_is_logged_with_holder_and_outcome(caplog):
+    class _HeldDb(_Db):
+        def session_turn_lease_row(self, session_id):
+            return ("pid=42:turn=s1:t:prev:platform=telegram", time.time() + 60)
+
+        def acquire_session_turn_lease(self, session_id, holder, **kwargs):
+            kwargs["on_wait"](0.5)
+            return True
+
+    agent = _agent(_HeldDb(exists=False))  # no row to reload: this test is about the wait log
+    with caplog.at_level("INFO", logger="run_agent"):
+        admission = _admit(agent)
+    assert admission.lease is not None
+    text = "\n".join(r.getMessage() for r in caplog.records)
+    assert "lease wait started" in text and "pid=42:turn=s1:t:prev:platform=telegram" in text
+    assert "outcome=acquired" in text
+    assert any("previous turn" in str(s) for s in agent.statuses)
