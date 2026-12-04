@@ -23,8 +23,20 @@ def test_rewind_has_existing_semantics_with_atomic_retry(store):
     assert [m['content'] for m in get_messages(holder, 's')] == ['first', 'reply']
     assert message_count(holder, 's') == 3
     assert get_session(holder, 's')['runtime_generation'] == 1
+    append_messages_batch(holder, 's', [
+        {'role': 'user', 'content': 'later ask'},
+        {'role': 'assistant', 'content': 'later reply'},
+    ])
+    before = _rewind_state(holder)
     assert mutate_runtime_session(holder, **args)[0] == receipt
+    assert _rewind_state(holder) == before
+    with pytest.raises(AuthorityRefusal, match='revision_conflict'):
+        mutate_runtime_session(holder, **{**args, 'request_id': 'stale-rewind'})
+    assert _rewind_state(holder) == before
     assert get_session(holder, 's')['rewind_count'] == 1
+    assert [m['content'] for m in get_messages(holder, 's')] == [
+        'first', 'reply', 'later ask', 'later reply',
+    ]
 
 
 def test_rewind_refuses_queued_work(store):
