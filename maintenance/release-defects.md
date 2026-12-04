@@ -1471,6 +1471,5 @@ Contract tests: `tests/gateway/test_admission_canary.py`, `tests/hermes_cli/test
   Use the latest run's error as evidence, retain the operator reset and legacy failure
   fallbacks, and ignore worker output attached to a neutral reclaim as well as a crash.
   Keep the fork's existing cooldown order and dispatch locations.
-- Guard: `test_respawn_guard_uses_latest_run_for_quota_or_auth` in
-  `tests/hermes_cli/test_kanban_db.py`.
+- Guard: `tests/hermes_cli/kanban_db/test_respawn_guard.py`.
 - Retire on sync once the upstream guard passes the fork's neutral-reclaim regression.

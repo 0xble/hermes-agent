@@ -1614,18 +1614,10 @@ def check_respawn_guard(
 ) -> Optional[str]:
     """Return a guard reason if ``task_id`` should NOT be re-spawned, else None.
 
-    Called per ready/review row before any claim attempt. Priority order:
-    ``"infrastructure_cooldown"`` (latest run is a ``spawn_failed`` the host
-    refused — no restart-safe scope — or a ``crashed`` managed worker lost to
-    its channel, within the cooldown; never counted),
-    ``"rate_limit_cooldown"`` (latest run ``rate_limited`` within the cooldown;
-    checked BEFORE ``blocker_auth`` because the requeue stamps a quota-flavored
-    ``last_failure_error`` that would otherwise park the task forever — that
-    path never increments ``consecutive_failures``), ``"blocker_auth"``
-    (quota/auth pattern; the breaker still trips eventually), then for the
-    ready lane only ``"recent_success"`` (completed run within the window,
-    unless an explicit re-queue followed it). PR URLs in comments are not
-    admission evidence. Workers reconcile delivery at their work boundary.
+    Both lanes check infrastructure cooldown, provider cooldown, and then
+    authentication evidence before claiming. A recent success holds only the
+    ready lane until the success window expires or an operator requeues it.
+    Workers reconcile previous delivery. A PR URL in a comment cannot block admission.
     """
     row = conn.execute(
         "SELECT last_failure_error FROM tasks WHERE id = ?",
