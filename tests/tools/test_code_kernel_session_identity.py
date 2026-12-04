@@ -147,17 +147,36 @@ def test_key_without_a_session_id_carries_no_partial_identity(monkeypatch):
     assert _identity_turn(gateway_key="k") == "<unset>|<unset>|<unset>"
 
 
-def test_remote_kernel_cell_request_carries_the_overlay(monkeypatch):
-    written = {}
-
-    def fake_write(_env, path, body, **_):
-        written[path] = json.loads(body)
-    monkeypatch.setattr(code_kernel_remote, "_remote_write", fake_write)
+def test_remote_kernel_cell_request_carries_the_callers_identity(monkeypatch):
+    written = []
+    monkeypatch.setattr(code_kernel_remote, "_remote_write",
+                        lambda _env, _path, body, **_: written.append(json.loads(body)))
     kernel = code_kernel_remote.RemoteKernel(None, "ssh", "/k", "1", "token", "owner")
     monkeypatch.setattr(kernel, "sh", lambda *_a, **_k: json.dumps({"status": "ok"}))
-    code_kernel_remote._run_remote_cell(kernel, "pass", 5, {"HERMES_SESSION_ID": "remote-sess"})
-    (request,) = written.values()
-    assert request["env"] == {"HERMES_SESSION_ID": "remote-sess"}
+    monkeypatch.setattr("tools.code_execution_tool._rpc_poll_loop", lambda *_a, **_k: None)
+
+    def turn():
+        with scoped_current_session_id("remote-sess"), scoped_session_key("remote-key"):
+            code_kernel_remote._run_attached_cell(
+                kernel, ("owner",), "pass", env=None, task_env_id="turn", sandbox_tools=frozenset(),
+                timeout=5, max_tool_calls=1, reused=True, state_reset=False, state_lost=False)
+    contextvars.copy_context().run(turn)
+    (request,) = written
+    assert request["env"]["HERMES_SESSION_ID"] == "remote-sess"
+    assert request["env"]["HERMES_SESSION_KEY"] == "remote-key"
+
+
+def test_missing_session_context_clears_identity(monkeypatch):
+    import builtins
+    real_import = builtins.__import__
+
+    def no_gateway(name, *args, **kwargs):
+        if name == "gateway.session_context":
+            raise ImportError(name)
+        return real_import(name, *args, **kwargs)
+    monkeypatch.setattr(builtins, "__import__", no_gateway)
+    overlay = session_identity_env("ignored")
+    assert overlay and all(value is None for value in overlay.values())
 
 
 def test_scrub_keeps_stripping_session_identity_workspace_and_secrets():
