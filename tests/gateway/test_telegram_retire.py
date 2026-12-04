@@ -910,9 +910,11 @@ async def test_a_refused_retry_keeps_activity_recorded_meanwhile(runtime, monkey
 @pytest.mark.asyncio
 async def test_a_retiring_topic_cannot_create_new_topics(runtime):
     from gateway.telegram_topic_sessions import TopicRequestError, TopicSpec, create_topic_session
+    runtime.adapter._create_dm_topic = AsyncMock()
     await retire.request(runtime, runtime.source)
     with pytest.raises(TopicRequestError, match="retiring"):
         await create_topic_session(runtime, runtime.source, TopicSpec(name="Successor"))
+    runtime.adapter._create_dm_topic.assert_not_awaited()
 
 
 @pytest.mark.asyncio
