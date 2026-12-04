@@ -36,14 +36,18 @@ async def _owner(tmp_path, monkeypatch, run_job):
     return runner, authority
 
 
-def _slow_store(monkeypatch, slow, probe):
-    """Every SessionDB read and write is held by ``probe`` while ``slow`` is set, on whatever thread."""
+def _slow_store(monkeypatch, slow, probe, read_held=lambda: None):
+    """Every SessionDB read and write is held by ``probe`` while ``slow`` is set, on whatever thread.
+
+    ``read_held`` runs on the reading thread after the probe held a read, so a test can record which
+    of the operations it covers were measured."""
     from hermes_state import SessionDB
     read, write = SessionDB._read_ctx, SessionDB._execute_write
 
     def _read_ctx(self, *args, **kwargs):
         if slow.is_set():
             probe.hold('a SessionDB read')
+            read_held()
         return read(self, *args, **kwargs)
 
     def _execute_write(self, *args, **kwargs):
@@ -66,15 +70,22 @@ async def test_cron_owner_polls_keep_the_loop_ticking_on_slow_storage(tmp_path, 
         return (True, 'doc', 'answer', None)
     runner, _authority = await _owner(tmp_path, monkeypatch, run_job)
     slow, probe = threading.Event(), LoopProgressProbe()
-    _slow_store(monkeypatch, slow, probe)
+    current, measured = threading.local(), set()  # the owner operation a read serves; those the probe held
+
+    def read_held():
+        if getattr(current, 'op', None):
+            measured.add(current.op)
+    _slow_store(monkeypatch, slow, probe, read_held)
     from gateway import session_cron
-    read_admission, polled = session_cron._read_admission, set()
+    read_admission = session_cron._read_admission
 
     def _read_admission(db, admission_id, with_result):
-        # Which owner operation a slowed admission read served: ``status`` reads the result, ``cancel`` never does.
-        if slow.is_set():
-            polled.add('status' if with_result else 'cancel')
-        return read_admission(db, admission_id, with_result)
+        # ``status`` reads the result, ``cancel`` never does.
+        current.op = 'status' if with_result else 'cancel'
+        try:
+            return read_admission(db, admission_id, with_result)
+        finally:
+            current.op = None
     monkeypatch.setattr(session_cron, '_read_admission', _read_admission)
     wanted = {'status', 'cancel'} if cancelled else {'status'}
     cancel = threading.Event()
@@ -88,7 +99,7 @@ async def test_cron_owner_polls_keep_the_loop_ticking_on_slow_storage(tmp_path, 
         slow.set()
         # Several polls, including every operation under test, wait on slowed storage; a stall is
         # recorded the moment one happens.
-        await async_wait_until(lambda: (probe.proven >= 4 and polled >= wanted) or probe.stalls, timeout=30,
+        await async_wait_until(lambda: (probe.proven >= 4 and measured >= wanted) or probe.stalls, timeout=30,
                                what='cron polls to read slowed storage')
     finally:
         slow.clear()
