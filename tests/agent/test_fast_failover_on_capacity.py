@@ -163,15 +163,18 @@ def test_fast_failover_retry_wait_cap_survives_adaptive_backoff():
     assert wait == 5.0
 
 
-def test_same_overload_without_fallback_keeps_retry_after():
+@pytest.mark.real_retry_backoff
+def test_same_overload_without_fallback_retries_within_30_seconds_not_retry_after():
+    """With no fallback left, a 320 s Retry-After on an overload is a ceiling, not a forecast."""
     error = _Err(503, "server_is_overloaded", retry_after=320)
     agent = _Agent(fallback=False)
-    assert not fast_failover_on_provider_outage(agent, _classified(error), error)
+    classified = _classified(error)
+    assert not fast_failover_on_provider_outage(agent, classified, error)
     wait = compute_error_backoff(
         agent, error, retry_count=1, max_retries=3, is_rate_limited=False,
-        is_zai_coding_overload=False, base_url="http://proxy", model="primary",
+        is_zai_coding_overload=False, base_url="http://proxy", model="primary", classified=classified,
     )
-    assert wait == 320
+    assert 10.0 <= wait <= 30.0
 
 
 def test_auth_unavailable_is_capacity_but_real_401_is_not():
