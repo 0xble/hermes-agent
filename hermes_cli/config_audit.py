@@ -472,8 +472,11 @@ def edit_with_audit(config_path, editor: str) -> None:
     from hermes_cli.config_backend import ConfigWriteError
     try:
         # health: allow HX006 -- interactive child: the user's editor runs until they save and quit
-        audited_external_edit(config_path,
-                              lambda edited_path: subprocess.run([editor, str(edited_path)], check=False))
+        audited_external_edit(
+            config_path,
+            # health: allow HX006 -- interactive editor intentionally runs until the user exits
+            lambda edited_path: subprocess.run([editor, str(edited_path)], check=False, timeout=86400),
+        )
     except ConfigWriteError as exc:
         _exit_invalid(f"Error: {exc}")
 
@@ -498,7 +501,9 @@ def audited_external_edit(config_path, edit: Callable[[Path], Any]) -> Any:
     overwritten, and a file that does not parse is repaired rather than refused."""
     import shutil
     import tempfile
+    from ruamel.yaml.error import YAMLError
     from hermes_cli.config_backend import ConfigWriteError, read_config_doc
+    from hermes_yaml import safe_load
     from utils import atomic_write_text
     path = Path(config_path)
     _refuse_agent_edit(path)
@@ -511,7 +516,7 @@ def audited_external_edit(config_path, edit: Callable[[Path], Any]) -> Any:
         unparseable = False
     except FileNotFoundError:
         before, unparseable = {}, False
-    except Exception:
+    except (OSError, UnicodeError, ValueError, TypeError, YAMLError):
         before, unparseable = {}, True
     with tempfile.TemporaryDirectory() as scratch:
         copy = Path(scratch) / path.name
@@ -522,9 +527,8 @@ def audited_external_edit(config_path, edit: Callable[[Path], Any]) -> Any:
         result = edit(copy)
         edited_text = copy.read_text(encoding="utf-8")
     try:
-        from hermes_yaml import safe_load
         edited = safe_load(edited_text) or {}
-    except Exception:
+    except (OSError, UnicodeError, ValueError, TypeError, YAMLError):
         edited = None
     if not unparseable and not isinstance(edited, dict):
         raise ConfigWriteError(
