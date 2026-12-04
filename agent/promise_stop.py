@@ -140,11 +140,9 @@ def turn_has_wake_handle(messages: Iterable[dict] | None) -> bool:
 
 
 def _guard_applies(agent: Any) -> bool:
-    try:
-        from agent.delegation_context import is_delegated_child_context
-        from gateway.session_context import session_is_messaging_surface
-    except Exception:
-        return False
+    from agent.delegation_context import is_delegated_child_context
+    from gateway.session_context import session_is_messaging_surface
+
     if is_delegated_child_context() or str(getattr(agent, "platform", "") or "").lower() == "cron":
         return False
     if getattr(agent, "_turn_reply_expected", None) is False:
