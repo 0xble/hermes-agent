@@ -141,6 +141,7 @@ from agent.auxiliary_health import (
     clear_health_after_probe as _clear_auxiliary_health_after_probe,
     fallback_candidate_quarantine_ttl, mark_unhealthy as _mark_auxiliary_health,
     read_health as _read_auxiliary_health, reset_health_state as _reset_auxiliary_health,
+    last_reason as _last_health_reason, probe_owner_scope as _probe_owner_scope,
 )
 from agent.auxiliary_unavailable import (
     AuxiliaryClientUnavailable, clear_nous_credential_failure, missing_provider_credentials_message,
@@ -2460,7 +2461,8 @@ def _relay_aux_call_scope(args: tuple, kwargs: dict):
         "api_mode": "chat_completions",
     })
     try:
-        yield
+        with _probe_owner_scope():  # a recovery probe belongs to this request, whichever thread it runs on
+            yield
     except BaseException as exc:
         _fail_relay_auxiliary_call(exc)
         raise
@@ -3741,16 +3743,15 @@ _LANE_FALLBACK_LABELS = {"auth": aux_errors.AUTH_ERROR, "quota": aux_errors.PAYM
 
 def _primary_route_quarantined(req: "_PreparedAuxRequest", task: Optional[str],
                                main_runtime: Optional[dict[str, Any]]) -> Optional[_RouteQuarantined]:
-    """A route mark written by any task or process applies to every task using that provider and model. Never
-    claims the recovery probe: resolution may already have claimed it for this request."""
+    """A route mark written by any task or process applies to every task using that provider and model. After it
+    expires only the request holding the recovery probe goes through (resolution may already hold it)."""
     provider = _health_provider_for_route(req.resolved_provider, req.client, main_runtime=main_runtime)
     base_url = req.base_info or req.resolved_base_url
-    if not provider or not _candidate_is_unhealthy(
-            provider, task=task, base_url=base_url, model=req.final_model, claim_probe=False):
+    if not provider or not _candidate_is_unhealthy(provider, task=task, base_url=base_url, model=req.final_model):
         return None
-    reasons = _local_health_caches()[2]
-    stored = next((reasons[key] for _m, key, _i in _health_route_candidates(provider, base_url, req.final_model)
-                   if key in reasons), "")
+    reasons, candidates = _local_health_caches()[2], _health_route_candidates(provider, base_url, req.final_model)
+    stored = next((reasons[key] for _m, key, _i in candidates if key in reasons), "") or next(
+        (r for _m, _k, ident in candidates if (r := _health_store_call("read reason", _last_health_reason, ident))), "")
     labels = set(_LANE_FALLBACK_LABELS.values()) | {"auth unavailable", "provider unavailable", "connection error",
                                                     "request timed out", aux_errors.MODEL_NOT_FOUND}
     from agent.auxiliary_health import _failure_lane
@@ -8293,6 +8294,30 @@ def _call_llm_impl(
         extra_headers=extra_headers, api_mode=api_mode, route_info=route_info,
     )
     client, kwargs, request_provider = req.client, req.kwargs, req.request_provider
+
+    def _perform(step: _LadderStep) -> Any:
+        kind, args, kw = _ladder_step_call(step, req, retry_kwargs, candidate_kwargs)
+        if kind == "call":
+            response = _validate_llm_response(_relay_sync_completion(*args, **kw), task)
+            _clear_provider_health(req.request_provider, req.base_info, req.final_model)
+            return response
+        if kind == "retry":
+            response = _retry_same_provider_sync(**kw)
+            _clear_provider_health(req.request_provider, req.base_info, req.final_model)
+            return response
+        return _call_fallback_candidate_sync(*args, **kw)
+
+    def _skip(quarantined: _RouteQuarantined) -> Any:
+        return _drive_ladder(_start_recovery_ladder(
+            _primary_failure(req, quarantined), req, retry_kwargs, task=task, async_mode=False,
+            route_info=route_info), _perform)
+
+    if (quarantined := _primary_route_quarantined(req, task, retry_kwargs["main_runtime"])) is not None:
+        if not stream:
+            return _skip(quarantined)
+        # Callers of stream=True consume chunks: hand back the fallback's answer in that shape.
+        from agent.acp_openai_bridge import completion_to_stream_chunks
+        return completion_to_stream_chunks(_skip(quarantined))
     if stream:
         stream_kwargs = {**kwargs, "stream": True}
         if stream_options:
@@ -8327,24 +8352,6 @@ def _call_llm_impl(
         _clear_provider_health(request_provider, req.base_info, req.final_model)
         return response
 
-    def _perform(step: _LadderStep) -> Any:
-        kind, args, kw = _ladder_step_call(step, req, retry_kwargs, candidate_kwargs)
-        if kind == "call":
-            response = _validate_llm_response(_relay_sync_completion(*args, **kw), task)
-            _clear_provider_health(req.request_provider, req.base_info, req.final_model)
-            return response
-        if kind == "retry":
-            response = _retry_same_provider_sync(**kw)
-            _clear_provider_health(req.request_provider, req.base_info, req.final_model)
-            return response
-        return _call_fallback_candidate_sync(*args, **kw)
-
-    quarantined = _primary_route_quarantined(req, task, retry_kwargs["main_runtime"])
-    if quarantined is not None:
-        return _drive_ladder(_start_recovery_ladder(
-            _primary_failure(req, quarantined), req, retry_kwargs, task=task, async_mode=False,
-            route_info=route_info), _perform)
-
     resp, exc = _outcome(_primary, provider=request_provider, base_url=req.base_info)
     if exc is None:
         return resp
@@ -8359,6 +8366,9 @@ def _call_llm_impl(
                         "retrying same provider after %.1fs before fallback: %s",
                         task or "call", _attempt, _max_transient_retries, _backoff, failure.error)
             time.sleep(_backoff)
+            # A sibling request may have marked the route while this one slept: follow that mark instead.
+            if (quarantined := _primary_route_quarantined(req, task, retry_kwargs["main_runtime"])) is not None:
+                return _skip(quarantined)
             resp, exc = _outcome(_primary)
             if exc is None:
                 return resp
@@ -8443,12 +8453,19 @@ async def _async_call_llm_impl(
         return await _call_fallback_candidate_async(fb_client, fb_model, fb_label, classify_as=classify_as, **kw)
 
     import asyncio
-    # The health store takes a cross-process file lock: keep it off the event loop.
-    quarantined = await asyncio.to_thread(_primary_route_quarantined, req, task, retry_kwargs["main_runtime"])
-    if quarantined is not None:
-        return await _drive_ladder_async(_start_recovery_ladder(
+
+    async def _quarantined_skip() -> tuple[bool, Any]:
+        # The health store takes a cross-process file lock: keep it off the event loop.
+        quarantined = await asyncio.to_thread(_primary_route_quarantined, req, task, retry_kwargs["main_runtime"])
+        if quarantined is None:
+            return False, None
+        return True, await _drive_ladder_async(_start_recovery_ladder(
             _primary_failure(req, quarantined), req, retry_kwargs, task=task, async_mode=True,
             route_info=route_info), _perform)
+
+    skipped, resp = await _quarantined_skip()
+    if skipped:
+        return resp
 
     # Retry ONCE on the same provider for a transient blip before fallback (see call_llm()). (PR #16587)
     resp, exc = await _aoutcome(_primary(provider=request_provider, base_url=req.base_info))
@@ -8463,6 +8480,9 @@ async def _async_call_llm_impl(
             logger.info("Auxiliary %s (async): transient transport error (attempt %d/%d); retrying after %.1fs",
                         task or "call", attempt, retries, backoff)
             await asyncio.sleep(backoff)
+            skipped, resp = await _quarantined_skip()  # a sibling may have marked the route meanwhile
+            if skipped:
+                return resp
             resp, exc = await _aoutcome(_primary())
             if exc is None:
                 return resp

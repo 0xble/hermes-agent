@@ -10,8 +10,13 @@ Gateway pre-analysis describes the images of one message concurrently, bounded
 by `_VISION_PREANALYSIS_CONCURRENCY`, and keeps the descriptions in send order.
 An auxiliary call whose resolved primary route (provider, endpoint and model)
 carries an active unhealthy mark skips that route and starts at the recovery
-ladder's fallback rung, for every task including async vision. A skipped route
-is not re-marked, so its window still ends and a probe can reach it.
+ladder's fallback rung, for every task including async vision and `stream=True`
+callers, which receive the fallback answer as stream chunks. The check repeats
+before each same-provider transient retry, so a mark a sibling request writes
+during backoff stops the retry. A named custom endpoint has 1 health identity
+(`custom:<key>`) whether a task names it bare or prefixed. A skipped route is not
+re-marked, so its window still ends. After it ends, exactly 1 request, the one
+whose scope claimed the recovery probe, reaches the route.
 
 ## Provenance and Adoption
 
