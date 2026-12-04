@@ -286,3 +286,24 @@ async def test_lost_native_head_preserves_human_work_and_drains_only_synthetic(
             assert executed == [] and notices == []
     finally:
         store.close_all_db_handles()
+
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('kind', ['relay_delivery', 'cron_delivery', 'delegation_result'])
+async def test_queued_machine_rows_yield_to_the_person_behind_them(tmp_path, monkeypatch, kind):
+    """A relay, cron or delegation row at the FIFO head must not hold a person's message."""
+    from gateway.session_automation_retry import claimable_head
+
+    store, runner = _runner(tmp_path, monkeypatch, [])
+    _codec(runner)
+    try:
+        rows = [{'admission_id': admission_id, 'principal_id': 'messaging:test', 'payload': snapshot_native(runner, event)}
+                for admission_id, event in (('m1', _producer(kind)), ('m2', _producer(kind)), ('h1', _human()))]
+        assert [is_unattended(row) for row in rows] == [True, True, False]
+
+        head, passing = await claimable_head(None, rows)
+
+        assert head['admission_id'] == 'h1' and passing == ('m1', 'm2')
+    finally:
+        store.close_all_db_handles()
