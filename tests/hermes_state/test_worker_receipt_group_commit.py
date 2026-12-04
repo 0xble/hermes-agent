@@ -188,7 +188,12 @@ def test_late_receipt_waits_for_pending_privacy_transition(store, monkeypatch):
     late_outcome: dict[str, Any] = {}
     late_thread_holder: dict[str, threading.Thread] = {}
     switched_thread_holder: dict[str, threading.Thread] = {}
-    original_admission = incognito.persistence_admission
+    original_shared = incognito._gate.shared
+    begin_seen = threading.Event()
+
+    def trace(sql):
+        if sql.strip().upper() == 'BEGIN IMMEDIATE':
+            begin_seen.set()
 
     def boundary_pending():
         with incognito._gate._cond:
@@ -205,13 +210,14 @@ def test_late_receipt_waits_for_pending_privacy_transition(store, monkeypatch):
             late_outcome['error'] = exc
 
     @contextmanager
-    def admission_barrier():
-        # The shared gate is acquired first. Then queue a private transition and a
-        # late receipt before yield, which is exactly the ordering that production
-        # must protect. _prepare_admission() already froze the leader's cohort.
-        with original_admission() as admitted:
+    def shared_admission_barrier():
+        # Hook the shared gate itself. The leader's cohort has already been frozen
+        # by _prepare_admission(), but BEGIN must not run until the pending boundary
+        # and late receipt have been queued behind this shared admission.
+        with original_shared():
             if not admission_entered.is_set():
                 admission_entered.set()
+                assert not begin_seen.is_set()
                 switched = threading.Thread(target=incognito.register_session,
                                              args=(late['session_id'],))
                 switched.start()
@@ -220,16 +226,17 @@ def test_late_receipt_waits_for_pending_privacy_transition(store, monkeypatch):
                 late_thread = threading.Thread(target=run_late)
                 late_thread.start()
                 assert wait_until(queued_late, timeout=5)
+                assert not begin_seen.is_set()
                 late_thread_holder['thread'] = late_thread
-            yield admitted
-        switched = switched_thread_holder.get('thread')
-        if switched is not None:
-            switched.join(10)
-            assert not switched.is_alive()
+            yield
 
-    monkeypatch.setattr(incognito, 'persistence_admission', admission_barrier)
+    monkeypatch.setattr(incognito._gate, 'shared', shared_admission_barrier)
+    db._conn.set_trace_callback(trace)
     try:
         assert _receipt(db, leader, 1, _activity(7))() == {'value': None}
+        switched = switched_thread_holder['thread']
+        switched.join(10)
+        assert not switched.is_alive()
         late_thread = late_thread_holder['thread']
         late_thread.join(10)
         assert not late_thread.is_alive()
@@ -237,6 +244,7 @@ def test_late_receipt_waits_for_pending_privacy_transition(store, monkeypatch):
         assert late_outcome['error'].reason == 'privacy_denied'
     finally:
         incognito.register_session(late['session_id'], enabled=False)
+        db._conn.set_trace_callback(None)
     assert db.get_session(late['session_id'])['last_activity_at'] is None
     with db._read_ctx() as conn:
         assert conn.execute('SELECT COUNT(*) FROM worker_receipts WHERE execution_id=?',
