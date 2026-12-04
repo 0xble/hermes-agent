@@ -10,6 +10,7 @@ from functools import partial
 import logging
 from threading import Event
 
+from hermes_state_keys import prefix_range
 from hermes_state_local import POLICY_PREFIX, end_idle_local_session, local_receipt
 from hermes_state_runtime import RuntimeStoreError
 
@@ -72,7 +73,7 @@ def _end_idle_acp_sessions(authority, stopped):
         return 0
     with authority.db._read_ctx() as conn:
         ids = [row[0][len(POLICY_PREFIX):] for row in conn.execute(
-            'SELECT key FROM state_meta WHERE key LIKE ?', (POLICY_PREFIX + '%',))]
+            'SELECT key FROM state_meta WHERE key >= ? AND key < ?', prefix_range(POLICY_PREFIX))]
     ended = 0
     for session_id in ids:
         if stopped.is_set():
