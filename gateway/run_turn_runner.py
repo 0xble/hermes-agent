@@ -233,8 +233,8 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
     def _track_progress_result(self, result) -> None:
         """Remember a delivered progress/status message id for end-of-turn cleanup."""
         ctx = self._ctx
-        from gateway.status_delivery import track_progress_card
-        track_progress_card(ctx, result, "tool_progress")
+        if ctx._cleanup_progress and getattr(result, "success", False) and getattr(result, "message_id", None):
+            ctx.track_cleanup_id(str(result.message_id))
 
     def _track_future_cleanup_id(self, fut) -> None:
         try:

@@ -14,9 +14,10 @@ place that knows the message is gone. Telegram additionally fences status callba
 to the originating turn and adapter; receipts arriving after confirmed final
 delivery are deleted through that originating adapter. Every progress or status
 card send logs one `Progress card send:` line (session, generation, event,
-success, message id, and an outcome of `tracked`, `cleaned-late-deleted` or
-`skipped` with a reason), so a card left in the chat can be traced to what
-happened to its id. A split send tracks every chunk id. It adds no config surface.
+success, confirmed message IDs, cleanup outcome and reason), so a card left in
+the chat can be traced to what happened to its ID. Late receipts distinguish
+confirmed deletes from delete failures. Split sends track all IDs in the receipt,
+even if the adapter reports that the full send failed. No configuration changes.
 
 Fork patch identity: `status-cache-after-cleanup`.
 
