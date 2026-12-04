@@ -147,7 +147,7 @@ def session_identity_env(session_id: str | None = None) -> dict[str, str | None]
     try:
         from gateway.session_context import _UNSET, _bound_session_value, session_context_engaged
     except ImportError:
-        return {}
+        return dict.fromkeys(CELL_IDENTITY_ENV + CELL_LOCATION_ENV)
     engaged = session_context_engaged()
 
     def resolve(name: str, explicit: str | None = None) -> str | None:
