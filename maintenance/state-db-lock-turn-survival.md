@@ -54,7 +54,7 @@ Fork patch identity: `state-db-lock-turn-survival`.
   cannot skip them. The marker clear keeps its compare-and-swap token.
 - Every wait behind another turn lease logs a start line naming the holder string (pid,
   turn, platform) and an end line with the waited seconds and outcome (`acquired`,
-  `acquired_after_holder_expiry`, `aborted`, `timed_out`). The user-facing notice says the
+  `aborted`, `timed_out`, `error`). The user-facing notice says the
   previous turn is finishing, since the holder is usually this process's own prior turn.
 
 ## 2026-12-03 dropped messages (#6594)

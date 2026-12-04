@@ -351,6 +351,31 @@ def test_release_refused_by_a_busy_db_retries_until_the_row_is_gone(tmp_path, mo
     assert db.try_acquire_session_turn_lease("s1", "successor")
 
 
+def test_retry_keeps_going_when_the_row_outlives_the_cached_deadline(monkeypatch):
+    """A late flush renews an expired row for another TTL without telling this process, so the
+    cached deadline is only a lower bound. The retry must read the holder-qualified expiry and
+    keep going while the row still names this holder."""
+    from agent import turn_facade_lease
+
+    monkeypatch.setattr(turn_facade_lease, "_RELEASE_RETRY_INTERVAL_S", 0.05)
+    attempts = []
+
+    class _Db:
+        def release_session_turn_lease(self, session_id, holder):
+            attempts.append(time.monotonic())
+            raise sqlite3.OperationalError("database is locked")
+
+        def session_turn_lease_expires_at(self, session_id, holder):
+            return time.time() + 600
+
+    turn_facade_lease.retry_release_until_expiry(_Db(), "s1", "h")
+    deadline = time.monotonic() + 5
+    while len(attempts) < 3 and time.monotonic() < deadline:
+        threading.Event().wait(0.05)
+    assert len(attempts) >= 3
+    assert attempts[-1] - attempts[0] > 0.08
+
+
 def test_lease_wait_is_logged_with_holder_and_outcome(caplog):
     class _HeldDb(_Db):
         def session_turn_lease_row(self, session_id):

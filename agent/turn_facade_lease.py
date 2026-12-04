@@ -37,7 +37,7 @@ _REFRESH_EXPIRY_MARGIN_S = 2.0
 _RELEASE_RETRY_INTERVAL_S = 2.0
 
 
-def retry_release_until_expiry(db, session_id: str, holder: str, deadline: float) -> None:
+def retry_release_until_expiry(db, session_id: str, holder: str) -> None:
     """Keep retrying a release a busy state.db refused, on the shared scheduler, until it lands or
     the lease's own expiry (wall clock) frees the row anyway. Without this, one locked DELETE left
     the next turn on the session waiting out the full TTL behind a finished turn."""
@@ -53,7 +53,14 @@ def retry_release_until_expiry(db, session_id: str, holder: str, deadline: float
             if not is_sqlite_lock_error(exc):
                 logger.error("Failed to release session turn lease: %s", session_id, exc_info=True)
                 return False
-            if time.time() < deadline:
+            # The cached deadline is only a lower bound: a late flush renews an expired row for
+            # another TTL without telling this process. The holder-qualified row is the truth.
+            committed = None
+            try:
+                committed = db.session_turn_lease_expires_at(session_id, holder)
+            except Exception:
+                logger.debug("session turn lease expiry read failed: %s", session_id, exc_info=True)
+            if committed is None or time.time() < committed:
                 return None
             logger.warning("Session turn lease expired before its release landed: %s", session_id)
             return False
@@ -72,7 +79,6 @@ class _LeaseWaitLog:
         self.db, self.session_id, self.waiter = db, session_id, waiter
         self.started_at: Optional[float] = None
         self.holder: Optional[str] = None
-        self.holder_expires_at: Optional[float] = None
 
     def started(self) -> None:
         if self.started_at is not None:
@@ -87,15 +93,13 @@ class _LeaseWaitLog:
             # A busy read must not delay the wait itself: the log names the holder "unknown".
             logger.debug("session turn lease holder read failed: %s", self.session_id, exc_info=True)
         if isinstance(row, tuple) and len(row) == 2:
-            self.holder, self.holder_expires_at = str(row[0]), float(row[1])
+            self.holder = str(row[0])
         logger.info("session turn lease wait started: session=%s waiter=%s holder=%s",
                     self.session_id, self.waiter, self.holder or "unknown")
 
     def finished(self, outcome: str) -> None:
         if self.started_at is None:
             return
-        if outcome == "acquired" and self.holder_expires_at is not None and time.time() >= self.holder_expires_at:
-            outcome = "acquired_after_holder_expiry"
         logger.info("session turn lease wait ended: session=%s waiter=%s holder=%s waited=%.1fs outcome=%s",
                     self.session_id, self.waiter, self.holder or "unknown",
                     time.monotonic() - self.started_at, outcome)
@@ -192,7 +196,7 @@ class DurableTurnLease:
             from hermes_state_errors import is_sqlite_lock_error
 
             if is_sqlite_lock_error(exc):
-                retry_release_until_expiry(self.db, self.session_id, self.holder, self._authority_deadline)
+                retry_release_until_expiry(self.db, self.session_id, self.holder)
             else:
                 logger.error("Failed to release session turn lease: %s", self.session_id, exc_info=True)
         if getattr(agent, "_active_session_turn_lease_holder", None) == self.holder:
@@ -436,15 +440,19 @@ def admit_durable_turn_lease(
             f"⏳ Still finishing the previous turn on this session ({int(elapsed)}s)..."))
 
     authority_floor = time.time()  # every acquisition attempt stamps its expiry after this instant
-    if not db.acquire_session_turn_lease(
-        session_id, holder, ttl_seconds=LEASE_TTL_SECONDS, wait_seconds=LEASE_WAIT_SECONDS,
-        on_wait=_on_wait, on_contended=_on_contended,
-        should_abort=lambda: getattr(agent, "_interrupt_requested", False),
-    ):
-        wait_log.finished("aborted" if getattr(agent, "_interrupt_requested", False) else "timed_out")
-        admission.early_result = _lease_not_acquired_result(agent, session_id, conversation_history,
-                                                            waited=announced)
-        return admission
+    try:
+        if not db.acquire_session_turn_lease(
+            session_id, holder, ttl_seconds=LEASE_TTL_SECONDS, wait_seconds=LEASE_WAIT_SECONDS,
+            on_wait=_on_wait, on_contended=_on_contended,
+            should_abort=lambda: getattr(agent, "_interrupt_requested", False),
+        ):
+            wait_log.finished("aborted" if getattr(agent, "_interrupt_requested", False) else "timed_out")
+            admission.early_result = _lease_not_acquired_result(agent, session_id, conversation_history,
+                                                                waited=announced)
+            return admission
+    except BaseException:
+        wait_log.finished("error")
+        raise
     wait_log.finished("acquired")
 
     # Assign only after admission so the finally cannot release a holder that never owned the
