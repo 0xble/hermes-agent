@@ -170,10 +170,22 @@ def pattern_watch(until_pattern: str | None) -> PatternWatch | None:
     return PatternWatch(until_pattern) if until_pattern else None
 
 
-def timeout_result(session, output: str, effective_timeout: float, guidance: str, timeout_note: str | None) -> dict:
-    """Result for a wait whose window elapsed while the process kept running."""
+def timeout_result(session, task_id: str, effective_timeout: float, guidance: str, timeout_note: str | None) -> dict:
+    """Result for a wait whose window elapsed while the process kept running.
+
+    ``output`` is the caller's view (the owner's hook, then redaction) and ``task_id`` is the
+    process owner's, so the dispatcher applies the same hook a poll result would."""
+    from agent.redact import redact_terminal_output
+    from tools.ansi_strip import strip_ansi
+    from tools.process_registry import _output_tail, transform_process_output
+
+    visible = redact_terminal_output(transform_process_output(
+        strip_ansi(_output_tail(session, 1000)), command=session.command, returncode=None,
+        task_id=str(getattr(session, "task_id", "") or "")), session.command)
     # Not a failure: models re-issued identical waits after misreading this as an error.
-    result = {"status": "timeout", "command": session.command, "output": output, "process_running": True}
+    result = {"status": "timeout", "command": session.command, "output": visible,
+              "task_id": str(getattr(session, "task_id", "") or task_id), "process_running": True,
+              OUTPUT_FINAL: True}
     note = f"Wait window of {effective_timeout}s elapsed — the process is still running. This is not an error."
     if session.started_at:
         note += f" Uptime: {int(time.time() - session.started_at)}s."

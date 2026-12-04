@@ -1681,7 +1681,7 @@ class ProcessRegistry(ProcessReadersMixin, ProcessTerminationMixin, ProcessCheck
                     if interrupted or _is_interrupted():
                         interrupted = True
                         break
-                    remaining = deadline - time.monotonic()
+                    remaining = deadline - _monotonic()
                     if remaining <= 0:
                         break
                     # Reconcile first so orphaned-pipe and detached exits fire the event.
@@ -2061,7 +2061,10 @@ class ProcessRegistry(ProcessReadersMixin, ProcessTerminationMixin, ProcessCheck
             timeout_note = f"Requested wait of {timeout}s was clamped to configured limit of {max_timeout}s"
         deadline, watch = _monotonic() + effective_timeout, _wait_pattern_watch(until_pattern)
         while True:  # checks run once more after the final idle tick, so exit and match win at the deadline
-            session = self._refresh_detached_session(session)
+            # An SSH refresh starts a synchronous transport request. Skip it once the deadline has
+            # passed; exit and match are judged from state already collected.
+            if _monotonic() < deadline or getattr(session, "pid_scope", None) != "ssh":
+                session = self._refresh_detached_session(session)
             if session is None:
                 return _not_found(session_id)
             self._reconcile_local_exit(session)  # orphaned-pipe reader guard
@@ -2094,7 +2097,7 @@ class ProcessRegistry(ProcessReadersMixin, ProcessTerminationMixin, ProcessCheck
             if remaining <= 0:
                 break
             session._completion_event.wait(timeout=min(PATTERN_POLL_SECONDS if watch else 1.0, remaining))
-        return _wait_timeout_result(session, _output_tail(session, 1000), effective_timeout, guidance, timeout_note)
+        return _wait_timeout_result(session, str(session.task_id or ""), effective_timeout, guidance, timeout_note)
 
     @staticmethod
     def _exit_snapshot(session: ProcessSession, status: str) -> dict:

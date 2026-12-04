@@ -152,6 +152,7 @@ def test_output_arriving_shortly_after_wait_starts_matches_within_short_timeout(
 
 def _deadline_after_first_idle(monkeypatch, session, on_idle):
     """Make the first idle tick run past the deadline after ``on_idle`` changes the session."""
+    import time as _time
     clock = [0.0]
     monkeypatch.setattr(module, "_monotonic", lambda: clock[0])
 
@@ -217,11 +218,13 @@ def _hook(monkeypatch, transform):
 
 
 def _public_wait(registry, monkeypatch, sid, **args):
-    """process_manage(action='wait') as the dispatcher returns it: handler, then public redaction."""
+    """process_manage(action='wait') exactly as the caller receives it."""
+    import tools.process_registry_ssh as ssh
     monkeypatch.setattr(module, "process_registry", registry)
-    handler, redact = module._SESSION_ACTIONS["wait"]
-    result = handler(sid, args)
-    return module._redact_process_result(result) if redact else result
+    monkeypatch.setattr(ssh, "process_registry", registry, raising=False)
+    import json
+    raw = module.registry.dispatch("process_manage", {"action": "wait", "session_id": sid, **args})
+    return json.loads(raw) if isinstance(raw, str) else raw
 
 
 def test_pattern_never_confirms_text_the_output_hook_hides(registry, monkeypatch):
@@ -251,3 +254,35 @@ def test_public_matched_output_is_the_owners_masked_view(registry, monkeypatch):
     assert "acct-77731" not in result["output"]
     assert "user [hidden]" in result["output"]
     assert not any(key.startswith("_") for key in result)
+
+
+def test_public_timeout_output_is_the_owners_masked_view(registry, monkeypatch):
+    # A wait that never matches must still return the owner's view, not the raw tail.
+    _hook(monkeypatch, lambda out, task: out.replace("acct-77731", "[hidden]") if task == "task" else out)
+    _running(registry, "proc_timeout", output="user acct-77731\nbooting\n")
+
+    result = _public_wait(registry, monkeypatch, "proc_timeout", timeout=1, until_pattern="SERVER_READY")
+
+    assert result["status"] == "timeout", result
+    assert "acct-77731" not in result["output"]
+    assert "user [hidden]" in result["output"]
+
+
+def test_final_check_after_deadline_does_not_refresh_ssh(registry, monkeypatch):
+    session = _running(registry, "proc_ssh", output="booting\n")
+    session.pid_scope = "ssh"
+    calls = []
+    monkeypatch.setattr(registry, "_refresh_detached_session", lambda s: calls.append(s.pid_scope) or s)
+    clock = {"n": 0}
+
+    def fake():
+        clock["n"] += 1
+        return 0.0 if clock["n"] == 1 else 1000.0
+
+    monkeypatch.setattr(module, "_monotonic", fake)
+
+    result = registry.wait("proc_ssh", timeout=1, until_pattern="READY")
+
+    assert result["status"] == "timeout", result
+    # The first pass refreshes; the final pass, already past the deadline, does not.
+    assert calls == ["ssh"], calls
