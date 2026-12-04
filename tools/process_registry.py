@@ -2060,7 +2060,7 @@ class ProcessRegistry(ProcessReadersMixin, ProcessTerminationMixin, ProcessCheck
             effective_timeout = max_timeout
             timeout_note = f"Requested wait of {timeout}s was clamped to configured limit of {max_timeout}s"
         deadline, watch = _monotonic() + effective_timeout, _wait_pattern_watch(until_pattern)
-        while _monotonic() < deadline:
+        while True:  # checks run once more after the final idle tick, so exit and match win at the deadline
             session = self._refresh_detached_session(session)
             if session is None:
                 return _not_found(session_id)
@@ -2070,8 +2070,8 @@ class ProcessRegistry(ProcessReadersMixin, ProcessTerminationMixin, ProcessCheck
                 self._completion_consumed.add(session_id)
                 self._completion_consumed.add(session.id)
                 result = self._exit_snapshot(session, "exited")
-            elif watch is not None and watch.seen(session):
-                result = watch.result(session, _output_tail(session, 1000))
+            elif watch is not None and (result := watch.match(session)) is not None:
+                pass
             elif _is_interrupted():
                 result = {
                     "status": "interrupted", "command": session.command, "output": _output_tail(session, 1000),
@@ -2094,7 +2094,7 @@ class ProcessRegistry(ProcessReadersMixin, ProcessTerminationMixin, ProcessCheck
             if remaining <= 0:
                 break
             session._completion_event.wait(timeout=min(PATTERN_POLL_SECONDS if watch else 1.0, remaining))
-        return _wait_timeout_result(session, _output_tail(session, 1000), effective_timeout, guidance, timeout_note, watch)
+        return _wait_timeout_result(session, _output_tail(session, 1000), effective_timeout, guidance, timeout_note)
 
     @staticmethod
     def _exit_snapshot(session: ProcessSession, status: str) -> dict:

@@ -23,6 +23,8 @@ def registry(monkeypatch):
     registry = ProcessRegistry()
     monkeypatch.setattr(registry, "_write_checkpoint", lambda: None)
     monkeypatch.setattr(module, "save_completed_result", lambda _session: None)
+    # The gateway has the output-transform hook loaded; a cold first import is not wait latency.
+    module.transform_process_output("", command="", returncode=None)
     return registry
 
 
@@ -148,14 +150,74 @@ def test_output_arriving_shortly_after_wait_starts_matches_within_short_timeout(
     assert result["status"] == "matched", result
 
 
-def test_output_arriving_in_the_final_interval_still_matches(registry):
-    from tools.process_registry_wait import pattern_watch, timeout_result
+def _deadline_after_first_idle(monkeypatch, session, on_idle):
+    """Make the first idle tick run past the deadline after ``on_idle`` changes the session."""
+    clock = [0.0]
+    monkeypatch.setattr(module, "_monotonic", lambda: clock[0])
 
+    def idle(timeout=None):
+        on_idle(session)
+        clock[0] += 100.0
+        return False
+
+    session._completion_event.wait = idle
+
+
+def test_output_arriving_in_the_final_interval_still_matches(registry, monkeypatch):
     session = _running(registry, "proc_late", output="booting\n")
-    watch = pattern_watch("READY")
-    assert not watch.seen(session)
-    session.append_output("READY\n")
+    _deadline_after_first_idle(monkeypatch, session, lambda s: s.append_output("READY\n"))
 
-    result = timeout_result(session, "booting\nREADY\n", 1, "", None, watch)
+    result = registry.wait("proc_late", timeout=1, until_pattern="READY")
 
     assert result["status"] == "matched", result
+    assert "READY" in result["output"]
+
+
+def test_exit_in_the_final_interval_reports_exited_not_running(registry, monkeypatch):
+    def prints_and_exits(s):
+        s.append_output("READY\n")
+        s.exited, s.exit_code = True, 0
+
+    session = _running(registry, "proc_finish", output="booting\n")
+    _deadline_after_first_idle(monkeypatch, session, prints_and_exits)
+
+    result = registry.wait("proc_finish", timeout=1, until_pattern="READY")
+
+    assert result["status"] == "exited", result
+    assert result.get("process_running") is not True
+
+
+def test_matched_output_is_the_snapshot_that_matched(registry, monkeypatch):
+    session = _running(registry, "proc_snap", output="READY\n")
+    real_lock = session._lock
+
+    class _AppendAfterSnapshot:
+        def __enter__(self):
+            return real_lock.__enter__()
+
+        def __exit__(self, *exc):
+            out = real_lock.__exit__(*exc)
+            session.output_buffer += "SHUTDOWN\n"  # printed after the matching snapshot
+            return out
+
+    monkeypatch.setattr(session, "_lock", _AppendAfterSnapshot())
+    result = registry.wait("proc_snap", timeout=1, until_pattern="READY")
+    monkeypatch.setattr(session, "_lock", real_lock)
+
+    assert result["status"] == "matched", result
+    assert "SHUTDOWN" not in result["output"]
+
+
+def _hook(monkeypatch, transform):
+    import hermes_cli.lifecycle as lifecycle
+
+    monkeypatch.setattr(lifecycle, "invoke_hook", lambda name, **kw: [transform(kw["output"])]
+                        if name == "transform_terminal_output" else [])
+
+
+def test_pattern_never_confirms_text_the_output_hook_hides(registry, monkeypatch):
+    _hook(monkeypatch, lambda out: out.replace("acct-77731", "[hidden]"))
+    _running(registry, "proc_hook", output="user acct-77731 ready\n")
+
+    assert registry.wait("proc_hook", timeout=1, until_pattern="acct-77731")["status"] == "timeout"
+    assert registry.wait("proc_hook", timeout=1, until_pattern="user [hidden] ready")["status"] == "matched"
