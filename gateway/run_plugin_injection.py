@@ -57,6 +57,15 @@ def _reaction_key(correlation_id) -> bool:
     return isinstance(correlation_id, str) and re.fullmatch(r"seen:[0-9a-f]{64}", correlation_id) is not None
 
 
+def _reaction_route_refusal(keyless, origin) -> Optional[str]:
+    """The reaction identity is the calling plugin's own (its PluginContext), never a kwarg another
+    plugin passed; and only the keyed route, which pins the session."""
+    from hermes_cli.plugin_injection import injecting_plugin
+    if injecting_plugin.get() != _REACTION_PRODUCER:
+        return "not_authorized"
+    return "not_routed" if keyless or origin is not None else None
+
+
 def admission_turn_scope(authority, ref, live, row):
     """The scope one claimed FIFO admission executes in. A plugin's message waits for the session's
     running background review and plugin forks instead of superseding them
@@ -169,6 +178,13 @@ class GatewayPluginInjectionMixin:
 
         clear_published_gateway_message_host(self)
 
+    def _pinned_session_id(self, session_key: Optional[str]) -> Optional[str]:
+        """A reaction answers the conversation it was made in: pin it at schedule time, so a /new or
+        /resume before dispatch refuses the turn instead of landing it in the replacement session."""
+        lookup = getattr(self.session_store, "lookup_by_session_key", None)
+        entry = lookup(session_key) if callable(lookup) and session_key else None
+        return entry.session_id if entry is not None and entry.session_id else None
+
     def _schedule_plugin_message_injection(
         self, *, content: str, plugin_id: str, session_key: Optional[str] = None,
         origin: Optional[Mapping[str, Any]] = None, plugin_home: Optional[Path] = None,
@@ -190,14 +206,8 @@ class GatewayPluginInjectionMixin:
         loop = getattr(self, "_gateway_loop", None)
         if not getattr(self, "_running", False) or loop is None or loop.is_closed():
             return refused("gateway_unavailable")
-        if plugin_id == _REACTION_PRODUCER:
-            from hermes_cli.plugin_injection import injecting_plugin
-            # The reaction identity is the calling plugin's own (its PluginContext), never a kwarg
-            # another plugin passed; and only the keyed route, which pins the session below.
-            if injecting_plugin.get() != plugin_id:
-                return refused("not_authorized")
-            if keyless or origin is not None:
-                return refused("not_routed")
+        if plugin_id == _REACTION_PRODUCER and (reason := _reaction_route_refusal(keyless, origin)):
+            return refused(reason)
 
         if keyless:
             from gateway import plugin_keyless_inject
@@ -218,15 +228,9 @@ class GatewayPluginInjectionMixin:
         else:
             if not self._plugin_session_key_admissible(session_key, plugin_home=plugin_home, plugin_id=plugin_id):
                 return refused("not_authorized")
-            expected_session_id = None
-            if plugin_id == _REACTION_PRODUCER:
-                # A reaction answers the conversation it was made in: pin it now, so a /new or /resume
-                # before dispatch refuses the turn instead of landing it in the replacement session.
-                lookup = getattr(self.session_store, "lookup_by_session_key", None)
-                entry = lookup(session_key) if callable(lookup) and session_key else None
-                if entry is None or not entry.session_id:
-                    return refused("not_routed")
-                expected_session_id = entry.session_id
+            expected_session_id = self._pinned_session_id(session_key) if plugin_id == _REACTION_PRODUCER else None
+            if plugin_id == _REACTION_PRODUCER and expected_session_id is None:
+                return refused("not_routed")
             target = f"session={session_key}"
             coro = self._dispatch_plugin_message_injection(
                 session_key=session_key, content=content, plugin_id=plugin_id, plugin_home=plugin_home,

@@ -41,6 +41,7 @@ from agent.inline_tool_executors import (
     INLINE_TOOL_EXECUTORS,
     InlineToolContext,
     apply_transform_tool_result,
+    dispatch_refusal,
     emit_terminal_post_tool_call,
     is_context_engine_tool,
     is_memory_provider_tool,
@@ -699,12 +700,7 @@ def _dispatch_authorized_once(
     # Deny-by-default for a hosted scope, before plugin hooks, guardrails or any executor: every
     # sequential, concurrent and batched call reaches its executor (inline, memory provider, context
     # engine, registry) only through here.
-    from tools.hosted_tool_policy import hosted_tool_refusal, reaction_turn_active, reaction_turn_refusal
-    block_message, block_error_type = hosted_tool_refusal(ref.name), "hosted_tool_refused"
-    if block_message is None and reaction_turn_active() and (
-            is_memory_provider_tool(agent, ref.name) or is_context_engine_tool(agent, ref.name)):
-        # A provider or context engine serving this name runs instead of the classified built-in.
-        block_message = reaction_turn_refusal(f"{ref.name} (served by a memory provider or context engine)")
+    block_message, block_error_type = dispatch_refusal(agent, ref.name), "hosted_tool_refused"
     if block_message is None:
         block_message, block_error_type = scope_block, "tool_scope_block"
     if block_message is None:
