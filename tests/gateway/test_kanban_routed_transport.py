@@ -122,6 +122,8 @@ def test_user_routed_subscription_uses_only_its_authorized_profile(tmp_path, mon
 
 
 def test_route_denials_leave_events_retryable_at_claim_and_send(tmp_path, monkeypatch):
+    from gateway import kanban_watchers_notifier as notifier
+    monkeypatch.setattr(notifier, "WAKE_QUIET_SECONDS", 0)  # denied cards share the topic; no burst hold
     runner = setup_runner(tmp_path, monkeypatch)
     primary = runner.adapters[Platform.DISCORD]
     # Unknown owners, wrong/default owners, incomplete anchors, and partial credentials

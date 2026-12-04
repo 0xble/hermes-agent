@@ -373,6 +373,25 @@ def unseen_events_for_sub(
     return max_id, out
 
 
+def pending_event_spans(
+    conn: sqlite3.Connection, *, kinds: Iterable[str],
+) -> dict[tuple, tuple[int, int]]:
+    """``{subscription key: (oldest, newest created_at)}`` of each subscription's unseen ``kinds``
+    events, for subscriptions that have any. Read-only; the notifier uses it to see a burst forming."""
+    kind_list = list(kinds)
+    rows = conn.execute(
+        "SELECT s.task_id, s.platform, s.chat_id, s.thread_id, MIN(e.created_at), MAX(e.created_at) "
+        "FROM kanban_notify_subs s CROSS JOIN task_events e "
+        "ON e.task_id = s.task_id AND e.id > s.last_event_id "
+        "WHERE e.kind IN (" + ",".join("?" * len(kind_list)) + ") "
+        # A proven infrastructure loss never reaches a wake (the notifier drops it at claim).
+        "AND NOT (e.kind = 'crashed' AND COALESCE(json_extract(e.payload, '$.infrastructure'), 0) = 1) "
+        "GROUP BY s.task_id, s.platform, s.chat_id, s.thread_id",
+        kind_list,
+    ).fetchall()
+    return {(r[0], r[1], r[2], r[3] or ""): (int(r[4]), int(r[5])) for r in rows}
+
+
 def claim_unseen_events_for_sub(
     conn: sqlite3.Connection,
     *,

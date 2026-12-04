@@ -265,6 +265,7 @@ gateway:
       block_loop_detected: "routed to triage after repeated blocks; orchestration attention needed"
       status_default: "status changed"
       status_joiner: ", "
+      batch_header: "[kanban] {count} cards reported to this topic together: {task_ids}. Handle them in this one turn."
       message: "[kanban] Task {task_id} {status}.\nTitle: {title}\nAssignee: @{assignee}\nBoard: {board}\n\nCheck the result or decide the next step."
       handoff: "Result: {summary}"
       handoff_truncated: "(Result cut at {limit} characters. Read the rest with `hermes kanban show {task_id}`.)"
