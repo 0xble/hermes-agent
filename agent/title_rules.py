@@ -163,10 +163,11 @@ def check_topic_name(name: str) -> Optional[str]:
 
 # A topic name proposed in free text: a create/rename instruction naming a topic, then the quoted name.
 # A quote followed by `to "..."` is the old name of a rename, so the rename pattern takes the new one.
+# A comma or semicolon between "topic" and the quote starts another clause, so that quote names something else.
 _QUOTE = r"[\"“'‘]([^\"”'’\n]{2,80})[\"”'’]"
 _PROPOSAL = re.compile(
     r"\b(?:create|creating|start|starting|spin up|new|split|rename|renaming|retitle|retitling|call it|name it)\b"
-    r"[^.\n]{0,80}?\btopic\b[^.\n\"“'‘]{0,40}?" + _QUOTE + r"(?!\s*(?:to|as|into)\s*[\"“'‘])",
+    r"[^.\n]{0,80}?\btopic\b[^.,;\n\"“'‘]{0,40}?" + _QUOTE + r"(?!\s*(?:to|as|into)\s*[\"“'‘])",
     re.IGNORECASE,
 )
 _RENAME = re.compile(

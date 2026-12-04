@@ -77,6 +77,7 @@ def test_finds_and_refuses_proposed_names_in_briefs(text):
     'Create a new topic titled "Run Everguide lead router".',
     'The PR is titled "Fix Router Bounce Test".',
     'Rename the existing topic "Everguide Lead Router" to "Run Everguide lead router".',
+    'Post it in the Rename Everguide topic, of every place that still shows "LPG".',
 ])
 def test_leaves_mentions_verbatim_and_good_names_alone(text):
     assert check_brief_topic_names([text]) is None
