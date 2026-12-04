@@ -1429,8 +1429,51 @@ class HindsightMemoryProvider(MemoryProvider):
         self._apply_bank_missions(bank_id)
         kwargs: dict[str, Any] = {"bank_id": bank_id, "items": [item], "document_id": document_id, "retain_async": retain_async}
         kwargs = {k: v for k, v in kwargs.items() if v is not None}
-        return self._run_hindsight_operation(lambda client: client.aretain_batch(**kwargs),
-                                             keep_pending=keep_pending)
+        # One id for the whole save, logged before the send so a cut-off dispatch is still
+        # traceable. The server echoes it on its timing and outcome lines. A retry of a send that
+        # may have landed keeps the same id: the server treats it as idempotent and returns the
+        # original operation instead of storing the item twice.
+        request_id = self._retain_request_id(kwargs)
+        if request_id is not None:
+            kwargs["operation_id"] = request_id
+        started = time.monotonic()
+        logger.info("Hindsight retain dispatch: id=%s bank=%s async=%s", request_id or "-", bank_id, retain_async)
+        try:
+            resp = self._run_hindsight_operation(lambda client: client.aretain_batch(**kwargs),
+                                                 keep_pending=keep_pending)
+        except Exception:
+            logger.warning("Hindsight retain dispatch failed: id=%s bank=%s after=%.1fs",
+                           request_id or "-", bank_id, time.monotonic() - started)
+            raise
+        logger.info("Hindsight retain accepted: id=%s bank=%s after=%.1fs",
+                    request_id or "-", bank_id, time.monotonic() - started)
+        return resp
+
+    def _retain_request_id(self, kwargs: dict) -> str | None:
+        """The id this dispatch sends, reused across a retry of the same send.
+
+        Only an async retain has a server operation to join against, and a server older than the
+        operation_id field ignores it, so the id is sent only when the client exposes the argument.
+        """
+        if not kwargs.get("retain_async"):
+            return None
+        key = (kwargs.get("bank_id"), kwargs.get("document_id"))
+        cached = getattr(self, "_retain_request_ids", {}).get(key)
+        if cached is not None:
+            return cached
+        import inspect
+
+        from hindsight_client import Hindsight
+        if "operation_id" not in inspect.signature(Hindsight.aretain_batch).parameters:
+            return None
+        import uuid
+
+        request_id = str(uuid.uuid4())
+        ids = getattr(self, "_retain_request_ids", None)
+        if ids is None:
+            ids = self._retain_request_ids = {}
+        ids[key] = request_id
+        return request_id
 
     def _make_turn_retain_job(self, turns: list[str], *, document_id: str, update_mode: str | None,
                               label: str, track_ops: bool = True) -> Callable[[], None]:
