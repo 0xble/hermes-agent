@@ -304,7 +304,7 @@ def run_detached(job, receipt, state, record, save, *, execution_id, extra_promp
     """Run in the existing external worker, with the canonical owner's receipt facade."""
     from agent.runtime_session_store import RuntimeSessionStore, WorkerRPC, WorkerPersistenceError
     from gateway.session_cron import bind_execution, _execution
-    from hermes_cli.process_identity import process_birth
+    from hermes_cli.process_identity import worker_birth
     from hermes_constants import get_hermes_home
     from hermes_state_errors import GatewayOwnerRestartError
     from websockets.exceptions import ConnectionClosed
@@ -317,7 +317,7 @@ def run_detached(job, receipt, state, record, save, *, execution_id, extra_promp
         raise RuntimeStoreError('permission_denied')
     scope = dict(profile_id=state['profile_id'], session_id=receipt['session_id'],
                  execution_id=PREFIX + execution_id, generation=state['generation'],
-                 pid=os.getpid(), birth=process_birth(psutil.Process()), secret=secrets.token_urlsafe(32))
+                 pid=os.getpid(), birth=worker_birth(psutil.Process()), secret=secrets.token_urlsafe(32))
     rpc = WorkerRPC(get_hermes_home())
     try:
         adopted = _attach_worker(rpc, scope)
