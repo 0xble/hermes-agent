@@ -174,6 +174,30 @@ def test_checks_use_the_running_agents_route(monkeypatch):
     assert seen == ["claude-opus-5-5"]
 
 
+def test_fast_refused_when_the_codex_account_lacks_priority(monkeypatch):
+    runner, key, source = _tool_runner(monkeypatch)
+    runtime = {"provider": "openai-codex", "base_url": "https://chatgpt.com/backend-api/codex",
+               "api_mode": "codex_responses", "api_key": "jwt"}
+    monkeypatch.setattr(runner, "_resolve_session_agent_runtime", lambda **_: ("gpt-6-astra", runtime), raising=False)
+    monkeypatch.setattr("agent.codex_service_tiers.codex_account_offers_tier",
+                        lambda model, tier, **_: tier != "priority")
+    for tier in ("fast", "fastest"):
+        assert "no Fast mode" in request_fast_mode(runner, key, source, tier, 10)["error"]
+    refusal = request_fast_mode(runner, key, source, "ultrafast", 10)
+    assert refusal["fast_available"] is False and "tier=fast" not in refusal["error"]
+    assert runner._resolve_session_service_tier(session_key=key) is None
+
+
+def test_codex_app_server_never_confirms_ultrafast(monkeypatch):
+    runner, key, source = _tool_runner(monkeypatch, ultrafast=True)
+    runtime = {"provider": "openai-codex", "base_url": "https://chatgpt.com/backend-api/codex",
+               "api_mode": "codex_app_server"}
+    monkeypatch.setattr(runner, "_resolve_session_agent_runtime", lambda **_: ("gpt-6-astra", runtime), raising=False)
+    monkeypatch.setattr("agent.codex_service_tiers.codex_account_offers_tier", lambda *a, **k: True)
+    assert request_fast_mode(runner, key, source, "fastest", 10)["tier"] == "fast"
+    assert "Ultrafast isn't available" in request_fast_mode(runner, key, source, "ultrafast", 10)["error"]
+
+
 def test_confirmation_clock_is_portable(monkeypatch):
     import re
     import time
@@ -194,10 +218,11 @@ def test_live_turn_gets_the_ultrafast_overlay(monkeypatch):
     assert agent.request_overrides == {"service_tier": "ultrafast"}
 
 
-@pytest.mark.parametrize("minutes", [None, 0, -5, "soon", float("inf")])
+@pytest.mark.parametrize("minutes", [None, 0, -5, "soon", float("inf"), 1e308])
 def test_minutes_required_unless_normal(monkeypatch, minutes):
     runner, key, source = _tool_runner(monkeypatch)
     assert "minutes is required" in request_fast_mode(runner, key, source, "fast", minutes)["error"]
+    assert runner._resolve_session_service_tier(session_key=key) is None
     assert request_fast_mode(runner, key, source, "normal", None)["tier"] == "normal"
 
 
@@ -222,10 +247,11 @@ def test_tool_handler_refuses_non_messaging_sessions(monkeypatch, platform):
     assert not called
 
 
-def test_tool_handler_ignores_an_unbound_process_env_key(monkeypatch):
+@pytest.mark.parametrize("engaged", [False, True])
+def test_tool_handler_ignores_an_unbound_process_env_key(monkeypatch, engaged):
     from tools.fast_mode_tool import fast_mode_tool
     import gateway.session_context as sc
-    monkeypatch.setattr(sc, "_session_context_engaged", True)
+    monkeypatch.setattr(sc, "_session_context_engaged", engaged)
     monkeypatch.setenv("HERMES_SESSION_KEY", "agent:main:telegram:dm:other")
     lookups = []
     from types import SimpleNamespace
