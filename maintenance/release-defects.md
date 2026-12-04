@@ -1484,9 +1484,11 @@ Contract tests: `tests/gateway/test_admission_canary.py`, `tests/hermes_cli/test
   public webhook tunnel forwards only bare `/webhooks/*` paths, so every script route on it was
   dead. Gateway logs from 2026-12-03 show the failure for the `healthchecks` route.
 - A bare path is the default profile's route (`_route_allows_profile`), so under multiplexing it
-  now binds the default profile's scope. Single-profile gateways keep the no-op.
+  binds the default profile's scope, even when a named profile launched the host. Single-profile
+  gateways keep the no-op.
 - Guard: `test_bare_path_script_runs_under_default_profile_scope` in
-  `tests/gateway/test_webhook_adapter.py`. It mounts the adapter without the route-authority
-  fixture, whose `GatewayRunner` binds a launch scope the live request path does not have.
-- Upstream-origin: upstream `main` has the same no-op. Retire when upstream scopes bare webhook
-  paths under multiplexing.
+  `tests/gateway/test_webhook_adapter.py` exercises both launch profiles through the bare HTTP
+  path without the route-authority fixture masking the absent scope.
+- Upstream-origin: upstream `main` has the same no-op. [Upstream PR #128425](https://github.com/NousResearch/hermes-agent/pull/128425)
+  proposes binding the launch profile instead. Retire when upstream binds the route owner even
+  when default did not launch the host.

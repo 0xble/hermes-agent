@@ -1353,27 +1353,31 @@ class TestMultiplexProfileWebhookAuthentication:
         assert "Body of worker-only." in seen[0][1]
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("launch_profile", ["default", "worker"])
     async def test_bare_path_script_runs_under_default_profile_scope(
-        self, tmp_path, monkeypatch
+        self, tmp_path, monkeypatch, launch_profile
     ):
-        """A bare ``/webhooks/<route>`` script route is bound to the default profile, so under
-        multiplexing its script must run in that profile's secret scope. Before the fix the scope
-        was a no-op and the passthrough read raised ``UnscopedSecretError``, dropping the event."""
+        """The bare path belongs to default, even when a named profile launched the host."""
+        from pathlib import Path
+
         from agent.secret_scope import set_multiplex_active
-        from hermes_constants import get_hermes_home
         from tools.env_passthrough import clear_env_passthrough, register_env_passthrough
 
-        home = get_hermes_home()
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+        home = tmp_path / ".hermes"
+        launch_home = home if launch_profile == "default" else home / "profiles" / launch_profile
+        launch_home.mkdir(parents=True)
+        monkeypatch.setenv("HERMES_HOME", str(launch_home))
+        monkeypatch.setenv("ROUTE_SCRIPT_SECRET", f"{launch_profile}-value")
+        (home / ".env").write_text("ROUTE_SCRIPT_SECRET=default-value\n")
         scripts = home / "scripts"
-        scripts.mkdir(parents=True, exist_ok=True)
+        scripts.mkdir()
         (scripts / "check_secret.py").write_text(
             "import json, os, sys\n"
             "json.load(sys.stdin)\n"
-            "print(json.dumps({'has_secret': os.environ.get('ROUTE_SCRIPT_SECRET') == 'launch-value'}))\n"
+            "print(json.dumps({'has_secret': os.environ.get('ROUTE_SCRIPT_SECRET') == 'default-value'}))\n"
         )
         register_env_passthrough(["ROUTE_SCRIPT_SECRET"])
-        # Under multiplex the process env is the default profile's launch env.
-        monkeypatch.setenv("ROUTE_SCRIPT_SECRET", "launch-value")
         route_secret = "default-route-secret-abc123"
         adapter = _make_adapter(
             routes={"hc": {"secret": route_secret, "script": "check_secret.py", "prompt": "{has_secret}"}},
