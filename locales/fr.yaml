@@ -1039,6 +1039,7 @@ gateway:
       Pour augmenter la limite, définissez agent.gateway_timeout dans config.yaml (valeur en secondes, 0 = aucune limite) et redémarrez le gateway.
       Réessayez, ou utilisez /reset pour repartir de zéro.
     working_heartbeat: "⏳ En cours — {minutes} min{detail}"
+    early_ack: "Je regarde ça."
     thinking_prefix: "💬 {text}"
     tool_head: "{emoji} {tool}"
     tool_verbose: |-

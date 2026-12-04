@@ -32,6 +32,8 @@ class ReplyReceipt:
     visible: bool = False
     admitted: bool = False
     admitted_at: float | None = None
+    started_at: float | None = None
+    early_ack_sent: bool = False
     last_delivery_at: float | None = None
     last_delivery_kind: str | None = None
     last_delivery_text: str = ""
@@ -124,6 +126,7 @@ def bind_agent_start(event: Any) -> None:
     if receipt is not None and not receipt.started:
         receipt.started = True
         now = time.time()
+        receipt.started_at = now
         received = getattr(event, "_attended_activity_received_at", None) or now
         receipt.timing = TurnTiming(origin=received)
         receipt.timing.mark("received", received)

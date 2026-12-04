@@ -2037,7 +2037,7 @@ display:
   # tool_progress: all
 
   # tool_progress, interim_assistant_messages, long_running_notifications,
-  # busy_ack_detail and show_reasoning are left unset here on purpose: a value
+  # early_ack, busy_ack_detail and show_reasoning are left unset here on purpose: a value
   # set under display: applies to EVERY messaging platform and replaces its
   # built-in default. To change one platform, set it under
   # display.platforms.<platform> instead.
@@ -2097,6 +2097,13 @@ display:
   # Default: true, including Telegram (silent agents are worse than a single
   # edit-in-place heartbeat); false on Slack and on platforms that cannot edit.
   # long_running_notifications: true
+
+  # One short "Looking into it." when a person's own turn has shown nothing
+  # 30 seconds after it started. Once per turn, never for cron, relay, Kanban
+  # or process turns, and never once the turn has already posted anything.
+  # Independent of the heartbeat above. Default: on. Turn it off per platform
+  # under display.platforms.<platform>.early_ack.
+  # early_ack: true
 
   # Include detailed iteration/tool/status context in busy acknowledgments
   # and long-running heartbeats. When true, busy acks show "iteration 21/60,

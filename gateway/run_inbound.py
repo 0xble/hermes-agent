@@ -2268,8 +2268,12 @@ class GatewayInboundMixin(
         self._persist_active_agents()
         # The admission context is set by the durable executor, not by direct legacy dispatch.
         from gateway.session_ingress import executing_admission
+        from gateway.early_ack import arm_early_ack, cancel_early_ack
         _preserve_lease_wait_on_shutdown = False
+        _early_ack = None
         try:
+            if not is_internal:
+                _early_ack = arm_early_ack(self, event, _quick_key, _run_generation)
             # Mark genuine user activity inside the claimed turn, before resolving the model. This
             # preserves the attended route's same-turn semantics without delaying the sentinel claim.
             _attended_activity_marked = await self._mark_attended_user_activity(event, source, _quick_key)
@@ -2312,6 +2316,7 @@ class GatewayInboundMixin(
             )
             raise
         finally:
+            await cancel_early_ack(_early_ack)
             with suppress(Exception):
                 self._session_state(_quick_key).conversation.attended_new_session = False
                 self._session_state(getattr(event, "_hermes_attended_session_key", _quick_key)).conversation.attended_new_session = False
