@@ -84,14 +84,18 @@ async def test_queued_reaction_does_not_confirm_exact_draft(monkeypatch):
     scheduled = []
     # Stop at the durable boundary. Resume from the persisted row, not from an
     # adapter waiter or from the original MessageEvent's Python attributes.
-    from hermes_cli.plugin_injection import injecting_as
+    from hermes_cli.plugin_injection import _reaction_context, injecting_as
 
     def schedule(correlation_id, **route):
-        # The reaction plugin's own PluginContext.inject_message marks the call as its own.
-        with injecting_as("reaction-prompts"):
-            return runner._schedule_plugin_message_injection(
-                content="Proceed as recommended.", plugin_id="reaction-prompts", await_dispatch=True,
-                correlation_id=correlation_id, **(route or {"session_key": key}))
+        # What the reaction plugin's own PluginContext.inject_message sets before marking the call.
+        token = _reaction_context.set(True)
+        try:
+            with injecting_as("reaction-prompts"):
+                return runner._schedule_plugin_message_injection(
+                    content="Proceed as recommended.", plugin_id="reaction-prompts", await_dispatch=True,
+                    correlation_id=correlation_id, **(route or {"session_key": key}))
+        finally:
+            _reaction_context.reset(token)
 
     with monkeypatch.context() as pause:
         pause.setattr(authority, "_schedule", scheduled.append)
@@ -146,6 +150,13 @@ async def test_queued_reaction_does_not_confirm_exact_draft(monkeypatch):
     assert results[-1] == ("Yes, send that exact draft.", True, "sent")
     assert outbox == [draft] and not pending
 
+    # /new rotates the chat key onto a fresh session (a new logical owner); the same reaction
+    # redelivered there is still that one reaction, not a new turn.
+    fresh = runner.session_store.reset_session(key)
+    assert fresh is not None and fresh.session_id != sid
+    redelivered = await inject("seen:" + "a" * 64)
+    assert (redelivered.accepted, redelivered.reason) == (False, "duplicate")
+
 
 def test_reaction_turn_policy_classifies_every_tool_and_denies_the_rest():
     import json
@@ -197,10 +208,60 @@ def test_reaction_reminders_stay_in_this_chat():
                      {"action": "create", "schedule": "5m", "prompt": "x", "deliver": "all"},
                      {"action": "create", "schedule": "5m", "prompt": "x", "deliver": "telegram:1:2"},
                      {"action": "create", "schedule": "5m", "prompt": "x", "deliver": "origin,slack:C1"},
-                     {"action": "create", "schedule": "5m", "prompt": "x", "failure_deliver": "all"}):
+                     {"action": "create", "schedule": "5m", "prompt": "x", "failure_deliver": "all"},
+                     {"action": "create", "schedule": "5m", "prompt": "x", "script": "send.py"},
+                     {"action": "create", "schedule": "5m", "script": "rm.sh", "no_agent": True},
+                     {"action": "create", "schedule": "5m", "prompt": "x", "monitor": "watch.py"}):
             assert "emoji reaction" in registry.dispatch("cronjob_manage", args), args
         listed = json.loads(registry.dispatch("cronjob_manage", {"action": "list"}))
         assert "emoji reaction" not in json.dumps(listed)
+
+
+def test_reaction_patch_edits_but_never_deletes_or_moves(tmp_path):
+    import json
+    from tools.file_tools import patch_tool
+    from tools.hosted_tool_policy import reaction_origin_turn
+
+    victim = tmp_path / "keep.txt"
+    victim.write_text("x\n")
+    with reaction_origin_turn():
+        for op in (f"*** Delete File: {victim}", f"*** Update File: {victim}\n*** Move File: {tmp_path / 'gone.txt'}"):
+            out = patch_tool(mode="patch", patch=f"*** Begin Patch\n{op}\n*** End Patch")
+            assert "emoji reaction" in json.loads(out)["error"], op
+    assert victim.read_text() == "x\n"
+
+
+def test_reaction_provenance_comes_only_from_the_plugins_own_context(tmp_path, monkeypatch):
+    import pytest
+    from queue import SimpleQueue
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+    import hermes_yaml as yaml
+    from hermes_cli.plugin_injection import injecting_as
+    from hermes_cli.plugins import PluginContext, PluginManager, PluginManifest
+
+    with pytest.raises(PermissionError):  # another plugin cannot claim the reaction producer
+        with injecting_as("reaction-prompts"):
+            pass
+    home = tmp_path / "hermes"
+    home.mkdir()
+    (home / "config.yaml").write_text(yaml.safe_dump(
+        {"plugins": {"entries": {"reaction-prompts": {"allow_gateway_injection": True}}}}))
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    manager = PluginManager()
+    ctx = PluginContext(PluginManifest(name="reaction-prompts", key="reaction-prompts", source="user"), manager)
+    gateway, tui = MagicMock(return_value=True), MagicMock(return_value=True)
+    manager.set_gateway_message_injector(object(), gateway)
+    manager.set_tui_message_injector(object(), tui)
+    cli = SimpleNamespace(_agent_running=False, _pending_input=SimpleQueue(), _interrupt_queue=SimpleQueue())
+    setattr(manager, "_cli_ref", cli)
+    # The CLI queue and the TUI host would run it as plain input: only the keyed gateway route.
+    assert ctx.inject_message("Proceed.") is False
+    assert cli._pending_input.empty()
+    assert ctx.inject_message("Proceed.", session_key="agent:main:telegram:dm:1") is True
+    tui.assert_not_called()
+    assert cli._pending_input.empty() and cli._interrupt_queue.empty()
+    assert gateway.call_args.kwargs["plugin_id"] == "reaction-prompts"
 
 
 def test_reaction_memory_only_adds():

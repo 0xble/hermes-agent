@@ -780,6 +780,10 @@ def snapshot_local_automation(authority, adapter, event, identity, entry, *, ref
     ref, _live = _local_automation_owner(authority, adapter, event, entry, ref=ref)
     descriptor = {'identity': identity, 'owner': ref.session_id,
                   'route': entry.session_key, 'target': entry.session_id}
+    from gateway.run_plugin_injection import reaction_admission
+    if reaction_admission({'principal_id': 'automation:' + entry.session_key, 'request_id': identity}):
+        # Pins the conversation, like the native lane's reaction_session_id: a reset cancels it.
+        descriptor['reaction_session_id'] = entry.session_id
     descriptor.update(automation_notification_metadata(event.metadata))
     descriptor.update(automation_display_metadata(event.metadata))
     descriptor.update(automation_retry_metadata(event.metadata))
@@ -839,6 +843,9 @@ def restore_local_automation(authority, ref, row):
         inherit_channel_pin=descriptor.get('inherit_channel_pin', False),
         message_id=descriptor['identity'], metadata={'gateway_session_key': live.route,
             'gateway_session_id': entry.session_id})
+    if descriptor.get('reaction_session_id') is not None:
+        # A reaction never runs gateway commands, including one queued before this policy.
+        event.allow_gateway_control = False
     event.metadata.update(automation_notification_metadata(descriptor))
     event.metadata.update(automation_display_metadata(descriptor))
     event.metadata.update(automation_retry_metadata(descriptor))
@@ -961,7 +968,7 @@ async def move_route_wakes(runner, session_key, old_session_id):
     from gateway.session_authorities import active_authority
     authority = active_authority(runner)
     entry = runner.session_store.lookup_by_session_key(session_key) if authority is not None else None
-    if entry is None or not old_session_id:
+    if authority is None or entry is None or not old_session_id:
         return
     import asyncio
     from functools import partial
@@ -985,6 +992,14 @@ async def move_route_wakes(runner, session_key, old_session_id):
                 or not isinstance(identity, list) or identity[:1] not in ([p] for p in _ROUTE_WAKE_PRODUCERS)):
             continue
         if await _cancel_reset_pinned_wake(authority, row, entry.session_id):
+            continue
+        if row['payload'].get('local_automation_v1', {}).get('reaction_session_id') is not None:
+            # A reaction answers the conversation it was made in. The reset closed it, so the
+            # reaction is dropped rather than moved onto the fresh transcript.
+            try:
+                await authority.cancel_queued(actor, old, row['admission_id'])
+            except RuntimeStoreError:
+                pass
             continue
         try:
             await authority.cancel_queued(actor, old, row['admission_id'])
@@ -1024,19 +1039,25 @@ async def _reset_and_retarget_local(authority, runner, session_key, old_session_
         old_targets = authority.db.get_compression_lineage(old_session_id) or [old_session_id]
         entry = runner.session_store.reset_session(session_key)
         if entry is None or entry.session_id in old_targets:
-            return entry, []
+            return entry, [], old_targets
         return entry, retarget_local_automation(
             authority.db, epoch=authority.epoch, session_id=owner.session_id,
-            principal_id='automation:' + session_key, old_targets=old_targets, new_target=entry.session_id)
+            principal_id='automation:' + session_key, old_targets=old_targets,
+            new_target=entry.session_id), old_targets
 
     async with live.mutation_lock:
-        entry, moved = await tracked_write(authority, rotate_and_retarget, ordered=True)
-        if moved:
-            import asyncio
-            rows = await asyncio.to_thread(list_session_admissions, authority.db, session_id=owner.session_id)
-            for row in rows:
-                if row['admission_id'] in moved:
-                    await _cancel_reset_pinned_wake(authority, row, entry.session_id)
+        entry, moved, old_targets = await tracked_write(authority, rotate_and_retarget, ordered=True)
+        import asyncio
+        rows = await asyncio.to_thread(list_session_admissions, authority.db, session_id=owner.session_id)
+        for row in rows:
+            descriptor = row['payload'].get('local_automation_v1') or {}
+            if (row['status'] == 'queued' and descriptor.get('reaction_session_id') is not None
+                    and descriptor.get('target') in old_targets):
+                # A reaction answers the conversation it was made in; the reset closed it, so it is
+                # withdrawn (retarget leaves it stale, which would otherwise stall this FIFO).
+                await _withdraw(authority, row)
+            elif row['admission_id'] in moved:
+                await _cancel_reset_pinned_wake(authority, row, entry.session_id)
     if moved:
         authority._publish_pending(owner)
     return entry

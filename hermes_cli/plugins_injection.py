@@ -23,9 +23,15 @@ def inject_plugin_message(
 
     manager = ctx._manager
     msg = content if role == "user" else f"[{role}] {content}"
+    # A reaction's effect restriction is the committed durable identity, which only the keyed
+    # gateway route writes. The CLI queue and the TUI host take plain text and would run it as
+    # ordinary input, so a reaction there is refused rather than adopted unmarked.
+    if ctx.plugin_id == "reaction-prompts" and not (session_key and origin is None):
+        logger.warning("inject_message: a reaction-prompts injection needs the keyed gateway route")
+        return finish(False, "not_routed")
     cli = manager._cli_ref
     # An origin names a messaging chat; the local REPL is never that chat.
-    if cli is not None and origin is None:
+    if cli is not None and origin is None and ctx.plugin_id != "reaction-prompts":
         queue_ = cli._interrupt_queue if getattr(cli, "_agent_running", False) else cli._pending_input
         queue_.put(msg)
         return finish(True, "adopted")
@@ -50,7 +56,7 @@ def inject_plugin_message(
     # session_key; a miss falls through so a co-resident messaging gateway
     # still receives its own keys. An exception fails closed — do not also
     # hand the same text to the gateway.
-    if session_key and manager.has_tui_message_injector:
+    if session_key and ctx.plugin_id != "reaction-prompts" and manager.has_tui_message_injector:
         try:
             if manager.inject_tui_message(session_key=session_key, content=msg, plugin_id=ctx.plugin_id):
                 return finish(True, "adopted")
@@ -74,20 +80,25 @@ def inject_plugin_message(
         target = {"session_key": session_key, "plugin_home": manager.home_path}
     else:
         target = {"origin": dict(origin), "plugin_home": manager.home_path}
-    from hermes_cli.plugin_injection import injecting_as
-    if not await_dispatch:
+    from hermes_cli.plugin_injection import _reaction_context, injecting_as
+    reaction_token = _reaction_context.set(True) if ctx.plugin_id == "reaction-prompts" else None
+    try:
+        if not await_dispatch:
+            try:
+                with injecting_as(ctx.plugin_id):
+                    return bool(manager.inject_gateway_message(**target, content=msg, plugin_id=ctx.plugin_id))
+            except Exception:
+                logger.warning("inject_message: gateway scheduling failed for plugin %s", ctx.plugin_id, exc_info=True)
+                return False
         try:
             with injecting_as(ctx.plugin_id):
-                return bool(manager.inject_gateway_message(**target, content=msg, plugin_id=ctx.plugin_id))
+                return manager.inject_gateway_message(**target, content=msg, plugin_id=ctx.plugin_id,
+                                                      await_dispatch=True, correlation_id=correlation_id)
         except Exception:
-            logger.warning("inject_message: gateway scheduling failed for plugin %s", ctx.plugin_id, exc_info=True)
-            return False
-    try:
-        with injecting_as(ctx.plugin_id):
-            return manager.inject_gateway_message(**target, content=msg, plugin_id=ctx.plugin_id,
-                                                  await_dispatch=True, correlation_id=correlation_id)
-    except Exception:
-        # An exception from a host does not prove it failed before scheduling.
-        logger.warning("inject_message: gateway dispatch outcome unknown for plugin %s", ctx.plugin_id, exc_info=True)
-        delivery = InjectionDelivery(session_key, correlation_id)
-        return GatewayInjectionHandle.resolved(delivery.result(False, "dispatch_error", indeterminate=True))
+            # An exception from a host does not prove it failed before scheduling.
+            logger.warning("inject_message: gateway dispatch outcome unknown for plugin %s", ctx.plugin_id, exc_info=True)
+            delivery = InjectionDelivery(session_key, correlation_id)
+            return GatewayInjectionHandle.resolved(delivery.result(False, "dispatch_error", indeterminate=True))
+    finally:
+        if reaction_token is not None:
+            _reaction_context.reset(reaction_token)

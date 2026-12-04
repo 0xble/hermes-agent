@@ -24,6 +24,7 @@ function here answers "allowed".
 
 from __future__ import annotations
 
+import re
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Optional
@@ -153,11 +154,25 @@ def reaction_cron_refusal(args: dict) -> Optional[str]:
     action = str(args.get("action") or "").strip().lower()
     if action not in _REACTION_CRON_ACTIONS:
         return reaction_turn_refusal(f"cronjob_manage action={action or '(none)'}")
+    # A script or monitor runs host code on every fire, outside any later agent turn's policy.
+    for field in ("script", "no_agent", "monitor", "monitor_script", "monitor_url"):
+        if args.get(field):
+            return reaction_turn_refusal(f"cronjob_manage {field}")
     for field in ("deliver", "failure_deliver"):
         value = args.get(field)
         targets = value if isinstance(value, (list, tuple)) else str(value or "").split(",")
         if any(str(target).strip().lower() not in _REACTION_CRON_TARGETS for target in targets):
             return reaction_turn_refusal(f"cronjob_manage {field}={value!r}")
+    return None
+
+
+def reaction_patch_refusal(mode, patch) -> Optional[str]:
+    """A reaction may edit a file, never delete or move one. V4A mode carries ``*** Delete File:``
+    and ``*** Move File:`` operations that unlink; refuse the whole patch before any part applies."""
+    if not _reaction_turn.get() or str(mode or "").strip().lower() != "patch":
+        return None
+    if re.search(r"^\*\*\*\s*(Delete|Move)\s+File:", patch or "", re.MULTILINE):
+        return reaction_turn_refusal("patch delete/move")
     return None
 
 

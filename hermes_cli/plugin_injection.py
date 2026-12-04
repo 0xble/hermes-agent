@@ -10,6 +10,7 @@ import concurrent.futures
 import contextlib
 from contextvars import ContextVar
 from dataclasses import dataclass
+from typing import Optional
 import uuid
 
 
@@ -72,11 +73,21 @@ current_delivery: ContextVar[InjectionDelivery | None] = ContextVar("plugin_inje
 # The plugin whose own ``PluginContext.inject_message`` is calling the host right now. A producer
 # identity the gateway treats specially (``reaction-prompts``) must match it, not a caller-supplied
 # ``plugin_id`` passed straight to ``PluginManager.inject_gateway_message``.
-injecting_plugin: ContextVar[str | None] = ContextVar("plugin_injection_origin", default=None)
+injecting_plugin: ContextVar[Optional[str]] = ContextVar("hermes_injecting_plugin", default=None)
+# Set only while PluginContext.inject_message runs for the reaction producer.
+_reaction_context: ContextVar[bool] = ContextVar("hermes_reaction_plugin_context", default=False)
 
 
 @contextlib.contextmanager
 def injecting_as(plugin_id: str):
+    """Mark the caller as *plugin_id* for the gateway scheduler's producer check.
+
+    ``reaction-prompts`` is accepted only while its own ``PluginContext.inject_message`` is running,
+    never from a caller-supplied string, so another in-process plugin cannot be attributed to it
+    and consume a reaction's dedupe key.
+    """
+    if plugin_id == "reaction-prompts" and _reaction_context.get() is not True:
+        raise PermissionError("reaction-prompts provenance is set only by its own PluginContext")
     token = injecting_plugin.set(plugin_id)
     try:
         yield

@@ -257,9 +257,15 @@ def get_session_admission(db, *, admission_id: str) -> dict | None:
         return _row(row if row is not None else terminal_admission(conn, admission_id))
 
 
-def find_session_admission(db, *, principal_id: str, session_id: str, request_id: str) -> dict | None:
-    """The admission at its exact durable identity: the UNIQUE (principal, target, request) key."""
+def find_session_admission(db, *, principal_id: str, session_id: str | None = None,
+                           request_id: str) -> dict | None:
+    """The admission at its durable identity. With ``session_id``, the exact UNIQUE
+    (principal, target, request) row; without it, the newest row of that principal and request
+    across targets, so a reaction's dedupe key holds after its chat key is rebound."""
     with db._read_ctx() as conn:
+        if session_id is None:
+            return _row(conn.execute('SELECT * FROM session_admissions WHERE principal_id=? AND request_id=? '
+                                     'ORDER BY seq DESC', (principal_id, request_id)).fetchone())
         return _row(conn.execute('SELECT * FROM session_admissions WHERE principal_id=? AND target_session_id=? '
                                  'AND request_id=?', (principal_id, session_id, request_id)).fetchone())
 
@@ -598,6 +604,10 @@ def retarget_local_automation(db, *, epoch: int, session_id: str, principal_id: 
             payload = json.loads(row['payload_json'])
             descriptor = payload.get('local_automation_v1') if isinstance(payload, dict) else None
             if not isinstance(descriptor, dict) or descriptor.get('target') not in old_targets:
+                continue
+            # A reaction is pinned to the conversation it was made in. A reset must drop it, not point
+            # it at the fresh transcript, where it would run as a turn of a conversation it never saw.
+            if descriptor.get('reaction_session_id') is not None:
                 continue
             descriptor['target'] = new_target
             digest = admission_fingerprint(canonical_target=session_id, payload={'input': payload, 'intent': row['intent']})

@@ -435,9 +435,11 @@ class GatewayPluginInjectionMixin:
         identity = json.dumps(components, separators=(",", ":"))
         if reaction:
             from hermes_state_runtime import find_session_admission
-            owner = await asyncio.to_thread(authority.logical_owner, session_id)
-            if await asyncio.to_thread(find_session_admission, authority.db, principal_id="automation:" + session_key,
-                                       session_id=owner, request_id=identity):
+            # The dedupe key is the reaction itself, not the conversation it landed in. A /new
+            # rebinds the chat key to a fresh owner, and the same reaction must still be one turn.
+            prior = await asyncio.to_thread(find_session_admission, authority.db,
+                                            principal_id="automation:" + session_key, request_id=identity)
+            if prior is not None:
                 # The same reaction again: one turn per reaction, and the caller learns it was a repeat.
                 if delivery is not None:
                     delivery.finish(False, "duplicate")
