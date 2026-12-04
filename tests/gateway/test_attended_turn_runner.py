@@ -562,3 +562,60 @@ def test_notices_must_be_a_boolean():
     assert parse_attended_config(_SILENT).notices is False
     assert parse_attended_config({"model": {"attended": {"model": "opus"}}}).notices is True
     assert parse_attended_config({"model": {"attended": {"model": "opus", "notices": "no"}}}).notices is True
+
+
+def _chain_config():
+    return {
+        "model": {"default": "gpt-6.2-sol", "provider": "custom:openai-proxy"},
+        "fallback_providers": [
+            {"model": "muse-wonder-full-1.0", "provider": "custom:openai-proxy"},
+            {"model": "grok-4.7", "provider": "xai-oauth"},
+        ],
+    }
+
+
+def _routes(chain):
+    return [(entry["model"], entry["provider"]) for entry in chain]
+
+
+_PREFIXED = [
+    ("gpt-6.2-sol", "custom:openai-proxy"),
+    ("muse-wonder-full-1.0", "custom:openai-proxy"),
+    ("grok-4.7", "xai-oauth"),
+]
+
+
+def test_attended_route_is_prefixed_to_the_configured_primary_and_fallbacks():
+    from gateway.attended_model import attended_fallback_chain
+    decision = AttendedResolution("claude-opus-5-5", "custom:claude-proxy", "high", "attended", True)
+    config = _chain_config()
+
+    assert _routes(attended_fallback_chain(config["fallback_providers"], decision, config)) == _PREFIXED
+
+
+def test_default_route_keeps_the_configured_chain():
+    from gateway.attended_model import attended_fallback_chain
+    decision = AttendedResolution("gpt-6.2-sol", "custom:openai-proxy", "xhigh", "default", False)
+    config = _chain_config()
+
+    assert attended_fallback_chain(config["fallback_providers"], decision, config) == config["fallback_providers"]
+
+
+def test_attended_boundary_applies_the_prefixed_chain_to_the_agent():
+    decision = AttendedResolution("claude-opus-5-5", "custom:claude-proxy", "high", "attended", True)
+    turn, runner, _state = _runner(decision, runtime=(
+        "claude-opus-5-5", {"provider": "custom:claude-proxy", "api_mode": "anthropic_messages"}))
+    config = _chain_config()
+    turn._ctx.user_config = config
+    runner._refresh_fallback_model = lambda: list(config["fallback_providers"])
+    applied = []
+    runner._apply_fallback_chain_to_agent = lambda agent, chain: applied.append(chain)
+    agent = SimpleNamespace(
+        model="claude-opus-5-5", provider="custom:claude-proxy", api_mode="anthropic_messages",
+        _gateway_attended_decision_key=decision.decision_key, reasoning_config={},
+    )
+
+    with patch("gateway.run._load_gateway_config", return_value=config):
+        turn._apply_attended_before_api_call(agent)
+
+    assert _routes(applied[-1]) == _PREFIXED
