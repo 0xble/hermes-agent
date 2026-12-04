@@ -45,6 +45,19 @@ Fork patch identity: `state-db-lock-turn-survival`.
   `gateway.busy.storage_unsaved` (nothing was saved, send it again), once per message, never
   `gateway.notify.turn_error`. A refused admission whose media cleanup hits the same held writer
   keeps its original refusal. Contract test: `tests/gateway/test_native_admission_writer_lock.py`.
+- A lease release refused by a busy state.db is retried on the shared scheduler until the
+  holder-qualified DELETE lands or the row no longer names this holder. A still-matching row is
+  retried regardless of its expiry: expiry only makes the row reclaimable, and a late flush renews
+  it for another TTL, so stopping on a stale expiry read would strand the next turn. Only a
+  non-lock error logs `Failed to release session turn lease`.
+- The gateway finalizer releases the running-agent state and the transcript lease token even if
+  wait-spool retirement is cancelled, and before it awaits durable active-turn marker cleanup.
+  The marker clear keeps its compare-and-swap token.
+- Every wait behind another turn lease logs a start line and an end line with the waited seconds
+  and outcome (`acquired`, `aborted`, `timed_out`, `error`). SQLite takes the holder identity (pid,
+  turn, platform) from the claim itself, not a second read that could wait on the writer mutex.
+  When the store does not return an identity, the log says `unknown`. The user-facing notice says the
+  previous turn is finishing, since the holder is usually this process's own prior turn.
 
 ## 2026-12-03 dropped messages (#6594)
 
@@ -91,6 +104,18 @@ commits, the sync should merge cleanly. **Retire B** when upstream merges #13255
 fork sync includes it. If upstream changes B before merging, take upstream's version.
 
 **Rollback:** revert the six backport commits. Each touches only the files above.
+
+- **C.** Fork change (2026-12-03, state.db writer-starvation incident). Live logs showed
+  `Failed to release session turn lease` from `WriterMutexTimeout`, then 92 s+ "still waiting"
+  notices on the next turn. Release retry and wait logging live in
+  `agent/turn_facade_lease.py`. SQLite captures the holder in the existing lease claim.
+  The finalizer reorder in `gateway/run_inbound.py` ports open upstream
+  [NousResearch/hermes-agent#130341](https://github.com/NousResearch/hermes-agent/pull/130341)
+  with its cancellation test. Proof surfaces: `tests/agent/test_turn_facade_lease.py`
+  (`test_release_refused_by_a_busy_db_retries_until_the_row_is_gone`,
+  `test_lease_wait_is_logged_with_holder_and_outcome`) and `tests/gateway/test_turn_lease.py`
+  (`test_cleanup_cancellation_releases_turn_ownership`). **Retire** the marker-cleanup change
+  when upstream merges #130341 and a fork sync includes it. Offer the release retry upstream.
 
 Contract tests: `tests/agent/test_turn_facade_lease.py`, `tests/agent/test_turn_finalizer_interrupt_alternation.py`,
   `tests/gateway/test_native_admission_writer_lock.py`.
