@@ -127,16 +127,33 @@ def _clock(seconds: float) -> str:
     return f"{at.tm_hour % 12 or 12}:{at.tm_min:02d} {'AM' if at.tm_hour < 12 else 'PM'}"
 
 
-def _positive_minutes(raw: Any) -> float | None:
+def _window_seconds(raw: Any) -> float | None:
+    """``raw`` minutes as a positive finite number of seconds; None for anything else, including
+    a finite minutes value whose seconds overflow."""
     try:
-        value = float(raw)
+        seconds = float(raw) * 60
     except (TypeError, ValueError, OverflowError):
         return None
-    return value if math.isfinite(value) and value > 0 else None
+    return seconds if math.isfinite(seconds) and seconds > 0 else None
 
 
 def _minutes(seconds: float) -> int:
     return max(1, round(seconds / 60))
+
+
+def _offered_tiers(model: Any, runtime: Mapping[str, Any]) -> set[str]:
+    """The static tiers this route and account actually send: the route gate, the Codex account
+    catalog, and the transport's own vocabulary (codex app-server has no word for ``ultrafast``)."""
+    from agent.codex_service_tiers import priority_offered, ultrafast_offered
+    from agent.fast_mode import CODEX_TIER_WORDS
+
+    kwargs = {"provider": runtime.get("provider"), "base_url": runtime.get("base_url"),
+              "access_token": runtime.get("api_key")}
+    tiers = {tier for tier, offered in (("priority", priority_offered), ("ultrafast", ultrafast_offered))
+             if offered(model, **kwargs)}
+    if _transport(runtime.get("api_mode")) == "codex_app_server":
+        tiers &= set(CODEX_TIER_WORDS)
+    return tiers
 
 
 def request_fast_mode(runner: Any, session_key: str, source: Any, tier: str, minutes: Any) -> dict[str, Any]:
@@ -146,17 +163,15 @@ def request_fast_mode(runner: Any, session_key: str, source: Any, tier: str, min
     Fast silently, and a route that never receives fast params reports that instead of claiming
     the switch applied.
     """
-    from agent.codex_service_tiers import ultrafast_offered
     from gateway.run import _load_gateway_config
-    from hermes_cli.models import fast_mode_route_ignored, resolve_fast_mode_overrides
+    from hermes_cli.models import fast_mode_route_ignored
 
     tier = str(tier or "fastest").strip().lower()
     if tier not in TOOL_TIERS:
         return {"error": f"tier must be one of {', '.join(TOOL_TIERS)}."}
-    minutes_value = _positive_minutes(minutes)
-    if tier != "normal" and minutes_value is None:
+    requested_seconds = _window_seconds(minutes)
+    if tier != "normal" and requested_seconds is None:
         return {"error": "minutes is required: a positive number of minutes for the fast window."}
-    requested_seconds = (minutes_value or 0.0) * 60
 
     try:
         model, runtime = _serving_route(runner, session_key, source)
@@ -172,8 +187,8 @@ def request_fast_mode(runner: Any, session_key: str, source: Any, tier: str, min
         runner._set_session_service_tier_override(session_key, None)
         runner._apply_live_service_tier(session_key, None)
         return {"success": True, "tier": "normal", "message": "Fast mode is off for this session."}
-    fast = resolve_fast_mode_overrides(model, provider=provider, base_url=base_url) is not None
-    ultrafast = ultrafast_offered(model, provider=provider, base_url=base_url, access_token=runtime.get("api_key"))
+    offered = _offered_tiers(model, runtime)
+    fast, ultrafast = "priority" in offered, "ultrafast" in offered
     if tier == "ultrafast" and not ultrafast:
         offer = " Fast is; call again with tier=fast to use it." if fast else ""
         return {"error": f"Ultrafast isn't available for {model} on this route.{offer} Nothing was switched.",
@@ -183,23 +198,27 @@ def request_fast_mode(runner: Any, session_key: str, source: Any, tier: str, min
     service_tier = "ultrafast" if tier == "ultrafast" or (tier == "fastest" and ultrafast) else "priority"
 
     config = _load_gateway_config()
-    seconds = requested_seconds
+    seconds = requested_seconds or 0.0
     max_seconds = fast_limit_seconds(config, "fast_max_seconds", route)
     capped = bool(max_seconds) and seconds > max_seconds
     if capped:
         seconds = max_seconds
-    runner._set_session_service_tier_override(session_key, service_tier, expiry_seconds=seconds)
-    runner._apply_live_service_tier(session_key, service_tier)
+    try:
+        until = _clock(seconds)
+    except (OverflowError, ValueError, OSError):  # an uncapped window past the platform's clock range
+        return {"error": "minutes is too large for a fast window. Nothing was switched."}
 
     label = "Ultrafast" if service_tier == "ultrafast" else "Fast"
-    message = f"{label} is on for this session until {_clock(seconds)} ({_minutes(seconds)} min), then normal."
+    message = f"{label} is on for this session until {until} ({_minutes(seconds)} min), then normal."
     if capped:
         message += (f" Requested {_minutes(requested_seconds)} min, capped at this route's "
                     f"{_minutes(max_seconds)} min max.")
     result: dict[str, Any] = {
         "success": True, "tier": service_tier.replace("priority", "fast"), "model": model,
-        "minutes": round(seconds / 60, 2), "until": _clock(seconds), "capped": capped, "message": message,
+        "minutes": round(seconds / 60, 2), "until": until, "capped": capped, "message": message,
     }
     if capped:
         result["max_minutes"] = round(max_seconds / 60, 2)
+    runner._set_session_service_tier_override(session_key, service_tier, expiry_seconds=seconds)
+    runner._apply_live_service_tier(session_key, service_tier)
     return result

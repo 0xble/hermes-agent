@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from gateway.session_context import NON_MESSAGING_SESSION_SURFACES, bound_session_env
+from gateway.session_context import NON_MESSAGING_SESSION_SURFACES, bound_session_key
 from tools.registry import registry, tool_error
 
 FAST_MODE_SCHEMA = {
@@ -56,7 +56,7 @@ def fast_mode_tool(args: dict, **_kwargs: Any) -> str:
     if is_delegated_child_context():
         return tool_error("fast_mode changes the user's chat session, so only the session's own agent may call it.")
     runner = _live_runner()
-    session_key = bound_session_env("HERMES_SESSION_KEY")
+    session_key = bound_session_key()  # never the process env, which any concurrent turn may have written
     source = runner._get_cached_session_source(session_key) if runner is not None and session_key else None
     platform = str(getattr(getattr(source, "platform", None), "value", "") or "").lower()
     if not platform or platform in NON_MESSAGING_SESSION_SURFACES:
