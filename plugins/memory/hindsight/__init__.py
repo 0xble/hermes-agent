@@ -16,6 +16,7 @@ import collections
 import concurrent.futures
 import contextlib
 from contextvars import ContextVar
+import inspect
 import itertools
 import json
 import logging
@@ -25,6 +26,7 @@ import re
 import sys
 import threading
 import time
+import uuid
 from datetime import datetime, timezone, UTC
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
@@ -1417,7 +1419,8 @@ class HindsightMemoryProvider(MemoryProvider):
         return item
 
     def _retain_batch(self, item: dict, *, bank_id: str, document_id: str | None = None,
-                      retain_async: bool | None = None, keep_pending: Callable[[Any], None] | None = None):
+                      retain_async: bool | None = None, keep_pending: Callable[[Any], None] | None = None,
+                      request_id: str | None = None):
         """Dispatch one item via aretain_batch (bank_id/document_id/retain_async are
         call-level args, never item keys)."""
         # A job queued while public keeps its public route after a later boundary.
@@ -1433,9 +1436,13 @@ class HindsightMemoryProvider(MemoryProvider):
         # traceable. The server echoes it on its timing and outcome lines. A retry of a send that
         # may have landed keeps the same id: the server treats it as idempotent and returns the
         # original operation instead of storing the item twice.
-        request_id = self._retain_request_id(kwargs)
-        if request_id is not None:
-            kwargs["operation_id"] = request_id
+        if retain_async:
+            from hindsight_client import Hindsight
+
+            if "operation_id" in inspect.signature(Hindsight.aretain_batch).parameters:
+                request_id = request_id or str(uuid.uuid4())
+                kwargs["operation_id"] = request_id
+        request_id = kwargs.get("operation_id")
         started = time.monotonic()
         logger.info("Hindsight retain dispatch: id=%s bank=%s async=%s", request_id or "-", bank_id, retain_async)
         try:
@@ -1449,31 +1456,6 @@ class HindsightMemoryProvider(MemoryProvider):
                     request_id or "-", bank_id, time.monotonic() - started)
         return resp
 
-    def _retain_request_id(self, kwargs: dict) -> str | None:
-        """The id this dispatch sends, reused across a retry of the same send.
-
-        Only an async retain has a server operation to join against, and a server older than the
-        operation_id field ignores it, so the id is sent only when the client exposes the argument.
-        """
-        if not kwargs.get("retain_async"):
-            return None
-        key = (kwargs.get("bank_id"), kwargs.get("document_id"))
-        cached = getattr(self, "_retain_request_ids", {}).get(key)
-        if cached is not None:
-            return cached
-        import inspect
-
-        from hindsight_client import Hindsight
-        if "operation_id" not in inspect.signature(Hindsight.aretain_batch).parameters:
-            return None
-        import uuid
-
-        request_id = str(uuid.uuid4())
-        ids = getattr(self, "_retain_request_ids", None)
-        if ids is None:
-            ids = self._retain_request_ids = {}
-        ids[key] = request_id
-        return request_id
 
     def _make_turn_retain_job(self, turns: list[str], *, document_id: str, update_mode: str | None,
                               label: str, track_ops: bool = True) -> Callable[[], None]:
@@ -1492,6 +1474,9 @@ class HindsightMemoryProvider(MemoryProvider):
         lineage = (("session", self._session_id), ("parent", self._parent_session_id))
         tags = [f"{kind}:{sid}" for kind, sid in lineage if sid] or None
         bank_id, retain_async = self._bank_id, self._retain_async
+        # Retries rerun this closure. The next append to the same document is a
+        # different write and must not replay the earlier operation's result.
+        request_id = str(uuid.uuid4()) if retain_async else None
         # This item is a chat transcript, not an explicit hindsight_retain call.
         # Context is per item, so these instructions do not alter other bank uses.
         retain_context = (
@@ -1532,7 +1517,7 @@ class HindsightMemoryProvider(MemoryProvider):
             logger.debug("Hindsight %s: bank=%s, doc=%s, mode=%s, async=%s, content_len=%d, num_turns=%d",
                          label, bank_id, document_id, update_mode, retain_async, len(content), len(turns))
             resp = self._retain_batch(item, bank_id=bank_id, document_id=document_id, retain_async=retain_async,
-                                      keep_pending=in_flight.append)
+                                      keep_pending=in_flight.append, request_id=request_id)
             # Async retains are only *accepted* here; track the op id(s) so the
             # next-turn prefetch can wait for true server-side completion.
             if retain_async and track_ops:
