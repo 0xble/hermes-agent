@@ -601,6 +601,34 @@ The aliases are intentionally separate from vault credentials. A vault item can
 be matched to the selected account by its operator-facing label or identifier,
 but browser identity and credential identity remain distinct.
 
+#### Route a named account to a dedicated Camofox server
+
+List both aliases in `browser.camofox.accounts`, and map only the dedicated
+alias under `browser.camofox.servers`:
+
+```yaml
+browser:
+  cloud_provider: camofox
+  camofox:
+    accounts: [public, home]
+    servers:
+      home:
+        url: https://browser.example.net:19577
+        account: home-browser
+        api_key_env: CAMOFOX_API_KEY_HOME
+```
+
+`public` uses `CAMOFOX_URL` and `CAMOFOX_API_KEY`. `home` resolves the remote
+`home-browser` identity on its own server and uses only `CAMOFOX_API_KEY_HOME`.
+Keep bearer keys out of YAML. If omitted, `account` is the local alias and
+`api_key_env` is `CAMOFOX_API_KEY_` followed by the uppercased alias with
+punctuation replaced by underscores. Aliases sharing a dedicated URL must use
+the same key name. The dedicated URL must differ from `CAMOFOX_URL`.
+
+Use `browser_navigate(url="https://example.com", account="home")` to select it.
+If its server is unreachable or its identity cannot be verified, navigation
+returns an error rather than using the default browser.
+
 #### Externally managed Camofox sessions
 
 When another app drives the visible Camofox browser (a desktop assistant, a custom integration, another agent), configure Hermes to operate inside that same identity instead of spawning its own isolated profile.
