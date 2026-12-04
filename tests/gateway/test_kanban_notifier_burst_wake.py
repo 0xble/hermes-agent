@@ -185,3 +185,19 @@ def test_a_failed_shared_wake_retries_every_card_it_carried(tmp_path, monkeypatc
     assert len(adapter.turns) == 2 and all(tid in adapter.turns[1] for tid in tids)
     assert all(_unseen(tid) == [] for tid in tids)
     assert runner._kanban_sub_fail_counts == {}
+
+
+def test_a_large_batch_keeps_every_card_inside_the_self_post_limit():
+    parts = [
+        notifier._WakePart(
+            task_id=f"card-{i}", body=f"status-{i}", handoff="x" * notifier.WAKE_HANDOFF_LIMIT,
+            quiet=False, diagnostic=False, kinds=frozenset({"completed"}),
+        )
+        for i in range(4)
+    ]
+
+    turn = notifier._render_wake(parts)
+
+    assert len(turn) <= notifier.WAKE_BATCH_TEXT_LIMIT
+    assert all(part.task_id in turn for part in parts)
+    assert turn.count("Result cut at") == len(parts)
