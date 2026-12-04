@@ -11,7 +11,7 @@ import asyncio
 import contextlib
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace as dataclass_replace
 import sqlite3
 from functools import partial
 from pathlib import Path
@@ -477,9 +477,13 @@ def _first_line(text: str, limit: int) -> str:
     return lines[0][:limit] if lines else text[:limit]
 
 
-# Longest handoff a wake carries. Comfortably inside the API server's self-post body cap, so the
-# wake (whose guidance precedes the handoff) always arrives whole; the rest is on the board.
+# Longest handoff a single-card wake carries. Comfortably inside the API server's self-post body
+# cap, so the wake (whose guidance precedes the handoff) always arrives whole; the rest is on the
+# board. Batched wakes use the lower total cap below because every card's handoff shares one body.
 WAKE_HANDOFF_LIMIT = 16_000
+# api_server normalizes self-post text at 64 KiB. Leave room for provider/request framing so a
+# successful non-push self-post cannot silently truncate a later card before its cursor advances.
+WAKE_BATCH_TEXT_LIMIT = 60_000
 
 
 def _full_handoff(ev, n, fallback: str) -> str:
@@ -985,10 +989,8 @@ class _WakePart:
     kinds: frozenset
 
 
-def _render_wake(parts: list) -> str:
-    """The wake turn's text. One card keeps the single-card shape; several cards that reached one
-    topic together get one header naming them all, the guidance once, then each card in turn.
-    The guidance precedes every (long) handoff, so no body cap downstream can cut it."""
+def _render_wake_once(parts: list) -> str:
+    """Render a wake without applying the batched self-post size limit."""
     guidance = t("gateway.kanban.wake.guidance")
     if all(p.quiet for p in parts):
         # Wake-only: the user saw no status line, so the agent decides what they see.
@@ -1008,6 +1010,43 @@ def _render_wake(parts: list) -> str:
     header = t("gateway.kanban.wake.batch_header", count=len(parts),
                task_ids=", ".join(p.task_id for p in parts))
     return header + "\n\n" + guidance + "\n\n" + "\n\n---\n\n".join(cards)
+
+
+def _trim_wake_handoffs(parts: list, limit: int) -> list:
+    """Keep every card's status while fitting each handoff under *limit* characters."""
+    trimmed = []
+    for part in parts:
+        handoff = part.handoff
+        if len(handoff) > limit:
+            marker = t("gateway.kanban.wake.handoff_truncated", limit=limit, task_id=part.task_id)
+            handoff = handoff[:max(0, limit - len(marker) - 1)] + "\n" + marker
+            handoff = handoff[:limit]
+        trimmed.append(dataclass_replace(part, handoff=handoff))
+    return trimmed
+
+
+def _render_wake(parts: list) -> str:
+    """Render one wake turn, bounding batched text before a non-push self-post can cut it.
+
+    The API server normalizes self-post text at 64 KiB. A successful request therefore cannot be
+    treated as proof that a large batch arrived whole. Keep the card bodies and IDs intact, and
+    shorten only long handoffs until the complete batch fits the notifier's safety margin.
+    """
+    text = _render_wake_once(parts)
+    if len(parts) <= 1 or len(text) <= WAKE_BATCH_TEXT_LIMIT:
+        return text
+    low, high = 0, WAKE_HANDOFF_LIMIT
+    best = _trim_wake_handoffs(parts, 0)
+    while low <= high:
+        mid = (low + high) // 2
+        candidate_parts = _trim_wake_handoffs(parts, mid)
+        candidate = _render_wake_once(candidate_parts)
+        if len(candidate) <= WAKE_BATCH_TEXT_LIMIT:
+            best = candidate_parts
+            low = mid + 1
+        else:
+            high = mid - 1
+    return _render_wake_once(best)
 
 
 async def deliver_notifications(notifications: list) -> None:
