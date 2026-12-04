@@ -38,9 +38,12 @@ _RELEASE_RETRY_INTERVAL_S = 2.0
 
 
 def retry_release_until_expiry(db, session_id: str, holder: str) -> None:
-    """Keep retrying a release a busy state.db refused, on the shared scheduler, until it lands or
-    the lease's own expiry (wall clock) frees the row anyway. Without this, one locked DELETE left
-    the next turn on the session waiting out the full TTL behind a finished turn."""
+    """Keep retrying a release a busy state.db refused, on the shared scheduler, until the
+    holder-qualified DELETE lands or the row no longer names this holder. A still-matching row is
+    retried regardless of its expiry: expiry only makes the row reclaimable, and a late flush renews
+    it for another TTL, so stopping on a stale expiry read would strand the next turn behind the
+    row the flush just committed. Without this, one locked DELETE left the next turn on the session
+    waiting out the full TTL behind a finished turn."""
     from agent.periodic_scheduler import schedule
     from hermes_state_errors import is_sqlite_lock_error
 
@@ -53,16 +56,17 @@ def retry_release_until_expiry(db, session_id: str, holder: str) -> None:
             if not is_sqlite_lock_error(exc):
                 logger.error("Failed to release session turn lease: %s", session_id, exc_info=True)
                 return False
-            # The cached deadline is only a lower bound: a late flush renews an expired row for
-            # another TTL without telling this process. The holder-qualified row is the truth.
-            committed = None
+            # A still-matching row is retried regardless of its expiry: the DELETE may have timed
+            # out while a late flush's renewal was uncommitted, so the expiry read can still see
+            # the old value. Only the holder being gone ends the retry.
+            still_held = True
             try:
-                committed = db.session_turn_lease_expires_at(session_id, holder)
+                still_held = db.session_turn_lease_expires_at(session_id, holder) is not None
             except Exception:
                 logger.debug("session turn lease expiry read failed: %s", session_id, exc_info=True)
-            if committed is None or time.time() < committed:
+            if still_held:
                 return None
-            logger.warning("Session turn lease expired before its release landed: %s", session_id)
+            logger.warning("Session turn lease was reclaimed before its release landed: %s", session_id)
             return False
         logger.info("Session turn lease released after retry: %s", session_id)
         return False

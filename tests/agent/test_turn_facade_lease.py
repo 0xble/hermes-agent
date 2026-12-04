@@ -352,28 +352,31 @@ def test_release_refused_by_a_busy_db_retries_until_the_row_is_gone(tmp_path, mo
 
 
 def test_retry_keeps_going_when_the_row_outlives_the_cached_deadline(monkeypatch):
-    """A late flush renews an expired row for another TTL without telling this process, so the
-    cached deadline is only a lower bound. The retry must read the holder-qualified expiry and
-    keep going while the row still names this holder."""
+    """A late flush renews an expired row for another TTL without telling this process, and the
+    DELETE can time out while that renewal is still uncommitted, so the expiry read still sees the
+    old value. The retry must keep going on any still-matching row, and stop only when the holder
+    is gone. Driven synchronously, so nothing stays scheduled after the test."""
+    import agent.periodic_scheduler as sched
     from agent import turn_facade_lease
 
-    monkeypatch.setattr(turn_facade_lease, "_RELEASE_RETRY_INTERVAL_S", 0.05)
-    attempts = []
+    scheduled = []
+    monkeypatch.setattr(sched, "schedule", lambda fn, interval: scheduled.append(fn) or None)
+    reads = {"n": 0}
 
     class _Db:
         def release_session_turn_lease(self, session_id, holder):
-            attempts.append(time.monotonic())
             raise sqlite3.OperationalError("database is locked")
 
         def session_turn_lease_expires_at(self, session_id, holder):
-            return time.time() + 600
+            reads["n"] += 1
+            # First read sees the expired value from before the flush's renewal commits.
+            return time.time() - 1 if reads["n"] == 1 else time.time() + 600
 
     turn_facade_lease.retry_release_until_expiry(_Db(), "s1", "h")
-    deadline = time.monotonic() + 5
-    while len(attempts) < 3 and time.monotonic() < deadline:
-        threading.Event().wait(0.05)
-    assert len(attempts) >= 3
-    assert attempts[-1] - attempts[0] > 0.08
+    assert len(scheduled) == 1
+    assert scheduled[0]() is None, "an expired-looking row that still names this holder must retry"
+    assert scheduled[0]() is None, "a renewed row must retry too"
+    assert reads["n"] == 2
 
 
 def test_lease_wait_is_logged_with_holder_and_outcome(caplog):

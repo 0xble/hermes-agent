@@ -45,10 +45,11 @@ Fork patch identity: `state-db-lock-turn-survival`.
   `gateway.busy.storage_unsaved` (nothing was saved, send it again), once per message, never
   `gateway.notify.turn_error`. A refused admission whose media cleanup hits the same held writer
   keeps its original refusal. Contract test: `tests/gateway/test_native_admission_writer_lock.py`.
-- A lease release refused by a busy state.db is retried on the shared scheduler until it
-  lands or the row's own expiry passes. One locked DELETE must never leave a finished turn's
-  row in place for the full 300 s TTL, or the session's next turn waits behind nothing. Only
-  a non-lock error logs `Failed to release session turn lease`.
+- A lease release refused by a busy state.db is retried on the shared scheduler until the
+  holder-qualified DELETE lands or the row no longer names this holder. A still-matching row is
+  retried regardless of its expiry: expiry only makes the row reclaimable, and a late flush renews
+  it for another TTL, so stopping on a stale expiry read would strand the next turn. Only a
+  non-lock error logs `Failed to release session turn lease`.
 - The gateway finalizer releases the running-agent state and the transcript lease token
   before it awaits durable active-turn marker cleanup, so a cancellation during that await
   cannot skip them. The marker clear keeps its compare-and-swap token.
