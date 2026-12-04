@@ -90,4 +90,4 @@ routes, and a prior human obligation surviving a later leftover.
   admission.
 - Rollback: revert the commit; behavior returns to plain queue semantics.
 
-Contract tests: `tests/gateway/test_busy_human_preempts_autonomous.py`, `tests/gateway/test_late_steer_reply_obligation.py`, `tests/gateway/test_authority_busy_preempt_parity.py`, `tests/gateway/test_telegram_goal_human_priority.py tests/gateway/test_attended_automation_hold.py`, `tests/gateway/test_unknown_synthetic_settles.py`, `tests/agent/test_proxy_request_class.py`.
+Contract tests: `tests/gateway/test_busy_human_preempts_autonomous.py`, `tests/gateway/test_late_steer_reply_obligation.py`, `tests/gateway/test_authority_busy_preempt_parity.py`, `tests/gateway/test_telegram_goal_human_priority.py`, `tests/gateway/test_attended_automation_hold.py`, `tests/gateway/test_unknown_synthetic_settles.py`, `tests/agent/test_proxy_request_class.py`.
