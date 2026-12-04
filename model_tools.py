@@ -577,10 +577,10 @@ def _compute_tool_definitions(enabled_toolsets: Optional[list[str]] = None, disa
     except Exception as e:  # pragma: no cover — never break tool loading
         logger.warning("Tool search assembly skipped: %s", e)
 
-    from tools.hosted_tool_policy import hosted_tool_refusal
+    from tools.hosted_tool_policy import hosted_scope_refusal
     # A hosted scope runs only its allowlist (the tool_search bridge included): advertising the
     # rest would only earn refusals.
-    return [tool for tool in filtered_tools if hosted_tool_refusal(tool["function"]["name"]) is None]
+    return [tool for tool in filtered_tools if hosted_scope_refusal(tool["function"]["name"]) is None]
 
 
 def _active_model_config() -> tuple[str, dict[str, Any]]:

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import contextlib
 from contextvars import ContextVar
 from dataclasses import dataclass
 import uuid
@@ -68,6 +69,19 @@ class InjectionDelivery:
 
 
 current_delivery: ContextVar[InjectionDelivery | None] = ContextVar("plugin_injection_delivery", default=None)
+# The plugin whose own ``PluginContext.inject_message`` is calling the host right now. A producer
+# identity the gateway treats specially (``reaction-prompts``) must match it, not a caller-supplied
+# ``plugin_id`` passed straight to ``PluginManager.inject_gateway_message``.
+injecting_plugin: ContextVar[str | None] = ContextVar("plugin_injection_origin", default=None)
+
+
+@contextlib.contextmanager
+def injecting_as(plugin_id: str):
+    token = injecting_plugin.set(plugin_id)
+    try:
+        yield
+    finally:
+        injecting_plugin.reset(token)
 
 
 def active_delivery():

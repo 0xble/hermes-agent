@@ -74,15 +74,18 @@ def inject_plugin_message(
         target = {"session_key": session_key, "plugin_home": manager.home_path}
     else:
         target = {"origin": dict(origin), "plugin_home": manager.home_path}
+    from hermes_cli.plugin_injection import injecting_as
     if not await_dispatch:
         try:
-            return bool(manager.inject_gateway_message(**target, content=msg, plugin_id=ctx.plugin_id))
+            with injecting_as(ctx.plugin_id):
+                return bool(manager.inject_gateway_message(**target, content=msg, plugin_id=ctx.plugin_id))
         except Exception:
             logger.warning("inject_message: gateway scheduling failed for plugin %s", ctx.plugin_id, exc_info=True)
             return False
     try:
-        return manager.inject_gateway_message(**target, content=msg, plugin_id=ctx.plugin_id,
-                                              await_dispatch=True, correlation_id=correlation_id)
+        with injecting_as(ctx.plugin_id):
+            return manager.inject_gateway_message(**target, content=msg, plugin_id=ctx.plugin_id,
+                                                  await_dispatch=True, correlation_id=correlation_id)
     except Exception:
         # An exception from a host does not prove it failed before scheduling.
         logger.warning("inject_message: gateway dispatch outcome unknown for plugin %s", ctx.plugin_id, exc_info=True)

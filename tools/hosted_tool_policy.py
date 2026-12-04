@@ -90,8 +90,10 @@ def _message(what: str, why: str) -> str:
 #   terminal / process_manage / execute_code run local code; a command that itself sends
 #   (curl, a mail CLI) is outside what a name-level policy can see.
 #   cronjob_manage only creates or lists a job delivering to this chat (reaction_cron_refusal).
-# ToolRegistry.dispatch also refuses an allowlisted name whose registered handler is not built in
-# (an operator-approved plugin override was never classified here).
+#   memory only adds; removing or rewriting a saved entry is refused (reaction_memory_refusal).
+# ToolRegistry.dispatch also refuses an allowlisted name not registered by the shipped tool module
+# (an operator-approved plugin override was never classified here), and the agent loop refuses a
+# name a memory provider or context engine serves instead of the registry.
 REACTION_TURN_ALLOWLIST = frozenset({
     "read_file", "search_files", "write_file", "patch", "terminal", "process_manage", "execute_code",
     "todo_list", "goal_set", "loop_set", "cronjob_manage", "session_state", "session_search", "memory",
@@ -159,10 +161,28 @@ def reaction_cron_refusal(args: dict) -> Optional[str]:
     return None
 
 
+def reaction_memory_refusal(action, operations) -> Optional[str]:
+    """A reaction may add to memory, never remove or rewrite a saved entry (single op or batch)."""
+    if not _reaction_turn.get():
+        return None
+    actions = [op.get("action") if isinstance(op, dict) else None for op in operations] \
+        if isinstance(operations, list) and operations else [action]
+    if all(str(a or "").strip().lower() == "add" for a in actions):
+        return None
+    return reaction_turn_refusal("memory remove/patch")
+
+
 def hosted_tool_refusal(tool_name: str) -> Optional[str]:
     """Why the current scope may not run *tool_name*, or ``None``."""
     if _reaction_turn.get() and tool_name not in REACTION_TURN_ALLOWLIST:
         return reaction_turn_refusal(tool_name)
+    return hosted_scope_refusal(tool_name)
+
+
+def hosted_scope_refusal(tool_name: str) -> Optional[str]:
+    """The hosted-scope half of :func:`hosted_tool_refusal`: what the tool list may advertise. A
+    reaction turn is refused at dispatch only, so cached definitions and cached agents built
+    during one never lose tools for the next human turn."""
     if not _hosted() or tool_name in HOSTED_TOOL_ALLOWLIST:
         return None
     return _message(tool_name, "only tools that act solely through the agent's sandbox are enabled")

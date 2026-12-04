@@ -190,6 +190,14 @@ class GatewayPluginInjectionMixin:
         loop = getattr(self, "_gateway_loop", None)
         if not getattr(self, "_running", False) or loop is None or loop.is_closed():
             return refused("gateway_unavailable")
+        if plugin_id == _REACTION_PRODUCER:
+            from hermes_cli.plugin_injection import injecting_plugin
+            # The reaction identity is the calling plugin's own (its PluginContext), never a kwarg
+            # another plugin passed; and only the keyed route, which pins the session below.
+            if injecting_plugin.get() != plugin_id:
+                return refused("not_authorized")
+            if keyless or origin is not None:
+                return refused("not_routed")
 
         if keyless:
             from gateway import plugin_keyless_inject
@@ -439,8 +447,17 @@ class GatewayPluginInjectionMixin:
             delivery.started = True
             delivery.session_key = session_key
             delivery.session_id = session_id
+        inserted = []
         try:
-            receipt = await authority.admit_automation(adapter, event, identity)
+            # The guard runs only when this call writes a NEW row (an exact replay of an existing
+            # identity returns that row), inside the ordered admission transaction: a concurrent
+            # repeat of the same reaction that passed the read above is still told it was a repeat.
+            receipt = await authority.admit_automation(
+                adapter, event, identity, authorize_write=(lambda conn: inserted.append(True)) if reaction else None)
+            if reaction and not inserted:
+                if delivery is not None:
+                    delivery.finish(False, "duplicate")
+                return False
             if delivery is not None:
                 delivery.finish(True, "adopted", admission_id=receipt.admission_id)
         except RuntimeStoreError as exc:

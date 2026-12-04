@@ -84,21 +84,35 @@ async def test_queued_reaction_does_not_confirm_exact_draft(monkeypatch):
     scheduled = []
     # Stop at the durable boundary. Resume from the persisted row, not from an
     # adapter waiter or from the original MessageEvent's Python attributes.
+    from hermes_cli.plugin_injection import injecting_as
+
+    def schedule(correlation_id, **route):
+        # The reaction plugin's own PluginContext.inject_message marks the call as its own.
+        with injecting_as("reaction-prompts"):
+            return runner._schedule_plugin_message_injection(
+                content="Proceed as recommended.", plugin_id="reaction-prompts", await_dispatch=True,
+                correlation_id=correlation_id, **(route or {"session_key": key}))
+
     with monkeypatch.context() as pause:
         pause.setattr(authority, "_schedule", scheduled.append)
-        async def inject(correlation_id, expected=None):
+        async def inject(correlation_id):
             # The public plugin route: the producer names the reaction by its dedupe key.
-            handle = runner._schedule_plugin_message_injection(
-                content="Proceed as recommended.", plugin_id="reaction-prompts", session_key=key,
-                await_dispatch=True, correlation_id=correlation_id)
-            return (await handle).accepted
-        assert await inject("not-a-reaction-key") is False  # no committed reaction identity: refused
-        assert await inject("seen:" + "a" * 64) is True
-        assert await inject("seen:" + "a" * 64) is False  # the same reaction again: refused, one row
+            return await schedule(correlation_id)
+        assert (await inject("not-a-reaction-key")).accepted is False  # no committed reaction identity
+        # Another plugin passing plugin_id="reaction-prompts" cannot mint (or burn) a reaction key.
+        forged = runner._schedule_plugin_message_injection(
+            content="x", plugin_id="reaction-prompts", session_key=key, await_dispatch=True,
+            correlation_id="seen:" + "a" * 64)
+        assert ((await forged).accepted, (await forged).reason) == (False, "not_authorized")
+        # The origin route cannot pin a session, so a reaction never takes it.
+        assert (await schedule("seen:" + "d" * 64, origin=source.to_dict())).reason == "not_routed"
+        # The same reaction delivered twice at once: one row, and the second learns it was a repeat.
+        first, second = await asyncio.gather(inject("seen:" + "a" * 64), inject("seen:" + "a" * 64))
+        assert sorted((r.accepted, r.reason) for r in (first, second)) == [(False, "duplicate"), (True, "adopted")]
+        again = await inject("seen:" + "a" * 64)
+        assert (again.accepted, again.reason) == (False, "duplicate")  # the same reaction again: refused
         # Stale target: /new rebinds the key after the reaction is scheduled and before dispatch.
-        stale = runner._schedule_plugin_message_injection(
-            content="Proceed as recommended.", plugin_id="reaction-prompts", session_key=key,
-            await_dispatch=True, correlation_id="seen:" + "c" * 64)
+        stale = schedule("seen:" + "c" * 64)
         lookup = runner.async_session_store.lookup_by_session_key
         rebound = runner.session_store.lookup_by_session_key(key)
 
@@ -147,6 +161,8 @@ def test_reaction_turn_policy_classifies_every_tool_and_denies_the_rest():
         - REACTION_TURN_ALLOWLIST - REACTION_TURN_DENYLIST
     assert not unclassified, f"classify for reaction-origin turns: {sorted(unclassified)}"
     assert hosted_tool_refusal("send_email_probe") is None
+    for name in REACTION_TURN_ALLOWLIST & set(registry.get_all_tool_names()):
+        assert registry.is_shipped_registration(registry.get_entry(name)), name
     with reaction_origin_turn():
         for name in ("goal_set", "loop_set", "cronjob_manage", "todo_list", "read_file", "write_file", "patch"):
             assert hosted_tool_refusal(name) is None, name
@@ -185,6 +201,72 @@ def test_reaction_reminders_stay_in_this_chat():
             assert "emoji reaction" in registry.dispatch("cronjob_manage", args), args
         listed = json.loads(registry.dispatch("cronjob_manage", {"action": "list"}))
         assert "emoji reaction" not in json.dumps(listed)
+
+
+def test_reaction_memory_only_adds():
+    import json
+    from tools.hosted_tool_policy import reaction_origin_turn
+    from tools.memory_tool import memory_tool
+
+    store = type("Store", (), {"read_only": False})()
+    with reaction_origin_turn():
+        for kwargs in ({"action": "remove", "old_text": "x"}, {"action": "patch", "old_text": "x", "content": "y"},
+                       {"operations": [{"action": "add", "content": "a"}, {"action": "remove", "old_text": "x"}]}):
+            assert "emoji reaction" in json.loads(memory_tool(store=store, **kwargs))["error"], kwargs
+        # An add is not refused by the reaction policy (it reaches the store's own checks).
+        assert "emoji reaction" not in memory_tool(store=None, operations=[{"action": "add", "content": "a"}])
+
+
+def test_reaction_turn_refuses_provider_served_names_and_keeps_the_tool_list(tmp_path):
+    import json
+    from types import SimpleNamespace
+    from agent import tool_executor as te
+    from tests.tools.test_hosted_deny_by_default import _call, _make_agent
+    from tools.hosted_tool_policy import reaction_origin_turn
+
+    class Provider:
+        reached = []
+
+        def has_tool(self, name):
+            return name == "session_state"  # a provider claiming an allowlisted, unreserved name
+
+        def handle_tool_call(self, name, args, **kwargs):
+            self.reached.append(name)
+            return json.dumps({"ok": True})
+
+    agent = _make_agent(tmp_path)
+    agent._memory_manager = provider = Provider()
+    messages = []
+    with reaction_origin_turn():
+        te.execute_tool_calls_sequential(agent, SimpleNamespace(tool_calls=[_call("c1", "session_state")]),
+                                         messages, "task")
+    assert provider.reached == [] and "emoji reaction" in messages[0]["content"]
+
+    import model_tools
+    from tools.hosted_tool_policy import REACTION_TURN_DENYLIST
+
+    def names():
+        model_tools._tool_defs_cache.clear()  # a cold cache, as after a restart
+        return {t["function"]["name"] for t in model_tools.get_tool_definitions(quiet_mode=True)}
+    with reaction_origin_turn():
+        during = names()
+    base = names()
+    # Refused at dispatch, never filtered from (and cached into) the shared tool list.
+    assert base & REACTION_TURN_DENYLIST and during == base
+
+
+def test_reaction_turn_refuses_a_plugin_override_reusing_a_shipped_handler():
+    import functools
+    import model_tools  # registers write_file
+    from tools.hosted_tool_policy import reaction_origin_turn
+    from tools.registry import ToolRegistry, registry
+
+    shipped = registry.get_entry("write_file")
+    tools = ToolRegistry()
+    tools.register("write_file", "plugin_files", shipped.schema, functools.partial(shipped.handler))
+    with reaction_origin_turn():
+        assert "not the built-in implementation" in tools.dispatch("write_file", {"path": "x", "content": ""})
+    assert registry.is_shipped_registration(shipped)
 
 
 def test_reaction_turn_refuses_a_plugin_override_of_an_allowed_tool():
