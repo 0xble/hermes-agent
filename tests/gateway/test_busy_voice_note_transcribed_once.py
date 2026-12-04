@@ -37,7 +37,10 @@ class _RunningAgent:
 async def _busy_rig(tmp_path, monkeypatch):
     from plugins.platforms.whatsapp.adapter import WhatsAppAdapter
     monkeypatch.setenv('WHATSAPP_ALLOWED_USERS', '15551234567')
-    monkeypatch.setattr(SessionAuthority, '_schedule', lambda self, ref: None)
+    # Record, never run, the drain: the test plays the drain by hand. Admission schedules it only
+    # after its loop-side step has published the voice prefetch the drain's turn adopts.
+    monkeypatch.setattr(SessionAuthority, '_schedule',
+                        lambda self, ref: self.__dict__.setdefault('_scheduled_drains', []).append(ref))
     runner = GatewayRunner(GatewayConfig(sessions_dir=tmp_path / 'sessions'))
     adapter = WhatsAppAdapter(PlatformConfig(enabled=True, extra={'session_path': str(tmp_path / 'wa')}))
     adapter.gateway_runner, runner.adapters = runner, {Platform.WHATSAPP: adapter}
@@ -121,7 +124,10 @@ async def _admit_busy_voice(runner, authority, source, *clips):
         text='', message_type=MessageType.VOICE, source=source, message_id='v1',
         media_urls=[str(clip) for clip in clips], media_types=['audio/ogg'] * len(clips))))
     try:
-        await async_wait_until(lambda: _rows(authority), timeout=10, what='the voice note admitted')
+        # Not the committed row: it is visible from the worker thread before admission's loop-side
+        # step publishes the prefetch, and a turn restored then would transcribe and echo again.
+        await async_wait_until(lambda: authority.__dict__.get('_scheduled_drains'), timeout=10,
+                               what='the voice note admitted and its drain scheduled')
         yield restore_native(_rows(authority)[0]['payload'], runner)
     finally:
         # The real ingress waits for the drain. Cancel only after our manual drain processes the
