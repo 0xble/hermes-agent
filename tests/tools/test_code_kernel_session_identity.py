@@ -28,7 +28,8 @@ PROBE = (
 IDENTITY_PROBE = (
     "import subprocess, sys\n"
     "print(subprocess.run([sys.executable, '-c', \"import os; print('|'.join(os.environ.get(n, '<unset>') "
-    "for n in ('HERMES_SESSION_ID', 'HERMES_SESSION_KEY', 'HERMES_KANBAN_WORKSPACE')))\"], "
+    "for n in ('HERMES_SESSION_ID', 'HERMES_SESSION_KEY', 'HERMES_KANBAN_WORKSPACE', "
+    "'HERMES_KANBAN_WORKSPACES_ROOT')))\"], "
     "capture_output=True, text=True).stdout.strip())\n"
 )
 
@@ -118,8 +119,9 @@ def _identity_turn(*, session_id=None, gateway_key=None, explicit_id=None):
 
 def test_spawned_process_carries_the_session_key_and_worker_workspace(monkeypatch):
     monkeypatch.setenv("HERMES_KANBAN_WORKSPACE", "/ws/t_1")
+    monkeypatch.setenv("HERMES_KANBAN_WORKSPACES_ROOT", "/ws")
     assert _identity_turn(session_id="sess", gateway_key="agent:main:telegram:dm:1") == (
-        "sess|agent:main:telegram:dm:1|/ws/t_1")
+        "sess|agent:main:telegram:dm:1|/ws/t_1|/ws")
 
 
 def test_explicit_call_session_id_names_the_caller_when_none_is_bound(monkeypatch):
@@ -143,8 +145,9 @@ def test_bound_id_wins_over_the_call_argument():
 def test_key_without_a_session_id_carries_no_partial_identity(monkeypatch):
     monkeypatch.setattr(session_context, "_session_context_engaged", True)
     monkeypatch.setenv("HERMES_KANBAN_WORKSPACE", "/ws/t_1")
-    _identity_turn(session_id="first", gateway_key="k")
-    assert _identity_turn(gateway_key="k") == "<unset>|<unset>|<unset>"
+    monkeypatch.setenv("HERMES_KANBAN_WORKSPACES_ROOT", "/ws")
+    assert _identity_turn(session_id="first", gateway_key="k") == "first|k|/ws/t_1|/ws"
+    assert _identity_turn(gateway_key="k") == "<unset>|<unset>|<unset>|<unset>"
 
 
 def test_remote_kernel_cell_request_carries_the_callers_identity(monkeypatch):
