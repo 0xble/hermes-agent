@@ -127,8 +127,8 @@ async def _settle_icon(runner):
 
 
 async def _queued_behind_name_write(runner, generation: int) -> None:
-    """Wait until /title number ``generation`` has reserved its generation. Nothing awaits between
-    that reservation and the per-topic name lock, so the request is now queued on the lock."""
+    """Wait until /title number ``generation`` has reserved its generation. Its claim reads the
+    binding without blocking, so the request then queues on the per-topic name lock."""
     from tests.waiting import async_wait_until
     await async_wait_until(lambda: runner._telegram_topic_name_generation(_source()) >= generation, timeout=5)
 
@@ -514,6 +514,63 @@ def test_pending_icon_picks_are_keyed_per_profile(tmp_path):
     other = _source()
     other.profile = "work"
     assert runner._explicit_title_icon_key(_source()) != runner._explicit_title_icon_key(other)
+
+
+@pytest.mark.anyio
+async def test_older_title_paused_in_its_claim_does_not_overwrite_a_newer_title(tmp_path, monkeypatch):
+    """Ordering is fixed when /title arrives: A, delayed before its rename, stands down for B."""
+    runner, adapter, _ = _runner(tmp_path, extra={"auto_topic_icons": True})
+    picked = []
+    monkeypatch.setattr("agent.title_generator.pick_topic_icon",
+                        lambda title, *a, **k: (picked.append(title), "📈")[1])
+    claiming, release_claim = asyncio.Event(), asyncio.Event()
+    real_claim = runner._claim_telegram_topic_for_title
+
+    async def paused_claim(source, session_id, session_key):
+        if not claiming.is_set():
+            claiming.set()
+            await release_claim.wait()
+        return await real_claim(source, session_id, session_key)
+
+    runner._claim_telegram_topic_for_title = paused_claim
+    first = asyncio.create_task(runner._rename_telegram_topic_explicit(_source(), "sess-1", "Name A"))
+    try:
+        await asyncio.wait_for(claiming.wait(), 5)
+        assert await runner._rename_telegram_topic_explicit(_source(), "sess-1", "Name B") is True
+        newest = next(iter(runner.__dict__["_explicit_title_icon_tasks"].values()))
+        release_claim.set()
+        assert await first is True
+        assert not newest.cancelled(), "the older /title must not cancel the newer icon pick"
+    finally:
+        release_claim.set()
+        await _settle_icon(runner)
+    names = [c.kwargs["name"] for c in adapter.rename_dm_topic.await_args_list if c.kwargs["name"] is not None]
+    assert names == ["Name B"]
+    assert picked == ["Name B"]
+
+
+@pytest.mark.anyio
+async def test_automatic_title_delivered_after_a_newer_explicit_title_does_not_overwrite_it(tmp_path):
+    """The auto-title worker stored its title, then reached the loop only after /title landed."""
+    runner, adapter, db = _runner(tmp_path, extra={})
+    db.set_auto_title("sess-1", "Automatic Name", source="llm")
+    db.set_session_title("sess-1", "User Name")
+    assert await runner._rename_telegram_topic_explicit(_source(), "sess-1", "User Name") is True
+    await runner._rename_telegram_topic_for_session_title(_source(), "sess-1", "Automatic Name")
+    names = [c.kwargs["name"] for c in adapter.rename_dm_topic.await_args_list if c.kwargs["name"] is not None]
+    assert names == ["User Name"]
+
+
+@pytest.mark.anyio
+async def test_topic_name_state_is_released_once_nothing_is_in_flight(tmp_path, monkeypatch):
+    runner, _adapter, _ = _runner(tmp_path, extra={"auto_topic_icons": True})
+    monkeypatch.setattr("agent.title_generator.pick_topic_icon", lambda *a, **k: "📈")
+    assert await runner._rename_telegram_topic_explicit(_source(), "sess-1", "Quarterly Revenue") is True
+    assert runner.__dict__["_telegram_topic_name_states"], "the pending icon task keeps the state alive"
+    await _settle_icon(runner)
+    await runner._rename_telegram_topic_for_session_title(_source(), "sess-1", "Fix auth bug")
+    assert runner.__dict__["_telegram_topic_name_states"] == {}
+    assert runner.__dict__.get("_explicit_title_icon_tasks", {}) == {}
 
 
 def _unbound_runner(tmp_path):
