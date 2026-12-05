@@ -70,7 +70,7 @@ async def test_released_owner_delivers_followup_and_result_once(monkeypatch, kin
     await start_human_turn(runner, adapter, authority, source, hold)
     from gateway.session_identity import replace_source
     followup = MessageEvent(text='B', source=replace_source(source, message_id='B'), message_id='B')
-    with native_callback(runner, followup, Path(authority.db.db_path).parent):
+    with native_callback(runner, followup, Path(authority.persistence.scope.profile_dir)):
         await authority.admit_native(followup)
     release_handover(runner)
     evt = notice(runner, source, kind)
@@ -136,7 +136,7 @@ async def test_advisory_watch_queue_settles_during_handover(monkeypatch, kind):
 @pytest.mark.asyncio
 @pytest.mark.parametrize('closed', ['unreleased', 'failed', '_zero_cut_stop_task', '_stop_task', 'ordinary'])
 async def test_owned_allowance_closes_with_the_handover(monkeypatch, closed):
-    from hermes_state_runtime import RuntimeStoreError
+    from persistence.core.errors import AuthorityRefusal as RuntimeStoreError
 
     executed = []
     runner, adapter, authority, source = await owned_route(monkeypatch, executed)
@@ -162,7 +162,7 @@ async def test_owned_allowance_closes_with_the_handover(monkeypatch, closed):
 
 @pytest.mark.asyncio
 async def test_untrusted_automation_cannot_borrow_owned_allowance(monkeypatch):
-    from hermes_state_runtime import RuntimeStoreError
+    from persistence.core.errors import AuthorityRefusal as RuntimeStoreError
 
     executed = []
     runner, adapter, authority, source = await owned_route(monkeypatch, executed)

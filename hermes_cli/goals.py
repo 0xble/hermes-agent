@@ -1204,7 +1204,7 @@ class GoalState:
             self.last_continuation_notice_key = None
 
 
-# ── Persistence (SessionDB state_meta) ────────────────────────────────
+# ── Persistence (state_meta) ──────────────────────────────────────────
 
 def _meta_key(session_id: str) -> str:
     return f"goal:{session_id}"
@@ -1215,7 +1215,7 @@ _DB_BOOTSTRAP_LOCK = threading.Lock()
 _DB_BOOTSTRAP_INFLIGHT: dict[str, threading.Event] = {}
 
 # How long a loop-thread caller waits for an ALREADY-RUNNING bootstrap before degrading to None.
-# Normal SessionDB init is ~10-100ms so a mid-bootstrap call usually picks the cached instance up;
+# A normal store open is ~10-100ms so a mid-bootstrap call usually picks the cached handle up;
 # a contended init (locked state.db mid-migration) exceeds it and degrades. Far under the
 # watchdog's probe window.
 _DB_BOOTSTRAP_LOOP_WAIT_S = 0.25
@@ -1228,11 +1228,11 @@ _DB_BOOTSTRAP_INIT_WAIT_S = 1.5
 
 
 def _bootstrap_session_db(home: str, done: threading.Event) -> None:
-    """Construct SessionDB off-loop and populate the cache (worker thread)."""
+    """Open the store handle off-loop and populate the cache (worker thread)."""
     try:
         db = _acquire_session_db(home)
     except Exception as exc:  # pragma: no cover
-        logger.debug("GoalManager: background SessionDB() raised (%s)", exc)
+        logger.debug("GoalManager: background store open raised (%s)", exc)
         db = None
     with _DB_BOOTSTRAP_LOCK:
         if db is not None and home not in _DB_CACHE:
@@ -1245,9 +1245,9 @@ def _bootstrap_session_db(home: str, done: threading.Event) -> None:
 
 
 def _get_session_db() -> Optional[Any]:
-    """Cached SessionDB per HERMES_HOME (profile switches pick the right DB); None on any failure.
+    """Cached store handle per HERMES_HOME (profile switches pick the right store); None on any failure.
 
-    Never constructs SessionDB on an event-loop thread: a cache miss there kicks a one-shot background
+    Never opens the store on an event-loop thread: a cache miss there kicks a one-shot background
     bootstrap and waits a bounded grace window (the kick call waits ``_DB_BOOTSTRAP_INIT_WAIT_S`` so a
     healthy cold init completes and the first write isn't dropped).
     """
@@ -1256,18 +1256,12 @@ def _get_session_db() -> Optional[Any]:
 
         home = str(get_hermes_home())
     except Exception as exc:  # pragma: no cover
-        logger.debug("GoalManager: SessionDB bootstrap failed (%s)", exc)
+        logger.debug("GoalManager: store bootstrap failed (%s)", exc)
         return None
 
+    # ``hermes profile delete`` force-closes every store under the profile home before rmtree; a
+    # cached handle opens the store again on its next touch, so a same-name recreate writes a live store.
     cached = _DB_CACHE.get(home)
-    if cached is not None and _registry_tore_down(cached):
-        # ``hermes profile delete`` force-closes every handle under the profile home
-        # (``hermes_state_registry.close_all_under``) before rmtree; a same-name recreate in this
-        # process must acquire a fresh handle, not keep writing into the torn-down one.
-        with _DB_BOOTSTRAP_LOCK:
-            if _DB_CACHE.get(home) is cached:
-                del _DB_CACHE[home]
-        cached = None
     if cached is not None:
         return cached
 
@@ -1296,7 +1290,7 @@ def _get_session_db() -> Optional[Any]:
     try:
         db = _acquire_session_db(home)
     except Exception as exc:  # pragma: no cover
-        logger.debug("GoalManager: SessionDB() raised (%s)", exc)
+        logger.debug("GoalManager: store open raised (%s)", exc)
         return None
     with _DB_BOOTSTRAP_LOCK:
         existing = _DB_CACHE.get(home)
@@ -1309,26 +1303,18 @@ def _get_session_db() -> Optional[Any]:
 
 
 def _acquire_session_db(home: str):
-    """The registry's shared handle for ``home/state.db``. A bare ``SessionDB()`` here was a SECOND
-    writer per profile beside the gateway's registry handle — its own token-writer thread and
-    close-time checkpoint (the #90837 corruption shape), doubled under multiplexing."""
-    from hermes_state_registry import acquire
-    return acquire(Path(home) / "state.db")
+    """A handle on ``home``'s process-shared store, the one writer per profile every handle shares (a
+    second writer beside the gateway's carries its own close-time checkpoint, the #90837 corruption
+    shape). The store opens here, on the calling thread, so an unopenable store raises here."""
+    from persistence_assembly import open_persistence, profile_scope
+    return open_persistence(profile_scope(home=Path(home)), eager=True)
 
 
 def _release_session_db(db) -> None:
-    from hermes_state_registry import release_or_close
     try:
-        release_or_close(db)
+        db.close()
     except Exception:
         pass
-
-
-def _registry_tore_down(db) -> bool:
-    """True once the registry force-closed *db* (``close_all`` / ``close_all_under`` clear the
-    shared-owned flag at teardown); every handle cached here was acquired through the registry, so a
-    cleared flag means the connection is gone and the cache entry is stale."""
-    return getattr(db, "_shared_registry_owned", True) is False
 
 
 def _warn_dropped_write(manager: str, kind: str, session_id: str) -> None:
@@ -1363,7 +1349,7 @@ def load_goal(session_id: str, *, cursor=None, db=None) -> Optional[GoalState]:
             row = cursor.execute("SELECT value FROM state_meta WHERE key = ?", (_meta_key(session_id),)).fetchone()
             raw = row[0] if row else None
         else:
-            raw = db.get_meta(_meta_key(session_id))
+            raw = db.state_meta.get(_meta_key(session_id))
     except Exception as exc:
         if cursor is not None:
             raise
@@ -1399,7 +1385,7 @@ def load_goal(session_id: str, *, cursor=None, db=None) -> Optional[GoalState]:
         return live
 
     try:
-        return db._execute_write(_txn)
+        return db.state_meta.transaction(_txn)
     except Exception as exc:
         # The row existed and the migration was computed successfully. Returning None here makes
         # GoalManager believe there is no goal, so a following /goal <text> can overwrite the
@@ -1411,7 +1397,7 @@ def load_goal(session_id: str, *, cursor=None, db=None) -> Optional[GoalState]:
 
 
 def save_goal(session_id: str, state: GoalState, *, cursor=None) -> None:
-    """Persist a goal to SessionDB. No-op if DB unavailable."""
+    """Persist a goal to the session store. No-op if the store is unavailable."""
     if not session_id:
         return
     db = _get_session_db()
@@ -1424,9 +1410,9 @@ def save_goal(session_id: str, state: GoalState, *, cursor=None) -> None:
     try:
         state.mutation_id = uuid.uuid4().hex
         if cursor is None:
-            db.set_meta(_meta_key(session_id), state.to_json())
+            db.state_meta.set(_meta_key(session_id), state.to_json())
         else:
-            db.set_meta(_meta_key(session_id), state.to_json(), cursor=cursor)
+            cursor.set(_meta_key(session_id), state.to_json())
     except Exception as exc:
         if cursor is not None:
             raise
@@ -1457,7 +1443,7 @@ def clear_goal_wait_if_since(session_id: str, waiting_since: float) -> tuple[boo
         return True, state
 
     try:
-        return db._execute_write(_txn)
+        return db.state_meta.transaction(_txn)
     except Exception as exc:
         logger.warning("GoalManager: conditional wait clear failed for %s: %s", session_id, exc)
         return False, None
@@ -1662,7 +1648,7 @@ def list_parked_goals() -> list[tuple[str, GoalState]]:
         return []
     out: list[tuple[str, GoalState]] = []
     try:
-        rows = db.list_meta_prefix("goal:")
+        rows = [(_e.key, _e.value) for _e in db.state_meta.list_prefix("goal:")]
     except Exception as exc:
         logger.debug("GoalManager: list_meta_prefix failed: %s", exc)
         return []
@@ -1682,7 +1668,7 @@ def list_parked_goals() -> list[tuple[str, GoalState]]:
 def store_has_parked_goal(db: Any) -> bool:
     """True when *db* holds an active goal with a wait barrier. Propagates read errors so an idle
     gate can tell "empty" from "unavailable" (callers fail open)."""
-    for _key, raw in db.list_meta_prefix("goal:"):
+    for _key, raw in [(_e.key, _e.value) for _e in db.state_meta.list_prefix("goal:")]:
         if raw and ('"active"' in raw or goal_autonomy_enabled()):
             try:
                 state = GoalState.from_json(raw)
@@ -1877,7 +1863,9 @@ def collect_goal_evidence(session_id: Optional[str], since: float = 0.0, *,
     if db is None:
         return []
     try:
-        rows = db.get_messages(session_id, limit=_EVIDENCE_SCAN_ROWS + 1, latest=True)
+        from persistence.conversation.messages import TranscriptRead
+        rows = [row.as_wire_row() for row in db.messages.read_transcript(
+            session_id, TranscriptRead(limit=_EVIDENCE_SCAN_ROWS + 1, latest=True))]
     except Exception as exc:
         logger.debug("goal evidence: message read failed: %s", exc)
         return []
@@ -2031,11 +2019,11 @@ def last_visible_report(session_id: Optional[str], since: float = 0.0) -> str:
     Hidden rows, compression summaries and tool-call commentary are not visible reports.
     """
     db = _get_session_db()
-    reader = getattr(db, "messages_by_role", None) if db is not None else None
-    if not session_id or since <= 0 or db is None or reader is None:
+    if not session_id or since <= 0 or db is None:
         return ""
     try:
-        for row in reader(session_id, "assistant", since=since, limit=500):
+        from persistence.core.identity import MessageId
+        for row in (r.as_dict() for r in db.messages.messages_by_role(session_id, "assistant", since=since, limit=500)):
             content = row.get("content")
             if not isinstance(content, str) or not content.strip() or row.get("compressed_summary") or row.get("display_kind") == "hidden":
                 continue
@@ -2043,8 +2031,8 @@ def last_visible_report(session_id: Optional[str], since: float = 0.0) -> str:
                 continue
             # The role audit includes assistant tool-call rows. Only final prose
             # is a visible report; consult the original row, not a display summary.
-            original = db.get_messages_around(session_id, row["id"], window=0).get("window") or []
-            if original and not original[0].get("tool_calls"):
+            original = db.messages.read_around(session_id, MessageId(row["id"]), window=0).window
+            if original and not original[0].tool_calls:
                 return content
     except Exception as exc:
         logger.debug("goal last visible report: message read failed: %s", exc)
@@ -2062,10 +2050,14 @@ def resolve_cited_evidence(session_id: Optional[str], response: str, since: floa
     if not session_id or not needles:
         return empty
     db = _get_session_db()
-    finder = getattr(db, "find_messages_containing", None) if db is not None else None
-    call_finder = getattr(db, "find_tool_results_for_call", None) if db is not None else None
-    if finder is None:
+    if db is None:
         return empty
+
+    def finder(*args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+        return [match.as_dict() for match in db.messages.find_messages_containing(*args, **kwargs)]
+
+    def call_finder(*args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+        return [match.as_dict() for match in db.messages.find_tool_results_for_call(*args, **kwargs)]
     try:
         from agent.redact import redact_sensitive_text
     except Exception:  # pragma: no cover - redaction module is part of the runtime
@@ -2323,16 +2315,18 @@ def last_user_message_content(history: Any) -> Any:
 
 
 def last_user_message_from_db(session_id: Optional[str]) -> Any:
-    """Newest user message of ``session_id`` from the SessionDB (gateway/TUI surfaces have no live
+    """Newest user message of ``session_id`` from the session store (gateway/TUI surfaces have no live
     history object at slash-command time); ``""`` on any error."""
     if not session_id:
         return ""
     try:
+        from persistence.conversation.messages import TranscriptRead
+
         db = _get_session_db()
         if db is None:
             return ""
-        rows = db.get_messages(str(session_id), limit=20, latest=True)
-        return last_user_message_content(rows)
+        rows = db.messages.read_transcript(str(session_id), TranscriptRead(limit=20, latest=True))
+        return last_user_message_content([row.as_wire_row() for row in rows])
     except Exception:
         return ""
 
@@ -2444,7 +2438,8 @@ def _authenticated_relay_sender(db: Any, relay: dict[str, Any], goal_session_id:
     if row_id is None or str(row_id) != str(relay.get("id")):
         return None
     try:
-        info = db.get_session(sender[1]) or {}
+        record = db.sessions.get(sender[1])
+        info = {} if record is None else {"source": record.source, "model_config": record.model_config}
     except Exception:
         return None
     if not info or str(info.get("source") or "") in _NON_HUMAN_SESSION_SOURCES:
@@ -2514,9 +2509,11 @@ def _user_message_rows(session_id: str, since: float, *, until: float = 0.0,
     """Newest-first typed user rows in ``[since, until)`` (``until`` 0 means now). Page raw rows
     until the typed bound is satisfied, so runtime rows cannot evict an approval from the window."""
     db = _get_session_db()
-    reader = getattr(db, "messages_by_role", None) if db is not None else None
-    if not session_id or reader is None:
+    if not session_id or db is None:
         return []
+
+    def reader(*args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+        return [row.as_dict() for row in db.messages.messages_by_role(*args, **kwargs)]
     try:
         wanted = max(int(limit), 1)
         page_size = 500
@@ -2550,8 +2547,8 @@ def _relay_rows(db: Any, session_id: str, since: float, *, limit: Optional[int] 
     relays: list[dict[str, Any]] = []
     while wanted is None or len(relays) < wanted:
         try:
-            page = db.messages_by_role(session_id, "user", since=since, limit=page_size,
-                                       before_id=before_id, current_only=True)
+            page = [row.as_dict() for row in db.messages.messages_by_role(
+                session_id, "user", since=since, limit=page_size, before_id=before_id or None, current_only=True)]
         except Exception as exc:
             logger.debug("goal judge: relay row read failed: %s", exc)
             break
@@ -2596,7 +2593,7 @@ def _render_user_messages_block(session_id: Optional[str], since: float) -> str:
             continue
         title = None
         try:
-            title = db.get_session_title(sender_session)
+            title = db.sessions.get_title(sender_session)
         except Exception:
             pass
         label = title or sender_session
@@ -2792,7 +2789,7 @@ class GoalManager(GoalPeersMixin, GoalAutonomyMixin, GoalStatusMixin, GoalRevisi
                 self._save()
             return result
         db = _get_session_db() if self.session_id else None
-        if db is None or not hasattr(db, "_execute_write"):
+        if db is None or not hasattr(db, "state_meta"):
             result = mutate(self._state)
             if self._state is not None:
                 save_goal(self.session_id, self._state)   # warns on a dropped write
@@ -2846,7 +2843,7 @@ class GoalManager(GoalPeersMixin, GoalAutonomyMixin, GoalStatusMixin, GoalRevisi
             return result
 
         try:
-            live, result = db._execute_write(_txn)
+            live, result = db.state_meta.transaction(_txn)
         except _GoalMutationRefused as refused:
             if seen:
                 self._adopt(seen[0])

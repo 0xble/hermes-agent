@@ -12,18 +12,18 @@ from gateway.session import SessionSource
 from gateway.platforms.base import SendResult
 from gateway import telegram_retire as retire
 from gateway import telegram_retire_work as work
-from hermes_state import AsyncSessionDB, SessionDB
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_seed import seed_session
 
 
 @pytest.fixture
 def runtime(tmp_path, monkeypatch):
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = open_persistence(profile_scope(home=tmp_path))
     source = SessionSource(platform=Platform.TELEGRAM, chat_id="101", thread_id="17", chat_type="dm", user_id="101")
-    db.create_session("old", source="telegram")
-    meta = AsyncSessionDB(db)
+    seed_session(db, "old", "telegram")
     adapter = SimpleNamespace(send=AsyncMock(return_value=SendResult(success=True, message_id="19",
                                                                     raw_response={"requested_thread_id": "17"})))
-    runner = SimpleNamespace(_session_db=meta, _session_key_for_source=lambda s: "old-key" if s.thread_id == "17" else "next-key",
+    runner = SimpleNamespace(persistence=db, _session_key_for_source=lambda s: "old-key" if s.thread_id == "17" else "next-key",
                              _delivery_adapter_for=lambda _: adapter,
                              session_store=SimpleNamespace(peek_session_id=lambda key: "old" if key == "old-key" else "next"))
     state = {"generation": "gen", "phase": "pending", "session_id": "old", "session_key": "old-key",
@@ -45,8 +45,8 @@ async def test_inventory_exact_routes_all_native_stores(runtime, monkeypatch):
     from cron import jobs
     import tools.async_delegation as delegation
     from tools.process_registry import process_registry
-    r.db.set_meta("goal:old", json.dumps({"status": "active", "goal": "Maintain Service"}))
-    r.db.set_meta("loop:old", json.dumps({"status": "paused", "prompt": "Watch Service"}))
+    r.db.state_meta.set("goal:old", json.dumps({"status": "active", "goal": "Maintain Service"}))
+    r.db.state_meta.set("loop:old", json.dumps({"status": "paused", "prompt": "Watch Service"}))
     monkeypatch.setattr(jobs, "list_jobs", lambda **_: [
         {"id": "owned", "enabled": True, "deliver": "telegram:101:17"},
         {"id": "list", "enabled": False, "deliver": ["telegram:101:17", "telegram:101:19"]},
@@ -102,7 +102,7 @@ async def test_cli_parses_raw_subprocess_json(runtime, monkeypatch, tmp_path, ra
 
 @pytest.mark.asyncio
 async def test_done_goal_not_open_work(runtime):
-    runtime.db.set_meta("goal:old", json.dumps({"status": "done", "goal": "Finished"}))
+    runtime.db.state_meta.set("goal:old", json.dumps({"status": "done", "goal": "Finished"}))
     assert await work.inventory(runtime.runner, runtime.source, runtime.state) == []
 
 
@@ -528,7 +528,7 @@ async def test_native_handoff_is_created_under_destination_not_reassigned_on_ret
 @pytest.fixture
 def accepted_handoff(runtime, monkeypatch):
     r = runtime
-    r.db.create_session("next", source="telegram")
+    seed_session(r.db, "next", "telegram")
     r.item = {"id": "cron:ideas", "kind": "cron", "title": "Mine ideas",
               "record": {"id": "ideas", "prompt": "Mine ideas", "schedule": "0 */6 * * *"}}
     r.dest = {"session_id": "next", "session_key": "next-key", "thread_id": "18"}

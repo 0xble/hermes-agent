@@ -11,7 +11,8 @@ from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.run import GatewayRunner
 from gateway.session import SessionSource
-from hermes_state import SessionDB
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_holder import raw_holder
 
 
 async def _assert_loop_live(operation, install_blocker):
@@ -85,22 +86,23 @@ async def test_turn_storage_contention_keeps_loop_live(path, monkeypatch, tmp_pa
     entry = SimpleNamespace(
         session_id="session-a", last_prompt_tokens=0 if path == "anchor" else 100
     )
-    db = SessionDB(tmp_path / "probe.db")
+    db = open_persistence(profile_scope(home=tmp_path / "probe"))
+    holder = raw_holder(db)
     monkeypatch.setattr(goals, "_get_session_db", lambda: db)
     monkeypatch.setattr(
         runner, "_session_entry_for_manager", AsyncMock(return_value=entry)
     )
     monkeypatch.setattr(runner, "_send_goal_status_notice", AsyncMock())
     if path in {"anchor", "cooldown"}:
-        runner._session_db = SimpleNamespace(_db=db)
+        monkeypatch.setattr(type(runner), "persistence", db)
         monkeypatch.setattr(
             "agent.model_metadata.get_model_context_length_async",
             AsyncMock(return_value=100),
         )
-    original_read = db.get_meta
-    # Goal mutations commit through SessionDB's write transaction (re-read + write under BEGIN
+    original_read = holder.get_meta
+    # Goal mutations commit through the store's write transaction (re-read + write under BEGIN
     # IMMEDIATE), not set_meta: block that real boundary so the proof still covers the write.
-    original_write = db._execute_write
+    original_write = holder._execute_write
     if path == "revive-write":
         goals.save_goal(
             "session-a",
@@ -123,9 +125,9 @@ async def test_turn_storage_contention_keeps_loop_live(path, monkeypatch, tmp_pa
                 block()
                 return original_write(*args, **kwargs)
 
-            monkeypatch.setattr(db, "_execute_write", write)
+            monkeypatch.setattr(holder, "_execute_write", write)
         else:
-            monkeypatch.setattr(db, "get_meta", read)
+            monkeypatch.setattr(holder, "get_meta", read)
         if path == "notification":
             monkeypatch.setattr(runner.session_store, "_ensure_loaded", block)
         elif path == "anchor":
@@ -137,11 +139,11 @@ async def test_turn_storage_contention_keeps_loop_live(path, monkeypatch, tmp_pa
             monkeypatch.setattr("agent.usage_anchor.persisted_anchor_tokens", anchor)
         elif path == "cooldown":
 
-            def cooldown(*args, **kwargs):
+            def cooldown(_session_id, now):
                 block()
-                return {"remaining_seconds": 5}
+                return SimpleNamespace(until=now + 5)
 
-            monkeypatch.setattr(db, "get_compression_failure_cooldown", cooldown)
+            monkeypatch.setattr(db.messages, "read_compression_cooldown", cooldown)
         elif path == "model":
 
             def override(key):
@@ -474,15 +476,16 @@ async def test_goal_family_commands_keep_loop_live(command, monkeypatch, tmp_pat
     source = SessionSource(platform=Platform.TELEGRAM, chat_id="123", user_id="u1", chat_type="dm")
     event = MessageEvent(text=command, message_type=MessageType.COMMAND, source=source)
     entry = SimpleNamespace(session_id="session-a", session_key="agent:main:telegram:dm:123")
-    db = SessionDB(tmp_path / "probe.db")
+    db = open_persistence(profile_scope(home=tmp_path / "probe"))
+    holder = raw_holder(db)
     monkeypatch.setattr(goals, "_get_session_db", lambda: db)
     monkeypatch.setattr(runner, "_session_entry_for_manager", AsyncMock(return_value=entry))
     monkeypatch.setattr(runner.async_session_store, "get_or_create_session", AsyncMock(return_value=entry))
     monkeypatch.setattr(runner, "_register_heartbeat_watch", lambda *args: None)
     goals.save_goal("session-a", goals.GoalState(goal="probe", status="active"))
-    # Goal mutations commit through SessionDB's write transaction, not set_meta; heartbeat and
-    # loop writes reach the same boundary via set_meta -> _write_sql -> _execute_write.
-    original_write = db._execute_write
+    # Goal mutations commit through the store's write transaction, not set_meta; heartbeat and
+    # loop writes reach the same boundary via set_meta -> _execute_write.
+    original_write = holder._execute_write
 
     def install(block):
         # Block the command's own write: manager construction is already off the loop.
@@ -490,7 +493,7 @@ async def test_goal_family_commands_keep_loop_live(command, monkeypatch, tmp_pat
             block()
             return original_write(*args, **kwargs)
 
-        monkeypatch.setattr(db, "_execute_write", write)
+        monkeypatch.setattr(holder, "_execute_write", write)
 
     handler = {"/subgoal": runner._handle_subgoal_command, "/heartbeat": runner._handle_heartbeat_command,
                "/loop": runner._handle_loop_command}[command.split()[0]]

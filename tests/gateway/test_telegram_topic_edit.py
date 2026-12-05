@@ -5,7 +5,8 @@ import pytest
 from gateway.config import Platform
 from gateway.platforms.event import MessageEvent
 from gateway.session import SessionSource
-from hermes_state import AsyncSessionDB, SessionDB
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_seed import seed_session
 
 
 def _event(text, thread_id="42"):
@@ -26,15 +27,13 @@ def _event(text, thread_id="42"):
 def _runner(tmp_path):
     from tests.gateway.test_telegram_topic_mode import _make_runner
 
-    db = SessionDB(tmp_path / "state.db")
-    db.enable_telegram_topic_mode(chat_id="c", user_id="u")
-    db.create_session("sess-topic", source="telegram", user_id="u")
-    db.set_session_title("sess-topic", "Old name")
-    db.bind_telegram_topic(
+    db = open_persistence(profile_scope(home=tmp_path))
+    db.routing.enable_topic_mode(chat_id="c", user_id="u")
+    seed_session(db, "sess-topic", "telegram", user_id="u", title="Old name")
+    db.routing.bind_topic(
         chat_id="c", thread_id="42", user_id="u", session_key="k", session_id="sess-topic"
     )
     runner = _make_runner(db)
-    runner._session_db = AsyncSessionDB(db)
     runner._telegram_topic_mode_enabled = lambda source: True
     return runner, db
 
@@ -54,7 +53,7 @@ async def test_topic_edit_routes_title_and_icon_together(tmp_path):
     adapter.rename_dm_topic.assert_awaited_once_with(
         chat_id="c", thread_id="42", name="Hermes Payment Vault", icon_custom_emoji_id="card-id"
     )
-    assert db.get_telegram_topic_icon_state("c", "42")["owner"] == "manual"
+    assert db.routing.get_topic_icon_state(chat_id="c", thread_id="42").owner == "manual"
     db.close()
 
 
@@ -72,7 +71,7 @@ async def test_topic_edit_icon_only_preserves_session_title(tmp_path):
     adapter.rename_dm_topic.assert_awaited_once_with(
         chat_id="c", thread_id="42", name=None, icon_custom_emoji_id="card-id"
     )
-    assert db.get_session_title("sess-topic") == "Old name"
+    assert db.sessions.get_title("sess-topic") == "Old name"
     db.close()
 
 

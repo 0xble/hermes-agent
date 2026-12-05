@@ -7,11 +7,9 @@ Nothing runs on the host unless TERMINAL_ENV=local; other backends run in their 
 import codecs
 from contextlib import suppress
 import inspect
-import json
 import logging
 import os
 import platform
-import shlex
 import signal
 import stat
 import subprocess
@@ -768,7 +766,7 @@ class ProcessRegistry(ProcessReadersMixin, ProcessTerminationMixin, ProcessCheck
         # owner replays them explicitly (GatewayRunner._start_recover_previous_run) and the
         # first consumer through restore_completions() (#123265). Importing the module is
         # side-effect free and keeps its import-order contract for later completion writers.
-        import tools.async_delegation
+        import tools.async_delegation as _async_delegation
         # Completions the agent already consumed via wait()/read_log() (output in
         # hand): drain loops AND gateway/tui watchers skip them.
         self._completion_consumed: set = set()
@@ -2264,7 +2262,7 @@ class ProcessRegistry(ProcessReadersMixin, ProcessTerminationMixin, ProcessCheck
             if remaining is not None and remaining <= 0:
                 return {"status": "deadline", "session_id": session_id}
             session.env_ref.execute(
-                f"kill {session.pid} 2>/dev/null",
+                f"kill {session.pid} 2>/dev/null", cwd="/",
                 timeout=remaining if remaining is not None else 5,
             )
         elif session.detached and session.pid_scope == "host" and session.pid:

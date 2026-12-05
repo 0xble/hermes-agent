@@ -13,6 +13,8 @@ from gateway.run import GatewayRunner
 from gateway.session_results import execution_result
 from tests.fakes.runtime_owner import initialize_session_authority
 from tests.gateway.test_busy_burst_serial_reader import _rows, _signal
+from tests.fixtures.storage_read import transcript_rows
+from tests.fixtures.storage_seed import append_message
 from tests.waiting import async_wait_until
 
 
@@ -122,7 +124,7 @@ async def test_slow_post_turn_hook_does_not_hold_settlement_or_final_delivery(mo
 
     async def turn(*args):
         sid = _rows(authority)[0]['target_session_id']
-        await asyncio.to_thread(authority.db.append_message, sid, 'assistant', 'ok')
+        await asyncio.to_thread(append_message, authority.persistence, sid, 'assistant', 'ok')
         execution_result.get()['result'] = {'final_response': 'ok', 'messages': []}
         return 'ok'
 
@@ -133,7 +135,7 @@ async def test_slow_post_turn_hook_does_not_hold_settlement_or_final_delivery(mo
     async def send(chat_id, content, reply_to=None, metadata=None):
         statuses_at_send.extend(row['status'] for row in _rows(authority))
         sid = _rows(authority)[0]['target_session_id']
-        messages_at_send.extend(authority.db.get_messages(sid))
+        messages_at_send.extend(transcript_rows(authority.persistence, sid))
         delivered.set()
         return SendResult(success=True, message_id='answer')
 
@@ -150,7 +152,7 @@ async def test_slow_post_turn_hook_does_not_hold_settlement_or_final_delivery(mo
     finally:
         release.set()
         await async_wait_until(lambda: not adapter._session_tasks, timeout=15, what='the delivered turn to finish')
-        await asyncio.to_thread(authority.db.close)
+        await asyncio.to_thread(runner.session_store.close_all_db_handles)  # closes the authority's handle
 
 
 @pytest.mark.asyncio

@@ -19,6 +19,7 @@ from tools import delegation_resume as dr
 
 @pytest.fixture(autouse=True)
 def _ledger(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setattr(ad, "_db_path", lambda: tmp_path / "state.db")
     yield
 

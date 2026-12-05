@@ -8,6 +8,12 @@ server.py globals bare: ``_hermes_home`` and ``_SLASH_WORKER_TIMEOUT_S``. Tests 
 
 from __future__ import annotations
 
+if False:
+    from .server import (
+        _SLASH_WORKER_TIMEOUT_S,
+        _hermes_home,
+    )
+
 import contextlib
 import json
 import os

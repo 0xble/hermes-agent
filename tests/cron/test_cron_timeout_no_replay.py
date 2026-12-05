@@ -76,8 +76,10 @@ def test_timeout_preserves_only_unattempted_payloads(monkeypatch, timed_out_payl
                                  delivery_errors, copy_blocks=copies)
 
     assert len(attempted) == timed_out_payload + 1
-    with ledger._connect() as conn:
-        recovered = conn.execute("SELECT content, state FROM delivery_obligations").fetchall()
+    from tests.fixtures.storage_holder import raw_holder
+    ledger.pending_retries()  # the ledger creates its table on first use; a run that owed nothing never used it
+    with ledger._store() as ledger_store, raw_holder(ledger_store)._read_ctx() as conn:
+        recovered = [tuple(row) for row in conn.execute("SELECT content, state FROM delivery_obligations")]
     remaining_copies = copies[max(0, timed_out_payload):]
     assert recovered == [(wrap_copy_block(block), "failed") for block in remaining_copies]
     if timed_out_payload < 3:

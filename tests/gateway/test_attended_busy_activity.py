@@ -223,7 +223,8 @@ async def test_api_boundary_refreshes_same_session_durable_activity_off_loop(
     monkeypatch.setattr("agent.agent_runtime_helpers.switch_model", switch)
     loop_thread = threading.get_ident()
     reads = []
-    loader = owner_store._routing_db_method("load_gateway_routing_entry")
+    routing = owner_store._routing_persistence.routing
+    loader = routing.load_routing_entry
     assert loader is not None
 
     def checked_load(*args, **kwargs):
@@ -231,7 +232,7 @@ async def test_api_boundary_refreshes_same_session_durable_activity_off_loop(
         reads.append(1)
         return loader(*args, **kwargs)
 
-    monkeypatch.setattr(owner_store._routing_db, "load_gateway_routing_entry", checked_load)
+    monkeypatch.setattr(routing, "load_routing_entry", checked_load)
     # TurnRunner.run_sync uses the gateway executor in production.
     await asyncio.to_thread(turn._apply_attended_before_api_call, agent)
     assert reads
@@ -297,10 +298,11 @@ def test_aware_activity_rows_and_writes_keep_store_clocks_comparable(tmp_path, o
         assert reader.get_last_user_activity_at(key) == expected
         assert owner.get_last_user_activity_at(key, refresh=True) == expected
         with monkeypatch.context() as cached:
-            resolver = Mock(side_effect=AssertionError("cached activity must not resolve the DB"))
-            cached.setattr(owner, "_routing_db_method", resolver)
+            def _resolve():
+                raise AssertionError("cached activity must not resolve the DB")
+
+            cached.setattr(type(owner), "_routing_persistence", property(lambda _self: _resolve()))
             assert owner.get_last_user_activity_at(key) == expected
-            resolver.assert_not_called()
         reader.get_or_create_session(SessionSource(platform=Platform.TELEGRAM, chat_id="naive"))
         assert len(reader.list_sessions()) == 2
         assert len(reader.list_sessions(active_minutes=15)) == 2
@@ -641,7 +643,7 @@ async def test_drain_arrival_records_receipt_before_spool_and_preserves_it_on_re
             )
 
         count, held = recover_pending_spool(
-            session_db=store,
+            persistence=store,
             session_resolver=lambda _key, **_kwargs: (entry.session_id, store),
             deferred_followup=claim,
         )
@@ -826,7 +828,7 @@ async def test_replayed_followup_never_counts_as_new_activity(
             )
 
         count, held = recover_pending_spool(
-            session_db=store,
+            persistence=store,
             session_resolver=lambda _key, **_kwargs: (entry.session_id, store),
             deferred_followup=claim,
         )

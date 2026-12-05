@@ -45,7 +45,7 @@ def _guard_checkout(root: Path) -> Path:
     no ``.venv``; a probe sourced from it would test the missing interpreter, not the guard."""
     scripts = root / "scripts"
     scripts.mkdir(parents=True)
-    for name in ("run_tests.sh", "run-in-hermes-env", "_activation.sh", "_setup_guard.sh", "setup_guard.py"):
+    for name in ("run_tests.sh", "_setup_guard.sh", "run-in-hermes-env", "_activation.sh", "_setup_guard.sh", "setup_guard.py"):
         shutil.copy2(ROOT / "scripts" / name, scripts / name)
     (scripts / "run-in-hermes-env").chmod(0o755)
     # Admission imports the same runtime as setup, before any provisioning.
@@ -63,7 +63,7 @@ def _checkout(tmp_path: Path) -> tuple[Path, Path]:
     _guard_checkout(root)
     setup = root / "setup-hermes.sh"
     setup.write_text(
-        "#!/bin/bash\n"
+        "#!/usr/bin/env bash\n"
         "mkdir -p \"${HERMES_HOME:?}\"\n"
         "printf 'setup\\n' > \"$HERMES_HOME/setup-wrote\"\n"
         "printf 'SETUP_RAN\\n' >&2\n"
@@ -198,7 +198,7 @@ def test_refusal_advice_selects_rebuilt_interpreter_without_setup(tmp_path, acti
     before = _snapshot(home)
     interpreter = root / ".venv" / "bin" / "python"  # replaces _checkout's shim with a rebuilt one
     interpreter.write_text(
-        "#!/bin/bash\n"
+        "#!/usr/bin/env bash\n"
         "case \"$1\" in\n"
         "  -c) [ \"$2\" = 'import pytest' ] ;;\n"
         "  -m) exit 0 ;;\n"

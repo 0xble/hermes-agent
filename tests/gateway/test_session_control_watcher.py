@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from tests.fixtures.storage_seed import append_message, ensure_session
 
 
 @pytest.fixture
@@ -15,16 +16,15 @@ def state(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(home))
     from hermes_cli import goals
     goals._DB_CACHE.clear()
-    from hermes_state_registry import acquire
-    db = acquire(home / "state.db")
+    from persistence_assembly import open_persistence, profile_scope
+    db = open_persistence(profile_scope(home=home))
     for sid in ("requester", "target"):
-        db.create_session(sid, "telegram", profile_name="default", chat_id=sid,
+        ensure_session(db, sid, "telegram", profile_name="default", chat_id=sid,
                           chat_type="private", session_key=f"agent:main:telegram:dm:{sid}")
     goals._DB_CACHE[str(home)] = db
     yield db
     goals._DB_CACHE.clear()
-    from hermes_state_registry import release_or_close
-    release_or_close(db)
+    db.close()
 
 
 def _runner(state, *, target_route=True, request_success=True, send_success=True, send_error=None,
@@ -180,7 +180,7 @@ async def test_watcher_posts_pending_once_with_topic_metadata_and_skips_unrouted
     await unrouted._drain_session_controls()
     import json
     from hermes_cli import session_controls
-    failed = json.loads(state.get_meta(session_controls._record_key(record2["id"])))
+    failed = json.loads(state.state_meta.get(session_controls._record_key(record2["id"])))
     assert failed["status"] == "failed"
     assert failed["error"] == "target_unroutable"
     assert len(unrouted.injections) == 1
@@ -193,7 +193,7 @@ async def test_watcher_applied_clear_delivers_notice_injection_and_marks_done(st
 
     runner = _runner(state)
     GoalManager("target").set("watch the build")
-    state.append_message("requester", "user", "Please clear the target goal immediately")
+    append_message(state, "requester", "user", "Please clear the target goal immediately")
     result = apply_control("goal", "clear", "target", requester_sid="requester",
                            user_quote="clear the target goal immediately")
     assert result["status"] == "applied"
@@ -213,7 +213,7 @@ async def test_watcher_settles_nonretryable_target_notice_failure(state):
 
     runner = _runner(state, send_success=False, send_error="daily_budget_shed", send_retryable=False)
     GoalManager("target").set("watch the build")
-    state.append_message("requester", "user", "Please clear the target goal immediately")
+    append_message(state, "requester", "user", "Please clear the target goal immediately")
     result = apply_control("goal", "clear", "target", requester_sid="requester",
                            user_quote="clear the target goal immediately")
     assert result["status"] == "applied"
@@ -283,7 +283,7 @@ async def test_requester_outcome_stays_in_its_recorded_session(state, rebind, ti
         GatewayPluginInjectionMixin._dispatch_plugin_message_injection, runner,
     )
     GoalManager("target").set("watch the build")
-    state.append_message("requester", "user", "Please clear the target goal immediately")
+    append_message(state, "requester", "user", "Please clear the target goal immediately")
     result = apply_control("goal", "clear", "target", requester_sid="requester",
                            user_quote="clear the target goal immediately")
 
@@ -303,7 +303,6 @@ def _local_requester_runner(state, *, live: bool):
     from types import MethodType
     from gateway.run_plugin_injection import GatewayPluginInjectionMixin
     from gateway.session import Platform, SessionEntry, SessionSource
-    from hermes_constants import get_hermes_home
 
     runner = _runner(state)
     now = datetime.now(UTC)
@@ -316,7 +315,7 @@ def _local_requester_runner(state, *, live: bool):
         lookup_by_session_key=AsyncMock(side_effect=lambda k: requester if k == key else None))
     runner._adapter_for_source = lambda source: runner.adapter
     runner.session_authority = SimpleNamespace(
-        db=SimpleNamespace(db_path=str(get_hermes_home() / "state.db")),
+        persistence=state,
         sessions={"requester": SimpleNamespace(route=key, source=local)} if live else {},
         admit_automation=AsyncMock(),
     )
@@ -331,7 +330,7 @@ def _apply_clear(state):
     from hermes_cli.session_controls import apply_control
 
     GoalManager("target").set("watch the build")
-    state.append_message("requester", "user", "Please clear the target goal immediately")
+    append_message(state, "requester", "user", "Please clear the target goal immediately")
     result = apply_control("goal", "clear", "target", requester_sid="requester",
                            user_quote="clear the target goal immediately")
     assert result["status"] == "applied"
@@ -381,9 +380,9 @@ async def test_undeliverable_requester_outcome_settles_after_retry_window(state,
     assert [item["id"] for item in pending_outbox()] == [request_id]
 
     key = session_controls._record_key(request_id)
-    raw = json.loads(state.get_meta(key))
+    raw = json.loads(state.state_meta.get(key))
     raw["resolved_at"] = float(raw["resolved_at"]) - GatewaySessionControlsMixin._NOTICE_RETRY_SECONDS - 1
-    state.set_meta(key, json.dumps(raw))
+    state.state_meta.set(key, json.dumps(raw))
     with caplog.at_level(logging.WARNING, logger="gateway.run_session_controls"):
         await runner._drain_session_controls()
 
@@ -425,9 +424,9 @@ async def test_watcher_failed_or_expired_pause_keeps_queued_continuation(state):
     GoalManager("target").set("watch the build")
     runner = _runner(state)
     expired = request_control("goal", "pause", "target", requester_sid="requester")
-    raw = json.loads(state.get_meta(session_controls._record_key(expired["id"])))
+    raw = json.loads(state.state_meta.get(session_controls._record_key(expired["id"])))
     raw["expires_at"] = 0
-    state.set_meta(session_controls._record_key(expired["id"]), json.dumps(raw))
+    state.state_meta.set(session_controls._record_key(expired["id"]), json.dumps(raw))
     assert expire_request(expired["id"])["status"] == "expired"
     failed = request_control("goal", "clear", "target", requester_sid="requester")
     assert session_controls.fail_request(failed["id"], "target_unroutable")["status"] == "failed"
@@ -466,11 +465,11 @@ async def test_watcher_expiry_does_not_deadlock(state):
     runner = _runner(state)
     record = session_controls.request_control("goal", "clear", "target", requester_sid="requester")
     key = session_controls._record_key(record["id"])
-    value = __import__("json").loads(state.get_meta(key))
+    value = __import__("json").loads(state.state_meta.get(key))
     value["expires_at"] = 0
-    state.set_meta(key, __import__("json").dumps(value))
+    state.state_meta.set(key, __import__("json").dumps(value))
     await asyncio.wait_for(runner._drain_session_controls(), timeout=1)
-    assert __import__("json").loads(state.get_meta(key))["status"] == "expired"
+    assert __import__("json").loads(state.state_meta.get(key))["status"] == "expired"
 
 
 @pytest.mark.asyncio
@@ -493,7 +492,7 @@ async def test_watcher_retries_failed_target_notice_and_requester_injection(stat
 
     runner = _runner(state, send_success=False, injection_result=False)
     GoalManager("target").set("watch the build")
-    state.append_message("requester", "user", "Please clear the target goal immediately")
+    append_message(state, "requester", "user", "Please clear the target goal immediately")
     result = apply_control(
         "goal", "clear", "target", requester_sid="requester",
         user_quote="clear the target goal immediately",
@@ -541,7 +540,7 @@ async def test_watcher_admits_no_continuation_for_replaced_goal(state):
     runner = _runner(state)
     GoalManager("target").set("old")
     GoalManager("target").pause("waiting")
-    state.append_message("requester", "user", "Please replace the target goal with ship now")
+    append_message(state, "requester", "user", "Please replace the target goal with ship now")
     result = apply_control(
         "goal", "replace", "target", requester_sid="requester",
         user_quote="replace the target goal with ship now",
@@ -570,7 +569,7 @@ async def test_watcher_discards_superseded_control_continuation(state, authority
     payload = {"goal": "approved objective"} if action == "replace" else None
     if authority == "quote":
         quote = f"Please {action} the target goal right now"
-        state.append_message("requester", "user", quote)
+        append_message(state, "requester", "user", quote)
         record = session_controls.apply_control("goal", action, "target", requester_sid="requester",
                                                 user_quote=quote, payload=payload)["record"]
     else:
@@ -789,7 +788,7 @@ async def test_goal_pause_notices_follow_committed_outcome_after_reload(state, q
     GoalManager("target").set("watch the build")
     quote = "Pause the target goal."
     if quoted:
-        state.append_message("requester", "user", quote)
+        append_message(state, "requester", "user", quote)
     result = session_controls.apply_control(
         "goal", "pause", "target", requester_sid="requester",
         user_quote=quote if quoted else "", reason="wait for tests",
@@ -865,7 +864,7 @@ def test_replace_notices_show_old_and_new_goal(state):
 
     runner = _runner(state)
     GoalManager("target").set("old objective")
-    state.append_message("requester", "user", "Please replace the target goal with ship now")
+    append_message(state, "requester", "user", "Please replace the target goal with ship now")
     quoted = apply_control("goal", "replace", "target", requester_sid="requester",
                            user_quote="replace the target goal with ship now", payload={"goal": "ship now"})
     record = quoted["record"]

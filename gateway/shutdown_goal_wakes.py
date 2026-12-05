@@ -141,7 +141,7 @@ def _ensure_durable_owner(data):
         return True
 
     try:
-        return db._execute_write(transaction)
+        return db.state_meta.transaction(transaction)
     except Exception:
         logger.warning("Could not persist pending goal recovery owner", exc_info=True)
         return False

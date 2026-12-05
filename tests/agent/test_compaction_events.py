@@ -20,6 +20,10 @@ from agent.context_compressor import ContextCompressor
 from agent.conversation_compression import CompressionCommitFence, compress_context
 from agent.conversation_compression_checkpoint import CompressionCheckpointUnavailable
 from agent.transports.codex_app_server_session import TurnResult
+from tests.fixtures.storage_holder import raw_holder
+from tests.fixtures.storage_read import transcript_rows
+from tests.fixtures.storage_seed import seed_session
+from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 
 SECRET = "TOPSECRET_TRANSCRIPT_TEXT"
 V1_FIELDS = {
@@ -79,6 +83,17 @@ class _Agent:
 
     def commit_memory_session(self, _messages):
         pass
+
+
+def _bind_store(agent, home):
+    """Bind *agent* to a storage interface handle on *home*'s state.db, with its session row; returns the handle
+    and its publication verbs: the in-place archive (``messages.compact``) and the rotation's child publish
+    (``lineage.publish_compression_child``)."""
+    db = storage_handle(home)
+    agent._session_db = agent.persistence = db
+    seed_session(db, agent.session_id, "cli")
+    return db, {"archive_and_compact": (db.messages, "compact"),
+                "publish_compression_child": (db.lineage, "publish_compression_child")}
 
 
 def _compressor(**kwargs):
@@ -336,9 +351,13 @@ def _prune_after_tool_results(persist_disabled):
     from agent.turn_preflight import compress_after_tool_results
 
     compressor = _compressor(
-        proactive_prune_tokens=48_000, proactive_prune_min_result_chars=8_000, protect_first_n=2, protect_last_n=4,
+        proactive_prune_tokens=48_000, proactive_prune_min_result_chars=8_000, proactive_prune_min_reclaim_tokens=4096,
+        protect_first_n=2, protect_last_n=4,
     )
     compressor.last_prompt_tokens = 120_000
+    # A bound store row that can archive the originals; the prune is skipped without one.
+    compressor._session_db = SimpleNamespace(archive_and_compact=lambda *_a, **_k: None)
+    compressor._session_id = "prune-session"
     agent = SimpleNamespace(
         context_compressor=compressor, compression_enabled=True, session_id="prune-session", tools=[],
         _persist_disabled=persist_disabled, _usage_anchor=None, _compression_feasibility_checked=True,
@@ -350,10 +369,12 @@ def _prune_after_tool_results(persist_disabled):
             {"id": f"c{i}", "type": "function", "function": {"name": "terminal", "arguments": "{}"}}
         ]})
         msgs.append({"role": "tool", "tool_call_id": f"c{i}", "content": (chr(65 + i) + SECRET) * 600 if i < 3 else "ok"})
+    # The running turn's user row: the prune skips a round whose turn index names no user row.
+    msgs.append({"role": "user", "content": "ask"})
     verdict = compress_after_tool_results(
         agent, messages=msgs, system_message="sys", user_message="ask", active_system_prompt="sys",
         conversation_history=None, compression_attempts=3, max_compression_attempts=3, effective_task_id="task",
-        final_response=None, turn_exit_reason=None, current_turn_user_idx=0,
+        final_response=None, turn_exit_reason=None, current_turn_user_idx=len(msgs) - 1,
     )
     return msgs, verdict.messages
 
@@ -406,13 +427,12 @@ def test_an_attempt_aborted_after_a_commit_marks_only_its_own_attempt(published)
 def test_rotation_publishes_after_the_split_with_the_attempts_own_session(published):
     """A rotating commit re-points the agent at a child session and its memory flush resets the compressor's
     telemetry; the record is still built from this attempt's telemetry and names the session it started in."""
-    from hermes_state import SessionDB
     from run_agent import AIAgent
 
     with tempfile.TemporaryDirectory() as tmpdir, patch.dict(os.environ, {"OPENROUTER_API_KEY": "test-key"}):
         agent = AIAgent(
             api_key="test-key", base_url="https://openrouter.ai/api/v1", model="test/model", quiet_mode=True,
-            session_db=SessionDB(db_path=Path(tmpdir) / "state.db"), session_id="rotating-session",
+            persistence=storage_handle(Path(tmpdir)), session_id="rotating-session",
             skip_context_files=True, skip_memory=True,
         )
         agent.compression_in_place = False
@@ -433,20 +453,19 @@ def test_rotation_publishes_after_the_split_with_the_attempts_own_session(publis
 def test_a_split_that_fails_after_rewriting_history_is_still_a_compaction(published):
     """The in-place commit stored the compacted transcript, then a later bookkeeping write failed: the model
     sees the compacted history next, so Relay must reset freshness, and the record says what failed."""
-    from hermes_state import SessionDB
     from run_agent import AIAgent
 
     with tempfile.TemporaryDirectory() as tmpdir, patch.dict(os.environ, {"OPENROUTER_API_KEY": "test-key"}):
-        db = SessionDB(db_path=Path(tmpdir) / "state.db")
-        db.create_session("in-place-session", "cli", model="test/model")
+        db = storage_handle(Path(tmpdir))
+        seed_session(db, "in-place-session", "cli", model="test/model")
         agent = AIAgent(
             api_key="test-key", base_url="https://openrouter.ai/api/v1", model="test/model", quiet_mode=True,
-            session_db=db, session_id="in-place-session", skip_context_files=True, skip_memory=True,
+            persistence=db, session_id="in-place-session", skip_context_files=True, skip_memory=True,
         )
         agent.compression_in_place = True
         agent.context_compressor.tail_token_budget = 10
         with patch.object(agent.context_compressor, "_generate_summary", return_value="SANITIZED SUMMARY"), \
-                patch.object(SessionDB, "update_system_prompt", side_effect=OSError("disk full")):
+                patch.object(type(db.sessions), "update_system_prompt", side_effect=OSError("disk full")):
             compressed, _ = agent._compress_context(_messages(), "sys", approx_tokens=80_000, trigger="pre_api")
         agent.close()
 
@@ -462,7 +481,6 @@ def test_a_split_that_fails_after_rewriting_history_is_still_a_compaction(publis
 def test_an_in_place_engine_whose_split_fails_after_the_archive_is_still_a_compaction(published):
     """An engine may compact its input list in place, so the returned list IS the input. After the atomic
     archive stored it, a later bookkeeping failure must still mark a compaction (freshness reset)."""
-    from hermes_state import SessionDB
     from run_agent import AIAgent
 
     def _in_place(msgs, **_kwargs):
@@ -475,16 +493,16 @@ def test_an_in_place_engine_whose_split_fails_after_the_archive_is_still_a_compa
         return msgs
 
     with tempfile.TemporaryDirectory() as tmpdir, patch.dict(os.environ, {"OPENROUTER_API_KEY": "test-key"}):
-        db = SessionDB(db_path=Path(tmpdir) / "state.db")
-        db.create_session("in-place-engine", "cli", model="test/model")
+        db = storage_handle(Path(tmpdir))
+        seed_session(db, "in-place-engine", "cli", model="test/model")
         agent = AIAgent(
             api_key="test-key", base_url="https://openrouter.ai/api/v1", model="test/model", quiet_mode=True,
-            session_db=db, session_id="in-place-engine", skip_context_files=True, skip_memory=True,
+            persistence=db, session_id="in-place-engine", skip_context_files=True, skip_memory=True,
         )
         agent.compression_in_place = True
         messages = _messages()
         with patch.object(type(agent.context_compressor), "compress", side_effect=_in_place), \
-                patch.object(SessionDB, "update_system_prompt", side_effect=OSError("disk full")):
+                patch.object(type(db.sessions), "update_system_prompt", side_effect=OSError("disk full")):
             # A caller-owned fence takes the direct path, where the engine mutates the caller's list itself.
             compressed, _ = agent._compress_context(
                 messages, "sys", approx_tokens=80_000, trigger="pre_api", commit_fence=CompressionCommitFence(),
@@ -501,32 +519,31 @@ def test_an_in_place_engine_whose_split_fails_after_the_archive_is_still_a_compa
 @pytest.mark.parametrize("in_place", [True, False])
 def test_publication_busy_retries_the_same_generated_summary(published, tmp_path, in_place):
     import sqlite3
-    from hermes_state import SessionDB
 
     agent = _Agent(_compressor())
     agent.compression_in_place = in_place
     agent._session_init_model_config = {}
-    db = SessionDB(tmp_path / "publish.db")
-    agent._session_db = db
-    db.create_session(agent.session_id, "cli")
+    db, verbs = _bind_store(agent, tmp_path)
     method = "archive_and_compact" if in_place else "publish_compression_child"
-    publish = getattr(db, method)
+    owner, verb = verbs[method]
+    publish = getattr(owner, verb)
     candidates = []
 
     def flaky(*args, **kwargs):
-        candidates.append(args[1] if in_place else kwargs["messages"])
+        # compact(session_id, replacement, ...); publish_compression_child(parent, child, messages, ...)
+        candidates.append(args[1] if in_place else args[2])
         if len(candidates) < 3:
             raise sqlite3.OperationalError("database is locked")
         return publish(*args, **kwargs)
 
     try:
-        with patch.object(db, method, side_effect=flaky), \
+        with patch.object(owner, verb, side_effect=flaky), \
                 patch.object(agent.context_compressor, "_generate_summary", return_value="SANITIZED SUMMARY") as generate:
             compressed, _ = compress_context(agent, _messages(), "system prompt", approx_tokens=80_000)
         assert len(compressed) < len(_messages())
         assert generate.call_count == 1
         assert len(candidates) == 3 and all(candidate is candidates[0] for candidate in candidates)
-        assert any("SANITIZED SUMMARY" in str(m.get("content")) for m in db.get_messages(agent.session_id))
+        assert any("SANITIZED SUMMARY" in str(m.get("content")) for m in transcript_rows(db, agent.session_id))
         [(_sid, name, payload)] = published
         assert name == "compaction" and payload["outcome"] == "committed"
     finally:
@@ -537,15 +554,12 @@ def test_publication_busy_retries_the_same_generated_summary(published, tmp_path
 def test_publication_context_excludes_memory_and_rotation_flush(published, tmp_path, in_place):
     import threading
     from agent.memory_provider import spawn_context_thread
-    from hermes_state import SessionDB
     from hermes_state_publication import _metrics, record_publication_write
 
     agent = _Agent(_compressor())
     agent.compression_in_place = in_place
     agent._session_init_model_config = {}
-    db = SessionDB(tmp_path / "context.db")
-    agent._session_db = db
-    db.create_session(agent.session_id, "cli")
+    db, verbs = _bind_store(agent, tmp_path)
     contexts, workers, publication = [], [], []
     resume = threading.Event()
 
@@ -557,8 +571,8 @@ def test_publication_context_excludes_memory_and_rotation_flush(published, tmp_p
         assert resume.wait(10)
         unrelated_write()
         # Exercise the degraded reader after the publishing context has closed.
-        db._wal_active = False
-        db.get_session_title(agent.session_id)
+        raw_holder(db)._wal_active = False
+        db.sessions.get_title(agent.session_id)
 
     def commit_memory(_messages):
         unrelated_write()
@@ -566,8 +580,8 @@ def test_publication_context_excludes_memory_and_rotation_flush(published, tmp_p
         workers.append(thread)
         thread.start()
 
-    method = "archive_and_compact" if in_place else "publish_compression_child"
-    publish = getattr(db, method)
+    owner, verb = verbs["archive_and_compact" if in_place else "publish_compression_child"]
+    publish = getattr(owner, verb)
 
     def observed_publish(*args, **kwargs):
         publication.append(_metrics.get())
@@ -576,7 +590,7 @@ def test_publication_context_excludes_memory_and_rotation_flush(published, tmp_p
     try:
         with patch.object(agent, "commit_memory_session", side_effect=commit_memory), \
                 patch.object(agent, "_flush_messages_to_session_db", side_effect=unrelated_write, create=True), \
-                patch.object(db, method, side_effect=observed_publish), \
+                patch.object(owner, verb, side_effect=observed_publish), \
                 patch.object(agent.context_compressor, "_generate_summary", return_value="SANITIZED SUMMARY"):
             compressed, _ = compress_context(agent, _messages(), "system prompt", approx_tokens=80_000)
         assert len(compressed) < len(_messages())
@@ -601,14 +615,12 @@ def test_publication_context_excludes_memory_and_rotation_flush(published, tmp_p
 def test_publication_failure_does_not_select_another_summary_model(published, tmp_path, at_deadline):
     import sqlite3
     import time
-    from hermes_state import SessionDB
     from agent.conversation_compression import run_compress_context_with_progress_timeout
 
     agent = _Agent(_compressor())
     agent.compression_in_place = True
-    db = SessionDB(tmp_path / "exhausted.db")
-    agent._session_db = db
-    db.create_session(agent.session_id, "cli")
+    db, verbs = _bind_store(agent, tmp_path)
+    owner, verb = verbs["archive_and_compact"]
     messages = _messages()
 
     def worker(fence):
@@ -619,7 +631,7 @@ def test_publication_failure_does_not_select_another_summary_model(published, tm
                 fence._deadline = time.monotonic() - 1
             raise sqlite3.OperationalError("database is locked")
 
-        with patch.object(db, "archive_and_compact", side_effect=busy) as publish:
+        with patch.object(owner, verb, side_effect=busy) as publish:
             result = compress_context(agent, messages, "system prompt", approx_tokens=80_000, commit_fence=fence)
         assert fence.publication_failed and publish.call_count == 3
         return result
@@ -634,6 +646,6 @@ def test_publication_failure_does_not_select_another_summary_model(published, tm
         assert compressed == _messages()
         assert generate.call_count == 1
         fallback.assert_not_called()
-        assert db.get_messages(agent.session_id) == []
+        assert transcript_rows(db, agent.session_id) == []
     finally:
         db.close()

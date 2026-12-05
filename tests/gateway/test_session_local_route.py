@@ -30,26 +30,27 @@ def home(tmp_path, monkeypatch):
     return hermes_home
 
 
-def _config():
+def _config(home):
     from gateway.run import _load_gateway_config
-    return _load_gateway_config()
+    return _load_gateway_config(home / "config.yaml")
 
 
 def test_alias_launch_carries_alias_endpoint_and_key(home):
     from gateway.session_local_route import resolve_launch_route
-    literal = resolve_launch_route({"model": "alias-host", "source": "cli"}, _config())
+    config = _config(home)
+    literal = resolve_launch_route({"model": "alias-host", "source": "cli"}, config)
     assert (literal["model"], literal["provider"], literal["base_url"], literal["api_key"]) == (
         "model-alias", "custom", "http://127.0.0.1:3/v1", "sk-alias-literal")
-    env = resolve_launch_route({"model": "alias-env"}, _config())
+    env = resolve_launch_route({"model": "alias-env"}, config)
     assert (env["model"], env["base_url"], env["api_key"]) == ("model-alias-env", "http://127.0.0.1:3/v1", "sk-alias-env-secret")
     # Qualified `provider:model` selects the named provider; a plain id and an explicit
     # endpoint launch pass through untouched (their route is already decided).
-    qualified = resolve_launch_route({"model": "custom:named-host:model-named"}, _config())
+    qualified = resolve_launch_route({"model": "custom:named-host:model-named"}, config)
     assert (qualified["model"], qualified["provider"]) == ("model-named", "custom:named-host")
     plain = {"model": "model-main", "source": "cli"}
-    assert resolve_launch_route(plain, _config()) == plain
+    assert resolve_launch_route(plain, config) == plain
     explicit = {"model": "alias-host", "base_url": "http://127.0.0.1:9/v1"}
-    assert resolve_launch_route(explicit, _config()) == explicit
+    assert resolve_launch_route(explicit, config) == explicit
 
 
 def test_alias_key_is_a_launch_key_not_durable_policy(home):
@@ -57,7 +58,8 @@ def test_alias_key_is_a_launch_key_not_durable_policy(home):
     frozen policy config carries the alias endpoint, never the profile default's."""
     from gateway.session_local_route import resolve_launch_route
     from gateway.session_policy import build_policy
-    params = resolve_launch_route({"model": "alias-host", "source": "cli", "cwd": str(home)}, _config())
-    policy = build_policy(params, _config(), private_secrets={})
+    config = _config(home)
+    params = resolve_launch_route({"model": "alias-host", "source": "cli", "cwd": str(home)}, config)
+    policy = build_policy(params, config, private_secrets={})
     assert policy.model == "model-alias" and policy.base_url == "http://127.0.0.1:3/v1"
     assert "sk-alias-literal" not in policy.config_json + policy.request_json

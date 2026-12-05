@@ -29,16 +29,16 @@ def hermes_home(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setenv("HERMES_HOME", str(home))
     from hermes_cli import goals
-    from hermes_state_registry import close_all_under
+    from persistence_assembly import close_stores_under, open_persistence, profile_scope
 
     goals._DB_CACHE.clear()
     # Open the store up front: under load the lazy bootstrap can miss its grace window, leaving loop
     # writes unpersisted while the wake fence reads the store.
-    from hermes_state_registry import acquire
-    goals._DB_CACHE[str(home)] = acquire(home / "state.db")
+    handle = goals._DB_CACHE[str(home)] = open_persistence(profile_scope(home=home), eager=True)
     yield home
     goals._DB_CACHE.clear()
-    close_all_under(home)
+    handle.close()
+    close_stores_under(home)
 
 
 class _Adapter:

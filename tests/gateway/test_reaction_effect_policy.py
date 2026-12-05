@@ -4,6 +4,7 @@ import json
 
 import pytest
 
+from tests.fixtures.storage_holder import raw_holder
 from tests.waiting import async_wait_until
 
 pytestmark = pytest.mark.usefixtures("authority_cwd_in_tmp")
@@ -39,7 +40,8 @@ async def test_queued_reaction_does_not_confirm_exact_draft(monkeypatch, reactio
     from gateway.run import GatewayRunner
     from gateway.session_results import execution_result
     from gateway.session_automation import move_route_wakes
-    from hermes_state_runtime import get_session_admission, list_session_admissions
+    from gateway.session_authority import admission_row
+    from gateway.session_persistence import authority_persistence
     from plugins.platforms.telegram.adapter import TelegramAdapter
     from tests.fakes.runtime_owner import initialize_session_authority
     from tools.registry import ToolRegistry
@@ -111,7 +113,8 @@ async def test_queued_reaction_does_not_confirm_exact_draft(monkeypatch, reactio
     owner = authority.logical_owner(sid)
 
     def rows():
-        return list_session_admissions(authority.db, session_id=owner, pending_only=False)
+        return [admission_row(r) for r in authority_persistence(authority).admissions.list(
+            session_id=owner, pending_only=False)]
 
     await async_wait_until(lambda: any(r["status"] == "terminal" and r["outcome"] == "completed" for r in rows()),
                            timeout=10, what="the initial human turn")
@@ -164,10 +167,9 @@ async def test_queued_reaction_does_not_confirm_exact_draft(monkeypatch, reactio
         assert len(queued) == 1 and not outbox
         assert queued[0]["payload"]["native_text_v1"]["automation"]["reaction_session_id"] == sid
     # Gateway restart: a new runtime epoch recovers the stored row, then it replays from the FIFO.
-    from hermes_state_runtime import recover_session_inputs
     from tests.fakes.runtime_owner import begin_runtime_epoch
-    authority.epoch = begin_runtime_epoch(authority.db, instance_id="restarted")
-    recover_session_inputs(authority.db, epoch=authority.epoch)
+    authority.epoch = begin_runtime_epoch(authority_persistence(authority), instance_id="restarted")
+    authority_persistence(authority).admissions.recover(epoch=authority.epoch)
     assert [r["admission_id"] for r in rows() if r["status"] == "queued"] == [queued[0]["admission_id"]]
     authority._schedule(scheduled[0])
     await async_wait_until(lambda: any(r["admission_id"] == queued[0]["admission_id"]
@@ -194,12 +196,12 @@ async def test_queued_reaction_does_not_confirm_exact_draft(monkeypatch, reactio
             # A restart left the old FIFO's last turn unresolved: nothing moves behind it, but the
             # reaction, whose conversation the reset closes, is still withdrawn.
             human = next(r for r in rows() if r["status"] == "terminal" and r["outcome"] == "completed")
-            authority.db._execute_write(lambda conn: conn.execute(
+            raw_holder(authority_persistence(authority))._execute_write(lambda conn: conn.execute(
                 "UPDATE session_admissions SET status='unknown' WHERE admission_id=?", (human["admission_id"],)))
         fresh = runner.session_store.reset_session(key)
         assert fresh is not None and fresh.session_id != sid
         await move_route_wakes(runner, key, sid)
-    withdrawn = get_session_admission(authority.db, admission_id=queued.admission_id)
+    withdrawn = admission_row(authority_persistence(authority).admissions.get(admission_id=queued.admission_id))
     assert (withdrawn["status"], withdrawn["outcome"]) == ("terminal", "cancelled")
     redelivered = await inject("seen:" + "a" * 64)
     assert (redelivered.accepted, redelivered.reason) == (False, "duplicate")

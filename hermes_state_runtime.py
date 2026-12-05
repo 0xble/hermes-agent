@@ -14,6 +14,7 @@ from agent.message_metadata import (
     CANONICAL_ROW, DATA_USE, DB_ROW_SNAPSHOT, MESSAGE_UID, PERSISTENCE_ONLY_MESSAGE_FIELDS, TOOL_CALL_UID, TOOL_CALL_UIDS,
 )
 from hermes_state_keys import admission_fingerprint
+from persistence.core.errors import AuthorityRefusal
 
 
 class SessionGoneEvent(NamedTuple):
@@ -22,16 +23,9 @@ class SessionGoneEvent(NamedTuple):
     reason: str
 
 
-class RuntimeStoreError(ValueError):
-    """A refusal by the state authority. ``reason`` is the bounded wire code (callers compare it as a
-    string); ``field`` and ``detail`` name the check that fired and why, so a client and the gateway
-    log can tell the reasons' many checks apart instead of reporting the bare code."""
-
-    def __init__(self, reason: str, *, field: str | None = None, detail: str | None = None):
-        self.reason = reason
-        self.field = _one_line(field, 80)
-        self.detail = _one_line(detail, 160)
-        super().__init__(reason)
+# The storage interface's refusal: gateway code that still names ``RuntimeStoreError`` raises and catches the very
+# class the store's verbs raise (same ``reason``/``field``/``detail`` contract).
+RuntimeStoreError = AuthorityRefusal
 
 
 #: The one ``admission_conflict`` that proves the request was already admitted: this principal's

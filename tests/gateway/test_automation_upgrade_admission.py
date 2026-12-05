@@ -11,8 +11,15 @@ from gateway.platforms.base import SendResult
 from gateway.run import GatewayRunner
 from tests.fakes.runtime_owner import initialize_session_authority
 from gateway.session_results import execution_result
-from hermes_state_runtime import list_session_admissions
 from tests.waiting import async_wait_until
+
+
+def list_session_admissions(authority, *, session_id, pending_only=True):
+    """The session's admissions as row dicts, read through the authority's storage interface handle."""
+    from gateway.session_authority import admission_row
+    from gateway.session_persistence import authority_persistence
+    return [admission_row(row) for row in authority_persistence(authority).admissions.list(
+        session_id=session_id, pending_only=pending_only)]
 
 
 @pytest_asyncio.fixture(params=['discord', 'telegram'])
@@ -62,7 +69,7 @@ async def upgraded_chat(tmp_path, monkeypatch, request):
     monkeypatch.setattr(runner, '_handle_message_with_agent', turn)
     monkeypatch.setattr(runner, '_run_post_turn_hooks', post_turn)
     try:
-        assert list_session_admissions(authority.db, session_id=entry.session_id, pending_only=False) == []
+        assert list_session_admissions(authority, session_id=entry.session_id, pending_only=False) == []
         yield runner, adapter, authority, entry, queued, turns, sent
     finally:
         from gateway.session_runtime_workers import mutation_tasks
@@ -70,7 +77,7 @@ async def upgraded_chat(tmp_path, monkeypatch, request):
                              return_exceptions=True)
         while pending := mutation_tasks(authority):
             await asyncio.gather(*pending, return_exceptions=True)
-        authority.db.close()
+        runner.close_all_session_db_handles()
 
 
 @pytest.mark.asyncio
@@ -78,7 +85,7 @@ async def test_queued_watch_after_upgrade_needs_no_fresh_human_envelope(upgraded
     runner, _adapter, authority, entry, queued, turns, sent = upgraded_chat
     assert await runner._inject_watch_notification('Verifier READY', queued) is True
     await async_wait_until(lambda: len(turns) == 1, timeout=20, what='upgraded process watch')
-    rows = list_session_admissions(authority.db, session_id=entry.session_id, pending_only=False)
+    rows = list_session_admissions(authority, session_id=entry.session_id, pending_only=False)
     assert len(rows) == 1
     assert rows[0]['principal_id'] == 'automation:' + entry.session_key
     assert rows[0]['payload']['native_text_v1']['automation']
@@ -108,7 +115,7 @@ async def test_suspended_route_is_refused_without_counting_live_work_outage(upgr
 @pytest.mark.asyncio
 async def test_missing_legacy_envelope_does_not_hide_invalid_live_automation(upgraded_chat):
     from gateway.platforms.event import MessageEvent
-    from hermes_state_runtime import RuntimeStoreError
+    from persistence.core.errors import AuthorityRefusal as RuntimeStoreError
     _runner, adapter, authority, entry, _, turns, _ = upgraded_chat
     event = MessageEvent(text='notice', source=entry.origin, internal=True,
                          metadata={'gateway_session_key': entry.session_key,
@@ -124,7 +131,7 @@ async def test_missing_legacy_envelope_does_not_hide_invalid_live_automation(upg
 @pytest.mark.parametrize('proof', ['same', 'foreign', 'absent'])
 async def test_missing_route_only_excludes_a_proven_gone_target(upgraded_chat, monkeypatch, gone, proof):
     from gateway.platforms.event import MessageEvent
-    from hermes_state_runtime import RuntimeStoreError
+    from persistence.core.errors import AuthorityRefusal as RuntimeStoreError
     runner, adapter, authority, entry, _, turns, _ = upgraded_chat
     source = runner._restored_source(runner.session_store.lookup_by_session_key(entry.session_key))
     if proof == 'foreign':
@@ -167,7 +174,7 @@ async def test_legacy_origin_cannot_borrow_unproven_connector_or_delegated_grant
         runner.adapters = {}
         # Drive the authority even when producer preflight sees no adapter.
         from gateway.platforms.event import MessageEvent
-        from hermes_state_runtime import RuntimeStoreError
+        from persistence.core.errors import AuthorityRefusal as RuntimeStoreError
         event = MessageEvent(text='notice', source=entry.origin, internal=True,
                              metadata={'gateway_session_key': entry.session_key,
                                        'gateway_session_id': entry.session_id})

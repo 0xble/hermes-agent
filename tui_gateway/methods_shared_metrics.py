@@ -7,6 +7,11 @@ change, through the same single writer the wizard uses.
 Bodies are rebound onto server.py's globals (method_ctx.bind_module) and reference them bare.
 """
 
+
+if False:
+    from .server import (
+        _write_config_changes,
+    )
 import logging
 
 from .method_ctx import HandlerRegistry, bind_module
@@ -195,6 +200,18 @@ def _(rid, params: dict) -> dict:
         day=params.get("day"), modes=params.get("modes"), actions=params.get("actions"),
         bot_count=params.get("bot_count"),
     )
+    return _ok(rid, {"recorded": recorded})
+
+
+@method("shared_metrics.desktop_long_frames")
+@_profile_scoped
+def _(rid, params: dict) -> dict:
+    """One finished Desktop day's long-frame histogram with its visible time; ``{recorded}`` as for
+    ``desktop_daily``."""
+    from hermes_cli.observability.shared_metrics_desktop import record_desktop_long_frames
+
+    recorded = record_desktop_long_frames(
+        day=params.get("day"), frames=params.get("frames"), visible_ms=params.get("visible_ms"))
     return _ok(rid, {"recorded": recorded})
 # ---- end v5 desktop ----
 

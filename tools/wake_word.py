@@ -346,7 +346,6 @@ def _tts_ready() -> bool:
             return False
 
     try:
-        from tools.tts_tool import check_tts_requirements
 
         return bool(check_tts_requirements())
     except Exception:

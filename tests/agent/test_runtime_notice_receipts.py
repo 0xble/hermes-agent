@@ -15,6 +15,7 @@ from agent.plugin_live_notes import queue_plugin_notice
 from agent.replay_cleanup import is_interrupted_tool_result, strip_interrupted_tool_tails
 from tests.agent.test_plugin_live_notes_delivery import _agent, _response, _run, _script
 from tests.agent.test_tool_call_incremental_persistence import _attach_real_session_db
+from tests.fixtures.storage_read import conversation
 
 NOTE = "Reply now"
 RAW = json.dumps({"output": "partial\n[Command interrupted]", "exit_code": 130})
@@ -57,7 +58,7 @@ def test_real_sdk_continuation_persists_notice_once_and_keeps_frozen_tool_bytes(
     def respond(request):
         payload = json.loads(request.content)
         requests.append(payload)
-        durable_at_request.append(db.get_messages_as_conversation("notice-sdk"))
+        durable_at_request.append(conversation(db, "notice-sdk"))
         if len(requests) == 1:
             message, reason = {"role": "assistant", "content": None, "tool_calls": [_call()]}, "tool_calls"
         else:
@@ -101,7 +102,7 @@ def test_real_sdk_continuation_persists_notice_once_and_keeps_frozen_tool_bytes(
         assert stored_tool["content"] == content and stored_tool["tool_call_id"] == "probe"
         notice = sent[-1]
         assert notice["role"] == "user" and NOTE in notice["content"]
-        stored_notice = next(m for m in db.get_messages_as_conversation("notice-sdk") if NOTE in str(m.get("content")))
+        stored_notice = next(m for m in conversation(db, "notice-sdk") if NOTE in str(m.get("content")))
         assert stored_notice["content"] == notice["content"]
         assert stored_notice["display_kind"] == "internal_notification"
         assert all("display_kind" not in m and "display_metadata" not in m for m in sent)
@@ -243,7 +244,7 @@ def test_redirect_composes_pending_guidance_before_persistence(tmp_path, prior_n
 
     def model_call(kwargs):
         requests.append(copy.deepcopy(kwargs["messages"]))
-        durable.append(db.get_messages_as_conversation("notice-redirect"))
+        durable.append(conversation(db, "notice-redirect"))
         if len(requests) == 1:
             return _response(tool_call_id="probe", tool_name="terminal")
         if len(requests) <= redirect_count + 1:
@@ -331,7 +332,7 @@ def test_post_tool_scaffolding_delivers_controls_on_immediate_request_without_re
             messages.append(replay)
         agent._flush_messages_to_session_db(messages, state["conversation_history"])
         frozen.extend(copy.deepcopy(messages))
-        durable.extend(db.get_messages_as_conversation("notice-snapshot"))
+        durable.extend(conversation(db, "notice-snapshot"))
         return PostToolCompressionVerdict(
             end_turn=False, messages=messages, active_system_prompt=state["active_system_prompt"],
             conversation_history=state["conversation_history"], compression_attempts=1,
@@ -360,7 +361,7 @@ def test_post_tool_scaffolding_delivers_controls_on_immediate_request_without_re
             assert NOTE in sent[-1]["content"]
             assert next(row for row in sent if row["role"] == "tool")["content"] == receipt
             assert first["messages"][:len(frozen)] == frozen
-            stored = db.get_messages_as_conversation("notice-snapshot")
+            stored = conversation(db, "notice-snapshot")
             assert stored[:len(durable)] == durable
             assert [row["role"] for row in stored[len(durable):]][:2] == ["assistant", "user"]
             assert stored[len(durable)]["display_kind"] == "hidden"

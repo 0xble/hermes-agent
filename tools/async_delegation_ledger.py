@@ -8,6 +8,7 @@ import os
 import sqlite3
 import threading
 from typing import Any, Callable, Optional
+from pathlib import Path
 
 
 logger = logging.getLogger('tools.async_delegation')
@@ -69,7 +70,8 @@ def _connect() -> sqlite3.Connection:
 
 def _initialize_schema(conn: sqlite3.Connection, *, identity: tuple[int, int] | None = None) -> None:
     from hermes_state_repair import apply_durability_barriers
-    from hermes_state_schema import reconcile_state_schema
+    from persistence.sqlite._schema import reconcile_state_schema
+    from tools.async_delegation import _db_path
     # Preserve the journal mode SessionDB configured on state.db: forcing WAL from
     # every short-lived connection collides with live transcript/FTS writers.
     apply_durability_barriers(conn)
@@ -92,7 +94,7 @@ def _initialize_schema(conn: sqlite3.Connection, *, identity: tuple[int, int] | 
         with _SCHEMA_READY_LOCK:
             if _SCHEMA_READY.get(path) == state:
                 return
-    reconcile_state_schema(conn)
+    reconcile_state_schema(conn, Path(_db_path()).parent)
     path, state = _schema_state(conn)
     if path is not None and state is not None and (identity is None or state[:2] == identity):
         with _SCHEMA_READY_LOCK:
@@ -273,7 +275,7 @@ def _prune_durable_records() -> None:
     require_ledger_owner()
     # The row a waiting child reports on is neither deleted nor counted against a cap: a silent unit is
     # 'delivered', the first kind the caps delete, and its one give-up failure is routed through that row.
-    from tools.delegate_tool_auto_resume import KEEP_WAITING_UNITS_SQL as keep
+    from persistence.sqlite.authority.subagents import KEEP_WAITING_UNITS_SQL as keep
     cutoff = time.time() - _DURABLE_RETENTION_SECONDS
     from tools.delegation_resume import classify_armed
     classify_armed()

@@ -4,6 +4,7 @@ import json
 
 import pytest
 
+from tests.fixtures.storage_holder import raw_holder
 from tests.gateway.test_synthetic_native_admission import native_chat as _native_chat_fixture
 native_chat = _native_chat_fixture
 
@@ -24,7 +25,7 @@ def _rebind(runner, source):
 
 
 def _last_automation_envelope(authority, key):
-    with authority.db._read_ctx() as conn:
+    with raw_holder(authority.persistence)._read_ctx() as conn:
         row = conn.execute("SELECT payload_json FROM session_admissions WHERE principal_id=? "
                            "ORDER BY seq DESC LIMIT 1", ("automation:" + key,)).fetchone()
     return json.loads(row[0])["native_text_v1"]
@@ -66,18 +67,18 @@ async def test_completion_after_rebind_is_admitted_on_the_current_route(native_c
 @pytest.mark.asyncio
 @pytest.mark.parametrize("change", [{"user_id": "43"}, {"thread_id": "7002"}, {"chat_id": "100"}])
 async def test_rebound_route_still_refuses_another_sender_or_route(native_chat, change):
-    from hermes_state_runtime import RuntimeStoreError
+    from persistence.core.errors import AuthorityRefusal
     runner, adapter, authority, source, _sent, _turns = native_chat
     _key, entry, _moved = _rebind(runner, source)
     foreign = dataclasses.replace(runner._restored_source(entry), **change)
-    with pytest.raises(RuntimeStoreError, match="admission_conflict"):
+    with pytest.raises(AuthorityRefusal, match="admission_conflict"):
         await authority.admit_automation(adapter, _wake(runner, entry, foreign), "deleg-foreign")
 
 
 @pytest.mark.asyncio
 async def test_rebound_relay_origin_is_refused_without_borrowing_the_old_proof(native_chat, monkeypatch):
     """A rebound route revalidates its own origin; it never lends the old route's committed proof."""
-    from hermes_state_runtime import RuntimeStoreError
+    from persistence.core.errors import AuthorityRefusal
     runner, adapter, authority, source, _sent, _turns = native_chat
     _key, entry, _moved = _rebind(runner, source)
     restored = runner._restored_source
@@ -88,7 +89,7 @@ async def test_rebound_relay_origin_is_refused_without_borrowing_the_old_proof(n
         return relayed
 
     monkeypatch.setattr(runner, "_restored_source", relay_origin)
-    with pytest.raises(RuntimeStoreError) as refused:
+    with pytest.raises(AuthorityRefusal) as refused:
         await authority.admit_automation(adapter, _wake(runner, entry, restored(entry)), "deleg-relay")
     assert (refused.value.reason, refused.value.field) == ("not_found", "automation_legacy_delegation")
 

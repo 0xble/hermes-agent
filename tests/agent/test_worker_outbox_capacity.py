@@ -11,13 +11,18 @@ from agent.runtime_session_store import RuntimeSessionStore, WorkerPersistenceEr
 
 @pytest.mark.parametrize('operation', ['transcript.append', 'compression.archive'])
 def test_large_operation_reopens_and_replays_exactly_once(tmp_path, operation):
-    from hermes_state import SessionDB
-    from hermes_state_runtime import mutate_worker_execution, register_worker_execution
+    from persistence.sqlite.conversation._store.sessions import create_session
+    from persistence.sqlite.workers._executions import register_worker_execution
+    from persistence.sqlite.workers._receipt import mutate_worker_execution
+    from persistence_assembly import open_persistence, profile_scope
     from tests.fakes.runtime_owner import begin_runtime_epoch
+    from tests.fixtures.storage_holder import raw_holder
+    from tests.fixtures.storage_read import conversation
 
-    db = SessionDB(tmp_path / 'state.db')
-    db.create_session('owned', 'cli')
-    epoch = begin_runtime_epoch(db, instance_id='fixture')
+    handle = open_persistence(profile_scope(home=tmp_path))
+    db = raw_holder(handle)
+    create_session(db, 'owned', 'cli')
+    epoch = begin_runtime_epoch(handle, instance_id='fixture')
     scope = dict(epoch=epoch, execution_id='worker', session_id='owned', generation=0)
     register_worker_execution(db, **scope, kind='compute', adoption_secret='test-secret')
     def owner(method, **params):
@@ -52,14 +57,14 @@ def test_large_operation_reopens_and_replays_exactly_once(tmp_path, operation):
         assert replayed == seen
         assert store.journal['pending'] == []
         assert store.journal['next_sequence'] == before + 1
-        active = db.get_messages_as_conversation('owned')
+        active = conversation(handle, 'owned')
         assert [row['content'] for row in active] == [rows[0]['content']]
         assert db._read_one('SELECT COUNT(*) FROM worker_receipts WHERE sequence=?', (before,))[0] == 1
         store.queue_token_counts('owned', input_tokens=1)
         assert store.flush_token_counts()
     finally:
         store._outbox_owner.close()
-        db.close()
+        handle.close()
 
 
 @pytest.mark.parametrize('limit,size', [(500, 4000), (4 * 1024 * 1024, 4 * 1024 * 1024)])

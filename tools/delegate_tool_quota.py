@@ -95,5 +95,5 @@ def resume_pin(spec: Mapping[str, Any], parent_agent: Any, route: Any = None) ->
 
 
 def _new_session_id() -> str:
-    from hermes_state_ids import new_session_id
+    from session_rules.session_ids import new_session_id
     return new_session_id()

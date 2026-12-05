@@ -18,7 +18,7 @@ def _write_exit_trailer(tid: str, code: int) -> None:
     log.write_text(f"\n{KANBAN_WORKER_EXIT_TRAILER}{code}\n", encoding="utf-8")
 
 
-def test_five_proven_startup_losses_in_one_tick_stay_retryable(board):  # noqa: F811
+def test_five_proven_startup_losses_in_one_tick_stay_retryable(board):
     from hermes_cli.turn_exit import KANBAN_OWNER_SILENT_EXIT_CODE
     runs = {f"t_lost{n}": board.running(f"t_lost{n}", owner=False) for n in range(5)}
     for tid in runs:
@@ -40,7 +40,7 @@ def test_five_proven_startup_losses_in_one_tick_stay_retryable(board):  # noqa: 
         assert "gave_up" not in kinds
 
 
-def test_one_card_lost_to_ambiguous_eof_is_charged(board):  # noqa: F811
+def test_one_card_lost_to_ambiguous_eof_is_charged(board):
     run_id = board.running("t_eof", claim_expires_in=900, heartbeat_age=30, worker_lost="EOFError")
     board.conn.execute("UPDATE tasks SET consecutive_failures = 2 WHERE id = 't_eof'")
     board.conn.commit()
@@ -53,7 +53,7 @@ def test_one_card_lost_to_ambiguous_eof_is_charged(board):  # noqa: F811
     assert not json.loads(run["metadata"]).get("infrastructure")
 
 
-def test_card_side_worker_exception_is_not_mistaken_for_a_channel_loss(board):  # noqa: F811
+def test_card_side_worker_exception_is_not_mistaken_for_a_channel_loss(board):
     """The worker's broad exception frame is deliberately not infrastructure."""
     run_id = board.running("t_card_exception", claim_expires_in=900, heartbeat_age=30,
                            worker_lost="managed_worker_exception")
@@ -90,7 +90,7 @@ def test_worker_error_frame_reserves_managed_worker_failed_for_owner_link_loss()
         assert worker_error_reason(wrapped) == "managed_worker_failed"
 
 
-def test_three_cards_crashing_with_the_same_non_infrastructure_error_still_trip_as_systemic(board):  # noqa: F811
+def test_three_cards_crashing_with_the_same_non_infrastructure_error_still_trip_as_systemic(board):
     """No ``worker_lost``: the card's own worker died the same way 3 times in a tick."""
     for n in range(3):
         board.running(f"t_same{n}", claim_expires_in=900, heartbeat_age=30, owner=False)
@@ -105,7 +105,7 @@ def test_three_cards_crashing_with_the_same_non_infrastructure_error_still_trip_
         assert json.loads(gave_up["payload"])["sticky"] is True
 
 
-def test_a_terminal_provider_crash_still_trips_at_once(board):  # noqa: F811
+def test_a_terminal_provider_crash_still_trips_at_once(board):
     """A worker that lost its channel after exiting on a rejected credential is the card's wall:
     the provider exit outranks the channel-loss reason."""
     run_id = board.running("t_provider", claim_expires_in=900, heartbeat_age=30,
@@ -121,7 +121,7 @@ def test_a_terminal_provider_crash_still_trips_at_once(board):  # noqa: F811
     assert json.loads(gave_up["payload"])["terminal_provider"] is True
 
 
-def test_infrastructure_losses_do_not_count_toward_the_systemic_fingerprint(board):  # noqa: F811
+def test_infrastructure_losses_do_not_count_toward_the_systemic_fingerprint(board):
     """2 cards crash the same way as 1 infrastructure loss: that is 2 same-error crashes, not 3."""
     error = "pid 1 exited with code 1"
     for n in range(3):
@@ -288,7 +288,7 @@ def _gave_up(board, tid: str):
     return json.loads(row["payload"]) if row else None
 
 
-def test_a_burst_of_save_failure_crashes_leaves_every_card_ready_and_uncharged(board):  # noqa: F811
+def test_a_burst_of_save_failure_crashes_leaves_every_card_ready_and_uncharged(board):
     runs = {f"t_save{n}": _crash_with_output(board, f"t_save{n}", _SAVE_FAILURE) for n in range(4)}
     result = board.tick()
     assert result.auto_blocked == []
@@ -307,7 +307,7 @@ def test_each_storage_marker_is_classified_transient(text):
     assert not kbd._is_storage_transient("pid 1 exited with code 1")
 
 
-def test_a_burst_of_other_identical_crashes_still_trips_sticky_with_reason(board):  # noqa: F811
+def test_a_burst_of_other_identical_crashes_still_trips_sticky_with_reason(board):
     for n in range(3):
         _crash_with_output(board, f"t_oth{n}", "boom")
     result = board.tick()
@@ -318,7 +318,7 @@ def test_a_burst_of_other_identical_crashes_still_trips_sticky_with_reason(board
         assert payload["reason"] == "systemic_burst"
 
 
-def test_a_genuine_crash_charges_the_budget_with_retry_budget_reason(board):  # noqa: F811
+def test_a_genuine_crash_charges_the_budget_with_retry_budget_reason(board):
     _crash_with_output(board, "t_real", "boom")
     board.tick()
     assert board.state("t_real")["consecutive_failures"] == 1
@@ -330,14 +330,14 @@ def test_a_genuine_crash_charges_the_budget_with_retry_budget_reason(board):  # 
     assert payload["reason"] == "retry_budget" and not payload.get("sticky")
 
 
-def test_a_terminal_provider_gave_up_carries_its_reason(board):  # noqa: F811
+def test_a_terminal_provider_gave_up_carries_its_reason(board):
     board.running("t_prov", claim_expires_in=900, heartbeat_age=30, owner=False)
     _write_exit_trailer("t_prov", kb.KANBAN_TERMINAL_PROVIDER_EXIT_CODE)
     board.tick()
     assert _gave_up(board, "t_prov")["reason"] == "terminal_provider"
 
 
-def test_save_failures_past_the_retry_cap_block_with_a_clear_reason(board):  # noqa: F811
+def test_save_failures_past_the_retry_cap_block_with_a_clear_reason(board):
     limit = kbd.STORAGE_TRANSIENT_RETRY_LIMIT
     for attempt in range(limit):
         _crash_with_output(board, "t_broken", _SAVE_FAILURE)

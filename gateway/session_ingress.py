@@ -12,7 +12,9 @@ from gateway.session_producer_lifecycle import (
     close_observed_turn, close_producer_turn, close_settled_turn, producer_turn)
 from hermes_cli.observability.shared_metrics_busy import (
     busy_turn_started, note_busy_admitted, note_busy_parked, settle_busy_arrival)
-from hermes_state_runtime import ADMITTED_REQUEST_CONFLICT, RuntimeStoreError
+from gateway.session_persistence import authority_persistence
+from persistence.authority.vocabulary import ADMITTED_REQUEST_CONFLICT
+from persistence.core.errors import AuthorityRefusal
 
 logger = logging.getLogger(__name__)
 
@@ -49,7 +51,7 @@ async def admit_message(authority, event):
     ingress = messaging_admission.set(True if accepted is None else accepted)
     try:
         receipt = await _admit_within_patience(authority, event)
-    except (RuntimeStoreError, AdmissionStorageBusy) as exc:
+    except (AuthorityRefusal, AdmissionStorageBusy) as exc:
         return _refusal_reply(authority, event, exc)
     finally:
         messaging_admission.reset(ingress)
@@ -141,7 +143,7 @@ def _refusal_reply(authority, event, exc):
             return None
         from agent.i18n import t
         return t('gateway.busy.storage_unsaved')
-    if not isinstance(exc, RuntimeStoreError):
+    if not isinstance(exc, AuthorityRefusal):
         raise exc
     if internal_input(event):
         log_internal_refusal(authority.runner, event.source, exc.reason, exc.field)
@@ -188,10 +190,10 @@ async def _await_native_reply(authority, event, receipt, accepted):
         adopters[receipt.admission_id] = event
     # A drain already running can claim, run and settle the row before this caller resumes; one
     # that settled it already sent (or owes) the reply itself and resolves no waiter registered now.
-    from hermes_state_runtime import get_session_admission
-    row = get_session_admission(authority.db, admission_id=receipt.admission_id)
-    status = 'terminal' if row is None else row['status']  # None: deleted with its chat, nothing owed
-    note_busy_admitted(event, receipt.admission_id, status, None if row is None else row.get('outcome'))
+    admissions = authority_persistence(authority).admissions
+    row = admissions.get(admission_id=receipt.admission_id)
+    status = 'terminal' if row is None else row.status  # None: deleted with its chat, nothing owed
+    note_busy_admitted(event, receipt.admission_id, status, None if row is None else row.outcome)
     if status in ('terminal', 'unknown'):
         authority.native_waiters.discard(receipt.admission_id)
         if authority.waiters.get(receipt.admission_id) is waiter:
@@ -205,15 +207,15 @@ async def _await_native_reply(authority, event, receipt, accepted):
         accepted.set_result(None)
     try:
         return await asyncio.shield(waiter)
-    except RuntimeStoreError as exc:
+    except AuthorityRefusal as exc:
         # A refusal can send a notice, but that notice is not the persisted answer.
         if hasattr(event, '_transcript_message_uid'):
             del event._transcript_message_uid
         if internal_input(event):
             log_internal_refusal(authority.runner, event.source, exc.reason, exc.field)
             return None
-        row = get_session_admission(authority.db, admission_id=receipt.admission_id)
-        if row is not None and row['status'] == 'terminal':
+        row = admissions.get(admission_id=receipt.admission_id)
+        if row is not None and row.status == 'terminal':
             # The drain refused this head (``_refuse_head``): cancelled, not saved behind a pause.
             return (f'⚠️ Hermes did not answer this message ({exc.reason}): the conversation it was '
                     'queued for moved, so it was dropped. Send it again to continue.')
@@ -527,7 +529,8 @@ async def _handle_compression_deferred_admission(authority, ref, row, event, cap
             held = await runner._session_has_compression_in_flight(session_key)
             if not held:
                 from gateway.session_results import validate_unexecuted_claim
-                await asyncio.to_thread(validate_unexecuted_claim, authority.db, authority.epoch, row)
+                from gateway.session_persistence import authority_persistence
+                await asyncio.to_thread(validate_unexecuted_claim, authority_persistence(authority), authority.epoch, row)
             # Both the lock read and ownership validation yield: a Stop or drain
             # accepted during either await must win before handler re-entry.
             stopped = authority.pending_stops.get(ref.session_id) == row['generation']

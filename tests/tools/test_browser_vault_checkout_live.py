@@ -4,7 +4,7 @@ from unittest.mock import patch
 
 import pytest
 
-from agent.vault_login_classifier import LoginControl, build_inspection_js, classify_checkout_control
+from agent.vault_login_classifier import LoginControl, build_inspection_js, build_unstamp_js, classify_checkout_control
 from tools import browser_vault_payment as payment
 from tests.tools import vault_checkout_browser_fixture
 
@@ -239,11 +239,17 @@ def test_login_fill_binds_inspection_and_removes_markers(bridge, mutation):
         expected_origin=ready['origin'], nonce='synthetic',
     ))
     assert response['ok']
-    receipt = json.loads(response['result'])
-    assert receipt['filled'] == (1 if mutation == 'none' else 0)
+    receipt = response['result']
+    receipt = json.loads(receipt) if isinstance(receipt, str) else receipt
+    # Each operation stamps under its own name, so another inspection does not move this one's target.
+    written = mutation in ('none', 'restamp')
+    assert receipt['filled'] == (1 if written else 0)
     assert 'synthetic-login' not in json.dumps(receipt)
-    state = call('eval', expression="[document.getElementById('target').value==='synthetic-login',document.querySelectorAll('[data-hermes-vault-slot],[data-vault-secret],[data-vault-secret-filled]').length]")['result']
-    assert state == [mutation == 'none', 0]
+    # The operation's cleanup leaves no marker behind.
+    for nonce in ('synthetic', 'new-inspection'):
+        call('eval', expression=build_unstamp_js(nonce))
+    state = call('eval', expression="[document.getElementById('target').value==='synthetic-login',document.querySelectorAll('[data-hermes-vault-slot],[data-hermes-vault-slot-synthetic],[data-vault-secret],[data-vault-secret-filled]').length]")['result']
+    assert state == [written, 0]
 
 
 def test_native_expiry_controls_use_local_group_labels(bridge):

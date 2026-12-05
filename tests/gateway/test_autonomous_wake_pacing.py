@@ -21,6 +21,7 @@ from collections import OrderedDict
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -28,7 +29,7 @@ import pytest
 from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.platforms.event import GOAL_CONTINUATION_METADATA_KEY, MessageEvent, MessageType
 from gateway.run import GatewayRunner
-from gateway.session import SessionEntry, SessionSource, build_session_key
+from gateway.session import SessionEntry, SessionSource, SessionStore, build_session_key
 from hermes_cli import goals
 
 ROUTE = {
@@ -434,12 +435,18 @@ class AdmittingHandler(AsyncMock):
         return result
 
 
-def _fan_in_runner(*, window=300.0, last_turn_age=10.0):
+def _fan_in_runner(*, window=300.0, last_turn_age=10.0, get_session=None):
     adapter = SimpleNamespace(handle_message=AdmittingHandler(), _active_sessions={})
     runner = object.__new__(GatewayRunner)
     runner._running = True
     runner.adapters = {Platform.TELEGRAM: adapter}
-    runner.session_store = SimpleNamespace(_ensure_loaded=lambda: None, _entries={})
+    sessions = SimpleNamespace(get=AsyncMock(side_effect=get_session, return_value=SimpleNamespace(
+        ended_at=None, end_reason=None, model_config={}, source="telegram",
+    )))
+    store = SimpleNamespace(aio=SimpleNamespace(sessions=sessions))
+    runner.session_store = cast(
+        SessionStore, SimpleNamespace(_ensure_loaded=lambda: None, _entries={}, persistence=store),
+    )
     runner._session_source_cache = {}
     runner._completion_delivery_lock = threading.Lock()
     runner._completion_deliveries_inflight = set()
@@ -450,7 +457,6 @@ def _fan_in_runner(*, window=300.0, last_turn_age=10.0):
     # Production __init__ creates the batch maps. The watcher creates them lazily only after
     # sending the receipt, so a test reading them right after the receipt would race on a slow runner.
     runner._ensure_completion_batch_state()
-    runner._session_db = SimpleNamespace(get_session=AsyncMock(return_value={"ended_at": None}))
     if last_turn_age is not None:
         runner._session_state(ROUTE["session_key"]).conversation.last_turn_started_at = time.time() - last_turn_age
     return runner, adapter
@@ -753,12 +759,12 @@ async def test_busy_turn_receipt_is_sent_while_the_wake_is_held(hermes_home, mon
 @pytest.mark.asyncio
 async def test_held_completions_never_mix_across_a_new_session_boundary(hermes_home):
     """After /new, a held result from the closed session must not ride the replacement's turn."""
-    runner, adapter = _fan_in_runner(window=0.4, last_turn_age=0.0)
-
     async def _get_session(session_id):
-        return {"ended_at": 1.0, "end_reason": "new_session"} if session_id == "old" else {"ended_at": None}
+        closed = session_id == "old"
+        return SimpleNamespace(ended_at=1.0 if closed else None, end_reason="new_session" if closed else None,
+                               model_config={}, source="telegram")
 
-    runner._session_db = SimpleNamespace(get_session=_get_session)
+    runner, adapter = _fan_in_runner(window=0.4, last_turn_age=0.0, get_session=_get_session)
     old = {**_completion("proc_old", started_at=1.0), "parent_session_id": "old", "output": "OLD-SECRET\n"}
     new = {**_completion("proc_new", started_at=2.0), "parent_session_id": "new"}
     results = await asyncio.gather(
@@ -807,7 +813,7 @@ async def test_goal_awaited_result_is_prompt_after_compression_rotation(hermes_h
     mgr._park("waiting for the build", waiting_on_session="proc_build")
     assert goals.migrate_goal_to_session("pre-compression", "post-compression", reason="compression")
     db = goals._get_session_db()
-    with patch.object(type(db), "get_compression_tip", lambda self, sid: "post-compression"):
+    with patch.object(type(db.lineage), "tip", lambda self, sid: "post-compression"):
         evt = {**_completion("proc_build"), "parent_session_id": "pre-compression"}
         assert await asyncio.wait_for(
             runner._enqueue_process_completion_notification("done", evt), timeout=2.0) is True

@@ -21,9 +21,9 @@ def test_capacity_refusal_cools_down_and_retries_without_losing_history(tmp_path
         proactive_prune_min_reclaim_tokens=0)
     compressor._session_db, compressor._session_id = store, 's'
     monkeypatch.setattr(compressor, '_micro_start_watermark', lambda held: (None, None))
-    monkeypatch.setattr('agent.context_compressor._archive_watermark_for', lambda *a: None)
-    monkeypatch.setattr('agent.conversation_compression_archive.coverage_for_commit', lambda *a: (None, None))
-    monkeypatch.setattr(compressor, '_rewrite_pruned_rows_in_place', lambda *a: None)
+    monkeypatch.setattr('agent.context_compressor._archive_watermark_for', lambda *a, **k: None)
+    monkeypatch.setattr('agent.conversation_compression_archive.coverage_for_commit', lambda *a, **k: (None, None))
+    monkeypatch.setattr(compressor, '_rewrite_pruned_rows_in_place', lambda *a, **k: None)
     summary = Mock(return_value='short summary')
     compressor._micro_summarize_one = summary
     telemetry = Mock()
@@ -111,9 +111,9 @@ def test_only_explicit_optional_archive_capability_is_selected(monkeypatch, kind
             store.archive_and_compact_best_effort = optional
     compressor = _prune_compressor(proactive_prune_tokens=1, proactive_prune_min_reclaim_tokens=0)
     compressor._session_db, compressor._session_id = store, 's'
-    monkeypatch.setattr('agent.context_compressor._archive_watermark_for', lambda *a: None)
-    monkeypatch.setattr('agent.conversation_compression_archive.coverage_for_commit', lambda *a: (None, None))
-    monkeypatch.setattr(compressor, '_rewrite_pruned_rows_in_place', lambda *a: None)
+    monkeypatch.setattr('agent.context_compressor._archive_watermark_for', lambda *a, **k: None)
+    monkeypatch.setattr('agent.conversation_compression_archive.coverage_for_commit', lambda *a, **k: (None, None))
+    monkeypatch.setattr(compressor, '_rewrite_pruned_rows_in_place', lambda *a, **k: None)
     messages = _build(8, {0, 1, 2, 3})
     if mode == 'micro':
         compressor._sync_micro_compact_to_db(messages)

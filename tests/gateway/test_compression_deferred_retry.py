@@ -8,8 +8,17 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from hermes_state import SessionDB
-from tests.gateway.test_session_hygiene import _make_cooldown_runner
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_seed import seed_session
+from tests.gateway.test_session_hygiene import _make_cooldown_runner as _hygiene_runner
+
+
+def _make_cooldown_runner(monkeypatch, tmp_path, agent_cls, db, sid):
+    """The hygiene scaffold over the real storage interface handle *db*, which the compression gate reads."""
+    runner, adapter, event = _hygiene_runner(monkeypatch, tmp_path, agent_cls, db, sid)
+    runner._session_db = db
+    monkeypatch.setattr(type(runner), "persistence", db)
+    return runner, adapter, event
 
 
 @pytest.mark.asyncio
@@ -19,8 +28,8 @@ async def test_hygiene_turnhold_retries_inputs_after_commit(monkeypatch, tmp_pat
     release = threading.Event()
     committed = threading.Event()
     done = asyncio.Event()
-    db = SessionDB(db_path=tmp_path / "state.db")
-    db.create_session(sid, "telegram")
+    db = open_persistence(profile_scope(home=tmp_path))
+    seed_session(db, sid, "telegram")
     summary = [{"role": "assistant", "content": "committed summary"}]
     executions = []
 
@@ -35,7 +44,7 @@ async def test_hygiene_turnhold_retries_inputs_after_commit(monkeypatch, tmp_pat
             self.close = MagicMock()
 
         def _compress_context(self, messages, *_args, commit_fence=None, **kwargs):
-            assert db.try_acquire_compression_lock(sid, "hygiene-worker")
+            assert db.coordination.try_acquire_compression_lock(session_id=sid, holder="hygiene-worker")
             commit_fence.mark_commit_watermark_fenced()
             started.set()
             try:
@@ -49,7 +58,7 @@ async def test_hygiene_turnhold_retries_inputs_after_commit(monkeypatch, tmp_pat
                 finally:
                     commit_fence.finish_commit()
             finally:
-                db.release_compression_lock(sid, "hygiene-worker")
+                db.coordination.release_compression_lock(session_id=sid, holder="hygiene-worker")
 
     runner, adapter, first = _make_cooldown_runner(monkeypatch, tmp_path, Compressor, db, sid)
     key = runner.session_store.get_or_create_session.return_value.session_key
@@ -132,16 +141,16 @@ async def test_hygiene_turnhold_retries_inputs_after_commit(monkeypatch, tmp_pat
 
 @pytest.mark.asyncio
 async def test_compression_gate_preserves_event_identity_and_controls(monkeypatch, tmp_path):
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = open_persistence(profile_scope(home=tmp_path))
     sid = "already-compressing"
-    db.create_session(sid, "telegram")
+    seed_session(db, sid, "telegram")
     runner, adapter, event = _make_cooldown_runner(monkeypatch, tmp_path, MagicMock, db, sid)
     key = runner.session_store.get_or_create_session.return_value.session_key
     monkeypatch.setattr(runner, "_lookup_session_id_under_store_lock", lambda *_: sid)
     # A direct dispatch needs one fallback drain, but a live adapter task drains
     # its own slot. Keep this dispatch owned so the test can inspect exact inputs.
     adapter._active_sessions[key] = asyncio.Event()
-    db.try_acquire_compression_lock(sid, "compression-worker")
+    db.coordination.try_acquire_compression_lock(session_id=sid, holder="compression-worker")
     monkeypatch.setattr("hermes_cli.session_controls.internal_wake_is_current", lambda *_a, **_k: True)
     wake = replace(event, text="goal wake", message_id="wake", internal=True,
                    metadata={"goal_continuation": True, "goal_continuation_instance": "goal-a"})
@@ -158,5 +167,5 @@ async def test_compression_gate_preserves_event_identity_and_controls(monkeypatc
         runner._hm_dispatch_idle_commands = AsyncMock(return_value=(True, "status reply"))
         assert await runner._handle_message(event) == "status reply"
     finally:
-        db.release_compression_lock(sid, "compression-worker")
+        db.coordination.release_compression_lock(session_id=sid, holder="compression-worker")
         db.close()

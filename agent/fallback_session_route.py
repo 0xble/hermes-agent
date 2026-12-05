@@ -40,7 +40,10 @@ def mark_fallback_route(agent: Any, fallback_model: str) -> None:
         if getattr(agent, "_persist_disabled", False):
             return
         session_id = getattr(agent, "session_id", None)
-        patcher = getattr(getattr(agent, "_session_db", None), "patch_session_model_config", None)
+        from agent.agent_init_session import agent_interface
+        store = agent_interface(agent)
+        patcher = (store.sessions.patch_model_config if store is not None
+                   else getattr(getattr(agent, "_session_db", None), "patch_session_model_config", None))
         if not session_id or not callable(patcher) or not fallback_model:
             return
         rt = getattr(agent, "_primary_runtime", None)

@@ -5,7 +5,10 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from hermes_state import SessionDB
+from persistence.conversation.sessions import NewSession
+from persistence_assembly import open_persistence, profile_scope
+from plugins.platforms.telegram.telegram_topic_owners import TopicOwnerRegistry
+from tests.fixtures.storage_holder import raw_holder
 from tests.gateway.conftest import _ensure_telegram_mock
 
 _ensure_telegram_mock()
@@ -15,16 +18,46 @@ from gateway.platforms.base import SendResult
 from plugins.platforms.telegram.adapter import TelegramAdapter
 
 
+class _Db(TopicOwnerRegistry):
+    """The adapter's owner registry over a profile store, plus the seeding verbs these cases arrange state with."""
+
+    @property
+    def persistence(self):
+        return self._persistence
+
+    def create_session(self, session_id, source):
+        self._persistence.sessions.create(NewSession(session_id=session_id, source=source))
+
+    def set_session_title(self, session_id, title):
+        self._persistence.sessions.set_title(session_id, title)
+
+    def end_session(self, session_id, reason):
+        self._persistence.sessions.end(session_id, reason)
+
+    def bind_telegram_topic(self, **kwargs):
+        return self._persistence.routing.bind_topic(**kwargs)
+
+    def delete_telegram_topic_binding(self, **kwargs):
+        return self._persistence.routing.delete_topic_binding(**kwargs)
+
+    def close(self):
+        self._persistence.close()
+
+
+def _open(home):
+    return _Db(open_persistence(profile_scope(home=home)))
+
+
 @pytest.fixture
 def db(tmp_path):
-    value = SessionDB(tmp_path / "state.db")
+    value = _open(tmp_path)
     yield value
     value.close()
 
 
 def _adapter(db, *, create_result=444):
     adapter = TelegramAdapter(PlatformConfig(enabled=True, token="***", extra={}))
-    adapter._session_store = SimpleNamespace(_db=db)
+    adapter._session_store = SimpleNamespace(persistence=db.persistence)
     adapter._bot = AsyncMock()
     adapter._bot.create_forum_topic.return_value = SimpleNamespace(message_thread_id=create_result)
     adapter._persist_dm_topic_thread_id = MagicMock()
@@ -63,7 +96,7 @@ async def test_ambiguous_live_same_titles_fail_closed_without_creation(db, monke
         {"thread_id": "10", "session_id": "one", "title": "Same subject"},
         {"thread_id": "11", "session_id": "two", "title": "Same subject"},
     ]
-    monkeypatch.setattr(db, "list_live_telegram_topic_title_candidates", lambda **_: candidates)
+    monkeypatch.setattr(TopicOwnerRegistry, "list_live_telegram_topic_title_candidates", lambda self, **_: candidates)
     adapter = _adapter(db)
 
     with pytest.raises(RuntimeError, match="ambiguous"):
@@ -159,12 +192,11 @@ async def test_named_shared_owner_resolves_canonical_thread(db):
 
 
 def test_owner_state_survives_restart_and_retired_owner_is_not_active(db, tmp_path):
-    db_path = tmp_path / "state.db"
     db.reserve_telegram_topic_owner(chat_id="123", owner_key="job:x", topic_name="X")
     db.set_telegram_topic_owner_active(
         chat_id="123", owner_key="job:x", thread_id="99", topic_name="X")
     db.close()
-    reopened = SessionDB(db_path)
+    reopened = _open(tmp_path)
     try:
         owner = reopened.get_telegram_topic_owner(chat_id="123", owner_key="job:x")
         assert owner["status"] == "active"
@@ -217,7 +249,7 @@ def test_stuck_numeric_topic_owner_shares_existing_active_owner(db, monkeypatch,
             chat_id="123", owner_key="cron:second", status=stuck_status,
             canonical_owner_key="cron:first")
     if stuck_status == "retired":
-        monkeypatch.setattr(db, "get_telegram_topic_owner_for_thread", lambda **_: None)
+        monkeypatch.setattr(TopicOwnerRegistry, "get_telegram_topic_owner_for_thread", lambda self, **_: None)
 
     _adapter(db).ensure_existing_telegram_topic_owner("123", "324637", "cron:second")
 
@@ -242,7 +274,8 @@ def test_racing_first_numeric_topic_claim_shares_after_activation_conflict(db, m
             return None
         return original(**kwargs)
 
-    monkeypatch.setattr(db, "get_telegram_topic_owner_for_thread", hide_owner_for_first_race_check)
+    monkeypatch.setattr(TopicOwnerRegistry, "get_telegram_topic_owner_for_thread",
+                        lambda self, **kwargs: hide_owner_for_first_race_check(**kwargs))
     _adapter(db).ensure_existing_telegram_topic_owner("123", "324637", "cron:second")
 
     second = db.get_telegram_topic_owner(chat_id="123", owner_key="cron:second")
@@ -310,7 +343,7 @@ async def test_cron_numeric_target_still_requires_live_matching_profile(db, stat
         if state == "ended":
             db.end_session("target-session", "test")
         else:
-            db._write_sql(
+            raw_holder(db.persistence)._write_sql(
                 "UPDATE sessions SET " + ("profile_name = ?" if state == "other-profile" else state + " = ?")
                 + " WHERE id = ?", ("other" if state == "other-profile" else 1, "target-session"))
     adapter.send = AsyncMock()
@@ -382,7 +415,6 @@ async def test_retirement_merge_redirects_old_and_shared_owner_delivery_after_re
     from gateway.session import SessionSource
     from gateway.telegram_retire import save
     from gateway.telegram_retire_prepare import redirect_owner
-    from hermes_state import AsyncSessionDB
 
     _live_session(db, "old", "Old Service", 10, managed_mode="automation")
     _live_session(db, "next", "Service Operations", 20, managed_mode="automation")
@@ -392,7 +424,7 @@ async def test_retirement_merge_redirects_old_and_shared_owner_delivery_after_re
     db.set_telegram_topic_owner_shared(chat_id="123", owner_key="job:shared", canonical_owner_key="job:old",
                                        topic_name="Shared Service")
     source = SessionSource(platform=Platform.TELEGRAM, chat_id="123", thread_id="10", chat_type="dm")
-    runner = SimpleNamespace(_session_db=AsyncSessionDB(db))
+    runner = SimpleNamespace(persistence=db.persistence)
     state = {"generation": "merge", "phase": "deleting", "session_id": "old",
              "merge_destination": {"thread_id": "20", "session_id": "next", "title": "Service Operations"}}
     await save(runner, source, state)

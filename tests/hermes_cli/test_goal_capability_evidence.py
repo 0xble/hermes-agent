@@ -10,6 +10,7 @@ import pytest
 
 from hermes_cli import goals
 from tools.skills_tool import _skill_view_with_bump, reset_skill_view_dedup
+from tests.fixtures.storage_seed import append_message, ensure_session
 
 
 @pytest.fixture
@@ -29,7 +30,7 @@ def skill_goal(tmp_path, monkeypatch):
     sid = "capability-evidence"
     db = goals._get_session_db()
     assert db is not None
-    db.ensure_session(sid, source="telegram")
+    ensure_session(db, sid, source="telegram")
     manager = goals.GoalManager(session_id=sid)
     manager.set("Install the capability", contract=goals.GoalContract(
         verification="The installed skill loads through skill_view.",
@@ -40,11 +41,11 @@ def skill_goal(tmp_path, monkeypatch):
 
 
 def _record(db, sid, name, args, output, call_id):
-    db.append_message(sid, "assistant", "", tool_calls=[{
+    append_message(db, sid, "assistant", "", tool_calls=[{
         "id": call_id, "type": "function",
         "function": {"name": name, "arguments": json.dumps(args)},
     }])
-    return db.append_message(sid, "tool", output, tool_name=name, tool_call_id=call_id)
+    return append_message(db, sid, "tool", output, tool_name=name, tool_call_id=call_id)
 
 
 @pytest.mark.parametrize("variant", ["main", "reference", "dedup", "missing", "missing-reference", "ambiguous"])
@@ -74,7 +75,8 @@ def test_skill_load_outcome_reaches_judge(skill_goal, monkeypatch, variant):
         # citable outside the recent ledger and after compaction.
         stub = _skill_view_with_bump(args, task_id=sid)
         assert json.loads(stub)["content_returned"] is False
-        db.archive_and_compact(sid, [{"role": "user", "content": "Compacted context"}])
+        from persistence.conversation.messages import NewMessage
+        db.messages.compact(sid, [NewMessage(role="user", content="Compacted context")])
         _record(db, sid, "skill_view", args, stub, "repeat")
         for index in range(goals._EVIDENCE_MAX_ENTRIES + 1):
             _record(db, sid, "read_file", {"path": f"other-{index}"}, "other result", f"noise-{index}")

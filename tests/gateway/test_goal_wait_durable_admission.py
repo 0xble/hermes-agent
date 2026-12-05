@@ -14,9 +14,35 @@ from gateway.platforms.event import MessageEvent
 from gateway.run import GatewayRunner
 from gateway.session_results import execution_result
 from hermes_cli import goals
-from hermes_state_runtime import RuntimeStoreError, list_session_admissions
+from gateway.session_authority import admission_row
+from gateway.session_persistence import authority_persistence
+from persistence.conversation.lineage import CompressionChild
+from persistence.conversation.messages import NewMessage
+from persistence.core.errors import AuthorityRefusal, PermanentStoreError
 from tests.fakes.runtime_owner import initialize_session_authority
+from tests.fixtures.storage_holder import raw_holder
 from tests.waiting import async_wait_until
+from tests.fixtures.storage_seed import append_message, ensure_session
+
+
+def list_session_admissions(authority, *, session_id, pending_only=True):
+    """The admission rows of *session_id* through the authority's store, oldest first."""
+    return [admission_row(record) for record in authority_persistence(authority).admissions.list(
+        session_id=session_id, pending_only=pending_only)]
+
+
+def publish_compression_child(authority, parent, child):
+    """End *parent* by compression and publish *child* with a one-message summary handoff."""
+    authority_persistence(authority).lineage.publish_compression_child(
+        parent, CompressionChild(session_id=child, source='discord'),
+        [NewMessage(role='user', content='summary')], require_compression_lease=False)
+
+
+def admit_session_input(authority, *, epoch, principal_id, session_id, request_id, payload, goal_wait=None, gate=None):
+    """One admission through the authority's store, its goal wait acknowledged in the same write."""
+    return authority_persistence(authority).admissions.admit(
+        epoch=epoch, principal_id=principal_id, session_id=session_id, request_id=request_id, payload=payload,
+        goal_wait=goal_wait, gate=gate)
 
 
 @pytest_asyncio.fixture
@@ -50,18 +76,19 @@ async def parked(tmp_path, monkeypatch):
     adapter_calls = AsyncMock(wraps=adapter.handle_message)
     monkeypatch.setattr(adapter, 'handle_message', adapter_calls)
 
-    seed = list_session_admissions(authority.db, session_id=sid, pending_only=False)
+    seed = list_session_admissions(authority, session_id=sid, pending_only=False)
     assert len(seed) == 1 and seed[0]['status'] == 'terminal'
     seed_id = seed[0]['admission_id']
 
     def rows():
         # Inspect the whole disposable ledger: a reset/fork misroute must not hide
         # simply because it committed under the wrong target_session_id.
-        from hermes_state_runtime import _row
-        with authority.db._read_ctx() as conn:
-            return [_row(row) for row in conn.execute(
-                'SELECT * FROM session_admissions WHERE admission_id != ? ORDER BY seq',
+        store = authority_persistence(authority)
+        with raw_holder(store)._read_ctx() as conn:
+            ids = [row[0] for row in conn.execute(
+                'SELECT admission_id FROM session_admissions WHERE admission_id != ? ORDER BY seq',
                 (seed_id,)).fetchall()]
+        return [admission_row(store.admissions.get(admission_id=admission_id)) for admission_id in ids]
 
     try:
         yield runner, adapter, authority, source, sid, key, manager, rows, adapter_calls
@@ -74,7 +101,6 @@ async def parked(tmp_path, monkeypatch):
         await asyncio.wait_for(asyncio.gather(*adapter_tasks, *live_tasks, return_exceptions=True), 5)
         while pending := mutation_tasks(authority):
             await asyncio.wait_for(asyncio.gather(*pending, return_exceptions=True), 5)
-        authority.db.close()
         runner.session_store.close_all_db_handles()
 
 
@@ -99,7 +125,7 @@ async def test_refusal_keeps_exact_wait_then_retry_admits_once(parked, monkeypat
     async def refuse(*args, **kwargs):
         if reason == 'prepare_failure':
             raise ValueError('disposable prepare failure')
-        raise RuntimeStoreError(reason if reason in ('queue_full', 'runtime_draining') else 'not_found')
+        raise AuthorityRefusal(reason if reason in ('queue_full', 'runtime_draining') else 'not_found')
 
     with monkeypatch.context() as refusal:
         if reason == 'missing_authority':
@@ -140,18 +166,18 @@ async def test_refusal_keeps_exact_wait_then_retry_admits_once(parked, monkeypat
 @pytest.mark.asyncio
 async def test_private_goal_receipt_is_idempotent_and_metadata_is_not_a_capability(parked):
     from gateway.session_route_wake import admit_route_wake_receipt
-    from gateway.run_goal_wait import goal_wait_guard, goal_wait_identity
+    from gateway.run_goal_wait import goal_wait_ack, goal_wait_identity
     from gateway.session_envelope import restore_native
 
     runner, adapter, authority, source, sid, key, manager, rows, adapter_calls = parked
     event = captured_event(runner, source, sid, manager)
     identity = goal_wait_identity(authority, sid, manager.state)
-    guard = goal_wait_guard(authority, event)
+    ack = goal_wait_ack(authority, event)
 
     async def admit(item=event, text=None):
         return await admit_route_wake_receipt(runner, adapter, source, text or item.text,
             producer='goal-wait', metadata=item.metadata, event=item,
-            identity=identity, _authorize_write=guard)
+            identity=identity, goal_wait_factory=lambda: ack)
 
     first, replay = await asyncio.gather(admit(), admit())
     assert first is not None and replay is not None
@@ -159,9 +185,7 @@ async def test_private_goal_receipt_is_idempotent_and_metadata_is_not_a_capabili
     # A separately observed retry has a new wall-clock producer stamp, and may
     # start from a compression successor; neither changes the durable identity.
     child = sid + '-compressed'
-    authority.db.publish_compression_child(parent_session_id=sid, child_session_id=child,
-        source='discord', messages=[{'role': 'user', 'content': 'summary'}],
-        require_compression_lease=False)
+    publish_compression_child(authority, sid, child)
     runner.session_store.advance_compression_session(key, sid, child)
     newer = captured_event(runner, source, child, manager)
     newer.metadata['goal_continuation_created_at'] += 100
@@ -174,11 +198,11 @@ async def test_private_goal_receipt_is_idempotent_and_metadata_is_not_a_capabili
     assert restored.reply_expected is False
     assert restored.inherit_channel_pin is True
     assert restored.metadata['goal_continuation'] is True
-    with pytest.raises(RuntimeStoreError, match='admission_conflict'):
+    with pytest.raises(AuthorityRefusal, match='admission_conflict'):
         await admit(text=event.text + ' changed payload')
     forged = MessageEvent(text=event.text, source=source, internal=False,
                           metadata=copy.deepcopy(event.metadata))
-    with pytest.raises(RuntimeStoreError):
+    with pytest.raises(AuthorityRefusal):
         await authority.admit_automation(adapter, forged, identity + '-forged')
     assert len(rows()) == 1
     adapter_calls.assert_not_called()
@@ -192,7 +216,7 @@ async def test_only_private_goal_kind_can_cross_noninternal_automation_boundary(
         event = MessageEvent(text='other synthetic kind', source=source, internal=False,
                              metadata={kind: True, 'gateway_session_key': key, 'gateway_session_id': sid})
         mark_synthetic(event)
-        with pytest.raises(RuntimeStoreError) as refused:
+        with pytest.raises(AuthorityRefusal) as refused:
             await authority.admit_automation(adapter, event, 'not-a-goal:' + kind)
         assert (refused.value.reason, refused.value.field) == ('invalid_params', 'automation_event')
     assert rows() == []
@@ -202,7 +226,7 @@ async def test_only_private_goal_kind_can_cross_noninternal_automation_boundary(
 @pytest.mark.parametrize('change', ['new_wait', 'definition', 'edit', 'pause', 'reset', 'insert_failure'])
 async def test_goal_ack_and_admission_are_one_fenced_transaction(parked, monkeypatch, change):
     from gateway.session_route_wake import admit_route_wake_receipt
-    from gateway.run_goal_wait import goal_wait_guard, goal_wait_identity
+    from gateway.run_goal_wait import goal_wait_ack, goal_wait_identity
 
     runner, adapter, authority, source, sid, key, manager, rows, _ = parked
     event = captured_event(runner, source, sid, manager)
@@ -212,7 +236,7 @@ async def test_goal_ack_and_admission_are_one_fenced_transaction(parked, monkeyp
         manager._save()
 
     def refuse_insert():
-        authority.db._execute_write(lambda conn: conn.execute('''CREATE TRIGGER refuse_goal_admission
+        raw_holder(authority_persistence(authority))._execute_write(lambda conn: conn.execute('''CREATE TRIGGER refuse_goal_admission
             BEFORE INSERT ON session_admissions BEGIN SELECT RAISE(ABORT, 'injected insert failure'); END'''))
 
     {'new_wait': lambda: manager.wait_for_seconds(60, 'newer wait'),
@@ -225,8 +249,8 @@ async def test_goal_ack_and_admission_are_one_fenced_transaction(parked, monkeyp
     try:
         receipt = await admit_route_wake_receipt(runner, adapter, source, event.text, producer='goal-wait',
             metadata=event.metadata, event=event, identity=identity,
-            _authorize_write=goal_wait_guard(authority, event))
-    except (RuntimeStoreError, sqlite3.IntegrityError):
+            goal_wait_factory=lambda: goal_wait_ack(authority, event))
+    except (AuthorityRefusal, PermanentStoreError, sqlite3.IntegrityError):  # the store wraps the trigger's abort
         receipt = None
     assert receipt is None
     assert rows() == []
@@ -237,14 +261,15 @@ async def test_goal_ack_and_admission_are_one_fenced_transaction(parked, monkeyp
 async def test_cancelled_observer_does_not_split_commit_from_goal_ack(parked, monkeypatch):
     runner, _adapter, authority, _source, sid, _key, _manager, rows, _ = parked
     entered, release = threading.Event(), threading.Event()
-    original = authority.db._execute_write
+    holder = raw_holder(authority_persistence(authority))
+    original = holder._execute_write
 
     def blocked(write, *args, **kwargs):
         entered.set()
         assert release.wait(20), 'test did not release the writer'
         return original(write, *args, **kwargs)
 
-    monkeypatch.setattr(authority.db, '_execute_write', blocked)
+    monkeypatch.setattr(holder, '_execute_write', blocked)
     task = asyncio.create_task(runner._goal_wakeup_fire_one(sid))
     try:
         await async_wait_until(entered.is_set, timeout=20, what='shielded commit')
@@ -334,13 +359,12 @@ async def test_admitted_goal_lost_head_settles_interrupted_not_human_loss(parked
     from gateway.session_contract import SessionRef
     from gateway.session_settlement_recovery import recover_failed_settlement
     from gateway.session_unattended_unknown import settle_unattended_unknown
-    from hermes_state_runtime import claim_session_input
     from gateway.session_unattended_unknown import interrupted_notice
     runner, _adapter, authority, _source, sid, _key, _manager, rows, _ = parked
     await runner._goal_wakeup_fire_one(sid)
-    claimed = claim_session_input(authority.db, epoch=authority.epoch, session_id=sid)
+    claimed = admission_row(authority_persistence(authority).admissions.claim(epoch=authority.epoch, session_id=sid))
     assert isinstance(claimed, dict)
-    authority.db.append_message(sid, 'user', claimed['payload']['text'])
+    append_message(authority_persistence(authority), sid, 'user', claimed['payload']['text'])
     await recover_failed_settlement(authority, claimed)
     ref = SessionRef(authority.profile_id, sid)
     assert rows()[0]['status'] == 'unknown'
@@ -348,21 +372,20 @@ async def test_admitted_goal_lost_head_settles_interrupted_not_human_loss(parked
     assert (rows()[0]['status'], rows()[0]['outcome']) == ('terminal', 'interrupted')
     assert goals.load_goal(sid).waiting_since == 0
     assert await settle_unattended_unknown(authority, ref) is False
-    notices = [m['content'] for m in authority.db.get_messages(sid)
-               if m.get('display_kind') == 'failed_turn']
+    notices = [row.content for row in authority_persistence(authority).messages.read_transcript(sid)
+               if row.display_kind == 'failed_turn']
     assert notices == [interrupted_notice(claimed)]
     assert notices[0].startswith('The goal continuation for "'), notices
 
 
 @pytest.mark.asyncio
 async def test_single_profile_goal_ack_does_not_invert_routing_save_locks(parked, monkeypatch):
-    from gateway.run_goal_wait import goal_wait_guard
-    from hermes_state_runtime import admit_session_input
+    from gateway.run_goal_wait import goal_wait_ack
 
     runner, _, authority, source, sid, key, manager, rows, _ = parked
     store = runner.session_store
-    assert store._routing_db is authority.db
-    guard = goal_wait_guard(authority, captured_event(runner, source, sid, manager))
+    assert store._routing_persistence.serves_same_store(authority_persistence(authority))
+    ack = goal_wait_ack(authority, captured_event(runner, source, sid, manager))
     saving, writing = threading.Event(), threading.Event()
     errors = []
     lookup = store.lookup_by_session_key
@@ -388,17 +411,18 @@ async def test_single_profile_goal_ack_does_not_invert_routing_save_locks(parked
         except Exception as exc:
             errors.append(exc)
 
-    def authorize(conn):
+    def authorize():
+        # Answered inside the admission's write, before its goal acknowledgement.
         writing.set()
-        guard(conn)
+        return None
 
     def admit():
         try:
             assert saving.wait(5)
-            admit_session_input(authority.db, epoch=authority.epoch,
+            admit_session_input(authority, epoch=authority.epoch,
                 principal_id='automation:' + key, session_id=sid,
                 request_id='lock-order-wake', payload={'text': 'lock-order wake'},
-                _authorize_write=authorize)
+                goal_wait=ack, gate=authorize)
         except Exception as exc:
             errors.append(exc)
 
@@ -418,11 +442,10 @@ async def test_single_profile_goal_ack_does_not_invert_routing_save_locks(parked
 @pytest.mark.parametrize('change', ['reset', 'suspend', 'remove'])
 async def test_goal_ack_rejects_changed_durable_route(parked, change):
     import json
-    from gateway.run_goal_wait import goal_wait_guard
-    from hermes_state_runtime import admit_session_input
+    from gateway.run_goal_wait import goal_wait_ack
 
     runner, _, authority, source, sid, key, manager, rows, _ = parked
-    guard = goal_wait_guard(authority, captured_event(runner, source, sid, manager))
+    ack = goal_wait_ack(authority, captured_event(runner, source, sid, manager))
     before = goals.load_goal(sid).to_json()
     scope = runner.session_store._routing_scope()
 
@@ -438,11 +461,11 @@ async def test_goal_ack_rejects_changed_durable_route(parked, change):
             conn.execute('UPDATE gateway_routing SET entry_json=? WHERE scope=? AND session_key=?',
                          (json.dumps(route), scope, key))
 
-    authority.db._execute_write(rotate)
-    with pytest.raises(RuntimeStoreError, match='admission_conflict'):
-        admit_session_input(authority.db, epoch=authority.epoch,
+    raw_holder(authority_persistence(authority))._execute_write(rotate)
+    with pytest.raises(AuthorityRefusal, match='admission_conflict'):
+        admit_session_input(authority, epoch=authority.epoch,
             principal_id='automation:' + key, session_id=sid, request_id='stale-route-wake',
-            payload={'text': 'stale route wake'}, _authorize_write=guard)
+            payload={'text': 'stale route wake'}, goal_wait=ack)
     assert rows() == []
     assert goals.load_goal(sid).to_json() == before
 
@@ -482,13 +505,27 @@ async def test_receipt_lookup_failure_still_backs_off_and_logs_refusal(parked, m
     before = goals.load_goal(sid).to_json()
 
     async def refuse(*args, **kwargs):
-        raise RuntimeStoreError('queue_full')
+        raise AuthorityRefusal('queue_full')
 
     def unavailable(*args, **kwargs):
         raise OSError('receipt lookup unavailable')
 
+    store = authority_persistence(authority)
+
+    class _Admissions:
+        find = staticmethod(unavailable)
+
+        def __getattr__(self, name):
+            return getattr(store.admissions, name)
+
+    class _ReceiptLookupDown:
+        admissions = _Admissions()
+
+        def __getattr__(self, name):
+            return getattr(store, name)
+
     monkeypatch.setattr(authority, 'admit_automation', refuse)
-    monkeypatch.setattr('hermes_state_runtime.find_session_admission', unavailable)
+    monkeypatch.setattr('gateway.run_goal_wait.authority_persistence', lambda _authority: _ReceiptLookupDown())
     with caplog.at_level('INFO', logger='gateway.run_goal_wait'):
         await runner._goal_wakeup_fire_one(sid)
     assert sid in getattr(runner, '_goal_wait_retries', {}), 'lookup failure skipped admission backoff'
@@ -528,17 +565,15 @@ async def test_not_found_reresolve_is_compression_only(parked, monkeypatch, rota
         attempts.append(1)
         if len(attempts) == 1:
             if rotation == 'compression':
-                authority.db.publish_compression_child(parent_session_id=sid, child_session_id=child,
-                    source='discord', messages=[{'role': 'user', 'content': 'summary'}],
-                    require_compression_lease=False)
+                publish_compression_child(authority, sid, child)
                 goals.migrate_goal_to_session(sid, child)
                 runner.session_store.advance_compression_session(key, sid, child)
             else:
                 entry = runner.session_store.reset_session(key)
                 if rotation == 'fork':
-                    authority.db.create_session(child, source='discord', parent_session_id=sid)
+                    ensure_session(authority_persistence(authority), child, source='discord', parent_session_id=sid)
                     entry.session_id = child
-            raise RuntimeStoreError('not_found')
+            raise AuthorityRefusal('not_found')
         return await original(*args, **kwargs)
 
     monkeypatch.setattr(authority, 'admit_automation', rotate_once)
@@ -558,11 +593,10 @@ async def test_not_found_reresolve_is_compression_only(parked, monkeypatch, rota
 @pytest.mark.parametrize('session_change', ['none', 'ended', 'archived', 'new_head'])
 async def test_secondary_profile_wait_admits_without_taking_launch_db_lock(tmp_path, monkeypatch, session_change):
     from gateway.run import _profile_runtime_scope
-    from gateway.run_goal_wait import goal_wait_guard
+    from gateway.run_goal_wait import goal_wait_ack
     from gateway.run_runtime import initialize_gateway_runtime
     from gateway.runtime_ownership import process_ownership
     from gateway.session import SessionSource
-    from hermes_state_runtime import admit_session_input
     from tests.gateway.test_session_authorities_multiplex import _reserve_homes, _runner
 
     root, homes = _reserve_homes(tmp_path, monkeypatch, names=('alpha',))
@@ -576,56 +610,55 @@ async def test_secondary_profile_wait_admits_without_taking_launch_db_lock(tmp_p
                                    chat_type='dm', profile='alpha')
             entry = runner.session_store.get_or_create_session(source)
             key, sid = entry.session_key, entry.session_id
-            authority.db.create_session(sid, source='discord', session_key=key)
+            store = authority_persistence(authority)
+            ensure_session(store, sid, source='discord', session_key=key)
             runner.session_store._save_entry(key)
-            routing_db = runner.session_store._routing_db
-            assert routing_db is not authority.db
+            routing_db = runner.session_store._routing_persistence
+            assert not routing_db.serves_same_store(store)
             scope = runner.session_store._routing_scope()
-            with routing_db._read_ctx() as conn:
+            with raw_holder(routing_db)._read_ctx() as conn:
                 assert conn.execute('SELECT 1 FROM gateway_routing WHERE scope=? AND session_key=?',
                                     (scope, key)).fetchone()
             await runner._warm_goals_session_db('multiplex wait fixture')
             manager = goals.GoalManager(sid)
             manager.set('finish the secondary profile goal')
             manager.wait_for_seconds(1, 'disposable evidence')
-            guard = await asyncio.to_thread(goal_wait_guard, authority,
-                                           captured_event(runner, source, sid, manager))
+            ack = await asyncio.to_thread(goal_wait_ack, authority,
+                                         captured_event(runner, source, sid, manager))
             before = goals.load_goal(sid).to_json()
             if session_change == 'ended':
-                authority.db._execute_write(lambda conn: conn.execute(
+                raw_holder(store)._execute_write(lambda conn: conn.execute(
                     'UPDATE sessions SET ended_at=1 WHERE id=?', (sid,)))
             elif session_change == 'archived':
-                authority.db._execute_write(lambda conn: conn.execute(
+                raw_holder(store)._execute_write(lambda conn: conn.execute(
                     'UPDATE sessions SET archived=1 WHERE id=?', (sid,)))
             elif session_change == 'new_head':
-                authority.db._execute_write(lambda conn: conn.execute(
+                raw_holder(store)._execute_write(lambda conn: conn.execute(
                     "UPDATE sessions SET ended_at=1,end_reason='compression' WHERE id=?", (sid,)))
-                authority.db.create_session('new-head', source='discord', parent_session_id=sid)
+                ensure_session(store, 'new-head', source='discord', parent_session_id=sid)
             # A routing writer may itself wait on this authority. Never borrow its
             # lock from the authority writer, even though both handles are SQLite.
             with monkeypatch.context() as locked:
                 def forbidden_read(*args, **kwargs):
                     raise AssertionError('authority writer acquired the launch routing DB')
-                locked.setattr(routing_db, '_read_ctx', forbidden_read)
+                locked.setattr(raw_holder(routing_db), '_read_ctx', forbidden_read)
                 async def admit():
-                    return await asyncio.to_thread(admit_session_input, authority.db, epoch=authority.epoch,
+                    return await asyncio.to_thread(admit_session_input, authority, epoch=authority.epoch,
                         principal_id='automation:' + key, session_id=sid, request_id='multiplex-goal-wait',
-                        payload={'text': 'secondary goal wake'}, _authorize_write=guard)
+                        payload={'text': 'secondary goal wake'}, goal_wait=ack)
                 if session_change == 'none':
                     await admit()
                 else:
-                    with pytest.raises(RuntimeStoreError, match='admission_conflict'):
+                    with pytest.raises(AuthorityRefusal, match='admission_conflict'):
                         await admit()
             if session_change == 'none':
-                assert len(list_session_admissions(authority.db, session_id=sid)) == 1
+                assert len(list_session_admissions(authority, session_id=sid)) == 1
                 assert goals.load_goal(sid).waiting_since == 0
                 assert goals.load_goal(sid).last_automatic_continuation_at > 0
             else:
-                assert list_session_admissions(authority.db, session_id=sid) == []
+                assert list_session_admissions(authority, session_id=sid) == []
                 assert goals.load_goal(sid).to_json() == before
     finally:
-        for authority in list(getattr(runner, 'session_authorities', []) or []):
-            authority.db.close()
         runner.session_store.close_all_db_handles()
         for _, home in homes:
             process_ownership.release(home)
@@ -688,7 +721,7 @@ async def test_private_switch_racing_the_suspend_check_retries_instead_of_parkin
 async def test_unfenceable_wait_is_terminal_once_without_retry_tracebacks(parked, monkeypatch, caplog, route):
     runner, _adapter, authority, _source, sid, key, _manager, rows, adapter_calls = parked
     store = runner.session_store
-    authority.db._execute_write(lambda conn: conn.execute(
+    raw_holder(authority_persistence(authority))._execute_write(lambda conn: conn.execute(
         'DELETE FROM gateway_routing WHERE scope=? AND session_key=?', (store._routing_scope(), key)))
     before = goals.load_goal(sid).to_json()
     from itertools import count
@@ -738,7 +771,7 @@ async def test_secondary_profile_watcher_uses_native_goal_only_admission(tmp_pat
             sid = runner.session_store.peek_session_id(key)
             assert sid is not None
             authority = runner.session_authorities.for_home(homes[1][1])
-            seed = list_session_admissions(authority.db, session_id=sid, pending_only=False)
+            seed = list_session_admissions(authority, session_id=sid, pending_only=False)
             assert len(seed) == 1 and seed[0]['status'] == 'terminal'
             await runner._warm_goals_session_db('secondary goal wait')
             manager = goals.GoalManager(sid)
@@ -750,7 +783,7 @@ async def test_secondary_profile_watcher_uses_native_goal_only_admission(tmp_pat
             adapter_calls = AsyncMock(wraps=adapter.handle_message)
             monkeypatch.setattr(adapter, 'handle_message', adapter_calls)
             await runner._goal_wakeup_fire_one(sid)
-            rows = list_session_admissions(authority.db, session_id=sid)
+            rows = list_session_admissions(authority, session_id=sid)
             assert len(rows) == 1
             descriptor = rows[0]['payload']['native_text_v1']['synthetic']
             assert descriptor['metadata']['goal_continuation'] is True and descriptor['internal'] is False
@@ -762,8 +795,6 @@ async def test_secondary_profile_watcher_uses_native_goal_only_admission(tmp_pat
             assert bound_key == key and is_synthetic(event)
             adapter_calls.assert_not_called()
     finally:
-        for authority in list(getattr(runner, 'session_authorities', []) or []):
-            authority.db.close()
         runner.session_store.close_all_db_handles()
         for _, home in homes:
             process_ownership.release(home)

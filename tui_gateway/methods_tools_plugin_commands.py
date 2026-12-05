@@ -5,6 +5,19 @@ Bodies are rebound onto server.py's globals (method_ctx.bind_module) and referen
 
 from __future__ import annotations
 
+if False:
+    from .server import (
+        _clarify_block,
+        _clear_session_context,
+        _is_registry_command,
+        _profile_home,
+        _session_home_scope,
+        _session_profile_runtime_scope,
+        _session_source,
+        _set_session_context,
+        _tools_mod,
+    )
+
 from .method_ctx import bind_module
 
 

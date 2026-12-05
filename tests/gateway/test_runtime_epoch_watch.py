@@ -5,6 +5,7 @@ Without this the only symptom is every turn failing with ``stale_epoch`` until s
 
 import logging
 import sqlite3
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -13,7 +14,7 @@ from gateway import status
 from gateway.readiness import _probe_runtime_epoch
 from gateway.runtime_ownership import process_ownership
 from gateway.session_epoch_watch import check_runtime_epochs
-from hermes_state import SessionDB
+from persistence_assembly import open_persistence, profile_scope
 from tests.fakes.runtime_owner import begin_runtime_epoch
 
 
@@ -21,10 +22,10 @@ from tests.fakes.runtime_owner import begin_runtime_epoch
 def owned(tmp_path, monkeypatch):
     home = tmp_path / "home"
     home.mkdir()
-    db = SessionDB(db_path=home / "state.db")
+    db = open_persistence(profile_scope(home=home))
     owner = process_ownership
     owner.reserve([home])
-    authority = SimpleNamespace(db=db, epoch=begin_runtime_epoch(db, instance_id="gateway"), retired=False)
+    authority = SimpleNamespace(persistence=db, epoch=begin_runtime_epoch(db, instance_id="gateway"), retired=False)
     published = []
     monkeypatch.setattr(status, "publish_runtime_status", lambda **fields: published.append(fields))
     yield SimpleNamespace(home=home, db=db, owner=owner, runner=SimpleNamespace(session_authority=authority),
@@ -35,7 +36,7 @@ def owned(tmp_path, monkeypatch):
 
 def _take_epoch(db, holder="owner"):
     """A writer outside ``begin_runtime_epoch``'s ownership check (raw SQL)."""
-    conn = sqlite3.connect(db.db_path)
+    conn = sqlite3.connect(Path(db.scope.profile_dir) / "state.db")
     with conn:
         conn.execute("UPDATE runtime_epoch SET epoch=epoch+1, instance_id=? WHERE singleton=1", (holder,))
     conn.close()

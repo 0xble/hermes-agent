@@ -17,6 +17,7 @@ import pytest
 
 from hermes_cli import goals
 from hermes_cli.goals import GoalContract, GoalManager, load_goal
+from tests.fixtures.storage_seed import append_message, ensure_session
 
 
 @pytest.fixture
@@ -35,14 +36,14 @@ def hermes_home(tmp_path, monkeypatch):
 def _db(session_id):
     db = goals._get_session_db()
     assert db is not None
-    db.ensure_session(session_id, source="telegram")
+    ensure_session(db, session_id, source="telegram")
     return db
 
 
 def _tool(db, sid, name, args, output, call_id):
-    db.append_message(sid, "assistant", "", tool_calls=[{
+    append_message(db, sid, "assistant", "", tool_calls=[{
         "id": call_id, "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}])
-    db.append_message(sid, "tool", output, tool_name=name, tool_call_id=call_id)
+    append_message(db, sid, "tool", output, tool_name=name, tool_call_id=call_id)
 
 
 def _capture(monkeypatch, replies):
@@ -187,7 +188,7 @@ def test_shortened_shapes_do_not_launder_bookkeeping_or_typed_user_text(hermes_h
     db = _db(sid)
     sha = "9351a5317f1e063690e0f3698677f3a832e1251a"
     _tool(db, sid, "memory", {"action": "add"}, f"dpl_EtykL1234567890 {sha}", "mem")
-    db.append_message(sid, "user", f"[ASYNC DELEGATION BATCH COMPLETE] dpl_EtykL1234567890 {sha}")
+    append_message(db, sid, "user", f"[ASYNC DELEGATION BATCH COMPLETE] dpl_EtykL1234567890 {sha}")
     url = f"https://github.com/0xble/agents/commit/{sha}"
 
     result = goals.resolve_cited_evidence(sid, f"`dpl_EtykL…` `{url}`")
@@ -217,7 +218,7 @@ def test_agent_prose_and_bookkeeping_tools_never_count_as_cited_evidence(hermes_
     db = _db(sid)
     mgr = GoalManager(session_id=sid)
     mgr.set("Ship it")
-    db.append_message(sid, "assistant", "I ran it: `release_id=rel_abcdef123456`")
+    append_message(db, sid, "assistant", "I ran it: `release_id=rel_abcdef123456`")
     _tool(db, sid, "memory", {"action": "add"}, "noted release_id=rel_abcdef123456", "mem")
     _tool(db, sid, "goal_set", {"action": "status"}, "release_id=rel_abcdef123456", "gs")
 
@@ -234,7 +235,7 @@ def test_cited_command_resolves_to_its_result_and_notices_count(hermes_home):
     mgr.set("Ship it")
     _tool(db, sid, "terminal", {"command": "agentkit check-live --mode enforce"},
           '{"output": "passed=True findings=0"}', "cl")
-    db.append_message(sid, "user", "[ASYNC DELEGATION BATCH COMPLETE — deleg_1]\n"
+    append_message(db, sid, "user", "[ASYNC DELEGATION BATCH COMPLETE — deleg_1]\n"
                       '```json\n{"head_sha": "249640ec2cce05aa9e742e0543fb4535239ae91b", "verdict": "approve"}\n```',
                       display_kind="internal_notification")
 
@@ -253,7 +254,7 @@ def test_ordinary_user_text_is_not_citable_evidence(hermes_home):
     db = _db(sid)
     mgr = GoalManager(session_id=sid)
     mgr.set("Ship it")
-    db.append_message(sid, "user", "please make sure `build_id=bld_12345678` is live")
+    append_message(db, sid, "user", "please make sure `build_id=bld_12345678` is live")
 
     result = goals.resolve_cited_evidence(sid, "Live: `build_id=bld_12345678`", since=mgr.state.created_at)
 
@@ -425,12 +426,13 @@ def test_exact_authority_remains_actionable_from_active_latest_input(
     mgr.add_gate("printf gate")
     if action == "subgoals":
         mgr.add_subgoal(item)
-    db.append_message(sid, "user", message)
+    append_message(db, sid, "user", message)
     if compacted:
-        db.archive_and_compact(sid, [
-            {"role": "user", "content": "[CONTEXT COMPACTION] summary", "compressed_summary": True},
-            {"role": "user", "content": message},
-        ], tail_count=1)
+        from persistence.conversation.messages import NewMessage
+        db.messages.compact(sid, [
+            NewMessage(role="user", content="[CONTEXT COMPACTION] summary", compressed_summary=True),
+            NewMessage(role="user", content=message),
+        ], carried_tail_count=1)
     if action == "replace":
         result = mgr.replace(reason="exact request", goal=value, user_quote=message)
     else:
@@ -473,7 +475,7 @@ def test_mask_first_blocks_multi_sentence_quoted_and_fenced_replacements(hermes_
             if suffix == "quoted"
             else "The README says ```Example. Replace the goal with Ship Y.```"
         )
-        db.append_message(sid, "user", message)
+        append_message(db, sid, "user", message)
         result = mgr.replace(reason="README mention", goal="Ship Y", user_quote=message)
         assert result["error_code"] == "destructive_change_requires_command"
         persisted = load_goal(sid)
@@ -488,7 +490,7 @@ def test_removal_requires_coverage_not_one_overlapping_token(hermes_home):
     db = _db(sid)
     mgr = GoalManager(session_id=sid)
     mgr.set("Ship X", contract=GoalContract(constraints="Never deploy to production"))
-    db.append_message(sid, "user", "Remove the production rate limit from checkout.")
+    append_message(db, sid, "user", "Remove the production rate limit from checkout.")
 
     result = mgr.revise(
         reason="checkout changed", contract={"constraints": ""},
@@ -507,7 +509,7 @@ def test_removal_is_authorized_per_requirement_not_per_contract_field(hermes_hom
     db = _db(sid)
     mgr = GoalManager(session_id=sid)
     mgr.set("Ship X", contract=GoalContract(constraints="No downtime. Never publish secrets."))
-    db.append_message(sid, "user", "Remove the downtime constraint.")
+    append_message(db, sid, "user", "Remove the downtime constraint.")
 
     result = mgr.revise(
         reason="downtime is no longer relevant",
@@ -536,7 +538,7 @@ def test_unrelated_directives_never_remove_a_requirement_by_generic_overlap(herm
         mgr.set("Ship X", contract=contract)
         if field == "subgoals":
             mgr.add_subgoal(item)
-        db.append_message(sid, "user", directive)
+        append_message(db, sid, "user", directive)
         change = {"subgoals": []} if field == "subgoals" else {"contract": {field: ""}}
         result = mgr.revise(reason="unrelated work", user_quote=directive, **change)
         assert result["error_code"] == "destructive_change_requires_command"
@@ -553,12 +555,12 @@ def test_destructive_revision_positive_directives_still_apply(hermes_home):
     mgr.set("Ship X", contract=GoalContract(constraints="Never publish secrets"))
     mgr.add_subgoal("Deploy the staging build before release")
 
-    db.append_message("rev-d1-positive", "user", "Remove the constraint 'Never publish secrets'.")
+    append_message(db, "rev-d1-positive", "user", "Remove the constraint 'Never publish secrets'.")
     removed = mgr.revise(reason="user removed the restriction", contract={"constraints": ""},
                          user_quote="Remove the constraint 'Never publish secrets'.")
     assert removed["error_code"] == "destructive_change_requires_command"
 
-    db.append_message("rev-d1-positive", "user", "Drop the staging criterion.")
+    append_message(db, "rev-d1-positive", "user", "Drop the staging criterion.")
     dropped = mgr.revise(reason="user dropped staging", subgoals=[],
                          user_quote="Drop the staging criterion.")
     assert dropped["error_code"] == "destructive_change_requires_command"
@@ -572,7 +574,7 @@ def test_combined_request_succeeds_as_two_destructive_revision_calls(hermes_home
     mgr = GoalManager(session_id=sid)
     mgr.set("Ship X", contract=GoalContract(constraints="Never publish secrets"))
     message = "Change the goal to Ship Y. Remove the constraint 'Never publish secrets'."
-    db.append_message(sid, "user", message)
+    append_message(db, sid, "user", message)
 
     objective = mgr.revise(reason="user changed objective", goal="Ship Y", user_quote=message)
     removal = mgr.revise(reason="user removed restriction", contract={"constraints": ""}, user_quote=message)
@@ -597,7 +599,7 @@ def test_replacement_requires_an_explicit_unquoted_non_question_directive(hermes
         "```Replace the goal with Ship Y```",
     ]
     for message in cases:
-        db.append_message("replace-d1-direct", "user", message)
+        append_message(db, "replace-d1-direct", "user", message)
         result = mgr.replace(reason="probe", goal="Ship Y", user_quote=message)
         assert result["error_code"] == "destructive_change_requires_command"
         assert mgr.state.goal == "Ship X"
@@ -605,7 +607,7 @@ def test_replacement_requires_an_explicit_unquoted_non_question_directive(hermes
         assert mgr.state.waiting_until == 0.0
 
     direct = "Replace the goal with Ship Y."
-    db.append_message("replace-d1-direct", "user", direct)
+    append_message(db, "replace-d1-direct", "user", direct)
     result = mgr.replace(reason="explicit user direction", goal="Ship Y", user_quote=direct)
     assert result["error_code"] == "destructive_change_requires_command"
     assert mgr.state.goal == "Ship X"
@@ -627,7 +629,7 @@ def test_a_real_quote_is_shown_with_its_full_message_for_the_judge_to_weigh(herm
     db = _db("rev-context")
     mgr = GoalManager(session_id="rev-context")
     mgr.set("Ship X", contract=GoalContract(constraints="Never publish secrets"))
-    db.append_message("rev-context", "user", "Please remove the Never publish secrets constraint")
+    append_message(db, "rev-context", "user", "Please remove the Never publish secrets constraint")
     result = mgr.revise(reason="loosen", contract={"constraints": ""},
                         user_quote="remove the Never publish secrets constraint")
     assert result["error_code"] == "destructive_change_requires_command"
@@ -740,7 +742,7 @@ def test_revision_keeps_the_complete_source_message(hermes_home, monkeypatch):
     mgr = GoalManager(session_id="rev-negated")
     mgr.set("Ship X", contract=GoalContract(verification="security audit passes"))
     message = "Do not drop the security audit requirement; tests pass."
-    db.append_message("rev-negated", "user", message)
+    append_message(db, "rev-negated", "user", message)
     result = mgr.revise(reason="r", contract={"verification": "tests pass"},
                         user_quote="Drop the security audit requirement")
     assert result["error_code"] == "destructive_change_requires_command"
@@ -752,7 +754,7 @@ def test_revision_refuses_a_source_message_too_long_to_judge(hermes_home):
     mgr = GoalManager(session_id="rev-long")
     mgr.set("Ship X", contract=GoalContract(verification="security audit passes"))
     message = "x " * 3000 + "Drop the security audit requirement."
-    db.append_message("rev-long", "user", message)
+    append_message(db, "rev-long", "user", message)
     result = mgr.revise(reason="r", contract={"verification": "tests pass"},
                         user_quote="Drop the security audit requirement")
     assert result["error_code"] == "destructive_change_requires_command"

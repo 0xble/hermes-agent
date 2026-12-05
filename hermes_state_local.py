@@ -8,11 +8,9 @@ from collections import OrderedDict
 
 from hermes_state_runtime import RuntimeStoreError, _epoch, _json
 
+from persistence.sqlite._state.local_receipt import CONFIG_PREFIX, decode_receipt as decode_receipt
+
 POLICY_PREFIX = 'gateway.local_policy.v1:'
-# A receipt's frozen ``policy.config_json`` is the whole profile config (~50 KB), and most sessions
-# freeze a config identical to the last one's. It is stored once under its SHA-256 and the receipt
-# carries ``policy.config_ref``; decode_receipt restores ``config_json``, so readers never see a ref.
-CONFIG_PREFIX = 'gateway.local_policy_config.v1:'
 
 
 def encode_receipt(conn, receipt):
@@ -28,19 +26,6 @@ def encode_receipt(conn, receipt):
     return _json({**receipt, 'policy': stored})
 
 
-def decode_receipt(conn, raw):
-    """*raw* stored receipt with its frozen ``config_json`` restored. Inline receipts (written before
-    the shared form) pass through. A ref whose config row is gone refuses as ``storage_unavailable``."""
-    receipt = json.loads(raw)
-    policy = receipt.get('policy') if isinstance(receipt, dict) else None
-    if not isinstance(policy, dict) or 'config_ref' not in policy:
-        return receipt
-    row = conn.execute('SELECT value FROM state_meta WHERE key=?', (CONFIG_PREFIX + str(policy['config_ref']),)).fetchone()
-    if row is None:
-        raise RuntimeStoreError('storage_unavailable')
-    restored = {key: value for key, value in policy.items() if key != 'config_ref'}
-    restored['config_json'] = row[0]
-    return {**receipt, 'policy': restored}
 API_BINDING_PREFIX = 'gateway.api.binding.v1.'
 API_DECLARED_PREFIX = 'gateway.api.conversation.v1.'
 

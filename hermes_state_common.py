@@ -14,23 +14,21 @@ from typing import Any
 from hermes_cli.timefmt import EPOCH_MAX, EPOCH_MIN
 from hermes_state_keys import CRON_PRINCIPAL_ID, POLICY_PREFIX
 from hermes_state_session_signature import SESSION_SIGNATURE_TABLE_SQL, SESSION_SIGNATURE_TRIGGER_SQL
-from hermes_state_pidns import persistent_record_pidns_checkable, pid_namespace_id
-from agent.skill_commands import AUTO_LOAD_SCAFFOLD_SQL_LIKE, SKILL_EXCERPT_JOINT, SKILL_SCAFFOLD_SQL_LIKE, describe_skill_invocation
+from process_identity import persistent_record_pidns_checkable, pid_namespace_id
+from agent.skill_commands import AUTO_LOAD_SCAFFOLD_SQL_LIKE, SKILL_EXCERPT_JOINT, SKILL_SCAFFOLD_SQL_LIKE
+from session_rules.turns import describe_skill_invocation
 from agent.context_compressor import (LEGACY_SUMMARY_PREFIX, SUMMARY_PREFIX, _MERGED_PRIOR_CONTEXT_HEADER,
     _MERGED_SUMMARY_DELIMITER, _SUMMARY_END_MARKER)
 
 
 # The held-media query and its partial index must share this exact predicate: SQLite's partial-index
 # matcher is textual and a harmless-looking rewrite would make the writer scan all admissions.
+from persistence.sqlite._state.common import (
+    ROUTING_ENTRY_SESSION_INDEX_DDL as ROUTING_ENTRY_SESSION_INDEX_DDL,
+    ROUTING_ENTRY_SESSION_SQL as ROUTING_ENTRY_SESSION_SQL,
+)
+
 HELD_MEDIA_WHERE = "status!='terminal' OR json_type(payload_json, '$.api_turn_v1.media') IS NOT NULL"
-# The session a routing entry targets. Shared verbatim by idx_gateway_routing_entry_session and
-# retire_routes: deletion fences look routes up by target, and without the index each prune
-# batch parsed every routing entry (144k rows, 205 MB on a cron-heavy store).
-ROUTING_ENTRY_SESSION_SQL = "CASE WHEN json_valid(entry_json) THEN json_extract(entry_json, '$.session_id') END"
-# Built by the first prune pass inside the deletion window, never on the writable-open path: on a
-# cold large store the build reads every routing entry (seconds warm, ~100 s cold under load).
-ROUTING_ENTRY_SESSION_INDEX_DDL = ("CREATE INDEX IF NOT EXISTS idx_gateway_routing_entry_session"
-                                   f" ON gateway_routing(({ROUTING_ENTRY_SESSION_SQL}))")
 
 
 # Persisted title provenance: automatic display labels are not user-selected identities.
@@ -1437,7 +1435,7 @@ def _write_lock_holder_record(handle) -> None:
 
     Written under the flock so contenders that time out can tell an orphaned-fd holder (recorded process
     dead, flock inherited by a forked child — issue #100108) from a live wedged holder.  ``pidns``: see
-    ``hermes_state_pidns``.
+    ``process_identity``.
     """
     record = {"pid": os.getpid(), "pidns": pid_namespace_id(),
               "start_ticks": _proc_start_ticks(os.getpid()), "acquired_at": time.time()}
@@ -1452,7 +1450,7 @@ def _clear_lock_holder_record(handle) -> None:
 def _lock_holder_provably_dead(record) -> bool:
     """True ONLY when the recorded holder is provably dead or PID-recycled.  Anything indeterminate
     (no/malformed record, PID owned by another user, /proc unavailable, foreign PID namespace)
-    is False: FAIL CLOSED and defer.  Unstamped records keep probing: see ``hermes_state_pidns``."""
+    is False: FAIL CLOSED and defer.  Unstamped records keep probing: see ``process_identity``."""
     try:
         pid = int(record["pid"])
     except (KeyError, TypeError, ValueError):

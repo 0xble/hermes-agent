@@ -24,6 +24,11 @@ def kanban_home(tmp_path, monkeypatch):
     # test silently drops files because ``tmp_path`` isn't inside the
     # default ``MEDIA_DELIVERY_SAFE_ROOTS`` cache dirs.
     monkeypatch.setenv("HERMES_MEDIA_ALLOW_DIRS", str(tmp_path))
+    # The validator reads its Hermes root and safe cache roots when gateway.platforms.base is first
+    # imported, which a module collected earlier may do under the launch home: pin them to this home.
+    from gateway.platforms import base as platform_base
+    monkeypatch.setattr(platform_base, "_HERMES_ROOT", home)
+    monkeypatch.setattr(platform_base, "MEDIA_DELIVERY_SAFE_ROOTS", (home / "cache",))
     kb.init_db()
     return home
 

@@ -152,13 +152,18 @@ def _drop_legacy_control_handoffs(state):
     return state
 
 
+def topic_store(runner):
+    """The runner's storage interface handle for the active profile scope, or None (storage unavailable)."""
+    return getattr(runner, "persistence", None)
+
+
 async def load(runner, source):
     if source.platform != Platform.TELEGRAM or not source.thread_id:
         return None
-    db = getattr(runner, "_session_db", None)
-    if db is None:
+    store = await asyncio.to_thread(topic_store, runner)
+    if store is None:
         return None
-    raw = await db.get_meta(state_key(source))
+    raw = await store.aio.state_meta.get(state_key(source))
     return _drop_legacy_control_handoffs(json.loads(raw)) if isinstance(raw, str) and raw else None
 
 
@@ -169,33 +174,28 @@ class RetirementSuperseded(Exception):
 async def _update_state(runner, source, update, *, effect=None):
     """Check the routed writer epoch and transition the topic in one SQLite transaction."""
     from gateway.session_authorities import active_authority
-    from hermes_state_runtime import RuntimeStoreError, _epoch
-
-    db, key = runner._session_db, state_key(source)
+    store = await asyncio.to_thread(topic_store, runner)
+    key = state_key(source)
     authority = active_authority(runner)
     epoch = authority.epoch if authority is not None else None
     if authority is None and getattr(runner, "session_authorities", None) is not None:
         raise RetirementSuperseded
 
     def write(conn):
-        if epoch is not None:
-            try:
-                _epoch(conn, epoch)
-            except RuntimeStoreError as exc:
-                raise RetirementSuperseded from exc
-        elif conn.execute("SELECT 1 FROM runtime_epoch WHERE singleton = 1").fetchone():
+        owner = conn.execute("SELECT epoch FROM runtime_epoch WHERE singleton = 1").fetchone()
+        if (owner is None and authority is not None) or (
+            owner is not None and (type(epoch) is not int or owner[0] != epoch)
+        ):
             raise RetirementSuperseded
-        row = conn.execute("SELECT value FROM state_meta WHERE key = ?", (key,)).fetchone()
-        state = update(json.loads(row[0]) if row else None)
+        raw = conn.get(key)
+        state = update(json.loads(raw) if raw else None)
         if state is not None:
             if effect is not None:
                 effect(conn, state)
-            # SQLite holds the writer lock from the epoch/generation check to this upsert.
-            conn.execute("INSERT INTO state_meta (key, value) VALUES (?, ?) "
-                         "ON CONFLICT(key) DO UPDATE SET value = excluded.value", (key, json.dumps(state)))
+            conn.set(key, json.dumps(state))
         return state
 
-    return await db._execute_write(write)
+    return await store.aio.state_meta.transaction(write)
 
 
 async def save(runner, source, state, *, force=False, expected_generation="", retry_of=""):
@@ -228,7 +228,7 @@ async def request(runner, source, *, target=None, now=False, cancel=False, owner
                   retry_of="", auto_retries=0):
     if source.platform != Platform.TELEGRAM or not source.thread_id or str(source.thread_id) in {"0", "1"}:
         raise TopicRequestError("Retirement requires a non-General Telegram topic.")
-    if runner._session_db is None:
+    if await asyncio.to_thread(topic_store, runner) is None:
         raise TopicRequestError("Session storage is unavailable. The topic was not changed.")
     existing = await load(runner, source)
     from gateway.telegram_retire_prepare import save_decision, validate_decision
@@ -403,16 +403,16 @@ def _clear_source_controls(conn, state):
     terminal = {"cleared", "done", "completed", "stopped", "cancelled"}
     for kind, manager in (("goal", GoalManager), ("loop", LoopManager)):
         key = f"{kind}:{sid}"
-        raw = conn.execute("SELECT value FROM state_meta WHERE key = ?", (key,)).fetchone()
-        if not raw or json.loads(raw[0]).get("status") in terminal:
+        raw = conn.get(key)
+        if not raw or json.loads(raw).get("status") in terminal:
             continue
         control = manager(sid, cursor=conn)
         if isinstance(control, GoalManager):
             control.clear(reason="Telegram topic retired", authority="telegram_topic_retire")
         else:
             control.clear()
-        after = conn.execute("SELECT value FROM state_meta WHERE key = ?", (key,)).fetchone()
-        if after and json.loads(after[0]).get("status") not in terminal:
+        after = conn.get(key)
+        if after and json.loads(after).get("status") not in terminal:
             raise RuntimeError(f"Source {kind} did not clear during retirement finalization")
 
 
@@ -430,11 +430,12 @@ async def _unbind(runner, source, state):
     await _update_state(runner, source, current_for_cleanup, effect=_clear_source_controls)
     from gateway.telegram_retire_prepare import redirect_owner
     await redirect_owner(runner, source, state)
-    await runner._session_db.delete_telegram_topic_binding(
+    store = topic_store(runner)
+    await store.aio.routing.delete_topic_binding(
         chat_id=str(source.chat_id), thread_id=str(source.thread_id), profile_name=profile)
     if not await asyncio.to_thread(runner.session_store.unbind_session, state["session_key"], state["session_id"]):
         raise RuntimeError("Topic routing changed before unbinding, session was preserved")
-    if not await runner._session_db.unbind_gateway_session_peer(state["session_key"], state["session_id"]):
+    if not await store.aio.routing.unbind_session_peer(state["session_key"], state["session_id"]):
         raise RuntimeError("Persisted topic routing changed before unbinding, session was preserved")
     state["phase"] = "done"
     await save(runner, source, state)
@@ -806,7 +807,8 @@ async def _auto_retry(runner, source, generation):
 
 
 async def resume_all(runner):
-    if getattr(runner, "_session_db", None) is None:
+    store = await asyncio.to_thread(topic_store, runner)
+    if store is None:
         return
     # Four independent readbacks overlap without flooding Telegram or housekeeping.
     semaphore = asyncio.Semaphore(_RESUME_CONCURRENCY)
@@ -823,4 +825,4 @@ async def resume_all(runner):
         except Exception:
             logger.warning("Unable to resume one topic retirement", exc_info=True)
 
-    await asyncio.gather(*(resume_one(raw) for _, raw in await runner._session_db.list_meta_prefix(PREFIX)))
+    await asyncio.gather(*(resume_one(entry.value) for entry in await store.aio.state_meta.list_prefix(PREFIX)))

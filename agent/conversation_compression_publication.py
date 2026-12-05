@@ -105,11 +105,14 @@ def _prepare_in_place(agent, messages, compressed, tail_tagged_ids, verbatim_tai
     # tool rows): counted once, the oldest carried original stays compacted=1 beside its live
     # copy and is recalled twice. Only rows still active: a live list keeps the ids after an
     # earlier compaction archived them.
+    from agent.agent_init_session import agent_store
     from agent.conversation_compression_archive import ABSORBED_ROW_IDS, _positive_id
+    store = agent_store(agent)
+    role_of = store.messages.message_role if store is not None else agent._session_db.get_message_role
     tail_count += len({
         r for m in _tail_held if isinstance(m, dict)
         for r in map(_positive_id, m.get(ABSORBED_ROW_IDS) or ())
-        if r is not None and agent._session_db.get_message_role(agent.session_id, r) is not None})
+        if r is not None and role_of(agent.session_id, r) is not None})
     persisted = compressed
     if verbatim_tail:
         # The kept exchanges are durable rows under the watermark, so the archive below covers
@@ -121,7 +124,7 @@ def _prepare_in_place(agent, messages, compressed, tail_tagged_ids, verbatim_tai
     covered_ids, unresolved_held = coverage_for_commit(
         agent._session_db, agent.session_id,
         original_messages,
-        verbatim_tail)
+        verbatim_tail, persistence=store)
     return persisted, tail_count, covered_ids, unresolved_held
 
 
@@ -206,7 +209,9 @@ def _commit_compaction(
     commit_started_at = time.monotonic()
     split_status = "not_applicable"
     old_session_id: Optional[str] = None  # bound only once rotation begins
-    if agent._session_db:
+    from agent.agent_init_session import agent_interface
+    # A store-only agent (``persistence=`` without a ``session_db`` client, as the gateway builds them) commits too.
+    if agent._session_db or agent_interface(agent) is not None:
         split_status = "pending"
         try:
             # Pop _compaction_tail tags before the size estimate / rotation: they must not
@@ -234,8 +239,11 @@ def _commit_compaction(
                 # compacted=1. Count against the FINAL list — salvage may have dropped rows.
                 persisted, tail_count, covered_ids, unresolved_held = _prepare_in_place(
                     agent, messages, compressed, _tail_tagged_ids, verbatim_tail, original_messages)
-                retry_publication(agent._session_db.archive_and_compact,
-                    agent.session_id, persisted, publication_seed=attempt.seed,
+                from agent.agent_init_session import agent_store
+                from agent.conversation_compression_archive import commit_compaction
+                store = agent_store(agent)
+                commit_compaction(agent._session_db, store, agent.session_id, persisted,
+                    retry=functools.partial(retry_publication, publication_seed=attempt.seed),
                     model_config_patch={PROACTIVE_PRUNE_REARM_MODEL_CONFIG_KEY: None},
                     watermark=_held_watermark(agent, lease.watermark, messages, verbatim_tail),
                     lock_holder=lease.holder, tail_count=tail_count, carried_messages=carried_messages,
@@ -254,7 +262,8 @@ def _commit_compaction(
                 # re-baseline transcript handling.
                 compacted_in_place = True
                 # In-place still updates the current row's prompt; rotation published it atomically above.
-                agent._session_db.update_system_prompt(agent.session_id, new_system_prompt)
+                (store.sessions if store is not None else agent._session_db).update_system_prompt(
+                    agent.session_id, new_system_prompt)
                 agent._last_flushed_db_idx = 0
             else:
                 # Bind old_session_id first: it is the rollback key in the handler below.

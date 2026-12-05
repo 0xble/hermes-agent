@@ -4,15 +4,15 @@ import secrets
 
 import pytest
 from gateway.run import GatewayRunner  # entrypoint bootstrap runs at collection, before the home guard
-from hermes_state import SessionDB
+from persistence_assembly import open_persistence, profile_scope
 
 
 @pytest.fixture(autouse=True)
 def isolated_store(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-    db = SessionDB(db_path=tmp_path / "state.db")
-    monkeypatch.setattr("gateway.session_persistence.SessionPersistenceMixin._open_session_db_for_active_scope",
-                        lambda self, db_path=None: db)
+    db = open_persistence(profile_scope(home=tmp_path))
+    monkeypatch.setattr("gateway.session_persistence.SessionPersistenceMixin._open_persistence_for_active_scope",
+                        lambda self, home=None, **_kw: db)
     yield
     db.close()
 

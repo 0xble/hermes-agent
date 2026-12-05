@@ -10,6 +10,7 @@ import pytest
 from hermes_cli import goals
 from hermes_cli.goal_command import dispatch_goal_command
 from hermes_cli.goals import GoalManager, load_goal
+from tests.fixtures.storage_seed import ensure_session
 
 
 @pytest.fixture
@@ -18,17 +19,17 @@ def state(tmp_path, monkeypatch):
     home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(home))
     goals._DB_CACHE.clear()
-    from hermes_state_registry import acquire, release_or_close
+    from persistence_assembly import open_persistence, profile_scope
 
-    db = acquire(home / "state.db")
+    db = open_persistence(profile_scope(home=home))
     for sid in ("requester", "target"):
-        db.create_session(sid, "telegram", profile_name="default", chat_id=sid,
+        ensure_session(db, sid, "telegram", profile_name="default", chat_id=sid,
                           chat_type="private", session_key=f"agent:main:telegram:dm:{sid}")
     goals._DB_CACHE[str(home)] = db
     monkeypatch.setattr(goals, "collect_goal_evidence", lambda *a, **k: [])
     yield db
     goals._DB_CACHE.clear()
-    release_or_close(db)
+    db.close()
 
 
 def _dispatch(manager, command):

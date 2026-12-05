@@ -70,6 +70,8 @@ def _run_fill(page_url, decision="accept", focused=None, controls=_CONTROLS, aft
     def fake_eval(task_id, expression):
         if "location.href" in expression:
             return {"success": True, "result": page["url"]}
+        if "unstamped" in expression:  # each inspection's stamps are removed when its operation ends
+            return {"success": True, "result": {"unstamped": True}}
         order.append("inspect")
         nonces.append(expression.split("const nonce = ", 1)[1].split(";", 1)[0])
         return {"success": True, "result": json.dumps(page["controls"])}

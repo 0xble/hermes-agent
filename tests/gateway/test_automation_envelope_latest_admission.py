@@ -3,7 +3,6 @@
 Every wake (loops, Kanban notifier, cron) looks up the route's last committed native envelope.
 It used to load and decode the session's whole admission history on the gateway loop.
 """
-import sqlite3
 import threading
 from types import SimpleNamespace
 
@@ -44,55 +43,56 @@ def _reference(rows, *, human_only, user_id):
 
 @pytest.fixture
 def store(tmp_path):
-    from hermes_state import SessionDB
+    from persistence_assembly import open_persistence, profile_scope
     from tests.fakes.runtime_owner import begin_runtime_epoch
-    path = tmp_path / 'state.db'
-    db = SessionDB(path)
-    db.create_session('s', source='cron')
-    yield db, path, begin_runtime_epoch(db, instance_id='t')
-    db.close()
+    from tests.fixtures.storage_seed import seed_session
+    handle = open_persistence(profile_scope(home=tmp_path), eager=True)
+    seed_session(handle, 's', 'cron')
+    yield handle, begin_runtime_epoch(handle, instance_id='t')
+    handle.close()
+
+
+def _admit_history(handle, epoch, envelopes):
+    from tests.fixtures.storage_seed import settle_claim
+    for n, envelope in enumerate(envelopes):
+        payload = {'text': f'm{n}'} if envelope is None else {'text': f'm{n}', 'native_text_v1': envelope}
+        handle.admissions.admit(epoch=epoch, principal_id='u', session_id='s', request_id=f'r{n}', payload=payload)
+    # Settle the older half so the newest-first read has to merge the per-status streams by seq.
+    for _ in range(len(envelopes) // 2):
+        settle_claim(handle, handle.admissions.claim(epoch=epoch, session_id='s'))
 
 
 @pytest.mark.parametrize('history', sorted(HISTORIES))
 @pytest.mark.parametrize('human_only', [False, True])
 @pytest.mark.parametrize('user_id', [None, 'a', 'b', 'c'])
 def test_latest_envelope_matches_the_full_history_scan(store, monkeypatch, history, human_only, user_id):
-    import hermes_state_runtime as rt
     from gateway.session_automation import committed_route_envelope
-    db, path, epoch = store
-    for n, envelope in enumerate(HISTORIES[history]):
-        payload = {'text': f'm{n}'} if envelope is None else {'text': f'm{n}', 'native_text_v1': envelope}
-        rt.admit_session_input(db, epoch=epoch, principal_id='u', session_id='s', request_id=f'r{n}', payload=payload)
-    # Settle the older half so the newest-first read has to merge the per-status streams by seq.
-    with sqlite3.connect(path) as conn:
-        conn.execute("UPDATE session_admissions SET status='terminal', outcome='completed' "
-                     "WHERE seq <= (SELECT MAX(seq) / 2 FROM session_admissions)")
-    rows = rt.list_session_admissions(db, session_id='s', pending_only=False)
+    from persistence.sqlite.authority import _admission_store as admissions
+    handle, epoch = store
+    _admit_history(handle, epoch, HISTORIES[history])
+    rows = [{'payload': row.payload} for row in handle.admissions.list(session_id='s', pending_only=False)]
     expected = _reference(rows, human_only=human_only, user_id=user_id)
 
     def full_history(*args, **kwargs):
         raise AssertionError('the wake loaded the whole admission history')
-    monkeypatch.setattr(rt, 'list_session_admissions', full_history)
-    authority = SimpleNamespace(db=db, logical_owner=lambda sid: sid)
+    monkeypatch.setattr(admissions, 'list_session_admissions', full_history)
+    authority = SimpleNamespace(persistence=handle, logical_owner=lambda sid: sid)
     got = committed_route_envelope(authority, SimpleNamespace(session_id='s'), human_only=human_only, user_id=user_id)
     assert got == expected
 
 
 def test_newest_match_without_provenance_refuses_instead_of_searching_on(store):
-    import hermes_state_runtime as rt
     from gateway.session_automation import committed_route_envelope
-    db, _path, epoch = store
-    for n, envelope in enumerate([HUMAN_A, UNPROVEN_A]):
-        rt.admit_session_input(db, epoch=epoch, principal_id='u', session_id='s', request_id=f'r{n}',
-                               payload={'text': 'x', 'native_text_v1': envelope})
-    authority = SimpleNamespace(db=db, logical_owner=lambda sid: sid)
+    handle, epoch = store
+    _admit_history(handle, epoch, [HUMAN_A, UNPROVEN_A])
+    authority = SimpleNamespace(persistence=handle, logical_owner=lambda sid: sid)
     assert committed_route_envelope(authority, SimpleNamespace(session_id='s')) is None
     assert committed_route_envelope(authority, SimpleNamespace(session_id='s'), user_id='b') is None
 
 
 @pytest.mark.asyncio
 async def test_automation_wake_reads_its_envelope_off_the_owner_loop(native_chat, monkeypatch):
-    import hermes_state_runtime as rt
+    from persistence.sqlite.authority import _admission_store as rt
     runner, adapter, authority, source, _sent, _turns = native_chat
     entry = runner.session_store.lookup_by_session_key(runner._session_key_for_source(source))
     loop_thread, reads = threading.get_ident(), []

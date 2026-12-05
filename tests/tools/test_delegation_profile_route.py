@@ -392,10 +392,11 @@ def test_profile_child_uses_the_target_profiles_persistent_container(two_profile
         clear_session_vars(tokens)
 
 
-def test_routed_child_in_a_room_turn_is_gated_by_its_own_stricter_approval_mode(two_profiles):
+def test_routed_child_in_a_room_turn_is_gated_by_its_own_stricter_approval_mode(two_profiles, monkeypatch):
     """A Group Chat member turn (room policy ``smart``) delegating to ``coder`` (``approvals.mode: manual``):
     the child's dangerous command is gated at ``manual`` inside its profile scope, while the member's own
     turn keeps the room's ``smart``."""
+    from gateway import run as gateway_run
     from gateway.hosted_room_execution_policy import (
         RoomExecutionPolicy, bind_room_execution_policy, execution_policy_mapping, reset_room_execution_policy)
     from tools import approval_context
@@ -404,6 +405,7 @@ def test_routed_child_in_a_room_turn_is_gated_by_its_own_stricter_approval_mode(
     launch, coder = two_profiles
     _set_config(launch, approvals={"mode": "smart"})
     _set_config(coder, approvals={"mode": "manual"})
+    monkeypatch.setattr(gateway_run, "_hermes_home", launch)
     seen = {}
 
     class _Child:
@@ -433,6 +435,7 @@ def test_routed_child_in_a_room_turn_is_gated_by_its_own_stricter_approval_mode(
 
 def test_room_members_session_grant_cannot_preapprove_a_profile_routed_child(two_profiles, monkeypatch):
     """A 'session' grant on the member's terminal must not authorize a different profile's terminal."""
+    from gateway import run as gateway_run
     from gateway.hosted_room_execution_policy import (
         RoomExecutionPolicy, bind_room_execution_policy, execution_policy_mapping, reset_room_execution_policy)
     from tools import approval, approval_context
@@ -443,6 +446,7 @@ def test_room_members_session_grant_cannot_preapprove_a_profile_routed_child(two
     launch, coder = two_profiles
     _set_config(launch, approvals={"mode": "smart"})
     _set_config(coder, approvals={"mode": "manual"})
+    monkeypatch.setattr(gateway_run, "_hermes_home", launch)
     monkeypatch.setenv("HERMES_INTERACTIVE", "1")
     monkeypatch.delenv("HERMES_YOLO_MODE", raising=False)
     monkeypatch.setattr(approval, "_YOLO_MODE_FROZEN", False)

@@ -48,8 +48,8 @@ def _adapter(runner, source: SessionSource, method: str):
 
 def _clean_name(runner, name: str) -> str:
     """The name as both the visible topic name and the session title (the tighter title limit wins)."""
-    from hermes_state import SessionDB
-    clean = SessionDB.sanitize_title(name)  # ValueError past the session-title length limit
+    from persistence.conversation.sessions import sanitize_title
+    clean = sanitize_title(name)  # ValueError past the session-title length limit
     if not clean:
         raise TopicRequestError("Topic name is empty.")
     return runner._sanitize_telegram_topic_title(clean)
@@ -215,21 +215,26 @@ async def _resolve_model(runner, source: SessionSource, spec: TopicSpec, session
     return ctx, result
 
 
+def _set_title_in_lineage(store, session_id: str, title: str) -> str:
+    """Store the user's exact title, or the next free ``<title> #N`` lineage alias (the store's
+    ``set_title_in_lineage``); returns the stored text. Blocking: call off the event loop."""
+    return store.sessions.set_title_in_lineage(session_id, title)
+
+
 async def _record_icon(
     runner, source: SessionSource, thread_id: str, emoji: str, icon_id: str, *, owner: str = "manual",
 ) -> None:
     """Record an applied icon. An explicitly chosen one is manual so automatic renames keep it; a
     create fallback is auto so automatic icon selection may still replace it."""
-    db = await asyncio.to_thread(runner._sync_session_db)
-    if db is None:
+    store = await asyncio.to_thread(runner._sync_session_db)
+    if store is None:
         return
     profile = runner._telegram_topic_profile_name(source)
-    await asyncio.to_thread(
-        db.record_telegram_topic_icon_state, str(source.chat_id), str(thread_id),
+    await store.aio.routing.record_topic_icon(
+        chat_id=str(source.chat_id), thread_id=str(thread_id),
         custom_emoji_id=icon_id, emoji=emoji, owner=owner, profile_name=profile)
-    await asyncio.to_thread(
-        db.record_telegram_topic_icon_history, str(source.chat_id),
-        emoji=emoji, custom_emoji_id=icon_id, profile_name=profile)
+    await store.aio.routing.record_topic_icon_history(
+        chat_id=str(source.chat_id), emoji=emoji, custom_emoji_id=icon_id, profile_name=profile)
 
 
 async def set_topic_appearance(
@@ -349,23 +354,24 @@ async def _origin_line(runner, adapter, source: SessionSource) -> str:
 
     title = None
     icon = None
-    db = getattr(runner, "_session_db", None)
     try:
+        store = await asyncio.to_thread(runner._sync_session_db)
         session_id = await asyncio.to_thread(
             runner.session_store.peek_session_id, runner._session_key_for_source(source))
-        if db is not None:
+        if store is not None:
             if not session_id:
-                binding = await db.get_telegram_topic_binding(
+                binding = await store.aio.routing.get_topic_binding(
                     chat_id=str(source.chat_id), thread_id=thread_id,
                     profile_name=runner._telegram_topic_profile_name(source),
                 )
-                session_id = binding.get("session_id") if binding else None
+                session_id = binding.session_id if binding else None
             if session_id:
-                title = await db.get_session_title(session_id)
-            state = await db.get_telegram_topic_icon_state(
-                str(source.chat_id), thread_id, runner._telegram_topic_profile_name(source)
+                title = await store.aio.sessions.get_title(session_id)
+            state = await store.aio.routing.get_topic_icon_state(
+                chat_id=str(source.chat_id), thread_id=thread_id,
+                profile_name=runner._telegram_topic_profile_name(source),
             )
-            icon = str(state.get("emoji") or "").strip() if state else None
+            icon = str(state.emoji or "").strip() if state else None
     except Exception:
         # Origin decoration must never prevent a topic from being created.
         logger.debug("Failed to read Telegram topic origin metadata", exc_info=True)
@@ -522,8 +528,9 @@ async def _topic_exists(runner, dest: SessionSource, thread_id: str) -> bool:
     """Whether Hermes knows topic ``thread_id`` in ``dest``'s chat: a recorded binding or a routed
     session. Telegram's Bot API has no read for one DM topic, so this is the evidence available
     without a rename."""
-    if runner._session_db is not None:
-        binding = await runner._session_db.get_telegram_topic_binding(
+    store = await asyncio.to_thread(runner._sync_session_db)
+    if store is not None:
+        binding = await store.aio.routing.get_topic_binding(
             chat_id=str(dest.chat_id), thread_id=str(thread_id),
             profile_name=runner._telegram_topic_profile_name(dest))
         if binding:
@@ -564,8 +571,9 @@ async def create_topic_session(runner, source: SessionSource, spec: TopicSpec) -
     try:
         entry = await runner.async_session_store.get_or_create_session(dest)
         title = name
-        if runner._session_db is not None:
-            title = await runner._session_db.set_session_title_in_lineage(entry.session_id, name)
+        store = await asyncio.to_thread(runner._sync_session_db)
+        if store is not None:
+            title = await asyncio.to_thread(_set_title_in_lineage, store, entry.session_id, name)
         await asyncio.to_thread(runner._record_telegram_topic_binding, dest, entry)
         if icon_id:
             await _record_icon(runner, dest, str(thread_id), str(icon.emoji), icon_id,
@@ -639,8 +647,9 @@ async def edit_topic_session(runner, source: SessionSource, thread_id: str, spec
     # failed after Telegram made the topic, and never repoints a bound topic.
     entry = await _topic_session(runner, dest, session_key)
     title = None
-    if name and runner._session_db is not None:
-        title = await runner._session_db.set_session_title_in_lineage(entry.session_id, name)
+    store = await asyncio.to_thread(runner._sync_session_db) if name else None
+    if store is not None:
+        title = await asyncio.to_thread(_set_title_in_lineage, store, entry.session_id, name)
     warnings = []
     settings = {
         "model_status": "unchanged", "reasoning_status": "unchanged",

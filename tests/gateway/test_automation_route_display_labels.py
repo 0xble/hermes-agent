@@ -27,7 +27,7 @@ async def test_completion_admits_when_only_the_topic_name_differs(native_chat):
 
 @pytest.mark.asyncio
 async def test_completion_for_another_sender_is_still_refused(native_chat):
-    from hermes_state_runtime import RuntimeStoreError
+    from persistence.core.errors import AuthorityRefusal as RuntimeStoreError
     runner, adapter, authority, source, _sent, _turns = native_chat
     event = _automation(runner, source, "delegation done")
     event.source = replace(source, user_id="43")
@@ -38,7 +38,7 @@ async def test_completion_for_another_sender_is_still_refused(native_chat):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("change", [{"chat_id": "99"}, {"thread_id": "7001"}])
 async def test_completion_for_another_chat_or_thread_is_still_refused(native_chat, change):
-    from hermes_state_runtime import RuntimeStoreError
+    from persistence.core.errors import AuthorityRefusal as RuntimeStoreError
     runner, adapter, authority, source, _sent, _turns = native_chat
     event = _automation(runner, source, "delegation done")
     event.source = replace(source, chat_topic="Have we setup cr", **change)

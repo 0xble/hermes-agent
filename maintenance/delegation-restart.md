@@ -112,7 +112,7 @@ tests/gateway/test_restart_drain.py tests/gateway/test_cron_active_work_drain.py
 tests/gateway/test_drain_active_work_report.py
 tests/tools/test_delegate_interrupt_reason.py tests/tools/test_async_delegation.py
 tests/tools/test_delegation_resume.py tests/tools/test_delegate_control_actions.py
-tests/hermes_state/test_hermes_state.py -k AsyncDelegations
+tests/persistence_sqlite/core/test_hermes_state.py -k AsyncDelegations
 tests/hermes_cli/test_gateway_service.py tests/hermes_cli/test_update_wedged_gateway.py`.
 
 After promotion, prove it live: start a throwaway delegation, run `hermes update`
@@ -156,4 +156,4 @@ columns on `async_delegations` are additive with safe defaults
 (`resume_state='none'`, `resume_attempts=0`); leaving them in place after a
 rollback is harmless and avoids a destructive table rebuild.
 
-Contract tests: `tests/gateway/test_restart_after_turn.py`, `tests/gateway/test_restart_drain.py`, `tests/gateway/test_cron_active_work_drain.py`, `tests/gateway/test_drain_active_work_report.py`, `tests/tools/test_delegate_interrupt_reason.py`, `tests/tools/test_async_delegation.py`, `tests/tools/test_delegation_resume.py`, `tests/tools/test_delegate_control_actions.py`, `tests/hermes_state/test_hermes_state.py`, `tests/hermes_cli/test_gateway_service.py`, `tests/hermes_cli/test_update_wedged_gateway.py`.
+Contract tests: `tests/gateway/test_restart_after_turn.py`, `tests/gateway/test_restart_drain.py`, `tests/gateway/test_cron_active_work_drain.py`, `tests/gateway/test_drain_active_work_report.py`, `tests/tools/test_delegate_interrupt_reason.py`, `tests/tools/test_async_delegation.py`, `tests/tools/test_delegation_resume.py`, `tests/tools/test_delegate_control_actions.py`, `tests/persistence_sqlite/core/test_hermes_state.py`, `tests/hermes_cli/test_gateway_service.py`, `tests/hermes_cli/test_update_wedged_gateway.py`.

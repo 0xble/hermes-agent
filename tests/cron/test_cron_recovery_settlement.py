@@ -6,8 +6,8 @@ import pytest
 
 from cron import delivery_queue, executions, jobs, scheduler, scheduler_authority, scheduler_bookkeeping
 from gateway import session_cron
+from gateway.session_authority import admission_row
 from gateway.session_results import admission_result
-from hermes_state_runtime import claim_session_input, settle_session_input
 from tests.cron.test_canonical_receipt_bookkeeping import peer
 from tests.cron.test_cron_recovery import _owner
 from tests.cron.test_detached_completion_recovery import _journal
@@ -29,7 +29,7 @@ def test_captured_terminal_execution_retires_without_rebooking(tmp_path, monkeyp
             async def probe():
                 receipt = await session_cron.operation(owner, 'submit', {
                     'job_id': job['id'], 'request_id': fire, 'extra_prompt': None})
-                row = claim_session_input(db, epoch=owner.epoch, session_id=receipt['session_id'])
+                row = admission_row(db.admissions.claim(epoch=owner.epoch, session_id=receipt['session_id']))
                 captured = [True, 'REAL OUTPUT', 'CAPTURED', None]
                 journal = _journal(job, fire, receipt, result=captured)
                 if admission not in ('started', 'live'):
@@ -37,7 +37,7 @@ def test_captured_terminal_execution_retires_without_rebooking(tmp_path, monkeyp
                               if admission == 'matching' else
                               {'result': {'cron_result': [False, '', '', 'finished']}, 'usage': {}}
                               if admission == 'different' else None)
-                    settle_session_input(db, epoch=owner.epoch, admission_id=row['admission_id'],
+                    db.admissions.settle(epoch=owner.epoch, admission_id=row['admission_id'],
                                          generation=row['generation'], outcome='completed', result=result)
                 if admission != 'live':
                     executions.finish_execution(fire, success=True)

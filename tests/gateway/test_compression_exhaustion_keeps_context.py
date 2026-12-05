@@ -7,7 +7,10 @@ import pytest
 from gateway.config import GatewayConfig, Platform
 from gateway.run import GatewayRunner
 from gateway.session import SessionSource
-from hermes_state import SessionDB
+from persistence.conversation.messages import NewMessage, ReplaceMode
+from persistence.conversation.sessions import TitleSource
+from persistence_assembly import Persistence
+from tests.fixtures.storage_seed import seed_session
 
 
 @pytest.mark.asyncio
@@ -19,9 +22,10 @@ async def test_exhaustion_keeps_history_binding_and_scoped_settings(tmp_path, mo
     store = runner.session_store
     entry = store.get_or_create_session(source)
     sid, key = entry.session_id, entry.session_key
-    db = store._db
-    assert isinstance(db, SessionDB)
-    db.create_session(sid, platform.value, user_id="u1")
+    db = store.persistence
+    assert isinstance(db, Persistence)
+    if db.sessions.get(sid) is None:
+        seed_session(db, sid, platform.value, user_id="u1")
     history = [
         {"role": "user", "content": "Keep the original instructions"},
         {"role": "assistant", "content": "Completed effect", "tool_calls": [
@@ -29,9 +33,9 @@ async def test_exhaustion_keeps_history_binding_and_scoped_settings(tmp_path, mo
         {"role": "tool", "tool_call_id": "call1", "content": "Created exactly once"},
         {"role": "assistant", "content": "Receipt: created exactly once"},
     ]
-    db.replace_messages(sid, history)
-    db.set_session_title(sid, "Runtime")
-    db.set_session_title_source(sid, "user")
+    db.messages.replace_transcript(sid, [NewMessage.from_live(m) for m in history], ReplaceMode.DESTRUCTIVE)
+    db.sessions.set_title(sid, "Runtime")
+    db.sessions.set_title_source(sid, TitleSource.USER)
     store.set_model_role(key, "fast")
     runner._session_state(key).conversation.model_role = "fast"
     before = store.load_transcript(sid)
@@ -53,8 +57,8 @@ async def test_exhaustion_keeps_history_binding_and_scoped_settings(tmp_path, mo
         resolved = store.get_or_create_session(source)
         assert resolved.session_id == sid
         assert store.load_transcript(resolved.session_id) == before
-        assert db.get_session_title(sid) == "Runtime"
-        assert db.get_session_title_source(sid) == "user"
+        assert db.sessions.get_title(sid) == "Runtime"
+        assert db.sessions.get_title_source(sid) == TitleSource.USER
         assert store.get_model_role(key) == "fast"
         assert runner._session_state(key).conversation.model_role == "fast"
         binding.assert_not_called()
@@ -73,4 +77,4 @@ async def test_exhaustion_keeps_history_binding_and_scoped_settings(tmp_path, mo
         executing_admission.reset(admission)
         if runner._executor:
             runner._executor.shutdown(wait=True)
-        db.close()
+        store.close_all_db_handles()

@@ -2,6 +2,12 @@
 
 from __future__ import annotations
 
+if False:
+    from .server import (
+        SessionNotOwned,
+        _session_not_owned_err,
+    )
+
 from .method_ctx import bind_module
 
 

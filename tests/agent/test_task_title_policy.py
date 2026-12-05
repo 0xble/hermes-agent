@@ -48,7 +48,8 @@ def test_configured_noun_convention_respects_selected_style(monkeypatch, style):
 
 
 def test_task_title_abstention_retries_after_substantive_followup(tmp_path, monkeypatch):
-    from hermes_state import SessionDB
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_seed import seed_session
 
     responses = iter([{"abstain": True}, {"title": "Explain Slack app label"}])
     observed = []
@@ -62,8 +63,8 @@ def test_task_title_abstention_retries_after_substantive_followup(tmp_path, monk
     monkeypatch.setattr(titles, "call_llm", model)
     monkeypatch.setattr(titles, "_title_link_context", lambda *_args: None)
     monkeypatch.setattr(titles, "title_upgrade_must_wait_for_turn", lambda *_args: False)
-    db = SessionDB(tmp_path / "titles.db")
-    db.create_session("greeting-followup", source="slack", model="test")
+    db = open_persistence(profile_scope(home=tmp_path))
+    seed_session(db, "greeting-followup", "slack", model="test")
     try:
         for message in ("Hello?", "Why is the Slack agent marked App instead of Agent?"):
             thread = titles.maybe_auto_title(
@@ -75,9 +76,9 @@ def test_task_title_abstention_retries_after_substantive_followup(tmp_path, monk
             thread.join(timeout=5)
             assert not thread.is_alive()
             if message == "Hello?":
-                assert db.get_session_title("greeting-followup") in {None, "Hello?"}
+                assert db.sessions.get_title("greeting-followup") in {None, "Hello?"}
                 assert not any(source == "llm" for _title, source in callbacks)
-        assert db.get_session_title("greeting-followup") == "Explain Slack app label"
+        assert db.sessions.get_title("greeting-followup") == "Explain Slack app label"
         assert len(observed) == 2
         assert all("Start with a concrete action verb" in prompt for prompt in observed)
     finally:

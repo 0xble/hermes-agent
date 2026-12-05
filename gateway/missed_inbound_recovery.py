@@ -74,11 +74,72 @@ def _enabled(runner: Any) -> bool:
     return getattr(getattr(runner, "config", None), "missed_inbound_recovery_enabled", False) is True
 
 
+_WATERMARK_PREFIX = "missed_inbound:watermark:"
+_CLAIM_PREFIX = "missed_inbound:claim:"
+_LATE, _LIVE = "late", "live"  # same length: the claim time starts at a fixed offset
+
+
+def _as_float(value: Any) -> float | None:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+class _MissedInboundLedger:
+    """The durable ledger on the store's ``state_meta`` rows: a per-platform *watermark* (the last moment the
+    platform was known connected) and a per-message *claim* (``late`` before a missed message is dispatched,
+    ``live`` when it arrives live). Claims are never released, so a message is recovered at most once across
+    restarts. Every verb is blocking: callers run it off the event loop."""
+
+    def __init__(self, store: Any) -> None:
+        self._meta = store.state_meta
+
+    def get_missed_inbound_watermark(self, platform: str) -> float | None:
+        return _as_float(self._meta.get(_WATERMARK_PREFIX + platform))
+
+    def advance_missed_inbound_watermark(self, platform: str, at: float) -> None:
+        """Move the watermark forward to *at*; it never moves backwards."""
+        stamp = float(at)
+
+        def forward(current):
+            held = _as_float(current)
+            return (current if held is not None and held >= stamp else repr(stamp)), None
+        self._meta.update(_WATERMARK_PREFIX + platform, forward)
+
+    def claim_missed_inbound(self, platform: str, conversation: str, message_ts: str, *, live: bool = False) -> bool:
+        """True only for the first claim of that platform, conversation and ts."""
+        value = f"{_LIVE if live else _LATE}:{time.time()!r}"
+        return bool(self._meta.update(f"{_CLAIM_PREFIX}{platform}:{conversation}:{message_ts}",
+                                      lambda current: (value, True) if current is None else (current, False)))
+
+    def list_recovered_missed_inbound(self, platform: str) -> list[tuple[str, str]]:
+        """``(conversation, ts)`` of every message recovery has claimed for *platform*."""
+        prefix = f"{_CLAIM_PREFIX}{platform}:"
+        pairs = (entry.key[len(prefix):].rpartition(":") for entry in self._meta.list_prefix(prefix)
+                 if entry.key.startswith(prefix) and entry.value.startswith(_LATE + ":"))
+        return [(conversation, ts) for conversation, _, ts in pairs if conversation and ts]
+
+    def prune_missed_inbound_claims(self, older_than: float) -> int:
+        """Drop claims written before *older_than*. Scans never look back further than 24 hours."""
+        def claimed_at(value):
+            return _as_float(str(value or "")[len(_LATE) + 1:])
+
+        def drop(current):
+            stamp = claimed_at(current)
+            return (None, 1) if current is not None and (stamp is None or stamp < older_than) else (current, 0)
+        pruned = 0
+        for entry in self._meta.list_prefix(_CLAIM_PREFIX):
+            stamp = claimed_at(entry.value)
+            if entry.key.startswith(_CLAIM_PREFIX) and (stamp is None or stamp < older_than):
+                pruned += int(self._meta.update(entry.key, drop) or 0)
+        return pruned
+
+
 def _db(runner: Any) -> Any:
-    """The synchronous SessionDB behind the runner (unwrapping the async door), or None."""
-    db = getattr(runner, "_session_db", None)
-    db = getattr(db, "_db", db)
-    return db if inspect.ismethod(getattr(db, "claim_missed_inbound", None)) else None
+    """The missed-inbound ledger on the runner's store for the active profile, or None without one."""
+    store = getattr(runner, "persistence", None)
+    return _MissedInboundLedger(store) if store is not None else None
 
 
 def _adapter(runner: Any, name: str) -> Any:

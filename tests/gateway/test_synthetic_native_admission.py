@@ -17,7 +17,8 @@ from gateway.session_ingress import admit_message
 from gateway.session_results import execution_result
 from gateway.wake import admit_internal_event
 from hermes_constants import get_hermes_home
-from hermes_state_runtime import RuntimeStoreError, list_session_admissions
+from gateway.session_authority import admission_row
+from persistence.core.errors import AuthorityRefusal
 from tests.waiting import async_wait_until
 
 
@@ -63,11 +64,11 @@ async def native_chat(tmp_path, monkeypatch):
                              return_exceptions=True)
         while pending := mutation_tasks(authority):
             await asyncio.gather(*pending, return_exceptions=True)
-        authority.db.close()
+        runner.session_store.close_all_db_handles()
 
 
 def rows(authority, sid):
-    return list_session_admissions(authority.db, session_id=sid, pending_only=False)
+    return [admission_row(row) for row in authority.persistence.admissions.list(session_id=sid, pending_only=False)]
 
 
 def goal_prompt(runner, source, text):
@@ -165,7 +166,7 @@ async def test_foreign_user_metadata_still_refuses(native_chat):
     _runner, _adapter, authority, source, _sent, turns = native_chat
     for metadata in ({'foreign': 'value'}, {'gateway_session_key': 'forged'},
                      {'goal_continuation': True}, {'_native_synthetic': True}, ['foreign']):
-        with pytest.raises(RuntimeStoreError) as refused:
+        with pytest.raises(AuthorityRefusal) as refused:
             await authority.admit_native(MessageEvent(text='human', source=source, metadata=metadata))
         assert (refused.value.reason, refused.value.field) == ('invalid_params', 'metadata')
     assert len(turns) == 1
@@ -273,6 +274,6 @@ async def test_rewritten_gateway_prompt_keeps_private_producer_provenance(native
     # Changing sources cannot transfer private provenance to an unrelated event.
     foreign = replace(original, source=replace(source, chat_id='other'))
     carry_callback(original, foreign)
-    with pytest.raises(RuntimeStoreError) as refused:
+    with pytest.raises(AuthorityRefusal) as refused:
         await authority.admit_native(foreign)
     assert refused.value.field == 'metadata'

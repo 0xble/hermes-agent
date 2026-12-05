@@ -3,6 +3,7 @@
 import json
 from dataclasses import replace
 from datetime import datetime
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 from gateway.platforms.event import MessageEvent, MessageType
@@ -56,9 +57,10 @@ def test_empty_slots_skip_but_media_only_reaches_the_transcript(tmp_path, monkey
     payload = json.loads(payload_path.read_text())
     payload["data"]["session_id"] = "sid"
     payload_path.write_text(json.dumps(payload))
-    db = MagicMock()
-    assert recover_pending_to_db(db) == 1
-    assert "/media/cat.png" in db.append_message.call_args.kwargs["content"]
+    persistence = SimpleNamespace(messages=MagicMock())
+    assert recover_pending_to_db(persistence) == 1
+    message = persistence.messages.append.call_args.args[1]
+    assert "/media/cat.png" in message.content
     assert list(flush_dir.glob("*.json")) == []
 
 

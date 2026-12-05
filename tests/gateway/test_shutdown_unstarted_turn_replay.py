@@ -48,7 +48,8 @@ async def test_restart_before_first_model_call_is_replayed_once_by_the_successor
     from gateway.run import _INTERRUPT_REASON_GATEWAY_RESTART, _normalize_empty_agent_response
     from gateway.run_runtime import recover_profile_native_sessions
     from gateway.session_results import execution_result
-    from hermes_state_runtime import list_session_admissions
+    from gateway.session_authority import admission_row
+    from gateway.session_persistence import authority_persistence
     from tests.fakes.runtime_owner import initialize_session_authority
 
     runner, adapter, sent = _setup(monkeypatch)
@@ -79,7 +80,7 @@ async def test_restart_before_first_model_call_is_replayed_once_by_the_successor
     sid = runner.session_store.peek_session_id(key)
 
     def row():
-        rows = list_session_admissions(old.db, session_id=sid, pending_only=False)
+        rows = [admission_row(r) for r in authority_persistence(old).admissions.list(session_id=sid, pending_only=False)]
         assert len(rows) == 1, rows
         return rows[0]
 
@@ -103,49 +104,49 @@ def test_requeue_archives_only_the_unstarted_turn_rows(tmp_path):
     """The replay writes the input once: the stopped turn's user row and its failed-turn boundary
     are archived, earlier history is untouched, and the successor's recovery leaves the row queued."""
     from agent.turn_failure_copy import FAILED_TURN_DISPLAY_KIND
-    from hermes_state import SessionDB
-    from hermes_state_runtime import (
-        admit_session_input, claim_session_input, recover_session_inputs, requeue_unstarted_claim,
-    )
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_seed import seed_messages, seed_session
     from tests.fakes.runtime_owner import begin_runtime_epoch
-    db = SessionDB(tmp_path / 'state.db')
-    sid = db.create_session('s1', source='telegram') or 's1'
-    db.append_message(sid, 'user', 'earlier')
-    db.append_message(sid, 'assistant', 'earlier answer')
-    epoch = begin_runtime_epoch(db, instance_id='old')
-    admitted = admit_session_input(db, epoch=epoch, principal_id='messaging:x', session_id=sid,
-                                   request_id='r1', payload={'text': 'try again'}, intent='queue')
-    claimed = claim_session_input(db, epoch=epoch, session_id=sid)
-    assert claimed['admission_id'] == admitted['admission_id']
-    db.append_message(sid, 'user', 'try again')
-    db.append_message(sid, 'assistant', 'Your request was not processed.', display_kind=FAILED_TURN_DISPLAY_KIND)
-    assert requeue_unstarted_claim(db, epoch=epoch, admission_id=claimed['admission_id'],
-                                   generation=claimed['generation'], transcript_mark=claimed['transcript_mark'])
-    assert [m['content'] for m in db.get_messages(sid)] == ['earlier', 'earlier answer']
-    successor = begin_runtime_epoch(db, instance_id='new')
-    assert recover_session_inputs(db, epoch=successor) == 0
-    again = claim_session_input(db, epoch=successor, session_id=sid)
-    assert again['admission_id'] == claimed['admission_id'] and again['generation'] > claimed['generation']
-    # Only the started generation goes back: an older claim's generation requeues nothing.
-    assert not requeue_unstarted_claim(db, epoch=successor, admission_id=claimed['admission_id'],
-                                       generation=claimed['generation'])
+    with open_persistence(profile_scope(home=tmp_path)) as db:
+        sid = seed_session(db, 's1', 'telegram')
+        seed_messages(db, sid, {'role': 'user', 'content': 'earlier'},
+                      {'role': 'assistant', 'content': 'earlier answer'})
+        epoch = begin_runtime_epoch(db, instance_id='old')
+        admitted, _ = db.admissions.admit(epoch=epoch, principal_id='messaging:x', session_id=sid,
+                                          request_id='r1', payload={'text': 'try again'}, intent='queue')
+        claimed = db.admissions.claim(epoch=epoch, session_id=sid)
+        assert claimed.admission_id == admitted.admission_id
+        seed_messages(db, sid, {'role': 'user', 'content': 'try again'},
+                      {'role': 'assistant', 'content': 'Your request was not processed.',
+                       'display_kind': FAILED_TURN_DISPLAY_KIND})
+        assert db.admissions.requeue_unstarted(epoch=epoch, admission_id=claimed.admission_id,
+                                               generation=claimed.generation, transcript_mark=claimed.transcript_mark)
+        assert [m.content for m in db.messages.read_transcript(sid)] == ['earlier', 'earlier answer']
+        successor = begin_runtime_epoch(db, instance_id='new')
+        assert db.admissions.recover(epoch=successor) == 0
+        again = db.admissions.claim(epoch=successor, session_id=sid)
+        assert again.admission_id == claimed.admission_id and again.generation > claimed.generation
+        # Only the started generation goes back: an older claim's generation requeues nothing.
+        assert not db.admissions.requeue_unstarted(epoch=successor, admission_id=claimed.admission_id,
+                                                   generation=claimed.generation)
 
 
 def test_requeue_keeps_rows_a_bare_input_turn_could_not_have_written(tmp_path):
     """A compaction handoff (or a delivered steer) after the claim means more than the input landed:
     the claim still goes back, and the transcript is left exactly as it is."""
-    from hermes_state import SessionDB
-    from hermes_state_runtime import admit_session_input, claim_session_input, get_session_admission, requeue_unstarted_claim
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_seed import seed_messages, seed_session
     from tests.fakes.runtime_owner import begin_runtime_epoch
-    db = SessionDB(tmp_path / 'state.db')
-    sid = db.create_session('s1', source='telegram') or 's1'
-    epoch = begin_runtime_epoch(db, instance_id='old')
-    admit_session_input(db, epoch=epoch, principal_id='messaging:x', session_id=sid, request_id='r1',
-                        payload={'text': 'try again'}, intent='queue')
-    claimed = claim_session_input(db, epoch=epoch, session_id=sid)
-    db.append_message(sid, 'user', '[CONTEXT COMPACTION — REFERENCE ONLY] summary', _compressed_summary=True)
-    db.append_message(sid, 'user', 'try again')
-    assert requeue_unstarted_claim(db, epoch=epoch, admission_id=claimed['admission_id'],
-                                   generation=claimed['generation'], transcript_mark=claimed['transcript_mark'])
-    assert get_session_admission(db, admission_id=claimed['admission_id'])['status'] == 'queued'
-    assert len(db.get_messages(sid)) == 2
+    with open_persistence(profile_scope(home=tmp_path)) as db:
+        sid = seed_session(db, 's1', 'telegram')
+        epoch = begin_runtime_epoch(db, instance_id='old')
+        db.admissions.admit(epoch=epoch, principal_id='messaging:x', session_id=sid, request_id='r1',
+                            payload={'text': 'try again'}, intent='queue')
+        claimed = db.admissions.claim(epoch=epoch, session_id=sid)
+        seed_messages(db, sid, {'role': 'user', 'content': '[CONTEXT COMPACTION — REFERENCE ONLY] summary',
+                                '_compressed_summary': True},
+                      {'role': 'user', 'content': 'try again'})
+        assert db.admissions.requeue_unstarted(epoch=epoch, admission_id=claimed.admission_id,
+                                               generation=claimed.generation, transcript_mark=claimed.transcript_mark)
+        assert db.admissions.get(admission_id=claimed.admission_id).status == 'queued'
+        assert len(db.messages.read_transcript(sid)) == 2

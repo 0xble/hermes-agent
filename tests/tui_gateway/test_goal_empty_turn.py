@@ -3,6 +3,7 @@
 import pytest
 
 from tui_gateway.prompt_turn import _is_successful_goal_turn
+from tests.fixtures.storage_seed import ensure_session
 
 pytestmark = pytest.mark.usefixtures("without_write_stall_sampler")
 
@@ -44,7 +45,7 @@ def test_tui_turn_evaluates_success_without_a_reply_and_releases_loop(server, tu
     loop.set("Check the deployment", interval_seconds=300)
     assert loop.fire_tick()
     db = goals._get_session_db()
-    db.ensure_session(transcript_id, source="cli")
+    ensure_session(db, transcript_id, source="cli")
     judged = []
 
     def run_conversation(*args, **kwargs):

@@ -14,10 +14,9 @@ from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.platforms.base import SendResult
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.run import GatewayRunner
-from gateway.session_authority import SessionAuthority
+from gateway.session_authority import SessionAuthority, admission_row
 from tests.fakes.runtime_owner import initialize_session_authority
 from gateway.session_envelope import restore_native
-from hermes_state_runtime import list_session_admissions
 from tests.waiting import async_wait_until
 
 CHAT = '15551234567@s.whatsapp.net'
@@ -64,8 +63,8 @@ async def _busy_rig(tmp_path, monkeypatch):
 
 
 def _rows(authority):
-    return [row for sid in authority.sessions
-            for row in list_session_admissions(authority.db, session_id=sid, pending_only=False)]
+    return [admission_row(row) for sid in authority.sessions
+            for row in authority.persistence.admissions.list(session_id=sid, pending_only=False)]
 
 
 @pytest.mark.asyncio
@@ -91,7 +90,7 @@ async def test_busy_voice_note_is_transcribed_and_echoed_once(tmp_path, monkeypa
         assert calls == [True]
         assert _echoes(sent) == [(CHAT, '🎙️ "stop and check the logs"')]
     finally:
-        authority.db.close()
+        authority.persistence.close()
 
 
 @pytest.mark.asyncio
@@ -111,7 +110,7 @@ async def test_same_voice_note_sent_again_while_idle_is_echoed_again(tmp_path, m
 
         assert _echoes(sent) == [(CHAT, '🎙️ "hi"')] * 2
     finally:
-        authority.db.close()
+        authority.persistence.close()
 
 
 def _echoes(sent):
@@ -158,7 +157,7 @@ async def test_same_clip_forwarded_to_another_chat_still_echoes_there(tmp_path, 
             await runner._prepare_inbound_message_text(event=restored, source=restored.source, history=[])
             assert _echoes(sent) == [(CHAT, '🎙️ "hi"'), (other.chat_id, '🎙️ "hi"')]
     finally:
-        authority.db.close()
+        authority.persistence.close()
 
 
 
@@ -186,7 +185,7 @@ async def test_a_forwarded_copy_never_takes_the_busy_messages_transcript(tmp_pat
             forwarded_text = await runner._prepare_inbound_message_text(event=forwarded, source=other, history=[])
             text = await runner._prepare_inbound_message_text(event=restored, source=restored.source, history=[])
     finally:
-        authority.db.close()
+        authority.persistence.close()
     assert [i[0].startswith('[User sent') for i in agent.interrupts] == [True]
     assert text is not None and '"paid words"' in text and 'different words' not in text
     assert forwarded_text is not None and '"different words"' in forwarded_text and 'paid words' not in forwarded_text
@@ -214,7 +213,7 @@ async def test_a_clip_listed_twice_in_one_message_echoes_once(tmp_path, monkeypa
         assert len(calls) == 1
         assert _echoes(sent) == [(CHAT, '🎙️ "twice"')]
     finally:
-        authority.db.close()
+        authority.persistence.close()
 
 
 @pytest.mark.asyncio
@@ -246,7 +245,7 @@ async def test_a_refused_busy_echo_is_sent_by_the_turn(tmp_path, monkeypatch):
         assert attempts == ['🎙️ "hi"'] * 2
         assert [m for m in shown if '"hi"' in m] == ['🎙️ "hi"']
     finally:
-        authority.db.close()
+        authority.persistence.close()
 
 
 @pytest.mark.asyncio
@@ -282,4 +281,4 @@ async def test_a_partly_refused_busy_echo_repeats_no_shown_clip(tmp_path, monkey
 
         assert echoes() == ['🎙️ "one"', '🎙️ "three"', '🎙️ "two"']
     finally:
-        authority.db.close()
+        authority.persistence.close()

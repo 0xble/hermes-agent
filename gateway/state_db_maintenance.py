@@ -10,18 +10,20 @@ from typing import Optional
 def housekeeping_state_db_maintenance(launch: Optional[tuple[Path, Path]] = None) -> None:
     """Stale-session auto-archive plus auto-prune/VACUUM for ONE profile's state.db; both are gated
     by sessions.min_interval_hours (VACUUM additionally by its own throttles). Opens its own
-    SessionDB — SQLite connections are thread-bound.
+    handle on the profile's store and closes it when done.
 
-    Profile-scoped by its caller: ``acquire()``, ``get_hermes_home()`` and ``load_config()`` all
+    Profile-scoped by its caller: ``profile_scope()``, ``get_hermes_home()`` and ``load_config()`` all
     resolve through the active scope, so an unscoped run swept only the LAUNCH profile's store with
     the LAUNCH profile's retention settings and a multiplexed secondary was never archived, pruned
     or vacuumed by anyone — the dashboard/serve trigger defers to the gateway for every profile a
     gateway owns (``web_server_sessions``). *launch* carries the launch home's configured transcript
     dir (:func:`_launch_sessions_dir`) so its override still governs its own profile."""
     from gateway.run import _profile_sessions_dir
+    from gateway.session_ingress_media import native_inputs_root
     from hermes_state_maintenance import cron_retention_days
     from hermes_cli.config import load_config as _load_full_config
-    from hermes_state_registry import acquire, release_or_close
+    from persistence_assembly import open_persistence, open_store_admin, profile_scope
+    from session_retention import run_auto_archive, run_auto_prune_and_vacuum
     _sess_cfg = (_load_full_config().get("sessions") or {})
     if not (_sess_cfg.get("auto_archive", False) or _sess_cfg.get("auto_prune", False)):
         return
@@ -29,10 +31,11 @@ def housekeeping_state_db_maintenance(launch: Optional[tuple[Path, Path]] = None
         from hermes_cli.maintenance_window import deletion_window_open
         if not deletion_window_open():
             return
-    _adb = acquire()
+    scope = profile_scope()
+    store = open_persistence(scope, eager=True)
     try:
         if _sess_cfg.get("auto_archive", False):
-            _adb.maybe_auto_archive(
+            run_auto_archive(store,
                 idle_days=float(_sess_cfg.get("auto_archive_days", 3)),
                 min_interval_hours=int(_sess_cfg.get("min_interval_hours", 24)))
         if _sess_cfg.get("auto_prune", False):
@@ -41,7 +44,9 @@ def housekeeping_state_db_maintenance(launch: Optional[tuple[Path, Path]] = None
             from hermes_cli.maintenance_window import deletion_window_open
             if not deletion_window_open():
                 return
-            _adb.maybe_auto_prune_and_vacuum(
+            run_auto_prune_and_vacuum(
+                store, open_store_admin(scope, read_only=False), store_home=scope.profile_dir,
+                media_root=str(native_inputs_root()),
                 retention_days=int(_sess_cfg.get("retention_days", 90)),
                 min_interval_hours=int(_sess_cfg.get("min_interval_hours", 24)),
                 min_vacuum_interval_days=int(_sess_cfg.get("min_vacuum_interval_days", 30)),
@@ -49,7 +54,7 @@ def housekeeping_state_db_maintenance(launch: Optional[tuple[Path, Path]] = None
                 sessions_dir=_profile_sessions_dir(launch),
                 cron_retention_days=cron_retention_days(_sess_cfg))
     finally:
-        release_or_close(_adb)
+        store.close()
 
 
 class StateDbMaintenancePass:
@@ -78,7 +83,7 @@ class StateDbMaintenancePass:
 
     def _run(self) -> None:
         from gateway.run import _housekeeping_chore
-        from hermes_state_prune_budget import prune_cancel
+        from persistence.sqlite.admin.prune_budget import prune_cancel
         if self._stop.is_set():
             return
         with prune_cancel(self._stop):

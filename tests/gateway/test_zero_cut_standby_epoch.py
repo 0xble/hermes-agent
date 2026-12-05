@@ -20,7 +20,7 @@ from gateway.run import GatewayRunner
 from gateway.run_runtime import claim_gateway_runtime, initialize_gateway_runtime
 from gateway.runtime_ownership import process_ownership
 from gateway.session_authority import UNCLAIMED_EPOCH
-from hermes_state import SessionDB
+from persistence_assembly import close_stores_under, open_persistence, profile_scope
 from tests.fakes.runtime_owner import begin_runtime_epoch
 
 
@@ -29,8 +29,6 @@ def standby_home(tmp_path, monkeypatch):
     home = tmp_path / ".hermes"
     home.mkdir(mode=0o700)
     monkeypatch.setenv("HERMES_HOME", str(home))
-    import hermes_state
-    monkeypatch.setattr(hermes_state, "DEFAULT_DB_PATH", hermes_state._IMPORT_DEFAULT_DB_PATH)
     monkeypatch.setenv("HERMES_GATEWAY_SLOT", "b")
     monkeypatch.setattr(gateway_slot, "_query_other_slot",
                         lambda home, slot, timeout: {"standby": False} if slot == "a" else None)
@@ -38,21 +36,16 @@ def standby_home(tmp_path, monkeypatch):
     gateway_slot.pin_gateway_slot({"gateway": {"zero_cut_handover": {"enabled": True}}})
     zcs.reset_for_tests()
     # Slot a's epoch, begun before the standby existed.
-    db = SessionDB(db_path=home / "state.db")
-    serving_epoch = begin_runtime_epoch(db, instance_id="slot-a")
-    db.close()
+    with open_persistence(profile_scope(home=home)) as db:
+        serving_epoch = begin_runtime_epoch(db, instance_id="slot-a")
     yield home, serving_epoch
     zcs.reset_for_tests()
     gateway_slot.reset_gateway_slot_for_tests()
 
 
 def _store_epoch(home: Path):
-    db = SessionDB(db_path=home / "state.db")
-    try:
-        with db._read_ctx() as conn:
-            return tuple(conn.execute("SELECT epoch, instance_id FROM runtime_epoch").fetchone())
-    finally:
-        db.close()
+    with open_persistence(profile_scope(home=home)) as db:
+        return tuple(db.runtime.epoch_holder())
 
 
 @pytest.mark.asyncio
@@ -78,7 +71,7 @@ async def test_standby_boot_leaves_the_serving_epoch_and_promotion_claims_it(sta
         assert _store_epoch(home) == (serving_epoch + 1, instance)
     finally:
         for authority in list(getattr(runner, "session_authorities", []) or []):
-            authority.db.close()
+            close_stores_under(authority.persistence.scope.profile_dir)
         process_ownership.release(home)
 
 
@@ -88,9 +81,8 @@ def _multiplexed_standby_runner(home, monkeypatch):
     guest = home / "profiles" / "guest"
     guest.mkdir(parents=True, mode=0o700)
     (guest / "config.yaml").write_text("{}")
-    db = SessionDB(db_path=guest / "state.db")
-    begin_runtime_epoch(db, instance_id="slot-a")
-    db.close()
+    with open_persistence(profile_scope(home=guest)) as db:
+        begin_runtime_epoch(db, instance_id="slot-a")
     config = GatewayConfig()
     config.multiplex_profiles = True
     config._runtime_profile_homes = (("default", home), ("guest", guest))
@@ -110,7 +102,7 @@ async def test_a_secondary_claim_failure_parks_it_and_promotion_still_serves(sta
         real_claim = session_authority.claim_session_authority
 
         async def claim(authority, **kwargs):
-            if Path(authority.db.db_path).resolve().parent == guest.resolve():
+            if Path(authority.persistence.scope.profile_dir).resolve() == guest.resolve():
                 raise RuntimeError("guest store is unusable")
             return await real_claim(authority, **kwargs)
         monkeypatch.setattr(session_authority, "claim_session_authority", claim)
@@ -137,7 +129,7 @@ async def test_a_secondary_claim_failure_parks_it_and_promotion_still_serves(sta
         assert failed == ["guest:telegram"]
     finally:
         for authority in list(getattr(runner, "session_authorities", []) or []):
-            authority.db.close()
+            close_stores_under(authority.persistence.scope.profile_dir)
         process_ownership.release(home)
         process_ownership.release(guest)
 
@@ -154,11 +146,11 @@ async def test_a_retried_promotion_finishes_a_half_claimed_authority(standby_hom
         from gateway import session_local_adoption as adoption
         real_adopt, failures = adoption.adopt_local_compressions, []
 
-        async def adopt(authority):
+        async def adopt(authority, **kwargs):
             if not failures:
                 failures.append(authority)
                 raise OSError("disk hiccup")
-            return await real_adopt(authority)
+            return await real_adopt(authority, **kwargs)
         monkeypatch.setattr(adoption, "adopt_local_compressions", adopt)
 
         with pytest.raises(OSError):
@@ -171,7 +163,7 @@ async def test_a_retried_promotion_finishes_a_half_claimed_authority(standby_hom
         assert runner.session_authority.epoch_claimed is True
     finally:
         for authority in list(getattr(runner, "session_authorities", []) or []):
-            authority.db.close()
+            close_stores_under(authority.persistence.scope.profile_dir)
         process_ownership.release(home)
 
 
@@ -263,7 +255,7 @@ async def test_a_retried_promotion_reclaims_an_epoch_taken_since_its_claim(stand
         assert runner.session_runtime_descriptor["authority_epoch"] == serving_epoch + 3
     finally:
         for authority in list(getattr(runner, "session_authorities", []) or []):
-            authority.db.close()
+            close_stores_under(authority.persistence.scope.profile_dir)
         process_ownership.release(home)
 
 

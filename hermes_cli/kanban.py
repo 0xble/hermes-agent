@@ -661,7 +661,7 @@ def _cmd_diagnostics(args: argparse.Namespace) -> int:
             ):
                 ready_since[r["task_id"]] = int(r["ts"] or 0)
         oldest_eligible = kba.oldest_eligible(admission, ready_since)
-        diag_config_for = lambda tid: ({**diag_config, "_admission": admission[tid]}  # noqa: E731
+        diag_config_for = lambda tid: ({**diag_config, "_admission": admission[tid]}
                                        if tid in admission else diag_config)
         # Either one-task mode or fleet mode.
         if getattr(args, "task", None):
