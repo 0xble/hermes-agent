@@ -246,6 +246,9 @@ class ToolEntry:
     # its own arguments and config. The executor floors its generic tool deadline by this so a
     # tool's own timeout is the one that fires — see get_deadline_floor.
     deadline_floor: Optional[Callable] = None
+    # Module that called ``register`` (a shipped tool registers from its own ``tools.*`` module; a
+    # plugin through ``PluginContext`` or its own code). Fixed at registration, unlike the handler.
+    registered_by: str = ""
 
 
 class _PluginOverridePolicy:
@@ -790,6 +793,27 @@ class ToolRegistry:
         return (not entry.toolset.startswith("mcp-")
                 and self._callable_module(entry.handler).partition(".")[0] == "tools")
 
+    def is_shipped_registration(self, entry: ToolEntry) -> bool:
+        """:meth:`is_builtin`, and registered by a shipped tool module itself: an override routed
+        through a plugin (even one reusing a shipped handler or a partial of it) is not."""
+        return self.is_builtin(entry) and entry.registered_by.partition(".")[0] == "tools"
+
+    @staticmethod
+    def _is_reaction_lifecycle_entry(entry: ToolEntry, args: dict) -> bool:
+        """Permit local enrollment through the installed goal/loop implementations, not a name override."""
+        from types import FunctionType
+
+        plugin = {"goal_set": "goal_lifecycle", "loop_set": "loop_lifecycle"}.get(entry.name)
+        handler = entry.handler
+        if (not plugin or entry.toolset != plugin or entry.registered_by != "hermes_cli.plugins_context"
+                or not isinstance(handler, FunctionType) or args.get("action") not in ("set", "status")
+                or args.get("target") is not None or args.get("user_quote") is not None):
+            return False
+        namespace = handler.__globals__.get("__name__", "")
+        module = sys.modules.get(namespace)
+        return (namespace.partition("__home_")[0] == f"hermes_plugins.{plugin}"
+                and module is not None and vars(module).get(entry.name) is handler)
+
     @staticmethod
     def _callable_module(handler: Callable) -> str:
         """Resolve defining module through wrappers, partials, and objects."""
@@ -883,7 +907,8 @@ class ToolRegistry:
                 f"Tool {name!r}: schema['parameters'] must be an object (JSON Schema dict), "
                 f"got {type(params).__name__}")
         handler_owner = self._plugin_owner_of(handler)
-        caller_owner = self._plugin_namespace_of_module(self._caller_module())
+        registered_by = self._caller_module()
+        caller_owner = self._plugin_namespace_of_module(registered_by)
         owner = caller_owner or handler_owner
         if scope is None and owner is not None:
             scope = self._plugin_scope_of(owner)
@@ -936,7 +961,7 @@ class ToolRegistry:
                 incognito_safe=(owner is None if incognito_safe is None else incognito_safe is True),
                 execution_timeout=execution_timeout, compat_args=frozenset(compat_args),
                 self_checked_args=frozenset(self_checked_args),
-                deadline_floor=deadline_floor)
+                deadline_floor=deadline_floor, registered_by=registered_by)
             self._generation += 1
 
     def deregister(self, name: str, *, scope: Optional[str] = None) -> None:
@@ -1102,6 +1127,10 @@ class ToolRegistry:
         entry = self.get_entry(name, scope=scope)
         if not entry:
             return tool_error(f"Unknown tool: {name}")
+        from tools.hosted_tool_policy import reaction_turn_active, reaction_turn_refusal
+        if (reaction_turn_active() and not self.is_shipped_registration(entry)
+                and not self._is_reaction_lifecycle_entry(entry, args)):
+            return tool_error(reaction_turn_refusal(f"{name} (not the built-in implementation)"))
         if not entry.incognito_safe:
             from agent.incognito import is_incognito
             if is_incognito(kwargs.get("session_id")):
