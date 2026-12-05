@@ -10,7 +10,10 @@ The wait before a main-turn API retry is chosen by error class, the same way for
 `compute_error_backoff`):
 
 - **Quota wall** (`FailoverReason.billing`): the provider's `Retry-After`, capped at
-  `RETRY_AFTER_CAP_S` (600 s). A usage window resets on its own clock.
+  `RETRY_AFTER_CAP_S` (600 s). A usage window resets on its own clock. A 429 that names a plan
+  usage window (Codex `usage_limit_reached`) classifies as a rate limit when it carries a reset,
+  so `compute_error_backoff` treats it as a quota wall on the classifier's reset instead of
+  retrying it every few seconds.
 - **Any other class with `Retry-After` at or under `LIVE_RETRY_WAIT_CAP_S` (60 s):** honored.
 - **Shared capacity** (`overloaded`, or HTTP 503/529) otherwise: a jittered 10-30 s wait. A longer
   `Retry-After` is ignored. This covers an upstream `server_is_overloaded`, a relay's

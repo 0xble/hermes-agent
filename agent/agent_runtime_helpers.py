@@ -881,6 +881,18 @@ _USAGE_LIMIT_REASON_TOKENS = ("usage_limit_reached", "gousagelimit")
 _USAGE_LIMIT_MESSAGE_TOKENS = ("usage limit reached", "usage limit has been reached")
 
 
+def is_usage_limit_context(error_context: Optional[dict[str, Any]]) -> bool:
+    """True when a 429's context names a plan usage window (Codex ``usage_limit_reached``), which
+    resets on its own clock, rather than a per-route rate limit that clears in seconds."""
+    if not error_context:
+        return False
+    reason = str(error_context.get("reason") or "").lower()
+    message = str(error_context.get("message") or "").lower()
+    return any(t in reason for t in _USAGE_LIMIT_REASON_TOKENS) or any(
+        t in message for t in _USAGE_LIMIT_MESSAGE_TOKENS
+    )
+
+
 def _failed_credential_identity(agent, pool) -> tuple[Optional[str], Optional[str]]:
     """``(api_key_hint, credential_id)`` of the key actually dispatched, not ``pool.current()``:
     the shared pointer often points at a different healthy entry, and marking it exhausted
@@ -961,13 +973,7 @@ def _recover_rate_limit(pool, *, has_retried_429, error_context, api_key_hint, c
             current_last_status,
         )
         return (True, False) if rotate_and_swap(429, "rate limit, pre-exhausted") else (False, True)
-    usage_limit_reached = False
-    if error_context:
-        context_reason = str(error_context.get("reason") or "").lower()
-        context_message = str(error_context.get("message") or "").lower()
-        usage_limit_reached = any(t in context_reason for t in _USAGE_LIMIT_REASON_TOKENS) or any(
-            t in context_message for t in _USAGE_LIMIT_MESSAGE_TOKENS
-        )
+    usage_limit_reached = is_usage_limit_context(error_context)
     if not has_retried_429 and not usage_limit_reached:
         return False, True
     return (True, False) if rotate_and_swap(429, "rate limit") else (False, True)

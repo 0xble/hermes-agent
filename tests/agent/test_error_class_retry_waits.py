@@ -131,6 +131,20 @@ def test_server_error_without_retry_after_keeps_the_default_schedule():
     assert class_retry_wait("server_error", 500, None) == (None, None)
 
 
+@pytest.mark.parametrize("body", [
+    {"error": {"type": "usage_limit_reached", "message": "The usage limit has been reached", "resets_in_seconds": 1800}},
+    {"error": {"code": "usage_limit_reached", "message": "The usage limit has been reached", "resets_in_seconds": 1800}},
+])
+def test_usage_window_429_with_a_reset_is_not_retried_every_few_seconds(body):
+    # Codex names its plan window in the body and classifies as a rate limit because it carries a
+    # reset. It reopens in 30 min, so the turn waits as a quota wall (capped, announced) instead.
+    error = _Err(429, body)
+    wait, agent, classified = _wait(error, "openai-codex")
+    assert classified.reason is FailoverReason.rate_limit
+    assert wait == RETRY_AFTER_CAP_S
+    assert agent.announced
+
+
 def test_quota_wall_waits_out_its_reset_and_announces_it():
     assert class_retry_wait("billing", 429, 900) == (RETRY_AFTER_CAP_S, "retry_after")
     assert class_retry_wait("billing", 429, 120) == (120, "retry_after")

@@ -1716,11 +1716,9 @@ class TestExecuteToolCalls:
 
 
 class TestRetryAfterCap:
-    """The loop honors a transient error's cooldown up to the 60 s live cap and ignores a longer one.
-
-    A longer Retry-After on a rate limit or retryable 5xx gets the bounded class window instead
-    (jittered, patched to 0.0 by the conftest fixture). Only a quota wall waits up to 600 s (#26293).
-    """
+    """The loop honors a transient error's cooldown up to the 60 s live cap. A longer Retry-After
+    on a rate limit or retryable 5xx gets the bounded class window instead (jittered, patched to
+    0.0 by the conftest fixture). Only a quota wall waits up to 600 s (#26293)."""
 
     @staticmethod
     def _retryable_error(status_code, headers, body=None):
