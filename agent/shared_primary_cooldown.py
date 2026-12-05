@@ -133,8 +133,7 @@ def _load_provider_owners(path: str, revision: tuple | None) -> _Owners:
     def models_of(entry: dict) -> frozenset[str]:
         listed = entry.get("models")
         names = list(listed) if isinstance(listed, (list, tuple, dict)) else []
-        if entry.get("model"):
-            names.append(entry["model"])
+        names.extend(entry[key] for key in ("model", "default_model", "defaultModel") if entry.get(key))
         return frozenset(str(name).strip() for name in names if str(name or "").strip())
 
     providers = config.get("providers") if isinstance(config, dict) else None

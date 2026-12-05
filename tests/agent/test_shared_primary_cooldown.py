@@ -1444,3 +1444,17 @@ def test_bare_custom_on_a_shared_proxy_resolves_to_the_provider_listing_the_mode
     with spc._locked_state() as (_path, state):
         assert [k for k in state["routes"] if "gpt-6.2-sol" in k] == [
             spc.route_key(provider="custom:openai-proxy", base_url=url, model="gpt-6.2-sol")]
+
+
+@pytest.mark.parametrize("field", ["model", "default_model", "defaultModel"])
+def test_bare_custom_on_a_shared_proxy_resolves_by_a_providers_single_model_field(field):
+    """A provider naming its model only through ``model``/``default_model`` still owns it."""
+    from hermes_constants import get_hermes_home
+    url = "http://127.0.0.1:8317/v1"
+    (get_hermes_home() / "config.yaml").write_text(json.dumps({"providers": {
+        "claude-proxy": {"base_url": url, field: "claude-opus-5-5"},
+        "openai-proxy": {"base_url": url, field: "gpt-6.2-sol"},
+    }}))
+    spc._load_provider_owners.cache_clear()
+    assert spc.canonical_route(("custom", url, "gpt-6.2-sol"))[0] == "custom:openai-proxy"
+    assert spc.canonical_route(("custom", url, "claude-opus-5-5"))[0] == "custom:claude-proxy"
