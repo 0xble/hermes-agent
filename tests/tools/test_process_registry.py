@@ -1058,8 +1058,7 @@ def test_stop_event_kill_all_waits_for_quick_systemd_teardown(registry, monkeypa
     worker.start()
     try:
         assert entered.wait(timeout=2.0)
-        # Release promptly: the sweep observes the scope only within its 1.0 s settle window.
-        assert not finished.is_set()
+        assert not finished.is_set()  # release inside the 1.0 s settle window
         assert session.id in registry._running
 
         release.set()
