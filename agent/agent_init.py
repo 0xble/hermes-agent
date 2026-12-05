@@ -1439,7 +1439,7 @@ def _parse_compression_config(agent, _agent_cfg) -> CompressionSettings:
             str(k): float(v) for k, v in _cfg_dict(cfg, "model_thresholds").items()
             if isinstance(v, (int, float)) and not isinstance(v, bool)
         },
-        threshold_tokens=threshold_tokens, agent_request_floor_ratio=max(0.0, float(cfg.get("agent_request_floor_ratio", 0.30))),
+        threshold_tokens=threshold_tokens, agent_request_floor_ratio=max(0.0, float(cfg.get("agent_request_floor_ratio", 0.6))),
         agent_request_cooldown_api_calls=max(0, _parse_config_int(cfg.get("agent_request_cooldown_api_calls", 10), 10)),
         checkpoint_required=checkpoint_required,
         # In-place compaction: no session-id rotation. default=True MUST match DEFAULT_CONFIG
