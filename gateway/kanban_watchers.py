@@ -268,20 +268,16 @@ class GatewayKanbanWatchersMixin:
         if boot is None:
             return
         _load_config, _kb, kanban_cfg = boot
-        settings = _resolve_dispatcher_settings(kanban_cfg, _kb)
-        interval = settings.interval
-
-        # Initial delay so adapters are wired before workers spawn (matches the notifier).
-        await asyncio.sleep(5)
-
-        dispatcher = _KanbanDispatcher(_kb, settings)
-
-        logger.info("kanban dispatcher: embedded in gateway (interval=%.1fs)", interval)
         # One private worker: the loop's default pool is shared with turn housekeeping, which can
         # park every default thread on the state.db writer mutex and hold each hop for minutes.
         executor = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="kanban-dispatcher")
         try:
-            await self._kanban_dispatcher_loop(dispatcher, interval, _load_config, executor)
+            settings = _resolve_dispatcher_settings(kanban_cfg, _kb)
+            # Initial delay so adapters are wired before workers spawn (matches the notifier).
+            await asyncio.sleep(5)
+            dispatcher = _KanbanDispatcher(_kb, settings)
+            logger.info("kanban dispatcher: embedded in gateway (interval=%.1fs)", settings.interval)
+            await self._kanban_dispatcher_loop(dispatcher, settings.interval, _load_config, executor)
         finally:
             executor.shutdown(wait=False, cancel_futures=True)
             self._release_kanban_dispatcher_lock()
@@ -341,4 +337,6 @@ class GatewayKanbanWatchersMixin:
                 logger.exception("kanban dispatcher: unexpected watcher error")
 
             # Fixed rate, not fixed delay: the tick's own duration counts toward the interval.
-            await self._sleep_between_ticks(interval - (time.monotonic() - tick_started))
+            remaining = interval - (time.monotonic() - tick_started)
+            if remaining > 0:
+                await self._sleep_between_ticks(remaining)

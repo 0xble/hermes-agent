@@ -9,7 +9,9 @@ Contract tests: `tests/hermes_cli/test_kanban_host_cap.py`, `tests/hermes_cli/te
   is saturated. Its reap, auto-decompose and tick hops run on a private single-thread executor,
   because turn housekeeping can park every default worker on the state.db writer mutex and a hop
   queued behind them waited minutes (reap gaps p90 387 s, max 1,167 s on 2026-12-04). Ticks run at
-  a fixed rate, so a tick's own duration counts toward the interval. With psutil present,
+  a fixed rate, so a tick's own duration counts toward the interval (an overrunning tick is
+  followed by the next at once). The boot delay sits inside the lock's
+  `finally`, so cancellation before the first tick still releases the dispatcher lock. With psutil present,
   `_pid_alive` skips the macOS `ps` fork: `_pid_exists` already reports zombies dead.
 - Triage specification keeps plain `Done when:`, `Proof:` and `Workspace project:`
   lines and named approval/amendment blocks from the card body, including text
