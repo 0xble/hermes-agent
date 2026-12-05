@@ -301,6 +301,7 @@ if not HOST_LOCK_DIR_AT_CONFTEST_IMPORT:
 # non-root conftest carrying ``pytest_plugins`` after startup (e.g. ``pytest .``).
 # Fixtures imported here register exactly as if they were defined here.
 from tests._fixtures.env_filter import _HERMES_BEHAVIORAL_VARS, _looks_like_credential
+from tests._fixtures.gateway_home import _gateway_home_follows_the_test  # registers fixture
 from tests._fixtures.live_system_guard import (
     _GATEWAY_LOOKALIKE_MARK,
     _LIVE_SYSTEM_GUARD_BYPASS_MARK,
@@ -573,18 +574,6 @@ def _reset_foreground_exit_fence():
     yield
     if (base := sys.modules.get("tools.environments.base")) is not None:
         base._exit_fenced = False
-
-
-@pytest.fixture(autouse=True)
-def _gateway_home_follows_the_test(_hermetic_environment, monkeypatch):
-    """Point ``gateway.run._hermes_home`` at this test's home. It is read once when ``gateway.run`` is first
-    imported; a module collected earlier imports it under the launch home, and the default gateway home
-    (``_gateway_config_home``: config reads, ``session_local.profile_env_scope``'s ``.env`` scope) would then
-    read the real home. Only when ``gateway.run`` is already loaded; monkeypatch restores it on teardown."""
-    run = sys.modules.get("gateway.run")
-    if run is not None and hasattr(run, "_hermes_home"):
-        from hermes_constants import get_hermes_home
-        monkeypatch.setattr(run, "_hermes_home", get_hermes_home())
 
 
 @pytest.fixture(autouse=True)
