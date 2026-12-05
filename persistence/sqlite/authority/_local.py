@@ -17,6 +17,7 @@ from persistence.authority.vocabulary import LEGACY_LOCAL_SOURCES
 from persistence.core.errors import AuthorityRefusal
 from persistence.core.identity import SessionId
 from session_rules.legacy_local import not_client_labels
+from persistence.sqlite._state.keys import prefix_range
 from persistence.sqlite._state.local_receipt import decode_receipt
 from session_rules.local_create import same_create_retry
 
@@ -184,8 +185,8 @@ def legacy_adoption_scan(holder, owner):
             f" OR (source NOT IN ({','.join('?' * len(refused))}) AND ifnull(session_key,'')=''"
             " AND ifnull(chat_id,'')='' AND ifnull(origin_json,'')='') ORDER BY started_at, id",
             local + refused)]
-        bound = {row[0] for row in conn.execute(
-            'SELECT key FROM state_meta WHERE key LIKE ? OR key LIKE ?', (POLICY_PREFIX + '%', LEGACY_PREFIX + '%'))}
+        bound = {row[0] for prefix in (POLICY_PREFIX, LEGACY_PREFIX) for row in conn.execute(
+            'SELECT key FROM state_meta WHERE key >= ? AND key < ?', prefix_range(prefix))}
     return ids, {key[len(prefix):] for key in bound for prefix in (POLICY_PREFIX, LEGACY_PREFIX) if key.startswith(prefix)}
 
 
@@ -420,7 +421,7 @@ def local_session_ids(holder):
     from ..conversation._store.local import POLICY_PREFIX
     with holder._read_ctx() as conn:
         return [row[0][len(POLICY_PREFIX):] for row in conn.execute(
-            'SELECT key FROM state_meta WHERE key LIKE ?', (POLICY_PREFIX + '%',))]
+            'SELECT key FROM state_meta WHERE key >= ? AND key < ?', prefix_range(POLICY_PREFIX))]
 
 
 def local_lineages(holder):

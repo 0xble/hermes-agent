@@ -54,7 +54,9 @@ def build_kanban_policy(connection, params, config):
         profile=task.assignee, workspaces_root=str(kb.workspaces_root(board=board).resolve()),
         skills=skills, goal_mode=task.goal_mode, goal_max_turns=task.goal_max_turns,
         goal_text='\n\n'.join(p for p in (task.title, task.body) if p), context=context,
-        max_runtime_seconds=task.max_runtime_seconds, accept_hooks=True)
+        max_runtime_seconds=task.max_runtime_seconds, accept_hooks=True,
+        background_request_class=(isinstance(config.get('kanban'), dict)
+                                  and config['kanban'].get('background_request_class') is True))
     context['db'] = str(path)
     request = json.loads(policy.request_json)
     request.update(source='kanban', board=board, task_id=task.id, run_id=task.current_run_id)
@@ -335,10 +337,16 @@ def _run_worker_turns(agent, frame, history, owner_stopped=lambda: False):
             return agent.run_conversation(frame['text'], conversation_history=history, **worker_display_kwargs(),
                                           **({'task_id': task_id} if task_id else {}),
                                           **({'turn_author': author} if author is not None else {}))
+    from gateway.session_context import turn_origin_scope
     from hermes_cli.turn_exit import credential_failure_flags, turn_exit_code
     code, last_output = 1, ''
     try:
-        result = _run_task_turns(agent, frame, history, context)
+        # Do not change proxy pacing until the operator opts in. Only a dispatcher admission is
+        # the card's work; it supplies the origin for the whole run, including continuations.
+        request = json.loads(frame['policy'].get('request_json') or '{}')
+        enabled = context.get('background_request_class') is True and request.get('kanban_card_v1') is True
+        with turn_origin_scope('kanban') if enabled else contextlib.nullcontext():
+            result = _run_task_turns(agent, frame, history, context)
         code = turn_exit_code(result, kanban_worker=True)
         if code == 130 and owner_stopped():
             from hermes_cli.turn_exit import KANBAN_OWNER_STOP_EXIT_CODE

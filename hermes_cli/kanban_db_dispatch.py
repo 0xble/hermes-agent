@@ -1644,7 +1644,7 @@ def check_respawn_guard(
     #    forever, spaced, and reaches neither the breaker nor blocker_auth.
     rl_cooldown = _kb._resolve_rate_limit_cooldown_seconds()
     latest_run = conn.execute(
-        "SELECT outcome, ended_at, metadata FROM task_runs "
+        "SELECT outcome, ended_at, metadata, error FROM task_runs "
         "WHERE task_id = ? AND ended_at IS NOT NULL "
         "ORDER BY ended_at DESC, id DESC LIMIT 1",  # runs end on whole seconds: the later insert wins a tie
         (task_id,),
@@ -1671,14 +1671,21 @@ def check_respawn_guard(
         # (spaced by the cooldown) until quota returns or a real run supersedes it.
         return None
 
-    # 2. Quota / auth blocker: retrying immediately will not help.  A plain
-    # crash is different: its persisted error includes the worker's last
-    # captured output, which is context rather than a diagnosis and may contain
-    # benign commands such as ``claude auth status`` (#117097).
-    err = _kb._lossy_text(row["last_failure_error"])
+    # 2. Quota / auth blocker: retrying immediately will not help. The task stamp
+    # is an operator-reset latch. A later run owns the evidence: a stale quota
+    # error cannot turn a successful handoff into an auth hold. Crash and reclaim
+    # errors can contain worker prose rather than a diagnosis (#117097), and an
+    # infrastructure loss is the host's condition, not the card's.
+    stamp = row["last_failure_error"]
     latest_outcome = latest_run["outcome"] if latest_run is not None else None
-    if err and latest_outcome != "crashed" and not infrastructure and _RESPAWN_BLOCKER_RE.search(err):
-        return "blocker_auth"
+    if stamp is not None and latest_outcome not in {"crashed", "reclaimed"} and not infrastructure:
+        error = latest_run["error"] if latest_run is not None else stamp
+        if error is None and latest_outcome in {"spawn_failed", "timed_out", "gave_up"}:
+            # Legacy records can lack a run error for failures that set the stamp.
+            error = stamp
+        decoded_error = _kb._lossy_text(error)
+        if decoded_error and _RESPAWN_BLOCKER_RE.search(decoded_error):
+            return "blocker_auth"
 
     # A recent successful run is an input to review, not a reason to defer it.
     if lane == "review":

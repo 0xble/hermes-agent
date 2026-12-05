@@ -123,7 +123,10 @@ def writer_mutex_until(lock, deadline, *, db=None, site=None):
     ``db._writer_owner`` while held, so a refused waiter can name it. Only code locations are
     recorded: no SQL, parameters or frame locals."""
     waited_from = time.monotonic()
-    if not lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
+    acquired = lock.acquire(timeout=max(0.0, deadline - time.monotonic()))
+    from agent.turn_timing import add_wait
+    add_wait("state_mutex", time.monotonic() - waited_from)
+    if not acquired:
         note_writer_pressure(time.monotonic() - waited_from)
         if db is not None:
             _log_writer_owner(db, site)

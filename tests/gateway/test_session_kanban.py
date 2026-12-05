@@ -53,6 +53,11 @@ def test_claim_freezes_task_policy_and_rejects_forgery(tmp_path, monkeypatch):
     assert context['board'] == 'owned' and context['claim_lock'] == task.claim_lock
     assert context['skills'] == ['owned-skill'] and context['goal_mode'] and context['goal_max_turns'] == 3
     assert context['accept_hooks'] is True and 'Goal criteria' in context['goal_text']
+    assert context['background_request_class'] is False
+    opted_in, _ = build_kanban_policy(connection, params, {**config, 'kanban': {'background_request_class': True}})
+    assert json.loads(opted_in.kanban_json)['background_request_class'] is True
+    with pytest.raises(AuthorityRefusal, match='invalid_params'):
+        build_kanban_policy(connection, params | {'background_request_class': True}, config)
     for changed in ({'run_id': task.current_run_id + 1}, {'board': 'foreign'}, {'claim_lock': 'forged'}, {'cwd': '/tmp'}):
         with pytest.raises(AuthorityRefusal):
             build_kanban_policy(connection, params | changed, config)

@@ -63,6 +63,7 @@ class IncognitoStateTests(unittest.TestCase):
                 sid, DelegationDelivery(content=CANARY, metadata={"delegation_id": "private-delegation"})),
             lambda: db.messages.replace_transcript(sid, [msg], ReplaceMode.DESTRUCTIVE),
             lambda: db.sessions.update_system_prompt(sid, CANARY),
+            lambda: db.sessions.update_tool_pin(sid, [{"name": CANARY}]),
             lambda: db.sessions.set_title(sid, CANARY),
             lambda: db.sessions.touch_activity(sid, description=CANARY),
             lambda: db.sessions.replace_session_config(sid, ReplaceSessionConfig(model_config={"key": CANARY},
@@ -167,6 +168,7 @@ class IncognitoStateTests(unittest.TestCase):
         })
         self.assertEqual(routing.load_routing_entries().get("private-key"), saved)
         self.assertEqual(routing.load_routing_entries().get("normal-key"), normal)
+        self.assertFalse(routing.clear_routing_active_turn("private-key", "saved-token"))
         routing.replace_routing_entries({"normal-key": normal})
         self.assertEqual(routing.load_routing_entries().get("private-key"), saved)
         self.assertNoCanaryOnDisk()

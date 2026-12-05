@@ -34,6 +34,95 @@ _REFRESH_WRITE_PATIENCE_S = 20.0
 _REFRESH_EXPIRY_MARGIN_S = 2.0
 
 
+_RELEASE_RETRY_INTERVAL_S = 2.0
+
+
+def _is_busy_store_error(exc: BaseException) -> bool:
+    """A refused write behind another writer: a sqlite lock on the legacy store, ``StoreContention`` on the
+    storage interface."""
+    from hermes_state_errors import is_sqlite_lock_error
+    from persistence.core.errors import StoreContention
+
+    return isinstance(exc, StoreContention) or is_sqlite_lock_error(exc)
+
+
+def retry_release_until_expiry(db, session_id: str, holder: str, persistence=None) -> None:
+    """Keep retrying a release a busy state.db refused, on the shared scheduler, until the
+    holder-qualified DELETE lands or the row no longer names this holder. A still-matching row is
+    retried regardless of its expiry: expiry only makes the row reclaimable, and a late flush renews
+    it for another TTL, so stopping on a stale expiry read would strand the next turn behind the
+    row the flush just committed. Without this, one locked DELETE left the next turn on the session
+    waiting out the full TTL behind a finished turn. ``persistence`` is the storage interface handle
+    when the lease was taken through it; otherwise ``db``'s legacy calls carry the retry."""
+    from agent.periodic_scheduler import schedule
+
+    def _release():
+        if persistence is not None:
+            persistence.coordination.release_turn_lease(session_id=session_id, holder=holder)
+        else:
+            db.release_session_turn_lease(session_id, holder)
+
+    def _expires_at():
+        if persistence is not None:
+            return persistence.coordination.turn_lease_expires_at(session_id=session_id, holder=holder)
+        return db.session_turn_lease_expires_at(session_id, holder)
+
+    logger.warning("Session turn lease release deferred (state.db busy); retrying: %s", session_id)
+
+    def _attempt():
+        try:
+            _release()
+        except Exception as exc:
+            if not _is_busy_store_error(exc):
+                logger.error("Failed to release session turn lease: %s", session_id, exc_info=True)
+                return False
+            # A still-matching row is retried regardless of its expiry: the DELETE may have timed
+            # out while a late flush's renewal was uncommitted, so the expiry read can still see
+            # the old value. Only the holder being gone ends the retry.
+            still_held = True
+            try:
+                still_held = _expires_at() is not None
+            except Exception:
+                logger.debug("session turn lease expiry read failed: %s", session_id, exc_info=True)
+            if still_held:
+                return None
+            logger.warning("Session turn lease was reclaimed before its release landed: %s", session_id)
+            return False
+        logger.info("Session turn lease released after retry: %s", session_id)
+        return False
+
+    schedule(_attempt, _RELEASE_RETRY_INTERVAL_S)
+
+
+class _LeaseWaitLog:
+    """Logs one admission's wait behind another turn lease: start (with the holder's pid, turn and
+    platform from its holder string) and end (waited seconds, outcome). The user only ever saw a
+    status line, so waits could not be attributed or counted from the logs."""
+
+    def __init__(self, session_id: str, waiter: str) -> None:
+        self.session_id, self.waiter = session_id, waiter
+        self.started_at: Optional[float] = None
+        self.holder: Optional[str] = None
+
+    def record_holder(self, holder: str) -> None:
+        if self.started_at is None:
+            self.holder = holder
+
+    def started(self) -> None:
+        if self.started_at is not None:
+            return
+        self.started_at = time.monotonic()
+        logger.info("session turn lease wait started: session=%s waiter=%s holder=%s",
+                    self.session_id, self.waiter, self.holder or "unknown")
+
+    def finished(self, outcome: str) -> None:
+        if self.started_at is None:
+            return
+        logger.info("session turn lease wait ended: session=%s waiter=%s holder=%s waited=%.1fs outcome=%s",
+                    self.session_id, self.waiter, self.holder or "unknown",
+                    time.monotonic() - self.started_at, outcome)
+
+
 class DurableTurnLease:
     """An admitted session turn lease plus the periodic timers that keep it alive and watch the turn.
 
@@ -118,15 +207,19 @@ class DurableTurnLease:
         self.timer_handles, self.watchdog = [], None
 
     def release(self) -> None:
-        """Release the row and drop the agent's holder attrs (only if they still name this lease)."""
+        """Release the row and drop the agent's holder attrs (only if they still name this lease).
+        A busy state.db hands the release to background retries instead of stranding the row."""
         agent = self.agent
         try:
             if self.persistence is not None:
                 self.persistence.coordination.release_turn_lease(session_id=self.session_id, holder=self.holder)
             else:
                 self.db.release_session_turn_lease(self.session_id, self.holder)
-        except Exception:
-            logger.error("Failed to release session turn lease: %s", self.session_id, exc_info=True)
+        except Exception as exc:
+            if _is_busy_store_error(exc):
+                retry_release_until_expiry(self.db, self.session_id, self.holder, self.persistence)
+            else:
+                logger.error("Failed to release session turn lease: %s", self.session_id, exc_info=True)
         if getattr(agent, "_active_session_turn_lease_holder", None) == self.holder:
             agent._active_session_turn_lease_holder = None
             agent._active_session_turn_lease_ttl_seconds = None
@@ -362,6 +455,7 @@ def admit_durable_turn_lease(
         f":platform={task_context['platform'] or 'unknown'}"
     )
     reload_needed = announced = False
+    wait_log = _LeaseWaitLog(session_id, holder)
 
     def _on_contended() -> None:
         # A busy state.db, not a known holder: say nothing, but still reload after admission,
@@ -373,11 +467,12 @@ def admit_durable_turn_lease(
     def _on_wait(elapsed: float) -> None:
         nonlocal reload_needed, announced
         reload_needed = announced = True
+        wait_log.started()
         agent._emit_status(
-            ContextNotice("⏳ Another Hermes process is using this session; "
-            "waiting for it to finish before starting your turn..."
+            ContextNotice("⏳ Finishing the previous turn on this session; "
+            "your message will start right after it..."
             if elapsed < 1.0 else
-            f"⏳ Still waiting for the other Hermes process on this session ({int(elapsed)}s)..."))
+            f"⏳ Still finishing the previous turn on this session ({int(elapsed)}s)..."))
 
     authority_floor = time.time()  # every acquisition attempt stamps its expiry after this instant
     wait = dict(
@@ -385,16 +480,23 @@ def admit_durable_turn_lease(
         on_wait=_on_wait, on_contended=_on_contended,
         should_abort=lambda: getattr(agent, "_interrupt_requested", False),
     )
-    if store is not None:
-        from persistence.authority.coordination import acquire_turn_lease_waiting
+    try:
+        if store is not None:
+            from persistence.authority.coordination import acquire_turn_lease_waiting
 
-        acquired = acquire_turn_lease_waiting(store.coordination, session_id=session_id, holder=holder, **wait)
-    else:
-        acquired = db.acquire_session_turn_lease(session_id, holder, **wait)
+            # The interface's single attempt returns a boolean only, so its wait log names no holder.
+            acquired = acquire_turn_lease_waiting(store.coordination, session_id=session_id, holder=holder, **wait)
+        else:
+            acquired = db.acquire_session_turn_lease(session_id, holder, on_held=wait_log.record_holder, **wait)
+    except BaseException:
+        wait_log.finished("error")
+        raise
     if not acquired:
+        wait_log.finished("aborted" if getattr(agent, "_interrupt_requested", False) else "timed_out")
         admission.early_result = _lease_not_acquired_result(agent, session_id, conversation_history,
                                                             waited=announced)
         return admission
+    wait_log.finished("acquired")
 
     # Assign only after admission so the finally cannot release a holder that never owned the
     # row; persist paths read the agent attr so a late flush is fenced in the same transaction.

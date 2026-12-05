@@ -7,6 +7,7 @@ from typing import Optional
 
 from persistence.core.errors import AuthorityRefusal
 
+from .._state.keys import prefix_range
 from ._runtime import _epoch, _text
 
 
@@ -136,7 +137,8 @@ def stored_closes(holder):
     """``(session_id, record)`` of every stored close, in store order."""
     from ..conversation._store.retirement import VIEWER_CLOSE_PREFIX as CLOSE_PREFIX
     with holder._read_ctx() as conn:
-        stored = conn.execute('SELECT key, value FROM state_meta WHERE key LIKE ?', (CLOSE_PREFIX + '%',)).fetchall()
+        stored = conn.execute('SELECT key, value FROM state_meta WHERE key >= ? AND key < ?',
+                              prefix_range(CLOSE_PREFIX)).fetchall()
     return [(key[len(CLOSE_PREFIX):], record) for key, record in stored]
 
 

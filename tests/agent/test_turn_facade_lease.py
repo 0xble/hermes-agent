@@ -12,6 +12,8 @@ from agent.turn_facade_lease import (
     admit_durable_turn_lease,
 )
 from tests.fixtures.storage_holder import raw_holder
+from persistence_assembly import close_stores_under, open_persistence, profile_scope, store_location
+from tests.fixtures.storage_seed import seed_session
 
 
 class _Db:
@@ -384,3 +386,95 @@ def test_interrupt_turn_only_while_active():
     assert calls == ["lost"] and lease.interrupt_message == "lost"
     lease.deactivate_after_liveness_abort()
     assert lease.stop.is_set() and lease.is_turn_active() is False
+
+
+def test_release_refused_by_a_busy_db_retries_until_the_row_is_gone(tmp_path, monkeypatch):
+    """Real SessionDB + a real second-connection write lock: one locked DELETE used to log
+    "Failed to release" and leave the row for its full TTL, so the session's next turn waited
+    up to 5 min behind a finished one. The refused release now lands once the lock clears."""
+    from agent import turn_facade_lease
+
+    monkeypatch.setattr(turn_facade_lease, "_RELEASE_RETRY_INTERVAL_S", 0.05)
+    handle = open_persistence(profile_scope(home=tmp_path))
+    seed_session(handle, "s1", "test")
+    coordination = handle.coordination
+    assert coordination.try_acquire_turn_lease(session_id="s1", holder="h")
+    path = store_location(handle.scope)
+    assert path is not None
+    agent = SimpleNamespace(session_id="s1", _active_session_turn_lease_holder="h",
+                            _active_session_turn_lease_ttl_seconds=LEASE_TTL_SECONDS)
+    lease = DurableTurnLease(agent, _Unused(), "s1", "h",
+                             expires_at=coordination.turn_lease_expires_at(session_id="s1", holder="h"),
+                             persistence=handle)
+
+    blocker = sqlite3.connect(path, timeout=0)  # health: allow HX015 -- test-owned lock holder on a tmp db
+    blocker.execute("BEGIN IMMEDIATE")
+    try:
+        lease.release()
+        assert coordination.turn_lease_expires_at(session_id="s1", holder="h") is not None, "the lock must have refused the first release"
+        assert agent._active_session_turn_lease_holder is None
+    finally:
+        blocker.rollback()
+        blocker.close()
+    deadline = time.monotonic() + 10
+    while coordination.turn_lease_expires_at(session_id="s1", holder="h") is not None and time.monotonic() < deadline:
+        threading.Event().wait(0.05)
+    assert coordination.turn_lease_expires_at(session_id="s1", holder="h") is None
+    assert coordination.try_acquire_turn_lease(session_id="s1", holder="successor")
+    close_stores_under(handle.scope.profile_dir)
+
+
+def test_retry_keeps_going_when_the_row_outlives_the_cached_deadline(monkeypatch):
+    """A late flush renews an expired row for another TTL without telling this process, and the
+    DELETE can time out while that renewal is still uncommitted, so the expiry read still sees the
+    old value. The retry must keep going on any still-matching row, and stop only when the holder
+    is gone. Driven synchronously, so nothing stays scheduled after the test."""
+    import agent.periodic_scheduler as sched
+    from agent import turn_facade_lease
+
+    scheduled = []
+    monkeypatch.setattr(sched, "schedule", lambda fn, interval: scheduled.append(fn) or None)
+    reads = {"n": 0}
+
+    class _Db:
+        def release_session_turn_lease(self, session_id, holder):
+            raise sqlite3.OperationalError("database is locked")
+
+        def session_turn_lease_expires_at(self, session_id, holder):
+            reads["n"] += 1
+            # First read sees the expired value from before the flush's renewal commits.
+            return time.time() - 1 if reads["n"] == 1 else time.time() + 600
+
+    turn_facade_lease.retry_release_until_expiry(_Db(), "s1", "h")
+    assert len(scheduled) == 1
+    assert scheduled[0]() is None, "an expired-looking row that still names this holder must retry"
+    assert scheduled[0]() is None, "a renewed row must retry too"
+    assert reads["n"] == 2
+
+
+def test_lease_wait_is_logged_with_holder_and_outcome(tmp_path, monkeypatch, caplog):
+    owner = "pid=na:turn=s1:t:prev:platform=telegram"
+    handle = open_persistence(profile_scope(home=tmp_path))
+    seed_session(handle, "s1", "test")
+    try:
+        assert handle.coordination.try_acquire_turn_lease(session_id="s1", holder=owner)
+
+        monkeypatch.setattr("agent.turn_facade_lease.LEASE_WAIT_SECONDS", 5.0)
+        agent = _agent(_Unused(), persistence=handle)
+
+        def stop_on_notice(notice):
+            agent.statuses.append(notice)
+            agent._interrupt_requested = True
+
+        agent.clear_interrupt = lambda: None
+        agent._emit_status = stop_on_notice
+        with caplog.at_level("INFO", logger="run_agent"):
+            admission = _admit(agent)
+        assert admission.early_result is not None
+        assert any("previous turn" in str(s) for s in agent.statuses)
+        # The storage interface's single attempt reports no holder (maintenance/state-db-lock-turn-survival.md).
+        assert "session turn lease wait started: session=s1" in caplog.text
+        assert "holder=unknown" in caplog.text
+        assert "outcome=aborted" in caplog.text
+    finally:
+        close_stores_under(handle.scope.profile_dir)

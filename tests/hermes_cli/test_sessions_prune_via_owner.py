@@ -26,6 +26,7 @@ from persistence_assembly import open_persistence, profile_scope
 from tests.fixtures.storage_holder import raw_holder
 from tests.fixtures.storage_read import session_row, transcript_rows
 from tests.fixtures.storage_seed import seed_messages, seed_session
+from tests.persistence_sqlite.core.test_prune_sql_deadline import _slow_delete
 
 pytestmark = pytest.mark.platforms("posix")  # the holder scan the old path refused on is POSIX-only
 
@@ -177,3 +178,38 @@ async def test_owner_prune_is_local_operator_only(owned_store, grant):
         await connection.close()
     assert refused['error']['message'] == 'permission_denied', refused
     assert session_row(owned_store.handle, 'old-cli') is not None
+
+
+@pytest.mark.asyncio
+async def test_disconnected_prune_client_cannot_leave_unbounded_owner_work(owned_store, monkeypatch):
+    from datetime import datetime
+
+    import hermes_cli.maintenance_window as window
+    import hermes_time
+
+    monkeypatch.setattr(window, 'deletion_window_spec', lambda: '05:00-06:00')
+    monkeypatch.setattr(hermes_time, 'now', lambda: datetime(2026, 11, 10, 5, 1))
+    holder = raw_holder(owned_store.handle)
+    _slow_delete(holder)
+    authority = owned_store.authority
+    connection = _connection(authority, operator=True)
+    request = asyncio.create_task(connection.dispatch({
+        'id': 1, 'method': 'session.prune',
+        'params': {'filters': {'older_than_days': 90}, 'max_seconds': 0.15}}))
+    try:
+        # Cancel after the owner has admitted a separately tracked operation.
+        for _ in range(100):
+            if getattr(authority, '_mutation_tasks', ()) or request.done():
+                break
+            await asyncio.sleep(0.001)
+        assert not request.done(), request.result() if request.done() else None
+        tasks = list(getattr(authority, '_mutation_tasks', ()))
+        assert tasks
+        request.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await request
+    finally:
+        await connection.close()
+    await asyncio.wait_for(asyncio.gather(*tasks), timeout=2)
+    assert not authority._mutation_tasks
+    holder.set_meta('foreground-after-client-disconnect', 'ok')

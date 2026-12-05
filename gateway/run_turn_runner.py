@@ -1681,6 +1681,8 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
         return final_response + "\n" + "\n".join(unique_tags)
 
     def run_sync(self):
+        from agent.turn_timing import mark
+        mark("executor_entry")
         from contextlib import ExitStack
         from gateway.session_policy import bind_turn_workspace, policy_for_source, policy_scope, refused_turn_result
         from gateway.session_api_turn import api_policy_scope
@@ -1832,6 +1834,8 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
             turn_route, platform_key, combined_ephemeral, max_iterations, reasoning_config, pr,
         )
         attach_preflight_fallback(agent, preflight_fallback, pending_fallback_notice)
+        from agent.turn_timing import mark
+        mark("agent_ready")
         state = runner._session_state(ctx.session_key) if ctx.session_key else None
         attended_notice = getattr(getattr(state, "conversation", None), "pending_attended_notice", None)
         # Set every turn (None clears it): a cached agent must not keep a login failure that resolved.
@@ -1851,6 +1855,7 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
         self._emit_and_clear_attended_notice(state, attended_notice)
         try:
             agent_history, observed_group_context, history_media_paths = self._load_turn_history(agent, reused_cached_agent)
+            mark("history_loaded")
             persist_msg, persist_ts = self._prepare_turn_message(agent_history)
             compressions = getattr(getattr(agent, "context_compressor", None), "compression_count", None)
             from gateway.session_cli_turn import run_classic_cli_turn

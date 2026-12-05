@@ -66,15 +66,16 @@ def test_outbox_capacity_failure_does_not_advance_or_discard(tmp_path):
 
 
 def test_worker_turn_wait_callbacks_remain_local(tmp_path):
-    attempts, notices = [], []
+    attempts, notices, holders = [], [], []
     def rpc(method, **params):
         attempts.append(params)
         return {'value': len(attempts) > 1}
     store = RuntimeSessionStore(rpc, {'session_id': 's'}, tmp_path / 'private')
     try:
         assert store.acquire_session_turn_lease('s', 'holder', wait_seconds=3,
-            poll_interval_seconds=.01, on_wait=notices.append)
+            poll_interval_seconds=.01, on_wait=notices.append, on_held=holders.append)
         assert notices and len(attempts) == 2
+        assert not holders  # the worker RPC does not expose the other holder's identity
         assert all(set(row['payload']) == {'holder', 'ttl_seconds'} for row in attempts)
         assert not store.acquire_session_turn_lease('s', 'holder', should_abort=lambda: True)
     finally:
