@@ -151,6 +151,9 @@ def bind_route_entry(agent: Any, entry: dict[str, Any], provider: str, model: st
     so the next turn's ``restore_primary_runtime`` reverts it; raises on a failed swap.
     ``commit_pool_choice=False`` leaves the pool's pick uncounted in ``agent._route_pool_choice``
     for a caller that may still refuse the route (it calls ``.commit()`` once it keeps it)."""
+    from agent.quota_routing import recovery_allowed
+    if not explicit_switch and not recovery_allowed(agent, provider, model):
+        return None
     pinned = getattr(agent, "_pinned_fallback_model", None)
     if not explicit_switch and isinstance(pinned, str) and pinned:
         from hermes_cli.fallback_config import same_fallback_model
@@ -179,6 +182,10 @@ def bind_route_entry(agent: Any, entry: dict[str, Any], provider: str, model: st
         elif not api_mode_explicit and api_mode == "chat_completions":
             api_mode = _fallback_api_mode_resolved(agent, provider, model, base_url)
 
+    if not explicit_switch and not recovery_allowed(agent, provider, model):
+        if client is not getattr(agent, "client", None):
+            _close_failed_route_client(agent, client)
+        return None
     if (
         not explicit_switch
         and isinstance(pinned, str)

@@ -1508,3 +1508,22 @@ Contract tests: `tests/gateway/test_admission_canary.py`, `tests/hermes_cli/test
   Keep the fork's existing cooldown order and dispatch locations.
 - Guard: `tests/hermes_cli/kanban_db/test_respawn_guard.py`.
 - Retire on sync once the upstream guard passes the fork's neutral-reclaim regression.
+
+## Bare webhook path under multiplexing
+
+- Fork patch identity: `release-defects`.
+- On a multiplexed gateway, a script route posted to the bare `/webhooks/<route>` path never ran
+  its script. `WebhookAdapter._profile_scope` returned a no-op without a `/p/<profile>/` prefix,
+  so `build_subprocess_env` read passthrough secrets with no scope bound and raised
+  `UnscopedSecretError`. The event was logged as `script execution failed` and dropped. The
+  public webhook tunnel forwards only bare `/webhooks/*` paths, so every script route on it was
+  dead. Gateway logs from 2026-12-03 show the failure for the `healthchecks` route.
+- A bare path is the default profile's route (`_route_allows_profile`), so under multiplexing it
+  binds the default profile's scope, even when a named profile launched the host. Single-profile
+  gateways keep the no-op.
+- Guard: `test_bare_path_script_runs_under_default_profile_scope` in
+  `tests/gateway/test_webhook_adapter.py` exercises both launch profiles through the bare HTTP
+  path without the route-authority fixture masking the absent scope.
+- Upstream-origin: upstream `main` has the same no-op. [Upstream PR #128425](https://github.com/NousResearch/hermes-agent/pull/128425)
+  proposes binding the launch profile instead. Retire when upstream binds the route owner even
+  when default did not launch the host.

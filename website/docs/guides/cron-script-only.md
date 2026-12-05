@@ -77,6 +77,7 @@ cronjob(
     script="memory-watchdog.sh",
     no_agent=True,
     deliver="telegram",
+    user_delivery_reason="Each alert indicates memory pressure the operator must investigate.",
     name="memory-watchdog",
 )
 ```
@@ -127,6 +128,7 @@ hermes cron create "every 5m" \
   --no-agent \
   --script memory-watchdog.sh \
   --deliver telegram \
+  --user-delivery-reason "Each alert indicates memory pressure the operator must investigate." \
   --name "memory-watchdog"
 
 # 3. Verify
@@ -178,7 +180,7 @@ hermes cron create "0 8 * * *" \
   --no-agent \
   --script daily-report.py \
   --interpreter ~/venvs/hermes-reporting/bin/python \
-  --deliver telegram
+  --deliver local
 ```
 
 Like `--model`, this is a user-owned setting: set it with `hermes cron create/edit`; the agent's `cronjob` tool can't.
@@ -207,6 +209,8 @@ hermes cron create "30m"             # one-shot: run once in 30 minutes
 See the [cron feature reference](../user-guide/features/cron.md) for the full syntax.
 
 ## Delivery Targets
+
+Script-only jobs default to `local`, including failure notices unless you set a separate failure route. To send unscreened output or failures to chat or to another profile's Bot Chat, supply `--user-delivery-reason` on create or edit (`user_delivery_reason` in the `cronjob` tool). The job's own `bot-chat` needs no reason. Scheduler notices about a missed run still reach the job's origin, because those report a deadline the job never ran for, not script output. Explain why each unsilenced run matters to the recipient. If deciding what to surface takes judgment, use an agent-screened job instead.
 
 `--deliver` accepts everything the gateway knows about. Some common shapes:
 
@@ -255,6 +259,7 @@ hermes cron create "*/15 * * * *" \
   --no-agent \
   --script disk-alert.sh \
   --deliver telegram \
+  --user-delivery-reason "Each alert requires the operator to free disk space." \
   --name "disk-alert"
 ```
 

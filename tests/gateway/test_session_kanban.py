@@ -36,6 +36,24 @@ def _claimed_card(tmp_path, monkeypatch, **task_fields):
     return task, workspace, connection, params
 
 
+def test_enabled_claim_without_grok_state_fences_the_actual_profile_default(tmp_path, monkeypatch):
+    from agent.quota_routing import pin_from_payload
+    from gateway.session_kanban import build_kanban_policy
+    from persistence_assembly import open_persistence, profile_scope
+
+    _, _, connection, params = _claimed_card(tmp_path, monkeypatch)
+    connection.authority.persistence = open_persistence(profile_scope(home=tmp_path / 'owner'), eager=True)
+    config = {'model': {'default': 'sol-model', 'provider': 'custom'}, 'quota_routing': {
+        'enabled': True, 'routes': [{'provider': 'custom', 'model': 'sol-model', 'family': 'sol', 'lane': 'included'}]}}
+    try:
+        policy, _ = build_kanban_policy(connection, params, config)
+        pin = pin_from_payload(json.loads(policy.kanban_json)['quota_admission'], policy.config())
+        assert pin is not None and pin.route is not None
+        assert pin.execution_id and pin.route.model == policy.model == 'sol-model'
+    finally:
+        connection.authority.persistence.close()
+
+
 def test_claim_freezes_task_policy_and_rejects_forgery(tmp_path, monkeypatch):
     from persistence.core.errors import AuthorityRefusal
     task, workspace, connection, params = _claimed_card(

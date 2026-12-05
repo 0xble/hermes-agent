@@ -1,0 +1,194 @@
+"""When ``tool_search`` may skip the hosted connector search.
+
+The hosted search is a network call on every ``tool_search``. Two cases make it pure cost:
+
+* The account has no connected hosted app. The count is read from the connector list, kept per
+  profile for ``CONNECTED_TTL_SECONDS``, and dropped whenever ``manage_connections`` runs or an
+  app finishes connecting, so a fresh connection is searched on the next call.
+* The gateway just failed. After an ``unreachable`` result the search is skipped for
+  ``BREAKER_COOLDOWN_SECONDS``; the first call after that tries again.
+
+Everything here is best effort: a failed count read means "unknown", and unknown never skips.
+"""
+from __future__ import annotations
+
+import logging
+import threading
+import time
+from dataclasses import dataclass
+from typing import Any, Iterable, Optional
+
+from hermes_constants import get_hermes_home, hermes_home_key
+
+logger = logging.getLogger(__name__)
+
+CONNECTED_TTL_SECONDS = 300.0
+BREAKER_COOLDOWN_SECONDS = 300.0
+COUNT_READ_TIMEOUT_SECONDS = 5.0
+
+NONE_CONNECTED = "none_connected"
+BREAKER_OPEN = "breaker_open"
+
+
+@dataclass
+class _ProfileState:
+    connected: Optional[int] = None
+    counted_at: float = 0.0
+    opened_at: Optional[float] = None
+    generation: int = 0
+    count_read_inflight: bool = False
+    search_serial: int = 0
+    latest_search: Optional[int] = None
+    timed_out_search: Optional[int] = None
+
+
+_states: dict[str, _ProfileState] = {}
+_lock = threading.Lock()
+
+
+def _state() -> _ProfileState:
+    key = hermes_home_key(get_hermes_home())
+    with _lock:
+        return _states.setdefault(key, _ProfileState())
+
+
+def _count_is_fresh(state: _ProfileState, now: float) -> bool:
+    return state.connected is not None and now - state.counted_at < CONNECTED_TTL_SECONDS
+
+
+def skip_reason() -> Optional[str]:
+    """Why to skip the hosted search now, without any network: ``NONE_CONNECTED``,
+    ``BREAKER_OPEN``, or None to search."""
+    state, now = _state(), time.monotonic()
+    with _lock:
+        if _count_is_fresh(state, now) and state.connected == 0:
+            return NONE_CONNECTED
+        if state.opened_at is not None and now - state.opened_at < BREAKER_COOLDOWN_SECONDS:
+            return BREAKER_OPEN
+    return None
+
+
+def needs_count() -> bool:
+    state = _state()
+    with _lock:
+        return not _count_is_fresh(state, time.monotonic())
+
+
+def begin_search() -> tuple[int, int]:
+    """Return a token for a hosted search attempt in this profile.
+
+    The token prevents a late worker from changing breaker state after a newer
+    search or a connection-state invalidation has superseded it.
+    """
+    state = _state()
+    with _lock:
+        state.search_serial += 1
+        state.latest_search = state.search_serial
+        state.timed_out_search = None
+        return state.generation, state.search_serial
+
+
+def read_connected_count(call: Optional[Any] = None) -> Optional[int]:
+    """Read and remember how many hosted apps are connected; None when it cannot be known.
+    Never creates an identity: with none yet, or connectors off, it reads nothing."""
+    from tools.connectors.gateway.config import connectors_available, guest_identity_pending
+    from tools.connectors.gateway.errors import ToolGatewayError
+
+    state = _state()
+    with _lock:
+        if _count_is_fresh(state, time.monotonic()):
+            return state.connected
+        if state.count_read_inflight:
+            return None
+        state.count_read_inflight = True
+        generation = state.generation
+
+    try:
+        if not connectors_available() or guest_identity_pending():
+            return None
+        from tools.connectors.gateway.client import ConnectorClient
+
+        rows = ConnectorClient(call=call).list_connectors(timeout=COUNT_READ_TIMEOUT_SECONDS)
+    except ToolGatewayError as exc:
+        logger.debug("connected-app count for tool_search failed: %s", exc)
+        return None
+    except Exception:
+        # Best-effort boundary: an unknown count only means "search", so log and carry on.
+        logger.warning("connected-app count for tool_search failed unexpectedly", exc_info=True)
+        return None
+    finally:
+        _finish_count_read()
+    count = sum(1 for row in rows if isinstance(row, dict) and row.get("connected"))
+    with _lock:
+        # A status read or connection action may have invalidated this request
+        # while the gateway was in flight. Never publish its older snapshot.
+        if state.generation == generation:
+            state.connected, state.counted_at = count, time.monotonic()
+    return count
+
+
+def _finish_count_read() -> None:
+    state = _state()
+    with _lock:
+        state.count_read_inflight = False
+
+
+def note_connector_rows(rows: Iterable[Any], *, invalidate: bool = True) -> int:
+    """Remember the connected count from a connector list read anywhere in this profile.
+
+    A direct count read is the observation belonging to the current search and
+    must not invalidate that search's token. Status reads, which may race a
+    worker that started earlier, keep the default invalidation behavior.
+    """
+    count = sum(1 for row in rows if isinstance(row, dict) and row.get("connected"))
+    state = _state()
+    with _lock:
+        if invalidate:
+            state.generation += 1
+        state.connected, state.counted_at = count, time.monotonic()
+        if invalidate:
+            state.opened_at = None
+    return count
+
+
+def forget_connected_count() -> None:
+    """A connection may have changed: the next search reads the count again."""
+    state = _state()
+    with _lock:
+        state.generation += 1
+        state.connected = None
+        state.counted_at = 0.0
+        # A completed manage_connections action is a fresh gateway signal. Do
+        # not hide a newly connected app behind an older breaker window.
+        state.opened_at = None
+
+
+def record_search_outcome(failure: Optional[str], token: Optional[tuple[int, int]] = None) -> None:
+    """Open the breaker on an unreachable gateway; any other outcome closes it."""
+    from tools.connectors.gateway.bridge import UNREACHABLE
+
+    state = _state()
+    with _lock:
+        if token is not None:
+            generation, serial = token
+            if (generation != state.generation or serial != state.latest_search or
+                    serial == state.timed_out_search):
+                return
+        state.opened_at = time.monotonic() if failure == UNREACHABLE else None
+
+
+def record_search_timeout(token: tuple[int, int]) -> None:
+    """Open the breaker and mark a timed-out attempt immutable against late results."""
+    state = _state()
+    with _lock:
+        generation, serial = token
+        if generation != state.generation or serial != state.latest_search:
+            return
+        state.timed_out_search = serial
+        state.opened_at = time.monotonic()
+
+
+def reset() -> None:
+    """Forget every profile's count and breaker (tests)."""
+    with _lock:
+        _states.clear()

@@ -77,3 +77,17 @@ KANBAN_DEFAULTS = {
     # activity for this many days so stale rows aren't scanned forever. 0 = off.
     "done_sub_retention_days": 30,
 }
+
+# ``quota_routing``: the session-start family picker for cron, Kanban and delegated workers
+# (website/docs/user-guide/features/quota-routing.md). Off by default.
+DEFAULT_QUOTA_ROUTING = {
+    "enabled": False,
+    # One row per route: provider, model glob, family (sol|claude|grok) and billing lane
+    # (included|paid|unknown). Admission and every automatic recovery read this table.
+    "routes": [],
+    # The concrete Grok route admitted in its final 48 hours, and the burn job's state directory
+    # ("" = <HERMES_HOME>/state/quota-burn) with its sample interval.
+    "grok": {"provider": "", "model": "", "state_dir": "", "poll_interval_seconds": 300},
+}
+
+BACKGROUND_WORK_DEFAULTS = {"quota_routing": DEFAULT_QUOTA_ROUTING, "kanban": KANBAN_DEFAULTS}

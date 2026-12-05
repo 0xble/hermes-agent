@@ -2066,6 +2066,9 @@ def switch_model(
     from agent.chat_completion_helpers import _reset_stale_streak
     _reset_stale_streak(agent)
     agent._primary_runtime = _build_primary_runtime_snapshot(agent, api_mode)
+    # An explicit /model replaces the automatic family pin durably (user override).
+    from agent.quota_routing import clear_fence
+    clear_fence(agent)
     _finish_switch(agent, new_provider, old_norm, new_norm)
     logger.info(
         "Model switched in-place: %s (%s) -> %s (%s)",
