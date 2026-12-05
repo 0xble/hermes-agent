@@ -65,7 +65,8 @@ def test_io_dec3_unbacked_followup_promise_is_held_then_replaced(monkeypatch):
     agent._emit_interim_assistant_message.assert_not_called()
 
     retried = _gate(agent, messages, IO_DEC3_PROMISE)
-    assert not retried.continue_turn and retried.final_response == PROMISE_STOP_BLOCKER
+    assert not retried.continue_turn and retried.final_response.endswith(PROMISE_STOP_BLOCKER)
+    assert "I'm checking" in retried.final_response
     _drop_verification_continuation_scaffolding(messages)
     assert all(not row.get("_promise_stop_synthetic") for row in messages)
 
@@ -110,6 +111,8 @@ def test_kanban_goal_loop_results_without_a_live_wake_are_not_handles(handle):
     "I'll let you know the form never fired.",
     "I'll report back what I found: the form never fired.",
     'Suggested reply: "I’ll post the answers here."',
+    "I'll share the full list here:\n1. Joe\n2. Ana",
+    "We'll send Joe the replay link once he's tagged.",
 ])
 def test_ordinary_replies_are_unchanged(text):
     verdict = _gate(_agent(), _turn(), text)
@@ -163,6 +166,23 @@ def test_anchored_turn_ignores_an_earlier_turn_handle_behind_scaffolding_text():
     assert _gate(agent, messages, IO_DEC3_PROMISE).continue_turn
 
 
+def test_compression_reanchor_past_the_user_row_keeps_this_turns_handle():
+    messages = _turn(("delegate_task", {}, {"status": "dispatched", "mode": "background", "delegation_id": "d1"}))
+    agent = _agent()
+    # Mid-turn compression adopts a durable parent and re-anchors at the tail, not at a user row.
+    agent._persist_user_message_idx = len(messages) - 1
+    assert not _gate(agent, messages, IO_DEC3_PROMISE).continue_turn
+
+
+def test_withdrawn_promise_keeps_the_real_results():
+    from agent.promise_stop import withdraw_promise
+
+    text = "Joe's form never fired, so he has no link. I'll post the Demio answer here later."
+    assert withdraw_promise(text) == f"Joe's form never fired, so he has no link.\n\n{PROMISE_STOP_BLOCKER}"
+    assert withdraw_promise(IO_DEC3_PROMISE).startswith("I'm checking what the No-Show workflow")
+    assert withdraw_promise("I'll post both answers here.") == PROMISE_STOP_BLOCKER
+
+
 def test_consumed_background_completion_is_not_a_wake(monkeypatch):
     from tools.process_registry import process_registry
     handle = ("terminal", {}, {"session_id": "proc_consumed", "notify_on_complete": True})
@@ -204,5 +224,5 @@ def test_codex_app_server_reply_is_guarded(monkeypatch):
     agent._hold_stream = False
     monkeypatch.setattr("agent.turn_finalizer.apply_llm_output_transform", lambda a, text, **kw: (text, False, None))
     reply = codex_runtime._transform_codex_reply(agent, turn, "t1")
-    assert reply["final_response"] == PROMISE_STOP_BLOCKER
-    assert turn.projected_messages[0]["content"] == PROMISE_STOP_BLOCKER
+    assert reply["final_response"].endswith(PROMISE_STOP_BLOCKER)
+    assert "I'm checking" in turn.projected_messages[0]["content"]

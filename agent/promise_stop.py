@@ -11,16 +11,20 @@ logger = logging.getLogger(__name__)
 
 # Prefer a missed match to rewriting normal replies such as "I'll share what I found: …".
 # Posting is ambiguous unless the model names a later time or the current delivery location.
+# Posting/sending is first-person singular only ("we'll send Joe the link once…" describes a
+# workflow), and "here:" introduces content delivered now, not later.
 _PROMISE_RE = re.compile(
-    r"\b(?:i|we)(?:['’]ll| will)\s+"
+    r"\b(?:(?:i|we)(?:['’]ll| will)\s+"
     r"(?:follow[\s-]up(?![^.!?\n]{0,80}\bnow\b)|"
     r"(?:report|circle)\s+back\s+(?:later|tomorrow|when|once)|"
     r"let you know\s+(?:later|tomorrow|when|once)|"
     r"get back to you\s+(?:later|tomorrow|when|once)|"
-    r"(?:post|share|send)\b[^.!?\n:]{0,100}\b(?:here|in this thread|later|tomorrow|when|once)"
-    r"|update you\s+(?:later|tomorrow|when|once))\b",
+    r"update you\s+(?:later|tomorrow|when|once))|"
+    r"i(?:['’]ll| will)\s+(?:post|share|send)\b[^.!?\n:]{0,100}\b"
+    r"(?:here|in this thread|later|tomorrow|when|once)(?![^.!?\n]*:))\b",
     re.IGNORECASE,
 )
+_PROMISE_SENTENCE_RE = re.compile(r"[^.!?\n]*(?:" + _PROMISE_RE.pattern + r")[^.!?\n]*[.!?]?[ \t]*", re.IGNORECASE)
 # Don't treat a promise quoted in a draft, block quote or code sample as the agent's own.
 _QUOTED_RE = re.compile(r'```[\s\S]*?(?:```|\Z)|`[^`\n]+`|(?m:^\s*>[^\n]*)|"[^"\n]+"|“[^”\n]+”')
 _WAKE_TOOLS = frozenset({
@@ -41,6 +45,15 @@ PROMISE_STOP_NUDGE = (
 
 def reply_promises_followup(text: Any) -> bool:
     return isinstance(text, str) and bool(_PROMISE_RE.search(_QUOTED_RE.sub("\n", text)))
+
+
+def withdraw_promise(text: str) -> str:
+    """Keep a held reply's real content: drop only its unbacked promise sentences, then say the
+    follow-up was not arranged. Falls back to the blocker alone when nothing else is left."""
+    rest = _PROMISE_SENTENCE_RE.sub("", text).strip()
+    if not rest or reply_promises_followup(rest):
+        return PROMISE_STOP_BLOCKER
+    return f"{rest}\n\n{PROMISE_STOP_BLOCKER}"
 
 
 def _object(value: Any) -> dict:
@@ -163,8 +176,11 @@ def turn_has_wake_handle(messages: list[dict], turn_user_idx: int | None = None)
 
     # The turn's anchored user row is the boundary. Inferring it from user-row text would let a
     # new input that looks like scaffolding reuse an earlier turn's handle.
+    # Compression can re-anchor the index past the turn's user row; then the boundary is unknown
+    # and the scan falls back to the latest real user row.
     anchored = False
-    if isinstance(turn_user_idx, int) and 0 <= turn_user_idx < len(messages):
+    if (isinstance(turn_user_idx, int) and 0 <= turn_user_idx < len(messages)
+            and messages[turn_user_idx].get("role") == "user"):
         anchored, messages = True, messages[turn_user_idx + 1:]
     results: dict[str, Any] = {}
     for row in reversed(messages):

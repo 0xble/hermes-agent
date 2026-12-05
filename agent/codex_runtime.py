@@ -756,15 +756,15 @@ def _transform_codex_reply(agent, turn, turn_id: Any) -> dict[str, Any]:
     user never saw) are typed hidden for every history load."""
     held = getattr(agent, "_hold_stream", False)
     if turn.final_text:
-        from agent.promise_stop import PROMISE_STOP_BLOCKER, promise_guard_applies, reply_promises_followup, turn_has_wake_handle
-        # Projected rows are this turn only. Codex cannot reach Hermes wake tools, so it fails closed.
+        from agent.promise_stop import promise_guard_applies, reply_promises_followup, turn_has_wake_handle, withdraw_promise
+        # Projected rows are this turn only. Codex has no recovery iteration here, so it fails closed.
         if (reply_promises_followup(turn.final_text) and promise_guard_applies(agent)
                 and not turn_has_wake_handle(turn.projected_messages or [])):
             original = turn.final_text
-            turn.final_text = PROMISE_STOP_BLOCKER
+            turn.final_text = withdraw_promise(original)
             for message in reversed(turn.projected_messages or []):
                 if message.get("role") == "assistant" and message.get("content") == original:
-                    message["content"] = PROMISE_STOP_BLOCKER
+                    message["content"] = turn.final_text
                     break
             logger.info("Unbacked follow-up promise replaced on codex app-server path")
     if not turn.final_text or (turn.interrupted and not held):

@@ -24,7 +24,7 @@ class GatewayNotificationsMixin:
         platform = getattr(getattr(source, "platform", None), "value", getattr(source, "platform", None))
         kind = evt.get("type")
         if (
-            not platform or platform in NON_MESSAGING_SESSION_SURFACES or not getattr(source, "thread_id", None)
+            not platform or platform in NON_MESSAGING_SESSION_SURFACES
             or kind not in ("completion", "async_delegation") or evt.get("task_failure_notice")
             or not self._completion_is_failure(evt)
         ):
@@ -37,7 +37,7 @@ class GatewayNotificationsMixin:
             blocker = "I couldn't finish the follow-up because the background process stopped without a result."
         metadata.update(background_completion_blocker=blocker, notification_category="result")
         return (text + "\n\n[This is a failed completion of your own background work. "
-                "Continue if you can. Otherwise report the blocker in this thread, not NO_REPLY.]")
+                "Continue if you can. Otherwise report the blocker in this conversation, not NO_REPLY.]")
 
     @dataclasses.dataclass
     class _CompletionClaim:

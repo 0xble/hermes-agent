@@ -24,7 +24,7 @@ from typing import Any, Dict, List, Optional
 from agent.message_metadata import append_message
 from agent.promise_stop import (
     PROMISE_STOP_BLOCKER, PROMISE_STOP_FLAG, PROMISE_STOP_NUDGE,
-    promise_guard_applies, reply_promises_followup, turn_has_wake_handle,
+    promise_guard_applies, reply_promises_followup, turn_has_wake_handle, withdraw_promise,
 )
 
 logger = logging.getLogger("agent.conversation_loop")
@@ -139,6 +139,20 @@ def _append_interim_answer(agent, final_msg, messages, conversation_history, flu
         logger.debug(flush_fail_msg, exc_info=True)
 
 
+def _retract_streamed_reply(agent) -> None:
+    """A held reply may already be on screen as a streamed preview: withdraw it, so the user never
+    keeps an unbacked promise and the recovery answer starts a fresh message."""
+    if not getattr(agent, "_display_streamed_assistant_text", ""):
+        return
+    retract = getattr(agent, "stream_retract_callback", None)
+    if callable(retract):
+        try:
+            retract()
+        except Exception:
+            logger.debug("streamed promise retract failed", exc_info=True)
+    agent._current_streamed_assistant_text = ""
+
+
 def apply_stop_gates(
     agent: Any, final_msg: dict[str, Any], *, final_response: Any, messages: list[dict[str, Any]],
     conversation_history: Any, pending_verification_response: Any,
@@ -168,6 +182,7 @@ def apply_stop_gates(
 
     if (reply_promises_followup(final_response) and promise_guard_applies(agent)
             and not turn_has_wake_handle(messages, getattr(agent, "_persist_user_message_idx", None))):
+        _retract_streamed_reply(agent)
         if not getattr(agent, "_promise_stop_nudges", 0):
             agent._promise_stop_nudges = 1
             append_message(messages, {**final_msg, PROMISE_STOP_FLAG: True})
@@ -176,7 +191,7 @@ def apply_stop_gates(
             logger.info("Unbacked follow-up promise held; requesting one recovery iteration")
             return StopGateVerdict(True, None, PROMISE_STOP_BLOCKER, False)
         # Bounded retry, not a fail-open. Drop the provider's original replay carriers too.
-        final_response = PROMISE_STOP_BLOCKER
+        final_response = withdraw_promise(final_response)
         final_msg.clear()
         final_msg.update(role="assistant", content=final_response)
         logger.info("Unbacked follow-up promise replaced after recovery iteration")

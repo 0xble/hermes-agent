@@ -855,6 +855,9 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
             agent.tool_complete_callback = self.combined_tool_complete_callback
         agent.step_callback = ctx._step_callback_sync if (ctx._hooks_ref.loaded_hooks or self._approval_owner is not None) else None
         agent.stream_delta_callback = stream_delta_cb
+        _consumer = ctx.stream_consumer_holder[0]
+        agent.stream_retract_callback = (
+            _consumer.retract_segment if _consumer and getattr(_consumer, "stream_deltas_enabled", False) else None)
         agent.interim_assistant_callback = interim_assistant_cb if want_interim_messages else None
         agent._gateway_interim_messages_enabled = bool(want_interim_messages)
         agent._session_interim_assistant_messages_enabled = bool(getattr(ctx, "interim_assistant_messages_enabled", False))
@@ -935,7 +938,7 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
             agent.tool_start_callback = None
             agent.tool_complete_callback = None
             # Keep diagnostic observers installed; concrete sinks veto display.
-            agent.stream_delta_callback = None
+            agent.stream_delta_callback = agent.stream_retract_callback = None
             agent.interim_assistant_callback = None
             agent.clarify_context_callback = None
             agent.thinking_progress = False
