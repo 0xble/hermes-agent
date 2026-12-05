@@ -74,7 +74,7 @@ def _cards(n, *, mode="wake", thread=THREAD, chat=CHAT, board=None,
             kbn.add_notify_sub(conn, task_id=tid, platform=platform, chat_id=chat, thread_id=thread,
                                chat_type=chat_type, delivery_mode=mode, user_id=user_id,
                                delivery_metadata=delivery_metadata)
-            kb.complete_task(conn, tid, summary=f"handoff {i}")
+            kb.complete_task(conn, tid, summary=f"handoff for {tid}")
             tids.append(tid)
         return tids
     finally:
@@ -102,21 +102,24 @@ def _unseen(tid, thread=THREAD, chat=CHAT):
 def test_a_burst_of_notices_for_one_topic_runs_one_turn_listing_every_card(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "burst.db"))
     kb.init_db()
-    tids = _cards(4)
+    first = _cards(1)
+    _age_events(2)
     adapter = RecordingAdapter()
     runner = _runner(adapter)
+    now = time.time()
 
-    # The burst is still arriving: its claims wait for it to settle.
-    asyncio.run(_tick(monkeypatch, runner))
-    assert adapter.turns == []
-    assert all(_unseen(tid) for tid in tids)
+    # The first notice lands just before a poll, and the rest arrive before the next poll.
+    asyncio.run(_tick(monkeypatch, runner, at=now))
+    later = _cards(3)
+    tids = first + later
+    asyncio.run(_tick(monkeypatch, runner, at=now + 5))
 
     # Settled: one turn names all 4 cards and carries each handoff, and every cursor advances.
     asyncio.run(_tick(monkeypatch, runner, at=time.time() + QUIET + 1))
     assert len(adapter.turns) == 1
     turn = adapter.turns[0]
-    for i, tid in enumerate(tids):
-        assert tid in turn and f"handoff {i}" in turn
+    for tid in tids:
+        assert f"Task {tid} completed" in turn and f"handoff for {tid}" in turn
     assert "4 cards" in turn
     assert all(_unseen(tid) == [] for tid in tids)
 
@@ -170,12 +173,15 @@ def test_matching_slack_thread_ids_do_not_batch_across_workspaces(tmp_path, monk
     assert all(tid not in second_turn for tid in first)
 
 
-def test_a_lone_card_wakes_at_once_with_the_single_card_text(tmp_path, monkeypatch):
+def test_a_lone_card_keeps_the_single_card_text_after_the_quiet_window(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "lone.db"))
     kb.init_db()
     [tid] = _cards(1)
     adapter = RecordingAdapter()
-    asyncio.run(_tick(monkeypatch, _runner(adapter)))
+    runner = _runner(adapter)
+    asyncio.run(_tick(monkeypatch, runner))
+    assert adapter.turns == []
+    asyncio.run(_tick(monkeypatch, runner, at=time.time() + QUIET + 1))
     assert len(adapter.turns) == 1
     assert adapter.turns[0].startswith(f"[kanban] Task {tid} completed.")
 

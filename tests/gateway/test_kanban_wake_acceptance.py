@@ -15,6 +15,9 @@ from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_notify as kbn
 
 
+pytestmark = pytest.mark.usefixtures("settled_kanban_wakes")
+
+
 def setup_route(raft=False):
     if raft:
         from plugins.platforms.raft.adapter import RaftAdapter
