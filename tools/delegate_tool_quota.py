@@ -8,14 +8,10 @@ a profile route is an explicit pin and is never managed.
 
 from __future__ import annotations
 
-import logging
 from dataclasses import replace
 from typing import Any, Mapping, Optional
 
 from agent import quota_routing as qr
-
-logger = logging.getLogger(__name__)
-
 
 def _role(task: Mapping[str, Any], route: Any) -> str:
     option = task.get("option")
@@ -42,10 +38,18 @@ def _default(route: Any, parent_agent: Any, config: Mapping[str, Any]) -> Option
     return own
 
 
-def _rerouted(route: Any, target: qr.Route, parent_agent: Any) -> Any:
+def resolve_pin(route: Any, target: qr.Route, parent_agent: Any) -> Any:
     from tools.delegate_tool_routes import route_for_config
+    expected = (target.provider, target.model)
+    if route is not None and (route.creds.get("provider"), route.creds.get("model")) == expected:
+        return route
     cfg = {"provider": target.provider, "model": target.model, "fallback_providers": [], "_model_pinned": True}
     resolved = route_for_config(cfg, parent_agent)
+    provider = resolved.creds.get("requested_provider") or resolved.creds.get("provider")
+    if (provider, resolved.creds.get("model")) != expected:
+        raise qr.RouteRefused(f"Delegation resolver did not preserve the admitted route {target.provider}/{target.model}")
+    if route is None:
+        return resolved
     return replace(route, creds=resolved.creds, routing_cfg=resolved.routing_cfg)
 
 
@@ -58,6 +62,8 @@ def admit_child(parent_agent: Any, task: Mapping[str, Any], index: int, route: A
         return route, {}
     explicit = bool(task.get("model")) or route.profile_home is not None
     role = _role(task, route)
+    if explicit or role not in qr.ELIGIBLE_ROLES:
+        return route, {}
     default = _default(route, parent_agent, config)
     parent_key = _parent_key(parent_agent)
     from agent.runtime_session_store import is_worker_process
@@ -70,21 +76,22 @@ def admit_child(parent_agent: Any, task: Mapping[str, Any], index: int, route: A
     work = qr.Work(qr.Surface.DELEGATION, key, role, session_id, explicit, default, inherited)
     db = getattr(parent_agent, "_session_db", None)
     admitted = qr.admit(work, config, db, lambda ok: qr.read_quota_state(config, store_ok=ok))
+    target = qr.require_route(admitted)
     pin = qr.agent_pin(admitted, config, key)
-    if admitted.route is None:
-        return route, {}
-    current = (str(route.creds.get("provider") or ""), str(route.creds.get("model") or ""))
-    if current != (admitted.route.provider, admitted.route.model):
-        try:
-            route = _rerouted(route, admitted.route, parent_agent)
-        except ValueError as exc:
-            logger.warning("delegation child %d: quota route %s/%s unresolvable (%s)", index,
-                           admitted.route.provider, admitted.route.model, exc)
-            return route, {}
+    route = resolve_pin(route, target, parent_agent)
     kwargs: dict[str, Any] = {"quota_admission": pin}
     if session_id:
         kwargs["session_id"] = session_id
     return route, kwargs
+
+
+def resume_pin(spec: Mapping[str, Any], parent_agent: Any, route: Any = None) -> tuple[qr.AgentPin, Any]:
+    """Rebuild the original admission without picking a family or minting another execution id."""
+    from tools.delegate_tool_routes import _full_config
+    pin = qr.pin_from_payload(spec.get("quota_admission"), _full_config())
+    if pin is None or pin.route is None or not qr.Fence(pin.route, pin.config).allows(pin.route.provider, pin.route.model):
+        raise qr.RouteRefused("The delegated session's admitted route is no longer available")
+    return pin, resolve_pin(route, pin.route, parent_agent)
 
 
 def _new_session_id() -> str:

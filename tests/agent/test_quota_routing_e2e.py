@@ -347,3 +347,60 @@ def test_kanban_claim_admits_and_the_worker_rebuilds_the_same_pin(db, monkeypatc
 
 def test_kanban_card_override_is_never_managed(db):
     assert _kanban_call(db, override="@sol") is None
+
+
+def test_refusal_never_leaves_delegation_on_grok(db, monkeypatch):
+    admit_child, resolved = _delegation(monkeypatch)
+    burn_state(IN_WINDOW, fenced=False)
+    monkeypatch.setattr(qr, "read_quota_state", lambda cfg, store_ok: reader(IN_WINDOW)(store_ok))
+    grok = _task_route("xai-oauth", "grok-4.3")
+    task = {"goal": "g", "option": "worker"}
+    with pytest.raises(qr.RouteRefused, match="no classified non-Grok default"):
+        admit_child(_parent(db), task, 0, grok, "deleg_refused")
+    assert resolved == []
+
+
+def test_managed_delegation_resolution_failure_never_returns_unfenced_route(db, monkeypatch):
+    admit_child, _ = _delegation(monkeypatch)
+    burn_state(IN_WINDOW, fenced=False)
+    monkeypatch.setattr(qr, "read_quota_state", lambda cfg, store_ok: reader(IN_WINDOW)(store_ok))
+
+    def unresolved(*args):
+        raise ValueError("unavailable test provider")
+
+    monkeypatch.setattr("tools.delegate_tool_routes.route_for_config", unresolved)
+    with pytest.raises(ValueError, match="unavailable test provider"):
+        admit_child(_parent(db, SOL), {"goal": "g", "option": "worker"}, 0,
+                    _task_route("xai-oauth", "grok-4.3"), "deleg_failed")
+
+
+def test_delegation_durable_resume_keeps_admission_after_reset(db, monkeypatch):
+    from tools.delegate_tool_continue import _durable_spec
+    from tools.delegate_tool_quota import resume_pin
+    from tools.delegate_tool_resumable import _spec
+
+    admit_child, _ = _delegation(monkeypatch)
+    burn_state(IN_WINDOW)
+    monkeypatch.setattr(qr, "read_quota_state", lambda cfg, store_ok: reader(IN_WINDOW)(store_ok))
+    parent = _parent(db)
+    route, kwargs = admit_child(parent, {"goal": "g", "option": "worker"}, 0, _task_route(), "deleg_resume")
+    admitted = kwargs["quota_admission"]
+    child = SimpleNamespace(session_id=kwargs["session_id"], model=route.creds["model"],
+                            _delegate_resume={"route": route, "quota_admission": qr.pin_payload(admitted)})
+    record = json.loads(json.dumps(_spec(child)))
+    burn_state(RESET + timedelta(hours=1), fenced=False)
+    spec, err = _durable_spec("child", record, parent)
+    assert err is None and spec is not None
+    pin, rebuilt = resume_pin(spec, parent, spec["route"])
+    assert pin == admitted
+    assert rebuilt.creds["model"] == admitted.route.model
+    assert pin.route is not None and not qr.Fence(pin.route, pin.config).allows(SOL.provider, SOL.model)
+
+
+@pytest.mark.parametrize("malformed", [None, 42, {"grok": {"records": []}}])
+def test_malformed_burn_state_uses_fenced_default(db, malformed):
+    burn_state(IN_WINDOW)
+    path = get_hermes_home() / "state" / "quota-burn" / "state.json"
+    path.write_text(json.dumps({"pools": malformed, "writes_fenced": True}))
+    admitted = qr.admit(work(), CONFIG, db, reader(IN_WINDOW))
+    assert admitted.route == SOL

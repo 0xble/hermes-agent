@@ -2452,18 +2452,16 @@ def _admit_cron_route(job: dict, job_id: str, jc: _CronJobConfig, setup: _CronAg
         return jc
     from gateway.session_cron import current_execution
     execution = current_execution()
-    if execution is None or execution[2] != job_id or not execution[3]:
-        return jc
+    owns_execution = execution is not None and execution[2] == job_id and bool(execution[3])
     model_cfg = jc.model_cfg if isinstance(jc.model_cfg, dict) else {}
     provider = jc.cron_default_provider or str(model_cfg.get("provider") or "")
     default = qr.route_for(provider, jc.model, jc.cfg)
-    work = qr.Work(qr.Surface.CRON, (job_id, str(execution[3])), "cron", execution[1], False, default)
+    key = (job_id, str(execution[3])) if owns_execution else ()
+    work = qr.Work(qr.Surface.CRON, key, "cron", execution[1] if owns_execution else None, False, default)
     # The run's canonical owner store; without one the admission refuses Grok (store_down).
     admitted = qr.admit(work, jc.cfg, session_db, lambda ok: qr.read_quota_state(jc.cfg, store_ok=ok))
     setup.quota_pin = qr.agent_pin(admitted, jc.cfg, work.key)
-    route = admitted.route
-    if route is None:
-        return jc
+    route = qr.require_route(admitted)
     return replace(jc, model=route.model, cron_default_provider=route.provider, route=None)
 
 

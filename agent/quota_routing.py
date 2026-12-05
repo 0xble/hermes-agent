@@ -125,7 +125,8 @@ def classify(provider: str, model: str, config: Mapping[str, Any]) -> tuple[Opti
     admission and every later bind read. An unmatched route has no family and an unknown lane."""
     provider = str(provider or "").strip().lower()
     model = str(model or "").strip()
-    for row in _settings(config).get("routes") or ():
+    routes = _settings(config).get("routes")
+    for row in routes if isinstance(routes, (tuple, list)) else ():
         if not isinstance(row, Mapping):
             continue
         if str(row.get("provider") or "").strip().lower() != provider:
@@ -198,7 +199,7 @@ def _pick(surface: Surface, work: Work, config: Mapping[str, Any], state: QuotaS
 
 def fenced_default(work: Work) -> Optional[Route]:
     """The non-Grok automatic pin a refusal installs. A Grok or family-unknown default is never
-    installed: such a surface stays unmanaged and Grok stays fenced off by the guard."""
+    installed: the managed caller must refuse to start rather than run an unfenced route."""
     default = work.default
     if default is None or default.family is Family.GROK:
         return None
@@ -228,6 +229,16 @@ _INDEX = "CREATE INDEX IF NOT EXISTS idx_quota_admissions_session ON quota_admis
 
 class StoreDown(RuntimeError):
     """The admission store could not be read or written."""
+
+
+class RouteRefused(ValueError):
+    """Managed work cannot resolve a route that preserves its admission."""
+
+
+def require_route(admitted: Admitted) -> Route:
+    if admitted.route is None:
+        raise RouteRefused(f"Quota routing refused ({admitted.reason}): no classified non-Grok default")
+    return admitted.route
 
 
 class ForeignOwner(RuntimeError):
@@ -428,8 +439,13 @@ def read_quota_state(config: Mapping[str, Any], *, store_ok: bool, now: Optional
     grok = grok_route(config)
     raw = _settings(config).get("grok")
     settings: Mapping[str, Any] = raw if isinstance(raw, Mapping) else {}
-    interval = timedelta(seconds=float(settings.get("poll_interval_seconds") or 300))
-    base = QuotaState(now=now, interval=interval, store_ok=store_ok, grok=grok)
+    base = QuotaState(now=now, store_ok=store_ok, grok=grok)
+    try:
+        interval = timedelta(seconds=float(settings.get("poll_interval_seconds", 300)))
+    except (TypeError, ValueError, OverflowError):
+        return base
+    if interval <= timedelta(0):
+        return base
     directory = _burn_dir(config)
     with _shared_lock(directory / "run.lock") as locked:
         if not locked:
@@ -438,21 +454,31 @@ def read_quota_state(config: Mapping[str, Any], *, store_ok: bool, now: Optional
             state = json.loads((directory / "state.json").read_text(encoding="utf-8-sig"))
         except (OSError, ValueError):
             return base
-    pool = (state.get("pools") or {}).get("grok") if isinstance(state, dict) else None
-    if not isinstance(pool, dict):
+    pools = state.get("pools") if isinstance(state, dict) else None
+    if not isinstance(pools, dict) or not isinstance(pools.get("grok"), dict):
         return base
-    records = [r for p in (state.get("pools") or {}).values() if isinstance(p, dict)
-               for r in (p.get("records") or {}).values() if isinstance(r, dict)]
+    pool = pools["grok"]
+    records = []
+    for entry in pools.values():
+        if not isinstance(entry, dict) or not isinstance(entries := entry.get("records", {}), dict):
+            return base
+        if not all(isinstance(record, dict) for record in entries.values()):
+            return base
+        records.extend(entries.values())
     fence_ok = state.get("writes_fenced") is True and not any(r.get("active") or r.get("pending") for r in records)
     reset = _parse_time(pool.get("samples_reset"))
     readings: list[QuotaReading] = []
-    if reset is not None:
-        for sample in (pool.get("samples") or [])[-2:]:
-            try:
-                observed = datetime.fromtimestamp(float(sample[0]), UTC)
-                readings.append(QuotaReading("grok", reset, observed, float(sample[1])))
-            except (TypeError, ValueError, IndexError):
-                return QuotaState(now=now, interval=interval, store_ok=store_ok, grok=grok, fence_ok=fence_ok)
+    samples = pool.get("samples")
+    if reset is None or not isinstance(samples, list):
+        return base
+    for sample in samples[-2:]:
+        if not isinstance(sample, list) or len(sample) != 2 or any(type(v) not in (int, float) for v in sample):
+            return base
+        try:
+            observed = datetime.fromtimestamp(sample[0], UTC)
+        except (ValueError, OverflowError, OSError):
+            return base
+        readings.append(QuotaReading("grok", reset, observed, sample[1]))
     included, cooldown = _credential_state(grok, credentials)
     return QuotaState(now=now, readings=tuple(readings), interval=interval, account="grok",
                       lane_included=included, cooldown=cooldown, short_headroom=None,

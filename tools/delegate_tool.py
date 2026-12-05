@@ -404,8 +404,10 @@ def _build_child_agent(
         child._session_init_model_config["_delegate_from"] = parent_sid
         child._session_init_model_config[SUBAGENT_ID_KEY] = subagent_id
     child._delegate_profile_home = profile_home  # _ChildRun.await_child runs the conversation in this scope
+    from agent.quota_routing import pin_payload
     child._delegate_resume = {  # for action='continue'
         "goal": goal, "context": context, "toolsets": list(child_toolsets),
+        "quota_admission": pin_payload(quota_admission),
         "endpoint": endpoint_identity(rt["provider"], rt["base_url"]),  # a digest: the URL may carry a key
     }
     if child_pool is not None:
@@ -556,16 +558,13 @@ def _build_children(
         route = routes[i]
         if route.error:
             continue  # refused by its backend: no child; its result entry is the refusal
-        if rebuild is None:
-            from tools.delegate_tool_quota import admit_child
-            route, _quota_kwargs = admit_child(parent_agent, t, i, route, live_deleg_id)
-        else:
-            _quota_kwargs = {}
         _task_schema = task_schemas[i] if i < len(task_schemas) else None
         _child_context = t.get("context")
         if _task_schema is not None:
             _child_context = append_output_contract(_child_context, _task_schema)
         try:
+            from tools.delegate_tool_quota import admit_child
+            route, _quota_kwargs = admit_child(parent_agent, t, i, route, live_deleg_id) if rebuild is None else (route, {})
             child = _build_child_preserving_parent_tools(
                 task_index=i, goal=t["goal"], context=_child_context, max_iterations=max_iterations,
                 task_count=len(task_list), parent_agent=parent_agent, role=_normalize_role(t.get("role") or top_role),

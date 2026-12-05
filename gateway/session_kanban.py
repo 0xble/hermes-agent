@@ -35,7 +35,7 @@ def build_kanban_policy(connection, params, config):
                     or task.current_run_id != params['run_id'] or run['task_id'] != task.id
                     or task.claim_lock != params['claim_lock'] or run['claim_lock'] != task.claim_lock):
                 raise RuntimeStoreError('stale_kanban_claim')
-            if Path(resolve_profile_env(task.assignee)).resolve() != Path(authority.profile_id).resolve():
+            if not task.assignee or Path(resolve_profile_env(task.assignee)).resolve() != Path(authority.profile_id).resolve():
                 raise RuntimeStoreError('profile_mismatch')
             bound = conn.execute("SELECT payload FROM task_events WHERE task_id=? AND run_id=? AND kind='owner_admitted' ORDER BY id DESC LIMIT 1",
                                  (task.id, task.current_run_id)).fetchone()
@@ -58,16 +58,16 @@ def build_kanban_policy(connection, params, config):
     params_policy = {'source': 'cli', 'cwd': cwd, **launch}
     private = {}
     policy = build_policy(params_policy, config, private_secrets=private)
+    if policy.model is None:
+        from gateway.run import _resolve_gateway_model
+        policy = replace(policy, model=_resolve_gateway_model(policy.config()))
     quota = _admit_kanban(connection, params, board, task, policy, config)
     if quota is not None and quota['route'] is not None and (quota['route']['provider'], quota['route']['model']) != (policy.provider, policy.model):
         params_policy = {**params_policy, 'provider': quota['route']['provider'], 'model': quota['route']['model']}
         private = {}
         policy = build_policy(params_policy, config, private_secrets=private)
-    if alias is not None and (alias.base_url or alias.api_key):
+    if alias is not None and task.model_override and (alias.base_url or alias.api_key):
         policy = _pin_alias_credential(policy, private, task.model_override[1:], config)
-    if policy.model is None:
-        from gateway.run import _resolve_gateway_model
-        policy = replace(policy, model=_resolve_gateway_model(policy.config()))
     kanban_config = config.get('kanban')
     background_request_class = (
         isinstance(kanban_config, dict) and kanban_config.get('background_request_class') is True
@@ -101,6 +101,10 @@ def _admit_kanban(connection, params, board, task, policy, config):
     work = qr.Work(qr.Surface.KANBAN, key, 'kanban_worker', session_id, False, default)
     admitted = qr.admit(work, config, getattr(connection.authority, 'db', None),
                         lambda ok: qr.read_quota_state(config, store_ok=ok))
+    try:
+        qr.require_route(admitted)
+    except qr.RouteRefused as exc:
+        raise RuntimeStoreError('quota_route_refused', detail=str(exc)) from exc
     return qr.pin_payload(qr.agent_pin(admitted, config, key))
 
 

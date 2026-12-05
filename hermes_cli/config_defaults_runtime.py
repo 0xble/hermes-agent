@@ -89,3 +89,5 @@ DEFAULT_QUOTA_ROUTING = {
     # ("" = <HERMES_HOME>/state/quota-burn) with its sample interval.
     "grok": {"provider": "", "model": "", "state_dir": "", "poll_interval_seconds": 300},
 }
+
+BACKGROUND_WORK_DEFAULTS = {"quota_routing": DEFAULT_QUOTA_ROUTING, "kanban": KANBAN_DEFAULTS}
