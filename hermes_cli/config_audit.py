@@ -525,12 +525,20 @@ def audited_external_edit(config_path, edit: Callable[[Path], Any]) -> Any:
         else:
             copy.write_text("", encoding="utf-8")
         result = edit(copy)
-        edited_text = copy.read_text(encoding="utf-8-sig")
+        try:
+            edited_text = copy.read_text(encoding="utf-8-sig")
+        except (OSError, UnicodeError) as exc:
+            raise ConfigWriteError(
+                f"Could not read the edited {path}: {exc}; nothing was written.",
+                code="config_invalid",
+            ) from exc
     try:
-        edited = safe_load(edited_text) or {}
+        edited = safe_load(edited_text)
+        edited_parseable = True
     except (OSError, UnicodeError, ValueError, TypeError, YAMLError):
         edited = None
-    if not unparseable and not isinstance(edited, dict):
+        edited_parseable = False
+    if not unparseable and (not edited_parseable or not isinstance(edited, dict)):
         raise ConfigWriteError(
             f"{path} must contain a YAML mapping; nothing was written.", code="config_invalid")
     with _write_lock(path.parent):
