@@ -73,7 +73,8 @@ class AdmitMixin:
 
     def admit(self, *, epoch: int, principal_id: str, session_id: str, request_id: str, payload: Mapping[str, Any], intent: str = "queue", gate: AdmissionGate = None,
               replaces: QueuedReplacement | None = None, supersedes: str | None = None, api_target: ApiTargetClaim | None = None,
-              rewrite: TranscriptRewrite | None = None, hosted: Any = None, fold: QueuedFold | None = None) -> tuple[AdmissionRecord, bool]:
+              rewrite: TranscriptRewrite | None = None, hosted: Any = None, fold: QueuedFold | None = None,
+              unique_request: bool = False) -> tuple[AdmissionRecord, bool]:
         for value in (principal_id, session_id, request_id):
             rows.text(value)
         if intent not in ("queue", "steer", "redirect"):
@@ -100,6 +101,9 @@ class AdmitMixin:
             if sum(1 for row in rows.session_rows(authority, session_id) if row["status"] == "queued") >= ADMISSION_QUEUE_MAX:
                 raise AuthorityRefusal("queue_full")
             raise_gate(gate)
+            if unique_request and any((row["principal_id"], row["request_id"]) == (principal_id, request_id)
+                                      for row in authority["admissions"].values()):
+                raise AuthorityRefusal("duplicate")
             self._run_extras(authority, principal_id, session_id, request_id, replaces, supersedes, api_target, rewrite, hosted, fold)
             authority = state.snapshot
             meta = authority["meta"]

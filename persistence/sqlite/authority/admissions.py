@@ -65,13 +65,13 @@ class SQLiteAdmissionRepository:
               replaces: QueuedReplacement | None = None, supersedes: str | None = None,
               api_target: ApiTargetClaim | None = None, rewrite: TranscriptRewrite | None = None,
               hosted: HostedMemberGuard | None = None, fold: QueuedFold | None = None,
-              goal_wait: GoalWaitAck | None = None) -> tuple[AdmissionRecord, bool]:
+              goal_wait: GoalWaitAck | None = None, unique_request: bool = False) -> tuple[AdmissionRecord, bool]:
         with refused():
             row, created = store.admit_session_input(
                 self._store.holder(), epoch=epoch, principal_id=principal_id, session_id=session_id,
                 request_id=request_id, payload=payload, intent=intent, gate=gate, replaces=replaces,
                 supersedes=supersedes, api_target=api_target, rewrite=rewrite, hosted=hosted, fold=fold,
-                goal_wait=goal_wait)
+                goal_wait=goal_wait, unique_request=unique_request)
         return _record(row), created
 
     def claim(self, *, epoch: int, session_id: str, gate: AdmissionGate = None,

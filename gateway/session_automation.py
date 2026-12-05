@@ -634,6 +634,10 @@ def snapshot_automation(authority, adapter, event, identity, captured=None):
     notification = (automation_notification_metadata(event.metadata) | automation_display_metadata(event.metadata)
                     | _tick_metadata(event.metadata) | automation_retry_metadata(event.metadata))
     entry = captured[0] if captured is not None else _owner(runner, event, authority)
+    from gateway.run_plugin_injection import reaction_admission
+    reaction = reaction_admission({'principal_id': 'automation:' + entry.session_key, 'request_id': identity})
+    if reaction and entry.session_id != event.metadata.get('gateway_session_id'):
+        raise RuntimeStoreError('admission_conflict')
     from gateway.session_detached import detached_route_of
     if event.source.platform == Platform.LOCAL or detached_route_of(event.source):
         return snapshot_local_automation(authority, adapter, event, identity, entry,
@@ -680,6 +684,9 @@ def snapshot_automation(authority, adapter, event, identity, captured=None):
         'automation': {'identity': identity, 'owner': owner},
         'absorbed_synthetic': []}  # Producer wakes never absorb native ingress merges.
     envelope['automation'].update(notification)
+    if reaction:
+        envelope['event']['allow_gateway_control'] = False
+        envelope['automation']['reaction_session_id'] = entry.session_id
     if synthetic is not None:
         envelope['synthetic'] = synthetic
         envelope['event'].update(reply_expected=event.reply_expected,
@@ -700,7 +707,9 @@ def _check_automation_route(runner, payload, session_id, available_source, adapt
     authority = active_authority(runner)
     if authority is None:  # a late preflight for a profile this runtime no longer serves
         raise AuthorityRefusal('not_found')
+    reaction_pin = envelope['automation'].get('reaction_session_id')
     if (entry.session_id != session_id
+            or (reaction_pin is not None and reaction_pin != session_id)
             or envelope['automation']['owner'] != authority.logical_owner(session_id)
             or runner.session_store._generate_session_key(available_source) != entry.session_key
             or adapter is None or runner._adapter_for_source(event.source) is not adapter):
@@ -786,6 +795,10 @@ def snapshot_local_automation(authority, adapter, event, identity, entry, *, ref
     ref, _live = _local_automation_owner(authority, adapter, event, entry, ref=ref)
     descriptor = {'identity': identity, 'owner': ref.session_id,
                   'route': entry.session_key, 'target': entry.session_id}
+    from gateway.run_plugin_injection import reaction_admission
+    if reaction_admission({'principal_id': 'automation:' + entry.session_key, 'request_id': identity}):
+        # Pins the conversation, like the native lane's reaction_session_id: a reset cancels it.
+        descriptor['reaction_session_id'] = entry.session_id
     descriptor.update(automation_notification_metadata(event.metadata))
     descriptor.update(automation_display_metadata(event.metadata))
     descriptor.update(automation_retry_metadata(event.metadata))
@@ -845,6 +858,9 @@ def restore_local_automation(authority, ref, row):
         inherit_channel_pin=descriptor.get('inherit_channel_pin', False),
         message_id=descriptor['identity'], metadata={'gateway_session_key': live.route,
             'gateway_session_id': entry.session_id})
+    if descriptor.get('reaction_session_id') is not None:
+        # A reaction never runs gateway commands, including one queued before this policy.
+        event.allow_gateway_control = False
     event.metadata.update(automation_notification_metadata(descriptor))
     event.metadata.update(automation_display_metadata(descriptor))
     event.metadata.update(automation_retry_metadata(descriptor))
@@ -859,7 +875,7 @@ def restore_local_automation(authority, ref, row):
 
 
 async def admit_automation(authority, adapter, event, identity, replaces=None, fold=None, *, replay=None,
-                           owned_work=False, goal_wait=None, check=None):
+                           owned_work=False, goal_wait=None, check=None, unique_request=False):
     """Capture and commit within the existing ordered tracked admission reservation.
 
     ``replaces``: a queued automation row of the same session this input supersedes (a liveness
@@ -869,7 +885,9 @@ async def admit_automation(authority, adapter, event, identity, replaces=None, f
     ``AdmissionReplay`` the write stamps with created-versus-existing. ``owned_work``: input this
     owner already holds, which a zero-cut handover keeps admitting. ``goal_wait``: a ``GoalWaitAck``
     the store acknowledges in this admission's own write (a NEW row only; an exact replay runs none).
-    ``check``: the producer's fence, run in the admission gate and raising ``AuthorityRefusal``."""
+    ``check``: the producer's fence, run in the admission gate and raising ``AuthorityRefusal``.
+    ``unique_request``: the producer's identity names one event on any target (a reaction across a
+    chat rebind), so the store refuses ``duplicate`` when this principal already admitted it."""
     import asyncio
     from gateway.session_authority import LiveSession, admission_row
     from gateway.session_runtime_workers import tracked_write
@@ -921,7 +939,8 @@ async def admit_automation(authority, adapter, event, identity, replaces=None, f
             row, created = store.admissions.admit(
                 epoch=authority.epoch, principal_id=principal, session_id=sid, request_id=identity,
                 payload=payload, gate=gate, supersedes=replaces if fold is None else None,
-                fold=None if fold is None else QueuedFold(replaces, frozenset(fold)), goal_wait=goal_wait)
+                fold=None if fold is None else QueuedFold(replaces, frozenset(fold)), goal_wait=goal_wait,
+                unique_request=unique_request)
             replaced[:] = [replaces] if created and replaces is not None else []
             if replay is not None:
                 replay.created = created
@@ -986,13 +1005,14 @@ async def move_route_wakes(runner, session_key, old_session_id):
     from gateway.session_authorities import active_authority
     authority = active_authority(runner)
     entry = runner.session_store.lookup_by_session_key(session_key) if authority is not None else None
-    if entry is None or not old_session_id:
+    if authority is None or entry is None or not old_session_id:
         return
     import asyncio
     from functools import partial
     from gateway.session_authority import LiveSession, admission_row
     from gateway.session_contract import SessionActor
     from gateway.session_detached import lane_source
+    from gateway.run_plugin_injection import reaction_admission
     from gateway.session_runtime_workers import tracked_write
     old = SessionRef(authority.profile_id, authority.logical_owner(old_session_id))
     new = SessionRef(authority.profile_id, authority.logical_owner(entry.session_id))
@@ -1004,13 +1024,18 @@ async def move_route_wakes(runner, session_key, old_session_id):
         return
     actor = SessionActor('messaging-control', authority.profile_id, frozenset({'session:submit', 'session:control'}), 'reset')
     for row in rows:
+        if row.status != 'queued' or row.principal_id != 'automation:' + session_key:
+            continue
+        if reaction_admission(admission_row(row)):
+            await _withdraw(authority, row)
+            continue
         automation = row.payload.get('native_text_v1', {}).get('automation', {})
         identity = json.loads(row.request_id) if automation and row.request_id.startswith('[') else None
-        if (row.status != 'queued' or row.principal_id != 'automation:' + session_key
-                or not isinstance(identity, list) or identity[:1] not in ([p] for p in _ROUTE_WAKE_PRODUCERS)):
+        if not isinstance(identity, list) or not identity or identity[0] not in _ROUTE_WAKE_PRODUCERS:
             continue
         if await _cancel_reset_pinned_wake(authority, row, entry.session_id):
             continue
+
         try:
             await authority.cancel_queued(actor, old, row.admission_id)
         except AuthorityRefusal:
@@ -1040,6 +1065,8 @@ async def _reset_and_retarget_local(authority, runner, session_key, old_session_
     exhausted turn ran) still name the pre-reset transcript and are retargeted at the fresh one,
     in the same ordered worker step as the rotation; left stale, the drain refuses them
     (``admission_conflict``) and the Bot Chat's FIFO pauses for good, across restarts."""
+    from gateway.run_plugin_injection import reaction_admission
+    from gateway.session_authority import admission_row
     from gateway.session_runtime_workers import tracked_write
     live = authority.sessions[owner.session_id]
     store = authority_persistence(authority)
@@ -1048,19 +1075,25 @@ async def _reset_and_retarget_local(authority, runner, session_key, old_session_
         old_targets = store.lineage.lineage(old_session_id) or [old_session_id]
         entry = runner.session_store.reset_session(session_key)
         if entry is None or entry.session_id in old_targets:
-            return entry, []
+            return entry, [], old_targets
         return entry, store.admissions.retarget_local_automation(
             epoch=authority.epoch, session_id=owner.session_id,
-            principal_id='automation:' + session_key, old_targets=old_targets, new_target=entry.session_id)
+            principal_id='automation:' + session_key, old_targets=old_targets,
+            new_target=entry.session_id), old_targets
 
     async with live.mutation_lock:
-        entry, moved = await tracked_write(authority, rotate_and_retarget, ordered=True)
-        if moved:
-            import asyncio
-            rows = await asyncio.to_thread(store.admissions.list, session_id=owner.session_id)
-            for row in rows:
-                if row.admission_id in moved:
-                    await _cancel_reset_pinned_wake(authority, row, entry.session_id)
+        entry, moved, old_targets = await tracked_write(authority, rotate_and_retarget, ordered=True)
+        import asyncio
+        rows = await asyncio.to_thread(store.admissions.list, session_id=owner.session_id)
+        for row in rows:
+            descriptor = row.payload.get('local_automation_v1') or {}
+            if (row.status == 'queued' and reaction_admission(admission_row(row))
+                    and descriptor.get('target') in old_targets):
+                # A reaction answers the conversation it was made in; the reset closed it, so it is
+                # withdrawn (retarget leaves it stale, which would otherwise stall this FIFO).
+                await _withdraw(authority, row)
+            elif row.admission_id in moved:
+                await _cancel_reset_pinned_wake(authority, row, entry.session_id)
     if moved:
         authority._publish_pending(owner)
     return entry

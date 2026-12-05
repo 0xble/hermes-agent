@@ -48,8 +48,12 @@ __all__ = [
 
 
 def authorize_admission(holder, conn, *, epoch, principal_id, session_id, request_id, replaces=None, supersedes=None,
-                        api_target=None, rewrite=None, hosted=None, fold=None, goal_wait=None) -> None:
+                        api_target=None, rewrite=None, hosted=None, fold=None, goal_wait=None,
+                        unique_request=False) -> None:
     """The typed extras of one admission, inside its write after the queue cap and gate and before the insert."""
+    if unique_request and conn.execute('SELECT 1 FROM session_admissions WHERE principal_id=? AND request_id=? LIMIT 1',
+                                       (principal_id, request_id)).fetchone() is not None:
+        raise AuthorityRefusal('duplicate')
     if replaces is not None:
         retire_replaced_input(conn, replaces.admission_id, replacement_binding(principal_id, session_id, request_id))
     if supersedes is not None:

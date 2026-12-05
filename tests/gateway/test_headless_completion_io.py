@@ -214,3 +214,29 @@ async def test_producer_capture_cancellation_cannot_reorder_human_admission(loca
     assert commits == ['producer', 'human'] and scheduled == [ref]
     rows = await asyncio.to_thread(list_session_admissions, owner, session_id=ref.session_id)
     assert len(rows) == 1 and event._gateway_accepted
+
+
+@pytest.mark.asyncio
+async def test_local_reaction_row_is_pinned_and_a_reset_does_not_retarget_it(local_owner):
+    import json
+    from gateway.platforms.event import MessageEvent
+    from persistence.conversation.sessions import NewSession
+    owner, ref = local_owner
+    live = owner.sessions[ref.session_id]
+    identity = json.dumps(['plugin', 'reaction-prompts', live.route, 'reaction-v1', 'seen:' + 'e' * 64],
+                          separators=(',', ':'))
+    event = MessageEvent(text='Proceed as recommended.', source=live.source, internal=True,
+                         allow_gateway_control=False, message_id=identity,
+                         metadata={'gateway_session_key': live.route, 'gateway_session_id': ref.session_id})
+    await owner.admit_automation(owner.runner.adapters[event.source.platform], event, identity)
+    [row] = await asyncio.to_thread(list_session_admissions, owner, session_id=ref.session_id)
+    descriptor = row['payload']['local_automation_v1']
+    # The committed identity, not adapter metadata, pins the conversation it was made in.
+    assert descriptor['reaction_session_id'] == ref.session_id
+    assert automation.restore_local_automation(owner, ref, row).allow_gateway_control is False
+    store = authority_persistence(owner)
+    store.sessions.create(NewSession(session_id='after-reset', source='cli'))
+    moved = store.admissions.retarget_local_automation(epoch=owner.epoch, session_id=ref.session_id,
+                                                       principal_id=row['principal_id'], old_targets=[ref.session_id],
+                                                       new_target='after-reset')
+    assert moved == []

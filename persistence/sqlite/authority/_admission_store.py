@@ -61,7 +61,7 @@ __all__ = [
 def admit_session_input(holder, *, epoch: int, principal_id: str, session_id: str,
                         request_id: str, payload: dict, intent: str = 'queue',
                         gate=None, replaces=None, supersedes=None, api_target=None, rewrite=None,
-                        hosted=None, fold=None, goal_wait=None) -> tuple[dict, bool]:
+                        hosted=None, fold=None, goal_wait=None, unique_request=False) -> tuple[dict, bool]:
     """Admit input; ``(row, created)``. ``gate`` (the owner's ``GateRefusal``, or a callable answered here on every
     attempt) refuses a NEW write after the queue cap, then the typed extras run in the same write before the insert. Exact
     existing and terminal replays bypass both; ``replaces`` runs its replay check on the exact live replay."""
@@ -103,7 +103,8 @@ def admit_session_input(holder, *, epoch: int, principal_id: str, session_id: st
         raise_gate(gate)
         authorize_admission(holder, conn, epoch=epoch, principal_id=principal_id, session_id=session_id,
                             request_id=request_id, replaces=replaces, supersedes=supersedes,
-                            api_target=api_target, rewrite=rewrite, hosted=hosted, fold=fold, goal_wait=goal_wait)
+                            api_target=api_target, rewrite=rewrite, hosted=hosted, fold=fold, goal_wait=goal_wait,
+                            unique_request=unique_request)
         admission_id = uuid.uuid4().hex
         conn.execute('''INSERT INTO session_admissions(admission_id,request_id,principal_id,
             target_session_id,lineage_json,payload_json,payload_digest,intent,status,owner_epoch)
@@ -382,6 +383,8 @@ def retarget_local_automation(holder, *, epoch: int, session_id: str, principal_
     goes stale, and the drain refuses a stale one (``admission_conflict``), pausing the FIFO for
     good. Admission id, request id and seq are kept; the digest is re-keyed to the new payload.
     Nothing moves behind an ``unknown`` head. Returns the retargeted admission ids in FIFO order."""
+    from hermes_cli.plugin_injection import is_reaction_identity
+
     for value in (session_id, principal_id, new_target, *old_targets):
         _text(value)
     old_targets = set(old_targets)
@@ -398,6 +401,10 @@ def retarget_local_automation(holder, *, epoch: int, session_id: str, principal_
             payload = json.loads(row['payload_json'])
             descriptor = payload.get('local_automation_v1') if isinstance(payload, dict) else None
             if not isinstance(descriptor, dict) or descriptor.get('target') not in old_targets:
+                continue
+            # A reaction is pinned to the conversation it was made in. A reset must drop it, not point
+            # it at the fresh transcript, where it would run as a turn of a conversation it never saw.
+            if is_reaction_identity(principal_id, row['request_id']):
                 continue
             descriptor['target'] = new_target
             digest = admission_fingerprint(canonical_target=session_id, payload={
