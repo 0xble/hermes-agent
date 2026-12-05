@@ -1,7 +1,7 @@
 # Kanban card dispatch hardening
 
 Fork patch identity: `kanban-card-dispatch`.
-Contract tests: `tests/hermes_cli/test_kanban_host_cap.py`, `tests/hermes_cli/test_kanban_infrastructure_worker_loss.py`, `tests/hermes_cli/test_kanban_managed_worker_loss.py`, `tests/hermes_cli/test_kanban_pre_execution_loss.py`, `tests/gateway/test_kanban_notifier.py`, `tests/gateway/test_kanban_result_exit.py`, `tests/hermes_cli/test_kanban_worker_argv_safe_path.py`, `tests/hermes_cli/test_kanban_specify.py`, `tests/hermes_cli/test_kanban_pr_acceptance.py`, `tests/hermes_cli/test_kanban_pr_acceptance_refusals.py`, `tests/gateway/test_kanban_dispatcher_cadence.py`.
+Contract tests: `tests/hermes_cli/test_kanban_host_cap.py`, `tests/hermes_cli/test_kanban_infrastructure_worker_loss.py`, `tests/hermes_cli/test_kanban_managed_worker_loss.py`, `tests/hermes_cli/test_kanban_pre_execution_loss.py`, `tests/gateway/test_kanban_notifier.py`, `tests/gateway/test_kanban_result_exit.py`, `tests/hermes_cli/test_kanban_worker_argv_safe_path.py`, `tests/hermes_cli/test_kanban_specify.py`, `tests/hermes_cli/test_kanban_pr_acceptance.py`, `tests/hermes_cli/test_kanban_pr_acceptance_refusals.py`, `tests/gateway/test_kanban_dispatcher_cadence.py`, `tests/gateway/test_session_kanban_review_skill.py`.
 
 ## Required behavior
 
@@ -73,6 +73,16 @@ Contract tests: `tests/hermes_cli/test_kanban_host_cap.py`, `tests/hermes_cli/te
   head, with a `merge_commit_sha` on that base branch. An open PR or missing merge evidence stays
   refused. A non-string `metadata.published_pr` is refused with a plain reason, not as an
   unavailable-evidence infrastructure error. Brian approved this on 2026-12-02 (issue #6328).
+- A Kanban attempt whose card or lane skill is missing from the profile restores a release-bundled
+  copy before its first turn, then probes again once. The review lane always injects the bundled
+  `sdlc-review`, and a home with `.no-bundled-skills` and `skills.seed_essentials: false` never
+  seeds it, so before this every review run died with `kanban_skills_unavailable`. The restore uses
+  the connector catalog's `ensure_bundled_skill`, which adds only that skill and re-tracks it in the
+  manifest. The opt-out still blocks bulk seeding. The safe worker skips the restore, and an
+  operator-disabled skill stays missing. A lane default that still cannot load runs the attempt and
+  logs the skill name. A card-listed skill that cannot load still refuses with the name in the
+  error. This adopts NousResearch/hermes-agent#143264, #149015 and #159811. Contract test:
+  `tests/gateway/test_session_kanban_review_skill.py`.
 
 ## Scope and retirement
 

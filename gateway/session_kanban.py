@@ -3,12 +3,20 @@ import asyncio
 import contextlib
 from contextlib import closing
 from dataclasses import asdict, replace
+import logging
 import threading
 import json
 from pathlib import Path
 import sqlite3
 
 from hermes_state_runtime import RuntimeStoreError
+
+logger = logging.getLogger(__name__)
+
+# The review lane's default skill (the dispatcher's counterpart is
+# ``hermes_cli.kanban_db_dispatch``). It rides the policy because the in-memory claim the
+# dispatcher annotates never reaches this owner-side rebuild.
+REVIEW_LANE_SKILL = 'sdlc-review'
 
 
 def build_kanban_policy(connection, params, config):
@@ -43,9 +51,14 @@ def build_kanban_policy(connection, params, config):
                 raise RuntimeStoreError('stale_kanban_claim')
             context = kb.build_worker_context(conn, task.id)
             skills = list(task.skills or ())
+            optional = []
             if kb._retry_status_for_run(conn, task.id, task.current_run_id) == 'review':
                 # Same rule as the dispatcher's review lane: the reviewer always loads sdlc-review.
-                skills = list(dict.fromkeys([*skills, 'sdlc-review']))
+                # A card that names the skill itself asked for it, so that copy stays required; the
+                # lane's own default is optional and an attempt without it still reaches the model.
+                if REVIEW_LANE_SKILL not in skills:
+                    optional = [REVIEW_LANE_SKILL]
+                skills = list(dict.fromkeys([*skills, REVIEW_LANE_SKILL]))
     except (ValueError, OSError, sqlite3.Error) as exc:
         raise RuntimeStoreError('invalid_kanban_claim') from exc
     cwd = task.workspace_path
@@ -74,7 +87,8 @@ def build_kanban_policy(connection, params, config):
     )
     context = dict(params, workspace=cwd, branch=task.branch_name, tenant=task.tenant,
         profile=task.assignee, workspaces_root=str(kb.workspaces_root(board=board).resolve()),
-        skills=skills, goal_mode=task.goal_mode, goal_max_turns=task.goal_max_turns,
+        skills=skills, optional_skills=optional, goal_mode=task.goal_mode,
+        goal_max_turns=task.goal_max_turns,
         goal_text='\n\n'.join(p for p in (task.title, task.body) if p), context=context,
         max_runtime_seconds=task.max_runtime_seconds, accept_hooks=True,
         background_request_class=background_request_class,
@@ -504,9 +518,55 @@ KANBAN_TURN_AUTHOR = {'id': 'kanban:dispatcher', 'name': 'Kanban dispatcher', 'i
 
 def _run_task_turns(agent, frame, history, context):
     from agent.skill_commands import build_preloaded_skills_prompt
-    skills, loaded, missing = build_preloaded_skills_prompt(context['skills'], task_id=agent.session_id)
-    if missing and not loaded:
-        raise ValueError('kanban_skills_unavailable')
+
+    optional = set(context.get('optional_skills') or ())
+    # Preload the card's own skills and the lane defaults separately: the preload reports a missing
+    # identifier under a display label (``Ambiguous skill name ...``), so optionality is decided on
+    # the identifiers going in, never matched against the labels coming out.
+    required_identifiers = [name for name in context['skills'] if name not in optional]
+    optional_identifiers = [name for name in context['skills'] if name in optional]
+
+    def preload():
+        required = build_preloaded_skills_prompt(required_identifiers, task_id=agent.session_id)
+        lane = build_preloaded_skills_prompt(optional_identifiers, task_id=agent.session_id)
+        return required, lane
+
+    (required_skills, required_loaded, required_missing), (lane_skills, _lane_loaded, lane_missing) = preload()
+    missing = [*required_missing, *lane_missing]
+    if missing:
+        # Card- and lane-listed bundled skills can be out of the profile: a home that opted out of
+        # seeding never gets them, and a manual delete or curator prune stays deleted. Restore from
+        # the release source, then re-probe once. Every listed identifier is offered: a present copy
+        # is left alone, and the missing list holds display labels, not names. The safe worker
+        # reports every listed skill missing and must not mutate the profile, so it skips the restore.
+        from agent.safe_worker_policy import safe_worker_enabled
+        from tools.skills_sync_bundled_ops import bundled_skill_for_install, ensure_bundled_skill
+        identifiers = list(dict.fromkeys(context['skills']))
+        bundled = [] if safe_worker_enabled() else [name for name in map(bundled_skill_for_install, identifiers) if name]
+        restored = [name for name in bundled if ensure_bundled_skill(name)['action'] == 'restored']
+        if restored:
+            logger.info('Kanban attempt %s: restored bundled skill(s) %s', context.get('task_id'), restored)
+        if bundled:
+            # Re-probe after any offer, not only this worker's own restore: a concurrent worker can
+            # restore the skill between the first probe and the restore lock, so ``present`` here
+            # may mean it just arrived and the first probe's missing list is stale.
+            (required_skills, required_loaded, required_missing), (lane_skills, _lane_loaded, lane_missing) = preload()
+            missing = [*required_missing, *lane_missing]
+    # A lane default (the reviewer's ``sdlc-review``) is optional, never the card's requirement.
+    # A card whose every required skill is missing still refuses, while an unavailable lane default
+    # reaches the model degraded and named.
+    if required_missing and not required_loaded:
+        # Name the skill in the failure. A bare 'kanban_skills_unavailable' is a
+        # condition, and every seat that read it read it as a statement about the
+        # bot it was dispatched to: five consecutive spawns of one card failed in
+        # ~2 s each and the only visible symptom was
+        # 'Kanban owner refused: Kanban execution unknown; retained by owner',
+        # while the real cause was one skill absent from that seat's profile.
+        raise ValueError('kanban_skills_unavailable:' + ','.join(sorted(required_missing)))
+    if missing:
+        logger.warning('Kanban attempt %s: proceeding without unavailable skill(s): %s',
+                       context.get('task_id'), ', '.join(missing))
+    skills = '\n\n'.join(p for p in (required_skills, lane_skills) if p)
     prompt = '\n\n'.join(p for p in (skills, context['context'], frame['text']) if p)
     result = agent.run_conversation(prompt, conversation_history=history, turn_author=KANBAN_TURN_AUTHOR)
 
