@@ -37,6 +37,12 @@ caps, queues, pauses, or chunking:
 - Prompt and tool-pin updates, including worker receipts, collect only the previous
   hash when its binding changes. Both reference columns are checked in the same
   transaction, so one binding cannot remove a prompt still shared by another.
+- The gateway housekeeping tick schedules the shared
+  `gateway/run_housekeeping_disk.housekeeping_media_caches`, which sweeps spillover archives on
+  the session retention window. The fork's tick had kept a private copy that passed the 24h
+  media age, so every hourly tick ran `referenced_spillover_names` over every message row that
+  mentions a spill. On the 75 GB default store in December 2026 that read held one snapshot for
+  minutes, pinned WAL checkpoints and competed with commits for the disk.
 
 The declarative indexes are created on the first writable open of an existing store
 (`CREATE INDEX IF NOT EXISTS`). The receipt index build parses every
@@ -67,12 +73,13 @@ work removed. Live latency also depends on storage and process scheduling.
 
 `hermes_state_keys.py`, `hermes_state_common.py`, `hermes_state_local.py`, `hermes_state_mutation_retirement.py`,
 `gateway/session_ingress_media.py`, `hermes_state.py`, `hermes_state_sessions.py`,
-`hermes_state_worker_context.py`, `hermes_state_worker_lifecycle.py`, and
-`tests/hermes_state/test_lock_hold_indexes.py`.
+`hermes_state_worker_context.py`, `hermes_state_worker_lifecycle.py`, `gateway/run.py`,
+`tests/hermes_state/test_lock_hold_indexes.py`, and `tests/gateway/test_spillover_sweep_housekeeping.py`.
 
 ## Verification
 
-**Contract tests:** `tests/hermes_state/test_lock_hold_indexes.py`.
+**Contract tests:** `tests/hermes_state/test_lock_hold_indexes.py`
+  `tests/gateway/test_spillover_sweep_housekeeping.py`.
 
 The tests record SQL and bound parameters at the production function boundary,
 assert the receipt plan with and without target ids and the held-media partial
