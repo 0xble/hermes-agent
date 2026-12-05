@@ -31,9 +31,15 @@ def arm_early_ack(runner: Any, event: Any, session_key: str, run_generation: int
             or receipt.identity.get("origin") != "user"):
         return
     from gateway.bot_peer_notices import automatic_notices_allowed
-    if not automatic_notices_allowed(getattr(event, "source", None)):
+    from gateway.config import Platform
+    source = getattr(event, "source", None)
+    # A local viewer's adapter reports success without showing anything, which would log an
+    # acknowledgement nobody saw as the turn's first visible message.
+    if getattr(source, "platform", None) == Platform.LOCAL or not automatic_notices_allowed(source):
         return
-    receipt.early_ack_task = asyncio.create_task(_ack_when_quiet(runner, event, receipt, session_key, run_generation))
+    task = asyncio.create_task(_ack_when_quiet(runner, event, receipt, session_key, run_generation))
+    retain = getattr(runner, "_retain_background_task", None)
+    receipt.early_ack_task = retain(task) if callable(retain) else task
 
 
 def cancel_early_ack(receipt: Any) -> None:
@@ -50,7 +56,8 @@ def _enabled(platform: Any) -> bool:
 
 
 def _still_owns_turn(runner: Any, receipt: Any, session_key: str, run_generation: int | None) -> bool:
-    if receipt.visible or receipt.early_ack_sent:
+    # An answer or question already on its way counts: the ack must not land right after it.
+    if receipt.visible or receipt.early_ack_sent or receipt.sends_in_flight:
         return False
     # A drain or restart notice already told the chat what is happening.
     if getattr(runner, "_draining", False) or getattr(runner, "_restart_requested", False):

@@ -4,7 +4,7 @@
 
 A person's own turn that has posted nothing visible 30 seconds after it started gets exactly one short line, "Looking into it." (translated per locale). It goes out once, even if the send fails, and never repeats. It is not a status card and not the periodic heartbeat.
 
-It never fires for cron, relay, Kanban, process, loop, goal, delegation or any other synthetic turn, for a bot-authored message, or for a turn that has already posted anything (text, progress or a status card). A turn that ends, is stopped, is superseded by a newer run, or whose session is draining or restarting before the 30 seconds gets nothing.
+It never fires for cron, relay, Kanban, process, loop, goal, delegation or any other synthetic turn, for a bot-authored message, for a local viewer turn (TUI, Desktop, CLI), whose adapter shows nothing, or for a turn that has already posted anything (text, progress, a status card, or a clarify or approval prompt). An answer or prompt still being sent at the deadline also holds it back. A turn that ends, is stopped, is superseded by a newer run, or whose session is draining or restarting before the 30 seconds gets nothing.
 
 The clock is the turn's own reply-latency receipt. It records `agent_start` and flips `visible` on a confirmed send, including a queue notice before admission. An in-band follow-up replaces the previous turn's timer even when both share a session slot. The line counts as the turn's first visible message, never as its answer, so the first-reply clock keeps running until real text lands.
 
@@ -18,7 +18,7 @@ Upstream `NousResearch/hermes-agent` main has the periodic heartbeat (`_run_agen
 
 ## Verification
 
-`tests/gateway/test_early_ack.py` drives the real admission path. A quiet user turn gets exactly one acknowledgement, timed from the turn's own `agent_start`. A turn that posted first, a turn that ends inside the window, cron, process, Kanban, relay and loop turns, a bot-authored turn, and a platform with `early_ack` off all get none. Turning the heartbeat off does not suppress the acknowledgement.
+`tests/gateway/test_early_ack.py` drives the real admission path. A quiet user turn gets exactly one acknowledgement, timed from the turn's own `agent_start`. A turn that posted first, a turn waiting on its own clarify or approval prompt, an answer still sending at the deadline, a local viewer turn, a turn that ends inside the window, cron, process, Kanban, relay and loop turns, a bot-authored turn, and a platform with `early_ack` off all get none. Turning the heartbeat off does not suppress the acknowledgement.
 
 For live verification, match `gateway_reply_latency` rows in `gateway.log` by `receipt_id`. Measure from `agent_start` to the first confirmed `first_visible`, not `first_reply`. A message already visible when the turn starts has zero wait. Count user turns with no matching `first_visible` as misses rather than dropping them from the denominator. `delivery_kind=ack_send` distinguishes an acknowledgement from other visible output.
 

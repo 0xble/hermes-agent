@@ -11,7 +11,9 @@ from gateway import early_ack
 from gateway import run as gateway_run
 from gateway.platforms.base import SendResult
 from gateway.platforms.event import MessageEvent
-from gateway.reply_latency import current_receipt, record_first_reply, record_received
+from gateway.reply_latency import (
+    current_receipt, delivery_scope, record_first_reply, record_received,
+)
 from tests.gateway.restart_test_helpers import make_restart_runner, make_restart_source
 
 
@@ -149,6 +151,82 @@ async def test_turn_that_already_posted_gets_no_early_ack(monkeypatch, tmp_path)
 
     await runner._handle_admitted_message(event)
 
+    assert _acks(adapter) == []
+
+
+async def _send_clarify_card(receipt):
+    """The turn's real clarify card send (``TurnRunner._send_shared_clarify``)."""
+    from gateway.run_turn_runner import TurnRunner
+
+    adapter = SimpleNamespace(send_clarify=AsyncMock(return_value=SendResult(success=True, message_id="c1")))
+    turn = SimpleNamespace(_ctx=SimpleNamespace(_status_adapter=adapter, _reply_latency_receipt=receipt),
+                           _approval_owner=None, _clarify_context_send=None)
+    await TurnRunner._send_shared_clarify(turn, None, chat_id="c", question="Staging or prod?",
+                                          choices=None, clarify_id="k1", session_key="s", metadata=None)
+
+
+async def _send_approval_text(receipt):
+    """The turn's real approval prompt send from its worker thread (``_render_approval_sync``)."""
+    from gateway.run_turn_runner import TurnRunner
+
+    loop = asyncio.get_running_loop()
+    adapter = SimpleNamespace(send=AsyncMock(return_value=SendResult(success=True, message_id="a1")),
+                              pause_typing_for_chat=lambda _c: None)
+    turn = object.__new__(TurnRunner)
+    turn._ctx = SimpleNamespace(_status_adapter=adapter, _status_chat_id="c", session_key="s",
+                                _status_thread_metadata=None, _run_still_current=lambda: True,
+                                _reply_latency_receipt=receipt)
+    turn._schedule = lambda coro, _m: asyncio.run_coroutine_threadsafe(coro, loop)
+    turn._close_native_stream_boundary = lambda *_a, **_k: True
+    await asyncio.to_thread(turn._render_approval_sync,
+                            {"command": "rm -rf build", "description": "delete", "request_id": "r1"})
+    adapter.send.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("send_prompt", [_send_clarify_card, _send_approval_text], ids=["clarify", "approval"])
+async def test_turn_waiting_on_its_own_prompt_gets_no_early_ack(monkeypatch, tmp_path, send_prompt):
+    async def asks_then_waits(event, clock):
+        await send_prompt(event._reply_latency_receipt)  # type: ignore[attr-defined]
+        await clock.pass_deadline()
+
+    runner, adapter, _clock = _runner(monkeypatch, tmp_path, turn=asks_then_waits)
+    event = MessageEvent(text="ship it", source=make_restart_source(), message_id="914")
+
+    await runner._handle_admitted_message(event)
+
+    assert _acks(adapter) == []
+    receipt = event._reply_latency_receipt  # type: ignore[attr-defined]
+    assert receipt.visible and not receipt.replied
+
+
+@pytest.mark.asyncio
+async def test_answer_still_sending_at_the_deadline_gets_no_early_ack(monkeypatch, tmp_path):
+    async def answer_in_flight(event, clock):
+        with delivery_scope(event._reply_latency_receipt, "text_send"):
+            await clock.pass_deadline()
+
+    runner, adapter, _clock = _runner(monkeypatch, tmp_path, turn=answer_in_flight)
+    event = MessageEvent(text="quick one", source=make_restart_source(), message_id="915")
+
+    await runner._handle_admitted_message(event)
+
+    assert _acks(adapter) == []
+    assert event._reply_latency_receipt.sends_in_flight == 0  # type: ignore[attr-defined]
+
+
+@pytest.mark.asyncio
+async def test_local_viewer_turn_gets_no_early_ack(monkeypatch, tmp_path):
+    from gateway.config import Platform
+
+    runner, adapter, clock = _runner(monkeypatch, tmp_path)
+    source = make_restart_source()
+    source.platform = Platform.LOCAL
+    event = MessageEvent(text="from the desktop app", source=source, message_id="916")
+
+    await runner._handle_admitted_message(event)
+
+    assert clock.deadlines == []
     assert _acks(adapter) == []
 
 

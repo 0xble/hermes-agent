@@ -36,6 +36,9 @@ class ReplyReceipt:
     admitted: bool = False
     admitted_at: float | None = None
     started_at: float | None = None
+    # Answer or prompt sends still awaiting transport confirmation. "Looking into it." must not
+    # land right after an answer or question that was already on its way.
+    sends_in_flight: int = 0
     early_ack_sent: bool = False
     early_ack_task: Task[None] | None = None
     last_delivery_at: float | None = None
@@ -185,12 +188,29 @@ def restore_receipt(receipt: ReplyReceipt | None) -> None:
 @contextmanager
 def delivery_scope(receipt: ReplyReceipt | None, kind: str):
     """Carry a turn's receipt into adapter chunk confirmations, including scheduled progress."""
+    if receipt is not None and kind.startswith("text_"):
+        receipt.sends_in_flight += 1
     token, kind_token = _current.set(receipt), _delivery_kind.set(kind)
     try:
         yield
     finally:
         _delivery_kind.reset(kind_token)
         _current.reset(token)
+        if receipt is not None and kind.startswith("text_"):
+            receipt.sends_in_flight -= 1
+
+
+async def prompt_delivery(receipt: ReplyReceipt | None, text: str, send: Any) -> Any:
+    """A clarify question or approval prompt is the turn's visible message, not its answer."""
+    if receipt is None:
+        return await send
+    receipt.sends_in_flight += 1
+    try:
+        result = await send
+    finally:
+        receipt.sends_in_flight -= 1
+    record_first_reply(receipt, text, result, kind="prompt_send")
+    return result
 
 
 def confirmed(result: Any) -> bool:
