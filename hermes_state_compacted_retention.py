@@ -9,9 +9,9 @@ import shutil
 import time
 
 from hermes_state_media import retire_spillover
-from hermes_state_maintenance import _SESSION_PINNED_SQL
 from hermes_state_prune_budget import PruneBudget, PruneBudgetExpired, prune_budget, prune_sql, run_prune_write
 from hermes_state_prune_pacing import PruneInProgressError, PrunePacer, prune_pass
+from hermes_state_sessions import _LINEAGE_CTE_SQL
 
 logger = logging.getLogger(__name__)
 _PROGRESS = "sessions.compacted_history_retention.v1"
@@ -24,6 +24,16 @@ _MIN_FREE_BYTES = 40 * 1024**3
 _REFUSED = object()
 _TOO_SLOW = object()
 _PINNED = object()
+# A pin covers the whole conversation, and a store can hold a pinned segment beside unpinned
+# ones (stores pinned before pins followed compression, imports). Walk the bound session's
+# lineage both ways over the parent index; CROSS JOIN keeps the lineage the outer loop so the
+# check stays a few primary-key probes under the write lock.
+_LINEAGE_PINNED_SQL = (_LINEAGE_CTE_SQL + " SELECT EXISTS (SELECT 1 FROM lineage l CROSS JOIN sessions s"
+                       " ON s.id = l.id WHERE COALESCE(s.pinned, 0) = 1)")
+# Unary + keeps the recheck on the bound rowids instead of a session index range.
+_ELIGIBLE_SQL = ("SELECT id FROM messages WHERE id IN ({markers}) AND +session_id=? "
+                 "AND +timestamp<? AND +active=0 AND +compacted=1 "
+                 "AND NOT EXISTS (SELECT 1 FROM compression_locks WHERE session_id=? AND expires_at>?)")
 
 
 def _backup_verified(path: Path) -> bool:
@@ -97,15 +107,11 @@ def _trim(db, sid, cutoff, rows, pacer):
         markers = ",".join("?" for _ in ids)
         # Snapshot reads pick candidate ids only. Recheck eligibility inside the same
         # owned transaction as the DELETE, the normal triggers and cursor advancement.
-        # A pin covers the whole chat, including unpinned continuations published after it.
-        if conn.execute(_SESSION_PINNED_SQL, (sid,)).fetchone()[0]:
+        if conn.execute(_LINEAGE_PINNED_SQL, (sid, sid)).fetchone()[0]:
             _save(db, conn, sid, None)
             return _PINNED
         eligible = [row[0] for row in conn.execute(
-            f"SELECT id FROM messages WHERE id IN ({markers}) AND session_id=? "
-            "AND timestamp<? AND active=0 AND compacted=1 "
-            "AND NOT EXISTS (SELECT 1 FROM compression_locks WHERE session_id=? AND expires_at>?)",
-            (*ids, sid, cutoff, sid, time.time()))]
+            _ELIGIBLE_SQL.format(markers=markers), (*ids, sid, cutoff, sid, time.time()))]
         if eligible:
             retire_spillover(conn, [sid], message_ids=eligible)
             bound = ",".join("?" for _ in eligible)
