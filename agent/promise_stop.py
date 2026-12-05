@@ -1,176 +1,141 @@
-"""Turn-end guard for a messaging reply that promises a later update with nothing to deliver it.
-
-A gateway agent only speaks when a turn runs. A reply such as "I'm checking X. I'll post the
-answer here." that ends the turn without starting background work or scheduling a job leaves no
-event that will ever wake the agent again, so the promise silently lapses. Prompt rules alone did
-not stop this in production (an Everguide Slack thread on 2026-12-03 waited over an hour for an
-answer that no job or process existed to produce).
-
-The guard is structural, not a classifier: it fires only when the final text matches a narrow
-first-person "I'll post / report back / follow up / let you know" shape AND the turn holds no
-wake handle (a cron job, kanban card, goal, loop, notify-on-complete background process, or
-background delegation). Detection stays narrow on purpose: a missed promise costs nothing new,
-while a false positive costs one extra model call. It nudges once, then lets the reply through.
-"""
+"""Keep a messaging reply from promising a later update without a live wake handle."""
 
 from __future__ import annotations
 
 import json
 import re
-from typing import Any, Iterable, Optional
+from typing import Any
 
-_DEFAULT_MAX_ATTEMPTS = 1
-
-# First-person future update to the reader, e.g. "I'll post both answers here", "I will report
-# back", "I'll follow up once it lands", "I'll let you know". Curly apostrophes included.
+# Prefer a missed match to rewriting normal replies such as "I'll share what I found: …".
+# Posting is ambiguous unless the model names a later time or the current delivery location.
 _PROMISE_RE = re.compile(
-    r"\b(?:i(?:['\u2019]ll| will| am going to|['\u2019]m going to)|we(?:['\u2019]ll| will))\s+"
-    r"(?:(?:then|also|just|come back and|circle back and)\s+)?"
-    r"(?:post|report(?:\s+back)?|follow[\s-]up|update\s+(?:you|this|the\s+thread|here)|get\s+back"
-    r"|let\s+(?:you|y['\u2019]all|everyone|the\s+team)\s+know|circle\s+back|check\s+back|ping\s+(?:you|here)"
-    r"|share\s+(?:the|what|both|it|them|results?|findings)|send\s+(?:the|an?\s+)?(?:update|results?|answer))\b",
+    r"\b(?:i|we)(?:['’]ll| will)\s+"
+    r"(?:follow[\s-]up|report back|circle back|let you know|"
+    r"(?:post|share|send)\b[^.!?\n:]{0,100}\b(?:here|in this thread|later|tomorrow|when|once)"
+    r"|update you\s+(?:later|tomorrow|when|once))\b",
     re.IGNORECASE,
 )
-
-# Tools whose successful call leaves something that will wake this session later.
-_SCHEDULING_TOOLS = frozenset({
-    "cronjob", "cronjob_manage", "kanban_create", "kanban_schedule", "goal_set", "loop_set",
-})
-_DELEGATE_TOOLS = frozenset({"delegate_task"})
-_TERMINAL_TOOLS = frozenset({"terminal"})
-_WRAPPER_TOOLS = frozenset({"tool_call"})
-
-_SYNTHETIC_FLAG = "_promise_stop_synthetic"
+# Don't treat a promise quoted in a draft, block quote or code sample as the agent's own.
+_QUOTED_RE = re.compile(r'```[\s\S]*?(?:```|\Z)|`[^`\n]+`|(?m:^\s*>[^\n]*)|"[^"\n]+"|“[^”\n]+”')
+_WAKE_TOOLS = frozenset({"cronjob", "cronjob_manage", "delegate_task", "terminal"})
+PROMISE_STOP_FLAG = "_promise_stop_synthetic"
+PROMISE_STOP_BLOCKER = "I couldn't finish the check or arrange a follow-up in this turn."
+PROMISE_STOP_NUDGE = (
+    "[System: your reply was not sent. It promises an update without a follow-up that can deliver it. "
+    "Finish the work now, start background work with a completion notice, or create a one-shot cron job "
+    "that delivers the answer to this exact chat and thread. If you cannot do one of those, give the "
+    "available result or explain the blocker without promising a later update.]"
+)
 
 
 def reply_promises_followup(text: Any) -> bool:
-    """Whether ``text`` makes a first-person promise of a later update to the reader."""
-    return isinstance(text, str) and bool(_PROMISE_RE.search(text))
+    return isinstance(text, str) and bool(_PROMISE_RE.search(_QUOTED_RE.sub("\n", text)))
 
 
-def _args(raw: Any) -> dict:
-    if isinstance(raw, dict):
-        return raw
-    if isinstance(raw, str) and raw.strip():
+def _object(value: Any) -> dict:
+    if isinstance(value, list):  # tool results can be transport text blocks
+        value = "".join(str(p.get("text") or "") for p in value if isinstance(p, dict))
+    if isinstance(value, str):
         try:
-            parsed = json.loads(raw)
-        except (TypeError, ValueError):
+            value = json.loads(value)
+        except ValueError:
             return {}
-        return parsed if isinstance(parsed, dict) else {}
-    return {}
+    return value if isinstance(value, dict) else {}
 
 
-def _calls(tc: Any) -> list[tuple[str, dict, str]]:
-    """(name, args, call_id) for a tool call, expanding the deferred ``tool_call`` wrapper."""
-    if isinstance(tc, dict):
-        raw_fn = tc.get("function")
-        fn: dict = raw_fn if isinstance(raw_fn, dict) else {}
-        name = str(fn.get("name") or tc.get("name") or "")
-        args = _args(fn.get("arguments", tc.get("arguments")))
-        call_id = str(tc.get("id") or "")
-    else:
-        fn_obj = getattr(tc, "function", None)
-        name = str(getattr(fn_obj, "name", "") or getattr(tc, "name", "") or "")
-        args = _args(getattr(fn_obj, "arguments", None) if fn_obj is not None else getattr(tc, "arguments", None))
-        call_id = str(getattr(tc, "id", "") or "")
-    if name in _WRAPPER_TOOLS:
-        raw_inner = args.get("calls")
-        inner: list = raw_inner if isinstance(raw_inner, list) else [args]
-        return [(str(c.get("name") or ""), _args(c.get("arguments")), call_id)
-                for c in inner if isinstance(c, dict)]
-    return [(name, args, call_id)]
+def _cron_job_delivers_here(job_id: str) -> bool:
+    """A create receipt alone does not prove that a job will fire back into this thread."""
+    from cron.jobs import get_job
+    from gateway.session_context import get_session_env
 
-
-def _result_text(content: Any) -> str:
-    if isinstance(content, list):  # multimodal tool content
-        return " ".join(str(p.get("text") or "") for p in content if isinstance(p, dict))
-    return content if isinstance(content, str) else ""
-
-
-def _failed(text: str) -> bool:
-    """A tool result that plainly reports failure leaves no handle."""
-    head = text.lstrip()[:400].lower()
-    return (head.startswith('{"error"') or '"success": false' in head or '"ok": false' in head
-            or head.startswith("error"))
-
-
-def _is_handle(name: str, args: dict, result: str) -> bool:
-    """Judged from the tool RESULT where the runtime, not the model, decides the mode: delegation
-    policy picks inline vs background, and the terminal can auto-arm or yield to a notify watcher."""
-    if not result or _failed(result):
+    job = get_job(job_id)
+    if not job or not job.get("enabled") or not job.get("next_run_at"):
         return False
-    if name in _SCHEDULING_TOOLS:
-        action = str(args.get("action") or "create").lower()
-        return action in {"create", "add", "set", "schedule", "update", "replace", "revise", "wait", "resume"}
-    compact = result.replace(" ", "")
-    if name in _DELEGATE_TOOLS:
-        # Inline delegations finish inside this turn; only a background dispatch wakes us later.
-        return '"mode":"background"' in compact and '"status":"dispatched"' in compact
-    if name in _TERMINAL_TOOLS:
-        return '"notify_on_complete":true' in compact
+    repeat = job.get("repeat") or {}
+    if repeat.get("times") != 1 or repeat.get("completed", 0) != 0:
+        return False
+    route = tuple(get_session_env(f"HERMES_SESSION_{key}") or "" for key in ("PLATFORM", "CHAT_ID", "THREAD_ID"))
+    platform, chat, thread = route
+    if not platform or not chat:
+        return False
+    deliver = str(job.get("deliver") or "local")
+    origin = job.get("origin") or {}
+    origin_route = tuple(str(origin.get(k) or "") for k in ("platform", "chat_id", "thread_id"))
+    target = f"{platform}:{chat}:{thread}" if thread else f"{platform}:{chat}"
+    return deliver == target or (deliver == "origin" and origin_route == route)
+
+
+def _is_handle(name: str, arguments: dict, result: dict) -> bool:
+    if name == "delegate_task":
+        # A partial batch can report an error and still have accepted units.
+        return (
+            result.get("mode") == "background"
+            and result.get("status") in ("dispatched", "queued", "partial")
+            and bool(result.get("delegation_id") or result.get("units"))
+        )
+    if name == "terminal":
+        return result.get("notify_on_complete") is True and bool(result.get("session_id")) and not result.get("error")
+    if name not in ("cronjob", "cronjob_manage") or result.get("success") is not True or result.get("error"):
+        return False
+    action = str(arguments.get("action") or "").strip().lower()
+    if action in ("run", "run_now", "trigger"):
+        job = _object(result.get("job"))
+        return job.get("execution_mode") == "background" and bool(job.get("delegation_id"))
+    job_id = result.get("job_id")
+    return action == "create" and isinstance(job_id, str) and bool(job_id) and _cron_job_delivers_here(job_id)
+
+
+def _call_has_handle(call: dict, result: dict) -> bool:
+    fn = call.get("function") or {}
+    name = fn.get("name")
+    if name in _WAKE_TOOLS:
+        return _is_handle(name, _object(fn.get("arguments")), result)
+    if name != "tool_call":
+        return False
+    from tools.tool_search_validation import normalize_tool_call_entries
+
+    entries, error = normalize_tool_call_entries(_object(fn.get("arguments")))
+    if error:
+        return False
+    if len(entries) == 1:
+        entry = entries[0]
+        return _is_handle(entry["name"], entry["arguments"], result)
+    for item in result.get("results") or ():
+        if not isinstance(item, dict) or item.get("error"):
+            continue
+        index = item.get("index")
+        if type(index) is not int or not 0 <= index < len(entries):
+            continue
+        entry = entries[index]
+        if item.get("name") == entry["name"] and _is_handle(entry["name"], entry["arguments"], _object(item.get("response"))):
+            return True
     return False
 
 
-def _turn_window(messages: list[dict]) -> list[dict]:
-    """Rows since the latest non-synthetic user row: this turn's tool work."""
-    rows: list[dict] = []
-    for msg in reversed(messages or ()):
-        if not isinstance(msg, dict):
-            continue
-        if msg.get("role") == "user" and not msg.get(_SYNTHETIC_FLAG):
+def turn_has_wake_handle(messages: list[dict]) -> bool:
+    from agent.conversation_compression_scaffolding import is_user_role_scaffolding
+
+    results: dict[str, Any] = {}
+    for row in reversed(messages):
+        role = row.get("role")
+        if role == "user" and not is_user_role_scaffolding(row):
             break
-        rows.append(msg)
-    rows.reverse()
-    return rows
-
-
-def turn_has_wake_handle(messages: Iterable[dict] | None) -> bool:
-    """True if this turn started background work or scheduled something that will wake the session."""
-    window = _turn_window(list(messages or ()))
-    results = {str(m.get("tool_call_id") or ""): _result_text(m.get("content")) for m in window
-               if m.get("role") == "tool"}
-    for msg in window:
-        if msg.get("role") != "assistant":
-            continue
-        for tc in msg.get("tool_calls") or []:
-            for name, args, call_id in _calls(tc):
-                if _is_handle(name, args, results.get(call_id, "")):
+        if role == "tool" and (call_id := row.get("tool_call_id")):
+            results[call_id] = row.get("content")
+        if role == "assistant":
+            for call in row.get("tool_calls") or ():
+                if (call_id := call.get("id")) in results and _call_has_handle(call, _object(results.pop(call_id))):
                     return True
     return False
 
 
-def _guard_applies(agent: Any) -> bool:
+def promise_guard_applies(agent: Any) -> bool:
     from agent.delegation_context import is_delegated_child_context
     from gateway.session_context import session_is_messaging_surface
 
-    if is_delegated_child_context() or str(getattr(agent, "platform", "") or "").lower() == "cron":
-        return False
-    if getattr(agent, "_turn_reply_expected", None) is False:
-        return False
-    return session_is_messaging_surface()
-
-
-def build_promise_stop_nudge(
-    agent: Any, final_response: Any, messages: Iterable[dict] | None, *, attempts: int = 0,
-    max_attempts: int = _DEFAULT_MAX_ATTEMPTS,
-) -> Optional[str]:
-    """Synthetic follow-up when a messaging reply promises a later update the turn cannot keep;
-    ``None`` when the guard should not fire."""
-    if attempts >= max_attempts or not reply_promises_followup(final_response):
-        return None
-    if not _guard_applies(agent) or turn_has_wake_handle(messages):
-        return None
     return (
-        "[System: your reply was NOT sent. It promises a later update in this chat, but this turn "
-        "started no background work and scheduled nothing, so nothing will wake you to keep that "
-        "promise once this turn ends. Do one of these now, then write the reply again:\n"
-        "1. Finish the work in this turn and give the answer itself.\n"
-        "2. Schedule a one-off job delivered to this same chat/thread (cronjob create) that does "
-        "the check and posts the result, then promise only what that job will do.\n"
-        "3. Start the work in the background with a completion notice (background delegate_task, "
-        "or terminal with background and notify_on_complete).\n"
-        "4. Drop the promise: say what you found so far and what is still open.]"
+        str(getattr(agent, "platform", "")).lower() != "cron"
+        and not is_delegated_child_context()
+        and getattr(agent, "_turn_reply_expected", None) is not False
+        and session_is_messaging_surface()
     )
-
-
-__all__ = ["build_promise_stop_nudge", "reply_promises_followup", "turn_has_wake_handle"]
