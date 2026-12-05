@@ -497,19 +497,15 @@ def prepare_api_execution(authority, ref, payload):
             'browser_control': _rebind_browser_control(adapter, data)}
 
 
-def _api_observers(authority, session_id):
-    execution = authority.sessions[session_id].event_stream.execution
-    admission_id = execution.get('admission_id') if execution else None
-    return tuple(getattr(authority, 'api_observers', {}).get(admission_id, ()))
-
-
-def _notify_observers(authority, session_id, key, *args, **kwargs):
+def _notify_observers(authority, session_id, live, key, *args, **kwargs):
     """Observer callbacks are request-owned sinks; one that raises (closed socket, torn-down
     loop) must not abort canonical execution or starve the other observers. Returns whether
     any observer accepted the event."""
     import logging
+    admission_id = live.event_stream.execution.get('admission_id')
+    observers = tuple(getattr(authority, 'api_observers', {}).get(admission_id, ()))
     accepted = False
-    for observer in _api_observers(authority, session_id):
+    for observer in observers:
         callback = observer.get(key)
         if callback:
             try:
@@ -520,6 +516,21 @@ def _notify_observers(authority, session_id, key, *args, **kwargs):
     return accepted
 
 
+def _notify_executing_observers(authority, session_id, generation, key, *args, **kwargs):
+    """Use the same live claim fence as viewer events, not the durable approval check.
+
+    The owner sets and clears the stamp under this lock, before durable settlement.
+    These notifications run on the owner loop as well as on agent threads.
+    """
+    live = authority.sessions.get(session_id)
+    if live is None:
+        return False
+    with live.event_stream.lock:
+        if authority.sessions.get(session_id) is not live or authority.executing.get(session_id) != generation:
+            return False
+        return _notify_observers(authority, session_id, live, key, *args, **kwargs)
+
+
 def wire_api_observers(agent, owner, want_interim):
     """Hand this admission's API observers (Chat/Responses SSE, runs) the agent's reasoning,
     status, commentary and tool progress callbacks, the ones the direct API path gave the agent
@@ -528,12 +539,7 @@ def wire_api_observers(agent, owner, want_interim):
     authority, session_id, generation = owner
 
     def publish(key, *args, **kwargs):
-        with authority.sessions[session_id].event_stream.lock:
-            try:
-                authority.check_approval_generation(session_id, generation)
-            except RuntimeStoreError:
-                return False
-            return _notify_observers(authority, session_id, key, *args, **kwargs)
+        return _notify_executing_observers(authority, session_id, generation, key, *args, **kwargs)
 
     status, interim = agent.status_callback, agent.interim_assistant_callback
 
@@ -561,35 +567,29 @@ def wire_api_observers(agent, owner, want_interim):
 
 
 def publish_api_event(authority, session_id, event_type, payload):
+    live = authority.sessions.get(session_id)
+    if live is None:
+        return False
     if event_type == 'message.delta' and payload['text'] is not None:  # a None segment boundary is viewer-only
-        return _notify_observers(authority, session_id, 'stream_delta_callback', payload['text'])
+        return _notify_observers(authority, session_id, live, 'stream_delta_callback', payload['text'])
     return False
 
 
 def publish_api_tool_progress(authority, session_id, generation, *args, **kwargs):
     """A ``tool_progress_callback`` tool event as its producer emitted it, for the admission's
     progress-only observers; never inferred again from formatted or bounded result text."""
-    with authority.sessions[session_id].event_stream.lock:
-        try:
-            authority.check_approval_generation(session_id, generation)
-        except RuntimeStoreError:
-            return
-        _notify_observers(authority, session_id, 'tool_progress_callback', *args, **kwargs)
+    _notify_executing_observers(authority, session_id, generation, 'tool_progress_callback', *args, **kwargs)
 
 
 def publish_api_tool_event(authority, session_id, generation, event_type, call_id, tool_name, args, result=None):
     """Real tool arguments/results for the admission's API observers (Responses streaming,
     runs SSE); never part of the shared viewer event stream."""
-    live = authority.sessions[session_id]
-    with live.event_stream.lock:
-        try:
-            authority.check_approval_generation(session_id, generation)
-        except RuntimeStoreError:
-            return
-        if event_type == 'tool.start':
-            _notify_observers(authority, session_id, 'tool_start_callback', call_id, tool_name, args or {})
-        elif event_type == 'tool.complete':
-            _notify_observers(authority, session_id, 'tool_complete_callback', call_id, tool_name, args or {}, result)
+    if event_type == 'tool.start':
+        _notify_executing_observers(authority, session_id, generation, 'tool_start_callback',
+                                    call_id, tool_name, args or {})
+    elif event_type == 'tool.complete':
+        _notify_executing_observers(authority, session_id, generation, 'tool_complete_callback',
+                                    call_id, tool_name, args or {}, result)
 
 
 def api_runtime_locked():
