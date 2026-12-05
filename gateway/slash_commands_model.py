@@ -40,10 +40,12 @@ _FAST_SELECTIONS = {
 def _fast_route_supports(model: str, runtime: dict, tier: Optional[str] = None) -> bool:
     """The turn's own gate (``run_turn.py::_resolve_turn_agent_config``): a tier /fast accepts must be
     one the session's next request actually carries, so proxies and other providers are refused."""
+    from agent.fast_mode import fast_mode_provider_identity
     from hermes_cli.models import resolve_fast_mode_overrides
 
     return resolve_fast_mode_overrides(
-        model, provider=runtime.get("provider"), base_url=runtime.get("base_url"), tier=tier) is not None
+        model, provider=fast_mode_provider_identity(runtime.get("provider"), runtime.get("requested_provider")),
+        base_url=runtime.get("base_url"), tier=tier) is not None
 
 
 # /reasoning display-toggle arguments -> show_reasoning value.
@@ -1556,8 +1558,7 @@ class GatewayModelCommandsMixin:
         if agent is None:
             self._evict_idle_agent_after_session_control(session_key)
             return
-        from hermes_cli.models import resolve_fast_mode_overrides
-        from agent.fast_mode import DEFAULT_WINDOW_SECONDS, fast_mode_provider_identity
+        from agent.fast_mode import DEFAULT_WINDOW_SECONDS, gateway_fast_overlay, set_gateway_fast_expiry_state
         import time
 
         baseline = getattr(agent, "_gateway_base_request_overrides", None)
@@ -1565,14 +1566,8 @@ class GatewayModelCommandsMixin:
             baseline = dict(getattr(agent, "request_overrides", None) or {})
             agent._gateway_base_request_overrides = dict(baseline)
         overrides = dict(baseline)
-        fast_overlay: dict = {}
-        if tier in ("priority", "ultrafast"):
-            fast_overlay = dict(resolve_fast_mode_overrides(
-                agent.model, provider=fast_mode_provider_identity(
-                    getattr(agent, "provider", None), getattr(agent, "requested_provider", None)),
-                base_url=getattr(agent, "base_url", None), tier=tier,
-            ) or {})
-            overrides.update(fast_overlay)
+        fast_overlay = gateway_fast_overlay(agent, tier)
+        overrides.update(fast_overlay)
         agent.request_overrides = overrides
         agent.service_tier = tier
         expiry_loader = getattr(self, "_session_service_tier_expiry", None)
@@ -1580,7 +1575,6 @@ class GatewayModelCommandsMixin:
             expiry_at, _ = expiry_loader(session_key) if callable(expiry_loader) else (0.0, 0.0)
         except (AttributeError, TypeError, ValueError):
             expiry_at = 0.0
-        from agent.fast_mode import set_gateway_fast_expiry_state
         set_gateway_fast_expiry_state(agent, expiry_at, tier, overlay=fast_overlay)
         agent._fast_until = (time.monotonic() + getattr(agent, "fast_auto_seconds", DEFAULT_WINDOW_SECONDS)
                              if tier == "auto" else 0.0)
@@ -1634,7 +1628,7 @@ class GatewayModelCommandsMixin:
     async def _handle_fast_command(self, event: MessageEvent) -> Optional[str]:
         """Handle /fast — the CLI Priority Processing toggle; session-scoped unless ``--global``
         (persists agent.service_tier, parity with /model)."""
-        from agent.fast_mode import FAST_ARG_ALIASES, service_tier_word
+        from agent.fast_mode import FAST_ARG_ALIASES, fast_mode_provider_identity, service_tier_word
         from gateway.run import _load_gateway_config, _resolve_gateway_model
 
         # The /reasoning parser strips --global (any position) and normalizes unicode dashes.
@@ -1663,8 +1657,9 @@ class GatewayModelCommandsMixin:
             return reply + ("\n\n" + expiry_notice if expiry_notice else "")
         args = FAST_ARG_ALIASES.get(args, args)
         from agent.codex_service_tiers import ultrafast_offered
-        ultrafast = ultrafast_offered(model, provider=runtime.get("provider"), base_url=runtime.get("base_url"),
-                                      access_token=runtime.get("api_key"))
+        ultrafast = ultrafast_offered(
+            model, provider=fast_mode_provider_identity(runtime.get("provider"), runtime.get("requested_provider")),
+            base_url=runtime.get("base_url"), access_token=runtime.get("api_key"))
         if args == "ultrafast" and not ultrafast:
             reply = t("gateway.fast.ultrafast_not_supported", model=model)
             return reply + ("\n\n" + expiry_notice if expiry_notice else "")
