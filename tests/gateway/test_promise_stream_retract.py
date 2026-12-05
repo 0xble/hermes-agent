@@ -5,7 +5,10 @@ from agent.promise_stop import PROMISE_STOP_BLOCKER
 from gateway.platforms.event import MessageEvent
 from tests.agent.test_promise_stop import IO_DEC3_PROMISE
 from tests.agent.test_run_agent import _mock_response, _mock_tool_call
-from tests.gateway.test_folded_steer_silence_reprompt import _run, harness
+from tests.gateway import test_folded_steer_silence_reprompt as steer
+
+_run = steer._run
+harness = steer.harness  # shared gateway harness fixture
 
 ANSWER = "The No-Show workflow sends the replay email. The 6 contacts failed the Demio sync."
 
