@@ -1,6 +1,8 @@
 # Verified model config edits
 
-`verified-model-config-edits` | Maintained fork
+Fork patch identity: `verified-model-config-edits`.
+
+Contract tests: `tests/hermes_cli/test_update_config_migration_on_current.py`, `tests/hermes_cli/test_set_config_value.py`.
 
 The updater's model/MoA recovery from [upstream #100514](https://github.com/NousResearch/hermes-agent/pull/100514) inferred that any difference from the pre-update snapshot was accidental. That can overwrite an intentional edit made during the update. Keep the snapshot available, report differences by key without printing their values, and leave current settings alone when the writer is unknown. The cron recovery paths are independent.
 
