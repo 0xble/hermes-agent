@@ -86,8 +86,8 @@ work removed. Live latency also depends on storage and process scheduling.
 ## Verification
 
 **Contract tests:** `tests/hermes_state/test_lock_hold_indexes.py`,
-`tests/hermes_state/test_local_lineage_cache.py`, and
-`tests/gateway/test_spillover_sweep_housekeeping.py`.
+  `tests/hermes_state/test_local_lineage_cache.py`, and
+  `tests/gateway/test_spillover_sweep_housekeeping.py`.
 
 The tests record SQL and bound parameters at the production function boundary,
 assert the receipt plan with and without target ids and the held-media partial
