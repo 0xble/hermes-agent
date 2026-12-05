@@ -566,7 +566,10 @@ def wire_api_observers(agent, owner, want_interim):
         agent.interim_assistant_callback = interim_assistant_callback
 
 
-def publish_api_event(authority, session_id, live, event_type, payload):
+def publish_api_event(authority, session_id, event_type, payload):
+    live = authority.sessions.get(session_id)
+    if live is None:
+        return False
     if event_type == 'message.delta' and payload['text'] is not None:  # a None segment boundary is viewer-only
         return _notify_observers(authority, session_id, live, 'stream_delta_callback', payload['text'])
     return False

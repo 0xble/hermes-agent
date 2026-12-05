@@ -1,4 +1,4 @@
-"""Disposable owner/SQLite regression for notification-only API callbacks (upstream #161693)."""
+"""Disposable owner/SQLite regression for notification-only API callbacks (upstream #161699)."""
 from types import SimpleNamespace
 
 import pytest
