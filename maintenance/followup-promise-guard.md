@@ -26,10 +26,16 @@ handle from this turn:
 The guard uses tool results, not model intent, to recognize accepted work.
 It does not hold the response stream: forcing a hold on every messaging turn
 changed streaming, silence and progress delivery for all replies. On a
-streamed surface the promise text may already be visible, so the guard's job
-is to make sure it is backed. An unbacked promise gets one recovery
-iteration. If it is still unbacked, the reply says so instead of repeating
-the promise. The held candidate and nudge are excluded from durable history.
+streamed surface, a held reply's preview is withdrawn through the stream
+consumer's segment retract, the same path that drops a streamed silence
+marker, so the recovery answer starts a fresh message. An unbacked promise
+gets one recovery iteration. If it is still unbacked, the reply keeps its real
+content, drops the promise sentences and says the follow-up was not arranged.
+The held candidate and nudge are excluded from durable history.
+
+Posting and sending count as promises only in the first person singular. "We'll
+send Joe the link once…" describes a workflow, and "I'll share the list here:"
+delivers content now.
 
 ## Proof
 
@@ -41,4 +47,4 @@ substitutes a short blocker for an empty reply or silence marker. A real result
 is delivered as written, and successful completions may still be silent. This
 covers the silent failure in [upstream #161272](https://github.com/NousResearch/hermes-agent/issues/161272).
 
-Contract tests: `tests/agent/test_promise_stop.py`, `tests/gateway/test_background_process_notifications.py`.
+Contract tests: `tests/agent/test_promise_stop.py`, `tests/gateway/test_promise_stream_retract.py`, `tests/gateway/test_background_process_notifications.py`.
