@@ -10,6 +10,7 @@ in ``kanban_watchers_common``.
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import os
 import time
 from pathlib import Path
@@ -273,21 +274,34 @@ class GatewayKanbanWatchersMixin:
         # Initial delay so adapters are wired before workers spawn (matches the notifier).
         await asyncio.sleep(5)
 
-        # Saturation and policy holds are backpressure, not failed starts.
-        bad_ticks = 0
-        last_warn_at = 0
         dispatcher = _KanbanDispatcher(_kb, settings)
 
         logger.info("kanban dispatcher: embedded in gateway (interval=%.1fs)", interval)
+        # One private worker: the loop's default pool is shared with turn housekeeping, which can
+        # park every default thread on the state.db writer mutex and hold each hop for minutes.
+        executor = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="kanban-dispatcher")
+        try:
+            await self._kanban_dispatcher_loop(dispatcher, interval, _load_config, executor)
+        finally:
+            executor.shutdown(wait=False, cancel_futures=True)
+            self._release_kanban_dispatcher_lock()
+
+    async def _kanban_dispatcher_loop(self, dispatcher, interval: float, _load_config, executor) -> None:
+        """Tick at a fixed rate: a tick that overruns ``interval`` is followed by the next at once."""
+        # Saturation and policy holds are backpressure, not failed starts.
+        bad_ticks = 0
+        last_warn_at = 0
+        held = ""
         while self._running:
+            tick_started = time.monotonic()
             try:
                 # Reap zombies before per-board work so a board DB failure
                 # cannot block cleanup of unrelated workers.
                 from hermes_cli import kanban_db_dispatch as _kbd
-                pids = await _to_thread_process_service(_kbd.reap_worker_zombies)
+                pids = await _to_thread_process_service(_kbd.reap_worker_zombies, executor=executor)
                 if pids:
                     logger.info("kanban dispatcher: reaped %d zombie worker(s), pids=%s", len(pids), pids)
-            except Exception:
+            except Exception:  # health: allow BLE001 -- tick boundary: one failed reap never stops the loop; traceback logged
                 logger.exception("kanban dispatcher: zombie reaper failed")
 
             try:
@@ -301,8 +315,9 @@ class GatewayKanbanWatchersMixin:
                     _ad_enabled, _ad_per_tick = _resolve_auto_decompose_settings(_load_config)
                     # See #49638.
                     if _ad_enabled:
-                        await _to_thread_process_service(dispatcher.auto_decompose_tick, _ad_per_tick)
-                    results = await _to_thread_process_service(dispatcher.tick_once)
+                        await _to_thread_process_service(
+                            dispatcher.auto_decompose_tick, _ad_per_tick, executor=executor)
+                    results = await _to_thread_process_service(dispatcher.tick_once, executor=executor)
                     _log_spawn_results(results)
                     tick_results = [res for _, res in results]
                     bad_ticks = bad_ticks + 1 if _kbd.dispatch_stalled(tick_results) else 0
@@ -321,11 +336,9 @@ class GatewayKanbanWatchersMixin:
                     last_warn_at = now
             except asyncio.CancelledError:
                 logger.debug("kanban dispatcher: cancelled")
-                self._release_kanban_dispatcher_lock()
                 raise
-            except Exception:
+            except Exception:  # health: allow BLE001 -- tick boundary: one failed tick never stops the next; traceback logged
                 logger.exception("kanban dispatcher: unexpected watcher error")
 
-            await self._sleep_between_ticks(interval)
-
-        self._release_kanban_dispatcher_lock()
+            # Fixed rate, not fixed delay: the tick's own duration counts toward the interval.
+            await self._sleep_between_ticks(interval - (time.monotonic() - tick_started))

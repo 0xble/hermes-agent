@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+from concurrent.futures import Executor
 from contextvars import Context
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -29,9 +30,17 @@ def _run_in_fresh_context(func: Callable[..., Any], /, *args: Any) -> Any:
     return Context().run(func, *args)
 
 
-async def _to_thread_process_service(func: Callable[..., Any], /, *args: Any) -> Any:
-    """Offload blocking process-service work without inheriting request ContextVars."""
-    return await asyncio.to_thread(_run_in_fresh_context, func, *args)
+async def _to_thread_process_service(
+    func: Callable[..., Any], /, *args: Any, executor: Optional[Executor] = None,
+) -> Any:
+    """Offload blocking process-service work without inheriting request ContextVars.
+
+    ``executor`` keeps a periodic service off the loop's default pool: turn housekeeping can hold
+    every default worker on the state.db writer mutex, and a hop queued there waits minutes.
+    """
+    if executor is None:
+        return await asyncio.to_thread(_run_in_fresh_context, func, *args)
+    return await asyncio.get_running_loop().run_in_executor(executor, _run_in_fresh_context, func, *args)
 
 
 def _list_boards(kb: Any) -> list:

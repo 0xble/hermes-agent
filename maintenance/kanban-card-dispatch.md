@@ -1,10 +1,16 @@
 # Kanban card dispatch hardening
 
 Fork patch identity: `kanban-card-dispatch`.
-Contract tests: `tests/hermes_cli/test_kanban_host_cap.py`, `tests/hermes_cli/test_kanban_infrastructure_worker_loss.py`, `tests/hermes_cli/test_kanban_managed_worker_loss.py`, `tests/hermes_cli/test_kanban_pre_execution_loss.py`, `tests/gateway/test_kanban_notifier.py`, `tests/gateway/test_kanban_result_exit.py`, `tests/hermes_cli/test_kanban_worker_argv_safe_path.py`, `tests/hermes_cli/test_kanban_specify.py`, `tests/hermes_cli/test_kanban_pr_acceptance.py`, `tests/hermes_cli/test_kanban_pr_acceptance_refusals.py`.
+Contract tests: `tests/hermes_cli/test_kanban_host_cap.py`, `tests/hermes_cli/test_kanban_infrastructure_worker_loss.py`, `tests/hermes_cli/test_kanban_managed_worker_loss.py`, `tests/hermes_cli/test_kanban_pre_execution_loss.py`, `tests/gateway/test_kanban_notifier.py`, `tests/gateway/test_kanban_result_exit.py`, `tests/hermes_cli/test_kanban_worker_argv_safe_path.py`, `tests/hermes_cli/test_kanban_specify.py`, `tests/hermes_cli/test_kanban_pr_acceptance.py`, `tests/hermes_cli/test_kanban_pr_acceptance_refusals.py`, `tests/gateway/test_kanban_dispatcher_cadence.py`.
 
 ## Required behavior
 
+- The embedded dispatcher keeps its 60 s cadence when the gateway loop's default thread pool
+  is saturated. Its reap, auto-decompose and tick hops run on a private single-thread executor,
+  because turn housekeeping can park every default worker on the state.db writer mutex and a hop
+  queued behind them waited minutes (reap gaps p90 387 s, max 1,167 s on 2026-12-04). Ticks run at
+  a fixed rate, so a tick's own duration counts toward the interval. With psutil present,
+  `_pid_alive` skips the macOS `ps` fork: `_pid_exists` already reports zombies dead.
 - Triage specification keeps plain `Done when:`, `Proof:` and `Workspace project:`
   lines and named approval/amendment blocks from the card body, including text
   beyond the prompt's length limit. A conflicting rewrite keeps the original
