@@ -24,10 +24,12 @@ handle from this turn:
   loop on this session.
 
 The guard uses tool results, not model intent, to recognize accepted work.
-It buffers response text because a native Slack stream cannot retract text
-already sent. An unbacked promise gets one recovery iteration. If it is
-still unbacked, the reply says so instead of repeating the promise. The held
-candidate and nudge are excluded from durable history.
+It does not hold the response stream: forcing a hold on every messaging turn
+changed streaming, silence and progress delivery for all replies. On a
+streamed surface the promise text may already be visible, so the guard's job
+is to make sure it is backed. An unbacked promise gets one recovery
+iteration. If it is still unbacked, the reply says so instead of repeating
+the promise. The held candidate and nudge are excluded from durable history.
 
 ## Proof
 

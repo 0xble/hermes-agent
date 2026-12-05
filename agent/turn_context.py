@@ -1270,11 +1270,6 @@ def build_turn_context(
         if isinstance(persist_user_display_metadata, dict)
         else None
     )
-    # Slack's native stream is append-only: a stop gate cannot unsend a promise.
-    # Hold answer text on guarded turns; the normal delivery path publishes the accepted final.
-    from agent.promise_stop import promise_guard_applies
-    if promise_guard_applies(agent):
-        agent._hold_stream = True
 
     # Recover a rotated session before binding log/turn ids or copying client history so
     # everything in this turn belongs to the canonical child.
