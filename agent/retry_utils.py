@@ -175,12 +175,69 @@ def zai_coding_overload_retry_ceiling(short_attempts: int = _ZAI_CODING_OVERLOAD
     return short_attempts + len(_ZAI_CODING_OVERLOAD_LONG_BACKOFF) + 1
 
 
-# A wait longer than this is one a person feels: a non-rate-limit Retry-After this long is announced
-# when it starts, and on the Nous free tier an attended session ends the turn instead of sitting through it.
+# A wait longer than this is one a person feels: any retry wait this long is announced when it
+# starts, a longer Retry-After on a transient class is ignored (see ``class_retry_wait``), and on the
+# Nous free tier an attended session ends the turn instead of sitting through it.
 LIVE_RETRY_WAIT_CAP_S = 60.0
-# Anthropic Tier 1 input-token buckets reset in ~171s, so a 120s cap re-tripped the limit; 600s
-# covers realistic provider windows while still rejecting pathological values (#26293).
+# Quota walls only: a usage window names a real reset. 600s still rejects pathological values (#26293).
 RETRY_AFTER_CAP_S = 600.0
+# Shared-capacity retry window. Proxy logs from the 2026-12-04 OpenAI overload (n≈3.5k retries):
+# the next attempt on the same account succeeded 27% under 2 s, 64% at 2-10 s and 89% at 10-30 s,
+# then fell to 61%, 44% and 40% at 30-60 s, 1-5 min and past 5 min. A multi-minute Retry-After on
+# an overload is a ceiling, not a forecast, so waiting it out only delays the reply.
+CAPACITY_RETRY_MIN_S = 10.0
+CAPACITY_RETRY_MAX_S = 30.0
+# Account-scoped rate-limit window. The same logs: a retry 2-10 s after ``route_rate_limit_exceeded``
+# succeeded about 97% of the time, so a long Retry-After on a 429 is not worth the capacity wait.
+RATE_LIMIT_RETRY_MIN_S = 2.0
+RATE_LIMIT_RETRY_MAX_S = 10.0
+# Classes whose Retry-After is honored past the live cap: a quota/billing wall resets on its clock.
+_LONG_RETRY_AFTER_REASONS = frozenset({"billing"})
+_CAPACITY_REASONS = frozenset({"overloaded"})
+_CAPACITY_STATUSES = frozenset({503, 529})
+_RATE_LIMIT_REASONS = frozenset({"rate_limit", "upstream_rate_limit"})
+
+
+def _window_wait(low: float, high: float) -> float:
+    """Jittered wait uniformly in ``[low, high]``."""
+    return jittered_backoff(1, base_delay=low, max_delay=low, jitter_ratio=(high - low) / low)
+
+
+def capacity_retry_wait() -> float:
+    """Jittered wait in ``[CAPACITY_RETRY_MIN_S, CAPACITY_RETRY_MAX_S]`` before retrying shared capacity."""
+    return _window_wait(CAPACITY_RETRY_MIN_S, CAPACITY_RETRY_MAX_S)
+
+
+def rate_limit_retry_wait() -> float:
+    """Jittered wait in ``[RATE_LIMIT_RETRY_MIN_S, RATE_LIMIT_RETRY_MAX_S]`` before retrying a rate-limited route."""
+    return _window_wait(RATE_LIMIT_RETRY_MIN_S, RATE_LIMIT_RETRY_MAX_S)
+
+
+def class_retry_wait(reason: Optional[str], status_code: Any, retry_after: Optional[float]) -> tuple[Optional[float], Optional[str]]:
+    """``(wait_seconds, policy)`` for a retryable provider error, by error class, for every provider.
+
+    ``reason`` is the classifier's ``FailoverReason`` value. ``(None, None)`` keeps the caller's
+    default schedule (an ordinary 5xx or unknown error with no Retry-After).
+
+    - Quota (``billing``): the provider's Retry-After, capped at ``RETRY_AFTER_CAP_S``.
+    - Any other class: a Retry-After up to ``LIVE_RETRY_WAIT_CAP_S`` is honored; a longer one is
+      ignored, because the class recovers sooner than it says or the fallback chain should take over.
+    - Shared capacity (``overloaded``, or HTTP 503/529) without an honored Retry-After: 10-30 s jittered.
+    - A rate limit with no Retry-After, or a long one that was ignored: 2-10 s jittered, since the
+      limit is per route.
+    - Any other class whose long Retry-After was ignored: the bounded 10-30 s window.
+    """
+    if retry_after is not None and reason in _LONG_RETRY_AFTER_REASONS:
+        return min(retry_after, RETRY_AFTER_CAP_S), "retry_after"
+    if retry_after is not None and retry_after <= LIVE_RETRY_WAIT_CAP_S:
+        return retry_after, "retry_after"
+    if reason in _CAPACITY_REASONS or status_code in _CAPACITY_STATUSES:
+        return capacity_retry_wait(), "capacity"
+    if reason in _RATE_LIMIT_REASONS:
+        return rate_limit_retry_wait(), "rate_limit_window"
+    if retry_after is not None:
+        return capacity_retry_wait(), "retry_after_ignored"
+    return None, None
 MINUTE_RATE_LIMIT_COOLDOWN_CAP_S = 120.0
 TPM_WINDOW_SECONDS = 60.0
 
