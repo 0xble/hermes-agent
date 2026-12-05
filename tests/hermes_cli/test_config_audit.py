@@ -285,3 +285,37 @@ def test_partially_committed_grouped_write_is_audited(tmp_path, monkeypatch):
                                    lambda: yaml.safe_load(config_path.read_text()), half_write)
     line = _audit(home)[-1]
     assert (line["outcome"], line["key"], line["new"]) == ("failed", "agent.max_turns", 3)
+
+
+@pytest.mark.parametrize("saved", [b"", b"null\n", b"false\n", b"0\n", b"[]\n", b"# all gone\n",
+                                   b"\xff\xfed\x00:\x00", b"display: {skin: [\n"])
+def test_editor_save_that_is_not_a_mapping_writes_nothing(tmp_path, monkeypatch, saved):
+    """An emptied, falsy, non-UTF-8 or broken editor save never deletes a readable config."""
+    from hermes_cli.config_audit import audited_external_edit
+    from hermes_cli.config_backend import ConfigWriteError
+
+    home = _home(tmp_path)
+    config_path = home / "config.yaml"
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    before = config_path.read_bytes()
+    with pytest.raises(ConfigWriteError):
+        audited_external_edit(config_path, lambda edited: edited.write_bytes(saved))
+    assert config_path.read_bytes() == before
+
+
+def test_editor_save_with_a_windows_bom_commits_the_edit(tmp_path, monkeypatch):
+    from hermes_cli.config_audit import audited_external_edit
+
+    home = _home(tmp_path)
+    config_path = home / "config.yaml"
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    config_path.write_bytes(b"\xef\xbb\xbf" + config_path.read_bytes())
+
+    def notepad(edited: Path) -> None:
+        text = edited.read_text(encoding="utf-8-sig").replace("tool_progress: new", "tool_progress: all")
+        edited.write_bytes(b"\xef\xbb\xbf" + text.encode("utf-8"))
+
+    audited_external_edit(config_path, notepad)
+    assert _value(home) == "all"
+    assert yaml.safe_load(config_path.read_text(encoding="utf-8-sig"))["security"]["protected_config_keys"]
+    assert _audit(home)[-1]["key"] == PROTECTED and _audit(home)[-1]["outcome"] == "written"
