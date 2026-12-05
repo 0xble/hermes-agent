@@ -1679,6 +1679,19 @@ def review_skill(config: Optional[Mapping[str, Any]] = None) -> str:
     return name.strip() if isinstance(name, str) and name.strip() else DEFAULT_REVIEW_SKILL
 
 
+def _assignee_review_skill(assignee: str) -> str:
+    """:func:`review_skill` from the ASSIGNEE profile's config, the one its gateway's Kanban policy
+    reads, never the dispatcher's launch profile (a shared board serves many profiles)."""
+    from hermes_cli.profiles import normalize_profile_name, resolve_profile_env
+    try:
+        profile_home = resolve_profile_env(normalize_profile_name(assignee))
+    except FileNotFoundError:
+        # No profile dir (isolated fixtures): the same fallback _default_spawn takes.
+        return review_skill()
+    with _worker_profile_scope(profile_home):
+        return review_skill()
+
+
 # Memory-aware dispatch guard: an uncapped board once OOM'd a 1 GiB host. Two
 # safeguards — a memory-DERIVED default cap when none is configured
 # (``resolve_max_in_progress``) and a live memory-PRESSURE guard inside the
@@ -1996,7 +2009,7 @@ def _dispatch_lane_task(
     if lane == "review":
         # Force-load the configured review skill; the kanban lifecycle is already in every
         # worker's system prompt via KANBAN_GUIDANCE.
-        claimed.skills = list(dict.fromkeys([*(claimed.skills or []), review_skill()]))
+        claimed.skills = list(dict.fromkeys([*(claimed.skills or []), _assignee_review_skill(assignee)]))
     try:
         pid = _call_spawn_fn(spawn_fn if spawn_fn is not None else _default_spawn, claimed, str(workspace), board)
         if pid:
