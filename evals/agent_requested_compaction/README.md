@@ -26,4 +26,4 @@ HERMES_PYTHON=.venv/bin/python .venv/bin/python \
   --output evals/agent_requested_compaction/results/live.jsonl
 ```
 
-The provider key is resolved through Hermes's configured `key_env` using Hermes's dotenv-aware resolver. The runner never prints or writes the key. Raw JSONL results are ignored by Git. `SUMMARY.md` contains the committed result of the completed run.
+The provider key is resolved through Hermes's configured `key_env` using Hermes's dotenv-aware resolver. The runner never prints or writes the key. Raw JSONL results are ignored by Git except the runs cited in `SUMMARY.md`.
