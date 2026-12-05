@@ -304,24 +304,6 @@ class GatewayNotificationsMixin(
             return any(str(s or "completed").lower() not in cls._DELEGATION_OK_STATUSES for s in statuses)
         return True
 
-    def _completion_blocker_metadata(self, evt: dict, source) -> dict:
-        """Mark a failed completion from the producer, never from model-facing notice text."""
-        from gateway.session_context import NON_MESSAGING_SESSION_SURFACES
-
-        platform = getattr(source.platform, "value", source.platform)
-        if platform in NON_MESSAGING_SESSION_SURFACES or not source.thread_id:
-            return {}
-        kind = evt.get("type")
-        if kind not in ("completion", "async_delegation") or not self._completion_is_failure(evt):
-            return {}
-        if kind == "async_delegation":
-            blocker = "I couldn't finish the follow-up because the delegated work failed."
-        elif type(code := evt.get("exit_code")) is int and code:
-            blocker = f"I couldn't finish the follow-up because the background process exited with code {code}."
-        else:
-            blocker = "I couldn't finish the follow-up because the background process stopped without a result."
-        return {"background_completion_blocker": blocker}
-
     @staticmethod
     def _completion_awaited_by_goal(evt: dict) -> bool:
         """Blocking: whether the session's active goal is explicitly parked on this result
@@ -1734,14 +1716,7 @@ class GatewayNotificationsMixin(
             synth_text = _mark_internal_notification(synth_text)
             session_key = str(evt.get("session_key") or "").strip()
             metadata = {} if platform_name == Platform.SLACK.value else _watch_notification_metadata(evt, source)
-            from agent.notification_presentation import diagnostic_process_event
-            if diagnostic_process_event(evt):
-                metadata["notification_category"] = "diagnostic"
-            blocker = self._completion_blocker_metadata(evt, source)
-            if blocker:
-                metadata.update(blocker, notification_category="result")
-                synth_text += ("\n\n[This is a failed completion of your own background work. "
-                               "Continue if you can. Otherwise report the blocker in this thread, not NO_REPLY.]")
+            synth_text = self._prepare_completion_message(synth_text, evt, source, metadata)
             if session_key.startswith("agent:"):
                 metadata["gateway_session_key"] = session_key
             parent_session_id = str(evt.get("parent_session_id") or "").strip()
