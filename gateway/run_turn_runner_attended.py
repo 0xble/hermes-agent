@@ -34,9 +34,9 @@ def topic_attended(runner, session_key, *, session_id=None) -> bool:
     )
 
 
-def mark_topic_attended(runner, ctx, agent) -> None:
-    """Set ``agent._turn_attended`` for this request; subagents and auxiliary agents never are."""
-    if getattr(agent, "is_subagent", False) or getattr(agent, "_is_auxiliary", False):
+def mark_topic_attended(runner, ctx, agent, *, commit: bool) -> None:
+    """Refresh the main turn's request class after preflight, not during route preparation."""
+    if not commit or getattr(agent, "is_subagent", False) or getattr(agent, "_is_auxiliary", False):
         return
     agent._turn_attended = False
     try:

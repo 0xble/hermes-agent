@@ -492,7 +492,7 @@ async def test_terminal_receipt_does_not_retry(busy_activity, monkeypatch, termi
 @pytest.mark.asyncio
 async def test_busy_human_receipt_is_recorded_without_attended_model(busy_activity, monkeypatch):
     runner, event, key, _state = busy_activity
-    monkeypatch.setattr(gateway_run, "_load_gateway_config", lambda: {})
+    monkeypatch.setattr(gateway_run, "_load_gateway_config", dict)
 
     runner._schedule_attended_user_activity(event, event.source, key)
     await event._attended_activity_task
