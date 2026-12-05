@@ -8,6 +8,7 @@ _SYNTHETIC_USER_PREFIXES = (
     "[System: Your previous response was truncated", "[System: The previous response was cut off",
     "[System: Your previous tool call", "[Your active task list was preserved across context compression]",
     "[IMPORTANT: Background process ",
+
 )
 
 
@@ -24,7 +25,8 @@ def _message_text(message: Any) -> str:
 
 _SYNTHETIC_USER_FLAGS = (
     "_todo_snapshot_synthetic", "_empty_recovery_synthetic", "_verification_stop_synthetic", "_pre_verify_synthetic",
-    "_dropped_toolcall_nudge",
+    "_dropped_toolcall_nudge", "_promise_stop_synthetic", "_late_lsp_note",
+    "_length_continuation_nudge", "_kanban_stop_synthetic",
 )
 
 

@@ -1,6 +1,6 @@
 """Text-response stop gates for the conversation turn loop.
 
-When the model stops with a text answer, four gates may instead append the answer as an
+When the model stops with a text answer, a gate may instead append the answer as an
 interim row plus a user-role nudge and continue the turn: late language-server verdicts on this
 turn's edits (a durable row, see ``_late_lsp_verdicts``), verify-on-stop (#65919),
 the ``pre_verify`` plugin hook after code edits, the kanban worker terminal-tool guard, and the
@@ -22,6 +22,10 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
 from agent.message_metadata import append_message
+from agent.promise_stop import (
+    PROMISE_STOP_BLOCKER, PROMISE_STOP_FLAG, PROMISE_STOP_NUDGE,
+    promise_guard_applies, reply_promises_followup, turn_has_wake_handle,
+)
 
 logger = logging.getLogger("agent.conversation_loop")
 
@@ -96,19 +100,6 @@ def _kanban_stop_nudge(agent, messages) -> Optional[str]:
         return None
 
 
-def _promise_stop_nudge(agent, final_response, messages) -> Optional[str]:
-    """A messaging reply that promises a later update must have a wake handle this turn."""
-    try:
-        from agent.promise_stop import build_promise_stop_nudge
-
-        return build_promise_stop_nudge(
-            agent, final_response, messages, attempts=getattr(agent, "_promise_stop_nudges", 0)
-        )
-    except Exception:
-        logger.debug("promise stop check failed", exc_info=True)
-        return None
-
-
 _MAX_LSP_TURN_END_NOTES = 3
 
 
@@ -153,7 +144,7 @@ def apply_stop_gates(
     conversation_history: Any, pending_verification_response: Any,
     pending_verification_response_previewed: Any,
 ) -> StopGateVerdict:
-    """Run verify-on-stop → pre_verify hook → kanban stop guard, in that order. Nudges
+    """Check the promise before verification gates can publish interim answers. Nudges
     are user-role rows appended only after the assistant answer row, so role alternation
     holds. Hook lookups are imported lazily from their origin modules (tests patch them
     there)."""
@@ -175,6 +166,20 @@ def apply_stop_gates(
             ),
         )
 
+    if reply_promises_followup(final_response) and promise_guard_applies(agent) and not turn_has_wake_handle(messages):
+        if not getattr(agent, "_promise_stop_nudges", 0):
+            agent._promise_stop_nudges = 1
+            append_message(messages, {**final_msg, PROMISE_STOP_FLAG: True})
+            append_message(messages, {"role": "user", "content": PROMISE_STOP_NUDGE, PROMISE_STOP_FLAG: True})
+            agent._session_messages = messages
+            logger.info("Unbacked follow-up promise held; requesting one recovery iteration")
+            return StopGateVerdict(True, None, PROMISE_STOP_BLOCKER, False)
+        # Bounded retry, not a fail-open. Drop the provider's original replay carriers too.
+        final_response = PROMISE_STOP_BLOCKER
+        final_msg.clear()
+        final_msg.update(role="assistant", content=final_response)
+        logger.info("Unbacked follow-up promise replaced after recovery iteration")
+
     _lsp_note = _late_lsp_verdicts(agent)
     if _lsp_note:
         agent._lsp_turn_end_notes = getattr(agent, "_lsp_turn_end_notes", 0) + 1  # int: checked above
@@ -183,7 +188,7 @@ def apply_stop_gates(
             agent, final_msg, messages, conversation_history, "late-LSP interim flush failed"
         )
         # A durable row (no scaffolding flag): it is never stripped, so no sent byte changes later.
-        append_message(messages, {"role": "user", "content": _lsp_note})
+        append_message(messages, {"role": "user", "content": _lsp_note, "_late_lsp_note": True})
         agent._session_messages = messages
         logger.debug("late LSP verdicts delivered before the final answer (%d)", agent._lsp_turn_end_notes)
         return StopGateVerdict(
@@ -234,17 +239,6 @@ def apply_stop_gates(
         )
         return verdict
 
-    _promise_nudge = _promise_stop_nudge(agent, final_response, messages)
-    if _promise_nudge:
-        # Not shown: the candidate stays out of the chat and out of durable history (scaffolding
-        # flag), and is kept only as the budget fallback.
-        agent._promise_stop_nudges = getattr(agent, "_promise_stop_nudges", 0) + 1
-        final_msg["finish_reason"] = "followup_handle_required"
-        final_msg["_promise_stop_synthetic"] = True
-        append_message(messages, final_msg)
-        verdict = _continue(_promise_nudge, "_promise_stop_synthetic")
-        logger.info("promise stop nudge issued (attempt %d)", agent._promise_stop_nudges)
-        return verdict
     return StopGateVerdict(
         continue_turn=False, final_response=final_response,
         pending_verification_response=pending_verification_response,

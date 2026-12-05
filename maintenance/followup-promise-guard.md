@@ -10,32 +10,30 @@ without a wake handle leaves nothing that will ever run the agent again, so the
 promise lapses silently. Prompt rules alone did not prevent this on an Everguide
 Slack thread on 2026-12-03.
 
-`agent/promise_stop.py` adds a stop gate after the kanban guard in
-`agent/turn_stop_gates.py`. On a messaging surface (not cron, not a delegated
-child, not a reply-not-expected turn), a final reply matching a narrow
-first-person follow-up shape is held once, kept out of the chat and out of
-durable history (`_promise_stop_synthetic` is scaffolding), unless this turn
-holds a wake handle:
+`agent/promise_stop.py` checks final messaging replies before verification
+can publish them. Cron turns, delegated children and turns that do not expect
+a reply are exempt. A narrow first-person follow-up promise needs a wake
+handle from this turn:
 
-- a successful `cronjob`, `kanban_create`, `kanban_schedule`, `goal_set` or
-  `loop_set` call, including through the deferred `tool_call` wrapper;
-- a `delegate_task` result with `status: dispatched, mode: background`;
-- a `terminal` result with `notify_on_complete: true`.
+- a persisted, enabled one-shot cron job delivering to this chat and thread;
+- an accepted background delegation, including a manual cron run dispatched
+  through background delegation;
+- a background terminal process with completion notification armed.
 
-Handles are read from tool results because runtime policy, not model
-arguments, picks inline vs background delegation and notify arming. Detection
-is a regex on purpose: a miss costs nothing new, a false positive costs one
-extra model call, and the nudge budget is 1 per turn.
+The guard uses tool results, not model intent, to recognize accepted work.
+It buffers response text because a native Slack stream cannot retract text
+already sent. An unbacked promise gets one recovery iteration. If it is
+still unbacked, the reply says so instead of repeating the promise. The held
+candidate and nudge are excluded from durable history.
 
 ## Proof
 
 `tests/agent/test_promise_stop.py` uses the verbatim 2026-12-03 reply. It fails
 on the base and passes with the gate.
 
-Contract tests: `tests/agent/test_promise_stop.py`.
+On a failed background completion routed into a messaging thread, the gateway
+substitutes a short blocker for an empty reply or silence marker. A real result
+is delivered as written, and successful completions may still be silent. This
+covers the silent failure in [upstream #161272](https://github.com/NousResearch/hermes-agent/issues/161272).
 
-## Related
-
-Upstream issue [#161272](https://github.com/NousResearch/hermes-agent/issues/161272)
-(a failed background completion answered with NO_REPLY) is the sibling failure
-and is not fixed here.
+Contract tests: `tests/agent/test_promise_stop.py`, `tests/gateway/test_background_process_notifications.py`.
