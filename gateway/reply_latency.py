@@ -49,11 +49,12 @@ _delivery_kind: contextvars.ContextVar[str | None] = contextvars.ContextVar(
 
 def _emit(receipt: ReplyReceipt, event: str, timestamp: float, **details: Any) -> None:
     try:
-        if event in {"received", "agent_start", "first_reply"}:
-            fields = ("profile", "platform", "chat_id", "thread_id", "turn_id", "message_id", "origin")
-            logger.info("gateway_reply_latency %s", json.dumps(
-                {**{key: receipt.identity[key] for key in fields}, "event": event, "timestamp": timestamp},
-                separators=(",", ":"), sort_keys=True))
+        if event in {"received", "agent_start", "first_visible", "first_reply"}:
+            fields = ("profile", "platform", "chat_id", "thread_id", "turn_id", "message_id", "origin", "receipt_id")
+            row = {**{key: receipt.identity.get(key) for key in fields}, "event": event, "timestamp": timestamp}
+            if event == "first_visible":
+                row["delivery_kind"] = details.get("delivery_kind")
+            logger.info("gateway_reply_latency %s", json.dumps(row, separators=(",", ":"), sort_keys=True))
         from gateway.reply_latency_sink import emit, log_directory
         emit(receipt.log_dir or log_directory(),
              {**receipt.identity, "event": event, "timestamp": timestamp, **details}, time.time())

@@ -33,19 +33,6 @@ def arm_early_ack(runner: Any, event: Any, session_key: str, run_generation: int
     return asyncio.create_task(_ack_when_quiet(runner, event, receipt, session_key, run_generation))
 
 
-async def cancel_early_ack(task: asyncio.Task | None) -> None:
-    if task is None or task.done():
-        return
-    task.cancel()
-    try:
-        await task
-    except asyncio.CancelledError:
-        if (current := asyncio.current_task()) is not None and current.cancelling():
-            raise
-    except Exception:
-        logger.debug("Early acknowledgement task failed", exc_info=True)
-
-
 def _enabled(platform: Any) -> bool:
     from gateway.display_config import resolve_display_setting
     from gateway.run import _load_gateway_config, _platform_config_key
@@ -69,6 +56,15 @@ async def _wait_until(deadline: float) -> None:
 
 async def _ack_when_quiet(runner: Any, event: Any, receipt: Any, session_key: str,
                           run_generation: int | None) -> None:
+    try:
+        await _send_if_quiet(runner, event, receipt, session_key, run_generation)
+    except Exception:
+        # Fail open even if notice preparation fails before reaching the adapter.
+        logger.debug("Early acknowledgement failed for session %s", session_key, exc_info=True)
+
+
+async def _send_if_quiet(runner: Any, event: Any, receipt: Any, session_key: str,
+                         run_generation: int | None) -> None:
     await _wait_until(receipt.started_at + EARLY_ACK_SECONDS)
     source = event.source
     if not _still_owns_turn(runner, receipt, session_key, run_generation):
@@ -89,16 +85,8 @@ async def _ack_when_quiet(runner: Any, event: Any, receipt: Any, session_key: st
     metadata = _interim_metadata(_non_conversational_metadata(
         runner._thread_metadata_for_source(source, anchor), platform=source.platform))
     receipt.early_ack_sent = True  # one attempt per turn, even when the send fails
-    try:
-        with outbound_class(OUTBOUND_NOTICE), delivery_scope(receipt, _DELIVERY_KIND):
-            result = await adapter.send(source.chat_id, text, reply_to=runner._busy_reply_to(event, anchor),
-                                        metadata=metadata)
-        record_first_reply(receipt, text, result, kind=_DELIVERY_KIND)
-        logger.info("Sent early acknowledgement for session %s after %.0fs",
-                    session_key, time.time() - receipt.started_at)
-    except asyncio.CancelledError:
-        raise
-    except Exception:
-        # A notice must never fail or cancel the user's turn. The attempt remains consumed so
-        # a flaky transport cannot produce duplicate acknowledgements later.
-        logger.debug("Early acknowledgement delivery failed for session %s", session_key, exc_info=True)
+    with outbound_class(OUTBOUND_NOTICE), delivery_scope(receipt, _DELIVERY_KIND):
+        result = await adapter.send(source.chat_id, text, reply_to=runner._busy_reply_to(event, anchor),
+                                    metadata=metadata)
+    if record_first_reply(receipt, text, result, kind=_DELIVERY_KIND) is None:
+        logger.debug("Early acknowledgement was not confirmed for session %s", session_key)

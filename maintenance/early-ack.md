@@ -20,6 +20,8 @@ Upstream `NousResearch/hermes-agent` main has the periodic heartbeat (`_run_agen
 
 `tests/gateway/test_early_ack.py` drives the real admission path. A quiet user turn gets exactly one acknowledgement, timed from the turn's own `agent_start`. A turn that posted first, a turn that ends inside the window, cron, process, Kanban, relay and loop turns, a bot-authored turn, and a platform with `early_ack` off all get none. Turning the heartbeat off does not suppress the acknowledgement.
 
+For live verification, match `gateway_reply_latency` rows in `gateway.log` by `receipt_id`. Measure from `agent_start` to the first confirmed `first_visible`, not `first_reply`. Count user turns with no matching `first_visible` as misses rather than dropping them from the denominator. `delivery_kind=ack_send` distinguishes an acknowledgement from other visible output.
+
 ## Retirement and rollback
 
 Retire when an upstream release sends one acknowledgement 30 seconds after a person's turn starts and withholds it for synthetic turns and turns that already posted, with the regression passing on that release. Revert the patch and remove its test and this unit. `display.early_ack` is the runtime switch, so no revert is needed to silence it.

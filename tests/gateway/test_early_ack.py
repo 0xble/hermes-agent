@@ -1,12 +1,14 @@
 """A person's turn that shows nothing for 30 s gets one short acknowledgement; nothing else does."""
 
 import asyncio
+import json
 from unittest.mock import AsyncMock
 
 import pytest
 
 from gateway import early_ack
 from gateway import run as gateway_run
+from gateway.platforms.base import SendResult
 from gateway.platforms.event import MessageEvent
 from gateway.reply_latency import record_first_reply
 from tests.gateway.restart_test_helpers import make_restart_runner, make_restart_source
@@ -71,18 +73,68 @@ def _acks(adapter):
 
 
 @pytest.mark.asyncio
-async def test_quiet_user_turn_gets_exactly_one_early_ack(monkeypatch, tmp_path):
+async def test_quiet_user_turn_gets_exactly_one_early_ack(monkeypatch, tmp_path, caplog):
+    caplog.set_level("INFO", logger="gateway.reply_latency")
     runner, adapter, clock = _runner(monkeypatch, tmp_path)
     event = MessageEvent(text="why is the deploy red?", source=make_restart_source(), message_id="901")
 
     assert await runner._handle_admitted_message(event) == "done"
 
-    receipt = event._reply_latency_receipt
+    receipt = getattr(event, "_reply_latency_receipt")
     assert clock.deadlines == [pytest.approx(receipt.started_at + 30.0)]
     assert _acks(adapter) == ["Looking into it."]
     assert adapter.sent == ["Looking into it."]
     # The acknowledgement is the turn's first visible message, not its answer.
-    assert event._reply_latency_receipt.visible and not event._reply_latency_receipt.replied
+    assert receipt.visible and not receipt.replied
+    rows = [json.loads(r.message.split("gateway_reply_latency ", 1)[1]) for r in caplog.records
+            if r.message.startswith("gateway_reply_latency ")]
+    assert [r["event"] for r in rows] == ["received", "agent_start", "first_visible"]
+    assert rows[2]["receipt_id"] == rows[1]["receipt_id"] == receipt.identity["receipt_id"]
+    assert rows[1]["timestamp"] == receipt.started_at
+    assert rows[2]["delivery_kind"] == "ack_send"
+
+
+@pytest.mark.asyncio
+async def test_failed_ack_does_not_count_as_visible_or_retry(monkeypatch, tmp_path):
+    runner, adapter, _clock = _runner(monkeypatch, tmp_path)
+    adapter.send = AsyncMock(return_value=SendResult(success=False))
+    event = MessageEvent(text="check this", source=make_restart_source(), message_id="909")
+
+    assert await runner._handle_admitted_message(event) == "done"
+    adapter.send.assert_awaited_once()
+    assert not getattr(event, "_reply_latency_receipt").visible
+
+
+@pytest.mark.asyncio
+async def test_turn_exit_does_not_wait_for_ack_cancellation(monkeypatch, tmp_path):
+    sending = asyncio.Event()
+    finish_send = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def slow_send(*_args, **_kwargs):
+        sending.set()
+        try:
+            await finish_send.wait()
+        finally:
+            # A transport can do additional async cleanup on cancellation.
+            await finish_send.wait()
+            cancelled.set()
+
+    async def turn(_event, clock):
+        clock.deadline_passed.set()
+        await sending.wait()
+
+    runner, adapter, _clock = _runner(monkeypatch, tmp_path, turn=turn)
+    monkeypatch.setattr(adapter, "send", slow_send)
+    event = MessageEvent(text="check this", source=make_restart_source(), message_id="910")
+
+    try:
+        assert await asyncio.wait_for(runner._handle_admitted_message(event), 3) == "done"
+        assert not finish_send.is_set()
+    finally:
+        finish_send.set()
+    await asyncio.wait_for(cancelled.wait(), 3)
+    assert not getattr(event, "_reply_latency_receipt").visible
 
 
 @pytest.mark.asyncio
