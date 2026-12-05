@@ -3285,6 +3285,14 @@ def set_config_value(key: str, value: str, force: bool = False):
     with pinning_keys(key):  # an explicit set is stored even when it equals the inherited value
         _write_user_config(config_path, user_config)
 
+    if key in {"model.default", "model.provider"}:
+        effective = load_config_readonly()
+        if isinstance(effective, FailedConfigRead) or _get_nested(effective, key) != _expand_env_vars(value):
+            _exit_invalid(
+                f"✗ Could not verify {key} in the effective configuration after writing. "
+                f"Check 'hermes config get {key}' before retrying."
+            )
+
     # Keep .env in sync: terminal_tool reads TERMINAL_ENV etc. directly from env vars.
     env_var = terminal_config_env_var_for_key(key)
     if env_var and key != "terminal.cwd":
