@@ -827,6 +827,22 @@ def test_an_mcp_tool_without_a_recorded_read_only_hint_stays_an_action(home, mon
     assert len(_breaches(mgr)) == 1
 
 
+@pytest.mark.parametrize("other_hints", [{}, {"message_list": False}, {"message_list": None}],
+                         ids=["missing", "write", "malformed"])
+def test_a_read_only_hint_on_one_connection_does_not_cover_another(monkeypatch, mcp_hints, other_hints):
+    """Hints are kept per connection while provenance keeps only the server name, so a second
+    connection with no read-only hint for the tool (a stale retained handler) keeps it write-capable."""
+    from hermes_cli.goals_autonomy import acted_tool_names
+    from tools import mcp_tool
+    from tools.mcp_tool_discovery import is_mcp_tool_read_only
+
+    tool = "mcp__slack__message_list"
+    assert is_mcp_tool_read_only(tool)
+    monkeypatch.setitem(mcp_tool._tool_read_only_hints, ("other-profile", "slack"), other_hints)
+    assert not is_mcp_tool_read_only(tool)
+    assert tool in acted_tool_names([{"tool": tool, "called": [tool]}])
+
+
 def test_a_draft_shown_in_a_turn_that_also_relays_records_the_named_relay(home, monkeypatch, mcp_hints):
     """Records current behavior, not a ruling: a relay is a mutating MCP call, so when the judge
     names it in a turn that also shows a draft for approval, a breach is recorded. Whether a relay
