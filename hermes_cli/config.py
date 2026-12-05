@@ -3264,7 +3264,7 @@ def set_config_value(key: str, value: str, force: bool = False):
     # must not survive it (#113719, #40862 for ``model``; #141832 for ``auxiliary.<task>``, where
     # base_url even overrides the provider). Before _set_nested, so the outgoing provider is
     # still readable.
-    from hermes_cli.config_route_guard import stale_route_notice
+    from hermes_cli.config_route_guard import stale_route_notice, verified_config_set
     _route_notice = stale_route_notice(user_config, key, value)
     try:
         _set_nested(user_config, key, value)
@@ -3281,8 +3281,7 @@ def set_config_value(key: str, value: str, force: bool = False):
         user_config = _normalize_root_model_keys(user_config)
         key = "model.base_url"
         print("  (note: 'api_base' is an alias — saved as model.base_url)")
-    from hermes_cli.config_backend import pinning_keys
-    with pinning_keys(key):  # an explicit set is stored even when it equals the inherited value
+    with verified_config_set(key, value):
         _write_user_config(config_path, user_config)
 
     # Keep .env in sync: terminal_tool reads TERMINAL_ENV etc. directly from env vars.

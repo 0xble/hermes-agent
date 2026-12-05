@@ -8,6 +8,7 @@ runtime honours ``base_url``/``api_mode`` for whatever provider the block now na
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from typing import Any
 
 from hermes_cli.colors import Colors, color
@@ -15,6 +16,28 @@ from hermes_cli.route_identity import normalize_route_base_url
 from utils import same_base_url_origin
 
 _AUX_KEY_FIELDS = ("api_key", "key_env", "api_key_env")
+
+
+@contextmanager
+def verified_config_set(key: str, value: Any):
+    """Pin an explicit set, then confirm changes to the effective default route."""
+    from hermes_cli.config_backend import pinning_keys
+
+    with pinning_keys(key):
+        yield
+    if key not in {"model.default", "model.provider"}:
+        return
+
+    from hermes_cli.config import (
+        FailedConfigRead, _exit_invalid, _expand_env_vars, _get_nested, load_config_readonly,
+    )
+
+    effective = load_config_readonly()
+    if isinstance(effective, FailedConfigRead) or _get_nested(effective, key) != _expand_env_vars(value):
+        _exit_invalid(
+            f"✗ Could not verify {key} in the effective configuration after writing. "
+            f"Check 'hermes config get {key}' before retrying."
+        )
 
 
 def _route_of(provider: Any, base_url: Any) -> tuple[str, str]:
