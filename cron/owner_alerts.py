@@ -7,22 +7,28 @@ def queue_owner_failure(job: dict, receipt: str, content: str, *, output_file=No
     The outbox keeps attempted-send tombstones, including after restart. A caller must
     commit this receipt BEFORE consuming its occurrence from jobs.json. Transport
     delivery is at-most-once (not a claim of exactly-once remote acknowledgement).
-    Honor an explicit remote failure lane. Otherwise retain the missed-occurrence
-    backstop to the origin, even when ordinary failures stay local.
+    Honor an explicit remote failure lane. Local-only jobs record a ``detected``
+    incident (``hermes cron incidents``) for an incident router to screen instead of
+    notifying their origin directly.
     """
     from cron import delivery_queue
     from cron.scheduler import _upsert_incident_for_failure
+    from cron.scheduler_delivery import _delivery_lane_value, _normalize_deliver_value
 
+    explicit_failure_lane = job.get("failure_deliver")
+    explicit = bool(str(explicit_failure_lane or "").strip())
+    lane = _normalize_deliver_value(_delivery_lane_value(job, for_failure=True)).strip().lower()
+    if lane == "local" or (not explicit and job.get("output_local_only")):
+        # Storage errors must reach the occurrence owner. Don't consume a missed window
+        # on the assumption that a best-effort incident write succeeded.
+        from cron.incidents import upsert_incident
+        upsert_incident(job["id"], content, job_name=job.get("name"), output_file=output_file,
+                        failure_type="script" if job.get("_script_failed") else None)
+        return
     notice = dict(job)
     for key in ("output_local_only", "failure_deliver", "execution_id"):
         notice.pop(key, None)
-    explicit_failure_lane = job.get("failure_deliver")
-    notice["deliver"] = (
-        explicit_failure_lane
-        if isinstance(explicit_failure_lane, str)
-        and explicit_failure_lane.strip().lower() not in {"", "local"}
-        else "origin"
-    )
+    notice["deliver"] = explicit_failure_lane if explicit else "origin"
     _withheld, incident_id = _upsert_incident_for_failure(
         job, content, output_file=output_file)
     if incident_id:
