@@ -26,6 +26,8 @@ import math
 import time
 from typing import Any, Mapping
 
+from agent.fast_mode import fast_mode_base_url, fast_mode_provider_identity
+
 logger = logging.getLogger(__name__)
 
 EXPIRY_KEYS = {"priority": "fast_expiry_seconds", "ultrafast": "ultrafast_expiry_seconds"}
@@ -59,10 +61,12 @@ def _provider_entry(config: Mapping[str, Any], route: Mapping[str, Any]) -> tupl
     providers = config.get("providers") if isinstance(config, Mapping) else None
     if not isinstance(providers, Mapping):
         return None
-    wanted = {str(route.get(k) or "").strip().lower() for k in ("requested_provider", "provider")} - {"", "custom"}
-    for name, entry in providers.items():
-        if isinstance(entry, dict) and wanted & custom_provider_aliases(str(name), str(name)):
-            return str(name), entry
+    wanted = str(fast_mode_provider_identity(route.get("provider"), route.get("requested_provider")) or "").lower()
+    if wanted not in {"", "custom", "auto"}:
+        for name, entry in providers.items():
+            if isinstance(entry, dict) and wanted in custom_provider_aliases(str(name), str(name)):
+                return str(name), entry
+        return None
     target = normalize_route_base_url(route.get("base_url"))
     if not target:
         return None
@@ -117,7 +121,10 @@ def _serving_route(runner: Any, session_key: str, source: Any) -> tuple[Any, dic
     fallback), else the route its next turn would resolve."""
     agent = runner._live_agent_for_session_control(session_key)
     if agent is not None:
-        return agent.model, {k: getattr(agent, k, None) for k in _ROUTE_FIELDS}
+        runtime = {k: getattr(agent, k, None) for k in _ROUTE_FIELDS}
+        runtime["base_url"] = fast_mode_base_url(runtime["api_mode"], runtime["base_url"],
+                                                 getattr(agent, "_anthropic_base_url", None))
+        return agent.model, runtime
     return runner._resolve_session_agent_runtime(source=source, session_key=session_key, record_notice=False)
 
 
@@ -137,8 +144,11 @@ def _window_seconds(raw: Any) -> float | None:
     return seconds if math.isfinite(seconds) and seconds > 0 else None
 
 
-def _minutes(seconds: float) -> int:
-    return max(1, round(seconds / 60))
+def _duration(seconds: float) -> str:
+    """Use seconds for sub-minute and non-integral-minute windows, avoiding a false duration."""
+    if seconds < 60 or seconds % 60:
+        return f"{seconds:g}s"
+    return f"{int(seconds // 60)} min"
 
 
 def _tier_offers(runner: Any, session_key: str, model: Any, runtime: Mapping[str, Any]) -> dict[str, bool | None]:
@@ -147,7 +157,7 @@ def _tier_offers(runner: Any, session_key: str, model: Any, runtime: Mapping[str
     (codex app-server has no word for ``ultrafast``), and the running agent's record of Anthropic
     refusing Fast this session (``agent.fast_mode.mark_fast_mode_unavailable``)."""
     from agent.codex_service_tiers import route_tier_offer
-    from agent.fast_mode import CODEX_TIER_WORDS, fast_mode_provider_identity
+    from agent.fast_mode import CODEX_TIER_WORDS
     from hermes_cli.models import resolve_fast_mode_overrides
 
     kwargs = {"provider": fast_mode_provider_identity(runtime.get("provider"), runtime.get("requested_provider")),
@@ -172,15 +182,14 @@ def request_fast_mode(runner: Any, session_key: str, source: Any, tier: str, min
     Fast silently, and a route that never receives fast params reports that instead of claiming
     the switch applied.
     """
-    from agent.fast_mode import fast_mode_provider_identity
     from gateway.run import _load_gateway_config
     from hermes_cli.models import fast_mode_route_ignored
 
     tier = str(tier or "fastest").strip().lower()
     if tier not in TOOL_TIERS:
         return {"error": f"tier must be one of {', '.join(TOOL_TIERS)}."}
-    requested_seconds = _window_seconds(minutes)
-    if tier != "normal" and requested_seconds is None:
+    requested_seconds = 0.0 if tier == "normal" else _window_seconds(minutes)
+    if requested_seconds is None:
         return {"error": "minutes is required: a positive number of minutes for the fast window."}
 
     try:
@@ -215,7 +224,7 @@ def request_fast_mode(runner: Any, session_key: str, source: Any, tier: str, min
     service_tier = "ultrafast" if tier == "ultrafast" or (tier == "fastest" and ultrafast) else "priority"
 
     config = _load_gateway_config()
-    seconds = requested_seconds or 0.0
+    seconds = requested_seconds
     max_seconds = fast_limit_seconds(config, "fast_max_seconds", route)
     capped = bool(max_seconds) and seconds > max_seconds
     if capped:
@@ -226,10 +235,10 @@ def request_fast_mode(runner: Any, session_key: str, source: Any, tier: str, min
         return {"error": "minutes is too large for a fast window. Nothing was switched."}
 
     label = "Ultrafast" if service_tier == "ultrafast" else "Fast"
-    message = f"{label} is on for this session until {until} ({_minutes(seconds)} min), then normal."
+    message = f"{label} is on for this session until {until} ({_duration(seconds)}), then normal."
     if capped:
-        message += (f" Requested {_minutes(requested_seconds)} min, capped at this route's "
-                    f"{_minutes(max_seconds)} min max.")
+        message += (f" Requested {_duration(requested_seconds)}, capped at this route's "
+                    f"{_duration(max_seconds)} max.")
     result: dict[str, Any] = {
         "success": True, "tier": service_tier.replace("priority", "fast"), "model": model,
         "minutes": round(seconds / 60, 2), "until": until, "capped": capped, "message": message,
