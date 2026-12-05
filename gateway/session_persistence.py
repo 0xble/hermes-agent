@@ -104,6 +104,20 @@ class SessionPersistenceMixin:
             if len(kept) < len(data):
                 atomic_json_write(sessions_file, kept, mode=0o600)
 
+    def _strip_mirror_keys(self, keys) -> None:
+        """Drop *keys* from an existing sessions.json that full saves no longer rewrite
+        (``write_sessions_json: false``); never creates the file. Startup imports mirror keys the
+        DB lacks, so a pruned route left there would come back."""
+        sessions_file = self.sessions_dir / "sessions.json"
+        if getattr(self, "_write_sessions_json", True) or not sessions_file.exists():
+            return
+        drop = set(keys)
+        with self._lazy("_save_lock", threading.Lock):
+            with open(sessions_file, "r", encoding="utf-8-sig") as f:
+                data = json.load(f)
+            if isinstance(data, dict) and drop & data.keys():
+                atomic_json_write(sessions_file, {k: v for k, v in data.items() if k not in drop}, mode=0o600)
+
     def _open_session_db_for_active_scope(self, db_path: Optional[Path] = None, *, wait_for_open=False):
         """SessionDB for the active profile scope. ``db_path`` pins the store; otherwise
         ``_default_db_path()`` follows the context-local HERMES_HOME (resolved per call so
