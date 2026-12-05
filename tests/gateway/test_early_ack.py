@@ -323,6 +323,32 @@ async def test_synthetic_turns_get_no_early_ack(monkeypatch, tmp_path, kind):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("metadata", [
+    {"notification_origin": "cron_delivery"},
+    {"notification_origin": "process_registry_synthetic"},
+    {"notification_origin": "delegation_result"},
+    {"notification_origin": "relay_delivery"},
+    {"cron_delivery": True},
+    {"loop_wakeup": True},
+    {"hermes_loop_wakeup": True},
+    {"goal_continuation": True},
+], ids=["cron_origin", "process_origin", "delegation_origin", "relay_origin", "cron_stamp",
+        "loop_wakeup", "hermes_loop_wakeup", "goal_continuation"])
+async def test_synthetic_provenance_without_internal_flag_gets_no_early_ack(monkeypatch, tmp_path, metadata):
+    # Ordinary text, not marked internal: only the provenance stamp says it is synthetic.
+    runner, adapter, clock = _runner(monkeypatch, tmp_path)
+    event = MessageEvent(text="status update", source=make_restart_source(), message_id="907",
+                         metadata=dict(metadata))
+
+    await runner._handle_admitted_message(event)
+
+    receipt = getattr(event, "_reply_latency_receipt", None)
+    assert receipt is None or receipt.identity["origin"] != "user"
+    assert clock.deadlines == []
+    assert _acks(adapter) == []
+
+
+@pytest.mark.asyncio
 async def test_bot_authored_turn_gets_no_early_ack(monkeypatch, tmp_path):
     runner, adapter, _clock = _runner(monkeypatch, tmp_path)
     source = make_restart_source()
