@@ -6,7 +6,7 @@ docs of config.yaml.
 
 from hermes_cli.config_defaults_auxiliary import _aux
 from hermes_cli.config_defaults_vault import DEFAULT_VAULT_CONFIG
-from hermes_cli.config_defaults_runtime import DEFAULT_CRON_MAX_PARALLEL_JOBS, KANBAN_DEFAULTS
+from hermes_cli.config_defaults_runtime import DEFAULT_CRON_MAX_PARALLEL_JOBS, BACKGROUND_WORK_DEFAULTS
 from hermes_cli.config_defaults_voice import VOICE_DEFAULTS
 from hermes_cli.config_defaults_sandbox import (
     DEFAULT_SANDBOX_IMAGE, DEFAULT_VERCEL_IMAGE, LEGACY_SANDBOX_IMAGE, LEGACY_SANDBOX_IMAGES, LEGACY_VERCEL_RUNTIME,
@@ -1939,7 +1939,7 @@ DEFAULT_CONFIG = {
         # cron.scheduler.DEFAULT_FAILURE_REPEAT_ALERT_HOURS.
         "failure_repeat_alert_hours": 6,
     },
-    "kanban": KANBAN_DEFAULTS,
+    **BACKGROUND_WORK_DEFAULTS,
     # Bot Mode cross-connection relay (tools/bot_relay.py): envelopes queued by message_agent for
     # agents on other connections wait in an on-disk outbox until the Desktop drains them.
     "bot_mode": {

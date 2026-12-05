@@ -35,7 +35,7 @@ def build_kanban_policy(connection, params, config):
                     or task.current_run_id != params['run_id'] or run['task_id'] != task.id
                     or task.claim_lock != params['claim_lock'] or run['claim_lock'] != task.claim_lock):
                 raise RuntimeStoreError('stale_kanban_claim')
-            if Path(resolve_profile_env(task.assignee)).resolve() != Path(authority.profile_id).resolve():
+            if not task.assignee or Path(resolve_profile_env(task.assignee)).resolve() != Path(authority.profile_id).resolve():
                 raise RuntimeStoreError('profile_mismatch')
             bound = conn.execute("SELECT payload FROM task_events WHERE task_id=? AND run_id=? AND kind='owner_admitted' ORDER BY id DESC LIMIT 1",
                                  (task.id, task.current_run_id)).fetchone()
@@ -58,11 +58,16 @@ def build_kanban_policy(connection, params, config):
     params_policy = {'source': 'cli', 'cwd': cwd, **launch}
     private = {}
     policy = build_policy(params_policy, config, private_secrets=private)
-    if alias is not None and (alias.base_url or alias.api_key):
-        policy = _pin_alias_credential(policy, private, task.model_override[1:], config)
     if policy.model is None:
         from gateway.run import _resolve_gateway_model
         policy = replace(policy, model=_resolve_gateway_model(policy.config()))
+    quota = _admit_kanban(connection, params, board, task, policy, config)
+    if quota is not None and quota['route'] is not None and (quota['route']['provider'], quota['route']['model']) != (policy.provider, policy.model):
+        params_policy = {**params_policy, 'provider': quota['route']['provider'], 'model': quota['route']['model']}
+        private = {}
+        policy = build_policy(params_policy, config, private_secrets=private)
+    if alias is not None and task.model_override and (alias.base_url or alias.api_key):
+        policy = _pin_alias_credential(policy, private, task.model_override[1:], config)
     kanban_config = config.get('kanban')
     background_request_class = (
         isinstance(kanban_config, dict) and kanban_config.get('background_request_class') is True
@@ -72,12 +77,35 @@ def build_kanban_policy(connection, params, config):
         skills=skills, goal_mode=task.goal_mode, goal_max_turns=task.goal_max_turns,
         goal_text='\n\n'.join(p for p in (task.title, task.body) if p), context=context,
         max_runtime_seconds=task.max_runtime_seconds, accept_hooks=True,
-        background_request_class=background_request_class)
+        background_request_class=background_request_class,
+        **({'quota_admission': quota} if quota is not None else {}))
     context['db'] = str(path)
     request = json.loads(policy.request_json)
     request.update(source='kanban', board=board, task_id=task.id, run_id=task.current_run_id)
     return replace(policy, source='kanban', platform='cli', toolsets=tuple(sorted(set(policy.toolsets) | {'kanban'})),
                    request_json=json.dumps(request, sort_keys=True), kanban_json=json.dumps(context)), private
+
+
+def _admit_kanban(connection, params, board, task, policy, config):
+    """Session-start family pick for this claim (agent/quota_routing.py), keyed by
+    ``(board, task_id, run_id)``: each dispatcher attempt is one logical execution and a retry of the
+    same attempt replays its record. A card model/provider override is an explicit pin."""
+    from agent import quota_routing as qr
+    if not qr.enabled(config) or task.model_override or task.provider_override:
+        return None
+    from gateway.session_local_recovery import local_identity
+    request_id = 'kanban:' + json.dumps([board, task.id, params['run_id']], separators=(',', ':'))
+    session_id = local_identity(connection.authority.profile_id, connection.actor.subject, request_id)
+    key = (board, task.id, str(params['run_id']))
+    default = qr.route_for(str(policy.provider or ''), str(policy.model or ''), config)
+    work = qr.Work(qr.Surface.KANBAN, key, 'kanban_worker', session_id, False, default)
+    admitted = qr.admit(work, config, getattr(connection.authority, 'db', None),
+                        lambda ok: qr.read_quota_state(config, store_ok=ok))
+    try:
+        qr.require_route(admitted)
+    except qr.RouteRefused as exc:
+        raise RuntimeStoreError('quota_route_refused', detail=str(exc)) from exc
+    return qr.pin_payload(qr.agent_pin(admitted, config, key))
 
 
 def _block_unresolved_alias(path, task, reason):

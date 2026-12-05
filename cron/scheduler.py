@@ -17,7 +17,7 @@ import sys
 import threading
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, UTC
 
 # fcntl is Unix-only; Windows uses msvcrt
@@ -1886,7 +1886,7 @@ def _blocked_config_result(job_id: str, job_name: str, _pf_reason: str) -> tuple
     return False, blocked_doc, "", f"{marker} {_pf_reason}"
 
 
-def _resolve_job_runtime(job: dict, job_id: str, jc: _CronJobConfig) -> tuple[dict, str]:
+def _resolve_job_runtime(job: dict, job_id: str, jc: _CronJobConfig, pin_fence: Any = None) -> tuple[dict, str]:
     """Resolve the runtime, walking the fallback chain on auth/transient-network errors. Returns
     ``(runtime, model)``; provider+model swap atomically (never swap only the provider while keeping
     a paid primary model). Provider precedence: per-job pin > cron.model_provider > persisted
@@ -1928,6 +1928,9 @@ def _resolve_job_runtime(job: dict, job_id: str, jc: _CronJobConfig) -> tuple[di
             fb_provider = str(entry.get("provider") or "").strip()
             fb_model = str(entry.get("model") or "").strip()
             if not fb_provider or not fb_model:
+                continue
+            if pin_fence is not None and not pin_fence.allows(fb_provider, fb_model):
+                logger.info("Job '%s': fallback %s/%s refused by the quota family fence", job_id, fb_provider, fb_model)
                 continue
             try:
                 from hermes_cli.fallback_config import effective_runtime_provider, fallback_entry_runtime_kwargs
@@ -2437,9 +2440,32 @@ class _CronAgentSetup:
     fallback_model: Any = None
     credential_pool: Any = None
     fallback_notice: Optional[str] = None
+    quota_pin: Any = None
 
 
-def _resolve_cron_agent_setup(job: dict, job_id: str, job_name: str, jc) -> _CronAgentSetup:
+def _admit_cron_route(job: dict, job_id: str, jc: _CronJobConfig, setup: _CronAgentSetup,
+                      session_db: Any = None) -> _CronJobConfig:
+    """Session-start family pick for one fire, before resolution walks any fallback chain. A
+    refusal installs the fenced non-Grok default as the automatic pin (plan Definitions, R3-01)."""
+    from agent import quota_routing as qr
+    if not qr.enabled(jc.cfg) or _job_route_pinned(job):
+        return jc
+    from gateway.session_cron import current_execution
+    execution = current_execution()
+    owns_execution = execution is not None and execution[2] == job_id and bool(execution[3])
+    model_cfg = jc.model_cfg if isinstance(jc.model_cfg, dict) else {}
+    provider = jc.cron_default_provider or str(model_cfg.get("provider") or "")
+    default = qr.route_for(provider, jc.model, jc.cfg)
+    key = (job_id, str(execution[3])) if owns_execution else ()
+    work = qr.Work(qr.Surface.CRON, key, "cron", execution[1] if owns_execution else None, False, default)
+    # The run's canonical owner store; without one the admission refuses Grok (store_down).
+    admitted = qr.admit(work, jc.cfg, session_db, lambda ok: qr.read_quota_state(jc.cfg, store_ok=ok))
+    setup.quota_pin = qr.agent_pin(admitted, jc.cfg, work.key)
+    route = qr.require_route(admitted)
+    return replace(jc, model=route.model, cron_default_provider=route.provider, route=None)
+
+
+def _resolve_cron_agent_setup(job: dict, job_id: str, job_name: str, jc, session_db: Any = None) -> _CronAgentSetup:
     """Resolve model/runtime/reasoning/pool for the run, in the original gate order: exfil guard ->
     preflight (may block) -> runtime (+ fallback chain) -> credential pool -> MCP."""
     _cfg = jc.cfg
@@ -2461,7 +2487,11 @@ def _resolve_cron_agent_setup(job: dict, job_id: str, job_name: str, jc) -> _Cro
     if setup.blocked is not None:
         return setup
 
-    setup.runtime, setup.model = _resolve_job_runtime(job, job_id, jc)
+    jc = _admit_cron_route(job, job_id, jc, setup, session_db)
+    from agent.quota_routing import Fence
+    pin = setup.quota_pin
+    fence = Fence(pin.route, jc.cfg) if pin is not None and pin.route is not None else None
+    setup.runtime, setup.model = _resolve_job_runtime(job, job_id, jc, fence)
     setup.fallback_notice = setup.runtime.pop("_fallback_notice", None)
     setup.reasoning_config = _resolve_job_reasoning_config(
         job, _cfg if isinstance(_cfg, dict) else {}, str(setup.model),
@@ -2470,6 +2500,9 @@ def _resolve_cron_agent_setup(job: dict, job_id: str, job_name: str, jc) -> _Cro
     # Mid-run provider ladder: same rule as resolution above. A pinned job cannot
     # borrow the global chain, but may use the explicitly declared cron chain.
     setup.fallback_model = _job_fallback_chain(job, _cfg)
+    if setup.quota_pin is not None and setup.quota_pin.route is not None:
+        from agent.quota_routing import Fence
+        setup.fallback_model = Fence(setup.quota_pin.route, _cfg).filter(setup.fallback_model or [])
     setup.credential_pool = _load_credential_pool(setup.runtime, job_id)
     # MCP servers must be registered before AIAgent is constructed.
     _init_cron_mcp_tools(job_id)
@@ -2501,6 +2534,7 @@ def _construct_cron_agent(AIAgent, job: dict, _cfg: dict, setup: _CronAgentSetup
         prefill_messages=setup.prefill_messages,
         fallback_model=setup.fallback_model,
         model_pinned=_job_route_pinned(job),
+        quota_admission=setup.quota_pin,
         fallback_chain_owned=(
             cron_cfg.get("fallback_providers") is not None
         ),
@@ -2620,7 +2654,7 @@ def run_job(
         jc = _load_cron_job_config(job, job_id, job_name)
         _cfg = jc.cfg
         model = jc.model
-        setup = _resolve_cron_agent_setup(job, job_id, job_name, jc)
+        setup = _resolve_cron_agent_setup(job, job_id, job_name, jc, _session_db)
         if setup.blocked is not None:
             return _merge_script_failure(setup.blocked, script_error, job=job)
         model = setup.model

@@ -713,6 +713,7 @@ const sidebars: SidebarsConfig = {
         'user-guide/features/acp',
         'user-guide/features/provider-routing',
         'user-guide/features/fallback-providers',
+        'user-guide/features/quota-routing',
         'user-guide/features/credential-pools',
       ],
     },
