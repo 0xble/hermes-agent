@@ -53,3 +53,17 @@ def test_uncertain_effects_mark_the_checkpoint():
     assert kd.run_effects([call, {"role": "tool", "tool_call_id": "a"}]) == (1, True)
     timed_out = {"role": "tool", "tool_call_id": "a", "effect_disposition": "unknown"}
     assert kd.run_effects([{"role": "assistant", "tool_calls": [{"id": "a"}]}, timed_out]) == (1, True)
+
+
+def test_stream_5xx_probe_never_resends_a_typed_defer():
+    """The non-streaming 5xx probe would be a second send of a request CPA deferred before sending."""
+    import httpx
+    import openai
+
+    from agent.chat_completion_stream_probe import stream_error_allows_unmask
+    body = {"error": {"message": "deferred", "code": "quota_floor", "retryable": True}}
+    response = httpx.Response(503, json=body, request=httpx.Request("POST", "http://cpa/v1/chat/completions"))
+    error = openai.OpenAI(api_key="k", base_url="http://cpa/v1")._make_status_error_from_response(response)
+    agent = SimpleNamespace(_quota_retry_owner=kd.retry_owner_for(CONFIG, None), api_mode="chat_completions",
+                            provider="custom:cpa", model="m", base_url="http://cpa/v1", api_key="k")
+    assert stream_error_allows_unmask(agent, error, False) is False
