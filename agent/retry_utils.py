@@ -217,13 +217,14 @@ def class_retry_wait(reason: Optional[str], status_code: Any, retry_after: Optio
     """``(wait_seconds, policy)`` for a retryable provider error, by error class, for every provider.
 
     ``reason`` is the classifier's ``FailoverReason`` value. ``(None, None)`` keeps the caller's
-    default schedule (no Retry-After on a rate limit or ordinary 5xx).
+    default schedule (an ordinary 5xx or unknown error with no Retry-After).
 
     - Quota (``billing``): the provider's Retry-After, capped at ``RETRY_AFTER_CAP_S``.
     - Any other class: a Retry-After up to ``LIVE_RETRY_WAIT_CAP_S`` is honored; a longer one is
       ignored, because the class recovers sooner than it says or the fallback chain should take over.
     - Shared capacity (``overloaded``, or HTTP 503/529) without an honored Retry-After: 10-30 s jittered.
-    - A rate limit whose long Retry-After was ignored: 2-10 s jittered, since the limit is per route.
+    - A rate limit with no Retry-After, or a long one that was ignored: 2-10 s jittered, since the
+      limit is per route.
     - Any other class whose long Retry-After was ignored: the bounded 10-30 s window.
     """
     if retry_after is not None and reason in _LONG_RETRY_AFTER_REASONS:
@@ -232,7 +233,7 @@ def class_retry_wait(reason: Optional[str], status_code: Any, retry_after: Optio
         return retry_after, "retry_after"
     if reason in _CAPACITY_REASONS or status_code in _CAPACITY_STATUSES:
         return capacity_retry_wait(), "capacity"
-    if retry_after is not None and reason in _RATE_LIMIT_REASONS:
+    if reason in _RATE_LIMIT_REASONS:
         return rate_limit_retry_wait(), "rate_limit_window"
     if retry_after is not None:
         return capacity_retry_wait(), "retry_after_ignored"

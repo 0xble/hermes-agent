@@ -119,9 +119,16 @@ def test_overload_without_retry_after_uses_the_capacity_window():
     assert CAPACITY_RETRY_MIN_S <= wait <= CAPACITY_RETRY_MAX_S
 
 
-def test_rate_limit_without_retry_after_keeps_the_default_schedule():
-    # No class wait: the caller's jittered schedule (2 s base) runs, not the capacity window.
-    assert class_retry_wait("rate_limit", 429, None) == (None, None)
+@pytest.mark.parametrize("reason", ["rate_limit", "upstream_rate_limit"])
+def test_rate_limit_without_retry_after_uses_the_rate_limit_window(reason):
+    # A per-route 429 recovers within seconds: 2-10 s, not the exponential schedule's 60 s ceiling.
+    for _ in range(20):
+        wait, policy = class_retry_wait(reason, 429, None)
+        assert RATE_LIMIT_RETRY_MIN_S <= wait <= RATE_LIMIT_RETRY_MAX_S and policy == "rate_limit_window"
+
+
+def test_server_error_without_retry_after_keeps_the_default_schedule():
+    assert class_retry_wait("server_error", 500, None) == (None, None)
 
 
 def test_quota_wall_waits_out_its_reset_and_announces_it():

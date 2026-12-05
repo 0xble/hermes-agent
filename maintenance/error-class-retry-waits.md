@@ -15,11 +15,12 @@ The wait before a main-turn API retry is chosen by error class, the same way for
 - **Shared capacity** (`overloaded`, or HTTP 503/529) otherwise: a jittered 10-30 s wait. A longer
   `Retry-After` is ignored. This covers an upstream `server_is_overloaded`, a relay's
   `auth_unavailable` 503 and a proxy's local `model_cooldown` 429.
-- **Rate limit** (`rate_limit`, `upstream_rate_limit`) with a `Retry-After` over 60 s: ignored, a
+- **Rate limit** (`rate_limit`, `upstream_rate_limit`) with no `Retry-After` or one over 60 s: a
   jittered 2-10 s wait. The limit is per route, and a retry 2-10 s after
   `route_rate_limit_exceeded` succeeded about 97% of the time.
 - **Any other class with a `Retry-After` over 60 s:** ignored, the 10-30 s window.
-- **No `Retry-After`:** the existing jittered or adaptive schedule.
+- **Other classes with no `Retry-After`:** the existing jittered or adaptive schedule. A Z.AI
+  Coding overload keeps its own widening schedule.
 
 Any wait over 60 s (only a quota wall can produce one) is announced when it starts instead of
 buffered. The auto-recovery ladder honors `Retry-After` up to 60 s, not 120 s. With a pending
