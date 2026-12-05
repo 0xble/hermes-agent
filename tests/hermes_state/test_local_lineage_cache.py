@@ -7,7 +7,9 @@ from threading import Barrier
 import pytest
 
 from hermes_state import SessionDB
-from hermes_state_local import POLICY_PREFIX, _cached_local_lineage_index
+from hermes_state_local import (
+    _MULTI_SEGMENT_RECEIPTS_SQL, POLICY_PREFIX, _cached_local_lineage_index, local_lineage_index,
+)
 
 
 @pytest.fixture
@@ -177,3 +179,77 @@ def test_read_only_legacy_database_needs_no_schema_change(tmp_path):
     finally:
         db.close()
     assert path.read_bytes() == before
+
+
+_OLD_RECEIPT_SCAN = ("SELECT key FROM state_meta NOT INDEXED WHERE key GLOB ? AND json_valid(value) "
+                     "AND json_array_length(value, '$.lineage') > 1")
+
+
+def _receipt(sid, lineage=None, entry=None, **extra):
+    body = {'session_id': sid, 'entry': {'session_id': entry or (lineage or [sid])[-1]}, **extra}
+    if lineage is not None:
+        body['lineage'] = lineage
+    return json.dumps(body)
+
+
+def test_lookup_reads_the_route_index_not_every_receipt(db):
+    """A session list or count must not JSON-parse every receipt's frozen config to find resets."""
+    conn = db._conn
+    plan = ' | '.join(row[-1] for row in conn.execute(f'EXPLAIN QUERY PLAN {_MULTI_SEGMENT_RECEIPTS_SQL}'))
+    assert 'idx_state_meta_local_policy_route' in plan, plan
+
+
+def test_indexed_lookup_returns_the_rows_of_the_full_receipt_parse(db):
+    conn = db._conn
+    rows = {
+        'two': _receipt('two', ['two', 'three']),
+        'three': _receipt('three', ['three', 'four', 'five']),
+        'one': _receipt('one', ['one']),
+        'no-lineage': _receipt('no-lineage'),
+        'legacy': _receipt('legacy', entry='legacy'),
+        'broken': '{not json',
+        'no-entry': json.dumps({'session_id': 'no-entry', 'lineage': ['no-entry', 'next']}),
+    }
+    conn.executemany('INSERT INTO state_meta(key, value) VALUES(?, ?)',
+                     ((POLICY_PREFIX + name, body) for name, body in rows.items()))
+    conn.execute('INSERT INTO state_meta(key, value) VALUES(?, ?)',
+                 ('gateway.api.binding.v1:x', json.dumps({'lineage': ['a', 'b'], 'entry': {'session_id': 'b'}})))
+    conn.commit()
+    indexed = sorted(json.loads(value)['session_id'] for (value,) in conn.execute(_MULTI_SEGMENT_RECEIPTS_SQL))
+    scanned = sorted(key[len(POLICY_PREFIX):] for (key,) in conn.execute(_OLD_RECEIPT_SCAN, (POLICY_PREFIX + '*',)))
+    assert indexed == scanned == ['no-entry', 'owner', 'three', 'two']
+
+
+def test_lookup_parses_only_receipts_that_left_their_own_session(db):
+    """Unrelated receipts' frozen configs are never parsed: count the JSON parses the lookup runs."""
+    conn = db._conn
+    conn.executemany('INSERT INTO state_meta(key, value) VALUES(?, ?)', (
+        (POLICY_PREFIX + f'ordinary-{i}', _receipt(f'ordinary-{i}', [f'ordinary-{i}'], policy={'config_json': 'x' * 4096}))
+        for i in range(400)))
+    conn.commit()
+    parses = 0
+
+    def counting_json_valid(value):
+        nonlocal parses
+        parses += 1
+        try:
+            json.loads(value)
+        except (TypeError, ValueError):
+            return 0
+        return 1
+
+    # Shadows the built-in for statements prepared on this connection only; index entries keep
+    # their stored values, so any call is a receipt the query read and parsed.
+    conn.create_function('json_valid', 1, counting_json_valid, deterministic=True)
+    try:
+        assert local_lineage_index(conn) == ({'owner'}, {'head': ('owner', ['owner', 'head'])})
+    finally:
+        conn.create_function('json_valid', 1, None)
+    assert parses <= 2, parses
+
+
+def test_store_without_the_route_index_falls_back_to_the_full_parse(db):
+    conn = db._conn
+    conn.execute('DROP INDEX idx_state_meta_local_policy_route')
+    conn.commit()
+    assert local_lineage_index(conn) == ({'owner'}, {'head': ('owner', ['owner', 'head'])})
