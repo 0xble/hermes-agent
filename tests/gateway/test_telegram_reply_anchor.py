@@ -157,7 +157,25 @@ def test_binding_uses_only_the_active_generation(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_split_parts_carry_no_anchor():
-    adapter = _adapter()
-    await adapter._try_send_rich("12345", TEXT, "42", dict(TOPIC), anchor_ok=False)
-    assert all("<a name=" not in m for m in _sent_markdowns(adapter))
+async def test_split_reply_anchors_only_its_first_part():
+    from plugins.platforms.telegram.rich_parts import _deliver_parts, resume_rich_parts
+    from gateway.platforms.base import SendResult
+
+    ids = iter(range(500, 510))
+    adapter = _adapter(AsyncMock(side_effect=lambda *a, **k: SimpleNamespace(message_id=next(ids))))
+    result = await _deliver_parts(adapter, "12345", ["part one", "part two", "part three"], [], "42", dict(TOPIC), 3)
+    markdowns = _sent_markdowns(adapter)
+    assert len(markdowns) == 3
+    assert len(ANCHOR_TAG.findall(markdowns[0])) == 1 and markdowns[0].count("<a name=") == 1
+    assert all("<a name=" not in m for m in markdowns[1:])
+    anchor = _delivered_reply_anchor(result)
+    assert anchor == {"name": ANCHOR_TAG.findall(markdowns[0])[0], "chat_id": "12345", "message_id": "500"}
+
+    # a resumed tail after a partial failure never anchors (its first id is not the reply's)
+    tail = _adapter()
+    partial = SendResult(success=False, raw_response={"undelivered_rich_parts": ("part three",),
+                                                      "delivered_message_ids": ("500", "501")})
+    resumed = await resume_rich_parts(tail, "12345", partial, dict(TOPIC))
+    assert all("<a name=" not in m for m in _sent_markdowns(tail))
+    assert _delivered_reply_anchor(resumed) is None
+    print("PROOF (a, chunked): first part carries exactly 1 anchor bound to its message id; later and resumed parts none")
