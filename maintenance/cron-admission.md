@@ -22,6 +22,13 @@ An `every 1m` job therefore rearms 30 seconds after completion and runs more
 often than once per minute.
 All other schedules retain their existing rearm calculation.
 
+Reservation eligibility also covers agent cron expressions whose computed
+cadence is at most 120 seconds, such as `* * * * *`. They keep their cron rearm
+and do not get the completion headroom. Without this, moving an every-minute job
+from `every 1m` to `* * * * *` silently put it back in the general FIFO behind
+multi-hour agent runs, where it waited up to 34 minutes on 2026-12-03.
+Script-only cron jobs stay on the script lane and never take the reservation.
+
 Each profile's existing FIFO general executor keeps `cron.max_parallel_jobs`
 (default 4). Add exactly 1 reserved worker, selecting the eligible protected job
 with the best business-impact rank (`live`, then `production`/unset, then
