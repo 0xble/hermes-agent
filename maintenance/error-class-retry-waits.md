@@ -42,6 +42,8 @@ the cap to 600 s for Anthropic Tier 1 token buckets. This unit keeps that cap fo
 
 ## Verification
 
+Contract tests: `tests/agent/test_error_class_retry_waits.py`, `tests/agent/test_fast_failover_on_capacity.py::test_same_overload_without_fallback_retries_within_30_seconds_not_retry_after`, `tests/agent/test_turn_recovery_autorecover.py`.
+
 `scripts/run_tests.sh tests/agent/test_error_class_retry_waits.py tests/agent/test_fast_failover_on_capacity.py tests/agent/test_turn_recovery_autorecover.py`
 
 ## Retirement and rollback
