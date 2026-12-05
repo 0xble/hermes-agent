@@ -1,0 +1,145 @@
+from datetime import datetime, timedelta, timezone
+import json
+import threading
+import time
+
+import pytest
+
+from gateway.state_db_maintenance import StateDbMaintenancePass, housekeeping_state_db_maintenance
+from gateway.runtime_ownership import process_ownership
+from hermes_constants import get_hermes_home
+from hermes_state_registry import acquire, release_or_close
+
+
+def _verified_receipt(path, *, age_hours=1, verified=True, matching_size=True):
+    now = datetime.now(timezone.utc)
+    path.write_text(json.dumps({
+        "status": "ok",
+        "snapshot_id": "test-snapshot",
+        "completed_at": (now - timedelta(hours=age_hours)).isoformat(),
+        "state_db": {
+            "file": "state.db",
+            "bytes": 4096,
+            "sha256": "0" * 64,
+            "quick_check": "ok",
+            "snapshot_at": (now - timedelta(hours=age_hours + 0.1)).isoformat(),
+        },
+        "remote_verification": {
+            "status": "sampled" if verified else "pending",
+            "snapshot_id": "test-snapshot",
+            "files": {"state.db": {"mode": "sampled_byte_ranges", "ranges": [[0, 32]],
+                                   "bytes": 4096 if matching_size else 8192}},
+        },
+    }), encoding="utf-8")
+
+
+@pytest.mark.parametrize("gate", ["open", "stale", "missing", "unverified", "wrong_size", "low_disk",
+                                  "window_closed", "default_off", "owner_missing", "standby", "startup"])
+def test_scheduled_compacted_history_pass(tmp_path, monkeypatch, caplog, gate):
+    import hermes_cli.config
+    import hermes_cli.maintenance_window
+
+    db_path = tmp_path / "state.db"
+    receipt = tmp_path / "backup.json"
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    assert get_hermes_home().resolve() == tmp_path.resolve()
+    monkeypatch.setattr("hermes_state.DEFAULT_DB_PATH", db_path)
+    monkeypatch.setattr("gateway.zero_cut_standby.is_standby", lambda: gate == "standby")
+    if gate != "missing":
+        _verified_receipt(receipt, age_hours=40 if gate == "stale" else 1, verified=gate != "unverified",
+                          matching_size=gate != "wrong_size")
+    assert not process_ownership.owns(tmp_path)
+    if gate != "owner_missing":
+        process_ownership.reserve([tmp_path])
+    db = acquire()
+    try:
+        assert db.db_path.resolve() == db_path.resolve()
+        monkeypatch.setattr(hermes_cli.config, "load_config", lambda: {
+            "sessions": {"compacted_history_backup_receipt": None if gate == "default_off" else str(receipt)},
+        })
+        monkeypatch.setattr(hermes_cli.maintenance_window, "deletion_window_open",
+                            lambda: gate != "window_closed")
+
+        monkeypatch.setattr("hermes_state_compacted_retention._MIN_FREE_BYTES", 1 << 80 if gate == "low_disk" else 0)
+        old = time.time() - 15 * 86400
+        young = time.time() - 86400
+        db.create_session("main", source="cli")
+        db.create_session("pinned", source="cli")
+        db._write_sql("UPDATE sessions SET pinned=1 WHERE id='pinned'")
+        for sid, content, age, active, compacted in (
+            ("main", "deletable redotter", old, 0, 1),
+            ("main", "foreground", old, 1, 0),
+            ("main", "rewound", old, 0, 0),
+            ("main", "recent", young, 0, 1),
+            ("pinned", "held history", old, 0, 1),
+        ):
+            db._write_sql(
+                "INSERT INTO messages(session_id, role, content, timestamp, active, compacted) "
+                "VALUES (?, 'user', ?, ?, ?, ?)", (sid, content, age, active, compacted))
+        with caplog.at_level("INFO"):
+            tick = StateDbMaintenancePass("compacted-history-test", lambda: housekeeping_state_db_maintenance(
+                startup=gate == "startup"), threading.Event())
+            for _ in range(2):
+                tick()
+                tick.join(timeout=10)
+                assert tick.thread is not None and not tick.thread.is_alive()
+        with db._read_ctx() as conn:
+            contents = {row[0] for row in conn.execute("SELECT content FROM messages")}
+            matches = conn.execute("SELECT COUNT(*) FROM messages_fts WHERE messages_fts MATCH 'redotter'").fetchone()[0]
+        assert contents == {"foreground", "rewound", "recent", "held history"} | (
+            set() if gate == "open" else {"deletable redotter"})
+        assert matches == int(gate != "open")
+        if gate == "open":
+            assert caplog.text.count("rows_deleted=1") == 1
+            assert "page_count=" in caplog.text
+            assert "freelist_count=" in caplog.text
+    finally:
+        release_or_close(db)
+        process_ownership.release(tmp_path)
+
+
+def test_partial_pass_yields_to_foreground_writer_and_resumes(tmp_path, monkeypatch, caplog):
+    from hermes_state_compacted_retention import run_compacted_history_retention
+    from hermes_state_prune_budget import PruneBudgetExpired
+    from hermes_state_prune_pacing import PrunePacer
+
+    receipt = tmp_path / "backup.json"
+    _verified_receipt(receipt)
+    monkeypatch.setattr("hermes_state_compacted_retention._MIN_FREE_BYTES", 0)
+    monkeypatch.setattr("hermes_cli.maintenance_window.deletion_window_open", lambda: True)
+    db = acquire(tmp_path / "state.db")
+    try:
+        db.create_session("topic", source="cli")
+        db._execute_write(lambda conn: conn.executemany(
+            "INSERT INTO messages(session_id, role, content, timestamp, active, compacted) "
+            "VALUES ('topic', 'user', ?, ?, 0, 1)",
+            [(f"old row {i}", time.time() - 16 * 86400) for i in range(17)]))
+        foreground_finished = threading.Event()
+
+        def pause_at_slice_end(self, held_s):
+            # A different thread must be able to commit during the fairness pause.
+            def foreground():
+                db._write_sql("INSERT INTO messages(session_id,role,content,timestamp) "
+                              "VALUES ('topic','user','new foreground turn',?)", (time.time(),))
+                foreground_finished.set()
+
+            writer = threading.Thread(target=foreground, daemon=True)
+            writer.start()
+            try:
+                assert foreground_finished.wait(3), "maintenance paused while still holding the writer"
+            finally:
+                writer.join(timeout=3)
+            assert held_s >= 0
+            raise PruneBudgetExpired("slice ended")
+
+        with caplog.at_level("INFO"):
+            with monkeypatch.context() as mp:
+                mp.setattr(PrunePacer, "pause", pause_at_slice_end)
+                run_compacted_history_retention(db, receipt)
+            run_compacted_history_retention(db, receipt)
+        with db._read_ctx() as conn:
+            assert [row[0] for row in conn.execute("SELECT content FROM messages")] == ["new foreground turn"]
+        assert "outcome=partial rows_deleted=16" in caplog.text
+        assert "outcome=complete rows_deleted=1" in caplog.text
+    finally:
+        release_or_close(db)
