@@ -265,6 +265,7 @@ gateway:
       block_loop_detected: "أُحيلت إلى الفرز بعد تكرار الحجب؛ تحتاج إلى اهتمام بالتنسيق"
       status_default: "تغيّرت الحالة"
       status_joiner: "، "
+      batch_header: "[kanban] {count} cards reported to this topic together: {task_ids}. Handle them in this one turn."
       message: "[kanban] المهمة {task_id} {status}.\nالعنوان: {title}\nالمُكلَّف: @{assignee}\nاللوحة: {board}\n\nراجع النتيجة أو قرّر الخطوة التالية."
       handoff: "Result: {summary}"
       handoff_truncated: "(Result cut at {limit} characters. Read the rest with `hermes kanban show {task_id}`.)"

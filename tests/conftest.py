@@ -777,6 +777,17 @@ def _neutralize_macos_keychain_creds(request, monkeypatch):
 # stale autouse-set value and falsely reject hermetic tests (#69385 review).
 
 
+@pytest.fixture
+def settled_kanban_wakes(monkeypatch):
+    """Poll after the quiet window in tests about delivery rather than batching."""
+    import time
+    from types import SimpleNamespace
+
+    from gateway import kanban_watchers_notifier as notifier
+
+    monkeypatch.setattr(notifier, "time", SimpleNamespace(time=lambda: time.time() + notifier.WAKE_QUIET_SECONDS))
+
+
 def _capture_real_kanban_root() -> Path:
     """Resolve the REAL kanban root from the pre-test environment.
 

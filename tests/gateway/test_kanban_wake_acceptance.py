@@ -15,6 +15,9 @@ from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_notify as kbn
 
 
+pytestmark = pytest.mark.usefixtures("settled_kanban_wakes")
+
+
 def setup_route(raft=False):
     if raft:
         from plugins.platforms.raft.adapter import RaftAdapter
@@ -97,6 +100,8 @@ async def test_push_receipt_requires_real_admission_without_displacing_user(raft
 @pytest.mark.asyncio
 async def test_notifier_retries_unaccepted_wake_without_repeating_pings(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "board.db"))
+    from gateway import kanban_watchers_notifier as notifier
+    monkeypatch.setattr(notifier, "WAKE_QUIET_SECONDS", 0)  # the cards are not a settling burst here
     runner, adapter, _source, key = setup_route()
     conn = kbc.connect()
     tids = {}
@@ -115,9 +120,9 @@ async def test_notifier_retries_unaccepted_wake_without_repeating_pings(tmp_path
     async def tick():
         deliveries = await asyncio.to_thread(_notifier_collect, runner, kb,
             notifier_profile=None, gc_due=False, gc_retention_days=30)
-        for delivery in deliveries:
-            await _KanbanNotification(runner, delivery, platform_cls=Platform,
-                                      sub_fail_counts=failures).deliver()
+        await notifier.deliver_notifications([
+            _KanbanNotification(runner, delivery, platform_cls=Platform, sub_fail_counts=failures)
+            for delivery in deliveries])
 
     def unseen(mode):
         conn = kbc.connect()
@@ -147,8 +152,10 @@ async def test_notifier_retries_unaccepted_wake_without_repeating_pings(tmp_path
     await tick()
     await drain(adapter)
     await tick()
-    assert len(received) == 2
-    assert all("handoff" in text for text in received)
+    # Both wake cards reached one topic together, so they share one turn naming each.
+    assert len(received) == 1
+    assert all(tids[mode] in received[0] for mode in ("notify+wake", "wake"))
+    assert received[0].count("handoff") == 2
     assert len(adapter.wire) == 2
     assert not any(unseen(mode) for mode in tids)
     await adapter.disconnect()

@@ -16,6 +16,9 @@ from hermes_cli import kanban_db_connect as kbc
 from tests.gateway.test_kanban_routed_transport import RecordingAdapter, collect, completion, setup_runner
 
 
+pytestmark = pytest.mark.usefixtures("settled_kanban_wakes")
+
+
 def _subscribed(task):
     with kbc.connect() as conn:
         return conn.execute("SELECT COUNT(*) FROM kanban_notify_subs WHERE task_id = ?", (task,)).fetchone()[0]
