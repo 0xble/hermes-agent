@@ -150,3 +150,26 @@ def test_session_model_settings_do_not_attach_old_url_to_retargeted_default_alia
                              session_store=None, _channel_override_for=lambda s: None)
     settings = _resolve_session_model_settings(runner, object(), cfg)
     assert (settings["provider"], settings["model"], settings["base_url"]) == ("xai-oauth", "grok-4.7", "")
+
+
+def test_keyed_same_provider_alias_replaces_only_the_credential():
+    cfg = _config()
+    cfg["model_aliases"]["keyed"] = {"model": "claude-haiku-5", "provider": "custom:claude-proxy", "api_key": "alias-key"}
+    entry = {"provider": "custom:claude-proxy", "model": "keyed", "base_url": "https://proxy.example/v1",
+             "api_mode": "anthropic_messages", "transport": "anthropic", "key_env": "OLD_KEY", "api": "old-inline"}
+    expanded = expand_fallback_chain([entry], cfg)
+    assert expanded == [{"provider": "custom:claude-proxy", "model": "claude-haiku-5",
+                         "base_url": "https://proxy.example/v1", "api_mode": "anthropic_messages",
+                         "transport": "anthropic", "api_key": "alias-key"}]
+
+
+def test_retargeting_alias_drops_legacy_inline_api_key():
+    cfg = _config()
+    entry = {"provider": "anthropic", "model": "grok", "api": "old-inline"}
+    assert expand_fallback_chain([entry], cfg) == [{"provider": "xai-oauth", "model": "grok-4.7"}]
+
+
+def test_legacy_row_saved_with_default_alias_name_still_matches_profile_default():
+    from gateway.session_local_migration import _profile_defaults
+    cfg = _config()
+    assert _profile_defaults(cfg["model"], cfg) == {"opus", "claude-opus-5-5"}

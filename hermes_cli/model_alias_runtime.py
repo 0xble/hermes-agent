@@ -115,23 +115,32 @@ def resolve_model_alias(value: Any, config: Mapping[str, Any] | None = None, *, 
                       api_key=resolved.api_key)
 
 
-ROUTE_BINDING_KEYS = ("base_url", "api_key", "key_env", "api_key_env", "api_mode", "transport")
+CREDENTIAL_KEYS = ("api_key", "api", "key_env", "api_key_env")
+ROUTE_BINDING_KEYS = ("base_url", "api_mode", "transport", *CREDENTIAL_KEYS)
 
 
 def alias_retargets(route: AliasRoute, provider: Any) -> bool:
     """Whether an alias moves a route to another destination than ``provider`` names.
 
-    An alias with its own endpoint or key, or one on a different provider, owns the destination and
-    its credentials as a bundle. A same-provider alias only renames the model, so the route's own
-    endpoint, key and transport still apply.
+    An alias with its own endpoint, or one on a different provider, owns the destination and its
+    credentials as a bundle. A same-provider alias only renames the model, so the route's own
+    endpoint and transport still apply (an alias key replaces only the credential).
     """
-    if route.base_url or route.api_key:
+    if route.base_url:
         return True
     current = str(provider or "").strip()
     if not current or not route.provider:
         return bool(route.provider)
     from hermes_cli.fallback_config import _normalize_provider_id
     return _normalize_provider_id(current) != _normalize_provider_id(route.provider)
+
+
+def stale_binding_keys(route: AliasRoute, provider: Any) -> tuple[str, ...]:
+    """Fields of the old route an alias must not inherit: all of them on a retarget, the old
+    credential when a same-provider alias brings its own key, otherwise none."""
+    if alias_retargets(route, provider):
+        return ROUTE_BINDING_KEYS
+    return CREDENTIAL_KEYS if route.api_key else ()
 
 
 def expand_alias_entry(entry: Mapping[str, Any], config: Mapping[str, Any] | None = None) -> dict[str, Any]:
@@ -153,10 +162,10 @@ def expand_alias_entry(entry: Mapping[str, Any], config: Mapping[str, Any] | Non
         return item
     item["model"] = resolved.model
     # A key or transport for the old destination must never follow an alias retargeted to another
-    # host or provider. A same-provider rename keeps the entry's endpoint, key and transport.
-    if alias_retargets(resolved, item.get("provider")):
-        for key in ROUTE_BINDING_KEYS:
-            item.pop(key, None)
+    # host or provider. A same-provider rename keeps the entry's endpoint and transport, and its key
+    # unless the alias brings its own.
+    for key in stale_binding_keys(resolved, item.get("provider")):
+        item.pop(key, None)
     if resolved.provider:
         item["provider"] = resolved.provider
     if resolved.base_url:
@@ -180,9 +189,10 @@ def resolve_default_route(config: Mapping[str, Any] | None) -> AliasRoute:
     if route.name:
         if alias_retargets(route, model.get("provider")):
             return route
-        # Same provider: the alias renames the model, and the model section's endpoint and key stay.
+        # Same provider: the alias renames the model, and the model section's endpoint stays. Its key
+        # stays too unless the alias brings its own.
         return AliasRoute(route.name, route.provider, route.model, route.reasoning_effort,
-                          str(model.get("base_url") or ""), str(model.get("api_key") or ""))
+                          str(model.get("base_url") or ""), route.api_key or str(model.get("api_key") or ""))
     return AliasRoute(provider=str(model.get("provider") or ""), model=route.model,
                       reasoning_effort=normalize_route_reasoning_effort(model.get("reasoning_effort")),
                       base_url=str(model.get("base_url") or ""))
@@ -195,8 +205,8 @@ def read_default_route_field(config: Mapping[str, Any], field: str) -> str:
     route = resolve_default_route(config)
     if route.name and field in ("model", "provider", "base_url", "api_key"):
         value = getattr(route, field)
-    elif route.name and alias_retargets(resolve_model_alias(route.name, config), section.get("provider")):
-        value = ""  # api_mode and other transport fields belong to the old destination
+    elif route.name and field in stale_binding_keys(resolve_model_alias(route.name, config), section.get("provider")):
+        value = ""  # transport fields or the key belong to the old destination
     elif field == "model":
         value = (section.get("default") or section.get("model")) if section else model
     else:

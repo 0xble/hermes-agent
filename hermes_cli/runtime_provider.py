@@ -548,17 +548,17 @@ def _get_model_config() -> dict[str, Any]:
             _default = detected
     # Keep the default alias's model, provider and credentials bound to the same destination.
     if str(_default or "").strip():
-        from hermes_cli.model_alias_runtime import (
-            ROUTE_BINDING_KEYS, alias_retargets, resolve_default_route, resolve_model_alias,
-        )
+        from hermes_cli.model_alias_runtime import resolve_default_route, resolve_model_alias, stale_binding_keys
         route = resolve_default_route(config)
         if route.name:
-            retargeted = alias_retargets(resolve_model_alias(route.name, config), model_cfg.get("provider"))
+            stale = stale_binding_keys(resolve_model_alias(route.name, config), model_cfg.get("provider"))
+            for key in stale:
+                cfg.pop(key, None)
             cfg.update(default=route.model, provider=route.provider)
-            if retargeted:
-                for key in ROUTE_BINDING_KEYS:
-                    cfg.pop(key, None)
-                cfg.update(base_url=route.base_url, api_key=route.api_key)
+            if "base_url" in stale:
+                cfg["base_url"] = route.base_url
+            if route.api_key:
+                cfg["api_key"] = route.api_key
     return cfg
 
 
