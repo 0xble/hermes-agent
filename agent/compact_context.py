@@ -10,7 +10,7 @@ from agent.model_metadata import estimate_messages_tokens_rough
 
 
 MAX_COMPACTION_FOCUS_CHARS = 1500
-_DEFAULT_FLOOR_RATIO = 0.30
+_DEFAULT_FLOOR_RATIO = 0.6
 _DEFAULT_COOLDOWN_API_CALLS = 10
 
 
@@ -28,6 +28,29 @@ def context_usage(agent: Any, messages: Optional[list] = None) -> tuple[int, int
     if current <= 0:
         current = estimate_messages_tokens_rough(messages or getattr(agent, "_session_messages", []) or [])
     return max(0, current), max(0, threshold)
+
+
+def agent_request_floor(agent: Any, threshold: int) -> tuple[float, int]:
+    """``(floor ratio, floor tokens)`` below which an agent-requested compaction is refused."""
+    _ratio = getattr(agent, "compression_agent_request_floor_ratio", None)
+    floor_ratio = _DEFAULT_FLOOR_RATIO if _ratio is None else max(0.0, float(_ratio))
+    return floor_ratio, int(threshold * floor_ratio) if threshold > 0 else 0
+
+
+def context_usage_note(agent: Any, messages: Optional[list] = None) -> str:
+    """One-shot turn note giving the model the number ``compact_context`` gates on. Empty when the
+    tool is not offered or compression is off, so other sessions see no change."""
+    if "compact_context" not in (getattr(agent, "valid_tool_names", None) or ()):
+        return ""
+    if not bool(getattr(agent, "compression_enabled", True)):
+        return ""
+    current, threshold = context_usage(agent, messages)
+    if threshold <= 0:
+        return ""
+    return (
+        f"[Runtime note: context usage is {current * 100 // threshold}% of the auto-compaction "
+        f"threshold ({current:,} of {threshold:,} tokens).]"
+    )
 
 
 def _set_state(agent: Any, state: str) -> None:
@@ -95,13 +118,15 @@ def request_compaction(agent: Any, args: dict, *, messages: Optional[list] = Non
         if bool(getattr(agent, "_agent_requested_compaction_this_turn", False)):
             return _result(accepted=False, reason="already requested or compacted by the agent this turn", current=current, threshold=threshold)
 
-        _ratio = getattr(agent, "compression_agent_request_floor_ratio", None)
-        floor_ratio = _DEFAULT_FLOOR_RATIO if _ratio is None else max(0.0, float(_ratio))
-        floor = int(threshold * floor_ratio) if threshold > 0 else 0
+        floor_ratio, floor = agent_request_floor(agent, threshold)
         if floor > 0 and current < floor:
             return _result(
                 accepted=False,
-                reason=f"context is below the agent-request floor ({current:,} < {floor:,} tokens)",
+                reason=(
+                    f"context is {current * 100 // threshold}% of the auto-compaction threshold "
+                    f"({current:,} of {threshold:,} tokens); agent-requested compaction needs at least "
+                    f"{floor_ratio:.0%} ({floor:,} tokens). Continue without compacting."
+                ),
                 current=current,
                 threshold=threshold,
             )
@@ -191,6 +216,16 @@ def reset_compaction_request_turn(agent: Any) -> None:
         agent._active_agent_compaction = None
         agent._agent_requested_compaction_this_turn = False
         agent._agent_compaction_request_state = None
+
+
+def satisfy_with_prune(agent: Any) -> None:
+    """The tool-result prune alone brought context under the floor: consume the request without an
+    LLM summary. The per-turn flag stays armed so the model cannot re-request this turn."""
+    with _request_lock(agent):
+        agent._pending_agent_compaction = None
+        agent._active_agent_compaction = None
+        agent._agent_compaction_request_state = "pruned"
+        agent._agent_requested_compaction_this_turn = True
 
 
 def commit_compaction(agent: Any) -> None:
