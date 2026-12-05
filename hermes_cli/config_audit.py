@@ -508,7 +508,7 @@ def audited_external_edit(config_path, edit: Callable[[Path], Any]) -> Any:
     path = Path(config_path)
     _refuse_agent_edit(path)
     try:
-        before_bytes = path.read_bytes()
+        before_bytes = path.read_bytes()  # config-reader: ok — file tooling, edit_config gates on supports_file_tooling()
     except FileNotFoundError:
         before_bytes = None
     try:
@@ -520,8 +520,8 @@ def audited_external_edit(config_path, edit: Callable[[Path], Any]) -> Any:
         before, unparseable = {}, True
     with tempfile.TemporaryDirectory() as scratch:
         copy = Path(scratch) / path.name
-        if path.exists():
-            shutil.copy2(path, copy)
+        if path.exists():  # config-reader: ok — file tooling, edit_config gates on supports_file_tooling()
+            shutil.copy2(path, copy)  # config-reader: ok — file tooling, edit_config gates on supports_file_tooling()
         else:
             copy.write_text("", encoding="utf-8")
         result = edit(copy)
@@ -543,7 +543,7 @@ def audited_external_edit(config_path, edit: Callable[[Path], Any]) -> Any:
             f"{path} must contain a YAML mapping; nothing was written.", code="config_invalid")
     with _write_lock(path.parent):
         try:
-            current_bytes = path.read_bytes()
+            current_bytes = path.read_bytes()  # config-reader: ok — file tooling, edit_config gates on supports_file_tooling()
         except FileNotFoundError:
             current_bytes = None
         if current_bytes != before_bytes:
@@ -551,7 +551,7 @@ def audited_external_edit(config_path, edit: Callable[[Path], Any]) -> Any:
                 f"{path} changed while the editor was open; nothing was written. Reopen the editor "
                 "to edit the current file.", code="config_write_busy")
         if unparseable:
-            atomic_write_text(path, edited_text, encoding="utf-8", preserve_mode=True)
+            atomic_write_text(path, edited_text, encoding="utf-8", preserve_mode=True)  # config-reader: ok — file tooling, edit_config gates on supports_file_tooling()
             record_external_edit(path, before=before)
             return result
         from typing import cast
