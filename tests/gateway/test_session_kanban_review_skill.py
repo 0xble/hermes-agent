@@ -123,7 +123,7 @@ def test_card_skill_that_cannot_load_still_aborts_the_attempt(tmp_path, monkeypa
     from gateway.session_kanban import _run_task_turns
     context = _claimed_context(tmp_path, monkeypatch, skills=['owned-missing-skill'], review=False)
     assert context['skills'] == ['owned-missing-skill']
-    with pytest.raises(ValueError, match='kanban_skills_unavailable'):
+    with pytest.raises(ValueError, match=r'kanban_skills_unavailable:.*owned-missing-skill'):
         _run_task_turns(RecordingAgent(), {'text': 'work kanban task t_owned'}, [], context)
 
 
@@ -133,7 +133,7 @@ def test_review_skill_the_card_asked_for_is_still_required(tmp_path, monkeypatch
     _no_bundled_source(tmp_path, monkeypatch)
     context = _claimed_context(tmp_path, monkeypatch, skills=['sdlc-review'], review=True)
     assert context['skills'] == ['sdlc-review']
-    with pytest.raises(ValueError, match='kanban_skills_unavailable'):
+    with pytest.raises(ValueError, match=r'kanban_skills_unavailable:.*sdlc-review'):
         _run_task_turns(RecordingAgent(), {'text': 'work kanban task t_owned'}, [], context)
 
 
@@ -143,7 +143,7 @@ def test_card_skill_missing_on_the_review_lane_aborts_even_when_the_lane_default
     from gateway.session_kanban import _run_task_turns
     context = _claimed_context(tmp_path, monkeypatch, skills=['owned-missing-skill'], review=True)
     assert 'owned-missing-skill' in context['skills'] and 'sdlc-review' in context['skills'], context['skills']
-    with pytest.raises(ValueError, match='kanban_skills_unavailable'):
+    with pytest.raises(ValueError, match=r'kanban_skills_unavailable:.*owned-missing-skill'):
         _run_task_turns(RecordingAgent(), {'text': 'work kanban task t_owned'}, [], context)
     assert (tmp_path / 'skills' / 'devops' / 'sdlc-review' / 'SKILL.md').is_file()
 
