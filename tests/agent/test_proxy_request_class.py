@@ -460,3 +460,23 @@ def test_origin_contract_on_wire_and_redirect(labels, expected):
         protect_request_class_redirects(client)
         client.chat.completions.create(**apply_turn_request_class(agent, {"model": MODEL, "messages": MESSAGES}))
     assert sent == [("proxy.example.test", expected), ("elsewhere.example.test", None)]
+
+
+@pytest.mark.parametrize(("origin", "attended", "expected"), [
+    ("relay", True, "interactive"), ("goal_loop", True, "interactive"),
+    ("relay", False, "background"), ("goal_loop", False, "background"),
+])
+def test_attended_topic_turns_are_interactive(origin, attended, expected):
+    """A person in the topic is waiting on every turn there, whatever started it."""
+    from agent.proxy_request_class import turn_request_class
+
+    agent = SimpleNamespace(_turn_user_intervened=False, _turn_provenance=origin, _turn_attended=attended)
+    assert turn_request_class(agent) == expected
+
+
+def test_attended_topic_never_promotes_a_subagent():
+    from agent.proxy_request_class import turn_request_class
+
+    agent = SimpleNamespace(_turn_user_intervened=False, _turn_provenance="user", _turn_attended=True,
+                            is_subagent=True)
+    assert turn_request_class(agent) == "background"

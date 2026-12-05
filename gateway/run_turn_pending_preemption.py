@@ -61,9 +61,8 @@ async def _send_queued_ack(runner: Any, event: Any, quick_key: str) -> None:
 
 async def preempt_machine_holder(runner: Any, event: Any, quick_key: str, holder: Any, timeout: float) -> None:
     """Yield an internal lease holder, waiting (bounded by ``timeout``) for publication."""
-    from gateway.meeting_lane import busy_input_mode
     from gateway.run import _AGENT_PENDING_SENTINEL
-    if not _eligible_machine_waiter(runner, event, holder) or await busy_input_mode(runner, event, quick_key) == "steer":
+    if not _eligible_machine_waiter(runner, event, holder):
         return
 
     def live_agent() -> Any:

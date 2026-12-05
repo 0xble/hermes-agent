@@ -583,20 +583,19 @@ async def test_queued_voice_note_behind_machine_turn_is_transcribed_once_after_d
 
 
 @pytest.mark.asyncio
-async def test_steer_mode_keeps_queue_semantics_behind_pending_machine_turn(tmp_path, monkeypatch):
-    """Steer mode never preempts, including while the agent is still pending."""
+async def test_steer_mode_preempts_pending_machine_turn_like_queue(tmp_path, monkeypatch):
+    """Steer mode keeps the person's own row and still cuts a machine turn while it is pending."""
     from gateway.run import _AGENT_PENDING_SENTINEL
 
     def opener(runner, source, turn, agent):
         _goal_turn(runner, source, turn, _AGENT_PENDING_SENTINEL)
 
     case = 'steer-mode'
-    rows, steers, interrupts, sent = await _queued_behind(
+    rows, steers, interrupts, _sent = await _queued_behind(
         tmp_path, monkeypatch, opener, 'h-' + case, publish_pending=True, mode='steer',
     )
     assert [(row['request_id'], row['status']) for row in rows] == [('h-' + case, 'queued')]
-    assert interrupts == [] and steers == []
-    assert len(sent) == 1 and 'Queued for the next turn' in str(sent[0]), sent
+    assert steers == [] and len(interrupts) == 1, interrupts
 
 
 @pytest.mark.asyncio
