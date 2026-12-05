@@ -25,8 +25,8 @@ class Clock:
         self.deadlines = []
         self.waiters = []
 
-    async def wait_until(self, deadline):
-        self.deadlines.append(deadline)
+    async def wait(self, delay):
+        self.deadlines.append(delay)
         self.waiters.append(asyncio.current_task())
         await self.deadline_passed.wait()
 
@@ -45,7 +45,7 @@ async def _settle():
 def _runner(monkeypatch, tmp_path, *, config=None, turn=None):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     clock = Clock()
-    monkeypatch.setattr(early_ack, "_wait_until", clock.wait_until)
+    monkeypatch.setattr(early_ack, "_wait", clock.wait)
     monkeypatch.setattr(gateway_run, "_load_gateway_config", lambda *_a, **_kw: config or {})
     runner, adapter = make_restart_runner()
     runner._is_user_authorized_for_source = lambda _s: True
@@ -83,8 +83,8 @@ async def test_quiet_user_turn_gets_exactly_one_early_ack(monkeypatch, tmp_path,
 
     assert await runner._handle_admitted_message(event) == "done"
 
-    receipt = getattr(event, "_reply_latency_receipt")
-    assert clock.deadlines == [pytest.approx(receipt.started_at + 30.0)]
+    receipt = event._reply_latency_receipt
+    assert clock.deadlines == [pytest.approx(30.0, abs=5.0)]
     assert _acks(adapter) == ["Looking into it."]
     assert adapter.sent == ["Looking into it."]
     # The acknowledgement is the turn's first visible message, not its answer.
@@ -105,7 +105,7 @@ async def test_failed_ack_does_not_count_as_visible_or_retry(monkeypatch, tmp_pa
 
     assert await runner._handle_admitted_message(event) == "done"
     adapter.send.assert_awaited_once()
-    assert not getattr(event, "_reply_latency_receipt").visible
+    assert not event._reply_latency_receipt.visible
 
 
 @pytest.mark.asyncio
@@ -137,7 +137,7 @@ async def test_turn_exit_does_not_wait_for_ack_cancellation(monkeypatch, tmp_pat
     finally:
         finish_send.set()
     await asyncio.wait_for(cancelled.wait(), 3)
-    assert not getattr(event, "_reply_latency_receipt").visible
+    assert not event._reply_latency_receipt.visible
 
 
 @pytest.mark.asyncio
@@ -324,7 +324,7 @@ async def test_synthetic_turns_get_no_early_ack(monkeypatch, tmp_path, kind):
 
 @pytest.mark.asyncio
 async def test_bot_authored_turn_gets_no_early_ack(monkeypatch, tmp_path):
-    runner, adapter, clock = _runner(monkeypatch, tmp_path)
+    runner, adapter, _clock = _runner(monkeypatch, tmp_path)
     source = make_restart_source()
     source.is_bot = True
     event = MessageEvent(text="peer bot says hi", source=source, message_id="906")

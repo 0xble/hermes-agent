@@ -37,7 +37,9 @@ def arm_early_ack(runner: Any, event: Any, session_key: str, run_generation: int
     # acknowledgement nobody saw as the turn's first visible message.
     if getattr(source, "platform", None) == Platform.LOCAL or not automatic_notices_allowed(source):
         return
-    task = asyncio.create_task(_ack_when_quiet(runner, event, receipt, session_key, run_generation))
+    # Convert the wall-clock start to a delay once, so a clock step cannot move the deadline.
+    delay = max(0.0, receipt.started_at + EARLY_ACK_SECONDS - time.time())
+    task = asyncio.create_task(_ack_when_quiet(runner, event, receipt, session_key, run_generation, delay))
     retain = getattr(runner, "_retain_background_task", None)
     receipt.early_ack_task = retain(task) if callable(retain) else task
 
@@ -55,6 +57,10 @@ def _enabled(platform: Any) -> bool:
     return bool(resolve_display_setting(_load_gateway_config(), _platform_config_key(platform), "early_ack", True))
 
 
+async def _wait(delay: float) -> None:
+    await asyncio.sleep(delay)
+
+
 def _still_owns_turn(runner: Any, receipt: Any, session_key: str, run_generation: int | None) -> bool:
     # An answer or question already on its way counts: the ack must not land right after it.
     if receipt.visible or receipt.early_ack_sent or receipt.sends_in_flight:
@@ -67,13 +73,10 @@ def _still_owns_turn(runner: Any, receipt: Any, session_key: str, run_generation
     return run_generation is None or runner._is_session_run_current(session_key, run_generation)
 
 
-async def _wait_until(deadline: float) -> None:
-    await asyncio.sleep(max(0.0, deadline - time.time()))
-
-
 async def _ack_when_quiet(runner: Any, event: Any, receipt: Any, session_key: str,
-                          run_generation: int | None) -> None:
+                          run_generation: int | None, delay: float) -> None:
     try:
+        await _wait(delay)
         await _send_if_quiet(runner, event, receipt, session_key, run_generation)
     except Exception:
         # Fail open even if notice preparation fails before reaching the adapter.
@@ -82,7 +85,6 @@ async def _ack_when_quiet(runner: Any, event: Any, receipt: Any, session_key: st
 
 async def _send_if_quiet(runner: Any, event: Any, receipt: Any, session_key: str,
                          run_generation: int | None) -> None:
-    await _wait_until(receipt.started_at + EARLY_ACK_SECONDS)
     source = event.source
     if not _still_owns_turn(runner, receipt, session_key, run_generation):
         return
