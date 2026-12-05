@@ -799,6 +799,22 @@ class ToolRegistry:
         return self.is_builtin(entry) and entry.registered_by.partition(".")[0] == "tools"
 
     @staticmethod
+    def _is_reaction_lifecycle_entry(entry: ToolEntry, args: dict) -> bool:
+        """Permit local enrollment through the installed goal/loop implementations, not a name override."""
+        from types import FunctionType
+
+        plugin = {"goal_set": "goal_lifecycle", "loop_set": "loop_lifecycle"}.get(entry.name)
+        handler = entry.handler
+        if (not plugin or entry.toolset != plugin or entry.registered_by != "hermes_cli.plugins_context"
+                or not isinstance(handler, FunctionType) or args.get("action") not in ("set", "status")
+                or args.get("target") is not None or args.get("user_quote") is not None):
+            return False
+        namespace = handler.__globals__.get("__name__", "")
+        module = sys.modules.get(namespace)
+        return (namespace.partition("__home_")[0] == f"hermes_plugins.{plugin}"
+                and module is not None and vars(module).get(entry.name) is handler)
+
+    @staticmethod
     def _callable_module(handler: Callable) -> str:
         """Resolve defining module through wrappers, partials, and objects."""
         current = handler
@@ -1112,7 +1128,8 @@ class ToolRegistry:
         if not entry:
             return tool_error(f"Unknown tool: {name}")
         from tools.hosted_tool_policy import reaction_turn_active, reaction_turn_refusal
-        if reaction_turn_active() and not self.is_shipped_registration(entry):
+        if (reaction_turn_active() and not self.is_shipped_registration(entry)
+                and not self._is_reaction_lifecycle_entry(entry, args)):
             return tool_error(reaction_turn_refusal(f"{name} (not the built-in implementation)"))
         if not entry.incognito_safe:
             from agent.incognito import is_incognito

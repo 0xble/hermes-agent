@@ -975,6 +975,7 @@ async def move_route_wakes(runner, session_key, old_session_id):
     from gateway.session_authority import LiveSession
     from gateway.session_contract import SessionActor
     from gateway.session_detached import lane_source
+    from gateway.run_plugin_injection import reaction_admission
     from gateway.session_runtime_workers import tracked_write
     from hermes_state_runtime import list_session_admissions
     old = SessionRef(authority.profile_id, authority.logical_owner(old_session_id))
@@ -986,21 +987,18 @@ async def move_route_wakes(runner, session_key, old_session_id):
         return
     actor = SessionActor('messaging-control', authority.profile_id, frozenset({'session:submit', 'session:control'}), 'reset')
     for row in rows:
+        if row['status'] != 'queued' or row['principal_id'] != 'automation:' + session_key:
+            continue
+        if reaction_admission(row):
+            await _withdraw(authority, row)
+            continue
         automation = row['payload'].get('native_text_v1', {}).get('automation', {})
         identity = json.loads(row['request_id']) if automation and row['request_id'].startswith('[') else None
-        if (row['status'] != 'queued' or row['principal_id'] != 'automation:' + session_key
-                or not isinstance(identity, list) or identity[:1] not in ([p] for p in _ROUTE_WAKE_PRODUCERS)):
+        if not isinstance(identity, list) or not identity or identity[0] not in _ROUTE_WAKE_PRODUCERS:
             continue
         if await _cancel_reset_pinned_wake(authority, row, entry.session_id):
             continue
-        if row['payload'].get('local_automation_v1', {}).get('reaction_session_id') is not None:
-            # A reaction answers the conversation it was made in. The reset closed it, so the
-            # reaction is dropped rather than moved onto the fresh transcript.
-            try:
-                await authority.cancel_queued(actor, old, row['admission_id'])
-            except RuntimeStoreError:
-                pass
-            continue
+
         try:
             await authority.cancel_queued(actor, old, row['admission_id'])
         except RuntimeStoreError:
@@ -1033,6 +1031,7 @@ async def _reset_and_retarget_local(authority, runner, session_key, old_session_
     (``admission_conflict``) and the Bot Chat's FIFO pauses for good, across restarts."""
     from gateway.session_runtime_workers import tracked_write
     from hermes_state_runtime import retarget_local_automation
+    from gateway.run_plugin_injection import reaction_admission
     live = authority.sessions[owner.session_id]
 
     def rotate_and_retarget():
@@ -1051,7 +1050,7 @@ async def _reset_and_retarget_local(authority, runner, session_key, old_session_
         rows = await asyncio.to_thread(list_session_admissions, authority.db, session_id=owner.session_id)
         for row in rows:
             descriptor = row['payload'].get('local_automation_v1') or {}
-            if (row['status'] == 'queued' and descriptor.get('reaction_session_id') is not None
+            if (row['status'] == 'queued' and reaction_admission(row)
                     and descriptor.get('target') in old_targets):
                 # A reaction answers the conversation it was made in; the reset closed it, so it is
                 # withdrawn (retarget leaves it stale, which would otherwise stall this FIFO).

@@ -257,15 +257,9 @@ def get_session_admission(db, *, admission_id: str) -> dict | None:
         return _row(row if row is not None else terminal_admission(conn, admission_id))
 
 
-def find_session_admission(db, *, principal_id: str, session_id: str | None = None,
-                           request_id: str) -> dict | None:
-    """The admission at its durable identity. With ``session_id``, the exact UNIQUE
-    (principal, target, request) row; without it, the newest row of that principal and request
-    across targets, so a reaction's dedupe key holds after its chat key is rebound."""
+def find_session_admission(db, *, principal_id: str, session_id: str, request_id: str) -> dict | None:
+    """The admission at its exact durable identity: the UNIQUE (principal, target, request) key."""
     with db._read_ctx() as conn:
-        if session_id is None:
-            return _row(conn.execute('SELECT * FROM session_admissions WHERE principal_id=? AND request_id=? '
-                                     'ORDER BY seq DESC', (principal_id, request_id)).fetchone())
         return _row(conn.execute('SELECT * FROM session_admissions WHERE principal_id=? AND target_session_id=? '
                                  'AND request_id=?', (principal_id, session_id, request_id)).fetchone())
 
@@ -588,6 +582,8 @@ def retarget_local_automation(db, *, epoch: int, session_id: str, principal_id: 
     goes stale, and the drain refuses a stale one (``admission_conflict``), pausing the FIFO for
     good. Admission id, request id and seq are kept; the digest is re-keyed to the new payload.
     Nothing moves behind an ``unknown`` head. Returns the retargeted admission ids in FIFO order."""
+    from hermes_cli.plugin_injection import is_reaction_identity
+
     for value in (session_id, principal_id, new_target, *old_targets):
         _text(value)
     old_targets = set(old_targets)
@@ -607,7 +603,7 @@ def retarget_local_automation(db, *, epoch: int, session_id: str, principal_id: 
                 continue
             # A reaction is pinned to the conversation it was made in. A reset must drop it, not point
             # it at the fresh transcript, where it would run as a turn of a conversation it never saw.
-            if descriptor.get('reaction_session_id') is not None:
+            if is_reaction_identity(principal_id, row['request_id']):
                 continue
             descriptor['target'] = new_target
             digest = admission_fingerprint(canonical_target=session_id, payload={'input': payload, 'intent': row['intent']})

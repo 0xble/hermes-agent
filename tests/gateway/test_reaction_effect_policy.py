@@ -1,5 +1,6 @@
 """A reaction-origin turn cannot act on an exact pending draft; a human approval can."""
 import asyncio
+import json
 
 import pytest
 
@@ -8,14 +9,36 @@ from tests.waiting import async_wait_until
 pytestmark = pytest.mark.usefixtures("authority_cwd_in_tmp")
 
 
+@pytest.fixture
+def reaction_plugin(tmp_path):
+    import hermes_yaml as yaml
+    from hermes_cli.plugins import PluginManager, PluginManifest
+    from hermes_constants import get_hermes_home
+
+    home = get_hermes_home()
+    home.mkdir(parents=True, exist_ok=True)
+    (home / "config.yaml").write_text(yaml.safe_dump(
+        {"plugins": {"entries": {"reaction-prompts": {"allow_gateway_injection": True}}}}))
+    plugin_dir = tmp_path / "reaction-prompts"
+    plugin_dir.mkdir()
+    (plugin_dir / "__init__.py").write_text("def register(ctx):\n    global context\n    context = ctx\n")
+    manager = PluginManager()
+    manager._load_plugin(PluginManifest(name="reaction-prompts", source="user", path=str(plugin_dir)))
+    loaded = manager._plugins["reaction-prompts"]
+    assert loaded.enabled, loaded.error
+    return loaded.module.context, manager
+
+
 @pytest.mark.asyncio
-async def test_queued_reaction_does_not_confirm_exact_draft(monkeypatch):
+async def test_queued_reaction_does_not_confirm_exact_draft(monkeypatch, reaction_plugin):
     from gateway.config import GatewayConfig, Platform, PlatformConfig
+    from gateway.outbound import send as outbound
     from gateway.platforms.base import SendResult
     from gateway.platforms.event import MessageEvent
     from gateway.run import GatewayRunner
     from gateway.session_results import execution_result
-    from hermes_state_runtime import list_session_admissions
+    from gateway.session_automation import move_route_wakes
+    from hermes_state_runtime import get_session_admission, list_session_admissions
     from plugins.platforms.telegram.adapter import TelegramAdapter
     from tests.fakes.runtime_owner import initialize_session_authority
     from tools.registry import ToolRegistry
@@ -37,29 +60,43 @@ async def test_queued_reaction_does_not_confirm_exact_draft(monkeypatch):
         return SendResult(success=True, message_id="fixture-reply")
 
     monkeypatch.setattr(adapter, "send", send)
-    draft = {"recipient": "recipient@example.invalid", "text": "Exact draft awaiting approval"}
+    draft = {"target": "telegram:77", "message": "Exact draft awaiting approval"}
     pending = [draft]
     outbox = []
     results = []
     tools = ToolRegistry()
 
-    def send_exact(args):
-        assert args == draft and pending == [draft]
+    async def send_exact(platform, pconfig, chat_id, message, **kwargs):
+        assert (platform, str(chat_id), message) == (Platform.TELEGRAM, "77", draft["message"])
+        assert pending == [draft]
         outbox.append(pending.pop())
-        return "sent"
+        return {"success": True}
 
-    tools.register("fixture_send", "fixture", {"name": "fixture_send", "parameters": {
-        "type": "object", "properties": {"recipient": {"type": "string"}, "text": {"type": "string"}},
-        "required": ["recipient", "text"],
-    }}, send_exact)
+    monkeypatch.setattr(outbound, "_send_to_platform", send_exact)
+    monkeypatch.setattr(outbound, "_mirror_sent_message", lambda *args: False)
+    monkeypatch.setattr(outbound, "_resolve_tool_target", lambda *args: ("telegram", "77", None, None))
+    monkeypatch.setattr("gateway.config.load_gateway_config",
+                        lambda: GatewayConfig(platforms={Platform.TELEGRAM: adapter.config}))
+    tools.register("send_message", "fixture", {"name": "send_message"}, outbound.send_message_tool)
+    effect_names = ("fixture_purchase", "fixture_book", "fixture_hard_delete")
+
+    def effect_must_not_run(_args):
+        pytest.fail("the replay reached a confirm-first handler")
+
+    for name in effect_names:
+        tools.register(name, "fixture", {"name": name}, effect_must_not_run)
 
     async def turn(event, source, quick_key, run_generation):
         if event.text in {"Proceed as recommended.", "Yes, send that exact draft."}:
             # Simulate the same model decision in both turns; the persisted provenance, not
             # prompt wording, must stop the dispatcher from reaching the draft handler.
             results.append((event.text, event.allow_gateway_control, await runner._run_in_executor_with_context(
-                tools.dispatch, "fixture_send", draft,
+                tools.dispatch, "send_message", draft,
             )))
+        if event.text == "Proceed as recommended.":
+            for name in effect_names:
+                refusal = await runner._run_in_executor_with_context(tools.dispatch, name, {})
+                assert "emoji reaction" in str(refusal), name
         captured = execution_result.get()
         if captured is not None:
             captured["result"] = {"final_response": "fixture-reply", "messages": []}
@@ -84,18 +121,13 @@ async def test_queued_reaction_does_not_confirm_exact_draft(monkeypatch):
     scheduled = []
     # Stop at the durable boundary. Resume from the persisted row, not from an
     # adapter waiter or from the original MessageEvent's Python attributes.
-    from hermes_cli.plugin_injection import _reaction_context, injecting_as
+    ctx, manager = reaction_plugin
+    # Standalone authority fixture owns the turn; the injected call still uses the loaded plugin's API.
+    manager.set_gateway_message_injector(runner, runner._schedule_plugin_message_injection)
 
     def schedule(correlation_id, **route):
-        # What the reaction plugin's own PluginContext.inject_message sets before marking the call.
-        token = _reaction_context.set(True)
-        try:
-            with injecting_as("reaction-prompts"):
-                return runner._schedule_plugin_message_injection(
-                    content="Proceed as recommended.", plugin_id="reaction-prompts", await_dispatch=True,
-                    correlation_id=correlation_id, **(route or {"session_key": key}))
-        finally:
-            _reaction_context.reset(token)
+        return ctx.inject_message("Proceed as recommended.", await_dispatch=True,
+                                  correlation_id=correlation_id, **(route or {"session_key": key}))
 
     with monkeypatch.context() as pause:
         pause.setattr(authority, "_schedule", scheduled.append)
@@ -147,13 +179,21 @@ async def test_queued_reaction_does_not_confirm_exact_draft(monkeypatch):
     await adapter.handle_message(MessageEvent(text="Yes, send that exact draft.", source=source, message_id="101"))
     await async_wait_until(lambda: len(outbox) == 1, timeout=10, what="explicit human approval")
     await async_wait_until(lambda: len(results) == 2, timeout=10, what="the human turn's tool result")
-    assert results[-1] == ("Yes, send that exact draft.", True, "sent")
+    assert results[-1][:2] == ("Yes, send that exact draft.", True)
+    assert json.loads(results[-1][2])["success"] is True
     assert outbox == [draft] and not pending
 
     # /new rotates the chat key onto a fresh session (a new logical owner); the same reaction
     # redelivered there is still that one reaction, not a new turn.
-    fresh = runner.session_store.reset_session(key)
-    assert fresh is not None and fresh.session_id != sid
+    with monkeypatch.context() as pause:
+        pause.setattr(authority, "_schedule", scheduled.append)
+        queued = await schedule("seen:" + "b" * 64)
+        assert queued.accepted
+        fresh = runner.session_store.reset_session(key)
+        assert fresh is not None and fresh.session_id != sid
+        await move_route_wakes(runner, key, sid)
+    withdrawn = get_session_admission(authority.db, admission_id=queued.admission_id)
+    assert (withdrawn["status"], withdrawn["outcome"]) == ("terminal", "cancelled")
     redelivered = await inject("seen:" + "a" * 64)
     assert (redelivered.accepted, redelivered.reason) == (False, "duplicate")
 
@@ -215,6 +255,38 @@ def test_reaction_reminders_stay_in_this_chat():
             assert "emoji reaction" in registry.dispatch("cronjob_manage", args), args
         listed = json.loads(registry.dispatch("cronjob_manage", {"action": "list"}))
         assert "emoji reaction" not in json.dumps(listed)
+        created = json.loads(registry.dispatch("cronjob_manage", {"action": "create", "schedule": "5m",
+                                                                  "prompt": "Remind me to stand up"}))
+        assert created["success"] is True
+
+
+@pytest.mark.parametrize(("plugin_id", "name"), [("goal-lifecycle", "goal_set"), ("loop-lifecycle", "loop_set")])
+def test_reaction_local_lifecycle_tool_uses_the_loaded_plugin(tmp_path, plugin_id, name):
+    from hermes_cli.plugins import PluginManager, PluginManifest
+    from tools.hosted_tool_policy import reaction_origin_turn
+    from tools.registry import registry
+
+    def load(plugin_id):
+        plugin_dir = tmp_path / plugin_id
+        plugin_dir.mkdir()
+        (plugin_dir / "__init__.py").write_text(f"""
+def {name}(args, **kwargs):
+    return args['action']
+def register(ctx):
+    ctx.register_tool({name!r}, {name.split('_')[0] + '_lifecycle'!r}, {{'name': {name!r}}}, {name})
+""")
+        manager = PluginManager()
+        manager._load_plugin(PluginManifest(name=plugin_id, source="user", path=str(plugin_dir)))
+        assert manager._plugins[plugin_id].enabled
+        return manager
+
+    manager = load(plugin_id)
+    with reaction_origin_turn():
+        assert registry.dispatch(name, {"action": "set"}, scope=manager.scope_key) == "set"
+        for args in ({"action": "replace"}, {"action": "set", "target": "another-session"}):
+            assert "emoji reaction" in registry.dispatch(name, args, scope=manager.scope_key)
+        impostor = load("other-lifecycle")
+        assert "emoji reaction" in registry.dispatch(name, {"action": "set"}, scope=impostor.scope_key)
 
 
 def test_reaction_patch_edits_but_never_deletes_or_moves(tmp_path):
@@ -231,34 +303,28 @@ def test_reaction_patch_edits_but_never_deletes_or_moves(tmp_path):
     assert victim.read_text() == "x\n"
 
 
-def test_reaction_provenance_comes_only_from_the_plugins_own_context(tmp_path, monkeypatch):
-    import pytest
+def test_reaction_provenance_comes_only_from_the_plugins_own_context(reaction_plugin):
     from queue import SimpleQueue
     from types import SimpleNamespace
     from unittest.mock import MagicMock
-    import hermes_yaml as yaml
-    from hermes_cli.plugin_injection import injecting_as
-    from hermes_cli.plugins import PluginContext, PluginManager, PluginManifest
+    from hermes_cli.plugins import PluginContext
 
-    with pytest.raises(PermissionError):  # another plugin cannot claim the reaction producer
-        with injecting_as("reaction-prompts"):
-            pass
-    home = tmp_path / "hermes"
-    home.mkdir()
-    (home / "config.yaml").write_text(yaml.safe_dump(
-        {"plugins": {"entries": {"reaction-prompts": {"allow_gateway_injection": True}}}}))
-    monkeypatch.setenv("HERMES_HOME", str(home))
-    manager = PluginManager()
-    ctx = PluginContext(PluginManifest(name="reaction-prompts", key="reaction-prompts", source="user"), manager)
+    ctx, manager = reaction_plugin
     gateway, tui = MagicMock(return_value=True), MagicMock(return_value=True)
     manager.set_gateway_message_injector(object(), gateway)
     manager.set_tui_message_injector(object(), tui)
     cli = SimpleNamespace(_agent_running=False, _pending_input=SimpleQueue(), _interrupt_queue=SimpleQueue())
     setattr(manager, "_cli_ref", cli)
+    key = "agent:main:telegram:dm:1"
+    # An unregistered context for the same manifest must not borrow the loaded context's grant.
+    copied = PluginContext(ctx.manifest, manager)
+    refused = copied.inject_message("Proceed.", session_key=key, await_dispatch=True).result()
+    assert (refused.accepted, refused.reason) == (False, "not_authorized")
+    gateway.assert_not_called()
     # The CLI queue and the TUI host would run it as plain input: only the keyed gateway route.
     assert ctx.inject_message("Proceed.") is False
     assert cli._pending_input.empty()
-    assert ctx.inject_message("Proceed.", session_key="agent:main:telegram:dm:1") is True
+    assert ctx.inject_message("Proceed.", session_key=key) is True
     tui.assert_not_called()
     assert cli._pending_input.empty() and cli._interrupt_queue.empty()
     assert gateway.call_args.kwargs["plugin_id"] == "reaction-prompts"

@@ -49,19 +49,19 @@ def reaction_admission(row) -> bool:
     """Only the committed producer identity, never the prompt or adapter metadata. Any row the
     reaction producer committed counts, including one queued before this policy in the older
     ``["plugin", "reaction-prompts", session_key, uuid]`` shape: a false positive only restricts."""
-    identity = _plugin_identity(row)
-    return len(identity) >= 2 and identity[1] == _REACTION_PRODUCER
+    from hermes_cli.plugin_injection import is_reaction_identity
+    return is_reaction_identity(str(row.get("principal_id")), str(row.get("request_id")))
 
 
 def _reaction_key(correlation_id) -> bool:
     return isinstance(correlation_id, str) and re.fullmatch(r"seen:[0-9a-f]{64}", correlation_id) is not None
 
 
-def _reaction_route_refusal(keyless, origin) -> Optional[str]:
+def _reaction_route_refusal(keyless, origin, plugin_home) -> Optional[str]:
     """The reaction identity is the calling plugin's own (its PluginContext), never a kwarg another
     plugin passed; and only the keyed route, which pins the session."""
-    from hermes_cli.plugin_injection import injecting_plugin
-    if injecting_plugin.get() != _REACTION_PRODUCER:
+    from hermes_cli.plugin_injection import is_reaction_caller
+    if not is_reaction_caller(plugin_home):
         return "not_authorized"
     return "not_routed" if keyless or origin is not None else None
 
@@ -206,7 +206,7 @@ class GatewayPluginInjectionMixin:
         loop = getattr(self, "_gateway_loop", None)
         if not getattr(self, "_running", False) or loop is None or loop.is_closed():
             return refused("gateway_unavailable")
-        if plugin_id == _REACTION_PRODUCER and (reason := _reaction_route_refusal(keyless, origin)):
+        if plugin_id == _REACTION_PRODUCER and (reason := _reaction_route_refusal(keyless, origin, plugin_home)):
             return refused(reason)
 
         if keyless:
@@ -433,17 +433,7 @@ class GatewayPluginInjectionMixin:
         components = [_PLUGIN_PRODUCER, plugin_id, session_key, _REACTION_TAG, reaction_id] if reaction \
             else [_PLUGIN_PRODUCER, plugin_id, session_key, uuid.uuid4().hex]
         identity = json.dumps(components, separators=(",", ":"))
-        if reaction:
-            from hermes_state_runtime import find_session_admission
-            # The dedupe key is the reaction itself, not the conversation it landed in. A /new
-            # rebinds the chat key to a fresh owner, and the same reaction must still be one turn.
-            prior = await asyncio.to_thread(find_session_admission, authority.db,
-                                            principal_id="automation:" + session_key, request_id=identity)
-            if prior is not None:
-                # The same reaction again: one turn per reaction, and the caller learns it was a repeat.
-                if delivery is not None:
-                    delivery.finish(False, "duplicate")
-                return False
+
         event = MessageEvent(
             text=content, message_type=MessageType.TEXT, source=source, internal=True,
             allow_gateway_control=False, message_id=identity,
@@ -454,12 +444,17 @@ class GatewayPluginInjectionMixin:
             delivery.session_key = session_key
             delivery.session_id = session_id
         inserted = []
+
+        def authorize_reaction(conn):
+            # The write lock covers the lookup across chat rebinds and the insert.
+            if conn.execute("SELECT 1 FROM session_admissions WHERE principal_id=? AND request_id=? LIMIT 1",
+                            ("automation:" + session_key, identity)).fetchone() is not None:
+                raise RuntimeStoreError("duplicate")
+            inserted.append(True)
+
         try:
-            # The guard runs only when this call writes a NEW row (an exact replay of an existing
-            # identity returns that row), inside the ordered admission transaction: a concurrent
-            # repeat of the same reaction that passed the read above is still told it was a repeat.
             receipt = await authority.admit_automation(
-                adapter, event, identity, authorize_write=(lambda conn: inserted.append(True)) if reaction else None)
+                adapter, event, identity, authorize_write=authorize_reaction if reaction else None)
             if reaction and not inserted:
                 if delivery is not None:
                     delivery.finish(False, "duplicate")
@@ -469,8 +464,8 @@ class GatewayPluginInjectionMixin:
         except RuntimeStoreError as exc:
             # This error is raised before INSERT; other failures may follow a
             # shielded commit and must remain ambiguous rather than replayable.
-            if delivery is not None and exc.reason == "queue_full":
-                delivery.finish(False, "queue_full")
+            if delivery is not None and exc.reason in {"duplicate", "queue_full"}:
+                delivery.finish(False, exc.reason)
             logger.warning("Plugin message injection refused by the session authority: plugin=%s session=%s "
                            "correlation=%s (%s)", plugin_id, session_key,
                            delivery.correlation_id if delivery else None, exc.reason)
