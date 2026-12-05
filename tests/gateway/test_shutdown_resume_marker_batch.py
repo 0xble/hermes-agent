@@ -94,6 +94,95 @@ async def test_blocked_resume_save_cannot_hold_zero_second_drain(tmp_path):
             await asyncio.to_thread(store.close_all_db_handles)
 
 
+@pytest.mark.parametrize("ownership", ["finished_handoff", "successor", "expired"])
+def test_bounded_completed_clear_fences_on_turn_owner(tmp_path, ownership):
+    """A drained turn still holding its own token until delivery is ledgered loses its stale
+    marker; a successor's marker and an expired clear are never touched."""
+    from gateway.run_shutdown_deadlines import ShutdownStoreDeadlineExceeded
+
+    store = SessionStore(tmp_path / "sessions", GatewayConfig())
+    key = store.get_or_create_session(_source(0)).session_key
+    token = store.mark_turn_active(key)
+    snapshots = {}
+    assert store.mark_resume_pending_many(
+        [(key, token, True)], shutdown_deadline=time.monotonic() + 30, snapshots=snapshots,
+    ) == [key]
+    try:
+        if ownership == "successor":
+            successor = store.mark_turn_active(key)
+            assert store.mark_resume_pending_many([(key, successor, True)], shutdown_deadline=time.monotonic() + 30)
+        marker = store.get_resume_pending_marker(key)
+        deadline = time.monotonic() + (-1 if ownership == "expired" else 30)
+        if ownership == "expired":
+            with pytest.raises(ShutdownStoreDeadlineExceeded):
+                store.clear_resume_pending(key, expected_marker=snapshots[key], expected_turn_id=token,
+                                           shutdown_deadline=deadline)
+            assert store.get_resume_pending_marker(key) == marker
+        elif ownership == "successor":
+            assert not store.clear_resume_pending(key, expected_marker=snapshots[key], expected_turn_id=token,
+                                                  shutdown_deadline=deadline)
+            assert store.get_resume_pending_marker(key) == marker
+        else:
+            # The finished turn still holds its token: delivery has not been ledgered yet.
+            assert store._entries[key].active_turn_token == token
+            assert store.clear_resume_pending(key, expected_marker=None, expected_turn_id=token,
+                                              shutdown_deadline=deadline)
+            assert store.get_resume_pending_marker(key) is None
+    finally:
+        store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+async def test_late_pre_drain_save_is_still_cleared_after_graceful_drain(tmp_path):
+    """A pre-drain save that outlives its wait still lands; the drained turn must not keep it."""
+    store = SessionStore(tmp_path / "sessions", GatewayConfig())
+    entry = store.get_or_create_session(_source(0))
+    key = entry.session_key
+    token = store.mark_turn_active(key)
+    runner = _runner(store, [key])
+    event = SimpleNamespace(internal=False, _gateway_active_turn_session_key=key, _gateway_active_turn_token=token)
+    runner._peek_session_state = lambda _key: SimpleNamespace(turn=SimpleNamespace(event=event))
+    runner._active_cron_job_count = lambda: 0
+    runner._active_api_run_count = lambda: 0
+    runner._running_agent_count = lambda: len(runner._running_agents)
+    runner._cron_drain_timeout = 0
+    ctx = GatewayShutdownMixin._StopContext(deferred_count=lambda: 0, started_at=time.monotonic())
+    ctx.deadline = time.monotonic() + 14.0
+    save_entered, release_save = threading.Event(), threading.Event()
+    original_save = store._save
+    saves = []
+
+    def slow_first_save():
+        saves.append(1)
+        if len(saves) == 1:
+            save_entered.set()
+            assert release_save.wait(10), "test did not release the real save"
+        original_save()
+
+    async def drain(timeout, cron_timeout=None):
+        # The turn finishes during the drain but keeps its token until delivery is ledgered.
+        runner._running_agents.clear()
+        release_save.set()
+        return {}, False
+
+    runner._drain_active_agents = drain
+    try:
+        with patch.object(store, "_save", side_effect=slow_first_save):
+            await asyncio.wait_for(runner._stop_drain_active_work(0, ctx), 10)
+        assert save_entered.is_set(), "pre-drain save was not exercised"
+        assert store._entries[key].active_turn_token == token
+        assert store.get_resume_pending_marker(key) is None
+        fresh = SessionStore(store.sessions_dir, store.config)
+        fresh._ensure_loaded()
+        assert fresh._entries[key].resume_pending is False
+        fresh.close_all_db_handles()
+    finally:
+        release_save.set()
+        if executor := getattr(runner, "_housekeeping_executor", None):
+            executor.shutdown(wait=True, cancel_futures=True)
+        store.close_all_db_handles()
+
+
 @pytest.mark.parametrize("ownership", ["completed", "successor", "expired"])
 def test_delayed_shutdown_mark_never_claims_another_turn(tmp_path, ownership):
     from gateway.run_shutdown_deadlines import ShutdownStoreDeadlineExceeded

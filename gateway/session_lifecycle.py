@@ -722,7 +722,10 @@ class SessionLifecycleMixin:
             if shutdown_deadline is not None:
                 if time.monotonic() >= shutdown_deadline:
                     raise ShutdownStoreDeadlineExceeded("Resume marker clear expired before entering the session store")
-                if entry.active_turn_token is not None or expected_marker is None:
+                # A drained turn can keep its own token until delivery is ledgered; any
+                # other token belongs to a successor whose marker this clear must not touch.
+                if (not expected_turn_id or entry.resume_turn_id != expected_turn_id
+                        or entry.active_turn_token not in (None, expected_turn_id)):
                     return False
             if not entry.resume_pending:
                 return False
