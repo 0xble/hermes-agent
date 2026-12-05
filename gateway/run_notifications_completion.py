@@ -21,10 +21,10 @@ class GatewayNotificationsMixin:
 
         if diagnostic_process_event(evt):
             metadata["notification_category"] = "diagnostic"
-        platform = getattr(source.platform, "value", source.platform)
+        platform = getattr(getattr(source, "platform", None), "value", getattr(source, "platform", None))
         kind = evt.get("type")
         if (
-            platform in NON_MESSAGING_SESSION_SURFACES or not source.thread_id
+            not platform or platform in NON_MESSAGING_SESSION_SURFACES or not getattr(source, "thread_id", None)
             or kind not in ("completion", "async_delegation") or evt.get("task_failure_notice")
             or not self._completion_is_failure(evt)
         ):
