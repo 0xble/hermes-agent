@@ -28,7 +28,9 @@ from agent.tool_dispatch_helpers import _trajectory_normalize_msg, make_tool_res
 from agent.route_verdicts import ROUTE_VERDICT_FIELDS, reset_route_verdicts, reset_route_verdicts_if_moved
 from agent.think_scrubber import THINK_TAG_NAMES
 from agent.trajectory import convert_scratchpad_to_think
-from agent.credential_pool_model_cooldowns import record_plan_window, usage_allowance_spent
+from agent.credential_pool_model_cooldowns import (
+    _USAGE_LIMIT_MESSAGE_TOKENS, _USAGE_LIMIT_REASON_TOKENS, record_plan_window, usage_allowance_spent,
+)
 from agent.credential_pool import (
     STATUS_EXHAUSTED, _parse_absolute_timestamp, credential_pool_entry_serves_endpoint,
     credential_pool_matches_provider,
@@ -464,6 +466,18 @@ _STATUS_TO_FAILOVER_REASON = {
     402: FailoverReason.billing, 429: FailoverReason.rate_limit, 401: FailoverReason.auth,
     403: FailoverReason.auth,
 }
+
+
+def is_usage_limit_context(error_context: Optional[dict[str, Any]]) -> bool:
+    """True when a 429's context names a plan usage window (Codex ``usage_limit_reached``), which
+    resets on its own clock, rather than a per-route rate limit that clears in seconds."""
+    if not error_context:
+        return False
+    reason = str(error_context.get("reason") or "").lower()
+    message = str(error_context.get("message") or "").lower()
+    return any(t in reason for t in _USAGE_LIMIT_REASON_TOKENS) or any(
+        t in message for t in _USAGE_LIMIT_MESSAGE_TOKENS
+    )
 
 
 def _failed_credential_identity(agent, pool) -> tuple[Optional[str], Optional[str]]:

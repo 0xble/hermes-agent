@@ -1384,38 +1384,65 @@ def reset_hint(api_error: Exception) -> str:
     return f"~{format_duration_compact(remaining)}" if remaining >= 1 else ""
 
 
+def _usage_window_as_quota_wall(
+    api_error: Exception, classified: Any, reason: Optional[str], retry_after: Optional[float],
+) -> tuple[Optional[str], Optional[float]]:
+    """A 429 that names a plan usage window (Codex ``usage_limit_reached``) classifies as a rate
+    limit when it carries a reset, but it reopens on that clock, not in seconds. Retry it as a
+    quota wall on the classifier's reset so it is neither hammered every few seconds nor slept
+    silently. Any other error passes through unchanged."""
+    if reason not in ("rate_limit", "upstream_rate_limit"):
+        return reason, retry_after
+    from agent.agent_runtime_helpers import extract_api_error_context, is_usage_limit_context
+    if not is_usage_limit_context(extract_api_error_context(api_error)):
+        return reason, retry_after
+    reset_at = (getattr(classified, "error_context", None) or {}).get("reset_at")
+    if isinstance(reset_at, (int, float)):
+        retry_after = max(retry_after or 0.0, float(reset_at) - time.time())
+    return "billing", retry_after
+
+
 def compute_error_backoff(
     agent: Any, api_error: Exception, *, retry_count: int, max_retries: int, is_rate_limited: bool,
     is_zai_coding_overload: bool, base_url: Any, model: Any, retry_wait_cap: Optional[float] = None,
+    classified: Any = None,
 ) -> float:
-    """Pick the wait before the next API retry and announce it. Retry-After wins for
-    rate limits and any other retryable error (capped at ``RETRY_AFTER_CAP_S``); otherwise
-    jittered backoff, replaced by the adaptive policy for 429s / Z.AI overloads. Retries are
-    buffered (replayed only if every retry fails); a long Z.AI Coding wait or a non-rate-limit
-    ``Retry-After`` over ``LIVE_RETRY_WAIT_CAP_S`` is announced when it starts. ``retry_wait_cap``
-    is reserved for a route that is about to fail over; it bounds only that one short same-provider
-    retry and leaves the normal no-fallback policy unchanged."""
+    """Pick the wait before the next API retry and announce it. The error class decides
+    (``retry_utils.class_retry_wait``, the same for every provider): a quota wall waits out its
+    Retry-After (capped at ``RETRY_AFTER_CAP_S``), and so does a 429 naming a plan usage window;
+    any other class honors a Retry-After up to ``LIVE_RETRY_WAIT_CAP_S`` and otherwise retries
+    shared capacity (503/529/overloaded) after a jittered 10-30 s and a rate limit after 2-10 s.
+    Everything else gets jittered backoff,
+    replaced by the adaptive policy for Z.AI overloads. Retries are buffered (replayed only if every
+    retry fails); any wait over ``LIVE_RETRY_WAIT_CAP_S`` is announced when it starts.
+    ``retry_wait_cap`` is reserved for a route that is about to fail over; it bounds only that one
+    short same-provider retry and leaves the normal no-fallback policy unchanged."""
     # Imported lazily so tests that patch ``agent.retry_utils.jittered_backoff`` /
     # ``adaptive_rate_limit_backoff`` (incl. the run_agent conftest fast-backoff fixture) intercept.
     from agent.retry_utils import (
-        LIVE_RETRY_WAIT_CAP_S, RETRY_AFTER_CAP_S, adaptive_rate_limit_backoff, jittered_backoff,
+        LIVE_RETRY_WAIT_CAP_S, adaptive_rate_limit_backoff, class_retry_wait, jittered_backoff,
         provider_retry_after_seconds,
     )
     from hermes_cli.anon_auth import on_free_model
 
-    # Respect Retry-After on every retryable provider error, not just 429s. Retryable
-    # 5xx responses (e.g. Cloudflare 520/524) also carry the header or a structured
-    # ``retry_after`` problem-detail body field; ignoring either turns an origin
-    # outage into a retry storm.
+    # Read Retry-After on every retryable provider error, not just 429s: retryable 5xx responses
+    # (e.g. Cloudflare 520/524) also carry the header or a ``retry_after`` body field, and ignoring
+    # a short one turns an origin outage into a retry storm.
     _retry_after = provider_retry_after_seconds(api_error)
-    if _retry_after is not None:
-        _retry_after = min(_retry_after, RETRY_AFTER_CAP_S)
-    wait_time = _retry_after if _retry_after is not None else jittered_backoff(retry_count, base_delay=2.0, max_delay=60.0)
+    _reason = getattr(getattr(classified, "reason", None), "value", None)
+    _status = getattr(classified, "status_code", None)
+    _reason, _retry_after = _usage_window_as_quota_wall(api_error, classified, _reason, _retry_after)
+    # Z.AI Coding overloads keep their own widening schedule unless the provider names a wait.
+    _class_wait, _class_policy = (
+        (None, None) if is_zai_coding_overload and _retry_after is None
+        else class_retry_wait(_reason, _status, _retry_after)
+    )
+    wait_time = _class_wait if _class_wait is not None else jittered_backoff(retry_count, base_delay=2.0, max_delay=60.0)
     if retry_wait_cap is not None:
         wait_time = min(wait_time, max(0.0, float(retry_wait_cap)))
-    _backoff_policy = None
+    _backoff_policy = None if _class_policy in (None, "retry_after") else _class_policy
     _adaptive = is_rate_limited or is_zai_coding_overload
-    if _adaptive and _retry_after is None:
+    if _adaptive and _class_wait is None:
         wait_time, _backoff_policy = adaptive_rate_limit_backoff(
             retry_count, base_url=str(base_url), model=model, error=api_error, default_wait=wait_time,
         )
@@ -1431,11 +1458,10 @@ def compute_error_backoff(
         _policy_note = _ZAI_POLICY_NOTES.get(_backoff_policy or "", "")
         _status = (f"⏱️ {_wait_reason}.{f' Resets in {_reset}.' if _reset else ''} Waiting {wait_time:.1f}s "
                    f"(attempt {retry_count + 1}/{max_retries}){_policy_note}...")
-        _announce_now = _backoff_policy == "zai_coding_overload_long"
     else:
         _status = f"⏳ Retrying in {wait_time:.1f}s (attempt {retry_count}/{max_retries})..."
-        # A 5xx Retry-After can reach the cap; buffering it would leave the user silent for minutes.
-        _announce_now = _retry_after is not None and _retry_after > LIVE_RETRY_WAIT_CAP_S
+    # A person feels any wait past the live cap: announce it when it starts instead of buffering it.
+    _announce_now = _backoff_policy == "zai_coding_overload_long" or wait_time > LIVE_RETRY_WAIT_CAP_S
     if _announce_now:
         agent._emit_diagnostic_status(ContextNotice(_status))
     else:

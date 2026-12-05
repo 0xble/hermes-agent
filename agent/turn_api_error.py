@@ -667,7 +667,7 @@ def settle_unrecovered_error(  # health: allow CC -- preserves the ordered recov
     wait_time = compute_error_backoff(
         agent, api_error, retry_count=retry_count, max_retries=max_retries,
         is_rate_limited=is_rate_limited, is_zai_coding_overload=_is_zai_coding_overload,
-        base_url=_base, model=_model, retry_wait_cap=5.0 if fast_failover else None,
+        base_url=_base, model=_model, retry_wait_cap=5.0 if fast_failover else None, classified=classified,
     )
     if hold_noninteractive_transient:
         # Never back off past the window: the attempt after it ends must be the one that falls back.
