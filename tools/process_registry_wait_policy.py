@@ -163,7 +163,9 @@ def apply_wait_poll_policy(action: str, session_id: str, result: dict) -> dict:
     if not isinstance(result, dict) or not _enabled():
         return result
     from tools.process_registry import process_registry
-    session = process_registry.get(session_id)
+    # The action already gathered backend state. In particular a wait timeout
+    # must not start another synchronous SSH refresh while shaping its result.
+    session = process_registry._lookup_session(session_id)
     if session is None:
         return result
     if action == "wait":
@@ -186,7 +188,10 @@ def apply_wait_poll_policy(action: str, session_id: str, result: dict) -> dict:
             # Exited between the wait/poll and this check, before the flag was set: no completion
             # was queued, so hand back the exit itself instead of promising a message.
             _forget(session.id)
-            return process_registry.poll(session_id) if action == "poll" else process_registry.wait(session_id, timeout=5)
+            if action == "wait":
+                from tools.process_registry_wait import consume_settled_exit
+                return consume_settled_exit(process_registry, session_id, session) or result
+            return process_registry.poll(session_id)
         _promote(process_registry, session)
     note = _STOP_NOTE.format(sid=session.id)
     result["notify_on_complete"] = True

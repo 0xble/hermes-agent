@@ -1020,14 +1020,17 @@ async def move_route_wakes(runner, session_key, old_session_id):
         return
     store = authority_persistence(authority)
     rows = await asyncio.to_thread(store.admissions.list, session_id=old.session_id)
+    queued = [row for row in rows if row.status == 'queued' and row.principal_id == 'automation:' + session_key]
+    for row in queued:
+        # A reaction answers the conversation it was made in, which the rotation closed. It is
+        # withdrawn even behind an ``unknown`` head, which only pauses what would move.
+        if reaction_admission(admission_row(row)):
+            await _withdraw(authority, row)
     if any(row.status == 'unknown' for row in rows):
         return
     actor = SessionActor('messaging-control', authority.profile_id, frozenset({'session:submit', 'session:control'}), 'reset')
-    for row in rows:
-        if row.status != 'queued' or row.principal_id != 'automation:' + session_key:
-            continue
+    for row in queued:
         if reaction_admission(admission_row(row)):
-            await _withdraw(authority, row)
             continue
         automation = row.payload.get('native_text_v1', {}).get('automation', {})
         identity = json.loads(row.request_id) if automation and row.request_id.startswith('[') else None

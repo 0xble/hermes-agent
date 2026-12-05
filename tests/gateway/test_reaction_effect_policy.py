@@ -4,6 +4,7 @@ import json
 
 import pytest
 
+from tests.fixtures.storage_holder import raw_holder
 from tests.waiting import async_wait_until
 
 pytestmark = pytest.mark.usefixtures("authority_cwd_in_tmp")
@@ -30,7 +31,8 @@ def reaction_plugin(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_queued_reaction_does_not_confirm_exact_draft(monkeypatch, reaction_plugin):
+@pytest.mark.parametrize("unknown_head", [False, True])
+async def test_queued_reaction_does_not_confirm_exact_draft(monkeypatch, reaction_plugin, unknown_head):
     from gateway.config import GatewayConfig, Platform, PlatformConfig
     from gateway.outbound import send as outbound
     from gateway.platforms.base import SendResult
@@ -190,6 +192,12 @@ async def test_queued_reaction_does_not_confirm_exact_draft(monkeypatch, reactio
         pause.setattr(authority, "_schedule", scheduled.append)
         queued = await schedule("seen:" + "b" * 64)
         assert queued.accepted
+        if unknown_head:
+            # A restart left the old FIFO's last turn unresolved: nothing moves behind it, but the
+            # reaction, whose conversation the reset closes, is still withdrawn.
+            human = next(r for r in rows() if r["status"] == "terminal" and r["outcome"] == "completed")
+            raw_holder(authority_persistence(authority))._execute_write(lambda conn: conn.execute(
+                "UPDATE session_admissions SET status='unknown' WHERE admission_id=?", (human["admission_id"],)))
         fresh = runner.session_store.reset_session(key)
         assert fresh is not None and fresh.session_id != sid
         await move_route_wakes(runner, key, sid)
@@ -315,7 +323,7 @@ def test_reaction_provenance_comes_only_from_the_plugins_own_context(reaction_pl
     manager.set_gateway_message_injector(object(), gateway)
     manager.set_tui_message_injector(object(), tui)
     cli = SimpleNamespace(_agent_running=False, _pending_input=SimpleQueue(), _interrupt_queue=SimpleQueue())
-    setattr(manager, "_cli_ref", cli)
+    manager._cli_ref = cli
     key = "agent:main:telegram:dm:1"
     # An unregistered context for the same manifest must not borrow the loaded context's grant.
     copied = PluginContext(ctx.manifest, manager)
