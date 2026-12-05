@@ -157,7 +157,7 @@ def _tier_offers(runner: Any, session_key: str, model: Any, runtime: Mapping[str
     (codex app-server has no word for ``ultrafast``), and the running agent's record of Anthropic
     refusing Fast this session (``agent.fast_mode.mark_fast_mode_unavailable``)."""
     from agent.codex_service_tiers import route_tier_offer
-    from agent.fast_mode import CODEX_TIER_WORDS
+    from agent.fast_mode import CODEX_TIER_WORDS, STATIC_TIERS
     from hermes_cli.models import resolve_fast_mode_overrides
 
     kwargs = {"provider": fast_mode_provider_identity(runtime.get("provider"), runtime.get("requested_provider")),
@@ -170,7 +170,7 @@ def _tier_offers(runner: Any, session_key: str, model: Any, runtime: Mapping[str
         for tier in offers:
             overlay = resolve_fast_mode_overrides(model, provider=kwargs["provider"],
                                                   base_url=kwargs["base_url"], tier=tier) or {}
-            if "speed" in overlay:  # stripped from every request for the rest of the session
+            if "speed" in overlay or overlay.get("service_tier") in STATIC_TIERS:  # stripped for the session
                 offers[tier] = False
     return offers
 
@@ -248,3 +248,24 @@ def request_fast_mode(runner: Any, session_key: str, source: Any, tier: str, min
     runner._set_session_service_tier_override(session_key, service_tier, expiry_seconds=seconds)
     runner._apply_live_service_tier(session_key, service_tier)
     return result
+
+
+def end_refused_window(runner: Any, session_key: str | None, agent: Any) -> bool:
+    """End the session's Fast window once the turn's agent found Fast refused for its model.
+
+    The agent already dropped the tier and retried at normal speed with 1 notice
+    (``agent.fast_mode.mark_fast_mode_unavailable``); without this the session would still report
+    Fast with a countdown, and a rebuilt agent would ask the refusing route again.
+    """
+    from agent.fast_mode import STATIC_TIERS
+
+    if not session_key or agent is None:
+        return False
+    if getattr(agent, "model", None) not in (getattr(agent, "_fast_mode_unavailable_models", None) or ()):
+        return False
+    state = runner._peek_session_state(session_key)
+    if state is None or state.conversation.service_tier_override not in STATIC_TIERS:
+        return False
+    runner._set_session_service_tier_override(session_key, None)
+    runner._apply_live_service_tier(session_key, None)
+    return True
