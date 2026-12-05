@@ -545,11 +545,18 @@ class WebhookAdapter(BasePlatformAdapter):
 
     @staticmethod
     def _profile_scope(profile: Optional[str]):
-        """Runtime scope for a resolved ``/p/<profile>/`` prefix; bare routes get a no-op."""
-        if not profile or not isinstance(profile, str):
-            return nullcontext()
-        from gateway.run import _profile_runtime_scope
+        """Bind the resolved route owner's scope, even if default did not launch the host."""
         from hermes_cli.profiles import get_profile_dir
+
+        if not profile or not isinstance(profile, str):
+            from agent.secret_scope import is_multiplex_active
+
+            if not is_multiplex_active():
+                return nullcontext()
+            # Bare paths are admitted only for default. Its sources are already hydrated at startup.
+            from tui_gateway.launch_profile_policy import profile_config_scope
+            return profile_config_scope(get_profile_dir("default"))
+        from gateway.run import _profile_runtime_scope
         return _profile_runtime_scope(get_profile_dir(profile))
 
     async def _read_authenticated_body(self, request: web.Request, route_name: str,
