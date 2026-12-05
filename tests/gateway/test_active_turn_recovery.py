@@ -578,6 +578,36 @@ _WAKE = {"display_kind": "internal_notification"}
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("prompt,owed", [
+    ({**_WAKE, "display_metadata": {"reply_expected": False}}, False),
+    (_WAKE, False),
+    ({**_WAKE, "display_metadata": {"reply_expected": True}}, True),
+    ({}, True),
+])
+async def test_crash_left_failed_turn_respects_reply_obligation(tmp_path, prompt, owed):
+    from agent.turn_failure_copy import FAILED_TURN_DISPLAY_KIND
+    from gateway.delivery_ledger import sweep_recoverable
+
+    runner, store = _db_runner(tmp_path)
+    try:
+        source = _turn(store, "boundary", marked=True, reply=None, **prompt)
+        entry = _entry_for(store, source)
+        store.append_to_transcript(entry.session_id, {
+            "role": "assistant", "content": "Turn ended", "display_kind": FAILED_TURN_DISPLAY_KIND,
+        })
+
+        assert await runner._recover_unclean_sessions() == (0, int(owed))
+        assert not _entry_for(store, source).resume_pending
+        assert [r["content"] for r in sweep_recoverable(deliverable_platforms={"discord"})] == (
+            ["Turn ended"] if owed else []
+        )
+        history = await runner.async_session_store.load_transcript(entry.session_id)
+        assert history[-1]["display_kind"] == FAILED_TURN_DISPLAY_KIND
+    finally:
+        _close_store_db(store)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("reply", "prompt", "owed"), [
     ("[SILENT]", _WAKE, []),
     ("NO_REPLY", _WAKE, []),
