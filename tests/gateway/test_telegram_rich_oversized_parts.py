@@ -452,6 +452,8 @@ async def test_a_timed_out_part_names_the_parts_that_never_left():
     adapter._bot.do_api_request = AsyncMock(side_effect=do_api_request)
     result = await adapter.send("12345", _details_content())
 
+    assert result.raw_response["delivered_message_ids"] == ("501",)
+    assert "undelivered_rich_parts" not in result.raw_response
     consumer = GatewayStreamConsumer(adapter, "12345", StreamConsumerConfig())
     assert await consumer._uncertain_send_fully_shown(result) is True
     assert "row 7-519: the build stayed green on main" in _legacy_texts(adapter).replace("\\", "")
