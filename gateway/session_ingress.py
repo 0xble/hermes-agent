@@ -735,9 +735,16 @@ async def _admission_scope(authority, ref, home, row, event, captured):
     """The execution scope, inside the adapter lifecycle the executor owns for a producer-admitted
     turn (``session_producer_lifecycle``; a no-op for every other admission)."""
     from agent.runtime_scope import bind_turn, claim_fence
+    from gateway.run_plugin_injection import reaction_admission
+    from tools.hosted_tool_policy import reaction_origin_turn
+    if reaction_admission(row):
+        # A reaction never runs gateway commands, including a row queued before the flag was
+        # committed and one a restore rebuilt without it.
+        event.allow_gateway_control = False
     async with producer_turn(authority, row, event, captured):
         with await _execution_scope(authority, home), bind_turn(ref.session_id, row['admission_id'], claim_fence(row)):
-            yield
+            with reaction_origin_turn() if reaction_admission(row) else nullcontext():
+                yield
 
 
 async def _execution_scope(authority, home):

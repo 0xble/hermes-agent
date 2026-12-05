@@ -674,7 +674,10 @@ async def admit_managed(authority, ref, row, policy):
     """The ingress route into a managed worker. A removed folder is refused before a worker exists,
     like the in-process runner: a worker failing in its policy scope reads as a LOST execution
     (``unknown``) and parks every follower behind it."""
+    from gateway.run_plugin_injection import reaction_admission
     from gateway.session_policy import workspace_ready, workspace_unavailable_result
+    if reaction_admission(row):
+        raise RuntimeStoreError('permission_denied')  # the worker process is not given the reaction tool policy
     if not workspace_ready(policy):
         result = workspace_unavailable_result(policy)
         authority.pending_results[row['admission_id']] = {'result': result, 'usage': {}}
