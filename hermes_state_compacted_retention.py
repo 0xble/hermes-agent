@@ -9,6 +9,7 @@ import shutil
 import time
 
 from hermes_state_media import retire_spillover
+from hermes_state_maintenance import _SESSION_PINNED_SQL
 from hermes_state_prune_budget import PruneBudget, PruneBudgetExpired, prune_budget, prune_sql, run_prune_write
 from hermes_state_prune_pacing import PruneInProgressError, PrunePacer, prune_pass
 
@@ -22,6 +23,7 @@ _MIN_FREE_BYTES = 40 * 1024**3
 # session is skipped whole, and a single row over the writer ceiling is stepped past.
 _REFUSED = object()
 _TOO_SLOW = object()
+_PINNED = object()
 
 
 def _backup_verified(path: Path) -> bool:
@@ -95,10 +97,13 @@ def _trim(db, sid, cutoff, rows, pacer):
         markers = ",".join("?" for _ in ids)
         # Snapshot reads pick candidate ids only. Recheck eligibility inside the same
         # owned transaction as the DELETE, the normal triggers and cursor advancement.
+        # A pin covers the whole chat, including unpinned continuations published after it.
+        if conn.execute(_SESSION_PINNED_SQL, (sid,)).fetchone()[0]:
+            _save(db, conn, sid, None)
+            return _PINNED
         eligible = [row[0] for row in conn.execute(
             f"SELECT id FROM messages WHERE id IN ({markers}) AND session_id=? "
-            "AND timestamp<? AND active=0 AND compacted=1 AND EXISTS "
-            "(SELECT 1 FROM sessions WHERE sessions.id=messages.session_id AND pinned=0) "
+            "AND timestamp<? AND active=0 AND compacted=1 "
             "AND NOT EXISTS (SELECT 1 FROM compression_locks WHERE session_id=? AND expires_at>?)",
             (*ids, sid, cutoff, sid, time.time()))]
         if eligible:
@@ -126,6 +131,8 @@ def _step_past(db, sid, row):
 def _handle_batch_result(db, sid, rows, result):
     if result is None:
         return "deferred", None, 0
+    if result is _PINNED:
+        return "continue", None, 0
     if result is _REFUSED:
         logger.info("Compacted history retention skipped a session it may not write")
         return "continue", None, 0

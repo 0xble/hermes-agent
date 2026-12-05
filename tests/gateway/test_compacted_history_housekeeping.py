@@ -182,3 +182,35 @@ def test_one_blocked_session_does_not_pin_the_sweep(tmp_path, monkeypatch, caplo
         assert f"outcome=complete rows_deleted={4 - len(kept)}" in caplog.text
     finally:
         release_or_close(db)
+
+
+def test_a_pin_spares_the_unpinned_continuations_of_its_chat(tmp_path, monkeypatch, caplog):
+    import hermes_state_compacted_retention as retention
+
+    receipt = tmp_path / "backup.json"
+    _verified_receipt(receipt)
+    monkeypatch.setattr(retention, "_MIN_FREE_BYTES", 0)
+    monkeypatch.setattr("hermes_cli.maintenance_window.deletion_window_open", lambda: True)
+    db = acquire(tmp_path / "state.db")
+    try:
+        old = time.time() - 16 * 86400
+        db.create_session("keep", source="cli")
+        assert db.set_session_pinned("keep", True)
+        db.publish_compression_child(parent_session_id="keep", child_session_id="keep-2", source="cli",
+                                     messages=[{"role": "user", "content": "[summary]", "timestamp": old}],
+                                     require_compression_lease=False)
+        # Stores written before pins followed compression hold an unpinned tip.
+        db._write_sql("UPDATE sessions SET pinned=0 WHERE id='keep-2'")
+        db.create_session("other", source="cli")
+        db._execute_write(lambda conn: conn.executemany(
+            "INSERT INTO messages(session_id, role, content, timestamp, active, compacted) "
+            "VALUES (?, 'user', ?, ?, 0, 1)",
+            [("keep-2", "pinned tail history", old), ("other", "unpinned history", old)]))
+        with caplog.at_level("INFO"):
+            retention.run_compacted_history_retention(db, receipt)
+        with db._read_ctx() as conn:
+            contents = {row[0] for row in conn.execute("SELECT content FROM messages")}
+        assert "pinned tail history" in contents and "unpinned history" not in contents
+        assert "outcome=complete rows_deleted=1" in caplog.text
+    finally:
+        release_or_close(db)
