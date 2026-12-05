@@ -20,6 +20,7 @@ import os
 import secrets
 import shlex
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -177,14 +178,28 @@ def _seen(drv, chat_id: str, needle: str) -> int:
     return sum(needle in C.norm(v.text) for v in drv.visible(chat_id))
 
 
+_BUSY_REFUSAL = "Incognito was not changed. Wait for the active turn"
+
+
 def _slash(rig, text: str, expect: str, user_id: str | None = None) -> None:
-    """Send a slash command once no turn is running and wait for a NEW reply containing ``expect``."""
+    """Send a slash command once no turn is running and wait for a NEW reply containing ``expect``.
+
+    ``active_agents`` drops before the adapter closes the turn, so a toggle sent right after a
+    visible reply can meet the gateway's busy refusal. That reply tells the user to retry, so the
+    command is re-sent on it until ``expect`` arrives within the one turn deadline."""
     chat = str(user_id or rig.drv.user_id)
-    rig.gw.wait_idle()
-    before = _seen(rig.drv, chat, expect)
-    rig.drv.dm(text, user_id=user_id)
-    wait_until(lambda: _seen(rig.drv, chat, expect) > before, f"{text!r} answered with {expect!r}",
-               timeout=C.TURN_TIMEOUT, on_timeout=rig.ctx)
+    deadline = time.monotonic() + C.TURN_TIMEOUT
+    while True:
+        rig.gw.wait_idle()
+        before, refused = _seen(rig.drv, chat, expect), _seen(rig.drv, chat, _BUSY_REFUSAL)
+        rig.drv.dm(text, user_id=user_id)
+        wait_until(lambda: _seen(rig.drv, chat, expect) > before or _seen(rig.drv, chat, _BUSY_REFUSAL) > refused,
+                   f"{text!r} answered with {expect!r}", timeout=max(0.0, deadline - time.monotonic()),
+                   on_timeout=rig.ctx)
+        if _seen(rig.drv, chat, expect) > before:
+            return
+        assert time.monotonic() < deadline, f"{text!r} still refused as busy after {C.TURN_TIMEOUT}s\n{rig.ctx()}"
+        time.sleep(0.2)
 
 
 def _ask(rig, text: str, aid: str, user_id: str | None = None) -> None:
