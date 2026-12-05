@@ -669,6 +669,96 @@ async def test_a_model_edit_applies_when_idle_and_reports_effective_route(home):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("clear_value", ["reset", "default"])
+async def test_a_model_edit_clear_resets_pick_and_held_role(home, clear_value):
+    adapter = FakeTelegram()
+    runner = _runner(home, adapter)
+    await create_topic_session(runner, _source(), TopicSpec(name="Room", icon="💡"))
+    key = runner._session_key_for_source(_source(thread_id="4242"))
+    override = {"model": "pinned-model", "provider": "openai-codex"}
+    runner.session_store.set_model_override(key, override)
+    runner._session_model_overrides[key] = dict(override)
+    runner.session_store.set_model_role(key, "fable")
+    runner._pending_model_notes[key] = "[Note: model was just switched from a to pinned-model.]"
+
+    result = await edit_topic_session(runner, _source(), "4242", TopicSpec(model=clear_value))
+
+    assert result["model_status"] == "applied"
+    assert result["effective_model"] == "gpt-test"
+    assert runner._session_model_override(key) is None
+    assert runner.session_store.get_model_override(key) is None
+    assert runner.session_store.get_model_role(key) is None
+    assert key not in runner._pending_model_notes  # the note named the pick just cleared
+
+
+@pytest.mark.asyncio
+async def test_a_role_edit_drops_a_pending_note_for_the_pick_it_replaces(home, monkeypatch):
+    import gateway.telegram_topic_sessions as topic_sessions
+
+    adapter = FakeTelegram()
+    runner = _runner(home, adapter)
+    await create_topic_session(runner, _source(), TopicSpec(name="Room", icon="💡"))
+    key = runner._session_key_for_source(_source(thread_id="4242"))
+    runner._is_session_running = lambda session_key: False
+    await edit_topic_session(runner, _source(), "4242", TopicSpec(model="gpt-test"))
+    assert "model was just switched" in runner._pending_model_notes[key]
+    monkeypatch.setattr(topic_sessions, "_resolve_topic_model_ref", lambda *_a, **_k: SimpleNamespace(
+        name="fable", model="claude-fable", provider="anthropic"))
+
+    await edit_topic_session(runner, _source(), "4242", TopicSpec(model="fable"))
+
+    assert runner.session_store.get_model_role(key) == "fable"
+    assert key not in runner._pending_model_notes
+
+
+@pytest.mark.asyncio
+async def test_a_model_edit_clear_queues_for_a_busy_session(home):
+    adapter = FakeTelegram()
+    runner = _runner(home, adapter)
+    await create_topic_session(runner, _source(), TopicSpec(name="Room", icon="💡"))
+    key = runner._session_key_for_source(_source(thread_id="4242"))
+    runner.session_store.set_model_override(key, {"model": "pinned-model", "provider": "openai-codex"})
+    runner._session_model_overrides[key] = {"model": "pinned-model", "provider": "openai-codex"}
+    runner.session_store.set_model_role(key, "fable")
+    runner._is_session_running = lambda session_key: session_key == key
+
+    result = await edit_topic_session(runner, _source(), "4242", TopicSpec(model="reset"))
+
+    assert result["model_status"] == "queued"
+    assert result["model_effective_when"] == "next_turn"
+    assert result["effective_model"] == "gpt-test"
+    assert runner.session_store.get_model_override(key) is None
+    assert runner.session_store.get_model_role(key) is None
+
+
+@pytest.mark.asyncio
+async def test_a_model_edit_rejects_an_unlisted_unaliased_model_without_mutating_state(home):
+    adapter = FakeTelegram()
+    runner = _runner(home, adapter)
+    await create_topic_session(runner, _source(), TopicSpec(name="Room", icon="💡"))
+    key = runner._session_key_for_source(_source(thread_id="4242"))
+    prior = {"model": "pinned-model", "provider": "openai-codex"}
+    runner.session_store.set_model_override(key, prior)
+    runner._session_model_overrides[key] = dict(prior)
+    runner._perform_model_switch = AsyncMock(return_value=(SimpleNamespace(
+        success=True, new_model="not-listed", target_provider="openai-codex",
+        warning_message="Note: `not-listed` was not found in this custom endpoint's model listing",
+        resolved_via_alias="", listing_miss=True,
+    ), None))
+
+    runner.session_store.set_model_role(key, "fable")
+    runner._session_db.update_session_model = AsyncMock(side_effect=AssertionError("session row rewritten"))
+
+    with pytest.raises(TopicRequestError, match="not in openai-codex's model listing"):
+        await edit_topic_session(runner, _source(), "4242", TopicSpec(model="not-listed"))
+    assert runner.session_store.get_model_override(key) == prior
+    assert runner._session_model_override(key) == prior
+    assert runner.session_store.get_model_role(key) == "fable"
+    runner._session_db.update_session_model.assert_not_called()
+    assert key not in runner._pending_model_notes
+
+
+@pytest.mark.asyncio
 async def test_a_model_edit_on_a_running_self_target_queues(home):
     adapter = FakeTelegram()
     runner = _runner(home, adapter)

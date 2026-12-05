@@ -590,6 +590,28 @@ class GatewayModelCommandsMixin:
             ctx, result, source, announce=announce, queue_if_running=True,
         )
 
+    async def reset_session_model_selection_with_status(self, source) -> str:
+        """``/model reset`` for the ``telegram_topic`` tool: clear the session's model pick and held role.
+
+        A running turn keeps its assignment snapshot, so the status is ``"queued"`` (next turn) for a
+        busy session and ``"applied"`` otherwise."""
+        session_key = self._session_key_for_source(source)
+        async with self._model_switch_lock():
+            await self._rehydrate_session_model_override_async(session_key)
+            running = self._is_session_running(session_key)
+            await self._clear_session_model_pick_and_role(session_key)
+        return "queued" if running else "applied"
+
+    async def _clear_session_model_pick_and_role(self, session_key: str) -> None:
+        """Drop the persisted and in-memory model pick and the held role; the caller holds the switch lock."""
+        async with self._session_model_override_lock(session_key):
+            await self._persist_session_model_override_locked(session_key, None)
+            await self._set_session_model_role_locked(session_key, None)
+        self._session_model_overrides.pop(session_key, None)
+        (getattr(self, "_pending_model_notes", None) or {}).pop(session_key, None)
+        self._session_state(session_key).conversation.model_override_scope = "session"
+        self._evict_cached_agent(session_key)
+
     async def _commit_session_model_selection(
         self, ctx: _ModelSwitchContext, result, source, *, announce: bool, queue_if_running: bool,
     ) -> tuple[Optional[str], str]:
@@ -823,6 +845,9 @@ class GatewayModelCommandsMixin:
     def _publish_role_edit(self, session_key: str, role: Optional[str]) -> None:
         if (state := self._peek_session_state(session_key)) is not None:
             state.conversation.one_turn_restore = None
+        # A queued "switched to <model>" note names the pick this edit replaces or clears.
+        if role:
+            (getattr(self, "_pending_model_notes", None) or {}).pop(session_key, None)
         # Running turns retain their assignment snapshot. The next turn sees this state.
         self._apply_role_memory(session_key, role)
 
@@ -1037,12 +1062,7 @@ class GatewayModelCommandsMixin:
         if request.target.strip().lower() == "reset" and not request.explicit_provider and (
             attended_enabled or role_set or pick_ttl or model_pick_deadline(conversation.model_override)
         ):
-            async with self._session_model_override_lock(session_key):
-                await self._persist_session_model_override_locked(session_key, None)
-                await self._set_session_model_role_locked(session_key, None)
-            self._session_model_overrides.pop(session_key, None)
-            conversation.model_override_scope = "session"
-            self._evict_cached_agent(session_key)
+            await self._clear_session_model_pick_and_role(session_key)
             return ContextNotice(t("gateway.model.reset_done"))
         requested_global = request.is_global
         effective_global = resolve_persist_behavior(

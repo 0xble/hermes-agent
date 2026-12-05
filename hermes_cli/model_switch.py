@@ -463,6 +463,8 @@ class ModelSwitchResult:
     request_overrides: Optional[dict] = None
     error_message: str = ""
     warning_message: str = ""
+    # The provider's listing or catalog was read and lacks ``new_model`` (soft-accepted with a warning).
+    listing_miss: bool = False
     # Window plans only: the Large-model warning (display only, never a confirm). Empty for every other
     # account and model, so their switch output is unchanged.
     usage_notice: str = ""
@@ -1723,6 +1725,9 @@ def _validate_switch(st: _Switch) -> Optional[ModelSwitchResult]:
                 validation.get("message", "Invalid model"),
                 new_model=st.new_model, target_provider=st.target_provider, provider_label=st.provider_label)
         validation = {"accepted": True, "persist": True, "recognized": False, "message": validation.get("message", "")}
+    elif validation.get("listing_miss") and _config_declares_model(
+            st.new_model, st.target_provider, st.base_url, st.user_providers, st.custom_providers):
+        validation = {**validation, "listing_miss": False}
     st.validation = validation
     return None
 
@@ -1814,6 +1819,7 @@ def _build_switch_result(st: _Switch) -> ModelSwitchResult:
         success=True, new_model=st.new_model, target_provider=st.target_provider,
         provider_changed=st.provider_changed, api_key=st.api_key, base_url=st.base_url, api_mode=st.api_mode,
         request_overrides=dict(request_overrides or {}), warning_message=" | ".join(warnings) if warnings else "",
+        listing_miss=bool(st.validation.get("listing_miss")),
         usage_notice=usage_notice, provider_label=st.provider_label, resolved_via_alias=st.resolved_alias, capabilities=capabilities,
         runtime_capabilities={
             k: v for k, v in runtime_capabilities.items() if isinstance(k, str) and isinstance(v, bool)},

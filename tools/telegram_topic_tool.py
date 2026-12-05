@@ -24,7 +24,8 @@ TELEGRAM_TOPIC_SCHEMA = {
         "and reasoning effort, and an optional opening brief that the new session receives as its "
         "first message and starts working on. It returns the topic's thread_id, session_id and relay "
         "address. action=edit changes an existing topic's name or icon and its session's model or "
-        "reasoning; it defaults to the current topic, so an agent can change its own session or another "
+        "reasoning; use model=default (or reset) to clear the session model pick and held role. It defaults "
+        "to the current topic, so an agent can change its own session or another "
         "topic's session. A busy target's model pick is queued for its next turn (the current turn is never "
         "swapped); reasoning changes apply to the next model request. Use reasoning=default (or reset) "
         "to clear a session override. Results report applied, queued or unchanged status plus effective "
@@ -61,7 +62,7 @@ TELEGRAM_TOPIC_SCHEMA = {
                          "description": "Skip the name rule only for a name the user dictated word for word."},
             "icon": {"type": "string",
                      "description": "One emoji from Telegram's topic icon set that fits the subject. On create, an unsupported or missing icon falls back to the closest fitting icon or none, with a warning. Validated on edit."},
-            "model": {"type": "string", "description": "Model for the topic's session, as accepted by /model."},
+            "model": {"type": "string", "description": "Model for the topic's session, as accepted by /model; use default or reset to clear the model pick and held role."},
             "provider": {"type": "string", "description": "Provider for that model, as accepted by /model --provider."},
             "reasoning": {"type": "string",
                           "description": "Reasoning effort for the topic's session: none, minimal, low, medium, high or xhigh; use default (or reset) to clear the session override."},
