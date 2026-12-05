@@ -105,8 +105,9 @@ def resolve_model_alias(value: Any, config: Mapping[str, Any] | None = None, *, 
         model_cfg = cfg.get("model")
         provider = str(model_cfg.get("provider") or "") if isinstance(model_cfg, Mapping) else ""
         return AliasRoute(provider=provider, model=str(value or "").strip())
-    entry = next((v for k, v in (cfg.get("model_aliases") or {}).items()
-                  if str(k).strip().lower() == key), {})
+    aliases = cfg.get("model_aliases")
+    entry = next((v for k, v in aliases.items() if str(k).strip().lower() == key
+                  and isinstance(v, Mapping)), {}) if isinstance(aliases, Mapping) else {}
     from hermes_cli.model_switch import resolve_startup_model_route
     resolved = resolve_startup_model_route(key, alias_config=cfg)
     return AliasRoute(key, resolved.provider, resolved.model,
@@ -126,19 +127,23 @@ def expand_alias_entry(entry: Mapping[str, Any], config: Mapping[str, Any] | Non
     if not model:
         return item
     try:
-        resolved = resolve_model_alias(model, config or {})
-    except Exception:
+        resolved = resolve_model_alias(model, config)
+    except ModelAliasError:
         return item
     if not (resolved.name and resolved.model):
         return item
     item["model"] = resolved.model
-    if not str(item.get("provider") or "").strip() and resolved.provider:
+    # An alias owns its destination and its credentials as a bundle. A key or transport for
+    # the old destination must never follow an alias retargeted to another host or provider.
+    for key in ("base_url", "api_key", "key_env", "api_key_env", "api_mode", "transport"):
+        item.pop(key, None)
+    if resolved.provider:
         item["provider"] = resolved.provider
-    if not str(item.get("base_url") or "").strip() and resolved.base_url:
+    if resolved.base_url:
         item["base_url"] = resolved.base_url
     if "reasoning_effort" not in item and resolved.reasoning_effort != "":
         item["reasoning_effort"] = resolved.reasoning_effort
-    if not str(item.get("api_key") or "").strip() and resolved.api_key:
+    if resolved.api_key:
         item["api_key"] = resolved.api_key
     return item
 
@@ -157,3 +162,17 @@ def resolve_default_route(config: Mapping[str, Any] | None) -> AliasRoute:
     return AliasRoute(provider=str(model.get("provider") or ""), model=route.model,
                       reasoning_effort=normalize_route_reasoning_effort(model.get("reasoning_effort")),
                       base_url=str(model.get("base_url") or ""))
+
+
+def read_default_route_field(config: Mapping[str, Any], field: str) -> str:
+    """A raw default read must not combine a resolved alias with the old route's key or endpoint."""
+    model = config.get("model")
+    raw = (model.get("default") or model.get("model")) if isinstance(model, Mapping) else model
+    route = resolve_model_alias(raw, config)
+    if route.name:
+        value = getattr(route, field)
+    elif field == "model":
+        value = raw
+    else:
+        value = model.get(field) if isinstance(model, Mapping) else None
+    return value.strip() if isinstance(value, str) else ""

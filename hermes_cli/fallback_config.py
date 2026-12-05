@@ -58,21 +58,16 @@ def _resolved_route(route: Mapping[str, Any] | None, config: Mapping[str, Any] |
     item = dict(route or {})
     model = str(item.get("model") or "").strip()
     if model:
-        from hermes_cli.model_alias_runtime import resolve_model_alias
+        from hermes_cli.model_alias_runtime import expand_alias_entry
         try:
-            resolved = resolve_model_alias(model, config or {})
+            return expand_alias_entry(item, config or {})
         except Exception:
             # Config validation runs at every startup and must never fail on one route's alias.
             # An unresolvable alias is reported by validation as the malformed route it is;
             # identity and family checks fall back to the name as written.
             logger.debug("Fallback route alias %r did not resolve", model, exc_info=True)
             return item
-        if resolved.name and resolved.model:
-            item["model"] = resolved.model
-            if not item.get("provider") and resolved.provider:
-                item["provider"] = resolved.provider
-            if not item.get("base_url") and resolved.base_url:
-                item["base_url"] = resolved.base_url
+
     return item
 
 
@@ -204,13 +199,10 @@ def _iter_fallback_entries(raw: Any, config: Mapping[str, Any] | None = None) ->
     An alias supplies its own provider, so an entry that names only the alias (no provider) survives.
     Entries that still lack a provider or model after expansion are dropped, as before.
     """
-    from hermes_cli.model_alias_runtime import expand_alias_entry
-    candidates = [raw] if isinstance(raw, dict) else raw if isinstance(raw, list) else []
     entries: list[dict[str, Any]] = []
-    for entry in candidates:
-        if not isinstance(entry, dict):
+    for expanded in expand_fallback_chain(raw, config):
+        if not isinstance(expanded, dict):
             continue
-        expanded = expand_alias_entry(entry, config)
         provider = str(expanded.get("provider") or "").strip()
         model = str(expanded.get("model") or "").strip()
         if not provider or not model:
@@ -234,6 +226,9 @@ def expand_fallback_chain(raw: Any, config: Mapping[str, Any] | None = None) -> 
         raw = [raw]
     if not isinstance(raw, list):
         return []
+    if raw and config is None:
+        from hermes_cli.config import load_config_readonly
+        config = load_config_readonly()
     return [expand_alias_entry(entry, config) if isinstance(entry, dict) else entry for entry in raw]
 
 
@@ -318,7 +313,8 @@ def scoped_fallback_chain(
         return default
     if declared == []:
         return None
-    normalized = get_fallback_chain({"fallback_providers": declared})
+    from hermes_cli.config import load_config_readonly
+    normalized = get_fallback_chain({**load_config_readonly(), "fallback_providers": declared, "fallback_model": None})
     if not normalized:
         logger.warning("%s fallback_providers has no usable routes; using the %s default",
                        owner, "pinned" if pinned else "inherited")

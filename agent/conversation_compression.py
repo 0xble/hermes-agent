@@ -918,8 +918,6 @@ def resolve_compression_fallback_route() -> Optional[dict]:
     except Exception:
         logger.debug("compression fallback_chain lookup failed", exc_info=True)
         return None
-    if not isinstance(chain, list):
-        return None
     for index, entry in enumerate(chain):
         if not isinstance(entry, dict):
             continue

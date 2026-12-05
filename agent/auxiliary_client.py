@@ -2437,39 +2437,17 @@ def _refresh_nous_recommended_model(*, vision: bool, stale_model: Optional[str])
 
 
 def _read_main_field(field: str, *, readonly: bool, lower: bool = False) -> str:
-    """Main ``model.<field>``: runtime override (``set_runtime_main``) first, then config.yaml.
-
-    The override wins so "active main model" gates see the live CLI/gateway runtime, not the persisted
-    default. ``readonly`` picks ``load_config_readonly`` (model/provider) vs ``load_config`` (api_key/base_url).
-    """
-    override = _runtime_main_value(field)
-    if isinstance(override, str) and override.strip():
-        value = override.strip()
-        return value.lower() if lower else value
+    """Prefer the active main route to the persisted default for model, endpoint and credentials."""
+    value = _runtime_main_value(field)
+    if isinstance(value, str) and value.strip():
+        return value.strip().lower() if lower else value.strip()
     with contextlib.suppress(Exception):
         from hermes_cli import config as _cfg_mod
+        from hermes_cli.model_alias_runtime import read_default_route_field
         cfg = (_cfg_mod.load_config_readonly if readonly else _cfg_mod.load_config)()
-        model_cfg = cfg.get("model", {})
-        if field == "model" and isinstance(model_cfg, str) and model_cfg.strip():
-            return _expand_main_alias(model_cfg.strip(), cfg)
-        if isinstance(model_cfg, dict):
-            if field == "model":
-                from hermes_cli.model_alias_runtime import resolve_default_route
-                route = resolve_default_route(cfg)
-                if route.name and route.model:
-                    return route.model
-            value = model_cfg.get("default" if field == "model" else field, "")
-            if isinstance(value, str) and value.strip():
-                value = value.strip()
-                return value.lower() if lower else value
+        value = read_default_route_field(cfg, field)
+        return value.lower() if lower else value
     return ""
-
-
-def _expand_main_alias(value: str, cfg: dict) -> str:
-    """A ``model: <alias>`` shorthand reads as the alias's wire model; a raw id passes through."""
-    from hermes_cli.model_alias_runtime import resolve_model_alias
-    route = resolve_model_alias(value, cfg)
-    return route.model if route.name and route.model else value
 
 
 # Module-level callables (tests patch them): model/provider (lowercased) read the readonly config;

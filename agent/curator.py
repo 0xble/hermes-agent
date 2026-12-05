@@ -1063,7 +1063,7 @@ def _resolve_review_runtime(cfg: dict[str, Any]) -> _ReviewRuntimeBinding:
     from hermes_cli.model_alias_runtime import resolve_default_route
     route = resolve_default_route(cfg)
     if route.name and route.model:
-        return _ReviewRuntimeBinding(route.provider or "auto", route.model, None, None, {})
+        return _ReviewRuntimeBinding(route.provider or "auto", route.model, route.api_key or None, route.base_url or None, {})
     main = _subdict(cfg, "model")
     return _ReviewRuntimeBinding(main.get("provider") or "auto", main.get("default") or main.get("model") or "", None, None, {})
 

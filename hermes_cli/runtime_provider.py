@@ -526,7 +526,7 @@ def _get_model_config() -> dict[str, Any]:
     config = load_config()
     model_cfg = config.get("model")
     if isinstance(model_cfg, str) and model_cfg.strip():
-        return {"default": model_cfg.strip()}
+        model_cfg = {"default": model_cfg.strip()}
     if not isinstance(model_cfg, dict):
         return {}
     cfg = dict(model_cfg)
@@ -546,17 +546,14 @@ def _get_model_config() -> dict[str, Any]:
         if detected:
             cfg["default"] = detected
             _default = detected
-    # A model.default that names an alias is the alias's wire model and provider, so every reader of
-    # this section (runtime resolution, api_mode, custom endpoints) sends the id the provider knows.
+    # Keep the default alias's model, provider and credentials bound to the same destination.
     if str(_default or "").strip():
         from hermes_cli.model_alias_runtime import resolve_default_route
         route = resolve_default_route(config)
-        if route.name and route.model:
-            cfg["default"] = route.model
-            if route.provider and not str(cfg.get("provider") or "").strip():
-                cfg["provider"] = route.provider
-            if route.base_url and not str(cfg.get("base_url") or "").strip():
-                cfg["base_url"] = route.base_url
+        if route.name:
+            cfg.update(default=route.model, provider=route.provider, base_url=route.base_url,
+                       api_key=route.api_key)
+            cfg.pop("api_mode", None)
     return cfg
 
 

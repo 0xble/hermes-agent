@@ -5,7 +5,7 @@ walks used to pass the alias name through unchanged, so a proxy answered 400
 "unknown provider for model sonnet". These cover the shared boundary every chain uses.
 """
 
-from hermes_cli.fallback_config import expand_fallback_chain, get_cron_fallback_chain, get_fallback_chain
+from hermes_cli.fallback_config import expand_fallback_chain, get_cron_fallback_chain, get_fallback_chain, scoped_fallback_chain
 
 
 def _config():
@@ -63,9 +63,53 @@ def test_raw_model_id_passes_through_unchanged():
     assert chain == [{"provider": "xai-oauth", "model": "grok-4.3", "reasoning_effort": "low"}]
 
 
-def test_unknown_alias_is_dropped_not_sent_to_the_wire():
+def test_unresolved_entry_without_a_provider_is_dropped():
     chain = get_fallback_chain({
         "model_aliases": {"sonnet": {"model": "claude-sonnet-5-5", "provider": "custom:claude-proxy"}},
         "fallback_providers": [{"model": "not-an-alias"}],
     })
     assert chain == []
+
+
+def test_delegation_alias_retargeting_reaches_the_new_wire_route(monkeypatch):
+    from agent import auxiliary_client
+    from agent.route_binding import resolve_route_entry_client
+    from hermes_cli import config
+
+    cfg = _config()
+    cfg["model_aliases"]["sonnet"]["base_url"] = "https://relay.example/v1"
+    monkeypatch.setattr(config, "load_config_readonly", lambda: cfg)
+    chain = scoped_fallback_chain(None, [{
+        "provider": "anthropic", "model": "sonnet", "reasoning_effort": False,
+        "base_url": "https://old.example/v1", "key_env": "OLD_API_KEY",
+    }], pinned=True, owner="delegation")
+    assert chain is not None
+    entry, = chain
+    seen = {}
+
+    def resolve(provider, **kwargs):
+        seen.update(provider=provider, **kwargs)
+        return object(), kwargs["model"]
+
+    monkeypatch.setattr(auxiliary_client, "resolve_provider_client", resolve)
+    bound = resolve_route_entry_client(entry, entry["provider"], entry["model"])
+    assert bound.model == "claude-sonnet-5-5"
+    assert seen["provider"] == "custom"
+    assert seen["explicit_base_url"] == "https://relay.example/v1"
+    assert seen["explicit_api_key"] is None
+    assert entry["reasoning_effort"] is False
+
+
+def test_aux_reads_default_alias_as_one_route(monkeypatch):
+    from agent import auxiliary_client as aux
+    from hermes_cli import config
+
+    cfg = _config()
+    cfg["model"]["provider"] = "old-provider"
+    cfg["model"]["base_url"] = "https://old.example/v1"
+    cfg["model_aliases"]["opus"]["base_url"] = "https://relay.example/v1"
+    monkeypatch.setattr(config, "load_config_readonly", lambda: cfg)
+    monkeypatch.setattr(config, "load_config", lambda: cfg)
+    assert aux._read_main_model() == "claude-opus-5-5"
+    assert aux._read_main_provider() == "custom"
+    assert aux._read_main_base_url() == "https://relay.example/v1"
