@@ -184,7 +184,8 @@ def test_one_blocked_session_does_not_pin_the_sweep(tmp_path, monkeypatch, caplo
         release_or_close(db)
 
 
-def test_a_pin_spares_the_unpinned_continuations_of_its_chat(tmp_path, monkeypatch, caplog):
+@pytest.mark.parametrize("pinned_segment", ["root", "tip"])
+def test_a_pin_spares_every_unpinned_segment_of_its_chat(tmp_path, monkeypatch, caplog, pinned_segment):
     import hermes_state_compacted_retention as retention
 
     receipt = tmp_path / "backup.json"
@@ -199,18 +200,43 @@ def test_a_pin_spares_the_unpinned_continuations_of_its_chat(tmp_path, monkeypat
         db.publish_compression_child(parent_session_id="keep", child_session_id="keep-2", source="cli",
                                      messages=[{"role": "user", "content": "[summary]", "timestamp": old}],
                                      require_compression_lease=False)
-        # Stores written before pins followed compression hold an unpinned tip.
-        db._write_sql("UPDATE sessions SET pinned=0 WHERE id='keep-2'")
+        # Stores written before pins followed compression, and row-by-row imports, can hold
+        # one pinned segment beside unpinned ones of the same chat.
+        unpinned = "keep-2" if pinned_segment == "root" else "keep"
+        db._write_sql(f"UPDATE sessions SET pinned=0 WHERE id='{unpinned}'")
         db.create_session("other", source="cli")
         db._execute_write(lambda conn: conn.executemany(
             "INSERT INTO messages(session_id, role, content, timestamp, active, compacted) "
             "VALUES (?, 'user', ?, ?, 0, 1)",
-            [("keep-2", "pinned tail history", old), ("other", "unpinned history", old)]))
+            [(unpinned, "pinned chat history", old), ("other", "unpinned history", old)]))
         with caplog.at_level("INFO"):
             retention.run_compacted_history_retention(db, receipt)
         with db._read_ctx() as conn:
             contents = {row[0] for row in conn.execute("SELECT content FROM messages")}
-        assert "pinned tail history" in contents and "unpinned history" not in contents
+        assert "pinned chat history" in contents and "unpinned history" not in contents
         assert "outcome=complete rows_deleted=1" in caplog.text
+    finally:
+        release_or_close(db)
+
+
+def test_write_lock_queries_stay_on_primary_keys(tmp_path):
+    import hermes_state_compacted_retention as retention
+    from tools.tool_result_storage import SPILLOVER_SQL_FILTER
+
+    db = acquire(tmp_path / "state.db")
+    try:
+        markers = ",".join("?" for _ in range(16))
+        with db._read_ctx() as conn:
+            def plan(sql, params):
+                return [row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + sql, params)]
+            pinned = plan(retention._LINEAGE_PINNED_SQL, ("s", "s"))
+            eligible = plan(retention._ELIGIBLE_SQL.format(markers=markers), (*range(16), "s", 1.0, "s", 1.0))
+            spill = plan(f"SELECT content, api_content FROM messages WHERE session_id IN (?)"
+                         f" AND {SPILLOVER_SQL_FILTER} AND id IN ({markers})", ("s", *range(16)))
+        # No full scan of sessions or messages while the writer is held, with no ANALYZE stats.
+        assert not any(step.startswith("SCAN s") or step == "SCAN sessions" for step in pinned), pinned
+        assert any("SEARCH child USING INDEX idx_sessions_parent" in step for step in pinned), pinned
+        assert eligible[0] == "SEARCH messages USING INTEGER PRIMARY KEY (rowid=?)", eligible
+        assert all("SCAN messages" not in step for step in spill), spill
     finally:
         release_or_close(db)
