@@ -146,8 +146,8 @@ That's the whole thing. No prompt, no skill, no model.
 | Exit 0, non-empty stdout | stdout is delivered verbatim |
 | Exit 0, empty stdout | Silent tick — no delivery |
 | Exit 0, stdout contains `{"wakeAgent": false}` on the last line | Silent tick (shared gate with LLM jobs) |
-| Non-zero exit code | Error alert is delivered (so a broken watchdog doesn't fail silently) |
-| Script timeout | Error alert is delivered |
+| Non-zero exit code | Failure notice goes to the failure route (`--failure-deliver`, else `--deliver`). With the `local` default it is saved and recorded as a failed run, so a broken watchdog doesn't fail silently |
+| Script timeout | Failure notice goes to the failure route, as for a non-zero exit |
 
 The "silent when empty" behavior is the key to the classic watchdog pattern: the script is free to run every minute, but the channel only sees a message when something actually needs attention.
 
@@ -192,7 +192,7 @@ Rules:
 - It must be a **Python executable** (`python`, `python3`, `python3.12`, …), including a symlink's target — `/bin/bash` or other interpreters are refused.
 - Applies **only to Python scripts**. `.sh` / `.bash` always run under bash regardless.
 - The job-level setting applies to both `script` and `monitor_script` when they are Python files.
-- It is validated **at run time**, not at creation — a cron job is long-lived, and the venv may be rebuilt or moved between when you create the job and when it fires. A missing or non-executable interpreter produces a clear script failure that is delivered like any other error.
+- It is validated **at run time**, not at creation — a cron job is long-lived, and the venv may be rebuilt or moved between when you create the job and when it fires. A missing or non-executable interpreter produces a clear script failure that follows the failure route like any other error.
 - To clear it later: `hermes cron edit <job_id> --interpreter ""`.
 
 ## Schedule Syntax
