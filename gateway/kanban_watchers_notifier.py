@@ -392,10 +392,8 @@ class _Collector:
                 logger.exception("kanban notifier: subscription for %s on board %s failed", sub.get("task_id"), slug)
 
 
-# A burst of wake notices for one topic (a lock storm crashing many cards at once) is delivered as
-# one turn: while a topic has unseen wake events from 2+ cards and the newest is under
-# ``WAKE_QUIET_SECONDS`` old, its claims wait for the burst to settle, never past
-# ``WAKE_MAX_HOLD_SECONDS`` after the oldest. A lone card still wakes on the next tick.
+# Hold fresh wakes until the topic quiets down, including the first notice: a poll can
+# land before the rest of a burst. The oldest notice caps the hold during a steady stream.
 WAKE_QUIET_SECONDS = 8
 WAKE_MAX_HOLD_SECONDS = 30
 
@@ -429,7 +427,7 @@ def _settling_topics(cards: dict[tuple, list[tuple[int, int]]]) -> set[tuple]:
     settling = set()
     for topic, found in cards.items():
         oldest, newest = min(s[0] for s in found), max(s[1] for s in found)
-        if len(found) >= 2 and now - newest < WAKE_QUIET_SECONDS and now - oldest < WAKE_MAX_HOLD_SECONDS:
+        if now - newest < WAKE_QUIET_SECONDS and now - oldest < WAKE_MAX_HOLD_SECONDS:
             settling.add(topic)
     if settling:
         logger.debug("kanban notifier: holding %d topic(s) for a settling burst", len(settling))

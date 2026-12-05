@@ -19,6 +19,9 @@ from hermes_cli import kanban_db_notify as kbn
 from tests.gateway.restart_test_helpers import make_restart_runner, make_restart_source
 
 
+pytestmark = pytest.mark.usefixtures("settled_kanban_wakes")
+
+
 async def drain(adapter):
     while adapter._background_tasks:
         await asyncio.gather(*list(adapter._background_tasks), return_exceptions=True)
