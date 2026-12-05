@@ -112,7 +112,6 @@ class GatewayTurnPersistenceMixin:
         persist_user_display_kind: Optional[str] = None,
         reply_expected: Optional[bool] = None,
         loop_identity: Optional[tuple] = None,
-        internal: bool = False,
     ):
         """Turn the raw agent result into the outbound text: sentinel/silence handling, response
         logging, resume-pending clear, empty-response normalization, and identity-guarded
@@ -128,15 +127,14 @@ class GatewayTurnPersistenceMixin:
         if _is_gateway_hidden_reasoning_incomplete_turn(agent_result):
             response = ""
         _intentional_silence = self._is_intentional_silence(agent_result, response)
-        _internal_preemption_silence = (
-            internal
-            and agent_result.get("interrupted")
+        _machine_turn_preempted = (
+            agent_result.get("interrupted")
             and agent_result.get("interrupt_source") == "gateway_user_turn_preemption"
         )
-        # A cold-path user admission stops an internal machine turn cooperatively. Its partial model
-        # output is transcript evidence, never a chat reply, and must not become the generic
-        # "send it again" response used for an unstarted human turn.
-        if _internal_preemption_silence:
+        # Only a human preempting a machine turn produces this source. Use the result's
+        # attribution: the outer event can be a human opener of an in-band machine follow-up.
+        # Partial machine output stays in the transcript and the queued human turn answers next.
+        if _machine_turn_preempted:
             response = ""
             _intentional_silence = True
         # A queued (/queue) chain's TERMINAL turn owns the silence verdict, not the event that
@@ -153,7 +151,7 @@ class GatewayTurnPersistenceMixin:
             _silence_reply_expected = False
         if (
             _intentional_silence
-            and not _internal_preemption_silence
+            and not _machine_turn_preempted
             and not self._silence_allowed_for_source(
                 _silence_source, _silence_kind, _silence_reply_expected, agent_result,
             )
