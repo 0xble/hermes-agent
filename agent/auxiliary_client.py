@@ -2354,26 +2354,16 @@ def _refresh_nous_recommended_model(*, vision: bool, stale_model: Optional[str])
 
 
 def _read_main_field(field: str, *, readonly: bool, lower: bool = False) -> str:
-    """Main ``model.<field>``: runtime override (``set_runtime_main``) first, then config.yaml.
-
-    The override wins so "active main model" gates see the live CLI/gateway runtime, not the persisted
-    default. ``readonly`` picks ``load_config_readonly`` (model/provider) vs ``load_config`` (api_key/base_url).
-    """
-    override = _runtime_main_value(field)
-    if isinstance(override, str) and override.strip():
-        value = override.strip()
-        return value.lower() if lower else value
+    """Prefer the active main route to the persisted default for model, endpoint and credentials."""
+    value = _runtime_main_value(field)
+    if isinstance(value, str) and value.strip():
+        return value.strip().lower() if lower else value.strip()
     with contextlib.suppress(Exception):
         from hermes_cli import config as _cfg_mod
+        from hermes_cli.model_alias_runtime import read_default_route_field
         cfg = (_cfg_mod.load_config_readonly if readonly else _cfg_mod.load_config)()
-        model_cfg = cfg.get("model", {})
-        if field == "model" and isinstance(model_cfg, str) and model_cfg.strip():
-            return model_cfg.strip()
-        if isinstance(model_cfg, dict):
-            value = model_cfg.get("default" if field == "model" else field, "")
-            if isinstance(value, str) and value.strip():
-                value = value.strip()
-                return value.lower() if lower else value
+        value = read_default_route_field(cfg, field)
+        return value.lower() if lower else value
     return ""
 
 
@@ -3899,8 +3889,10 @@ def _fallback_chain_entry(task: Optional[str], fb_label: str) -> Optional[dict[s
     if not m:
         return None
     try:
+        from hermes_cli.fallback_config import expand_fallback_chain
         chain = _get_auxiliary_task_config(task).get("fallback_chain")
-        entry = chain[int(m.group(1))] if isinstance(chain, list) else None
+        expanded = expand_fallback_chain(chain)
+        entry = expanded[int(m.group(1))] if isinstance(chain, list) else None
     except Exception:
         return None
     return entry if isinstance(entry, dict) else None
@@ -4400,8 +4392,9 @@ def _try_configured_fallback_chain(
     model-scoped failure); this walk's ``skip_lanes`` are passed over. Returns (client, model, label)."""
     if not task:
         return None, None, ""
-    chain = _get_auxiliary_task_config(task).get("fallback_chain")
-    if not chain or not isinstance(chain, list):
+    from hermes_cli.fallback_config import expand_fallback_chain
+    chain = expand_fallback_chain(_get_auxiliary_task_config(task).get("fallback_chain"))
+    if not chain:
         return None, None, ""
     skip = _failed_backend_skip(
         failed_provider, failed_model, failed_base_url=failed_base_url, failure_scope=failure_scope)

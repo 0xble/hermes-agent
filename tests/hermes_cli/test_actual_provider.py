@@ -26,6 +26,20 @@ from hermes_cli.providers import determine_api_mode
 from hermes_cli.providers import normalize_provider as normalize_overlay_provider
 from providers import get_provider_profile
 
+def test_model_default_alias_keeps_model_section_endpoint_and_mode(monkeypatch):
+    cfg = {
+        "model": {"default": "opus", "provider": "custom:claude-proxy",
+                  "base_url": "https://old.example/v1", "api_mode": "anthropic_messages"},
+        "model_aliases": {"opus": {"model": "claude-opus-5-5", "provider": "custom:claude-proxy"}},
+    }
+    monkeypatch.setattr(rp, "load_config", lambda: cfg)
+    resolved = rp._get_model_config()
+    assert resolved["default"] == "claude-opus-5-5"
+    assert resolved["provider"] == "custom:claude-proxy"
+    assert resolved["base_url"] == "https://old.example/v1"
+    assert resolved["api_mode"] == "anthropic_messages"
+
+
 def _clear_actual_env(monkeypatch):
     monkeypatch.delenv("ACTUAL_API_KEY", raising=False)
     monkeypatch.delenv("ACTUAL_BASE_URL", raising=False)
@@ -690,3 +704,31 @@ def test_actual_chat_completions_wire_replays_reasoning_through_tool_turn(
     assert second.content == "ACTUAL_CHAT_OK"
     assert second.reasoning == "The tool result confirms the answer."
     assert second.reasoning_content == "The tool result confirms the answer."
+
+
+def test_retargeting_model_default_alias_drops_old_destination_credentials(monkeypatch):
+    cfg = {
+        "model": {"default": "remote", "provider": "custom:claude-proxy", "base_url": "https://old.example/v1",
+                  "key_env": "OLD_KEY", "api_key_env": "OLD_KEY", "transport": "anthropic",
+                  "api_mode": "anthropic_messages"},
+        "model_aliases": {"remote": {"model": "m-1", "provider": "custom:other", "base_url": "https://new.example/v1"}},
+    }
+    monkeypatch.setattr(rp, "load_config", lambda: cfg)
+    resolved = rp._get_model_config()
+    assert resolved["default"] == "m-1"
+    assert resolved["base_url"] == "https://new.example/v1"
+    for key in ("key_env", "api_key_env", "transport", "api_mode"):
+        assert key not in resolved
+
+
+def test_keyed_same_provider_default_alias_keeps_endpoint_and_mode(monkeypatch):
+    cfg = {
+        "model": {"default": "keyed", "provider": "custom:claude-proxy", "base_url": "https://proxy.example/v1",
+                  "api_mode": "anthropic_messages", "key_env": "OLD_KEY", "api": "old-inline"},
+        "model_aliases": {"keyed": {"model": "claude-haiku-5", "provider": "custom:claude-proxy", "api_key": "alias-key"}},
+    }
+    monkeypatch.setattr(rp, "load_config", lambda: cfg)
+    resolved = rp._get_model_config()
+    assert (resolved["default"], resolved["base_url"], resolved["api_mode"], resolved["api_key"]) == (
+        "claude-haiku-5", "https://proxy.example/v1", "anthropic_messages", "alias-key")
+    assert "key_env" not in resolved and "api" not in resolved

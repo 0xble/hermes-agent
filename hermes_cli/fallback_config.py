@@ -58,21 +58,16 @@ def _resolved_route(route: Mapping[str, Any] | None, config: Mapping[str, Any] |
     item = dict(route or {})
     model = str(item.get("model") or "").strip()
     if model:
-        from hermes_cli.model_alias_runtime import resolve_model_alias
+        from hermes_cli.model_alias_runtime import expand_alias_entry
         try:
-            resolved = resolve_model_alias(model, config or {})
+            return expand_alias_entry(item, config or {})
         except Exception:
             # Config validation runs at every startup and must never fail on one route's alias.
             # An unresolvable alias is reported by validation as the malformed route it is;
             # identity and family checks fall back to the name as written.
             logger.debug("Fallback route alias %r did not resolve", model, exc_info=True)
             return item
-        if resolved.name and resolved.model:
-            item["model"] = resolved.model
-            if not item.get("provider") and resolved.provider:
-                item["provider"] = resolved.provider
-            if not item.get("base_url") and resolved.base_url:
-                item["base_url"] = resolved.base_url
+
     return item
 
 
@@ -198,22 +193,45 @@ def pre_agent_fallback_notice(
 
 
 
-def _iter_fallback_entries(raw: Any) -> list[dict[str, Any]]:
-    candidates = [raw] if isinstance(raw, dict) else raw if isinstance(raw, list) else []
-    entries: list[dict[str, Any]] = []
-    for entry in candidates:
-        if not isinstance(entry, dict):
+def _iter_fallback_entries(raw: Any, config: Mapping[str, Any] | None = None, *,
+                           expand: bool = True) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+    """``(entry, wire route)`` pairs, the entry expanded or as written, the route always expanded.
+
+    An alias supplies its own provider, so an entry that names only the alias (no provider) survives.
+    Entries that still lack a provider or model after expansion are dropped, as before.
+    """
+    written = [raw] if isinstance(raw, dict) else raw if isinstance(raw, list) else []
+    pairs: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    for original, expanded in zip(written, expand_fallback_chain(raw, config)):
+        if not isinstance(expanded, dict):
             continue
-        provider = str(entry.get("provider") or "").strip()
-        model = str(entry.get("model") or "").strip()
+        provider = str(expanded.get("provider") or "").strip()
+        model = str(expanded.get("model") or "").strip()
         if not provider or not model:
             continue
-        normalized = {**entry, "provider": provider, "model": model}
-        base_url = _normalized_base_url(entry.get("base_url"))
+        normalized = {**expanded, "provider": provider, "model": model}
+        base_url = _normalized_base_url(expanded.get("base_url"))
         if base_url:
             normalized["base_url"] = base_url
-        entries.append(normalized)
-    return entries
+        pairs.append((normalized if expand else dict(original), normalized))
+    return pairs
+
+
+def expand_fallback_chain(raw: Any, config: Mapping[str, Any] | None = None) -> list[dict[str, Any]]:
+    """Alias names in an auxiliary chain expanded to wire routes, fresh copies, order kept.
+
+    Unlike :func:`_iter_fallback_entries` this drops nothing: an entry that names only a provider
+    (model resolved later by the provider router) stays, and the walker applies its own rules.
+    """
+    from hermes_cli.model_alias_runtime import expand_alias_entry
+    if isinstance(raw, dict):
+        raw = [raw]
+    if not isinstance(raw, list):
+        return []
+    if raw and config is None:
+        from hermes_cli.config import load_config_readonly
+        config = load_config_readonly()
+    return [expand_alias_entry(entry, config) if isinstance(entry, dict) else entry for entry in raw]
 
 
 def _entry_identity(entry: dict[str, Any]) -> tuple[str, str, str]:
@@ -242,13 +260,14 @@ def same_model_fallbacks(chain: list[dict[str, Any]], model: str) -> list[dict[s
     return [entry for entry in chain if same_fallback_model(model, str(entry.get("model") or ""))]
 
 
-def get_fallback_chain(config: dict[str, Any] | None) -> list[dict[str, Any]]:
+def get_fallback_chain(config: dict[str, Any] | None, *, expand: bool = True) -> list[dict[str, Any]]:
     """Return the effective fallback chain merged across old and new config keys.
 
     ``fallback_providers`` remains the primary source of truth and keeps its order. Legacy
     ``fallback_model`` entries are appended afterwards unless they target the same
     provider/model/base_url route as an earlier entry. The returned list always contains fresh dict
-    copies.
+    copies. ``expand=False`` returns entries as written (alias names kept, no resolved key) for
+    callers that save the chain back to config.
     """
     # Raw effective config and already-expanded config share this boundary.
     # Resolve the complete route before concrete-entry parsing can discard refs.
@@ -256,8 +275,8 @@ def get_fallback_chain(config: dict[str, Any] | None) -> list[dict[str, Any]]:
     chain: list[dict[str, Any]] = []
     seen: set[tuple[str, str, str]] = set()
     for key in ("fallback_providers", "fallback_model"):
-        for entry in _iter_fallback_entries(config.get(key)):
-            identity = _entry_identity(entry)
+        for entry, route in _iter_fallback_entries(config.get(key), config, expand=expand):
+            identity = _entry_identity(route)
             if identity not in seen:
                 seen.add(identity)
                 chain.append(entry)
@@ -276,9 +295,9 @@ def get_cron_fallback_chain(config: dict[str, Any] | None) -> list[dict[str, Any
     declared = cron.get("fallback_providers") if isinstance(cron, dict) else None
     if declared is None:
         return get_fallback_chain(config)
-    return get_fallback_chain({
-        "fallback_providers": declared,
-    })
+    # The cron chain is resolved against the full config: an entry naming an alias needs the
+    # alias table, which lives outside the cron block.
+    return get_fallback_chain({**config, "fallback_providers": declared, "fallback_model": None})
 
 def scoped_fallback_chain(
     inherited: list[dict[str, Any]] | None, declared: Any, *, pinned: bool, owner: str,
@@ -297,7 +316,8 @@ def scoped_fallback_chain(
         return default
     if declared == []:
         return None
-    normalized = get_fallback_chain({"fallback_providers": declared})
+    from hermes_cli.config import load_config_readonly
+    normalized = get_fallback_chain({**load_config_readonly(), "fallback_providers": declared, "fallback_model": None})
     if not normalized:
         logger.warning("%s fallback_providers has no usable routes; using the %s default",
                        owner, "pinned" if pinned else "inherited")

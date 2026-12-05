@@ -52,10 +52,13 @@ def _resolve_session_model_settings(runner, source, cfg):
     store = getattr(runner, "session_store", None)
     override = runner._session_model_override(key) or (store and store.get_model_override(key)) or {}
     channel = runner._channel_override_for(source)
+    from hermes_cli.model_alias_runtime import default_route_or_raw
+    route = default_route_or_raw(cfg)
     defaults = {
-        "model": model_cfg.get("default") or model_cfg.get("model") or "",
-        "provider": model_cfg.get("provider") or "openrouter",
-        "base_url": model_cfg.get("base_url") or "",
+        "model": (route.model if route.name else "") or model_cfg.get("default") or model_cfg.get("model") or "",
+        "provider": (route.provider if route.name else "") or model_cfg.get("provider") or "openrouter",
+        # A named default alias owns its endpoint, even an empty one: the old URL must not follow a retarget.
+        "base_url": route.base_url if route.name else (model_cfg.get("base_url") or ""),
     }
     if channel is not None:
         defaults.update(

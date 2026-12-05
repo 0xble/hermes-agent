@@ -194,6 +194,16 @@ def discard_command_for(source) -> str:
     return '/hermes discard' if getattr(getattr(source, 'platform', None), 'value', None) == 'slack' else '/discard'
 
 
+def _branch_session_model(config):
+    """The model a branched session starts on: an alias in model.default expanded to its wire model."""
+    from hermes_cli.model_alias_runtime import default_route_or_raw
+    route = default_route_or_raw(config if isinstance(config, dict) else {})
+    if route.name and route.model:
+        return route.model
+    model = (config.get("model", {}) or {}) if isinstance(config, dict) else {}
+    return model.get("default") if isinstance(model, dict) else None
+
+
 class GatewaySessionCommandsMixin:
     """Session-transcript slash commands (/new, /resume, /sessions, /branch, /title, /save, /undo, /retry, /topic, /compress)."""
 
@@ -1517,7 +1527,7 @@ class GatewaySessionCommandsMixin:
             await self._session_db.create_session(
                 session_id=new_session_id,
                 source=source.platform.value if source.platform else "gateway",
-                model=(self.config.get("model", {}) or {}).get("default") if isinstance(self.config, dict) else None,
+                model=_branch_session_model(self.config),
                 model_config={"_branched_from": parent_session_id},
                 parent_session_id=parent_session_id, user_id=dest_source.user_id,
                 session_key=dest_key, chat_id=dest_source.chat_id, chat_type=dest_source.chat_type,

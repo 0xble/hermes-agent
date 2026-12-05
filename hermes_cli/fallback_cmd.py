@@ -11,8 +11,10 @@ from typing import Any, Dict, List, Optional
 from hermes_cli.fallback_check import cmd_fallback_check
 from hermes_cli.fallback_config import get_fallback_chain
 
-# Normalized fallback chain (merges legacy ``fallback_model``); always a fresh copy.
-_read_chain = get_fallback_chain
+def _read_chain(config: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """Normalized chain as written (merges legacy ``fallback_model``), fresh copies. Entries keep
+    their alias names and never carry an alias's resolved key, since this chain is saved back."""
+    return get_fallback_chain(config, expand=False)
 
 
 _MISSING_ACTIVE_PROVIDER = object()
@@ -185,7 +187,7 @@ def cmd_fallback_add(args) -> None:
     # Reload after primary restoration; picker-created providers/credentials remain.
     final_cfg = load_config()
     chain = _read_chain(final_cfg)
-    if any(same_deployment(_identity(existing), new_ident) for existing in chain):
+    if any(same_deployment(_identity(existing), new_ident) for existing in get_fallback_chain(final_cfg)):
         print(f"\n  {_format_entry(new_entry)} is already in the fallback chain — skipped.")
         return
     chain.append(new_entry)

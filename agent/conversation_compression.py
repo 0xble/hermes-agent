@@ -913,11 +913,10 @@ def resolve_compression_fallback_route() -> Optional[dict]:
     client's own exception path walks the rest. ``None`` when none is usable (skip compression)."""
     try:
         from agent.auxiliary_client import _fallback_entry_api_key, _get_auxiliary_task_config
-        chain = _get_auxiliary_task_config("compression").get("fallback_chain")
+        from hermes_cli.fallback_config import expand_fallback_chain
+        chain = expand_fallback_chain(_get_auxiliary_task_config("compression").get("fallback_chain"))
     except Exception:
         logger.debug("compression fallback_chain lookup failed", exc_info=True)
-        return None
-    if not isinstance(chain, list):
         return None
     for index, entry in enumerate(chain):
         if not isinstance(entry, dict):
