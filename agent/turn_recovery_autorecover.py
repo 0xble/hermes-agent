@@ -5,7 +5,7 @@ nothing left to move to (fallback stays first). While the provider is only *temp
 (5xx, overloaded/529, connect/read timeouts) and no answer text has reached the user yet, the
 turn parks with a visible countdown instead of ending in "API failed after N retries", then
 re-enters the ordinary retry loop. Cycles: ``agent.auto_recovery_cycles`` (default 5) with a
-jittered 15/30/60/60/60 s schedule; a provider ``Retry-After`` wins up to 120 s. Non-retryable
+jittered 15/30/60/60/60 s schedule; a provider ``Retry-After`` wins up to 60 s. Non-retryable
 classes (auth, format, content policy, billing, entitlement) never enter, and an interrupt
 cancels the wait cleanly. Overload-class errors use this same schedule — there is no separate
 overload backoff path.
@@ -22,8 +22,6 @@ logger = logging.getLogger("agent.conversation_loop")
 
 _LADDER_BASE_DELAY_S = 15.0
 _LADDER_CAP_S = 60.0
-# A provider that names its own cooldown knows better than the schedule, within reason.
-_RETRY_AFTER_CAP_S = 120.0
 
 # How the user stops the wait on this surface; the ladder text must say so plainly.
 _STOP_HINTS = {
@@ -43,11 +41,11 @@ def auto_recovery_cycles(agent: Any) -> int:
 
 def ladder_wait_seconds(cycle: int, api_error: Any) -> float:
     """Wait before recovery ``cycle`` (1-based): jittered 15/30/60/60/60 s, or the provider's
-    ``Retry-After`` when present (honoured past the 60 s cap, up to 120 s)."""
-    from agent.retry_utils import jittered_backoff, provider_retry_after_seconds
+    ``Retry-After`` when present, bounded by ``LIVE_RETRY_WAIT_CAP_S`` like every transient retry."""
+    from agent.retry_utils import LIVE_RETRY_WAIT_CAP_S, jittered_backoff, provider_retry_after_seconds
     retry_after = provider_retry_after_seconds(api_error)
     if retry_after is not None:
-        return min(retry_after, _RETRY_AFTER_CAP_S)
+        return min(retry_after, LIVE_RETRY_WAIT_CAP_S)
     return jittered_backoff(cycle, base_delay=_LADDER_BASE_DELAY_S, max_delay=_LADDER_CAP_S, jitter_ratio=0.2)
 
 
