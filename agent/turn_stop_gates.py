@@ -166,7 +166,8 @@ def apply_stop_gates(
             ),
         )
 
-    if reply_promises_followup(final_response) and promise_guard_applies(agent) and not turn_has_wake_handle(messages):
+    if (reply_promises_followup(final_response) and promise_guard_applies(agent)
+            and not turn_has_wake_handle(messages, getattr(agent, "_persist_user_message_idx", None))):
         if not getattr(agent, "_promise_stop_nudges", 0):
             agent._promise_stop_nudges = 1
             append_message(messages, {**final_msg, PROMISE_STOP_FLAG: True})
