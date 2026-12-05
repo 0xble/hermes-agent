@@ -59,6 +59,42 @@ class Model(BaseHTTPRequestHandler):
         self.wfile.write(payload)
 
 
+def _check_throttled(task, run, receipt, **_):
+    from hermes_cli.kanban_db import KANBAN_RATE_LIMIT_EXIT_CODE
+    assert task.status == 'ready' and task.consecutive_failures == 0 and run['outcome'] == 'rate_limited', receipt
+    assert receipt['client_exit'] == ('rate_limited', KANBAN_RATE_LIMIT_EXIT_CODE), receipt
+    assert receipt['cooldown'] == 'rate_limit_cooldown', receipt
+
+
+def _check_crash(task, run, receipt, **_):
+    # Killing the spawned worker ends the attempt: one crash, re-queued, as before the owner.
+    assert task.status == 'ready' and task.consecutive_failures == 1 and run['outcome'] == 'crashed', receipt
+
+
+def _check_timeout(task, run, receipt, **_):
+    assert task.status == 'ready' and task.consecutive_failures == 1 and run['outcome'] == 'timed_out', receipt
+
+
+def _check_review(task, run, receipt, *, home, clients):
+    # A reviewer spawn whose profile lost the lane's bundled skill restores it from the release and
+    # runs. Before the fix the managed worker aborted before its first turn, the admission settled
+    # ``unknown`` and the client exited 1.
+    receipt['lane_skill_restored'] = any((home / 'skills').rglob('sdlc-review/SKILL.md'))
+    receipt['client_returncode'] = clients[0].wait(timeout=10)
+    assert receipt['client_returncode'] == 0, receipt
+    assert task.status == 'done' and run['outcome'] == 'completed', receipt
+    assert task.consecutive_failures == 0 and receipt['lane_skill_restored'], receipt
+
+
+def _check_nothing(*_args, **_kwargs):
+    pass
+
+
+# Post-run assertions per probe mode; ``complete`` asserts after the retry round below instead.
+MODE_CHECKS = {'rate_limit': _check_throttled, 'billing': _check_throttled, 'crash': _check_crash,
+               'timeout': _check_timeout, 'review': _check_review}
+
+
 def main():
     root = Path(__file__).resolve().parents[3]
     home = Path(os.environ['HERMES_HOME'])
@@ -179,26 +215,7 @@ def main():
                     receipt.update(task_status=task.status, failures=task.consecutive_failures, run_outcome=run['outcome'],
                         run_metadata=kb._json_dict(run['metadata']), rate_limited=swept.rate_limited,
                         cooldown=dispatch.check_respawn_guard(conn, tid))
-                    if peer.mode in {'rate_limit', 'billing'}:
-                        assert task.status == 'ready' and task.consecutive_failures == 0 and run['outcome'] == 'rate_limited', receipt
-                        assert receipt['client_exit'] == ('rate_limited', kb.KANBAN_RATE_LIMIT_EXIT_CODE), receipt
-                        assert receipt['cooldown'] == 'rate_limit_cooldown', receipt
-                    elif peer.mode == 'crash':
-                        # Killing the spawned worker ends the attempt: one crash, re-queued, as before the owner.
-                        assert task.status == 'ready' and task.consecutive_failures == 1 and run['outcome'] == 'crashed', receipt
-                    elif peer.mode == 'timeout':
-                        assert task.status == 'ready' and task.consecutive_failures == 1 and run['outcome'] == 'timed_out', receipt
-                    elif peer.mode == 'review':
-                        # A reviewer spawn whose profile cannot resolve the lane's default skill is
-                        # admitted and runs. Before the fix the managed worker aborted before its
-                        # first turn, the admission settled ``unknown`` and the client exited 1.
-                        logs = list((home / 'logs').rglob('*.log'))
-                        receipt['lane_skill_warning'] = any(
-                            'proceeding without unavailable skill(s): sdlc-review' in p.read_text() for p in logs)
-                        receipt['client_returncode'] = clients[0].wait(timeout=10)
-                        assert receipt['client_returncode'] == 0, receipt
-                        assert task.status == 'done' and run['outcome'] == 'completed', receipt
-                        assert task.consecutive_failures == 0 and receipt['lane_skill_warning'], receipt
+                    MODE_CHECKS.get(peer.mode, _check_nothing)(task, run, receipt, home=home, clients=clients)
             finally:
                 subprocess.Popen = original_popen
             if peer.mode != 'complete':

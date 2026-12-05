@@ -11,6 +11,8 @@ import sqlite3
 
 from hermes_state_runtime import RuntimeStoreError
 
+logger = logging.getLogger(__name__)
+
 # The review lane's default skill (the dispatcher's counterpart is
 # ``hermes_cli.kanban_db_dispatch``). It rides the policy because the in-memory claim the
 # dispatcher annotates never reaches this owner-side rebuild.
@@ -517,6 +519,20 @@ KANBAN_TURN_AUTHOR = {'id': 'kanban:dispatcher', 'name': 'Kanban dispatcher', 'i
 def _run_task_turns(agent, frame, history, context):
     from agent.skill_commands import build_preloaded_skills_prompt
     skills, loaded, missing = build_preloaded_skills_prompt(context['skills'], task_id=agent.session_id)
+    if missing:
+        # Card- and lane-listed bundled skills (the review lane always injects sdlc-review) can be
+        # out of the profile: a home that opted out of seeding never gets them, and a manual delete
+        # or curator prune stays deleted. Restore bundled names the connector-catalog way, then
+        # re-probe once. The safe worker reports every listed skill missing and must not mutate the
+        # profile, so it skips the restore; an operator-disabled skill stays missing either way.
+        from agent.safe_worker_policy import safe_worker_enabled
+        from tools.skills_sync_bundled_ops import bundled_skill_for_install, ensure_bundled_skill
+        bundled = [] if safe_worker_enabled() else [name for name in map(bundled_skill_for_install, missing) if name]
+        ensured = [ensure_bundled_skill(name)['ok'] for name in bundled]
+        if any(ensured):
+            logger.info('Kanban attempt %s: restored bundled skill(s) %s', context.get('task_id'),
+                        [name for name, ok in zip(bundled, ensured) if ok])
+            skills, loaded, missing = build_preloaded_skills_prompt(context['skills'], task_id=agent.session_id)
     # A lane default (the reviewer's ``sdlc-review``) is a default, never the card's requirement: an
     # attempt whose profile cannot resolve it still runs, degraded, instead of dying before its first
     # turn — a managed worker that produces no result settles the attempt ``unknown``, which the
@@ -531,8 +547,8 @@ def _run_task_turns(agent, frame, history, context):
         # while the real cause was one skill absent from that seat's profile.
         raise ValueError('kanban_skills_unavailable:' + ','.join(sorted(missing)))
     if missing:
-        logging.getLogger(__name__).warning('Kanban attempt %s: proceeding without unavailable skill(s): %s',
-                                            context.get('task_id'), ', '.join(missing))
+        logger.warning('Kanban attempt %s: proceeding without unavailable skill(s): %s',
+                       context.get('task_id'), ', '.join(missing))
     prompt = '\n\n'.join(p for p in (skills, context['context'], frame['text']) if p)
     result = agent.run_conversation(prompt, conversation_history=history, turn_author=KANBAN_TURN_AUTHOR)
 

@@ -7,8 +7,10 @@ profile (its copy of the bundled skill had gone missing). No turn ran, the owner
 admission ``unknown`` — nobody can know whether a turn that started without a result had effects —
 and the dispatcher spent the card's failure budget on repeat spawns of the same abort.
 
-The lane default is a default: an attempt without it must still reach the model. A skill the CARD
-asked for that cannot load keeps aborting the attempt, which is what the original guard is for.
+A missing bundled skill is restored from the release before the first turn, including in a home
+that opted out of bundled seeding. When it still cannot load, the lane default is a default: the
+attempt reaches the model and logs the named skill. A skill the CARD asked for that cannot load keeps
+aborting the attempt, which is what the original guard is for.
 """
 import json
 import logging
@@ -73,9 +75,38 @@ def _claimed_context(tmp_path, monkeypatch, *, skills=None, review):
     return json.loads(policy.kanban_json)
 
 
-def test_review_lane_runs_when_the_lane_default_skill_is_unavailable(tmp_path, monkeypatch, caplog):
-    """The reviewer's attempt reaches the model, degraded, instead of dying before its first turn."""
+def _no_bundled_source(tmp_path, monkeypatch):
+    """A release whose bundled tree cannot supply the skill, so nothing can restore it."""
+    empty = tmp_path / 'empty-bundled'
+    empty.mkdir(exist_ok=True)
+    monkeypatch.setenv('HERMES_BUNDLED_SKILLS', str(empty))
+
+
+def test_review_lane_preload_resolves_sdlc_review_with_seeding_disabled(tmp_path, monkeypatch):
+    """A locked-down home (``.no-bundled-skills`` plus ``skills.seed_essentials: false``) seeds no
+    bundled skill, yet the review lane injects ``sdlc-review``: the worker restores it from the
+    release and the reviewer's first prompt carries the skill."""
+    from agent.skill_utils import seed_essentials_enabled
     from gateway.session_kanban import _run_task_turns
+    from tools.skills_sync import sync_skills
+    context = _claimed_context(tmp_path, monkeypatch, skills=None, review=True)
+    (tmp_path / '.no-bundled-skills').touch()
+    (tmp_path / 'config.yaml').write_text('skills:\n  seed_essentials: false\n', encoding='utf-8')
+    assert not seed_essentials_enabled()
+    assert sync_skills(quiet=True).get('skipped_opt_out') is True
+    assert not list((tmp_path / 'skills').rglob('SKILL.md'))
+    agent = RecordingAgent()
+    result = _run_task_turns(agent, {'text': 'work kanban task t_owned'}, [], context)
+    assert result['final_response'] == 'reviewed'
+    assert (tmp_path / 'skills' / 'devops' / 'sdlc-review' / 'SKILL.md').is_file()
+    assert agent.prompts and '"sdlc-review"' in agent.prompts[0], agent.prompts[:1]
+
+
+def test_review_lane_runs_when_the_lane_default_skill_is_unavailable(tmp_path, monkeypatch, caplog):
+    """With no bundled source either, the reviewer's attempt reaches the model, degraded and
+    naming the skill, instead of dying before its first turn."""
+    from gateway.session_kanban import _run_task_turns
+    _no_bundled_source(tmp_path, monkeypatch)
     context = _claimed_context(tmp_path, monkeypatch, skills=None, review=True)
     assert context['skills'] == ['sdlc-review'], context['skills']
     agent = RecordingAgent()
@@ -99,6 +130,7 @@ def test_card_skill_that_cannot_load_still_aborts_the_attempt(tmp_path, monkeypa
 def test_review_skill_the_card_asked_for_is_still_required(tmp_path, monkeypatch):
     """A card that names the review skill itself keeps the strict rule; only the lane default is optional."""
     from gateway.session_kanban import _run_task_turns
+    _no_bundled_source(tmp_path, monkeypatch)
     context = _claimed_context(tmp_path, monkeypatch, skills=['sdlc-review'], review=True)
     assert context['skills'] == ['sdlc-review']
     with pytest.raises(ValueError, match='kanban_skills_unavailable'):

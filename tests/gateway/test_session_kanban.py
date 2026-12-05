@@ -195,8 +195,8 @@ def test_review_lane_attempt_runs_when_the_lane_skill_is_missing(tmp_path):
     """Regression: a review-lane spawn must not die before its first turn.
 
     Joining a card to review gives every reviewer spawn the bundled ``sdlc-review`` skill. When the
-    reviewer's profile cannot resolve it — the live case: the profile had lost its copy — the
-    attempt must still be admitted and run. Before the fix the managed worker aborted at skill
+    reviewer's profile lost its copy (the live case), the worker restores it from the release and
+    the attempt is admitted and runs. Before the fix the managed worker aborted at skill
     preload, the owner settled the admission ``unknown`` (a started turn with no result can never be
     called complete), the submitter exited 1 and every respawn spent the card's failure budget on
     the same abort.
@@ -216,7 +216,7 @@ def test_review_lane_attempt_runs_when_the_lane_skill_is_missing(tmp_path):
     print(json.dumps(receipt))
     assert receipt['client_returncode'] == 0
     assert receipt['task_status'] == 'done' and receipt['run_outcome'] == 'completed'
-    assert receipt['failures'] == 0 and receipt['lane_skill_warning'] is True
+    assert receipt['failures'] == 0 and receipt['lane_skill_restored'] is True
 
 
 def test_late_launcher_cannot_stamp_replacement_claim(tmp_path, monkeypatch):
