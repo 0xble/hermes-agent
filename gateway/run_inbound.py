@@ -2263,17 +2263,16 @@ class GatewayInboundMixin(
         _claim_state.turn.started_ts = _claim_state.conversation.last_turn_started_at = time.time()
         from hermes_cli.observability.shared_metrics_gateway import start_reply_clock
         start_reply_clock(source, internal=is_internal)
-        from gateway.reply_latency import bind_agent_start
+        from gateway.reply_latency import bind_agent_start, current_receipt
         bind_agent_start(event)
+        _reply_receipt = current_receipt()
         self._persist_active_agents()
         # The admission context is set by the durable executor, not by direct legacy dispatch.
         from gateway.session_ingress import executing_admission
-        from gateway.early_ack import arm_early_ack
+        from gateway.early_ack import arm_early_ack, cancel_early_ack
         _preserve_lease_wait_on_shutdown = False
-        _early_ack = None
         try:
-            if not is_internal:
-                _early_ack = arm_early_ack(self, event, _quick_key, _run_generation)
+            arm_early_ack(self, event, _quick_key, _run_generation)
             # Mark genuine user activity inside the claimed turn, before resolving the model. This
             # preserves the attended route's same-turn semantics without delaying the sentinel claim.
             _attended_activity_marked = await self._mark_attended_user_activity(event, source, _quick_key)
@@ -2316,9 +2315,7 @@ class GatewayInboundMixin(
             )
             raise
         finally:
-            # Never put an optional notice on the turn's cancellation or lease-release path.
-            if _early_ack is not None:
-                _early_ack.cancel()
+            cancel_early_ack(_reply_receipt)
             with suppress(Exception):
                 self._session_state(_quick_key).conversation.attended_new_session = False
                 self._session_state(getattr(event, "_hermes_attended_session_key", _quick_key)).conversation.attended_new_session = False

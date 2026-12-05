@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -10,7 +11,7 @@ from gateway import early_ack
 from gateway import run as gateway_run
 from gateway.platforms.base import SendResult
 from gateway.platforms.event import MessageEvent
-from gateway.reply_latency import record_first_reply
+from gateway.reply_latency import current_receipt, record_first_reply, record_received
 from tests.gateway.restart_test_helpers import make_restart_runner, make_restart_source
 
 
@@ -179,6 +180,56 @@ def _synthetic_events():
                               message_id="904"),
         "loop": MessageEvent(text="[LOOP TICK] check inbox", source=source, message_id="905"),
     }
+
+
+@pytest.mark.asyncio
+async def test_confirmed_queue_notice_disarms_early_ack(monkeypatch, tmp_path):
+    runner, adapter, clock = _runner(monkeypatch, tmp_path)
+    event = MessageEvent(text="queued question", source=make_restart_source(), message_id="911")
+    receipt = record_received(event)
+    await runner._send_busy_ack_reply(event, adapter, "Queued.")
+    assert receipt.visible and not receipt.replied
+    await runner._handle_admitted_message(event)
+    assert clock.deadlines == []
+    assert adapter.sent == ["Queued."]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("internal", [False, True])
+async def test_in_band_followup_replaces_parent_ack_deadline(monkeypatch, tmp_path, internal):
+    source = make_restart_source()
+    parent = MessageEvent(text="original question", source=source, message_id="912")
+    followup = MessageEvent(text="queued work", source=source, message_id="913", internal=internal)
+
+    async def run_parent(event, clock):
+        # Drain an interrupting event in the same running slot without posting a parent answer.
+        await _settle()
+        key = runner._session_key_for_source(source)
+        ctx = SimpleNamespace(source=source, session_id="test", session_key=key,
+                              run_generation=runner._current_session_run_generation(key),
+                              _interrupt_depth=0, history=[], _status_thread_metadata=None,
+                              context_prompt="")
+
+        async def run_followup(**_kw):
+            await _settle()
+            await clock.pass_deadline()
+            receipt = current_receipt()
+            if internal:
+                assert receipt is None
+            else:
+                assert receipt is followup._reply_latency_receipt and receipt.visible
+            return {"final_response": "done", "messages": []}
+
+        monkeypatch.setattr(runner, "_run_agent", run_followup)
+        monkeypatch.setattr(runner, "_refresh_agent_cache_message_count", AsyncMock())
+        await runner._run_agent_queued_followup(ctx, adapter, followup.text, followup, "",
+                                               {"interrupted": True}, None)
+        assert not event._reply_latency_receipt.visible
+
+    runner, adapter, clock = _runner(monkeypatch, tmp_path, turn=run_parent)
+    await runner._handle_admitted_message(parent)
+    assert len(clock.deadlines) == (1 if internal else 2)
+    assert _acks(adapter) == ([] if internal else ["Looking into it."])
 
 
 @pytest.mark.asyncio

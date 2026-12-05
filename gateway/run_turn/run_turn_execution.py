@@ -966,6 +966,12 @@ class GatewayTurnExecutionMixin:
         )
         if prepared is None:
             return result
+        from gateway.early_ack import arm_early_ack, cancel_early_ack
+        from gateway.reply_latency import bind_agent_start, current_receipt, restore_receipt
+
+        # The recursive turn shares the outer generation, but not its notice deadline.
+        _head_receipt = current_receipt()
+        cancel_early_ack(_head_receipt)
         updated_history = prepared["updated_history"]
         next_source = prepared["next_source"]
         next_message = prepared["next_message"]
@@ -1041,14 +1047,14 @@ class GatewayTurnExecutionMixin:
             # result, including absorbed inputs, rather than borrowing the chain head's.
             for consumed_event in _consumed_events:
                 consumed_event._agent_turn_succeeded = False
-            from gateway.reply_latency import bind_agent_start, current_receipt, restore_receipt
-            _head_receipt = current_receipt()
+            _followup_receipt = None
             try:
                 bind_agent_start(pending_event)
                 _followup_receipt = current_receipt()
                 actor_scope = (scoped_turn_actor(pending_event, self._session_state(next_session_key).turn)
                                if pending_event is not None else nullcontext())
                 with actor_scope:
+                    arm_early_ack(self, pending_event, next_session_key, run_generation)
                     loop_completion_identity = await self._run_in_executor_with_context(
                         loop_completion.capture_loop_identity, session_id)
                     followup_result = await self._run_agent(
@@ -1069,6 +1075,7 @@ class GatewayTurnExecutionMixin:
                 for consumed_event in _consumed_events:
                     consumed_event._agent_turn_succeeded = _should_clear_resume_pending_after_turn(followup_result)
             finally:
+                cancel_early_ack(_followup_receipt)
                 restore_receipt(_head_receipt)
                 set_turn_origin(_head_origin)
         except asyncio.CancelledError:

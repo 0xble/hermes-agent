@@ -21,16 +21,26 @@ EARLY_ACK_SECONDS = 30.0
 _DELIVERY_KIND = "ack_send"
 
 
-def arm_early_ack(runner: Any, event: Any, session_key: str, run_generation: int | None) -> asyncio.Task | None:
-    """Schedule the acknowledgement for a bound human turn; the caller cancels it when the turn ends."""
-    receipt = getattr(event, "_reply_latency_receipt", None)
-    if (receipt is None or receipt.started_at is None or receipt.early_ack_sent
+def arm_early_ack(runner: Any, event: Any, session_key: str, run_generation: int | None) -> None:
+    """Schedule the acknowledgement on the turn's receipt, not the shared session slot."""
+    from gateway.reply_latency import current_receipt
+
+    receipt = current_receipt()
+    if (receipt is None or receipt.started_at is None or receipt.visible or receipt.early_ack_sent
+            or receipt.early_ack_task is not None
             or receipt.identity.get("origin") != "user"):
-        return None
+        return
     from gateway.bot_peer_notices import automatic_notices_allowed
     if not automatic_notices_allowed(getattr(event, "source", None)):
-        return None
-    return asyncio.create_task(_ack_when_quiet(runner, event, receipt, session_key, run_generation))
+        return
+    receipt.early_ack_task = asyncio.create_task(_ack_when_quiet(runner, event, receipt, session_key, run_generation))
+
+
+def cancel_early_ack(receipt: Any) -> None:
+    """End a receipt's timer without putting optional I/O on the turn's unwind path."""
+    if receipt is not None and receipt.early_ack_task is not None:
+        receipt.early_ack_task.cancel()
+        receipt.early_ack_task = None
 
 
 def _enabled(platform: Any) -> bool:

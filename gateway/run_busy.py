@@ -647,18 +647,22 @@ class GatewayBusySessionMixin(GatewayBusyRestartMixin):
             return
         reply_anchor = self._reply_anchor_for_event(event)
         from gateway.platforms.base import OUTBOUND_NOTICE, outbound_class, track_temporary_notice
+        from gateway.reply_latency import delivery_scope, record_first_reply
         from agent.notice_style import notice_metadata
 
         async def labelled_send():
             # A busy reply is a non-final notice: the first shed after cosmetics when the chat's
             # daily volume runs low. The label is set where the send runs, including a spawned task.
-            with outbound_class(OUTBOUND_NOTICE):
+            receipt = getattr(event, "_reply_latency_receipt", None)
+            with outbound_class(OUTBOUND_NOTICE), delivery_scope(receipt, "busy_send"):
                 result = await adapter._send_with_retry(
                     chat_id=event.source.chat_id, content=content,
                     reply_to=reply_anchor if plain_anchor else self._busy_reply_to(event, reply_anchor),
                     metadata=notice_metadata(self._thread_metadata_for_source(event.source, reply_anchor),
                                              platform=event.source.platform, style=getattr(content, "notice_style", None)),
                 )
+            if result is not None:
+                record_first_reply(receipt, content, result, kind="busy_send")
             if temporary:
                 track_temporary_notice(event, adapter, result)
             return result

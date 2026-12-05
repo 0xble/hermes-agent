@@ -14,7 +14,7 @@ import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from agent import turn_timing
 from agent.turn_timing import TurnTiming
@@ -22,6 +22,9 @@ from gateway.attended_model import is_genuine_user_message
 from gateway.platforms.event import turn_origin_for_event
 
 logger = logging.getLogger(__name__)
+
+if TYPE_CHECKING:
+    from asyncio import Task
 
 
 @dataclass
@@ -34,6 +37,7 @@ class ReplyReceipt:
     admitted_at: float | None = None
     started_at: float | None = None
     early_ack_sent: bool = False
+    early_ack_task: Task[None] | None = None
     last_delivery_at: float | None = None
     last_delivery_kind: str | None = None
     last_delivery_text: str = ""
