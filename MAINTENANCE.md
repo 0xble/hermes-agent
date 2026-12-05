@@ -831,4 +831,4 @@ Fork patch identity: `tool-completion-log-args`. Tool completion lines in agent.
 
 ## Tool search hosted deadline
 
-Fork patch identity: `tool-search-hosted-deadline`. `tool_search` caps its wait on the hosted connector search at 2.5 s and returns local hits with the unavailable hint past that. See [the maintenance unit](maintenance/tool-search-hosted-deadline.md).
+Fork patch identity: `tool-search-hosted-deadline`. `tool_search` runs the hosted connector search alongside local ranking, caps the wait at 1.5 s, and skips it when no hosted app is connected or the gateway just failed. See [the maintenance unit](maintenance/tool-search-hosted-deadline.md).

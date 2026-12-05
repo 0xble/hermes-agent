@@ -82,8 +82,10 @@ def _note_connected(operation: ConnectionOperation, noted: set[str]) -> None:
     fresh = {t.name for t in operation.targets if t.state == TargetState.connected} - noted
     if fresh:
         from hermes_cli.free_tier_offer import note_app_connected
+        from tools.connectors.search_gate import forget_connected_count
 
         noted.update(fresh)
+        forget_connected_count()
         note_app_connected()
 
 
@@ -357,8 +359,10 @@ def _no_card_result(client: Any, action: str, targets: list[HostedTarget], force
 def _status_result(client: Any, connectors: list[str]) -> str:
     items = client.list_connectors()
     from hermes_cli.free_tier_offer import note_connected_apps_seen
+    from tools.connectors.search_gate import note_connector_rows
 
     note_connected_apps_seen(items)
+    note_connector_rows(items)
     known = {str(i.get("connector", "")).lower() for i in items}
     unknown = {name: _unknown_slug(name, known) for name in connectors if name not in known}
     if connectors:
@@ -446,6 +450,10 @@ def run_managed_action(
 
     if connectors_available is not None and not connectors_available():
         return tool_error("Connectors are not available in this session.")
+    from tools.connectors.search_gate import forget_connected_count
+
+    # Any hosted action may change which apps are connected; tool_search reads the count again.
+    forget_connected_count()
     try:
         if action == "rename":
             return _rename_result(targets[0])
