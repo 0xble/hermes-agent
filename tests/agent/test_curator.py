@@ -798,6 +798,19 @@ def test_review_runtime_legacy_auxiliary_carry_credentials(curator_env):
     assert binding.explicit_base_url == "http://legacy/v1"
 
 
+def test_review_runtime_expands_main_model_alias(curator_env):
+    """model.default naming an alias reaches the curator as the alias's wire model and provider."""
+    curator = curator_env["curator"]
+    cfg = {
+        "model": {"default": "opus", "provider": "custom:claude-proxy"},
+        "model_aliases": {
+            "opus": {"model": "claude-opus-5-5", "provider": "custom:claude-proxy"},
+        },
+    }
+    binding = curator._resolve_review_runtime(cfg)
+    assert (binding.provider, binding.model) == ("custom:claude-proxy", "claude-opus-5-5")
+
+
 def test_review_model_auxiliary_curator_partial_override_falls_back(curator_env):
     """Only one of slot provider/model set → fall back to the main pair.
 

@@ -459,14 +459,27 @@ async def test_notifier_wake_only_skips_send_and_advances_cursor(kanban_home):
         if tick_count >= 3:
             runner._running = False
 
+    import gateway.kanban_watchers as kw
+
+    collect_calls = 0
+    _orig_collect = kw._notifier_collect
+
+    def _counting_collect(*args, **kwargs):
+        nonlocal collect_calls
+        collect_calls += 1
+        return _orig_collect(*args, **kwargs)
+
     wake_mock = AsyncMock()
     with patch("gateway.run.asyncio.sleep", side_effect=_fast_sleep), \
-         patch("gateway.wake.deliver_wake", new=wake_mock):
+         patch("gateway.wake.deliver_wake", new=wake_mock), \
+         patch.object(kw, "_notifier_collect", new=_counting_collect):
         await asyncio.wait_for(
             runner._kanban_notifier_watcher(interval=1),
             timeout=10.0,
         )
 
+    # The dedup claim below only means something if the watcher polled twice.
+    assert collect_calls >= 2
     # wake-only never uses the passive transport...
     fake_adapter.send.assert_not_awaited()
     # ...and wakes the agent exactly once across several ticks (proves the
