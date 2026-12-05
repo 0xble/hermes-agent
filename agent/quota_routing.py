@@ -6,7 +6,7 @@ a Kanban claim, a cron fire, or a delegated child. Grok is admitted only through
 non-Grok default as the automatic pin, so no fallback can reach Grok afterwards.
 
 The admission is durable: one ``quota_admissions`` row per logical execution in the profile's
-``state.db``. A restart or a compressed continuation of the same owner reuses it; a different owner
+``state.db``, written through the store handle's ``state_meta`` transaction cursor. A restart or a compressed continuation of the same owner reuses it; a different owner
 presenting the same session id is refused. When the store cannot be read or written, Grok is
 refused (fail closed).
 
@@ -266,7 +266,7 @@ def _row_route(row: Mapping[str, Any]) -> Route:
 def _lineage_ids(db: Any, session_id: str) -> list[str]:
     ids = [session_id]
     try:
-        ids.extend(db.get_compression_lineage(session_id) or [])
+        ids.extend(db.lineage.lineage(session_id) or ())
     except Exception as exc:
         raise StoreDown(f"compression lineage unreadable: {exc}") from exc
     return list(dict.fromkeys(ids))
@@ -288,14 +288,15 @@ def lookup(db: Any, key: str, session_id: Optional[str], *, now: Optional[float]
         return dict(row) if row is not None else None
 
     try:
-        row = db._execute_write(_read)
+        row = db.state_meta.transaction(_read)
     except Exception as exc:
         raise StoreDown(str(exc)) from exc
     if session_id:
         for sid in _lineage_ids(db, session_id):
             try:
-                other = db._read_one("SELECT admission_key FROM quota_admissions WHERE session_id=? "
-                                     "AND outcome='active' AND admission_key<>?", (sid, key))
+                other = db.state_meta.read(lambda cur, sid=sid: cur.execute(
+                    "SELECT admission_key FROM quota_admissions WHERE session_id=? "
+                    "AND outcome='active' AND admission_key<>?", (sid, key)).fetchone())
             except Exception as exc:
                 raise StoreDown(str(exc)) from exc
             if other is not None:
@@ -335,7 +336,7 @@ def record(db: Any, key: str, surface: Surface, session_id: str, route: Route, r
         return execution_id
 
     try:
-        return db._execute_write(_write)
+        return db.state_meta.transaction(_write)
     except Exception as exc:
         raise StoreDown(str(exc)) from exc
 
@@ -344,7 +345,7 @@ def end(db: Any, key: str, outcome: str = "ended") -> None:
     if db is None:
         return
     try:
-        db._execute_write(lambda conn: conn.execute(
+        db.state_meta.transaction(lambda conn: conn.execute(
             "UPDATE quota_admissions SET outcome=? WHERE admission_key=? AND outcome='active'", (outcome, key)))
     except Exception:
         logger.warning("quota admission %s could not be marked %s", key, outcome, exc_info=True)

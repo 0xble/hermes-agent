@@ -649,16 +649,20 @@ async def test_recovered_marker_never_reaches_the_fallback_transcript(tmp_path):
     from gateway.config import GatewayConfig
     from gateway.run_turn import GatewayTurnMixin
     from gateway.session import AsyncSessionStore, SessionStore
-    from hermes_state import SessionDB
+    from persistence.conversation.messages import NewMessage, ReplaceMode
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_seed import seed_session
     from unittest.mock import AsyncMock
 
     store = SessionStore(sessions_dir=tmp_path, config=GatewayConfig())
-    store._db = SessionDB(db_path=tmp_path / "state.db")
+    store._db = open_persistence(profile_scope(home=tmp_path))
     source = SessionSource(platform=Platform.TELEGRAM, chat_id="123", user_id="u1")
     entry = store.get_or_create_session(source)
-    store._db.create_session(session_id=entry.session_id, source="telegram", user_id="u1")
+    if store._db.sessions.get(entry.session_id) is None:
+        seed_session(store._db, entry.session_id, "telegram", user_id="u1")
     history = [{"role": "user", "content": "q"}, {"role": "assistant", "content": "a"}]
-    store._db.replace_messages(entry.session_id, history)
+    store._db.messages.replace_transcript(entry.session_id, [NewMessage.from_live(m) for m in history],
+                                          ReplaceMode.DESTRUCTIVE)
     try:
         runner = object.__new__(GatewayTurnMixin)
         runner.async_session_store = AsyncSessionStore(store)

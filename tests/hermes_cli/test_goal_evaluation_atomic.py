@@ -3,16 +3,17 @@
 import pytest
 
 from hermes_cli import goals
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_holder import raw_holder
 
 
 @pytest.mark.parametrize("timing", ["before", "gate", "judge", "shared_judge", "commit"])
 @pytest.mark.parametrize("mutation", ["pause", "clear", "replace", "pause_resume"])
 @pytest.mark.parametrize("verdict", ["continue", "done", "blocked", "wait"])
 def test_command_mutation_wins_over_stale_evaluation(tmp_path, monkeypatch, timing, mutation, verdict):
-    from hermes_state import SessionDB
-
-    db = SessionDB(tmp_path / "state.db")
-    monkeypatch.setattr(goals, "_get_session_db", lambda: db)
+    handle = open_persistence(profile_scope(home=tmp_path))
+    monkeypatch.setattr(goals, "_get_session_db", lambda: handle)
+    db = raw_holder(handle)
     manager = goals.GoalManager("session")
     manager.set("original")
     manager.add_gate("true")
@@ -63,15 +64,14 @@ def test_command_mutation_wins_over_stale_evaluation(tmp_path, monkeypatch, timi
         assert db.get_meta("goal:session") == expected[-1]
         assert manager.state.to_json() == goals.load_goal("session").to_json()
     finally:
-        db.close()
+        handle.close()
 
 
 @pytest.mark.parametrize("failure", ["db_unavailable", "read", "write", "gate", "judge"])
 def test_evaluation_failures_preserve_goal_state(tmp_path, monkeypatch, failure):
-    from hermes_state import SessionDB
-
-    db = SessionDB(tmp_path / "state.db")
-    monkeypatch.setattr(goals, "_get_session_db", lambda: db)
+    handle = open_persistence(profile_scope(home=tmp_path))
+    monkeypatch.setattr(goals, "_get_session_db", lambda: handle)
+    db = raw_holder(handle)
     manager = goals.GoalManager("session")
     manager.set("original")
     if failure == "gate":
@@ -103,16 +103,15 @@ def test_evaluation_failures_preserve_goal_state(tmp_path, monkeypatch, failure)
         assert manager.state.to_json() == before
         assert read_meta("goal:session") == before
     finally:
-        db.close()
+        handle.close()
 
 
 def test_superseded_snapshot_adopts_durable_winner(tmp_path, monkeypatch):
     from copy import deepcopy
     from hermes_cli.lifecycle_snapshot import commit_and_publish_snapshot
-    from hermes_state import SessionDB
-
-    db = SessionDB(tmp_path / "state.db")
-    monkeypatch.setattr(goals, "_get_session_db", lambda: db)
+    handle = open_persistence(profile_scope(home=tmp_path))
+    monkeypatch.setattr(goals, "_get_session_db", lambda: handle)
+    raw_holder(handle)
     try:
         manager = goals.GoalManager("snapshot-winner")
         staged = deepcopy(manager.set("original task"))
@@ -128,16 +127,16 @@ def test_superseded_snapshot_adopts_durable_winner(tmp_path, monkeypatch):
         assert manager.state is not None
         assert manager.state.to_json() == winner.to_json()
     finally:
-        db.close()
+        handle.close()
 
 
 def test_superseded_goal_evaluation_suppresses_stale_preserved_notice(tmp_path, monkeypatch):
-    from hermes_state import SessionDB
     from hermes_cli import goals
     from hermes_cli import goals_evaluation
 
-    db = SessionDB(tmp_path / "state.db")
-    monkeypatch.setattr(goals, "_get_session_db", lambda: db)
+    handle = open_persistence(profile_scope(home=tmp_path))
+    monkeypatch.setattr(goals, "_get_session_db", lambda: handle)
+    raw_holder(handle)
     manager = goals.GoalManager("superseded-notice")
     manager.set("finish the task")
     monkeypatch.setattr(goals, "judge_goal", lambda *args, **kwargs: ("done", "finished", False, None, False))
@@ -146,4 +145,4 @@ def test_superseded_goal_evaluation_suppresses_stale_preserved_notice(tmp_path, 
         decision = goals_evaluation.evaluate_goal_snapshot(manager, "answer")
         assert decision["message"] == ""
     finally:
-        db.close()
+        handle.close()

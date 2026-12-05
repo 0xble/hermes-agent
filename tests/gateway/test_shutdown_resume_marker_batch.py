@@ -90,8 +90,8 @@ async def test_pre_drain_marks_six_sessions_with_one_save_and_is_durable(tmp_pat
 
     runner._drain_active_agents = drain
     with patch.object(store, "_save", side_effect=gated_save) as save, patch.object(
-        store._routing_db, "replace_gateway_routing_entries",
-        wraps=store._routing_db.replace_gateway_routing_entries,
+        store._routing_persistence.routing, "replace_routing_entries",
+        wraps=store._routing_persistence.routing.replace_routing_entries,
     ) as db_save, patch.object(store, "_save_sessions_json", wraps=store._save_sessions_json) as mirror_save:
         task = asyncio.create_task(runner._stop_drain_active_work(2.0, ctx))
         try:
@@ -172,7 +172,7 @@ def test_same_turn_changed_metadata_is_persisted_without_rotating_marker(tmp_pat
         assert store.mark_resume_pending_many([(entry.session_key, turn_id, human)], reason) == [entry.session_key]
     assert save.call_count == 1
     assert store.get_resume_pending_marker(entry.session_key) == marker
-    durable = json.loads(store._routing_db.load_gateway_routing_entries(scope=store._routing_scope())[entry.session_key])
+    durable = json.loads(store._routing_persistence.routing.load_routing_entries(routing_scope=store._routing_scope())[entry.session_key])
     assert durable["resume_reason"] == reason
     assert durable["resume_human"] is human
     store.close_all_db_handles()

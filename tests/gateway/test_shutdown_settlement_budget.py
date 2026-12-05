@@ -16,8 +16,8 @@ class _ClosedWorker:
         self.stop = threading.Event()
 
     def control(self, frame):
-        from hermes_state_runtime import RuntimeStoreError
-        raise RuntimeStoreError('managed_worker_lost')
+        from persistence.core.errors import AuthorityRefusal
+        raise AuthorityRefusal('managed_worker_lost')
 
     def interrupt(self):
         self.control({'type': 'stop'})

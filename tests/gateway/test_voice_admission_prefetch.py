@@ -97,7 +97,6 @@ def voice_event(tmp_path, lane, index):
 async def test_audio_starts_at_admission_and_preparation_adopts_each_clip(
         voice_lane, tmp_path, monkeypatch, admission):
     from gateway.platforms.event import MessageEvent
-    from hermes_state_runtime import list_session_admissions
 
     lane = voice_lane
     runner, adapter, authority = (lane[name] for name in ('runner', 'adapter', 'authority'))
@@ -115,8 +114,8 @@ async def test_audio_starts_at_admission_and_preparation_adopts_each_clip(
 
         async def already_started(event):
             receipt = await original(event)
-            await async_wait_until(lambda: any(row['status'] == 'started'
-                for row in list_session_admissions(authority.db, session_id=receipt.ref.session_id)), timeout=10)
+            await async_wait_until(lambda: any(row.status == 'started'
+                for row in authority.persistence.admissions.list(session_id=receipt.ref.session_id)), timeout=10)
             return receipt
 
         monkeypatch.setattr(authority, 'admit_native', already_started)
@@ -180,7 +179,7 @@ async def test_recovered_durable_voice_prefetches_before_replayed_turn_prepares(
         receipt = await authority.admit_native(voice_event(tmp_path, lane, 1))
     assert not lane['calls']
     recovered = await initialize_session_authority(
-        runner, profile_id='default', instance_id='restarted', db=authority.db)
+        runner, profile_id='default', instance_id='restarted', persistence=authority.persistence)
     result = await recovered.recover_native_sessions(
         [(receipt.ref.session_id, lane['source'], lane['adapter'])])
     assert result == {receipt.ref.session_id: 'ready'}

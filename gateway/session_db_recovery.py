@@ -53,6 +53,14 @@ def _registry_owned(handle: Any) -> bool:
     return getattr(inner, "_shared_registry_owned", None) is True
 
 
+def _closed_handle(handle: Any) -> bool:
+    """True for a storage interface handle already closed: a cache holding one BORROWED from another cache
+    (the runner's, from the session store's) keeps it after the owner closed it, and serving it raises on
+    first use. The entry is dropped and the slot opened again through its owner."""
+    from persistence_assembly import Persistence
+    return isinstance(handle, Persistence) and handle._release is None
+
+
 class RecoverableHandleCache:
     """Cache handles by path while allowing failed opens to heal in-process.
 
@@ -97,9 +105,9 @@ class RecoverableHandleCache:
         with self.lock:
             if path in self.handles:
                 handle = self.handles[path]
-                if path not in self._registry_backed or _registry_owned(handle):
+                if not _closed_handle(handle) and (path not in self._registry_backed or _registry_owned(handle)):
                     return handle
-                # The registry force-closed this generation. Serving it would let its self-heal reopen
+                # Closed by the cache that lent it, or the registry force-closed this generation. Serving it would let its self-heal reopen
                 # a writer the registry cannot see (a second writer beside the next ``acquire``), or keep
                 # raising StateDbReplacedError after a delete + recreate: reopen through the registry.
                 del self.handles[path]

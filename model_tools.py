@@ -410,6 +410,17 @@ def _rewrite_browser_exec(td: dict[str, Any], available: set) -> Optional[dict[s
     return td
 
 
+def _rewrite_terminal(td: dict[str, Any], available: set) -> Optional[dict[str, Any]]:
+    """Steer file work to the file tools only when the session has all of them, and name
+    execute_code only when it is present (a terminal-only session keeps the shell as its file route)."""
+    from tools.terminal_tool import TERMINAL_EXECUTE_CODE_HINT, TERMINAL_FILE_TOOL_NAMES, TERMINAL_FILE_TOOLS_HINT
+    if not TERMINAL_FILE_TOOL_NAMES <= available:
+        return td
+    hint = TERMINAL_FILE_TOOLS_HINT + (TERMINAL_EXECUTE_CODE_HINT if "execute_code" in available else "") + "."
+    fn = td["function"]
+    return _fn_def({**fn, "description": fn.get("description", "") + hint})
+
+
 def _rewrite_delegate_task(td: dict[str, Any], available: set) -> Optional[dict[str, Any]]:
     """Trim the child-restrictions line to sibling tools actually present, or drop
     the line when none apply, so the model never learns ghost vocabulary. Two
@@ -510,6 +521,7 @@ _DYNAMIC_SCHEMA_REWRITERS = {
     "browser_vault": _rewrite_browser_vault,
     "drive_preview": _rewrite_input_tool_for_vault,
     "delegate_task": _rewrite_delegate_task,
+    "terminal": _rewrite_terminal,
 }
 
 
@@ -1121,13 +1133,14 @@ def handle_function_call(
 
     except Exception as e:
         from agent.browser_output_egress import scrub_browser_result
+        from storage_user_copy import error_type_name
         # Browser exceptions can quote page values: scrub before the model, hooks or logs see them.
         detail = scrub_browser_result(function_name, str(e), ids.task_id)
         error_msg = f"Error executing {function_name}: {detail}"
         # A traceback repeats the raw message: omit it whenever scrubbing changed the text.
         logger.error(error_msg, exc_info=detail == str(e))
         return _emit(tool_error(_sanitize_tool_error(error_msg)), duration_ms=_elapsed_ms(start),
-                     status="error", error_type=type(e).__name__, error_message=detail)
+                     status="error", error_type=error_type_name(e), error_message=detail)
 
 
 # =============================================================================

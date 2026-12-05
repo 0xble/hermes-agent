@@ -140,33 +140,36 @@ def closing_note(state: dict) -> str:
 async def redirect_owner(runner, source, state: dict) -> None:
     """Preserve existing automation owner keys as aliases of the merge destination."""
     profile = source.profile or "default"
-    db = runner._session_db
+    from gateway.telegram_retire import topic_store
+    routing = topic_store(runner).aio.routing
     kwargs = {"chat_id": str(source.chat_id), "profile_name": profile}
     if state.get("routing_owner"):
-        owner = await db.get_telegram_topic_owner(owner_key=state["routing_owner"], **kwargs)
+        owner = await routing.get_topic_owner(owner_key=state["routing_owner"], **kwargs)
     else:
-        owner = await db.get_telegram_topic_owner_for_thread(thread_id=str(source.thread_id), **kwargs)
+        owner = await routing.get_topic_owner_for_thread(thread_id=str(source.thread_id), **kwargs)
     if not owner:
         return
     if not state.get("routing_owner"):
         from gateway.telegram_retire import save
-        state["routing_owner"] = owner["owner_key"]
+        state["routing_owner"] = owner.owner_key
         await save(runner, source, state)
     dest = state.get("merge_destination")
     if dest:
-        canonical = await db.get_telegram_topic_owner_for_thread(thread_id=dest["thread_id"], **kwargs)
+        canonical = await routing.get_topic_owner_for_thread(thread_id=dest["thread_id"], **kwargs)
         if not canonical:
             key = f"topic:{dest['thread_id']}"
-            canonical = await db.reserve_telegram_topic_owner(owner_key=key, topic_name=dest["title"], **kwargs)
-            if canonical["status"] != "creating":
+            canonical = await routing.reserve_topic_owner(owner_key=key, topic_name=dest["title"], **kwargs)
+            if canonical.status != "creating":
                 raise RuntimeError("Merge destination owner reservation is unresolved")
-            canonical = await db.set_telegram_topic_owner_active(
+            canonical = await routing.activate_topic_owner(
                 owner_key=key, thread_id=dest["thread_id"], topic_name=dest["title"], **kwargs)
-        await db.set_telegram_topic_owner_state(owner_key=owner["owner_key"], status="retired", **kwargs)
-        alias = await db.set_telegram_topic_owner_shared(
-            owner_key=owner["owner_key"], canonical_owner_key=canonical["owner_key"],
-            topic_name=owner["topic_name"], **kwargs)
-        if alias.get("canonical_owner_key") != canonical["owner_key"] or alias.get("status") != "active":
+            if canonical is None:
+                raise RuntimeError("Merge destination owner reservation disappeared")
+        await routing.set_topic_owner_state(owner_key=owner.owner_key, status="retired", **kwargs)
+        alias = await routing.share_topic_owner(
+            owner_key=owner.owner_key, canonical_owner_key=canonical.owner_key,
+            topic_name=owner.topic_name, **kwargs)
+        if alias is None or alias.canonical_owner_key != canonical.owner_key or alias.status != "active":
             raise RuntimeError("Merged topic owner redirect was not preserved")
     else:
-        await db.set_telegram_topic_owner_state(owner_key=owner["owner_key"], status="retired", **kwargs)
+        await routing.set_topic_owner_state(owner_key=owner.owner_key, status="retired", **kwargs)

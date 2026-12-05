@@ -137,11 +137,17 @@ class _ExecApprovalDeclined(RuntimeError):
     """
 
 
+
+
 from gateway.run_turn_runner_approval import TurnRunner as TurnRunnerApprovalMixin
 
 
 def _observed_turn_persist_message(run_message, override, live_text):
-    """Retain the clean native-image input when an observed group wraps its live view."""
+    """Retain the clean native-image input when an observed group wraps its live view.
+
+    The durable user row for an observed-group turn: the clean text, or for a native image turn the
+    pre-wrap content-part list (a str override cannot replace list content, so the wrapped list would be
+    persisted and re-wrapped every turn). A clean override still swaps the live text's leading copy."""
     if not isinstance(run_message, list):
         return override if override is not None else live_text
     first = run_message[0] if run_message else None
@@ -176,8 +182,16 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
             owner_id = (source.chat_id if getattr(source, "platform", None) == Platform.LOCAL
                         else authority.logical_owner(getattr(ctx, "session_id", None)))
             if owner_id in authority.sessions:
-                generation = authority.db.get_session(owner_id)["runtime_generation"]
+                from gateway.session_persistence import authority_persistence
+                from persistence.core.errors import StoreUnavailable
+                if (store := authority_persistence(authority)) is None:
+                    raise StoreUnavailable(f"no storage handle for {authority.profile_id}")
+                # A live session without its row fails the turn with the error reading the absent row raises.
+                if (row := store.sessions.get(owner_id)) is None:
+                    raise TypeError("'NoneType' object is not subscriptable")
+                generation = row.runtime_generation
                 self._approval_owner = (authority, owner_id, generation)
+
 
     def _publish_execution(self, event_type, payload):
         if self._approval_owner is not None:
@@ -484,7 +498,7 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
         stream_delta_cb = None
         local_viewer_route = getattr(ctx.source, "platform", None) == Platform.LOCAL
         if delta_sinks or self._approval_owner is not None:
-            def stream_delta_cb(text: Optional[str]) -> None:
+            def _stream_delta_cb(text: Optional[str]) -> None:
                 if not ctx._run_still_current():
                     return
                 delivered = bool(delta_sinks)
@@ -497,6 +511,8 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
                     sink.on_delta(text)
                 if text is not None and (not delivered or _finite_viewer_turn()):
                     raise _NoStreamConsumer()
+
+            stream_delta_cb = _stream_delta_cb
 
         def interim_assistant_cb(text: str, *, already_streamed: bool = False) -> None:
             if not ctx._run_still_current():
@@ -561,14 +577,15 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
     def _current_message_count(self):
         """Cross-process write guard input: the session's current DB message_count (or None)."""
         ctx = self._ctx
-        if self._runner._session_db is None or not ctx.session_id:
+        store = getattr(self._runner, "persistence", None)
+        if store is None or not ctx.session_id:
             return None
         count = None
         with suppress(Exception):
-            # run_sync is off-loop (executor); sync DB is fine.
-            row = self._runner._session_db._db.get_session(ctx.session_id)
-            if row:
-                count = row.get("message_count", 0)
+            # run_sync is off-loop (executor); a blocking read is fine.
+            row = store.sessions.get(ctx.session_id)
+            if row is not None:
+                count = row.message_count or 0
         return count
 
     def _lookup_cached_agent(self, sig, cache_lock, cache, max_iterations, peek_sid, dead, msg_count):
@@ -1259,7 +1276,6 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
         from gateway.session_api_turn import api_execution
         api = api_execution.get()
         if api is not None and api['history'] is not None:
-            from gateway.run import _collect_history_media_paths
             history = api['history']
             tail = history[-1] if history else None
             if api.get('resume_unanswered') and isinstance(tail, dict) and tail.get('role') == 'user':
@@ -1542,9 +1558,9 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
         ctx = self._ctx
         try:
             # run_sync is off-loop (executor); sync DB is fine.
-            binding = self._runner._session_db._db.get_telegram_topic_binding_by_session(session_id=agent_session_id)
-            if binding and binding.get("thread_id"):
-                ctx.source.thread_id = str(binding["thread_id"])
+            binding = self._runner.persistence.routing.get_topic_binding_for_session(session_id=agent_session_id)
+            if binding and binding.thread_id:
+                ctx.source.thread_id = str(binding.thread_id)
                 logger.debug(
                     "Restored source.thread_id=%s from binding after session split %s → %s",
                     ctx.source.thread_id, ctx.session_id, agent_session_id,
@@ -1602,7 +1618,7 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
                 src = ctx.source
                 if (
                     getattr(src, "platform", None) == Platform.TELEGRAM and getattr(src, "chat_type", None) == "dm"
-                    and getattr(src, "thread_id", None) is None and runner._session_db is not None
+                    and getattr(src, "thread_id", None) is None and runner.persistence is not None
                 ):
                     self._restore_telegram_thread_id_after_split(agent_session_id)
                 runner._sync_telegram_topic_binding(src, entry, reason="agent-run-compression")
@@ -1671,12 +1687,12 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
         from gateway.session_policy import bind_turn_workspace, policy_for_source, policy_scope, refused_turn_result
         from gateway.session_api_turn import api_policy_scope
         from gateway.session_authorities import active_authority
-        from hermes_state_runtime import RuntimeStoreError
+        from persistence.core.errors import AuthorityRefusal
         policy = policy_for_source(self._runner, self._ctx.source)
         with ExitStack() as scope:
             try:
                 scope.enter_context(policy_scope(policy, authority=active_authority(self._runner)))
-            except RuntimeStoreError as exc:
+            except AuthorityRefusal as exc:
                 result = refused_turn_result(policy, exc)
                 if result is None:
                     raise

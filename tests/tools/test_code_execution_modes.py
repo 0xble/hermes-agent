@@ -157,3 +157,12 @@ def test_mode_schema_matches_config_without_claiming_isolation(mode, description
         text = build_execute_code_schema()["description"].lower()
     assert description in text
     assert not any(word in text for word in ("sandbox", "isolated", "cloud"))
+
+
+@pytest.mark.parametrize("mode", ["strict", "project"])
+def test_narrowed_schema_describes_only_available_calls(mode):
+    text = build_execute_code_schema({"write_file"}, mode=mode)["description"]
+
+    assert "write_file(" in text
+    assert "Errors raise HermesToolError" in text
+    assert all(name not in text for name in ("read_file", "search_files", "patch", "terminal()"))

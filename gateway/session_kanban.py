@@ -8,22 +8,21 @@ import json
 from pathlib import Path
 import sqlite3
 
-from hermes_state_runtime import RuntimeStoreError
+from persistence.core.errors import AuthorityRefusal
 
 
 def build_kanban_policy(connection, params, config):
     from hermes_cli import kanban_db as kb
     from hermes_cli.profiles import resolve_profile_env
-    from gateway.session_policy import build_policy
     authority, actor = connection.authority, connection.actor
     if not connection.native_owner or 'session:create' not in actor.capabilities:
-        raise RuntimeStoreError('permission_denied')
+        raise AuthorityRefusal('permission_denied')
     if actor.profile_id != authority.profile_id:
-        raise RuntimeStoreError('profile_mismatch')
+        raise AuthorityRefusal('profile_mismatch')
     if (set(params) not in ({'board', 'task_id', 'run_id', 'claim_lock'}, {'board', 'task_id', 'run_id', 'claim_lock', 'db'})
             or any(not isinstance(params[k], str) or not params[k] for k in ('board', 'task_id', 'claim_lock'))
             or type(params['run_id']) is not int):
-        raise RuntimeStoreError('invalid_params')
+        raise AuthorityRefusal('invalid_params')
     try:
         board = kb._require_slug(params['board'])
         path = Path(params['db']).resolve(strict=True) if 'db' in params else kb.kanban_db_path(board=board).resolve()
@@ -34,56 +33,70 @@ def build_kanban_policy(connection, params, config):
             if (task is None or run is None or task.status != 'running' or run['status'] != 'running'
                     or task.current_run_id != params['run_id'] or run['task_id'] != task.id
                     or task.claim_lock != params['claim_lock'] or run['claim_lock'] != task.claim_lock):
-                raise RuntimeStoreError('stale_kanban_claim')
+                raise AuthorityRefusal('stale_kanban_claim')
             if not task.assignee or Path(resolve_profile_env(task.assignee)).resolve() != Path(authority.profile_id).resolve():
-                raise RuntimeStoreError('profile_mismatch')
+                raise AuthorityRefusal('profile_mismatch')
             bound = conn.execute("SELECT payload FROM task_events WHERE task_id=? AND run_id=? AND kind='owner_admitted' ORDER BY id DESC LIMIT 1",
                                  (task.id, task.current_run_id)).fetchone()
             if bound and json.loads(bound[0])['request_id'] != 'kanban:' + json.dumps([board, task.id, task.current_run_id], separators=(',', ':')):
-                raise RuntimeStoreError('stale_kanban_claim')
+                raise AuthorityRefusal('stale_kanban_claim')
             context = kb.build_worker_context(conn, task.id)
             skills = list(task.skills or ())
             if kb._retry_status_for_run(conn, task.id, task.current_run_id) == 'review':
                 # Same rule as the dispatcher's review lane: the reviewer always loads sdlc-review.
                 skills = list(dict.fromkeys([*skills, 'sdlc-review']))
     except (ValueError, OSError, sqlite3.Error) as exc:
-        raise RuntimeStoreError('invalid_kanban_claim') from exc
+        raise AuthorityRefusal('invalid_kanban_claim') from exc
     cwd = task.workspace_path
-    from hermes_cli.model_alias_runtime import ModelAliasError, card_launch_route
-    try:
-        launch, alias = card_launch_route(task.model_override, task.provider_override, task.reasoning_effort, config)
-    except ModelAliasError as exc:
-        _block_unresolved_alias(path, task, str(exc))
-        raise RuntimeStoreError('invalid_kanban_claim', field='model_override', detail=str(exc)) from exc
-    params_policy = {'source': 'cli', 'cwd': cwd, **launch}
     private = {}
-    policy = build_policy(params_policy, config, private_secrets=private)
-    if policy.model is None:
-        from gateway.run import _resolve_gateway_model
-        policy = replace(policy, model=_resolve_gateway_model(policy.config()))
+    policy = kanban_launch_policy(task, cwd, config, private, path=path)
     quota = _admit_kanban(connection, params, board, task, policy, config)
     if quota is not None and quota['route'] is not None and (quota['route']['provider'], quota['route']['model']) != (policy.provider, policy.model):
-        params_policy = {**params_policy, 'provider': quota['route']['provider'], 'model': quota['route']['model']}
         private = {}
-        policy = build_policy(params_policy, config, private_secrets=private)
-    if alias is not None and task.model_override and (alias.base_url or alias.api_key):
-        policy = _pin_alias_credential(policy, private, task.model_override[1:], config)
-    kanban_config = config.get('kanban')
-    background_request_class = (
-        isinstance(kanban_config, dict) and kanban_config.get('background_request_class') is True
-    )
+        policy = kanban_launch_policy(task, cwd, config, private, path=path,
+                                      route={'provider': quota['route']['provider'], 'model': quota['route']['model']})
     context = dict(params, workspace=cwd, branch=task.branch_name, tenant=task.tenant,
         profile=task.assignee, workspaces_root=str(kb.workspaces_root(board=board).resolve()),
         skills=skills, goal_mode=task.goal_mode, goal_max_turns=task.goal_max_turns,
         goal_text='\n\n'.join(p for p in (task.title, task.body) if p), context=context,
         max_runtime_seconds=task.max_runtime_seconds, accept_hooks=True,
-        background_request_class=background_request_class,
+        background_request_class=(isinstance(config.get('kanban'), dict)
+                                  and config['kanban'].get('background_request_class') is True),
         **({'quota_admission': quota} if quota is not None else {}))
     context['db'] = str(path)
     request = json.loads(policy.request_json)
     request.update(source='kanban', board=board, task_id=task.id, run_id=task.current_run_id)
     return replace(policy, source='kanban', platform='cli', toolsets=tuple(sorted(set(policy.toolsets) | {'kanban'})),
                    request_json=json.dumps(request, sort_keys=True), kanban_json=json.dumps(context)), private
+
+
+def kanban_launch_policy(task, cwd, config, private=None, *, path=None, route=None):
+    """The launch policy a claimed card runs, its model resolved by ``task_model`` (shared with the
+    dispatcher's pre-spawn refusal). Refuses ``invalid_params`` (field ``model``) only when nothing
+    can name one, before a receipt or a worker exists. A card pinned to ``@<alias>`` runs the alias's
+    live route; an alias the owner no longer defines blocks the card on its board ``path`` (when
+    given) and refuses ``invalid_kanban_claim``. ``route`` (provider and model) is the quota
+    admission's pick for an unpinned card and replaces the profile default."""
+    from gateway.session_policy import build_policy
+    from hermes_cli.kanban_worker_preflight import missing_model_detail, task_model
+    from hermes_cli.model_alias_runtime import ModelAliasError, card_launch_route
+    private = {} if private is None else private
+    try:
+        launch, alias = card_launch_route(task.model_override, task.provider_override, task.reasoning_effort, config)
+    except ModelAliasError as exc:
+        if path is not None:
+            _block_unresolved_alias(path, task, str(exc))
+        raise AuthorityRefusal('invalid_kanban_claim', field='model_override', detail=str(exc)) from exc
+    policy = build_policy({'source': 'cli', 'cwd': cwd, **launch, **(route or {})}, config, private_secrets=private)
+    if alias is not None and (alias.base_url or alias.api_key):
+        policy = _pin_alias_credential(policy, private, task.model_override[1:], config)
+    if policy.model is None:
+        model, unresolved = task_model(task, config)
+        if unresolved:
+            from hermes_constants import get_hermes_home
+            raise AuthorityRefusal('invalid_params', field='model', detail=missing_model_detail(task.assignee, get_hermes_home()))
+        policy = replace(policy, model=model)
+    return policy
 
 
 def _admit_kanban(connection, params, board, task, policy, config):
@@ -93,18 +106,18 @@ def _admit_kanban(connection, params, board, task, policy, config):
     from agent import quota_routing as qr
     if not qr.enabled(config) or task.model_override or task.provider_override:
         return None
-    from gateway.session_local_recovery import local_identity
+    from persistence.authority.bindings import local_session_id
     request_id = 'kanban:' + json.dumps([board, task.id, params['run_id']], separators=(',', ':'))
-    session_id = local_identity(connection.authority.profile_id, connection.actor.subject, request_id)
+    session_id = local_session_id(connection.authority.profile_id, connection.actor.subject, request_id)
     key = (board, task.id, str(params['run_id']))
     default = qr.route_for(str(policy.provider or ''), str(policy.model or ''), config)
     work = qr.Work(qr.Surface.KANBAN, key, 'kanban_worker', session_id, False, default)
-    admitted = qr.admit(work, config, getattr(connection.authority, 'db', None),
+    admitted = qr.admit(work, config, getattr(connection.authority, 'persistence', None),
                         lambda ok: qr.read_quota_state(config, store_ok=ok))
     try:
         qr.require_route(admitted)
     except qr.RouteRefused as exc:
-        raise RuntimeStoreError('quota_route_refused', detail=str(exc)) from exc
+        raise AuthorityRefusal('quota_route_refused', detail=str(exc)) from exc
     return qr.pin_payload(qr.agent_pin(admitted, config, key))
 
 
@@ -147,30 +160,31 @@ def _pin_alias_credential(policy, private, name, config):
 
 async def run_task(connection, params):
     if not connection.native_owner or 'session:create' not in connection.actor.capabilities:
-        raise RuntimeStoreError('permission_denied')
+        raise AuthorityRefusal('permission_denied')
     from gateway.run import _load_gateway_config
     from gateway.session_local import create_local_session_async
     from gateway.session_contract import Submission
-    from gateway.session_local_recovery import local_identity
-    from hermes_state_local import local_receipt
+    from persistence.authority.bindings import local_session_id
+    from gateway.session_persistence import authority_persistence
     from gateway.session_policy import restore_policy
+    from persistence_assembly import store_location
     authority = connection.authority
-    # Resolved off-loop up front. Creation now awaits its commit off the loop: a concurrent retry
-    # of the same attempt commits the identical receipt (an exact-retry no-op) and restores the
-    # same session. The Kanban claim check and its marker share one off-loop transaction, so it
-    # then meets that marker (same session) or a stale claim.
-    owner_db = str(await asyncio.to_thread(Path(authority.db.db_path).resolve))
+    store = authority_persistence(authority)
+    # Resolved off-loop up front: no await separates the saved-claim check from session
+    # creation. The Kanban claim check and its marker share one off-loop transaction; a
+    # concurrent retry of the same attempt meets that marker (same session) or a stale claim.
+    owner_db = str(await asyncio.to_thread((store_location(store.scope) or store.scope.profile_dir).resolve))
     # The dispatcher attempt is the durable request identity, including after the
     # task closes. Retry checks the saved claim, never reinterprets updated cards.
     request_id = 'kanban:' + json.dumps([params.get('board'), params.get('task_id'), params.get('run_id')], separators=(',', ':'))
-    sid = local_identity(authority.profile_id, connection.actor.subject, request_id)
-    saved = local_receipt(authority.db, sid) if authority.db.get_session(sid) is not None else None
-    if saved:
-        policy = restore_policy(saved['policy'])
+    sid = local_session_id(authority.profile_id, connection.actor.subject, request_id)
+    saved = store.bindings.receipt(sid) if store.sessions.get(sid) is not None else None
+    if saved is not None:
+        policy = restore_policy(saved.policy)
         context = json.loads(policy.kanban_json or '{}')
         if (not connection.native_owner or set(params) not in ({'board', 'task_id', 'run_id', 'claim_lock'}, {'board', 'task_id', 'run_id', 'claim_lock', 'db'})
                 or any(params[k] != context.get(k) for k in params)):
-            raise RuntimeStoreError('permission_denied')
+            raise AuthorityRefusal('permission_denied')
         from gateway.session_local_recovery import restore_local_session_settled
         ref = await restore_local_session_settled(authority, sid)  # store lock: off the loop
     else:
@@ -196,11 +210,11 @@ async def run_task(connection, params):
                                   (params['task_id'], params['run_id'])).fetchone()
             if marker:
                 if json.loads(marker[0])['session_id'] != ref.session_id:
-                    raise RuntimeStoreError('stale_kanban_claim')
+                    raise AuthorityRefusal('stale_kanban_claim')
             else:
                 task = kb.get_task(conn, params['task_id'])
                 if not (task and task.status == 'running' and task.current_run_id == params['run_id'] and task.claim_lock == params['claim_lock']):
-                    raise RuntimeStoreError('stale_kanban_claim')
+                    raise AuthorityRefusal('stale_kanban_claim')
                 kb._append_event(conn, task.id, 'owner_admitted',
                     {'db': owner_db, 'session_id': ref.session_id,
                      'request_id': request_id, 'pid': os.getpid(), 'birth': worker_birth(psutil.Process())},
@@ -212,17 +226,16 @@ async def run_task(connection, params):
     # card (approvals.single_query_mode applies). Never unattended: that is `-z`'s auto-approval.
     # A retry of an attempt admitted before cards were finite resubmits its committed payload,
     # so the store returns the original receipt instead of admission_conflict.
-    from hermes_state_runtime import find_session_admission
-    committed = None if not saved else await asyncio.to_thread(find_session_admission, authority.db,
+    committed = None if saved is None else await asyncio.to_thread(store.admissions.find,
         principal_id=connection.actor.subject, session_id=ref.session_id, request_id=request_id)
     payload: dict = {'text': f'work kanban task {params["task_id"]}'}
-    if committed is None or 'finite' in committed['payload']:
+    if committed is None or 'finite' in committed.payload:
         payload['finite'] = True
     # The dispatcher's trusted producer marker (#134889 KB-8): nobody waits on a card attempt, so one
     # lost across an owner restart settles interrupted instead of pausing the card session. An
     # attempt main committed without it resubmits unmarked (same digest, original receipt).
     card = None
-    if committed is None or 'kanban_card_v1' in committed['payload']:
+    if committed is None or 'kanban_card_v1' in committed.payload:
         card = {'board': context.get('board'), 'task_id': params['task_id'], 'run_id': params['run_id']}
     receipt = await authority.submit(connection.actor, Submission(request_id, ref, payload, 'queue'),
                                      _kanban_card=card)
@@ -259,7 +272,7 @@ def bind_worker_context(frame):
             task = kb.get_task(conn, context['task_id'])
             if (task is None or task.status != 'running' or task.current_run_id != context['run_id']
                     or task.claim_lock != context['claim_lock']):
-                raise RuntimeStoreError('stale_kanban_claim')
+                raise AuthorityRefusal('stale_kanban_claim')
             # The dispatcher's spawned worker stays the run's pid (reclaim, timeout and operator
             # kills target it; ``_watch_submitter`` ties this interpreter's life to it). The bound
             # interpreter is recorded beside it so a sweep can tell when the attempt is truly gone.
@@ -327,7 +340,7 @@ def _worker_workspace(frame):
     from gateway.session_authorities import served_profile_name
     from gateway.session_context import clear_session_vars, set_session_vars
     from gateway.session_policy import bind_turn_workspace, restore_policy
-    from hermes_state_keys import profile_from_session_key
+    from session_keys import profile_from_session_key
     policy = restore_policy(frame['policy'])
     route = frame.get('route') or session_id
     # The profile its in-process turns bind, so persistent Docker keys the container they and the
@@ -439,19 +452,18 @@ def record_worker_loss(policy, reason, *, pid=None, bound=False, restart=False, 
         logging.getLogger(__name__).exception('kanban worker_lost record failed')
 
 
-def record_card_restart(db, session_id):
+def record_card_restart(store, session_id):
     """Boot recovery settled a card attempt this owner lost by restarting (its turn was still in
-    flight): mark the run so the dispatcher re-queues it without charging the card."""
+    flight): mark the run so the dispatcher re-queues it without charging the card. *store* is the
+    profile's storage interface handle."""
     try:
-        from hermes_state_local import local_receipt
         from gateway.session_policy import restore_policy
-        saved = local_receipt(db, session_id)
+        policy = store.bindings.receipt(session_id).policy
     except Exception:
         import logging
         logging.getLogger(__name__).exception('kanban restart record failed')
         return
-    if saved:
-        record_worker_loss(restore_policy(saved['policy']), 'owner restarted', restart=True)
+    record_worker_loss(restore_policy(dict(policy)), 'owner restarted', restart=True)
 
 
 def _bound_worker_matches(conn, context, *, pid=None):
@@ -502,6 +514,16 @@ def worker_exit_code(path, params):
 KANBAN_TURN_AUTHOR = {'id': 'kanban:dispatcher', 'name': 'Kanban dispatcher', 'is_bot': True}
 
 
+def _stored_conversation(agent):
+    """The agent's stored conversation: read through its storage interface handle when it holds one on
+    its own store, else from its store (a managed worker's client store)."""
+    from agent.agent_init_session import agent_interface
+    store = agent_interface(agent)
+    if store is None:
+        return agent._session_db.get_messages_as_conversation(agent.session_id)
+    return [message.as_openai_message() for message in store.messages.read_conversation(agent.session_id)]
+
+
 def _run_task_turns(agent, frame, history, context):
     from agent.skill_commands import build_preloaded_skills_prompt
     skills, loaded, missing = build_preloaded_skills_prompt(context['skills'], task_id=agent.session_id)
@@ -513,8 +535,7 @@ def _run_task_turns(agent, frame, history, context):
     def recover(nudge):
         nonlocal result
         prior = result.get('messages') if isinstance(result, dict) else None
-        result = agent.run_conversation(nudge, conversation_history=prior or
-                                        agent._session_db.get_messages_as_conversation(agent.session_id),
+        result = agent.run_conversation(nudge, conversation_history=prior or _stored_conversation(agent),
                                         turn_author=KANBAN_TURN_AUTHOR)
     # Same in-place retry as the one-shot CLI worker (agent/kanban_turn_recovery.py), but the
     # carrier is this frame's bound claim, never the owner process's environment.
@@ -537,7 +558,7 @@ def _run_task_turns(agent, frame, history, context):
             kb.block_task(conn, context['task_id'], reason=reason, expected_run_id=context['run_id'])
     def turn(prompt):
         nonlocal result
-        result = agent.run_conversation(prompt, conversation_history=agent._session_db.get_messages_as_conversation(agent.session_id),
+        result = agent.run_conversation(prompt, conversation_history=_stored_conversation(agent),
                                         turn_author=KANBAN_TURN_AUTHOR)
         return result.get('final_response', '')
     run_kanban_goal_loop(task_id=context['task_id'], goal_text=context['goal_text'], run_turn=turn,

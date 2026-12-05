@@ -13,6 +13,7 @@ from gateway.outbox import Outbox
 from gateway.outbox import _recover_locked
 from gateway.platforms.event import MessageEvent
 from gateway.session import SessionSource, SessionStore
+from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle  # noqa: F401  (closing fixture)
 from gateway.zero_cut_busy import (
     ZeroCutBusyRoutingMixin,
     _marker,
@@ -26,14 +27,17 @@ def _source(chat_id="busy-chat"):
 
 
 def _stores(tmp_path, enabled=True):
-    from hermes_state import SessionDB
-
-    db_path = tmp_path / "state.db"
+    """Two gateway stores, each on its own storage interface handle over the one profile state.db."""
     config = GatewayConfig(zero_cut_handover_enabled=enabled)
     stores = [SessionStore(tmp_path / "sessions", config) for _ in range(2)]
     for store in stores:
-        store._db = SessionDB(db_path)
+        store._db, store._persistence_beside = storage_handle(tmp_path), lambda pinned: pinned
     return stores
+
+
+def _routing_entry(store, session_key):
+    """The stored routing row of *session_key* in *store*'s routing scope, as JSON text."""
+    return store._db.routing.load_routing_entries(routing_scope=store._routing_scope()).get(session_key)
 
 
 class _Adapter:
@@ -126,10 +130,10 @@ async def test_dead_owner_clears_without_resume_and_drains_once(tmp_path, monkey
     a, b = _stores(tmp_path)
     entry = a.get_or_create_session(_source())
     token = a.mark_turn_active(entry.session_key)
-    raw = a._db.load_gateway_routing_entry(entry.session_key, scope=a._routing_scope())
+    raw = _routing_entry(a, entry.session_key)
     payload = json.loads(raw)
     payload["active_turn_owner_pid"] = 777777
-    a._db.save_gateway_routing_entry(entry.session_key, json.dumps(payload), scope=a._routing_scope())
+    a._db.routing.upsert_routing_entry(entry.session_key, json.dumps(payload), routing_scope=a._routing_scope())
     adapter = _Adapter()
     runner = _Runner(b, b.config, adapter)
     event = MessageEvent("follow-up", source=_source(), message_id="m-2")
@@ -219,7 +223,7 @@ def test_flag_off_does_not_read_marker_or_start_watcher(tmp_path, monkeypatch):
     a, b = _stores(tmp_path, enabled=False)
     entry = a.get_or_create_session(_source())
     token = a.mark_turn_active(entry.session_key)
-    raw = a._db.load_gateway_routing_entry(entry.session_key, scope=a._routing_scope())
+    raw = _routing_entry(a, entry.session_key)
     assert "active_turn_owner_pid" not in json.loads(raw)
     assert token
     adapter = _Adapter()

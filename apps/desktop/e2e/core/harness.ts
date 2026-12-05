@@ -15,12 +15,13 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 
-import { _electron, type ElectronApplication, expect, type Page } from '@playwright/test'
+import { _electron, type Browser, chromium, type ElectronApplication, expect, type Page, test } from '@playwright/test'
 
 import { resolveElectronBinary } from '../electron-binary'
 import { stopSandboxGatewayDaemons } from '../run-tmp-reaper'
 
 import { type ProcInfo, sandboxProcessesOf } from './process-census'
+import { type ScriptedProvider, startScriptedProvider } from './provider'
 
 export type { ProcInfo } from './process-census'
 
@@ -200,6 +201,77 @@ export function webappLaunchLink(sandbox: CoreSandbox, profile?: string): string
   expect(link, 'hermes webapp printed a one-use launch link').toBeTruthy()
 
   return link!
+}
+
+/** One Webapp journey: a sandbox gateway serving the built renderer to a fresh Chromium, the model scripted. */
+export async function withWebapp(
+  label: string,
+  body: (sandbox: CoreSandbox, provider: ScriptedProvider, browser: Browser) => Promise<void>,
+  extraConfig = ''
+) {
+  test.skip(process.platform !== 'linux', 'runs with the other Webapp journeys (Linux CI)')
+  expect(
+    fs.existsSync(path.join(DESKTOP_ROOT, 'dist-webapp', 'index.html')),
+    'the Webapp renderer is built (pnpm run build:webapp)'
+  ).toBe(true)
+
+  const provider = await startScriptedProvider()
+  const sandbox = createCoreSandbox(label)
+  writeProviderHome(sandbox.hermesHome, provider.url)
+  // todo_list is deferred behind tool_search by default; the scripted model calls it directly.
+  fs.appendFileSync(
+    path.join(sandbox.hermesHome, 'config.yaml'),
+    `\nwebapp:\n  enabled: true\n  port: ${await freePort()}\ntools:\n  tool_search:\n    defer: []\n` + extraConfig
+  )
+  let browser: Browser | null = null
+  let failed = false
+
+  try {
+    browser = await chromium.launch({ executablePath: process.env.HERMES_E2E_CHROMIUM || undefined })
+    await body(sandbox, provider, browser)
+  } catch (error) {
+    failed = true
+
+    throw error
+  } finally {
+    await browser?.close().catch(() => undefined)
+
+    for (const proc of sandboxProcesses(sandbox)) {
+      try {
+        process.kill(proc.pid, 'SIGKILL')
+      } catch {
+        /* already gone */
+      }
+    }
+
+    await provider.close()
+
+    try {
+      keepGatewayLogsOnFailure(sandbox, failed)
+    } catch (error) {
+      // Best-effort diagnostics: never replace the test's own failure or skip cleanup.
+      console.warn('could not keep the gateway logs', error)
+    } finally {
+      sandbox.cleanup()
+    }
+  }
+}
+
+// The sandbox is deleted on cleanup, taking the gateway's own account of a stalled turn with it.
+// Copy its logs into the test's output directory, which CI uploads on failure. test.info().status
+// still reads 'passed' inside the body, so the caller reports the failure.
+function keepGatewayLogsOnFailure(sandbox: CoreSandbox, failed: boolean) {
+  if (!failed) {
+    return
+  }
+
+  const info = test.info()
+
+  const logs = path.join(sandbox.hermesHome, 'logs')
+
+  if (fs.existsSync(logs)) {
+    fs.cpSync(logs, info.outputPath('gateway-logs'), { recursive: true })
+  }
 }
 
 export async function launchCoreApp(env: Record<string, string>): Promise<{ app: ElectronApplication; page: Page }> {

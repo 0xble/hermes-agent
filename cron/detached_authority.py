@@ -14,7 +14,7 @@ import threading
 import time
 from types import SimpleNamespace
 
-from hermes_state_runtime import RuntimeStoreError
+from persistence.core.errors import AuthorityRefusal
 
 PREFIX = 'cron-worker:'
 logger = logging.getLogger(__name__)
@@ -118,19 +118,18 @@ def detached_result(row):
             or not all(isinstance(v, str) for v in value[1:3])
             or not (value[3] is None or isinstance(value[3], str))
             or not isinstance(result['job_flags'], dict)):
-        raise RuntimeStoreError('invalid_cron_result')
+        raise AuthorityRefusal('invalid_cron_result')
     return result
 
 
-def defer_detached(db, row):
-    """Boot must not discard an admission whose actual executor is still live."""
+def defer_detached(store, row):
+    """Boot must not discard an admission whose actual executor is still live. *store* is the
+    profile's storage interface handle."""
     from hermes_state_keys import CRON_PRINCIPAL_ID
     if row.get('principal_id') != CRON_PRINCIPAL_ID:
         return False
-    with db._read_ctx() as conn:
-        generation = conn.execute('SELECT runtime_generation FROM sessions WHERE id=?',
-                                 (row['target_session_id'],)).fetchone()
-    if generation is None or generation[0] != row['generation']:
+    session = store.sessions.get(row['target_session_id'])
+    if session is None or session.runtime_generation != row['generation']:
         return False
     request = row.get('request_id', '').split(':', 2)
     if len(request) != 3 or request[0] != 'cron':
@@ -173,46 +172,30 @@ async def observe_detached(row):
             if result is not None:
                 return result
             await asyncio.to_thread(_log_lost_detached, row, request[1], request[2])
-            raise RuntimeStoreError('detached_cron_worker_lost')
+            raise AuthorityRefusal('detached_cron_worker_lost')
         await asyncio.sleep(.1)
 
 
-def recover_detached(db, epoch, row):
-    """Import the exact completed receipt, never requeue or execute an unknown turn."""
+def recover_detached(store, epoch, row):
+    """Import the exact completed receipt, never requeue or execute an unknown turn. *store* is the
+    profile's storage interface handle."""
     result = detached_result(row)
     if result is None:
         return False
-    from hermes_state_runtime import _admission, _epoch, _session, _retire_admission_workers
     from gateway.session_results import finish_result, _redacted
-
-    def capture(conn):
-        _epoch(conn, epoch)
-        current = _admission(conn, row['admission_id'])
-        if current['status'] == 'terminal':
-            from hermes_state_terminal import RESULT_PREFIX, load_result
-            saved = conn.execute('SELECT value FROM state_meta WHERE key=?',
-                                 (RESULT_PREFIX + row['admission_id'],)).fetchone()
-            if saved is None or load_result(saved[0])['result'].get('cron_result') != _redacted(result['result']):
-                return None
-            return 'settled'
-        if (current['status'] not in ('unknown', 'started')
-                or current['generation'] != row['generation']
-                or _session(conn, row['target_session_id'])['runtime_generation'] != row['generation']):
-            return None
-        # Retire the captured executor under its original epoch before moving
-        # the admission. Settlement can only retire workers owned by the new epoch.
-        _retire_admission_workers(conn, current, current['owner_epoch'])
-        # This is adoption of a captured completion, not a new execution. The
-        # same journal survives a crash between this stamp and settlement.
-        conn.execute("UPDATE session_admissions SET status='started',owner_epoch=? WHERE admission_id=?",
-                     (epoch, row['admission_id']))
-        return 'captured'
-
-    captured = db._execute_write(capture)
-    if captured is None:
+    # The captured executor retires under its original epoch and the admission moves to this one: an
+    # adoption of a captured completion, not a new execution. The same journal survives a crash between
+    # this stamp and settlement.
+    adopted = store.admissions.adopt_captured(epoch=epoch, admission_id=row['admission_id'],
+                                              generation=row['generation'])
+    if adopted is None:
         return False
-    if captured == 'captured':
-        finish_result(db, epoch=epoch, row=row, response=result['result'][2],
+    if adopted.status == 'terminal':
+        settled = store.admissions.settled_result(admission_id=row['admission_id'])
+        if settled is None or (settled.result or {}).get('result', {}).get('cron_result') != _redacted(result['result']):
+            return False
+    else:
+        finish_result(store, epoch=epoch, row=row, response=result['result'][2],
                       outcome='completed', result=stored_result(result))
     from utils import atomic_json_write
     from cron.jobs import _jobs_lock
@@ -227,7 +210,8 @@ def recover_detached(db, epoch, row):
 
 async def register_detached(connection, ref, params, claim):
     """Only the durable detached PID can attach to its already-started cron admission."""
-    from hermes_state_runtime import register_worker_execution
+    from dataclasses import asdict
+    from gateway.session_persistence import authority_persistence
     from hermes_state_keys import CRON_PRINCIPAL_ID, cron_request_id
     from cron.executions import get_execution
     authority = connection.authority
@@ -236,17 +220,17 @@ async def register_detached(connection, ref, params, claim):
     live = await asyncio.to_thread(detached_execution, ledger['job_id'], eid) if ledger else None
     if (not params['execution_id'].startswith(PREFIX) or live is None
             or live['pid'] != params['pid']):
-        raise RuntimeStoreError('permission_denied')
+        raise AuthorityRefusal('permission_denied')
     request = cron_request_id(live['job_id'], eid)
-    with authority.db._read_ctx() as conn:
-        row = conn.execute("SELECT * FROM session_admissions WHERE target_session_id=? "
-                           "AND principal_id=? AND request_id=?", (ref.session_id, CRON_PRINCIPAL_ID, request)).fetchone()
-        if (row is None or row['status'] != 'started' or row['owner_epoch'] != authority.epoch
-                or row['generation'] != params['generation']):
-            raise RuntimeStoreError('producer_not_started')
-    return await asyncio.to_thread(register_worker_execution, authority.db, epoch=authority.epoch,
-        execution_id=params['execution_id'], session_id=ref.session_id, generation=params['generation'],
-        kind='cron', adoption_secret=claim)
+    store = authority_persistence(authority)
+    row = await asyncio.to_thread(store.admissions.find, principal_id=CRON_PRINCIPAL_ID, session_id=ref.session_id,
+                                  request_id=request)
+    if (row is None or row.status != 'started' or row.owner_epoch != authority.epoch
+            or row.generation != params['generation']):
+        raise AuthorityRefusal('producer_not_started')
+    return asdict(await asyncio.to_thread(
+        store.worker_executions.register, epoch=authority.epoch, execution_id=params['execution_id'],
+        session_id=ref.session_id, generation=params['generation'], kind='cron', adoption_secret=claim))
 
 
 def _attach_worker(rpc, scope):
@@ -314,7 +298,7 @@ def run_detached(job, receipt, state, record, save, *, execution_id, extra_promp
 
     if (not owns_detached_execution(job['id'], execution_id)
             or not mark_detached_attaching(execution_id)):
-        raise RuntimeStoreError('permission_denied')
+        raise AuthorityRefusal('permission_denied')
     scope = dict(profile_id=state['profile_id'], session_id=receipt['session_id'],
                  execution_id=PREFIX + execution_id, generation=state['generation'],
                  pid=os.getpid(), birth=worker_birth(psutil.Process()), secret=secrets.token_urlsafe(32))
@@ -381,7 +365,7 @@ def run_detached(job, receipt, state, record, save, *, execution_id, extra_promp
     try:
         from cron.scheduler import run_job
         if not start_detached_body(execution_id):
-            raise RuntimeStoreError('permission_denied')
+            raise AuthorityRefusal('permission_denied')
         value = run_job(job, execution_id=execution_id, extra_prompt=extra_prompt, cancel_event=cancel_event)
         from gateway.session_cron import RUN_JOB_FLAGS
         record['worker_result'] = {'result': list(value),

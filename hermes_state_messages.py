@@ -12,7 +12,8 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from agent.context_compressor import (
     _DB_PERSISTED_MARKER as _DB_PERSISTED_MARKER_KEY, MODEL_ONLY_DISPLAY_METADATA_KEY, _is_checkpoint_item,
-    _newest_checkpoint_carrier, split_user_originated_turn, ContextCompressor)
+    _newest_checkpoint_carrier, ContextCompressor)
+from session_rules.turns import split_user_originated_turn
 from agent.memory_context import sanitize_context
 from agent.message_metadata import (
     CANONICAL_ROW, DATA_USE, DB_ROW_SNAPSHOT, lift_data_use, MESSAGE_UID, REPLAY_PERSISTED_CONTENT, TOOL_CALL_UID, TOOL_CALL_UIDS,
@@ -22,11 +23,11 @@ from hermes_cli.timefmt import coerce_epoch
 from hermes_state_common import (
     _COMPRESSION_LOCK_ROW_SQL, _ENDED_ROW_SQL, _RESET_END_REASONS, _RESET_END_REASONS_SQL, _ended_by_compression,
     _MERGE_DISPLAY_META, _json_or, _legacy_reset_child_sql, _placeholders, _sql_json_extract)
-from hermes_state_compaction_display import later_tool_copy_ids, not_a_later_tool_copy_sql
+from persistence.sqlite.conversation._store.compaction_display import later_tool_copy_ids, not_a_later_tool_copy_sql
 from hermes_state_detached_results import SessionDetachedResultsMixin
 from hermes_state_todo import SessionTodoResultMixin
 from hermes_state_display_kind import SessionDisplayKindMixin
-from hermes_state_identity import (
+from persistence.sqlite.conversation._store.identity import (
     _absorbed_uids_json, _compaction_messages, _newest_message_uid_rows, _restore_identity_columns,
     _stable_tool_key, _tool_call_uid_map, _tool_call_uid_or_none, _tool_call_uids_json, _uid_list, display_identity)
 from hermes_state_transactions import execute_transcript_write

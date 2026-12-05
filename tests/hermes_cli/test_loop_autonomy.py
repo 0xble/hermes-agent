@@ -7,6 +7,7 @@ import pytest
 import hermes_bootstrap
 
 from hermes_cli import goals, loops, session_controls
+from tests.fixtures.storage_seed import append_message, ensure_session
 
 
 @pytest.fixture
@@ -18,7 +19,7 @@ def home(tmp_path, monkeypatch):
         "loops:\n  autonomy: true\n  max_ticks: 3\n", encoding="utf-8")
     goals._DB_CACHE.clear()
     db = goals._get_session_db()
-    db.create_session("loop", "telegram", profile_name="default", chat_id="loop",
+    ensure_session(db, "loop", "telegram", profile_name="default", chat_id="loop",
                       chat_type="private", session_key="agent:main:telegram:dm:loop")
     monkeypatch.setattr(goals, "judge_goal", lambda *a, **k: ("continue", "not yet", False, None, False))
     yield tmp_path
@@ -101,7 +102,7 @@ def test_agent_never_lifts_or_ends_a_pause_it_did_not_make(home, pause):
     if pause == "slash":
         loops.dispatch_loop_command(manager, "pause")
     elif pause.startswith("quote"):
-        goals._get_session_db().append_message("loop", "user", "Pause the loop.")
+        append_message(goals._get_session_db(), "loop", "user", "Pause the loop.")
         reason = "agent-paused: next step" if pause == "quote_with_agent_words" else "next step"
         assert session_controls.apply_control("loop", "pause", "loop", requester_sid="loop", reason=reason,
                                               user_quote="Pause the loop.")["ok"]

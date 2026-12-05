@@ -463,21 +463,23 @@ class GatewayTurnPrepareMixin:
     def _sync_session_model_from_agent(self, session_id: str, agent: Any) -> None:
         """Persist the runtime model/provider a gateway turn actually used (provider fallback can
         switch them after the row was created). Runs in the ``run_sync`` executor thread, so it
-        uses the sync ``SessionDB`` (``_db``), not the AsyncSessionDB forwarder."""
-        if not session_id or agent is None or self._session_db is None:
+        calls the plain verbs, not their awaitable view."""
+        store = self.persistence
+        if not session_id or agent is None or store is None:
             return
         model = getattr(agent, "model", None)
         if not model:
             return
-        runtime = {k: getattr(agent, k, None) for k in ("provider", "base_url", "api_mode")}
         from hermes_cli.runtime_provider_custom import session_provider_identity
+        from persistence.conversation.sessions import ReplaceSessionConfig
+        runtime = {k: getattr(agent, k, None) for k in ("provider", "base_url", "api_mode")}
         runtime["provider"] = session_provider_identity(
             runtime.get("provider"), getattr(agent, "requested_provider", None), runtime.get("base_url"), model)
+        runtime["model"] = model
         runtime["fallback_active"] = bool(getattr(agent, "_fallback_activated", False))
         runtime = {k: v for k, v in runtime.items() if v not in (None, "")}
         try:
-            db = self._session_db._db
-            row = db.get_session(session_id)
+            row = store.sessions.get(session_id)
             if not row:
                 return
             # Legacy backfill: canonical Bot Chats created BEFORE the follow_profile_config contract existed
@@ -486,20 +488,15 @@ class GatewayTurnPrepareMixin:
             # registry, and pre-policy rows may be visible OR hidden), so mirror that rule here. Without
             # this, every Bot Chat that already exists in the field stays pinned to its stale stored
             # provider until the user deletes it — the exact live-report shape (#89497 / #94818).
-            raw_config = row.get("model_config")
-            config = {}
-            with suppress(Exception):
-                config = json.loads(raw_config) if raw_config else {}
-            if not isinstance(config, dict):
-                config = {}
+            config = dict(row.model_config)
             gateway_runtime = dict(config.get("gateway_runtime") or {})
             # Off a fallback, the route is the session's own: a stale fallback marker must not undo it (#152333).
             stale_marker = not runtime["fallback_active"] and config.pop("_fallback_route", None) is not None
-            if (row.get("model") == model and all(gateway_runtime.get(k) == v for k, v in runtime.items())
+            if (row.model == model and all(gateway_runtime.get(k) == v for k, v in runtime.items())
                     and not stale_marker):
                 return
             config["gateway_runtime"] = runtime
-            db.update_session_meta(session_id, json.dumps(config), model=model)
+            store.sessions.replace_session_config(session_id, ReplaceSessionConfig(model_config=config, model=model))
         except Exception:
             logger.debug("Failed to sync gateway session model metadata", exc_info=True)
 
@@ -602,7 +599,8 @@ class GatewayTurnPrepareMixin:
             return False
         if claimed[1] not in (authority.pending_stops.get(claimed[0]), authority.delivered_stops.get(claimed[0])):
             return False
-        if resolved_session_id in authority.db.get_compression_chain(claimed[0]):
+        from gateway.session_persistence import authority_persistence
+        if resolved_session_id in authority_persistence(authority).lineage.chain(claimed[0]):
             return False
         from gateway.session_results import execution_result
         result = execution_result.get()
@@ -616,8 +614,8 @@ class GatewayTurnPrepareMixin:
         publication = self._telegram_topic_publication_token(source)
         binding = None
         try:
-            if self._session_db:
-                binding = await self._session_db.get_telegram_topic_binding(
+            if (store := self.persistence) is not None:
+                binding = await store.aio.routing.get_topic_binding(
                     chat_id=str(source.chat_id), thread_id=str(source.thread_id),
                     profile_name=self._telegram_topic_profile_name(source),
                 )
@@ -631,15 +629,15 @@ class GatewayTurnPrepareMixin:
             except Exception:
                 logger.debug("Failed to record Telegram topic binding", exc_info=True)
             return session_entry
-        stored_session_id = str(binding.get("session_id") or "")
+        stored_session_id = str(binding.session_id or "")
         bound_session_id = stored_session_id
         # A binding pointing at a pre-compression parent is walked forward to the tip so the next
         # message resumes the compressed child instead of reloading the oversized parent.
         # Returns the input unchanged when the session isn't a compression parent, so this is cheap and
         # safe. See #20470, #29712, #33414.
-        if bound_session_id and self._session_db is not None:
+        if bound_session_id and (store := self.persistence) is not None:
             try:
-                canonical_session_id = await self._session_db.get_compression_tip(bound_session_id)
+                canonical_session_id = await store.aio.lineage.tip(bound_session_id)
             except Exception:
                 logger.debug("compression-tip lookup failed for %s", bound_session_id, exc_info=True)
                 canonical_session_id = bound_session_id
@@ -651,9 +649,10 @@ class GatewayTurnPrepareMixin:
             # re-create the row and the topic silently re-adopts an old transcript (#139283).
             # A binding naming a delegate subagent's row (written while the route was captured by it,
             # #138210) is not the topic's conversation either: following it hands the user to the worker.
-            bound_row = await self._session_db.get_session(bound_session_id) if self._session_db is not None else None
+            store = self.persistence
+            bound_row = await store.aio.sessions.get(bound_session_id) if store is not None else None
             from gateway.session_lifecycle import is_delegate_child_row
-            if self._session_db is not None and (not bound_row or is_delegate_child_row(bound_row)):
+            if store is not None and (not bound_row or is_delegate_child_row(bound_row.as_session_row())):
                 logger.warning("Telegram topic binding for %s points at session %s with %s; keeping the "
                                "current session and rebinding", session_key, bound_session_id,
                                "a delegate subagent's row" if bound_row else "no sessions row")
@@ -767,7 +766,8 @@ class GatewayTurnPrepareMixin:
         """Prepend topic/channel-bound skill payload(s) to ``event.text`` on a new session."""
         _skill_names = [_auto] if isinstance(_auto, str) else list(_auto)
         try:
-            from agent.skill_commands import _load_skill_payload, _build_skill_message, register_auto_load_scaffold
+            from agent.skill_commands import _load_skill_payload, _build_skill_message
+            from session_rules.turns import register_auto_load_scaffold
             _combined_parts: list[str] = []
             _loaded_names: list[str] = []
             for _sname in _skill_names:

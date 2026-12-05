@@ -6,14 +6,16 @@ import pytest
 
 from hermes_cli import goals
 from hermes_cli.goal_command import dispatch_goal_command
-from hermes_state import SessionDB
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_holder import raw_holder
 
 
 @pytest.fixture
 def db(tmp_path, monkeypatch):
-    store = SessionDB(tmp_path / "state.db")
+    store = open_persistence(profile_scope(home=tmp_path))
     monkeypatch.setattr(goals, "_get_session_db", lambda: store)
-    yield store
+    # The store's raw holder: get_meta/set_meta and the _execute_write every state_meta transaction runs through.
+    yield raw_holder(store)
     store.close()
 
 

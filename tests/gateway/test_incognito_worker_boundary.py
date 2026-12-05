@@ -12,19 +12,22 @@ import psutil
 from agent.incognito import is_registered, register_session
 from gateway.config import GatewayConfig, Platform
 from gateway.session import SessionSource, SessionStore
-from gateway.session_worker_child import reserve_child_execution
 from hermes_cli.process_identity import worker_birth
-from hermes_state import SessionDB
-import hermes_state_runtime as rt
+from persistence.conversation.lineage import CompressionChild
+from persistence.conversation.messages import NewMessage
+from persistence.core.errors import AuthorityRefusal
+from persistence.workers.executions import WorkerKind
+from persistence_assembly import open_persistence, profile_scope
 from tests.fakes.runtime_owner import begin_runtime_epoch
+from tests.fixtures.storage_holder import raw_holder
 
 
 @pytest.fixture
 def boundary(tmp_path, monkeypatch):
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
-    db = SessionDB(tmp_path / 'state.db')
+    db = open_persistence(profile_scope(home=tmp_path))
     store = SessionStore(tmp_path / 'sessions', GatewayConfig())
-    # Pin this test-owned handle, avoiding the shared handle registry entirely.
+    # Pin this test-owned handle; the backend's holder serves the raw SQL checks.
     store._db = db
     source = SessionSource(platform=Platform.TELEGRAM, chat_id='boundary', thread_id='17', user_id='human')
     entry = store.get_or_create_session(source)
@@ -35,7 +38,7 @@ def boundary(tmp_path, monkeypatch):
     store.append_to_transcript(entry.session_id, {'role': 'user', 'content': 'PUBLIC_saved_prefix'})
     store.append_to_transcript(entry.session_id, {'role': 'assistant', 'content': 'PUBLIC_saved_reply'})
     epoch = begin_runtime_epoch(db, instance_id='boundary-owner')
-    case = SimpleNamespace(db=db, store=store, entry=entry, epoch=epoch, ids={entry.session_id})
+    case = SimpleNamespace(db=db, raw=raw_holder(db), store=store, entry=entry, epoch=epoch, ids={entry.session_id})
     try:
         yield case
     finally:
@@ -44,15 +47,19 @@ def boundary(tmp_path, monkeypatch):
         db.close()
 
 
+def _generation(case, session_id):
+    return case.db.sessions.get(session_id).runtime_generation
+
+
 def _register(case, target=None):
     target = target or case.entry.session_id
-    return rt.register_worker_execution(
-        case.db, epoch=case.epoch, execution_id='durable-worker', session_id=target,
-        generation=case.db.get_session(target)['runtime_generation'], kind='compute', adoption_secret='fixture-secret')
+    return case.db.worker_executions.register(
+        epoch=case.epoch, execution_id='durable-worker', session_id=target,
+        generation=_generation(case, target), kind=WorkerKind.COMPUTE, adoption_secret='fixture-secret')
 
 
 def _worker_scope(case):
-    row = case.db._read_one('SELECT * FROM worker_executions WHERE execution_id=?', ('durable-worker',))
+    row = case.raw._read_one('SELECT * FROM worker_executions WHERE execution_id=?', ('durable-worker',))
     return dict(epoch=case.epoch, execution_id=row['execution_id'], session_id=row['session_id'],
                 generation=row['generation'])
 
@@ -62,7 +69,7 @@ def _public_snapshot(case):
     # Include both durable routing surfaces and the optional privacy sidecar.
     files = {name: (store.sessions_dir / name).read_bytes() if (store.sessions_dir / name).exists() else None
              for name in ('sessions.json', 'incognito.json')}
-    routing = [tuple(row) for row in case.db._read_all('SELECT * FROM gateway_routing ORDER BY session_key')]
+    routing = [tuple(row) for row in case.raw._read_all('SELECT * FROM gateway_routing ORDER BY session_key')]
     return deepcopy(entry.__dict__), files, routing, store.load_transcript(entry.session_id)
 
 
@@ -81,10 +88,10 @@ def _compress(case, arrangement):
         return root
     child = root + '-compressed'
     case.ids.add(child)
-    assert case.db.try_acquire_compression_lock(root, 'fixture-compression')
-    case.db.publish_compression_child(
-        parent_session_id=root, child_session_id=child, source='telegram',
-        messages=case.store.load_transcript(root), system_prompt='PUBLIC_saved_system_prefix',
+    assert case.db.coordination.try_acquire_compression_lock(session_id=root, holder='fixture-compression')
+    case.db.lineage.publish_compression_child(
+        root, CompressionChild(session_id=child, source='telegram', system_prompt='PUBLIC_saved_system_prefix'),
+        [NewMessage.from_live(message) for message in case.store.load_transcript(root)],
         compression_lock_holder='fixture-compression')
     if arrangement == 'ancestor_worker':
         # The public route now names the physical continuation, its worker the ancestor.
@@ -100,35 +107,35 @@ def _compress(case, arrangement):
 def test_live_durable_lineage_refuses_entry_without_any_partial_boundary(boundary, status, arrangement):
     case = boundary
     target = _compress(case, arrangement)
-    assert _register(case, target)['status'] == 'registered'
+    assert _register(case, target).status == 'registered'
     if status == 'running':
-        assert rt.adopt_worker_execution(case.db, **_worker_scope(case),
-                                        adoption_secret='fixture-secret')['status'] == 'running'
+        assert case.db.worker_executions.adopt(**_worker_scope(case),
+                                               adoption_secret='fixture-secret').status == 'running'
     elif status == 'unknown':
         case.epoch = begin_runtime_epoch(case.db, instance_id='replacement-owner')
-        rt.recover_session_inputs(case.db, epoch=case.epoch)
-    assignment = tuple(case.db._read_one('SELECT * FROM worker_executions'))
-    assert case.db._read_one('SELECT status FROM worker_executions')[0] == status
+        case.db.admissions.recover(epoch=case.epoch)
+    assignment = tuple(case.raw._read_one('SELECT * FROM worker_executions'))
+    assert case.raw._read_one('SELECT status FROM worker_executions')[0] == status
     before = _public_snapshot(case)
-    with pytest.raises((ValueError, rt.RuntimeStoreError)):
+    with pytest.raises((ValueError, AuthorityRefusal)):
         case.store.set_incognito(case.entry.session_key, True,
                                   active_override={'model': 'private-model', 'provider': 'private-provider'})
     _assert_public_unchanged(case, before)
-    assert tuple(case.db._read_one('SELECT * FROM worker_executions')) == assignment
+    assert tuple(case.raw._read_one('SELECT * FROM worker_executions')) == assignment
 
 
 def test_terminal_durable_work_allows_entry_and_restores_public_prefix_and_model(boundary):
     case = boundary
     _register(case)
-    rt.mutate_worker_execution(case.db, **_worker_scope(case), sequence=1, operation='execution.finish', payload={})
-    assignment = tuple(case.db._read_one('SELECT * FROM worker_executions'))
+    case.db.worker_executions.finish(**_worker_scope(case), sequence=1)
+    assignment = tuple(case.raw._read_one('SELECT * FROM worker_executions'))
     before = _public_snapshot(case)
     case.store.set_incognito(case.entry.session_key, True,
                              active_override={'model': 'private-model', 'provider': 'private-provider'})
     assert case.entry.incognito and case.store.incognito_enabled(case.entry.session_key)
     assert case.entry.model_override['model'] == 'private-model'
     assert case.store.load_transcript(case.entry.session_id) == before[3]
-    assert tuple(case.db._read_one('SELECT * FROM worker_executions')) == assignment
+    assert tuple(case.raw._read_one('SELECT * FROM worker_executions')) == assignment
     case.store.set_incognito(case.entry.session_key, False)
     assert case.entry.__dict__ == before[0]
     assert case.store.load_transcript(case.entry.session_id) == before[3]
@@ -147,32 +154,32 @@ def test_private_target_explicitly_refuses_new_durable_authority_before_sql(boun
         case.store.set_incognito(case.entry.session_key, True)
     else:
         register_session(case.entry.session_id)
-    before = tuple(case.db._conn.iterdump())
+    before = tuple(case.raw._conn.iterdump())
     if operation == 'child.reserve':
         scope = _worker_scope(case)
-        handler = partial(reserve_child_execution, epoch=case.epoch, execution_id='durable-worker',
-                          identity={'profile_id': str(case.db.db_path.parent), 'pid': os.getpid(),
-                                    'birth': worker_birth(psutil.Process())},
-                          principal='human', limits=(2, 1), refused=None)
-        invoke = lambda: rt.apply_worker_receipt(case.db, **scope, sequence=1, operation='child.reserve',
-            payload={'secret': 'child-fixture-secret'}, handlers={'child.reserve': handler})
+        reserve = partial(case.db.worker_executions.reserve_child, **scope, sequence=1, secret='child-fixture-secret',
+                          profile_id=str(case.raw.db_path.parent), pid=os.getpid(),
+                          birth=worker_birth(psutil.Process()), principal='human',
+                          max_concurrent_children=2, max_spawn_depth=1, refused=None)
+        invoke = reserve
     sql = []
     # Resolve test fixture reads before tracing the actual durable operation.
     if operation == 'register':
         scope = dict(epoch=case.epoch, execution_id='durable-worker', session_id=case.entry.session_id,
-                     generation=case.db.get_session(case.entry.session_id)['runtime_generation'])
-        invoke = lambda: rt.register_worker_execution(case.db, **scope, kind='compute', adoption_secret='fixture-secret')
+                     generation=_generation(case, case.entry.session_id))
+        invoke = lambda: case.db.worker_executions.register(**scope, kind=WorkerKind.COMPUTE,
+                                                            adoption_secret='fixture-secret')
     elif operation == 'adopt':
         scope = _worker_scope(case)
-        invoke = lambda: rt.adopt_worker_execution(case.db, **scope, adoption_secret='fixture-secret')
-    case.db._conn.set_trace_callback(sql.append)
+        invoke = lambda: case.db.worker_executions.adopt(**scope, adoption_secret='fixture-secret')
+    case.raw._conn.set_trace_callback(sql.append)
     try:
-        with pytest.raises(rt.RuntimeStoreError, match='^privacy_denied$'):
+        with pytest.raises(AuthorityRefusal, match='^privacy_denied$'):
             invoke()
     finally:
-        case.db._conn.set_trace_callback(None)
+        case.raw._conn.set_trace_callback(None)
     assert sql == []
-    assert tuple(case.db._conn.iterdump()) == before
+    assert tuple(case.raw._conn.iterdump()) == before
 
 
 class _ObservedLock:
@@ -223,7 +230,7 @@ def test_toggle_winning_publication_refuses_contending_registration(boundary, mo
         return write(path, data, **kwargs)
 
     monkeypatch.setattr(privacy, 'atomic_json_write', pause_publication)
-    monkeypatch.setattr(case.db, '_lock', _ObservedLock(case.db._lock, 'register-contender', attempted))
+    monkeypatch.setattr(case.raw, '_lock', _ObservedLock(case.raw._lock, 'register-contender', attempted))
     outcomes, threads = {}, []
     try:
         threads.append(_run_thread('toggle-winner', lambda: case.store.set_incognito(case.entry.session_key, True), outcomes))
@@ -237,9 +244,9 @@ def test_toggle_winning_publication_refuses_contending_registration(boundary, mo
     assert all(not thread.is_alive() for thread in threads), 'privacy/DB lock order deadlocked'
     assert not isinstance(outcomes['toggle-winner'], BaseException)
     refusal = outcomes['register-contender']
-    assert isinstance(refusal, rt.RuntimeStoreError) and str(refusal) == 'privacy_denied'
+    assert isinstance(refusal, AuthorityRefusal) and str(refusal) == 'privacy_denied'
     assert case.entry.incognito and case.store.incognito_enabled(case.entry.session_key)
-    assert case.db._read_one('SELECT COUNT(*) FROM worker_executions')[0] == 0
+    assert case.raw._read_one('SELECT COUNT(*) FROM worker_executions')[0] == 0
 
 
 def test_registration_winning_transaction_refuses_contending_toggle(boundary, monkeypatch):
@@ -265,7 +272,7 @@ def test_registration_winning_transaction_refuses_contending_toggle(boundary, mo
     monkeypatch.setattr(case.store, 'lookup_by_session_key', observe_lookup)
     before = _public_snapshot(case)
     outcomes, threads = {}, []
-    case.db._conn.set_trace_callback(pause_insert)
+    case.raw._conn.set_trace_callback(pause_insert)
     try:
         threads.append(_run_thread('register-winner', lambda: _register(case), outcomes))
         assert writing.wait(10), 'registration did not reach its real transaction insert'
@@ -275,10 +282,10 @@ def test_registration_winning_transaction_refuses_contending_toggle(boundary, mo
         release.set()
         for thread in threads:
             thread.join(10)
-        case.db._conn.set_trace_callback(None)
+        case.raw._conn.set_trace_callback(None)
     assert all(not thread.is_alive() for thread in threads), 'privacy/DB lock order deadlocked'
     assert not trace_errors
-    assert outcomes['register-winner']['status'] == 'registered'
-    assert isinstance(outcomes['toggle-contender'], (ValueError, rt.RuntimeStoreError))
+    assert outcomes['register-winner'].status == 'registered'
+    assert isinstance(outcomes['toggle-contender'], (ValueError, AuthorityRefusal))
     _assert_public_unchanged(case, before)
-    assert case.db._read_one('SELECT status,last_sequence FROM worker_executions')[:] == ('registered', 0)
+    assert case.raw._read_one('SELECT status,last_sequence FROM worker_executions')[:] == ('registered', 0)

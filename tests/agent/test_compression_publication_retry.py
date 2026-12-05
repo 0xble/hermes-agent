@@ -6,7 +6,9 @@ import pytest
 
 from agent.conversation_compression import CompressionCommitFence, _attempt_stall_fallback
 from agent.conversation_compression_publication import retry_publication
-from hermes_state import SessionDB
+from persistence.conversation.sessions import NewSession
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_holder import raw_holder
 from hermes_state_errors import CompressionLeaseLostError
 from hermes_state_publication import LocalStateLockTimeout
 
@@ -26,10 +28,11 @@ def test_terminal_publication_failure_is_not_replayed(error):
 
 
 def test_busy_retry_rolls_back_each_failed_transaction_and_counts_attempted_rows(tmp_path):
-    db = SessionDB(tmp_path / "rollback.db")
+    store = open_persistence(profile_scope(home=tmp_path))
     calls = 0
     try:
-        db.create_session("s", "test")
+        store.sessions.create(NewSession(session_id="s", source="test"))
+        db = raw_holder(store)
         def publish():
             nonlocal calls
             calls += 1
@@ -45,9 +48,9 @@ def test_busy_retry_rolls_back_each_failed_transaction_and_counts_attempted_rows
         assert calls == metrics["publish_attempts"] == 3
         assert metrics["publish_rows_written"] >= 3
         assert metrics["publish_wait_ms"] >= 0 and metrics["publish_hold_ms"] > 0
-        assert db.get_session_title("s") == "published"
+        assert store.sessions.get("s").title == "published"
     finally:
-        db.close()
+        store.close()
 
 
 @pytest.mark.parametrize("outcome", ["not_admitted", "unchanged", "publication_failed"])

@@ -1,22 +1,47 @@
-"""Transcript repair for SessionDB batch appends: reconcile in-memory rows with committed SQLite rows
-(in-place sanitizer rewrites, assistant blank-row repair, concurrent-winner adoption, watermark-compaction
-clone lookup) and sync markers after commit."""
+"""Flush marker sync for transcript batch appends: after a batch commits, each live message dict takes the persist
+marker, its row's identity, timestamp and ownership version, and what the store's canonical row hands it."""
 
 from __future__ import annotations
 
+from typing import Any, Callable, Dict, List, Mapping
 import hashlib
 import sqlite3
-from typing import Any, Callable, Dict, List, Mapping
 
 from agent.context_compressor import _DB_PERSISTED_MARKER
 from agent.message_metadata import (
-    ABSORBED_MESSAGE_UIDS, CANONICAL_ROW, DB_ROW_SNAPSHOT, MESSAGE_UID, RESTORED_FROM_STORE, TOOL_CALL_UIDS, TYPED_ASK,
-    copy_identity_fields, message_uid_or_none)
+    ABSORBED_MESSAGE_UIDS, CANONICAL_ROW, DB_ROW_SNAPSHOT, MESSAGE_UID, RESTORED_FROM_STORE,
+    TOOL_CALL_UIDS, TYPED_ASK, copy_identity_fields, message_uid_or_none,
+)
 from hermes_state_common import _id_chunks, _placeholders
-from hermes_state_identity import _fill_missing_tool_call_uids, _restore_row_identity
+from persistence.sqlite.conversation._store.identity import _fill_missing_tool_call_uids, _restore_row_identity
 from hermes_state_messages import _MESSAGE_WRITE_COLUMNS, SessionMessagesMixin
 
 
+# The durable payload fields a canonical row hands a live dict, ``role`` first: every column a transcript write stores
+# except row identity, the active flag and the ones the display index, timestamp and session linkage own.
+_SYNC_FIELDS = (
+    "role",
+    "content",
+    "tool_call_id",
+    "tool_calls",
+    "tool_name",
+    "effect_disposition",
+    "token_count",
+    "finish_reason",
+    "reasoning",
+    "reasoning_content",
+    "reasoning_details",
+    "codex_reasoning_items",
+    "codex_message_items",
+    "platform_message_id",
+    "observed",
+    "_compressed_summary",
+    "api_content",
+    "display_kind",
+    "display_metadata",
+    "absorbed_message_uids",
+    "tool_call_uids",
+)
 # Durable payload columns a row-addressed rewrite may change: every INSERT column except row identity,
 # role, active flag and the ones owned by the display index / timestamp / session linkage. ``message_uid``
 # and a result row's ``tool_call_uid`` are identity too: a rewrite changes the message's content, never
@@ -42,8 +67,6 @@ _REPLAY_COLUMNS = _OWNED_COLUMNS + ("api_content", "codex_reasoning_items")
 REPLAY_SIDECARS = ("reasoning", "reasoning_content", "reasoning_details", "codex_reasoning_items", "codex_message_items")
 # Presentation-only metadata a matched (ours) row may hand to a live dict that lacks it.
 _LIVE_MISSING_METADATA = ("display_kind", "display_metadata")
-# ``message_id`` is identity the flush derived from the live dict (int there, TEXT in SQLite): never synced.
-_SYNC_FIELDS = ("role",) + _REPAIR_COLUMNS
 # Canonical-row markers: a matched row hands over only missing presentation metadata; a legacy (no-digest)
 # dict over a filled assistant row adopts only its content.
 _METADATA_ONLY = "_metadata_only"

@@ -18,9 +18,9 @@ def test_optional_archive_refusal_leaves_full_compaction_available(tmp_path, mon
         proactive_prune_tokens=1, proactive_prune_min_reclaim_tokens=0)
     compressor._session_db, compressor._session_id = store, 's'
     monkeypatch.setattr(compressor, '_micro_start_watermark', lambda held: (None, None))
-    monkeypatch.setattr('agent.context_compressor._archive_watermark_for', lambda *a: None)
-    monkeypatch.setattr('agent.conversation_compression_archive.coverage_for_commit', lambda *a: (None, None))
-    monkeypatch.setattr(compressor, '_rewrite_pruned_rows_in_place', lambda *a: None)
+    monkeypatch.setattr('agent.context_compressor._archive_watermark_for', lambda *a, **k: None)
+    monkeypatch.setattr('agent.conversation_compression_archive.coverage_for_commit', lambda *a, **k: (None, None))
+    monkeypatch.setattr(compressor, '_rewrite_pruned_rows_in_place', lambda *a, **k: None)
     messages = _conversation() if mode == 'micro' else _build(8, {0, 1, 2, 3})
     archive = Mock(wraps=store.archive_and_compact_best_effort)
     store.archive_and_compact_best_effort = archive

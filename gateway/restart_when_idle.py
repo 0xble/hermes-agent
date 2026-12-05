@@ -24,6 +24,8 @@ import logging
 import os
 import time
 
+from hermes_constants import get_hermes_home
+
 logger = logging.getLogger("gateway.run")
 
 
@@ -93,6 +95,7 @@ def _log_view(units: list[dict]) -> str:
 
 def force_stop_budgets(runner) -> None:
     """A forced restart does not drain: ``stop()`` interrupts turns, delegations and processes."""
+    runner.__dict__.setdefault("_budgets_before_force", (runner._restart_drain_timeout, runner._cron_drain_timeout))
     runner._restart_drain_timeout = 0.0
     runner._cron_drain_timeout = 0.0
 

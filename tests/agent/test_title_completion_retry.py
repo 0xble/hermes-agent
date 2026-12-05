@@ -9,7 +9,14 @@ import pytest
 
 from agent.title_generator import wait_for_title_upgrades
 from agent.turn_context import _maybe_title_session_at_turn_start, start_deferred_title_upgrade
-from hermes_state import SessionDB
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_seed import seed_session
+
+
+def _title_source(store, session_id):
+    """The session's title provenance as its stored text (``derived``/``llm``/``user``), or None when untitled."""
+    source = store.sessions.get_title_source(session_id)
+    return None if source is None else source.value
 
 
 @pytest.mark.parametrize("first_title, manual_title, expected_calls", [
@@ -25,8 +32,8 @@ def test_first_turn_completion_recovers_an_unusable_eager_title(
     reply = "The topic opening message merges its title and objective into one large heading."
     image_note = "[The user sent an image~ Here's what I can see:\nA screenshot of a topic opening message.]"
     history = [{"role": "user", "content": image_note + "\n\n" + caption}]
-    db = SessionDB(tmp_path / "state.db")
-    db.create_session(session_id="photo-topic", source="telegram")
+    db = open_persistence(profile_scope(home=tmp_path))
+    seed_session(db, session_id="photo-topic", source="telegram")
     callback = Mock()
     agent = SimpleNamespace(_session_db=db, session_id="photo-topic", _session_db_created=True,
                             platform="telegram", _on_session_title=callback)
@@ -42,12 +49,12 @@ def test_first_turn_completion_recovers_an_unusable_eager_title(
         assert generate.call_count == 1
         assert not generate.call_args.kwargs["reply_excerpt"]
         if manual_title:
-            db.set_session_title("photo-topic", manual_title)
+            db.sessions.set_title("photo-topic", manual_title)
         history.append({"role": "assistant", "content": reply})
         start_deferred_title_upgrade(agent)
         wait_for_title_upgrades(timeout=5)
         assert generate.call_count == expected_calls
-        assert db.get_session_title("photo-topic") == (manual_title or "Topic Opening Message Formatting")
+        assert db.sessions.get_title("photo-topic") == (manual_title or "Topic Opening Message Formatting")
         if expected_calls == 2:
             assert generate.call_args.kwargs["reply_excerpt"] == reply
             assert callback.call_args.args == ("Topic Opening Message Formatting", "llm")
@@ -70,8 +77,8 @@ def test_link_metadata_titles_before_reply_or_recovers_once_at_completion(
 ):
     history = [{"role": "user", "content": opener}]
     reply = "The subject is the Q3 billing dispute."
-    db = SessionDB(tmp_path / "state.db")
-    db.create_session(session_id="link-topic", source="telegram")
+    db = open_persistence(profile_scope(home=tmp_path))
+    seed_session(db, session_id="link-topic", source="telegram")
     callback = Mock()
     agent = SimpleNamespace(_session_db=db, session_id="link-topic", _session_db_created=True,
                             platform="telegram", _on_session_title=callback)
@@ -98,20 +105,20 @@ def test_link_metadata_titles_before_reply_or_recovers_once_at_completion(
         assert reply not in first_input
         if metadata:
             assert metadata in first_input
-            assert db.get_session_title("link-topic") == title
-            assert db.get_session_title_source("link-topic") == "llm"
+            assert db.sessions.get_title("link-topic") == title
+            assert _title_source(db, "link-topic") == "llm"
         else:
-            assert db.get_session_title_source("link-topic") != "llm"
+            assert _title_source(db, "link-topic") != "llm"
 
         if manual_title:
-            db.set_session_title("link-topic", manual_title)
+            db.sessions.set_title("link-topic", manual_title)
         history.append({"role": "assistant", "content": reply})
         start_deferred_title_upgrade(agent)
         wait_for_title_upgrades(timeout=5)
         expected_calls = 1 if metadata or manual_title else 2
         assert call.call_count == expected_calls
-        assert db.get_session_title("link-topic") == (manual_title or title)
-        assert db.get_session_title_source("link-topic") == ("user" if manual_title else "llm")
+        assert db.sessions.get_title("link-topic") == (manual_title or title)
+        assert _title_source(db, "link-topic") == ("user" if manual_title else "llm")
         if expected_calls == 2:
             assert reply in call.call_args.kwargs["messages"][-1]["content"]
         llm_callbacks = [event.args for event in callback.call_args_list if event.args[1] == "llm"]
@@ -129,10 +136,10 @@ def test_link_metadata_titles_before_reply_or_recovers_once_at_completion(
 def test_third_turn_finalizes_current_subject_once_without_clobbering_manual_title(
     tmp_path, monkeypatch, rejected_title, manual_during_generation,
 ):
-    db = SessionDB(tmp_path / "state.db")
-    db.create_session(session_id="active", source="telegram")
-    db.create_session(session_id="taken", source="telegram")
-    db.set_session_title("taken", "Existing Billing Topic")
+    db = open_persistence(profile_scope(home=tmp_path))
+    seed_session(db, session_id="active", source="telegram")
+    seed_session(db, session_id="taken", source="telegram")
+    db.sessions.set_title("taken", "Existing Billing Topic")
     callback = Mock()
     agent = SimpleNamespace(_session_db=db, session_id="active", _session_db_created=True,
                             platform="telegram", _on_session_title=callback)
@@ -141,7 +148,7 @@ def test_third_turn_finalizes_current_subject_once_without_clobbering_manual_tit
 
     def reject_title(message, **_kwargs):
         if manual_during_generation and message == current:
-            db.set_session_title("active", "My Manual Title")
+            db.sessions.set_title("active", "My Manual Title")
         return rejected_title
 
     generate = Mock(side_effect=reject_title)
@@ -154,13 +161,13 @@ def test_third_turn_finalizes_current_subject_once_without_clobbering_manual_tit
             _maybe_title_session_at_turn_start(agent, history)
             wait_for_title_upgrades(timeout=5)
             if index < 2:
-                assert db.get_session_title("active") == "look at this"
-                assert db.get_session_title_source("active") == "derived"
+                assert db.sessions.get_title("active") == "look at this"
+                assert _title_source(db, "active") == "derived"
             history.append({"role": "assistant", "content": "The subject is not clear yet."})
             start_deferred_title_upgrade(agent)
             wait_for_title_upgrades(timeout=5)
-        assert db.get_session_title("active") == ("My Manual Title" if manual_during_generation else current)
-        assert db.get_session_title_source("active") == ("user" if manual_during_generation else "llm")
+        assert db.sessions.get_title("active") == ("My Manual Title" if manual_during_generation else current)
+        assert _title_source(db, "active") == ("user" if manual_during_generation else "llm")
         final_callbacks = [event.args for event in callback.call_args_list if event.args[1] == "llm"]
         assert final_callbacks == ([] if manual_during_generation else [(current, "llm")])
         attempts = generate.call_count
@@ -169,7 +176,7 @@ def test_third_turn_finalizes_current_subject_once_without_clobbering_manual_tit
         start_deferred_title_upgrade(agent)
         wait_for_title_upgrades(timeout=5)
         assert generate.call_count == attempts
-        assert db.get_session_title("active") == ("My Manual Title" if manual_during_generation else current)
+        assert db.sessions.get_title("active") == ("My Manual Title" if manual_during_generation else current)
     finally:
         wait_for_title_upgrades(timeout=5)
         db.close()
@@ -185,11 +192,11 @@ def test_third_turn_finalizes_current_subject_once_without_clobbering_manual_tit
 def test_rejected_terminal_fallback_stays_provisional_and_recovers_without_more_model_calls(
     tmp_path, monkeypatch, existing, current, manual_before_recovery,
 ):
-    db = SessionDB(tmp_path / "state.db")
-    db.create_session(session_id="active", source="telegram")
+    db = open_persistence(profile_scope(home=tmp_path))
+    seed_session(db, session_id="active", source="telegram")
     for session_id, title in [("taken", existing), ("model-taken", "Taken Model Subject")]:
-        db.create_session(session_id=session_id, source="telegram")
-        db.set_session_title(session_id, title)
+        seed_session(db, session_id=session_id, source="telegram")
+        db.sessions.set_title(session_id, title)
     callback = Mock()
     agent = SimpleNamespace(_session_db=db, session_id="active", _session_db_created=True,
                             platform="telegram", _on_session_title=callback)
@@ -208,14 +215,14 @@ def test_rejected_terminal_fallback_stays_provisional_and_recovers_without_more_
             history.append({"role": "assistant", "content": "The subject is not clear yet."})
             start_deferred_title_upgrade(agent)
             wait_for_title_upgrades(timeout=5)
-        assert db.get_session_title("active") == "look at this"
-        assert db.get_session_title_source("active") == "derived"
+        assert db.sessions.get_title("active") == "look at this"
+        assert _title_source(db, "active") == "derived"
         assert [event.args for event in callback.call_args_list if event.args[1] == "llm"] == []
         attempts = generate.call_count
         assert attempts == 4  # first attempt + completion retry, then turns 2 and 3
         assert link_context.call_count == attempts
         if manual_before_recovery:
-            db.set_session_title("active", "My Manual Title")
+            db.sessions.set_title("active", "My Manual Title")
         recovery = "Q4 Invoice Reconciliation"
         history.append({"role": "user", "content": recovery})
         _maybe_title_session_at_turn_start(agent, history)
@@ -223,8 +230,8 @@ def test_rejected_terminal_fallback_stays_provisional_and_recovers_without_more_
         wait_for_title_upgrades(timeout=5)
         assert generate.call_count == attempts
         assert link_context.call_count == attempts
-        assert db.get_session_title("active") == ("My Manual Title" if manual_before_recovery else recovery)
-        assert db.get_session_title_source("active") == ("user" if manual_before_recovery else "llm")
+        assert db.sessions.get_title("active") == ("My Manual Title" if manual_before_recovery else recovery)
+        assert _title_source(db, "active") == ("user" if manual_before_recovery else "llm")
         final_callbacks = [event.args for event in callback.call_args_list if event.args[1] == "llm"]
         assert final_callbacks == ([] if manual_before_recovery else [(recovery, "llm")])
         history.append({"role": "user", "content": "A different subject"})
@@ -232,7 +239,7 @@ def test_rejected_terminal_fallback_stays_provisional_and_recovers_without_more_
         start_deferred_title_upgrade(agent)
         wait_for_title_upgrades(timeout=5)
         assert generate.call_count == attempts
-        assert db.get_session_title("active") == ("My Manual Title" if manual_before_recovery else recovery)
+        assert db.sessions.get_title("active") == ("My Manual Title" if manual_before_recovery else recovery)
     finally:
         wait_for_title_upgrades(timeout=5)
         db.close()
@@ -247,8 +254,8 @@ def test_greeting_placeholder_retries_with_the_reply(
     tmp_path, monkeypatch, reply, retry_title, expected_title, expected_source,
 ):
     history = [{"role": "user", "content": "hi"}]
-    db = SessionDB(tmp_path / "state.db")
-    db.create_session(session_id="greeting", source="telegram")
+    db = open_persistence(profile_scope(home=tmp_path))
+    seed_session(db, session_id="greeting", source="telegram")
     agent = SimpleNamespace(_session_db=db, session_id="greeting", _session_db_created=True,
                             platform="telegram")
     generate = Mock(side_effect=["Friendly greeting", retry_title])
@@ -258,14 +265,14 @@ def test_greeting_placeholder_retries_with_the_reply(
     try:
         _maybe_title_session_at_turn_start(agent, history)
         wait_for_title_upgrades(timeout=5)
-        assert db.get_session_title_source("greeting") == "derived"
+        assert _title_source(db, "greeting") == "derived"
         history.append({"role": "assistant", "content": reply})
         start_deferred_title_upgrade(agent)
         wait_for_title_upgrades(timeout=5)
         assert generate.call_count == 2
         assert generate.call_args.kwargs["reply_excerpt"] == reply
-        assert db.get_session_title("greeting") == expected_title
-        assert db.get_session_title_source("greeting") == expected_source
+        assert db.sessions.get_title("greeting") == expected_title
+        assert _title_source(db, "greeting") == expected_source
     finally:
         db.close()
 
@@ -284,8 +291,8 @@ def test_completion_attempts_report_only_the_first_failure(
     monkeypatch.setattr("agent.title_generator._title_config", dict)
     monkeypatch.setattr("agent.title_generator.title_upgrade_must_wait_for_turn", lambda *_: False)
     history = [{"role": "user", "content": "Fix topic opening formatting"}]
-    db = SessionDB(tmp_path / "state.db")
-    db.create_session(session_id="failed-title", source="cli")
+    db = open_persistence(profile_scope(home=tmp_path))
+    seed_session(db, session_id="failed-title", source="cli")
     report_failure = Mock()
     agent = SimpleNamespace(_session_db=db, session_id="failed-title", _session_db_created=True,
                             platform="cli", **{failure_sink: report_failure})
@@ -325,7 +332,7 @@ def test_completion_retry_is_bounded_and_waits_off_the_turn_path(
     history = [{"role": "user", "content": "Fix topic opening formatting"} for _ in range(user_turns)]
     generate = Mock()
     monkeypatch.setattr("agent.title_generator._hold_until_reply_enabled", lambda: hold)
-    monkeypatch.setattr("agent.title_generator._has_upgraded_title", lambda *_: False)
+    monkeypatch.setattr("agent.title_generator._has_upgraded_title", lambda *_, **__: False)
     monkeypatch.setattr("agent.title_generator.auto_title_session", generate)
     try:
         deferred = defer_title_completion_retry(

@@ -1583,12 +1583,6 @@ def test_skipped_turn_stays_gated_after_instrumented_turn_ends(direct_runtime):
     coordinator.release_conversation(lease)
 
 
-
-
-
-
-
-
 @pytest.mark.parametrize(
     "terminal",
     ["return", "exception", "cancelled", "timeout"],
@@ -1615,6 +1609,7 @@ def test_subagent_agent_boundary_closes_its_own_scope(
     child_agent = SimpleNamespace(
         session_id="child",
         platform="subagent",
+        _detached_fork_origin="",
         _parent_session_id="parent",
         _session_db=None,
         _conversation_root_id=lambda: "parent",
@@ -2847,8 +2842,8 @@ def test_install_snapshot_is_daily_and_carries_only_bucketed_counts(
     lifecycle.invoke_hook("pre_llm_call", **event)
     lifecycle.finalize_session(session_id="t3")
 
-    [snapshot] = _stored_counters(tmp_path)["hermes.install.snapshot"]
-    assert snapshot == {
+    [snapshot] = _stored_counters(tmp_path)["hermes.install.snapshot"]  # group chats, hosting: own files
+    assert {k: v for k, v in snapshot.items() if not k.startswith(("group_chat_", "hosting"))} == {
         "cron_job_count_bucket": "0", "display_language": "en", "install_age_bucket": snapshot["install_age_bucket"],
         "main_provider": "none", "mcp_server_count_bucket": "1", "memory_provider": "plugin",
         "messaging_platform_count_bucket": "0", "plugin_count_bucket": "3_to_5",

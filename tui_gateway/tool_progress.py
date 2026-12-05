@@ -3,10 +3,17 @@ projection. Bodies are rebound onto server.py's globals (method_ctx.bind_module)
 
 from __future__ import annotations
 
+if False:
+    from .server import (
+        _publish_session_control_snapshot,
+        _publish_session_frame,
+    )
+
 import json
 import logging
 
 from .method_ctx import bind_module
+from .store_handles import _persistence_for
 
 # Bound copies resolve these on server.py; the module's own (imported directly) needs them too.
 logger = logging.getLogger(__name__)
@@ -63,7 +70,7 @@ def _tool_args_text(args: dict) -> str:
 
 def _tool_result_text(result: object) -> str:
     def render():
-        from agent.tool_dispatch_helpers import _multimodal_text_summary
+        from session_rules.turns import _multimodal_text_summary
         return _multimodal_text_summary(result)
 
     return _verbose_text(render, lambda: str(result))
@@ -164,19 +171,19 @@ def _attach_todo_state(payload: dict, session: dict) -> dict:
 def _todo_state_from_db(db, session_id: str) -> dict | None:
     """Cold-resume Todo snapshot without the REST page or model-history limits."""
     from tools.todo_tool import MAX_TODO_RESULT_CHARS
-    getter = getattr(db, "get_latest_todo_result", None)
-    if not callable(getter):
-        return None
-    try:
-        content = getter(session_id)
-        if not isinstance(content, str) or len(content) > MAX_TODO_RESULT_CHARS:
+    with _persistence_for(db) as persistence:
+        if persistence is None:
             return None
-        return _normalize_todo_state(json.loads(content))
-    except (TypeError, ValueError):
-        return None
-    except Exception:
-        logger.debug("failed to read persisted todo state", exc_info=True)
-        return None
+        try:
+            content = persistence.messages.latest_todo_result(session_id, max_chars=MAX_TODO_RESULT_CHARS)
+            if not isinstance(content, str) or len(content) > MAX_TODO_RESULT_CHARS:
+                return None
+            return _normalize_todo_state(json.loads(content))
+        except (TypeError, ValueError):
+            return None
+        except Exception:
+            logger.debug("failed to read persisted todo state", exc_info=True)
+            return None
 
 
 def _todo_state_from_history(history) -> dict | None:

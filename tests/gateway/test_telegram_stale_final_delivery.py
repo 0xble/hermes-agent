@@ -7,8 +7,9 @@ import pytest
 
 from gateway.config import PlatformConfig
 from gateway.platforms.base import SendResult
-from hermes_state import SessionDB
+from persistence_assembly import open_persistence, profile_scope
 from plugins.platforms.telegram.adapter import TelegramAdapter
+from tests.fixtures.storage_seed import seed_session
 
 
 @pytest.mark.asyncio
@@ -96,16 +97,16 @@ async def test_deleted_private_topic_final_prunes_only_its_stale_binding(tmp_pat
     from telegram.error import BadRequest
 
     chat_id, deleted_topic, live_topic = "2027045491", "150565", "150999"
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = open_persistence(profile_scope(home=tmp_path))
     try:
         for thread_id in (deleted_topic, live_topic):
-            db.create_session(session_id=f"session-{thread_id}", source="telegram", user_id=chat_id)
-            db.bind_telegram_topic(
+            seed_session(db, f"session-{thread_id}", "telegram", user_id=chat_id)
+            db.routing.bind_topic(
                 chat_id=chat_id, thread_id=thread_id, user_id=chat_id,
                 session_key=f"agent:main:telegram:dm:{chat_id}:{thread_id}", session_id=f"session-{thread_id}",
             )
         adapter = TelegramAdapter(PlatformConfig(enabled=True, token="test-token"))
-        adapter.set_session_store(SimpleNamespace(_db=db))
+        adapter.set_session_store(SimpleNamespace(_db=db, persistence=db))
         adapter._bot = SimpleNamespace(send_message=AsyncMock(side_effect=[
             BadRequest("Message thread not found"),
             BadRequest("Message thread not found"),
@@ -122,7 +123,7 @@ async def test_deleted_private_topic_final_prunes_only_its_stale_binding(tmp_pat
         )
 
         assert result.success is True
-        assert db.get_telegram_topic_binding(chat_id=chat_id, thread_id=deleted_topic) is None
-        assert db.get_telegram_topic_binding(chat_id=chat_id, thread_id=live_topic) is not None
+        assert db.routing.get_topic_binding(chat_id=chat_id, thread_id=deleted_topic) is None
+        assert db.routing.get_topic_binding(chat_id=chat_id, thread_id=live_topic) is not None
     finally:
         db.close()

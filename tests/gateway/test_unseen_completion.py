@@ -3,10 +3,17 @@ from types import SimpleNamespace
 
 import pytest
 
+from gateway.session_authority import admission_row
 from gateway.session_automation_retry import unseen_completion
 from gateway.session_contract import SessionRef
-from hermes_state_runtime import list_session_admissions
+from gateway.session_persistence import authority_persistence
 from tests.gateway.test_automation_notification_category import _native_owner
+
+
+def list_session_admissions(authority, *, session_id, pending_only=True):
+    """The session's admission rows, as the authority's store lists them."""
+    return [admission_row(row) for row in authority_persistence(authority).admissions.list(
+        session_id=session_id, pending_only=pending_only)]
 
 
 # The executor wrapper always stamps ``tools`` with the agent's catalog, even when nothing ran
@@ -54,6 +61,8 @@ async def test_preempted_delegation_replays_the_same_native_admission(tmp_path, 
     ref = SessionRef(authority.profile_id, metadata['gateway_session_id'])
     clock = SimpleNamespace(now=1000.0)
     monkeypatch.setattr(retry, 'time', SimpleNamespace(time=lambda: clock.now))
+    # The typed store stamps the retry clock itself.
+    monkeypatch.setattr('persistence.sqlite.authority._automation_retry.time', SimpleNamespace(time=lambda: clock.now))
     seen = []
 
     async def execute(event):
@@ -78,19 +87,19 @@ async def test_preempted_delegation_replays_the_same_native_admission(tmp_path, 
         assert await runner._inject_watch_notification('Finished research', event) is True
         first, _ = await authority._claim_next(ref, authority.sessions[ref.session_id])
         assert await authority._execute_claimed(ref, authority.sessions[ref.session_id], first) == (None, 'deferred')
-        queued, = list_session_admissions(authority.db, session_id=ref.session_id)
+        queued, = list_session_admissions(authority, session_id=ref.session_id)
         assert queued['admission_id'] == first['admission_id']
         assert queued['status'] == 'queued'
-        assert retry.retry_state(authority.db, first['admission_id']) == {'attempt': 1, 'due_at': 1010.0}
+        assert retry.retry_state(authority.persistence, first['admission_id']) == {'attempt': 1, 'due_at': 1010.0}
         assert seen == []
 
         clock.now = 1010.0
         await authority._drain(ref)
         assert len(seen) == 1 and 'Finished research' in seen[0]
-        assert list_session_admissions(authority.db, session_id=ref.session_id) == []
-        assert retry.retry_state(authority.db, first['admission_id']) == {}
+        assert list_session_admissions(authority, session_id=ref.session_id) == []
+        assert retry.retry_state(authority.persistence, first['admission_id']) == {}
         assert await runner._inject_watch_notification('Finished research', event) is True
         await authority._drain(ref)
         assert len(seen) == 1
     finally:
-        authority.db.close()
+        authority.runner.session_store.close_all_db_handles()

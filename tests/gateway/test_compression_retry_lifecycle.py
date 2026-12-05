@@ -8,17 +8,21 @@ import pytest
 
 from gateway.bot_loop_guard import BotLoopGuard, BotLoopGuardSettings
 from gateway.platforms.base import MessageType, ProcessingOutcome
-from hermes_state import SessionDB
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_seed import seed_session
 from tests.gateway.test_session_hygiene import _make_cooldown_runner
 from tests.waiting import async_wait_until
 
 
 @pytest.fixture
 def locked_lane(monkeypatch, tmp_path):
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = open_persistence(profile_scope(home=tmp_path))
     sid = "retry-lifecycle"
-    db.create_session(sid, "telegram")
+    seed_session(db, sid, "telegram")
     runner, adapter, event = _make_cooldown_runner(monkeypatch, tmp_path, MagicMock, db, sid)
+    # The real storage interface handle on the lane's state.db, which the compression gate reads.
+    runner._session_db = db
+    monkeypatch.setattr(type(runner), "persistence", db)
     key = runner.session_store.get_or_create_session.return_value.session_key
     monkeypatch.setattr(runner, "_lookup_session_id_under_store_lock", lambda *_: sid)
     runner._handle_message_with_agent = AsyncMock(return_value="actual reply")
@@ -26,9 +30,9 @@ def locked_lane(monkeypatch, tmp_path):
     adapter._start_typing_refresh = MagicMock(return_value=None)
     adapter._stop_typing_refresh = AsyncMock()
     adapter._fire_post_delivery_callback = AsyncMock()
-    assert db.try_acquire_compression_lock(sid, "worker")
+    assert db.coordination.try_acquire_compression_lock(session_id=sid, holder="worker")
     yield runner, adapter, event, key, db, sid
-    db.release_compression_lock(sid, "worker")
+    db.coordination.release_compression_lock(session_id=sid, holder="worker")
     db.close()
 
 
@@ -50,7 +54,7 @@ async def test_outbox_admission_stays_pending_across_compression_retries(locked_
         turn_id = turn_id or event._outbox_turn_id
         assert event._outbox_turn_id == turn_id
         assert store.lookup("default", "telegram", event_id, event_kind(event)) == (turn_id, None)
-    db.release_compression_lock(sid, "worker")
+    db.coordination.release_compression_lock(session_id=sid, holder="worker")
     assert await runner._handle_message(event) == "actual reply"
     assert store.lookup("default", "telegram", event_id, event_kind(event)) == (turn_id, "completed")
     runner._handle_message_with_agent.assert_awaited_once()
@@ -108,7 +112,7 @@ async def test_retry_admits_native_input_once(locked_lane, monkeypatch, probe):
         assert rewrites == ["hello"]
         assert event.text == "prefix:hello"
         runner._scale_to_zero_note_real_inbound.assert_called_once_with()
-    db.release_compression_lock(sid, "worker")
+    db.coordination.release_compression_lock(session_id=sid, holder="worker")
     assert await runner._handle_message(event) == "actual reply"
     runner._handle_message_with_agent.assert_awaited_once()
     runner._run_post_turn_hooks.assert_awaited_once()
@@ -143,7 +147,7 @@ async def test_retry_has_one_pending_adapter_lifecycle(locked_lane):
         adapter._fire_post_delivery_callback.assert_not_awaited()
         runner._handle_message_with_agent.assert_not_awaited()
         assert adapter.sent == []
-        db.release_compression_lock(sid, "worker")
+        db.coordination.release_compression_lock(session_id=sid, holder="worker")
         await async_wait_until(lambda: bool(adapter.on_processing_complete.await_count), timeout=10)
         adapter.on_processing_complete.assert_awaited_once_with(event, ProcessingOutcome.SUCCESS)
         assert [sent["content"] for sent in adapter.sent] == ["actual reply"]
@@ -172,7 +176,7 @@ async def test_deferred_head_cannot_absorb_same_sender_text(locked_lane, mode, h
         assert await runner._handle_message(head) is None
         assert adapter._pending_messages[key] is head
         # The lock can commit before the retained head's retry backoff expires.
-        db.release_compression_lock(sid, "worker")
+        db.coordination.release_compression_lock(session_id=sid, holder="worker")
         await adapter._handle_message_while_active(human, key)
         await adapter._flush_text_debounce_now(key)
         assert adapter._pending_messages[key] is head
@@ -237,7 +241,7 @@ async def test_later_inputs_follow_retained_retry(locked_lane, mode, lock_bounda
     adapter.set_message_handler(runner._handle_message)
     try:
         if lock_boundary == "buffered":
-            db.release_compression_lock(sid, "worker")
+            db.coordination.release_compression_lock(session_id=sid, holder="worker")
         await adapter.handle_message(event)
         if lock_boundary == "buffered":
             await async_wait_until(model_started.is_set, timeout=10)
@@ -255,7 +259,7 @@ async def test_later_inputs_follow_retained_retry(locked_lane, mode, lock_bounda
         await adapter.handle_message(second)
         if lock_boundary == "buffered":
             assert adapter._text_debounce_store()[key].event is second
-            assert db.try_acquire_compression_lock(sid, "worker")
+            assert db.coordination.try_acquire_compression_lock(session_id=sid, holder="worker")
         await adapter.handle_message(third)
         await adapter._flush_text_debounce_now(key)
         if lock_boundary == "buffered":
@@ -268,7 +272,7 @@ async def test_later_inputs_follow_retained_retry(locked_lane, mode, lock_bounda
         assert adapter._session_tasks[key] is owner and not owner.done()
         adapter.on_processing_start.assert_awaited_once_with(event)
         assert adapter.sent == []
-        db.release_compression_lock(sid, "worker")
+        db.coordination.release_compression_lock(session_id=sid, holder="worker")
         model_release.set()
         await async_wait_until(lambda: len(executed) == len(expected), timeout=10)
         assert executed == expected

@@ -43,7 +43,9 @@ class ProcessRegistry:
 
         One ``execute()`` per tick: the read command also reports the process
         status (see ``log_delta_command``). Sandboxes rate-limit exec starts."""
-        from tools.process_registry import shlex, time, parse_log_delta_reply, fallback_exit_code
+        import shlex
+        import time
+        from tools.process_registry_env_log import fallback_exit_code, parse_log_delta_reply
         registry = cast("ConcreteProcessRegistry", self)
         q = shlex.quote
         # Byte offset already read from the log (bytes, not chars: the shell counts bytes).
@@ -52,9 +54,9 @@ class ProcessRegistry:
             time.sleep(2)
             try:
                 # Read only the bytes written since the last poll, plus the process status.
-                raw = env.execute(
+                raw = env.execute(  # absolute paths only: "/" survives the job deleting its cwd
                     registry._log_delta_command(q(log_path), prev_output_bytes, q(pid_path), q(exit_path)),
-                    timeout=10).get("output", "")
+                    cwd="/", timeout=10).get("output", "")
                 reply = parse_log_delta_reply(raw)
                 delta = reply.delta if reply else ""
                 if reply:

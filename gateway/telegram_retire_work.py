@@ -10,10 +10,10 @@ import hashlib
 import json
 import logging
 import re
-from dataclasses import replace
+from dataclasses import asdict, replace
 from hermes_platform.resolver import locate_command
 
-from gateway.telegram_retire import save
+from gateway.telegram_retire import save, topic_store
 from gateway.telegram_retire_context import authored_definition, context_identity, task_context
 
 
@@ -157,8 +157,11 @@ async def inventory(runner, source, state) -> list[dict]:
 
 async def destination(runner, source, selector):
     """Use the existing exact-title/live-binding lookup, not recency or word overlap."""
-    candidates = await runner._session_db.list_live_telegram_topic_title_candidates(
+    store = await asyncio.to_thread(topic_store, runner)
+    matches = await store.aio.routing.live_topic_title_candidates(
         chat_id=str(source.chat_id), topic_name=selector, profile_name=source.profile or "default")
+    # The destination is recorded in the retirement state (JSON): the binding row plus the matched title.
+    candidates = [{**asdict(match.binding), "title": match.title} for match in matches]
     candidates = [candidate for candidate in candidates if str(candidate["thread_id"]) != str(source.thread_id)]
     if len(candidates) != 1:
         raise ValueError(f"Owner '{selector}' is not 1 unambiguous live topic in this chat.")
@@ -171,7 +174,6 @@ async def destination(runner, source, selector):
     if pending and pending["phase"] not in {"cancelled", "done", "failed"}:
         raise ValueError(f"Owner '{selector}' is also retiring.")
     return candidate
-
 
 def handoff_key(state, item):
     # Relay accepts a <=200-character plain token, not task/route addresses.

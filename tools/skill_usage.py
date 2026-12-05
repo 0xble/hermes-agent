@@ -737,7 +737,7 @@ def _find_external_skill_dir(skill_name: str) -> Optional[Path]:
 # lock stalled returns for minutes), so the view path enqueues and one daemon worker applies bumps in order.
 # Readers of the sidecar (reports, get_record) and process exit call flush_pending_bumps() so counts stay exact.
 _SLOW_BUMP_SECONDS = 2.0
-_pending: "queue.SimpleQueue[Any]" = queue.SimpleQueue()
+_pending: queue.SimpleQueue[Any] = queue.SimpleQueue()
 _worker_lock = threading.Lock()
 _worker: Optional[threading.Thread] = None
 

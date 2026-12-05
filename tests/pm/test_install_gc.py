@@ -362,6 +362,21 @@ def test_lock_timeout_reader_is_fenced_from_install_gc(monkeypatch, tmp_path):
     assert state.is_dir()
 
 
+def test_activation_does_not_record_use_without_a_selected_environment(monkeypatch, tmp_path):
+    from pm.environments import activate_dependencies
+
+    _setup(monkeypatch, tmp_path)
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    record = record_install_use(checkout)
+    _age(record, 1_000)
+    before = record.stat().st_mtime_ns
+
+    activate_dependencies(checkout)
+
+    assert record.stat().st_mtime_ns == before
+
+
 def test_limit_bounds_removals_per_pass(monkeypatch, tmp_path):
     import time
 

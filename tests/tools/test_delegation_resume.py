@@ -31,6 +31,7 @@ from tools.delegate_tool import _handle_control_action, delegate_task
 @pytest.fixture(autouse=True)
 def _ledger(tmp_path, monkeypatch):
     """Point the durable ledger at a throwaway state.db for every test."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setattr(ad, "_db_path", lambda: tmp_path / "state.db")
     yield
 

@@ -13,29 +13,24 @@
  * the other Webapp journeys; needs `pnpm run build:webapp` and a Chromium Playwright can launch.
  */
 
-import * as fs from 'node:fs'
 import * as path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 
-import { type Browser, type BrowserContext, chromium, expect, type Page, test } from '@playwright/test'
+import { type Browser, type BrowserContext, expect, type Page, test } from '@playwright/test'
 
 import {
   backendProcesses,
   composer,
   type CoreSandbox,
-  createCoreSandbox,
   currentSessionId,
-  DESKTOP_ROOT,
-  freePort,
   recordWebSockets,
   renderedTranscript,
-  sandboxProcesses,
   send,
   storedSessionForMarker,
   webappLaunchLink,
-  writeProviderHome
+  withWebapp
 } from './harness'
-import { gate, type Gate, type ScriptedProvider, startScriptedProvider } from './provider'
+import { gate, type Gate, type ScriptedProvider } from './provider'
 
 const nonce = Math.random()
   .toString(36)
@@ -223,78 +218,10 @@ async function phoneReopens(phone: Phone, sandbox: CoreSandbox): Promise<{ tab: 
   return { tab, newestPage }
 }
 
-async function withWebapp(
-  label: string,
-  body: (sandbox: CoreSandbox, provider: ScriptedProvider, browser: Browser) => Promise<void>
-) {
-  test.skip(process.platform !== 'linux', 'runs with the other Webapp journeys (Linux CI)')
-  expect(
-    fs.existsSync(path.join(DESKTOP_ROOT, 'dist-webapp', 'index.html')),
-    'the Webapp renderer is built (pnpm run build:webapp)'
-  ).toBe(true)
-
-  const provider = await startScriptedProvider()
-  const sandbox = createCoreSandbox(label)
-  writeProviderHome(sandbox.hermesHome, provider.url)
-  // todo_list is deferred behind tool_search by default; the scripted model calls it directly.
-  // The 4 x 32 tool rounds cross the 64k sandbox window's compaction threshold mid-turn, and the
-  // compacted transcript re-keys the scripted turn (run 45783683759). Journal replay is this spec's
-  // contract; lineage-compaction-prompt.spec.ts owns compaction inside a turn.
-  fs.appendFileSync(
-    path.join(sandbox.hermesHome, 'config.yaml'),
-    `\nwebapp:\n  enabled: true\n  port: ${await freePort()}\ntools:\n  tool_search:\n    defer: []\n` +
-      `compression:\n  enabled: false\n`
-  )
-  let browser: Browser | null = null
-  let failed = false
-
-  try {
-    browser = await chromium.launch({ executablePath: process.env.HERMES_E2E_CHROMIUM || undefined })
-    await body(sandbox, provider, browser)
-  } catch (error) {
-    failed = true
-
-    throw error
-  } finally {
-    await browser?.close().catch(() => undefined)
-
-    for (const proc of sandboxProcesses(sandbox)) {
-      try {
-        process.kill(proc.pid, 'SIGKILL')
-      } catch {
-        /* already gone */
-      }
-    }
-
-    await provider.close()
-
-    try {
-      keepGatewayLogsOnFailure(sandbox, failed)
-    } catch (error) {
-      // Best-effort diagnostics: never replace the test's own failure or skip cleanup.
-      console.warn('could not keep the gateway logs', error)
-    } finally {
-      sandbox.cleanup()
-    }
-  }
-}
-
-// The sandbox is deleted on cleanup, taking the gateway's own account of a stalled turn with it.
-// Copy its logs into the test's output directory, which CI uploads on failure. test.info().status
-// still reads 'passed' inside the body, so the caller reports the failure.
-function keepGatewayLogsOnFailure(sandbox: CoreSandbox, failed: boolean) {
-  if (!failed) {
-    return
-  }
-
-  const info = test.info()
-
-  const logs = path.join(sandbox.hermesHome, 'logs')
-
-  if (fs.existsSync(logs)) {
-    fs.cpSync(logs, info.outputPath('gateway-logs'), { recursive: true })
-  }
-}
+// The 4 x 32 tool rounds cross the 64k sandbox window's compaction threshold mid-turn, and the
+// compacted transcript re-keys the scripted turn (run 45783683759). Journal replay is this spec's
+// contract; lineage-compaction-prompt.spec.ts owns compaction inside a turn. Both journeys here run with it off.
+const JOURNAL_CONFIG = `compression:\n  enabled: false\n`
 
 test('a Webapp tab that died mid-turn does not replay that turn after the newest reply', async () => {
   test.setTimeout(480_000)
@@ -371,7 +298,7 @@ test('a Webapp tab that died mid-turn does not replay that turn after the newest
     } finally {
       hold.open()
     }
-  })
+  }, JOURNAL_CONFIG)
 })
 
 test('a Webapp tab whose gateway died mid-turn still shows the streamed reply after a restart', async () => {
@@ -399,5 +326,5 @@ test('a Webapp tab whose gateway died mid-turn still shows the streamed reply af
     } finally {
       hold.open()
     }
-  })
+  }, JOURNAL_CONFIG)
 })

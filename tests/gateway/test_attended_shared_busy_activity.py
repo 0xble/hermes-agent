@@ -224,7 +224,8 @@ async def test_busy_bot_budget_is_not_charged_again_at_fifo_commit(shared_busy, 
 @pytest.mark.asyncio
 async def test_native_retry_retains_original_receipt_but_changed_content_still_conflicts(shared_busy):
     from gateway.session_ingress_media import ingress_fingerprint, reconcile_native_retry
-    from hermes_state_runtime import RuntimeStoreError, admit_session_input
+    from gateway.session_authority import admission_row
+    from persistence.core.errors import AuthorityRefusal
 
     env = shared_busy
     event = MessageEvent(text='repeatable', source=env.source, message_id='retry')
@@ -238,18 +239,20 @@ async def test_native_retry_retains_original_receipt_but_changed_content_still_c
     assert ingress_fingerprint(retry) == ingress_fingerprint(original)
 
     def admit(payload):
-        resolved = reconcile_native_retry(env.owner.authority.db, principal_id=row['principal_id'],
+        store = env.owner.authority.persistence
+        resolved = reconcile_native_retry(store, principal_id=row['principal_id'],
             session_id=row['target_session_id'], request_id=row['request_id'], payload=payload)
-        return admit_session_input(env.owner.authority.db, epoch=env.owner.authority.epoch,
+        record, _created = store.admissions.admit(epoch=env.owner.authority.epoch,
             principal_id=row['principal_id'], session_id=row['target_session_id'],
-            request_id=row['request_id'], payload=resolved), resolved
+            request_id=row['request_id'], payload=resolved)
+        return admission_row(record), resolved
 
     receipt, resolved = await asyncio.to_thread(admit, retry)
     assert receipt['admission_id'] == row['admission_id']
     assert resolved == retry  # reconciliation only owns media, not local receipt identity
     assert receipt['payload'] == original
     retry['text'] = 'changed'
-    with pytest.raises(RuntimeStoreError, match='admission_conflict'):
+    with pytest.raises(AuthorityRefusal, match='admission_conflict'):
         await asyncio.to_thread(admit, retry)
 
 

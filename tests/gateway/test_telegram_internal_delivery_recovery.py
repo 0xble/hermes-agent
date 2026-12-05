@@ -67,11 +67,13 @@ def _failed_row(oid, profile="default", error="send_path_degraded"):
 
 
 def _state(oid):
-    with ledger._connect() as conn:
-        return conn.execute(
+    from tests.fixtures.storage_holder import raw_holder
+    with ledger._store() as ledger_store, raw_holder(ledger_store)._read_ctx() as conn:
+        row = conn.execute(
             "SELECT state, attempts FROM delivery_obligations WHERE obligation_id=?",
             (oid,),
         ).fetchone()
+        return None if row is None else tuple(row)
 
 
 @pytest.mark.asyncio

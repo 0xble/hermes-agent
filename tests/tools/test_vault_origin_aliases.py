@@ -60,9 +60,21 @@ def _fill_patches(monkeypatch, backend, page_origin="https://login.gusto.com"):
     monkeypatch.setattr(vault, "_eval_js", lambda *_: {"success": True, "result": json.dumps([
         {"type": "password", "autocomplete": "current-password", "index": 0},
     ])})
-    monkeypatch.setattr(vault, "_eval_js_secret", lambda *_: {
-        "success": True, "result": json.dumps({"filled": 1}),
+    # The write, then the read-back that proves the page kept it.
+    monkeypatch.setattr(vault, "_eval_js_secret", lambda _task, expression: {
+        "success": True, "result": json.dumps(
+            {"landed": 1, "reverted": 0, "missing": []} if "reverted" in expression else {"filled": 1}),
     })
+
+
+def _recording_secret_eval(writes):
+    """A secret-eval stub that records the writes and answers the read-back that follows each one."""
+    def evaluate(*args):
+        if "reverted" in args[1]:
+            return {"success": True, "result": json.dumps({"landed": 1, "reverted": 0, "missing": []})}
+        writes.append(args)
+        return {"success": True, "result": json.dumps({"filled": 1})}
+    return evaluate
 
 
 def test_saved_origin_refuses_extra_signin_origin_without_alias(monkeypatch):
@@ -468,9 +480,7 @@ def test_alias_removed_during_confirmation_refuses_fill(monkeypatch):
     _fill_patches(monkeypatch, backend)
     config = {"vault": {"origin_aliases": {"op:revoke-id": ["https://login.gusto.com"]}}}
     writes, prompts = [], []
-    monkeypatch.setattr(vault, "_eval_js_secret", lambda *args: writes.append(args) or {
-        "success": True, "result": json.dumps({"filled": 1}),
-    })
+    monkeypatch.setattr(vault, "_eval_js_secret", _recording_secret_eval(writes))
 
     def _confirm(*args):
         prompts.append(args)
@@ -507,9 +517,7 @@ def test_alias_removed_from_config_file_during_confirmation_is_not_served_stale(
     backend = _Backend(_meta(handle="op:file-revoke-id"))
     _fill_patches(monkeypatch, backend)
     writes = []
-    monkeypatch.setattr(vault, "_eval_js_secret", lambda *args: writes.append(args) or {
-        "success": True, "result": json.dumps({"filled": 1}),
-    })
+    monkeypatch.setattr(vault, "_eval_js_secret", _recording_secret_eval(writes))
 
     def _confirm(*_):
         config_path.write_text(json.dumps({"vault": {"origin_aliases": {}}}) + "\n", encoding="utf-8")
@@ -528,9 +536,7 @@ def test_alias_still_present_after_confirmation_fills(monkeypatch):
     backend = _Backend(_meta(handle="op:kept-id"))
     _fill_patches(monkeypatch, backend)
     writes, loads = [], []
-    monkeypatch.setattr(vault, "_eval_js_secret", lambda *args: writes.append(args) or {
-        "success": True, "result": json.dumps({"filled": 1}),
-    })
+    monkeypatch.setattr(vault, "_eval_js_secret", _recording_secret_eval(writes))
     config = {"vault": {"origin_aliases": {"op:kept-id": ["https://login.gusto.com"]}}}
     with patch("hermes_cli.config.load_config_readonly", side_effect=lambda: loads.append(1) or config):
         result = json.loads(vault.browser_vault_fill(backend.meta.id, task_id="kept"))

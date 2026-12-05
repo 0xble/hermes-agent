@@ -4,7 +4,8 @@ import logging
 
 from gateway.bot_peer_notices import automatic_notices_allowed
 from gateway.config import Platform
-from hermes_state_runtime import RuntimeStoreError, get_session_admission, list_session_admissions
+from gateway.session_persistence import authority_persistence
+from persistence.core.errors import AuthorityRefusal
 
 logger = logging.getLogger(__name__)
 NOTICE = ('An interrupted turn was not re-run. Its actions may have taken effect; '
@@ -43,8 +44,10 @@ async def settle_lost_chat(authority, ref, live):
     if not _enabled(authority) or authority._drain_stopping(ref, live):
         return False
     route_epoch = authority.route_epoch(live.route)
-    rows = await asyncio.to_thread(list_session_admissions, authority.db, session_id=ref.session_id)
-    row = next((row for row in rows if row['status'] == 'unknown'), None)
+    from gateway.session_authority import admission_row
+    admissions = authority_persistence(authority).admissions
+    records = await asyncio.to_thread(admissions.list, session_id=ref.session_id)
+    row = admission_row(next((record for record in records if record.status == 'unknown'), None))
     if row is None:
         return True  # a concurrent resolver removed the fence after the failed claim
     if not eligible(authority, live, row):
@@ -55,7 +58,7 @@ async def settle_lost_chat(authority, ref, live):
     try:
         source, _ = await check_native_route(runner, row['payload'], authority.physical_target(ref),
                                              live.source, adapter)
-    except RuntimeStoreError as exc:
+    except AuthorityRefusal as exc:
         logger.info('Lost chat admission %s still paused (%s)', row['admission_id'], exc.reason)
         return False
     if (not automatic_notices_allowed(source) or authority._drain_stopping(ref, live)
@@ -66,10 +69,10 @@ async def settle_lost_chat(authority, ref, live):
     try:
         resolved = await authority.resolve_unknown_as_owner(ref, admission, row['generation'],
                                                             notice=NOTICE, require_unknown=True)
-    except RuntimeStoreError as exc:
+    except AuthorityRefusal as exc:
         if exc.reason in ('stale_generation', 'not_found'):
-            current = await asyncio.to_thread(get_session_admission, authority.db, admission_id=admission)
-            return current is None or current['status'] != 'unknown'
+            current = await asyncio.to_thread(admissions.get, admission_id=admission)
+            return current is None or current.status != 'unknown'
         logger.warning('Lost chat admission %s still paused (%s)', admission, exc.reason)
         return False
     if not resolved:  # no durable write, e.g. an incognito session

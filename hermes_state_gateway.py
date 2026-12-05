@@ -1111,7 +1111,7 @@ class SessionGatewayMixin:
         CLI ``/model``), then top-level ``provider``/``base_url``/``api_mode`` (TUI), with
         ``billing_provider`` filling a missing provider so sessions that never ran ``/model``
         still restore the provider that served them. Empty dict on parse failure — resume uses ambient config."""
-        from hermes_state import _BARE_BILLING_PROVIDERS
+        from persistence.gateway.routing import BARE_BILLING_PROVIDERS as _BARE_BILLING_PROVIDERS
         raw = (session_meta or {}).get("model_config")
         if isinstance(raw, str):
             try:

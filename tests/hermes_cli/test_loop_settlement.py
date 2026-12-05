@@ -3,8 +3,29 @@
 import pytest
 
 from hermes_cli import goals, loops
+from persistence.conversation.sessions import NewSession
+from persistence_assembly import close_stores_under, open_persistence, profile_scope
+from tests.fixtures.storage_holder import raw_holder
 
 pytest_plugins = ["tests.hermes_cli.test_loops"]
+
+
+@pytest.fixture
+def hermes_home(tmp_path, monkeypatch):
+    """Isolated HERMES_HOME so state_meta writes don't clobber the real one (test_loops' fixture, on persistence)."""
+    from pathlib import Path
+
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    # These tests own fresh temporary DB files, never live process-held generations; enumerating every host FD on
+    # each open/close dominates the loop tests on macOS.
+    monkeypatch.setattr("persistence.sqlite._state.dbfile._iter_darwin_fd_targets", lambda: iter(()))
+    goals._DB_CACHE.clear()
+    yield home
+    goals._DB_CACHE.clear()
+    close_stores_under(home)
 
 
 @pytest.mark.parametrize("verdict", ["continue", "done", "blocked"])
@@ -141,7 +162,7 @@ def test_stale_revision_is_rejected_without_erasing_the_winner(hermes_home, monk
     if timing == "before":
         publish_winner()
     else:
-        db = loops._get_session_db()
+        db = raw_holder(loops._get_session_db())
         execute = db._execute_write
         armed = True
         def interleave(write, *args, **kwargs):
@@ -170,7 +191,7 @@ def test_loop_cas_validates_entry_and_noop_commit(hermes_home, monkeypatch, oper
     original = manager.set("Check the deployment", interval_seconds=300)
     if operation == "settle":
         assert manager.fire_tick()
-    db = loops._get_session_db()
+    db = raw_holder(loops._get_session_db())
     if timing == "legacy_entry":
         original.mutation_id = ""
         db.set_meta("loop:loop-boundary", original.to_json())
@@ -230,7 +251,7 @@ def test_conflict_cleanup_cannot_release_another_claim(hermes_home, monkeypatch,
     manager.set("Check the deployment", interval_seconds=300, until="healthy")
     assert manager.fire_tick()
     original = loops.load_loop(manager.session_id)
-    db = loops._get_session_db()
+    db = raw_holder(loops._get_session_db())
     saved = []
 
     def judge(*args, **kwargs):
@@ -276,10 +297,9 @@ def test_conflict_cleanup_cannot_release_another_claim(hermes_home, monkeypatch,
 @pytest.mark.parametrize("owner", ["same", "other"])
 @pytest.mark.parametrize("change", ["pause", "clear", "replace"])
 def test_loop_preserves_same_manager_controls_after_commit(tmp_path, monkeypatch, operation, owner, change):
-    from hermes_state import SessionDB
-
-    db = SessionDB(tmp_path / "state.db")
-    monkeypatch.setattr(loops, "_get_session_db", lambda: db)
+    handle = open_persistence(profile_scope(home=tmp_path))
+    monkeypatch.setattr(loops, "_get_session_db", lambda: handle)
+    db = raw_holder(handle)
     try:
         manager = loops.LoopManager("loop-after-commit")
         manager.set("Check the deployment", interval_seconds=300, times=5)
@@ -320,7 +340,7 @@ def test_loop_preserves_same_manager_controls_after_commit(tmp_path, monkeypatch
             assert after.status == ("paused" if change == "pause" else "active")
             assert after.prompt == ("Watch the replacement" if change == "replace" else "Check the deployment")
     finally:
-        db.close()
+        handle.close()
 
 
 @pytest.mark.parametrize("operation", ["revise", "settle"])
@@ -332,7 +352,7 @@ def test_loop_persistence_failure_preserves_state(hermes_home, monkeypatch, capl
         assert manager.fire_tick()
     original = manager.state
     before = original.to_json()
-    db = loops._get_session_db()
+    db = raw_holder(loops._get_session_db())
     read = db.get_meta
     def fail(*args, **kwargs):
         raise OSError("disk unavailable")
@@ -409,8 +429,8 @@ def test_same_manager_controls_cannot_mutate_the_settled_claim(hermes_home, monk
 
 @pytest.mark.parametrize("verdict", ["continue", "done"])
 def test_settlement_follows_compression_onto_the_child_holding_the_same_claim(hermes_home, monkeypatch, verdict):
-    db = loops._get_session_db()
-    db.create_session("loop-parent", "cli")
+    store = loops._get_session_db()
+    store.sessions.create(NewSession(session_id="loop-parent", source="cli"))
     manager = loops.LoopManager("loop-parent")
     manager.set("Check the deployment", interval_seconds=300, until="deployment healthy")
     assert manager.fire_tick()
@@ -418,8 +438,8 @@ def test_settlement_follows_compression_onto_the_child_holding_the_same_claim(he
 
     def judge(*args, **kwargs):
         if not calls:  # compression lands while the first judgment is in flight
-            db.end_session("loop-parent", "compression")
-            db.create_session("loop-child", "cli", parent_session_id="loop-parent")
+            store.sessions.end("loop-parent", "compression")
+            store.sessions.create(NewSession(session_id="loop-child", source="cli", parent_session_id="loop-parent"))
             assert loops.migrate_loop_to_session("loop-parent", "loop-child", reason="compression")
         calls.append(manager.session_id)
         return verdict, "deployment healthy", False, None, False

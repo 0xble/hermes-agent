@@ -349,7 +349,7 @@ def test_slice_7_old_rows_with_removed_fields_load_and_run(hermes_home):
         "last_age_notice_key": "live-barrier:pid 1|reason:x", "consecutive_disputes": 2,
         "last_dispute_evidence": "e1,e2", "last_continuation_at": 123.0,
     })
-    db.set_meta(goals._meta_key(sid), json.dumps(row))
+    db.state_meta.set(goals._meta_key(sid), json.dumps(row))
     goals._DB_CACHE.clear()
     loaded = goals.load_goal(sid)
     assert loaded is not None and loaded.status == "active"

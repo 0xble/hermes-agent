@@ -18,7 +18,6 @@ def async_switched(switched, monkeypatch):
     # The synchronous guardian fixture freezes global monotonic time. Asyncio's
     # transport tasks need its real clock, while evidence keeps the fake wall time.
     monkeypatch.setattr("time.monotonic", real_monotonic)
-    monkeypatch.setattr("hermes_state.DEFAULT_DB_PATH", switched[0] / "state.db")
     return switched
 
 
@@ -39,7 +38,7 @@ async def test_each_refused_admission_counts_once_before_notice_dedup(
         refusal_evidence, native_chat, producer, closed):
     from gateway.platforms.event import MessageEvent
     from gateway.session_ingress import admit_message
-    from hermes_state_runtime import RuntimeStoreError
+    from persistence.core.errors import AuthorityRefusal
 
     runner, adapter, authority, source, sent, turns = native_chat
     assert admission_canary.snapshot()["refusals"] == []  # accepted seed does not count
@@ -59,7 +58,7 @@ async def test_each_refused_admission_counts_once_before_notice_dedup(
                 # Distinct producer identities: each is its own refused admission.
                 admit = (authority.admit_automation(adapter, event, f"notice-{index}") if producer == "automation"
                          else authority.admit_native(event))
-                with pytest.raises(RuntimeStoreError) as refused:
+                with pytest.raises(AuthorityRefusal) as refused:
                     await admit
                 reason, field = refused.value.reason, refused.value.field
             else:
@@ -80,7 +79,7 @@ async def test_each_refused_admission_counts_once_before_notice_dedup(
 async def test_retries_of_one_refused_producer_identity_count_once_per_window(
         refusal_evidence, native_chat, monkeypatch):
     """A requeued notice retried on backoff is one failed admission, not one per retry."""
-    from hermes_state_runtime import RuntimeStoreError
+    from persistence.core.errors import AuthorityRefusal
 
     runner, adapter, authority, source, _sent, _turns = native_chat
     entry = runner.session_store.lookup_by_session_key(runner._session_key_for_source(source))
@@ -92,7 +91,7 @@ async def test_retries_of_one_refused_producer_identity_count_once_per_window(
         event = MessageEvent(text="notice", source=source, internal=True)
         event.metadata = {"gateway_session_key": entry.session_key,
                           "gateway_session_id": entry.session_id, "foreign": True}
-        with pytest.raises(RuntimeStoreError):
+        with pytest.raises(AuthorityRefusal):
             await authority.admit_automation(adapter, event, identity)
 
     for _ in range(11):
@@ -112,7 +111,7 @@ async def test_producer_preparation_and_nested_authority_refusal_count_once(
         refusal_evidence, native_chat, monkeypatch, prepares):
     from gateway.platforms.event import MessageEvent
     from gateway.platforms.webhook_ingress import admit_producer
-    from hermes_state_runtime import RuntimeStoreError
+    from persistence.core.errors import AuthorityRefusal
 
     monkeypatch.setattr("hermes_cli.lifecycle.has_hook", lambda _: prepares)
     _runner, adapter, _authority, source, sent, turns = native_chat
@@ -120,7 +119,7 @@ async def test_producer_preparation_and_nested_authority_refusal_count_once(
     for index in range(5):
         event = MessageEvent(text="notice", source=source)
         event.media_urls = "invalid"
-        with pytest.raises(RuntimeStoreError, match="invalid_params"):
+        with pytest.raises(AuthorityRefusal, match="invalid_params"):
             await admit_producer(adapter, event)
         assert len(admission_canary.snapshot()["refusals"]) == index + 1
     assert {clause for _, clause in admission_canary.snapshot()["refusals"]} == {
@@ -132,14 +131,14 @@ async def test_producer_preparation_and_nested_authority_refusal_count_once(
 async def test_scheduled_admissions_do_not_inherit_parent_counting_scope(refusal_evidence, native_chat):
     import asyncio
     from gateway.platforms.event import MessageEvent
-    from hermes_state_runtime import RuntimeStoreError
+    from persistence.core.errors import AuthorityRefusal
 
     _, _, authority, source, _, _ = native_chat
     event = MessageEvent(text="notice", source=source)
     event.media_urls = "invalid"
     with admission_canary.refusal_evidence("native"):
         for index in range(3):
-            with pytest.raises(RuntimeStoreError, match="invalid_params"):
+            with pytest.raises(AuthorityRefusal, match="invalid_params"):
                 await asyncio.create_task(authority.admit_native(event))
             assert len(admission_canary.snapshot()["refusals"]) == index + 1
 

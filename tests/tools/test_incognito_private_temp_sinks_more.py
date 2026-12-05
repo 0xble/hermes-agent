@@ -595,8 +595,9 @@ def _run_save(runner):
 
 
 @pytest.fixture
-def save_runner():
+def save_runner(tmp_path):
     from gateway.config import Platform
+    from tests.gateway.fixtures.storage_handles import _HANDLES
     from tests.gateway.test_save_command_delivery import _entry, _runner
     seen = {}
 
@@ -606,7 +607,13 @@ def save_runner():
 
     adapter = MagicMock()
     adapter.send_document = AsyncMock(side_effect=capture)
-    return _runner(_entry(Platform.TELEGRAM), {Platform.TELEGRAM: adapter}), seen
+    home = tmp_path / "save-home"
+    home.mkdir()
+    try:
+        yield _runner(_entry(Platform.TELEGRAM), {Platform.TELEGRAM: adapter}, home), seen
+    finally:
+        while _HANDLES:
+            _HANDLES.pop().close()
 
 
 def test_save_export_in_interval(interval, save_runner, public_tmp):

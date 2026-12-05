@@ -4,6 +4,11 @@ gateway file path and hosted URLs are often CORS-opaque to a renderer canvas. Bo
 rebound onto server.py's globals (method_ctx.bind_module) and reference them bare.
 """
 
+
+if False:
+    from .server import (
+        _display_cfg,
+    )
 from .method_ctx import HandlerRegistry, bind_module
 
 _registry = HandlerRegistry()

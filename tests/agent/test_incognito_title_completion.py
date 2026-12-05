@@ -4,6 +4,9 @@ import pytest
 from agent import title_generator as titles
 from agent.incognito import incognito_scope, register_session
 from hermes_state import SessionDB
+from persistence.conversation.messages import ConversationRequest
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_seed import seed_messages, seed_session
 from tests.agent.test_incognito_auxiliary_health import _files
 
 
@@ -23,6 +26,15 @@ def _fake_generator(monkeypatch, results):
     return calls
 
 
+def _messages(db, session_id):
+    return [message.as_openai_message() for message in
+            db.messages.read_conversation(session_id, ConversationRequest(include_row_ids=True))]
+
+
+def _title(db, session_id):
+    return db.sessions.get(session_id).title
+
+
 @pytest.mark.parametrize("completion_retry", [False, True])
 @pytest.mark.parametrize("exit_before_start", [False, True])
 def test_deferred_public_title_worker_cannot_cross_private_boundary(
@@ -33,10 +45,10 @@ def test_deferred_public_title_worker_cannot_cross_private_boundary(
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     answers = [None, "Public completed title"] if completion_retry else ["Public completed title"]
     calls = _fake_generator(monkeypatch, answers)
-    db = SessionDB(db_path=tmp_path / "state.db")
-    db.create_session("boundary-title", "telegram", model="main")
-    db.append_message("boundary-title", "user", "public prefix")
-    prefix = db.get_messages("boundary-title")
+    db = open_persistence(profile_scope(home=tmp_path))
+    seed_session(db, "boundary-title", "telegram", model="main")
+    seed_messages(db, "boundary-title", {"role": "user", "content": "public prefix"})
+    prefix = _messages(db, "boundary-title")
     callback = Mock()
     history = [{"role": "user", "content": "public subject"}]
     upgrade = deferred = fresh = None
@@ -65,7 +77,7 @@ def test_deferred_public_title_worker_cannot_cross_private_boundary(
         assert (deferred is not upgrade) is completion_retry
         expected_calls = len(calls)
         callback.reset_mock()
-        title = db.get_session_title("boundary-title")
+        title = _title(db, "boundary-title")
         before = _files(tmp_path)
         register_session("boundary-title")
         history.append({"role": "assistant", "content": "PRIVATE_TITLE_REPLY_CANARY"})
@@ -77,8 +89,8 @@ def test_deferred_public_title_worker_cannot_cross_private_boundary(
         assert not deferred.is_alive()
         assert len(calls) == expected_calls
         callback.assert_not_called()
-        assert db.get_session_title("boundary-title") == title
-        assert db.get_messages("boundary-title") == prefix
+        assert _title(db, "boundary-title") == title
+        assert _messages(db, "boundary-title") == prefix
         assert _files(tmp_path) == before
 
         register_session("boundary-title", False)
@@ -93,10 +105,10 @@ def test_deferred_public_title_worker_cannot_cross_private_boundary(
         fresh.join(timeout=5)
         assert not fresh.is_alive()
         assert len(calls) == expected_calls + 1
-        assert db.get_session_title("boundary-title") == "Public completed title"
+        assert _title(db, "boundary-title") == "Public completed title"
         assert callback.call_args.args == ("Public completed title", "llm")
-        db.append_message("boundary-title", "assistant", "public suffix")
-        rows = db.get_messages("boundary-title")
+        seed_messages(db, "boundary-title", {"role": "assistant", "content": "public suffix"})
+        rows = _messages(db, "boundary-title")
         assert rows[:-1] == prefix and rows[-1]["content"] == "public suffix"
         assert all(b"PRIVATE_TITLE_REPLY_CANARY" not in data for data in _files(tmp_path).values())
     finally:
@@ -115,8 +127,8 @@ def test_completion_retry_preserves_its_original_and_callers_privacy(tmp_path, m
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     calls = _fake_generator(monkeypatch, [None, "Private title"])
-    db = SessionDB(db_path=tmp_path / "state.db")
-    db.create_session("retry-origin", "telegram", model="main")
+    db = open_persistence(profile_scope(home=tmp_path))
+    seed_session(db, "retry-origin", "telegram", model="main")
     callback = Mock()
     history = [{"role": "user", "content": "public subject"}]
     worker = None
@@ -158,8 +170,8 @@ def test_direct_unscoped_completion_retry_captures_before_scheduling(tmp_path, m
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     calls = _fake_generator(monkeypatch, ["Private title"])
-    db = SessionDB(db_path=tmp_path / "state.db")
-    db.create_session("direct-retry", "telegram", model="main")
+    db = open_persistence(profile_scope(home=tmp_path))
+    seed_session(db, "direct-retry", "telegram", model="main")
     original = Thread(target=lambda: None)
     original.start()
     original.join(timeout=5)
@@ -197,8 +209,8 @@ def test_private_title_completion_is_inert_but_public_completion_persists(tmp_pa
     calls = _fake_generator(monkeypatch, ["Public completed title"])
     link_context = Mock(return_value="")
     monkeypatch.setattr(titles, "_title_link_context", link_context)
-    db = SessionDB(db_path=tmp_path / "state.db")
-    db.create_session("private-title", "telegram", model="main")
+    db = open_persistence(profile_scope(home=tmp_path))
+    seed_session(db, "private-title", "telegram", model="main")
     history = [{"role": "user", "content": "https://example.test/doc"}, {"role": "assistant", "content": "completed subject"}]
     try:
         before = _files(tmp_path)
@@ -216,7 +228,7 @@ def test_private_title_completion_is_inert_but_public_completion_persists(tmp_pa
         titles.start_title_upgrade(worker)
         worker.join(timeout=5)
         assert not worker.is_alive()
-        assert db.get_session_title("private-title") == "Public completed title"
+        assert _title(db, "private-title") == "Public completed title"
         assert len(calls) == 1
         link_context.assert_called_once()
     finally:
@@ -243,8 +255,8 @@ def test_public_title_worker_already_inflight_observes_private_transition(tmp_pa
         return "Private response title"
 
     monkeypatch.setattr(titles, "generate_title", generate)
-    db = SessionDB(db_path=tmp_path / "state.db")
-    db.create_session("inflight-title", "telegram", model="main")
+    db = open_persistence(profile_scope(home=tmp_path))
+    seed_session(db, "inflight-title", "telegram", model="main")
     callback = Mock()
     history = [{"role": "user", "content": "Fix the public database"}]
     worker = titles.maybe_auto_title(db, "inflight-title", history[0]["content"], conversation_history=history,
@@ -252,7 +264,7 @@ def test_public_title_worker_already_inflight_observes_private_transition(tmp_pa
     try:
         assert worker is not None and entered.wait(5)
         callback.reset_mock()
-        old_title = db.get_session_title("inflight-title")
+        old_title = _title(db, "inflight-title")
         before = _files(tmp_path)
         register_session("inflight-title")
         history.append({"role": "assistant", "content": "PRIVATE_INFLIGHT_TITLE_CANARY"})
@@ -263,7 +275,7 @@ def test_public_title_worker_already_inflight_observes_private_transition(tmp_pa
         assert not worker.is_alive()
         assert observations == [(True, "")]
         callback.assert_not_called()
-        assert db.get_session_title("inflight-title") == old_title
+        assert _title(db, "inflight-title") == old_title
         assert _files(tmp_path) == before
     finally:
         release.set()

@@ -523,8 +523,11 @@ def _ship_env_file_and_launch(env, remote_dir: str, env_name: str, launch: str, 
     snapshot after each command. A plain ``set -a; . file`` in the outer shell
     would export HERMES_RPC_TOKEN/PYTHONPATH/TZ into that snapshot and re-export
     them into every later command on the backend (the #71296 snapshot-leak
-    class). The token also stays off the remote shell's argv, which co-tenant
-    users can read via ps for the command's lifetime."""
+    class). The ``cd`` stays in it too: in the outer shell the wrapper's cwd
+    marker would make *remote_dir* the session cwd, and the per-call path then
+    deletes that dir, so every later file tool fails at ``cd``. The token also
+    stays off the remote shell's argv, which co-tenant users can read via ps
+    for the command's lifetime."""
     env_map = {"HERMES_RPC_DIR": rpc_dir, "HERMES_RPC_TOKEN": rpc_token,
                "PYTHONDONTWRITEBYTECODE": "1", **extra_env}
     tz = get_timezone_name()  # routed profile's timezone, not the bridged default's
@@ -532,8 +535,8 @@ def _ship_env_file_and_launch(env, remote_dir: str, env_name: str, launch: str, 
         env_map["TZ"] = tz
     lines = "".join(f"{k}={shlex.quote(v)}\n" for k, v in env_map.items())
     _remote_write(env, f"{remote_dir}/{env_name}", lines, check=True)
-    return (f"cd {shlex.quote(remote_dir)} && "
-            f"( set -a && . ./{env_name} && set +a && {launch} )")
+    return (f"( cd {shlex.quote(remote_dir)} && "
+            f"set -a && . ./{env_name} && set +a && {launch} )")
 
 
 def _env_temp_dir(env: Any) -> str:
@@ -904,10 +907,10 @@ _TOOL_DOC_LINES = [
      "    Returns {\"results\": [{\"url\", \"title\", \"content\", \"error\"}, ...]} where content is markdown.\n"
      "    No LLM summarization. Pages over char_limit (default 15000) are head+tail truncated; full text stored on disk (path in the content footer)."),
     ("read_file", "  read_file(path: str, offset: int = 1, limit: int = 2000, node: str = None) -> dict\n"
-     "    Lines are 1-indexed. Returns {\"content\": \"...\", \"total_lines\": N}; errors raise HermesToolError."),
-    ("write_file", "  write_file(path: str, content: str, node: str = None) -> dict\n    Always overwrites the entire file; an existing file must be read_file'd first or the write is refused. Errors raise HermesToolError."),
+     "    Lines are 1-indexed. Returns {\"content\", \"text\" (no line numbers), \"total_lines\"}; errors raise HermesToolError."),
+    ("write_file", "  write_file(path: str, content: str, node: str = None) -> dict\n    Always overwrites the entire file; an existing file must be read first or the write is refused. Errors raise HermesToolError."),
     ("search_files", "  search_files(pattern: str, target=\"content\", path=\".\", file_glob=None, limit=50, order=\"discovery\", node: str = None) -> dict\n"
-     "    target: \"content\" (search inside files) or \"files\" (find files by name). Returns {\"matches\": [...]}; errors raise HermesToolError."),
+     "    target=\"content\" returns {\"matches\": [{\"path\", \"line\", \"content\"}]}; target=\"files\" returns {\"files\": [path]}; errors raise HermesToolError."),
     ("patch", "  patch(path: str, old_string: str, new_string: str, replace_all: bool = False, node: str = None) -> dict\n"
      "    Replaces old_string with new_string in the file; errors raise HermesToolError."),
     ("terminal", "  terminal(command: str, timeout=None, workdir=None, node: str = None) -> dict\n"
@@ -919,22 +922,23 @@ def build_execute_code_schema(enabled_sandbox_tools: set | None = None,
                               mode: str | None = None) -> dict:
     """execute_code schema listing only *enabled_sandbox_tools* — a disabled tool (e.g. web off)
     must not appear or the model keeps trying it. ``mode`` (None → config) picks the cwd sentence."""
-    if enabled_sandbox_tools is None:
-        enabled_sandbox_tools = SANDBOX_ALLOWED_TOOLS
+    available = SANDBOX_ALLOWED_TOOLS if enabled_sandbox_tools is None else enabled_sandbox_tools
     if mode is None:
         mode = _get_execution_mode()
-    tool_lines = "\n".join(doc for name, doc in _TOOL_DOC_LINES if name in enabled_sandbox_tools)
+    tool_lines = "\n".join(doc for name, doc in _TOOL_DOC_LINES if name in available)
     if mode == "strict":
+        file_routes = "/".join(f"{name}()" for name in ("terminal", "read_file") if name in available)
         cwd_note = (
             "Scripts run in their own temp dir, not the session's CWD — pass "
             "absolute paths for any file that lives outside the session's "
-            "working directory, or use terminal()/read_file() to reach it."
+            "working directory" + (f", or use {file_routes} to reach it." if file_routes else ".")
         )
     else:
+        terminal_hint = " — matches terminal()" if "terminal" in available else ""
         cwd_note = (
             "Scripts run in the session's working directory. Interpreter: "
             "the project's activated venv/conda python when one is active "
-            "(VIRTUAL_ENV/CONDA_PREFIX — matches terminal()); otherwise "
+            f"(VIRTUAL_ENV/CONDA_PREFIX{terminal_hint}); otherwise "
             "Hermes's own python (the common case — stdlib plus Hermes's "
             "deps; check `import x` before relying on project packages)."
         )
@@ -942,6 +946,7 @@ def build_execute_code_schema(enabled_sandbox_tools: set | None = None,
     # `kernel` field tells the truth per call.
     # Session kernels are always on (kernel_mode retired in #96787): persistence is part of the tool's one
     # description, not a bolt-on paragraph behind a dead conditional.
+
     description = (
         "Run Python that calls Hermes tools programmatically. Use when you "
         "need 3+ tool calls with logic between them: filtering/reducing "
@@ -962,13 +967,11 @@ def build_execute_code_schema(enabled_sandbox_tools: set | None = None,
         "Limits: 5-minute timeout, max 50 tool calls per call. Stdout over "
         "50KB shows head/tail inline; the FULL text is auto-saved to a file whose path rides in the result.\n\n"
         f"{cwd_note}\n\n"
-        "Tool calls return parsed dicts on success. The file tools `read_file`, "
-        "`write_file`, `patch`, and `search_files` raise `HermesToolError` "
-        "when their result contains an error; other tools keep returning their "
-        "error dicts so scripts can inspect fields such as `exit_code` or `success`. "
+        "Tool calls return parsed dicts on success. Tools that don't raise on an error "
+        "return it in their result dict. "
         "Helpers require imports: `from hermes_tools import json_parse, shell_quote, retry`. "
         "json_parse(text) — tolerant "
-        "json.loads for terminal() output; shell_quote(s) — shlex.quote for "
+        "json.loads for tool output; shell_quote(s) — shlex.quote for "
         "dynamic shell args; retry(fn, max_attempts=3, delay=2) — exponential backoff."
     )
     return {

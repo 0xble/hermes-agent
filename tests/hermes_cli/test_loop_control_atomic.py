@@ -10,13 +10,22 @@ import pytest
 
 @pytest.fixture
 def store(tmp_path, monkeypatch):
-    from hermes_state import SessionDB
+    from hermes_cli import loops
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_holder import raw_holder
+
+    handle = open_persistence(profile_scope(home=tmp_path))
+    monkeypatch.setattr(loops, "_get_session_db", lambda: handle)
+    # The store's raw holder: set_meta and the _execute_write every state_meta transaction runs through.
+    yield raw_holder(handle)
+    handle.close()
+
+
+def _owner_transaction(fn):
+    """Run ``fn(cursor)`` inside one state_meta writer transaction, as a session-control cursor owner does."""
     from hermes_cli import loops
 
-    db = SessionDB(tmp_path / "state.db")
-    monkeypatch.setattr(loops, "_get_session_db", lambda: db)
-    yield db
-    db.close()
+    return loops._get_session_db().state_meta.transaction(fn)
 
 
 QUOTE = "Please replace the loop with the deployment readiness check"
@@ -71,7 +80,7 @@ def test_stale_controls_preserve_the_current_lifecycle(store, newer, operation, 
         stale._cursor = cursor
         return control(stale, operation)
 
-    result = store._execute_write(apply) if cursor_owned else control(stale, operation)
+    result = _owner_transaction(apply) if cursor_owned else control(stale, operation)
     after = load_loop("controls")
     assert after is not None
 
@@ -123,7 +132,7 @@ def test_control_write_failure_does_not_apply_locally(store, monkeypatch, operat
             monkeypatch.setattr(store, "set_meta", fail)
             with pytest.raises(RuntimeError, match="write failed"):
                 control(manager, operation)
-        store._execute_write(transaction)
+        _owner_transaction(transaction)
     else:
         monkeypatch.setattr(store, "_execute_write", fail)
         result = control(manager, operation)
@@ -145,7 +154,7 @@ def test_cursor_owned_stale_claim_cannot_undo_a_pause(store):
         LoopManager("cursor-claim", cursor=cursor).pause()
         return stale.fire_tick()
 
-    assert store._execute_write(transaction) is None
+    assert _owner_transaction(transaction) is None
     after = load_loop("cursor-claim")
     assert after.status == "paused" and not after.awaiting_response and after.ticks_fired == 0
 
@@ -163,7 +172,7 @@ def test_cursor_owned_stale_settle_cannot_clear_a_successor_tick(store):
         LoopManager("cursor-settle", cursor=cursor).pause()
         return stale.complete_tick("done", tick=tick)
 
-    store._execute_write(transaction)
+    _owner_transaction(transaction)
     after = load_loop("cursor-settle")
     assert after.status == "paused"
 
@@ -181,7 +190,7 @@ def test_cursor_owned_revision_and_settlement_commit_inside_the_owner_transactio
         assert owned.revise(reason="poll less often", interval_seconds=600)["ok"]
         return owned.complete_tick("still watching")
 
-    decision = store._execute_write(transaction)
+    decision = _owner_transaction(transaction)
     after = load_loop("cursor-commit")
     assert decision["status"] == "active" and decision["stopped"] is False
     assert after.interval_seconds == 600 and after.version == 2

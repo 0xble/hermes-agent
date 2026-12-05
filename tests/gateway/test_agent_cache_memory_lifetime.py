@@ -71,6 +71,7 @@ def test_eviction_drains_memory_once_and_refetches_fresh_manager(route, monkeypa
     turn._ctx = TurnContext(session_key=key, session_id="sid", source=SimpleNamespace(),
                             user_config={}, enabled_toolsets=[], _interrupt_depth=0)
     turn._build_fresh_agent = lambda *a: SimpleNamespace(_memory_manager=MemoryManager())
+    runner._idle_compact_after_for_source = lambda *_a: 0
     runner._agent_cache[key] = (agent, "old-signature", 0, "sid")
     signature = runner._agent_config_signature("m", {}, [], "", cache_keys=runner._extract_cache_busting_config({}))
     if route == "cross_process":

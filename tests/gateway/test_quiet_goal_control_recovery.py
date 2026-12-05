@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from tests.gateway.test_session_control_watcher import _runner, state as _state_fixture
+from tests.fixtures.storage_seed import append_message
 state = _state_fixture
 
 
@@ -124,7 +125,7 @@ async def test_quiet_profile_keeps_explicit_authority_replies(state, authority):
         result = controls.resolve_request(request["id"], "approve", "admin")
     elif authority == "quote":
         quote = "Please pause the target goal now"
-        state.append_message("requester", "user", quote)
+        append_message(state, "requester", "user", quote)
         result = controls.apply_control("goal", "pause", "target", requester_sid="requester",
                                         user_quote=quote)["record"]
     else:
@@ -146,7 +147,7 @@ async def test_quiet_goal_policy_keeps_loop_control_outcome(state):
     _policy()
     LoopManager("target").set("check status")
     quote = "Please pause the target loop right now"
-    state.append_message("requester", "user", quote)
+    append_message(state, "requester", "user", quote)
     result = controls.apply_control("loop", "pause", "target", requester_sid="requester", user_quote=quote)
     assert result["status"] == "applied"
     runner = _runner(state)

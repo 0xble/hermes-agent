@@ -20,6 +20,8 @@ Before native macOS qualification, nightly provisions a case-sensitive APFS scra
 | `nix.yml` | Advisory `nix flake check` remains manual; not a source correctness gate. |
 | `docker.yml` | Upstream-owner release publish/build stays retired; container-lint nightly is not image execution. `tests/docker` requires separate container-capable qualification for relevant changes. |
 | `install-e2e.yml`, `install-e2e-run.yml`, `install-e2e-macos-run.yml`, `install-e2e-windows-run.yml` | Scheduled/release installer integration remains a separate release decision; not replaced by source green. |
+| `canary-e2e.yml` | Upstream manual entry point, not adopted on the fork. It calls the absent `ci.yaml`, `install-e2e.yml`, and `windows-venv-e2e.yml`; fork checks and native lanes keep their existing entry points. |
+| `catalog-core-imports.yml` | Upstream-only scheduled writer, not adopted on the fork. Keep the imported index and the read-only PR warning in `repo-guards.yml`; sync index changes from upstream without installing its bot credentials. |
 | `skills-index.yml`, `skills-index-freshness.yml`, `deploy-site.yml` | Upstream-owner publication and live freshness remain retired; nightly docs build is not deployment. |
 | `ci-review-comment.yml`, `publish-e2e-evidence.yml` | Trusted presentation/evidence workflows remain retired, not part of gate. No review-comment polling runner is reintroduced. |
 | `lockfile-diff.yml`, `supply-chain-audit.yml`, `review-labels.yml`, `label-rerun.yml`, `osv-scanner.yml`, `js-autofix.yml`, `e2e-desktop.yml` | Dependency bounds and locked setup in static gate; dependency-diff and vulnerability scans remain advisory; custom label/autofix and already-disabled desktop E2E remain retired. |

@@ -26,13 +26,13 @@ def hermes_home(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setenv("HERMES_HOME", str(home))
     from hermes_cli import goals
-    from hermes_state_registry import close_all_under
+    from persistence_assembly import close_stores_under
 
     goals._DB_CACHE.clear()
     goals._get_session_db()  # warm from sync context; the loop-thread writes then find it cached
     yield home
     goals._DB_CACHE.clear()
-    close_all_under(home)
+    close_stores_under(home)
 
 
 _ROUTE = {"platform": "telegram", "chat_id": "-1001", "chat_type": "group", "user_id": "12345"}

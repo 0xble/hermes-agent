@@ -230,6 +230,30 @@ def _get_executor(max_workers: int) -> ThreadPoolExecutor:
         return _executor
 
 
+def _scope():
+    from persistence_assembly import profile_scope
+    return profile_scope()
+
+
+def _ledger_exists():
+    from persistence_assembly import store_exists
+    return store_exists(_scope())
+
+
+def _ledger_reader():
+    from persistence_assembly import open_persistence_reader
+    return open_persistence_reader(_scope().profile_dir)
+
+
+def _ledger():
+    """A handle on the ledger's store through the profile's registered writer."""
+    from agent.runtime_session_store import WorkerPersistenceError, is_worker_process
+    if is_worker_process():
+        raise WorkerPersistenceError("worker_delegation_ledger_unavailable")
+    from persistence_assembly import open_persistence
+    return open_persistence(_scope())
+
+
 def open_state_db(path: Path, db_label: str) -> sqlite3.Connection:
     """A short-lived writer connection to a profile's ``state.db`` that never resurrects a removed named profile
     (#123265) and keeps the file and its sidecars owner-only (0600, as ``hermes_state.SessionDB`` does)."""
@@ -463,9 +487,10 @@ def _submit_record(record: dict[str, Any], max_async_children: int) -> Optional[
             result = run_with_notify_lease(lease, record["runner"]) or {}
             status = record["classify"](result)
         except Exception as exc:
+            from storage_user_copy import error_type_name
             logger.exception(f"Async delegation{label} %s crashed", delegation_id)
             result = record["crash_result"](
-                f"{type(exc).__name__}: {exc}", round(time.time() - record["dispatched_at"], 2)
+                f"{error_type_name(exc)}: {exc}", round(time.time() - record["dispatched_at"], 2)
             )
         finally:
             try:

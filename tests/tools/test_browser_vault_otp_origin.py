@@ -10,6 +10,8 @@ from agent.vault_store import VaultItemMeta
 from tools import browser_vault_tool as vault
 from tools.registry import registry
 
+_REAL_FOCUS = vault._focus_bound_origin
+
 
 @pytest.fixture
 def otp(monkeypatch, tmp_path):
@@ -207,10 +209,18 @@ def test_otp_navigation_during_inspection_never_resolves(otp, monkeypatch):
     write.assert_not_called()
 
 
-def test_focus_does_not_authorize_requested_origin_after_navigation(monkeypatch):
+def test_focus_does_not_authorize_requested_origin_after_navigation(otp, monkeypatch):
+    """focus_page filters tabs by the requested origin; that is no proof of where the page is. A tab
+    that navigated away after the focus gets no minted code."""
+    backend, write = otp
     monkeypatch.setattr("tools.browser_camofox.is_camofox_mode", lambda: False)
     supervisor = Mock()
-    supervisor.focus_page.return_value = {"ok": True, "url": "https://login.test/otp"}
+    supervisor.focus_page.return_value = {"ok": True, "url": "https://login.test/otp", "session_id": "S1"}
+    supervisor.current_page_session.return_value = "S1"
     monkeypatch.setattr(vault, "_ensure_supervisor", lambda _: supervisor)
+    monkeypatch.setattr(vault, "_focus_bound_origin", _REAL_FOCUS)
     monkeypatch.setattr(vault, "_current_page_origin", lambda _: "https://evil.test")
-    assert vault._focus_bound_origin("otp", "https://login.test", "otp") == "https://evil.test"
+    result = _enter()
+    assert result["success"] is False and result["error_type"] == "origin_changed"
+    backend.resolve_otp.assert_not_called()
+    write.assert_not_called()

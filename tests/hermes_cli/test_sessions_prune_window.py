@@ -14,8 +14,10 @@ import pytest
 
 import hermes_cli.maintenance_window
 from hermes_cli import sessions_cmd
-from hermes_state import SessionDB
-from hermes_state_runtime import RuntimeStoreError
+from persistence.core.errors import AuthorityRefusal as RuntimeStoreError
+from persistence.sqlite._holder import StoreHolder
+from persistence.sqlite.conversation._store.messages import append_message
+from persistence.sqlite.conversation._store.sessions import create_session, end_session, get_session
 
 
 @pytest.fixture
@@ -25,10 +27,10 @@ def closed_window_store(monkeypatch, tmp_path):
     monkeypatch.setattr(hermes_cli.maintenance_window, "deletion_window_open", lambda: False)
     monkeypatch.setattr("hermes_cli.sessions_owner.live_owner", lambda: None)
     at = time.time() - 200 * 86400
-    with closing(SessionDB(tmp_path / "state.db")) as db:
-        db.create_session("old", source="cron")
-        db.append_message("old", "user", "old", timestamp=at)
-        db.end_session("old", "done")
+    with closing(StoreHolder(tmp_path / "state.db")) as db:
+        create_session(db, "old", "cron")
+        append_message(db, "old", role="user", content="old", timestamp=at)
+        end_session(db, "old", "done")
         db._execute_write(lambda conn: conn.execute(
             "UPDATE sessions SET started_at=?, ended_at=?, last_activity_at=? WHERE id='old'", (at, at, at)))
     return tmp_path / "state.db"
@@ -45,8 +47,8 @@ def _prune(**overrides):
 
 
 def _exists(path):
-    with closing(SessionDB(path)) as db:
-        return db.get_session("old") is not None
+    with closing(StoreHolder(path)) as db:
+        return get_session(db, "old") is not None
 
 
 def test_cli_prune_outside_the_window_refuses_previews_and_runs_only_with_now(closed_window_store, capsys):

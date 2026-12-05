@@ -56,11 +56,12 @@ def test_lock_timeout_reader_skips_activation_without_lease(generations, monkeyp
 
 
 def test_release_removes_the_lease_file(generations):
-    from hermes_cli.runtime_state import lease_generation
+    from hermes_cli.runtime_state import lease_dirs, lease_generation
 
     _, _state, select = generations
     environment = select("first")
     release = lease_generation(environment)
-    assert list((environment.parent / ".leases").iterdir())
+    leases = lease_dirs(environment.parent)[0]
+    assert list(leases.iterdir())
     release()
-    assert not list((environment.parent / ".leases").iterdir())
+    assert not list(leases.iterdir())

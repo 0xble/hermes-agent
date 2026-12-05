@@ -15,7 +15,7 @@ Prefix reads of `state_meta` (`SessionDB.list_meta_prefix`, the ACP idle sweep, 
 - The periodic PASSIVE checkpoint no longer drops its turn when another maintenance pass (an FTS
   merge, which runs for seconds on a large store) holds the maintenance connection. The holder runs
   the deferred checkpoint when it releases the connection.
-- A checkpoint that leaves `hermes_state_wal.CHECKPOINT_LAG_WARN_PAGES` (262144, about 1 GiB at 4 KiB pages) frames
+- A checkpoint that leaves `persistence.sqlite._holder._CHECKPOINT_LAG_WARN_PAGES` (262144, about 1 GiB at 4 KiB pages) frames
   behind logs one WARNING per minute with the read pool and search slots. PASSIVE can leave frames
   behind under an open read snapshot or concurrent writes. Pool occupancy alone does not prove a pin.
 

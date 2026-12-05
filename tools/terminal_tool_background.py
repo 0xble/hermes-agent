@@ -156,7 +156,7 @@ def _stamp_gateway_routing(proc_session, get_session_env, *, parent_session_id="
 
 
 def _spawn(process_registry, *, env, env_type, command, cwd, effective_task_id, task_id,
-           session_key, effective_pty, persist_on_release: bool = False,
+           session_key, effective_pty, persist_on_release: bool = False, allow_cwd_fallback: bool = False,
            survive_restart: bool = False):
     common = dict(command=command, cwd=cwd, task_id=effective_task_id,
                   owner_task_id=task_id or effective_task_id, session_key=session_key,
@@ -168,7 +168,7 @@ def _spawn(process_registry, *, env, env_type, command, cwd, effective_task_id, 
             restore_login_path=True, **common)
     from tools.process_registry_ssh import SSHLaunchUncertain
     try:
-        return process_registry.spawn_via_env(env=env, **common)
+        return process_registry.spawn_via_env(env=env, allow_cwd_fallback=allow_cwd_fallback, **common)
     except SSHLaunchUncertain as exc:
         return exc.session  # Reconcile this handle, never launch the command again.
 
@@ -286,8 +286,8 @@ def _annotate_launch_hint(
                                else _HOMEBREW_CI_POLLER_HINT)
 
 
-def _annotate_local_cwd_fallback(proc_session, result_data: dict, requested_cwd: str) -> None:
-    """Report when the local spawner substituted a fallback for a dead cwd."""
+def _annotate_cwd_fallback(proc_session, result_data: dict, requested_cwd: str) -> None:
+    """Report when the spawner substituted a fallback for a dead cwd."""
     from tools.environments.local import _msys_to_windows_path
 
     used = getattr(proc_session, "cwd", None)
@@ -339,6 +339,7 @@ def spawn_background_process(
             effective_task_id=effective_task_id, task_id=task_id, session_key=session_key,
             effective_pty=effective_pty, persist_on_release=persist_on_release,
             survive_restart=survive_restart,
+            allow_cwd_fallback=not workdir,  # a named workdir is refused, never swapped for a parent
         )
         result_data = {"output": "Background process started", "session_id": proc_session.id,
                        "pid": proc_session.pid, "exit_code": 0, "error": None}
@@ -346,8 +347,9 @@ def spawn_background_process(
             result_data["persist_on_release"] = True
         if survive_restart:
             result_data["survive_restart"] = True
-        if env_type == "local" and effective_cwd:
-            _annotate_local_cwd_fallback(proc_session, result_data, effective_cwd)
+        if effective_cwd:
+            # spawn_local resolves a dead cwd itself; spawn_via_env records where the sandbox fell back.
+            _annotate_cwd_fallback(proc_session, result_data, effective_cwd)
         if approval_note:
             result_data["approval"] = approval_note
         if pty_disabled_reason:

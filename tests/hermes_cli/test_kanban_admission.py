@@ -149,7 +149,7 @@ def test_memory_pressure_elevated_allows_one(conn, monkeypatch):
 
 
 def test_writer_pressure(conn, monkeypatch):
-    import hermes_state_write
+    from persistence.sqlite._state import write as hermes_state_write
 
     monkeypatch.setattr(hermes_state_write, "writer_pressure_remaining_s", lambda: 30.0)
     tid = _ready(conn, "a")
@@ -226,7 +226,7 @@ def test_cli_oldest_eligible_falls_back_to_task_created_at(conn, capsys, monkeyp
                         lambda c, board=None: kba.ready_admission(c, max_in_progress=9))
     assert cli._cmd_diagnostics(argparse.Namespace(task=None, severity=None, json=True)) == 0
     rows = json.loads(capsys.readouterr().out)
-    assert [r for r in rows if r["task_id"] is None][0]["oldest_eligible"] == b
+    assert next(r for r in rows if r["task_id"] is None)["oldest_eligible"] == b
 
 
 def test_cli_severity_filter_names_no_omitted_card(conn, capsys, monkeypatch):

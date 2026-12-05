@@ -1,6 +1,6 @@
 """Real-import E2E for the session-start family picker (plan rev 6, Verification 2, 3 and 5a).
 
-Everything runs against the sandboxed HERMES_HOME with a real ``SessionDB`` and the real burn-state
+Everything runs against the sandboxed HERMES_HOME with a real storage interface handle and the real burn-state
 reader; only provider resolution and network clients are replaced at their call sites.
 """
 
@@ -12,7 +12,8 @@ import pytest
 
 from agent import quota_routing as qr
 from hermes_constants import get_hermes_home
-from hermes_state import SessionDB
+from persistence.conversation.sessions import NewSession
+from persistence_assembly import open_persistence, profile_scope
 
 RESET = datetime(2026, 12, 9, 12, 39, tzinfo=UTC)
 IN_WINDOW = RESET - timedelta(hours=40)
@@ -57,7 +58,7 @@ def work(surface=qr.Surface.KANBAN, key=("board", "t_1", "1"), role="kanban_work
 
 @pytest.fixture()
 def db():
-    store = SessionDB(db_path=get_hermes_home() / "state.db")
+    store = open_persistence(profile_scope(), eager=True)
     yield store
     store.close()
 
@@ -116,7 +117,7 @@ def test_restart_replays_the_record_without_re_rolling(db):
     burn_state(IN_WINDOW)
     first = qr.admit(work(), CONFIG, db, reader(IN_WINDOW))
     db.close()
-    reopened = SessionDB(db_path=get_hermes_home() / "state.db")
+    reopened = open_persistence(profile_scope(), eager=True)
     try:
         burn_state(IN_WINDOW, fenced=False)  # would refuse a fresh admission
         replay = qr.admit(work(), CONFIG, reopened, reader(IN_WINDOW))
@@ -134,10 +135,10 @@ def test_foreign_owner_with_the_same_session_is_refused(db):
 
 def test_compressed_continuation_resolves_to_its_admission(db):
     burn_state(IN_WINDOW)
-    db.create_session("root", "cli")
+    db.sessions.create(NewSession(session_id="root", source="cli"))
     first = qr.admit(work(session_id="root"), CONFIG, db, reader(IN_WINDOW))
-    db.end_session("root", "compression")
-    db.create_session("tip", "cli", parent_session_id="root")
+    db.sessions.end("root", "compression")
+    db.sessions.create(NewSession(session_id="tip", source="cli", parent_session_id="root"))
     replay = qr.admit(work(session_id="tip"), CONFIG, db, reader(IN_WINDOW))
     assert replay.reused and replay.execution_id == first.execution_id
 
@@ -326,7 +327,7 @@ def test_delegation_child_of_grok_parent_after_reset_gets_the_non_grok_default(d
 
 def _kanban_call(db, override=None):
     from gateway.session_kanban import _admit_kanban
-    connection = SimpleNamespace(authority=SimpleNamespace(profile_id="/p", db=db),
+    connection = SimpleNamespace(authority=SimpleNamespace(profile_id="/p", persistence=db),
                                  actor=SimpleNamespace(subject="owner"))
     task = SimpleNamespace(id="t_k", model_override=override, provider_override=None)
     policy = SimpleNamespace(provider=SOL.provider, model=SOL.model)

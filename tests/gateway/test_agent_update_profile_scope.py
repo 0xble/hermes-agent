@@ -12,6 +12,8 @@ import pytest
 from gateway.run import GatewayRunner, _SESSION_DB_UNPINNED
 from gateway.update_launcher import make_agent_update_handler
 from hermes_constants import get_hermes_home, reset_hermes_home_override, set_hermes_home_override
+from persistence_assembly import profile_scope, store_location
+from tests.fixtures.storage_seed import seed_session
 
 
 @pytest.mark.parametrize("profile", ("other", "missing", "../other"))
@@ -25,16 +27,11 @@ def test_agent_update_uses_only_the_served_profiles_session_store(tmp_path, monk
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("HERMES_HOME", str(root))
     monkeypatch.setattr("hermes_constants._default_hermes_root_memo", None)
-    # The hermetic conftest pins ``hermes_state.DEFAULT_DB_PATH`` at one sandbox store whenever
-    # hermes_state is already imported, and that pin WINS over ``get_hermes_home()`` inside
-    # ``_default_db_path()`` — exactly the per-profile resolution this test exists to prove.
-    # Restore the import-time sentinel so the two seed rows land in their own stores.
-    import hermes_state
-    monkeypatch.setattr(hermes_state, "DEFAULT_DB_PATH", hermes_state._IMPORT_DEFAULT_DB_PATH)
-    # Disabling the hermetic pin is only safe while the sentinel still resolves INSIDE the sandbox:
-    # a resolution that escaped to the real home would have this test writing the live store.
-    resolved = Path(hermes_state._default_db_path())
-    assert resolved.is_relative_to(tmp_path), f"unpinned store escaped the sandbox: {resolved}"
+    # Each profile's store resolves from its own home; neither may escape the sandbox, or this test
+    # would write the live store.
+    for home in (root, satellite):
+        resolved = Path(store_location(profile_scope(home=home)))
+        assert resolved.is_relative_to(tmp_path), f"profile store escaped the sandbox: {resolved}"
     runner = object.__new__(GatewayRunner)
     runner._session_db_pinned = _SESSION_DB_UNPINNED
     runner._session_db_handles = {}
@@ -48,8 +45,8 @@ def test_agent_update_uses_only_the_served_profiles_session_store(tmp_path, monk
         for home, chat in ((root, "root-chat"), (satellite, "other-chat")):
             token = set_hermes_home_override(home)
             try:
-                db = runner._session_db._db
-                db.create_session("requesting-session", "telegram", chat_id=chat, chat_type="private")
+                db = runner._session_db
+                seed_session(db, "requesting-session", "telegram", chat_id=chat, chat_type="private")
             finally:
                 reset_hermes_home_override(token)
         handler = make_agent_update_handler(

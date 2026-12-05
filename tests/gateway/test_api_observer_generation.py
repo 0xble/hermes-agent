@@ -5,8 +5,9 @@ import pytest
 
 from gateway.run_turn_progress import publish_worker_tool_event
 from gateway.session_api_turn import admit_api_turn, wire_api_observers
-from hermes_state_runtime import settle_session_input
+from persistence.core.errors import AuthorityRefusal
 from tests.gateway.session_claims import claim
+from tests.fixtures.storage_holder import raw_holder
 
 
 def _claim(api, request_id):
@@ -58,7 +59,7 @@ async def test_live_notifications_deliver_without_sqlite(api, owner, monkeypatch
         pytest.fail('progress publication tried to read SQLite')
 
     with monkeypatch.context() as patch:
-        patch.setattr(owner.db, '_read_ctx', no_read)
+        patch.setattr(raw_holder(owner.persistence), '_read_ctx', no_read)
         _emit(owner, ref, row['generation'], agent)
 
     assert [frame['params']['type'] for frame in viewer] == ['tool.start', 'tool.complete']
@@ -79,7 +80,6 @@ async def test_live_notifications_deliver_without_sqlite(api, owner, monkeypatch
 @pytest.mark.asyncio
 async def test_late_notifications_cannot_reach_old_or_successor_observers(api, owner, monkeypatch):
     from gateway import session_finite
-    from hermes_state_runtime import RuntimeStoreError
 
     ref, live, first = _claim(api, 'first')
     generation = first['generation']
@@ -99,11 +99,11 @@ async def test_late_notifications_cannot_reach_old_or_successor_observers(api, o
     _emit(owner, ref, generation, agent)
     assert seen == []
 
-    settle_session_input(owner.db, epoch=owner.epoch, admission_id=first['admission_id'],
+    owner.persistence.admissions.settle(epoch=owner.epoch, admission_id=first['admission_id'],
                          generation=generation, outcome='completed')
     ref, _, successor = _claim(api, 'second')
     owner.api_observers[successor['admission_id']] = [sinks]
-    with pytest.raises(RuntimeStoreError, match='stale_generation'):
+    with pytest.raises(AuthorityRefusal, match='stale_generation'):
         owner.check_approval_generation(ref.session_id, generation)
     _emit(owner, ref, generation, agent)
     assert seen == []
