@@ -460,6 +460,9 @@ _TRANSIENT_CANDIDATE_QUARANTINE_SECONDS = 60.0
 _CANDIDATE_QUARANTINE_TTL: dict[str, Optional[float]] = {
     "rate limit": _TRANSIENT_CANDIDATE_QUARANTINE_SECONDS,
     "connection error": _TRANSIENT_CANDIDATE_QUARANTINE_SECONDS,
+    # One slow or stalled request says nothing about the route's health. Without an entry it took
+    # the 10-minute payment hold, benching a shared proxy for every caller after a single timeout.
+    "request timed out": _TRANSIENT_CANDIDATE_QUARANTINE_SECONDS,
     "invalid provider response": _TRANSIENT_CANDIDATE_QUARANTINE_SECONDS,
     "provider overloaded": _TRANSIENT_CANDIDATE_QUARANTINE_SECONDS,
     "server error": _TRANSIENT_CANDIDATE_QUARANTINE_SECONDS,
