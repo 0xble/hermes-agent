@@ -1236,7 +1236,7 @@ class SessionAuthority:
             live.event_stream.note_progress(generation, event_type, payload)
             delivered = live.event_stream.publish(session_id, payload, event_type=event_type)
             from gateway.session_api_turn import publish_api_event
-            observed = publish_api_event(self, session_id, event_type, payload)
+            observed = publish_api_event(self, session_id, live, event_type, payload)
             return bool(delivered or observed)
 
     def register_approval(self, session_id, generation, route, data, *, timeout_s=None):
