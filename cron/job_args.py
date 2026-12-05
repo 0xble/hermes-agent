@@ -283,6 +283,29 @@ def _validate_bot_chat_deliver(deliver: Optional[str]) -> Optional[str]:
     return None
 
 
+def _noagent_delivery_error(
+    deliver: Optional[str], failure_deliver: Optional[str], reason: Optional[str],
+) -> Optional[str]:
+    """A no-agent job's stdout is posted verbatim, so no agent screens it before a person sees
+    it. Routing it to a chat needs an explicit per-job reason it is notable to that person;
+    otherwise it must stay with the owner (``local`` or the job's own ``bot-chat``)."""
+    if isinstance(reason, str) and reason.strip():
+        return None
+    from cron.scheduler_delivery import parse_bot_chat_deliver_token
+
+    targets = [part for lane in (deliver, failure_deliver)
+               for part in _clean_str_list((lane or "").split(","))
+               if part.lower() != "local" and parse_bot_chat_deliver_token(part) != ""]
+    if not targets:
+        return None
+    return (
+        f"no_agent job would post raw script output to {', '.join(dict.fromkeys(targets))}, "
+        "where no agent screens it. Monitors that serve the agent's own work deliver to the "
+        "owner: use deliver='local' (read it on the owner's wakes) or an agent-screened job. "
+        "Only when every unsilenced run is notable to the person receiving it, pass "
+        "user_delivery_reason (CLI: --user-delivery-reason) stating why.")
+
+
 def _resolve_cron_context_deliver(deliver: Optional[str]) -> Optional[str]:
     """Resolve ``origin`` to a concrete target for creates made FROM a cron run (the creating
     session is ephemeral, so by fire time there is no origin). Non-cron sessions: unchanged.
