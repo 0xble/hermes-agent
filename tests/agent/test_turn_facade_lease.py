@@ -206,6 +206,28 @@ def test_message_less_system_interrupt_keeps_its_source():
     assert result["interrupt_source"] == "gateway_user_turn_preemption"
 
 
+def test_preempted_wait_on_a_previously_compacted_agent_stays_provably_unexecuted():
+    """A cached agent keeps the last turn's in-place compaction flag until run_conversation resets
+    it, which an aborted lease wait never reaches. The gateway reads that flag to choose
+    history_offset; a stale True would zero it and make the prior transcript look like this turn's
+    output, so the preempted delegation would settle instead of being offered again."""
+    from agent.turn_facade_lease import carry_unadmitted_user_message
+    from gateway.session_automation_retry import unseen_completion
+
+    history = [{"role": "user", "content": "earlier"}, {"role": "assistant", "content": "done"}]
+    agent = _agent(_Db(acquired=False), _interrupt_requested=True, _last_compaction_in_place=True,
+                   _tool_interrupt_reason="gateway user turn preemption", _interrupt_source="system")
+    agent.clear_interrupt = lambda: None
+    result = _admit(agent, history).early_result
+    assert result is not None
+    carry_unadmitted_user_message(result, "Finished research", None, timestamp=None,
+                                  display_kind=None, display_metadata=None, platform_id=None)
+    assert agent._last_compaction_in_place is False
+    # gateway/run_turn_runner.py _sync_session_after_run: 0 after compaction, else the prefix length.
+    result["history_offset"] = 0 if agent._last_compaction_in_place else len(history)
+    assert unseen_completion(result) is True
+
+
 def _active_lease(db, kind="client"):
     agent = _wired(db, kind)
     calls = []

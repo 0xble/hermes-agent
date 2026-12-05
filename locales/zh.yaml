@@ -265,10 +265,11 @@ gateway:
       block_loop_detected: "反复阻塞后被转入待分诊，需要编排关注"
       status_default: "状态变化"
       status_joiner: "，"
+      batch_header: "[kanban] {count} cards reported to this topic together: {task_ids}. Handle them in this one turn."
       message: "[kanban] 任务 {task_id} {status}。\n标题: {title}\n执行者: @{assignee}\n看板: {board}\n\n请检查结果或决定下一步动作。"
       handoff: "结果：{summary}"
       handoff_truncated: "(Result cut at {limit} characters. Read the rest with `hermes kanban show {task_id}`.)"
-      quiet_guidance: "The user does not see this update and does not want to: never report or summarize it. Continue any follow-up work, including repairing or rerunning a failed, crashed or timed-out card yourself, then reply with exactly NO_REPLY, unless the card now needs a decision from the user, is blocked on them, or failed in a way you cannot repair."
+      quiet_guidance: "This status notice is not visible to the user. If the card has a result you promised or the user is waiting for here, post 1 short line in this topic with the result and its proof link if available. Do not repeat the raw notice. Recover failed work if you can. If the card needs the user's decision or action, or you cannot repair it, briefly say what is blocked. Otherwise reply with exactly NO_REPLY."
       review_detail: "评审反馈: {reason}\n请检查现有卡片及其当前评审运行；将工作返回同一实现任务。不要把此 BLOCK 视为批准，也不要创建重复任务。"
       guidance: "这是自动任务状态通知，不是再次分解任务的请求。创建后续任务前请先检查当前看板；不要重复创建已存在的任务或任务图。"
     ping:

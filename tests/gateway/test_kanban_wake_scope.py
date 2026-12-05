@@ -28,6 +28,9 @@ THREAD = "1720000000.000100"
 USER = "U0BCE4NRVKN"
 
 
+pytestmark = pytest.mark.usefixtures("settled_kanban_wakes")
+
+
 class UnscopedAdapter:
     """Push-capable adapter for a platform without tenant scoping."""
 
@@ -245,3 +248,10 @@ def test_only_a_wake_only_subscription_carries_the_quiet_guidance(mode, quiet):
     n.build_wake_text()
     assert t("gateway.kanban.wake.guidance") in n.synth
     assert (t("gateway.kanban.wake.quiet_guidance") in n.synth) is quiet
+    if quiet:
+        assert "post 1 short line in this topic with the result" in n.synth
+        assert "proof link if available" in n.synth
+        assert "needs the user's decision or action" in n.synth
+        assert "you cannot repair it" in n.synth
+        assert "Otherwise reply with exactly NO_REPLY" in n.synth
+        assert "never report" not in n.synth

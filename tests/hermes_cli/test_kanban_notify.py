@@ -192,6 +192,7 @@ def test_notify_sub_user_id_alt_persists_and_backfills_legacy_rows(kanban_home):
     assert subs[0]["user_id_alt"] == "union-id"
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("settled_kanban_wakes")
 async def test_notifier_notify_plus_wake_sends_and_wakes(kanban_home):
     """notify+wake delivers the passive message AND wakes the agent; a plain
     notify sub only sends. The agent is woken only for the notify+wake sub."""
@@ -360,6 +361,7 @@ async def test_notifier_notify_wake_does_not_wake_on_status_event(kanban_home):
     wake_mock.assert_not_awaited()
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("settled_kanban_wakes")
 async def test_notifier_wake_forwards_persisted_chat_type_and_user_id(kanban_home):
     """The active-wake call must carry the subscription's persisted chat_type and
     user_id so ``deliver_wake`` resolves the operator's real (e.g. group)
@@ -417,6 +419,7 @@ async def test_notifier_wake_forwards_persisted_chat_type_and_user_id(kanban_hom
     assert source.profile == "owner-profile"
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("settled_kanban_wakes")
 async def test_notifier_wake_only_skips_send_and_advances_cursor(kanban_home):
     """wake-only: NO passive send, the agent is woken exactly once, and the
     cursor advances so repeated ticks do not re-wake."""

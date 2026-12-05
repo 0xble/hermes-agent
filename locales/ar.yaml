@@ -265,10 +265,11 @@ gateway:
       block_loop_detected: "أُحيلت إلى الفرز بعد تكرار الحجب؛ تحتاج إلى اهتمام بالتنسيق"
       status_default: "تغيّرت الحالة"
       status_joiner: "، "
+      batch_header: "[kanban] {count} cards reported to this topic together: {task_ids}. Handle them in this one turn."
       message: "[kanban] المهمة {task_id} {status}.\nالعنوان: {title}\nالمُكلَّف: @{assignee}\nاللوحة: {board}\n\nراجع النتيجة أو قرّر الخطوة التالية."
       handoff: "Result: {summary}"
       handoff_truncated: "(Result cut at {limit} characters. Read the rest with `hermes kanban show {task_id}`.)"
-      quiet_guidance: "The user does not see this update and does not want to: never report or summarize it. Continue any follow-up work, including repairing or rerunning a failed, crashed or timed-out card yourself, then reply with exactly NO_REPLY, unless the card now needs a decision from the user, is blocked on them, or failed in a way you cannot repair."
+      quiet_guidance: "This status notice is not visible to the user. If the card has a result you promised or the user is waiting for here, post 1 short line in this topic with the result and its proof link if available. Do not repeat the raw notice. Recover failed work if you can. If the card needs the user's decision or action, or you cannot repair it, briefly say what is blocked. Otherwise reply with exactly NO_REPLY."
       review_detail: "ملاحظات المراجعة: {reason}\nافحص البطاقة الحالية وتشغيل المراجعة الجاري؛ أعد العمل إلى مهمة التنفيذ نفسها. لا تعتبر هذا الحجب موافقة ولا تنشئ مهمة مكررة."
       guidance: "This is an automatic task-status notification, not a request to decompose the task again. Inspect the current board before creating follow-up tasks; do not recreate tasks or graphs that already exist."
     ping:

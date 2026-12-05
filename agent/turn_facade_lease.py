@@ -601,6 +601,10 @@ def _lease_not_acquired_result(agent, session_id: str, conversation_history, *, 
     """``waited``: another holder was seen (the user was told so), not merely an interrupt that
     landed before the first acquisition attempt, which no other process was involved in."""
     base = {"messages": list(conversation_history or []), "api_calls": 0, "completed": False}
+    # This turn never reached run_conversation, which owns the per-turn compaction reset. A cached
+    # agent's stale in-place flag would make the gateway treat the unchanged history as compacted
+    # (history_offset=0) and hide that nothing executed.
+    agent._last_compaction_in_place = False
     if getattr(agent, "_interrupt_requested", False):
         logger.info("session turn lease wait aborted by interrupt: %s", session_id)
         hard_event = getattr(agent, "_hard_interrupt_requested", None)
