@@ -40,3 +40,31 @@ async def test_telegram_turn_origin_controls_progress(monkeypatch, tmp_path, int
 
     assert result["final_response"] == "done"
     assert bool(adapter.sent) is visible
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("human,visible", [(True, True), (False, False)])
+async def test_restart_resume_keeps_progress_only_for_a_persons_turn(monkeypatch, tmp_path, human, visible):
+    """A restart auto-resume continues the interrupted turn: attended when a person started it."""
+    from gateway.run_startup import GatewayStartupMixin
+
+    monkeypatch.setenv("HERMES_TOOL_PROGRESS_MODE", "new")
+    fake_run_agent = types.ModuleType("run_agent")
+    monkeypatch.setattr(fake_run_agent, "AIAgent", FakeAgent, raising=False)
+    monkeypatch.setitem(sys.modules, "run_agent", fake_run_agent)
+    adapter = ProgressCaptureAdapter()
+    runner = _make_runner(adapter)
+    gateway_run = importlib.import_module("gateway.run")
+    monkeypatch.setattr(gateway_run, "_hermes_home", tmp_path)
+    monkeypatch.setattr(gateway_run, "_resolve_runtime_agent_kwargs", lambda: {"api_key": "***"})
+    source = SessionSource(platform=Platform.TELEGRAM, chat_id="123", chat_type="dm", thread_id="456")
+    event = GatewayStartupMixin._build_startup_resume_event(source, "marker", human=human)
+    assert event.internal is True and getattr(event, "_outbox_admission_id", None) == "resume:marker"
+
+    result = await runner._run_agent(
+        message="Same input", context_prompt="", history=[], source=source,
+        session_id="progress-test", quiet_progress=runner._quiet_turn_progress(event),
+    )
+
+    assert result["final_response"] == "done"
+    assert bool(adapter.sent) is visible
