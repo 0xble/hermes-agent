@@ -139,8 +139,9 @@ async def test_continuation_enqueues_after_waiting_human_on_same_authority(topic
 
 
 @pytest.mark.asyncio
-async def test_preempted_unstarted_goal_turn_sends_no_resend_notice(topic, monkeypatch):
-    """A typed message cuts a goal continuation before its first model call. The person's message is
+@pytest.mark.parametrize('actor', ['goal', 'relay'])
+async def test_preempted_unstarted_machine_turn_sends_no_resend_notice(topic, monkeypatch, actor):
+    """A typed message cuts a machine turn before its first model call. The person's message is
     queued and answered next, so the cut machine turn must not tell them to send it again."""
     from hermes_cli.goals import GoalManager
 
@@ -158,8 +159,8 @@ async def test_preempted_unstarted_goal_turn_sends_no_resend_notice(topic, monke
     async def run_agent(*args, **kwargs):
         turn = runner._session_state(key).turn
         event = turn.event
-        if is_goal_continuation_event(event):
-            starts.append('goal')
+        if is_goal_continuation_event(event) or event.message_id == 'relay':
+            starts.append(actor)
             turn.agent = Machine()
             goal_running.set()
             await cut.wait()
@@ -169,20 +170,29 @@ async def test_preempted_unstarted_goal_turn_sends_no_resend_notice(topic, monke
         return {'final_response': f'Answer to {event.message_id}', 'messages': [], 'api_calls': 1}
 
     monkeypatch.setattr(runner, '_run_agent', run_agent)
+    # The separate busy acknowledgement is not the interrupted turn's reply.
+    monkeypatch.setenv('HERMES_GATEWAY_BUSY_ACK_ENABLED', 'false')
     monkeypatch.setattr('gateway.wake.automatic_route_available', AsyncMock(return_value=True))
     await adapter.handle_message(MessageEvent(text='Start', source=source, message_id='opener',
                                               reply_expected=True))
     await async_wait_until(lambda: rows() and rows()[0]['status'] == 'terminal' and not adapter._background_tasks,
                            timeout=10, what='opener answered')
-    entry = await runner.async_session_store.lookup_by_session_key(key)
-    await runner._warm_goals_session_db('preempted goal fixture')
-    GoalManager(entry.session_id).set('finish the disposable goal')
-    monkeypatch.setattr(GoalManager, 'evaluate_after_turn', lambda *a, **k: {
-        'should_continue': True, 'continuation_prompt': 'Continue the goal',
-    })
-    await runner._post_turn_goal_continuation(session_entry=entry, source=source, final_response='Partway')
-    # One continuation only: the fixture judge must not queue another behind the cut one.
-    monkeypatch.setattr(GoalManager, 'evaluate_after_turn', lambda *a, **k: {'should_continue': False})
+    adapter.send.reset_mock()  # discard the opener reply and first-run notices
+    if actor == 'goal':
+        entry = await runner.async_session_store.lookup_by_session_key(key)
+        await runner._warm_goals_session_db('preempted goal fixture')
+        GoalManager(entry.session_id).set('finish the disposable goal')
+        monkeypatch.setattr(GoalManager, 'evaluate_after_turn', lambda *a, **k: {
+            'should_continue': True, 'continuation_prompt': 'Continue the goal',
+        })
+        await runner._post_turn_goal_continuation(session_entry=entry, source=source, final_response='Partway')
+        # One continuation only: the fixture judge must not queue another behind the cut one.
+        monkeypatch.setattr(GoalManager, 'evaluate_after_turn', lambda *a, **k: {'should_continue': False})
+    else:
+        # Only the relay header identifies this holder as a machine turn.
+        await adapter.handle_message(MessageEvent(
+            text='[relay from=agent:other receipt=r1]\nContinue the work', source=source, message_id='relay',
+        ))
     await asyncio.wait_for(goal_running.wait(), 5)
 
     await adapter.handle_message(MessageEvent(text='Answer me next', source=source, message_id='new',
@@ -191,12 +201,11 @@ async def test_preempted_unstarted_goal_turn_sends_no_resend_notice(topic, monke
     await async_wait_until(lambda: all(row['status'] == 'terminal' for row in rows()) and not adapter._background_tasks,
                            timeout=10, what='all admissions settled')
 
-    assert starts == ['opener', 'goal', 'new']
+    assert starts == ['opener', actor, 'new']
     assert [row['outcome'] for row in rows() if row['request_id'] == 'new'] == ['completed']
     sent = [str(call.kwargs.get('content', call.args[1] if len(call.args) > 1 else ''))
             for call in adapter.send.await_args_list]
-    assert any('Answer to new' in text for text in sent), sent
-    assert not any('send it again' in text.lower() for text in sent), sent
+    assert sent == ['Answer to new']
 
 
 @pytest.mark.asyncio
