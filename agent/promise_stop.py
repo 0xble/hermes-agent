@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 # Prefer a missed match to rewriting normal replies such as "I'll share what I found: …".
 # Posting is ambiguous unless the model names a later time or the current delivery location.
 _PROMISE_RE = re.compile(
     r"\b(?:i|we)(?:['’]ll| will)\s+"
-    r"(?:follow[\s-]up|report back|circle back|let you know|"
+    r"(?:follow[\s-]up(?![^.!?\n]{0,80}\bnow\b)|report back|circle back|"
+    r"let you know|get back to you\s+(?:later|tomorrow|when|once)|"
     r"(?:post|share|send)\b[^.!?\n:]{0,100}\b(?:here|in this thread|later|tomorrow|when|once)"
     r"|update you\s+(?:later|tomorrow|when|once))\b",
     re.IGNORECASE,
@@ -48,21 +52,33 @@ def _cron_job_delivers_here(job_id: str) -> bool:
     from cron.jobs import get_job
     from gateway.session_context import get_session_env
 
-    job = get_job(job_id)
+    try:
+        job = get_job(job_id)
+    except Exception:
+        # A failed/corrupt readback is not proof of a wake. The stop gate must
+        # take its bounded recovery path rather than aborting the turn.
+        logger.warning("Promise guard could not read back cron job %s", job_id, exc_info=True)
+        return False
     if not job or not job.get("enabled") or not job.get("next_run_at"):
         return False
     repeat = job.get("repeat") or {}
     if repeat.get("times") != 1 or repeat.get("completed", 0) != 0:
         return False
     route = tuple(get_session_env(f"HERMES_SESSION_{key}") or "" for key in ("PLATFORM", "CHAT_ID", "THREAD_ID"))
-    platform, chat, thread = route
-    if not platform or not chat:
+    if not route[0] or not route[1]:
         return False
-    deliver = str(job.get("deliver") or "local")
-    origin = job.get("origin") or {}
-    origin_route = tuple(str(origin.get(k) or "") for k in ("platform", "chat_id", "thread_id"))
-    target = f"{platform}:{chat}:{thread}" if thread else f"{platform}:{chat}"
-    return deliver == target or (deliver == "origin" and origin_route == route)
+    # Compare where the scheduler will actually post, not the stored origin: a Slack home-channel
+    # origin can be redirected to the home thread or top level.
+    try:
+        from cron.scheduler_delivery import _resolve_delivery_targets
+        targets = _resolve_delivery_targets(job)
+    except Exception:
+        logger.warning("Promise guard could not resolve cron job %s delivery", job_id, exc_info=True)
+        return False
+    return any(
+        tuple(str(t.get(k) or "") for k in ("platform", "chat_id", "thread_id")) == route
+        for t in targets if isinstance(t, dict)
+    )
 
 
 def _is_handle(name: str, arguments: dict, result: dict) -> bool:
@@ -74,7 +90,16 @@ def _is_handle(name: str, arguments: dict, result: dict) -> bool:
             and bool(result.get("delegation_id") or result.get("units"))
         )
     if name == "terminal":
-        return result.get("notify_on_complete") is True and bool(result.get("session_id")) and not result.get("error")
+        session_id = result.get("session_id")
+        if not (result.get("notify_on_complete") is True and isinstance(session_id, str)
+                and session_id and not result.get("error")):
+            return False
+        try:
+            from tools.process_registry import process_registry
+            return not process_registry.is_completion_consumed(session_id)
+        except Exception:
+            logger.warning("Promise guard could not read process %s completion state", session_id, exc_info=True)
+            return False
     if name not in ("cronjob", "cronjob_manage") or result.get("success") is not True or result.get("error"):
         return False
     action = str(arguments.get("action") or "").strip().lower()
@@ -112,13 +137,18 @@ def _call_has_handle(call: dict, result: dict) -> bool:
     return False
 
 
-def turn_has_wake_handle(messages: list[dict]) -> bool:
+def turn_has_wake_handle(messages: list[dict], turn_user_idx: int | None = None) -> bool:
     from agent.conversation_compression_scaffolding import is_user_role_scaffolding
 
+    # The turn's anchored user row is the boundary. Inferring it from user-row text would let a
+    # new input that looks like scaffolding reuse an earlier turn's handle.
+    anchored = False
+    if isinstance(turn_user_idx, int) and 0 <= turn_user_idx < len(messages):
+        anchored, messages = True, messages[turn_user_idx + 1:]
     results: dict[str, Any] = {}
     for row in reversed(messages):
         role = row.get("role")
-        if role == "user" and not is_user_role_scaffolding(row):
+        if not anchored and role == "user" and not is_user_role_scaffolding(row):
             break
         if role == "tool" and (call_id := row.get("tool_call_id")):
             results[call_id] = row.get("content")

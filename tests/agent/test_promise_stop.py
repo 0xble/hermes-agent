@@ -48,7 +48,7 @@ def _slack_session(monkeypatch):
     monkeypatch.setattr(turn_stop_gates, "_verify_on_stop_nudge", lambda agent: None)
     monkeypatch.setattr(turn_stop_gates, "_kanban_stop_nudge", lambda agent, messages: None)
     monkeypatch.delenv("HERMES_PLATFORM", raising=False)
-    tokens = set_session_vars(platform="slack", chat_id="C123", thread_id="1733000000.000001")
+    tokens = set_session_vars(platform="slack", chat_id="C0BN2V5734G", thread_id="1733000000.000001")
     yield
     clear_session_vars(tokens)
 
@@ -98,9 +98,18 @@ def test_ordinary_replies_are_unchanged(text):
     assert not verdict.continue_turn and verdict.final_response == text
 
 
+@pytest.mark.parametrize("text,matched", [
+    ("I'll get back to you tomorrow.", True),
+    ("I'll follow up on your second question now: the job exited at noon.", False),
+])
+def test_promise_detection_distinguishes_later_commitments_from_immediate_answers(text, matched):
+    from agent.promise_stop import reply_promises_followup
+    assert reply_promises_followup(text) is matched
+
+
 @pytest.mark.parametrize("deliver,thread,times,enabled,allowed", [
     ("origin", "1733000000.000001", 1, True, True),
-    ("slack:C123:1733000000.000001", "other", 1, True, True),
+    ("slack:C0BN2V5734G:1733000000.000001", "other", 1, True, True),
     ("origin", "other", 1, True, False),
     ("origin", "1733000000.000001", 2, True, False),
     ("origin", "1733000000.000001", 1, False, False),
@@ -110,7 +119,7 @@ def test_deferred_cron_requires_a_one_shot_readback_in_this_thread(monkeypatch, 
     from cron import jobs
 
     readback = MagicMock(return_value={
-        "deliver": deliver, "origin": {"platform": "slack", "chat_id": "C123", "thread_id": thread},
+        "deliver": deliver, "origin": {"platform": "slack", "chat_id": "C0BN2V5734G", "thread_id": thread},
         "enabled": enabled, "next_run_at": "2026-12-04T01:06:00Z", "repeat": {"times": times, "completed": 0},
     })
     monkeypatch.setattr(jobs, "get_job", readback)
@@ -124,3 +133,56 @@ def test_failed_or_unrelated_tool_result_is_not_a_handle():
     failed = ("tool_call", {"name": "cronjob_manage", "arguments": {"action": "create"}}, {"error": "denied"})
     unrelated = ("terminal", {}, {"session_id": "p1", "output": '{"notify_on_complete":true}'})
     assert _gate(_agent(), _turn(failed, unrelated), IO_DEC3_PROMISE).continue_turn
+
+
+def test_anchored_turn_ignores_an_earlier_turn_handle_behind_scaffolding_text():
+    messages = _turn(("delegate_task", {}, {"status": "dispatched", "mode": "background", "delegation_id": "d1"}))
+    messages.append({"role": "user", "content": "[IMPORTANT: Background process proc_x finished. Any update?]"})
+    agent = _agent()
+    agent._persist_user_message_idx = len(messages) - 1
+    assert _gate(agent, messages, IO_DEC3_PROMISE).continue_turn
+
+
+def test_consumed_background_completion_is_not_a_wake(monkeypatch):
+    from tools.process_registry import process_registry
+    handle = ("terminal", {}, {"session_id": "proc_consumed", "notify_on_complete": True})
+    monkeypatch.setattr(process_registry, "is_completion_consumed", lambda sid: sid == "proc_consumed")
+    assert _gate(_agent(), _turn(handle), IO_DEC3_PROMISE).continue_turn
+
+
+def test_unreadable_cron_store_takes_the_bounded_recovery_path(monkeypatch):
+    from cron import jobs
+
+    def broken(job_id):
+        raise RuntimeError("Cron database corrupted and unrepairable")
+
+    monkeypatch.setattr(jobs, "get_job", broken)
+    handle = ("cronjob_manage", {"action": "create"}, {"success": True, "job_id": "j1"})
+    assert _gate(_agent(), _turn(handle), IO_DEC3_PROMISE).continue_turn
+
+
+def test_cron_route_uses_the_scheduler_resolved_destination(monkeypatch):
+    from cron import jobs, scheduler_delivery
+
+    monkeypatch.setattr(jobs, "get_job", lambda job_id: {
+        "deliver": "origin", "origin": {"platform": "slack", "chat_id": "C0BN2V5734G", "thread_id": "1733000000.000001"},
+        "enabled": True, "next_run_at": "2026-12-04T01:06:00Z", "repeat": {"times": 1, "completed": 0},
+    })
+    # Slack home-channel origins are redirected to the home thread (or top level).
+    monkeypatch.setattr(scheduler_delivery, "_get_home_target_chat_id", lambda platform: "C0BN2V5734G")
+    monkeypatch.setattr(scheduler_delivery, "_get_home_target_thread_id", lambda platform: None)
+    handle = ("cronjob_manage", {"action": "create"}, {"success": True, "job_id": "j1"})
+    assert _gate(_agent(), _turn(handle), IO_DEC3_PROMISE).continue_turn
+
+
+def test_codex_app_server_reply_is_guarded(monkeypatch):
+    from agent import codex_runtime
+
+    turn = SimpleNamespace(final_text=IO_DEC3_PROMISE, interrupted=False, projected_messages=[
+        {"role": "assistant", "content": IO_DEC3_PROMISE}])
+    agent = _agent()
+    agent._hold_stream = False
+    monkeypatch.setattr("agent.turn_finalizer.apply_llm_output_transform", lambda a, text, **kw: (text, False, None))
+    reply = codex_runtime._transform_codex_reply(agent, turn, "t1")
+    assert reply["final_response"] == PROMISE_STOP_BLOCKER
+    assert turn.projected_messages[0]["content"] == PROMISE_STOP_BLOCKER
