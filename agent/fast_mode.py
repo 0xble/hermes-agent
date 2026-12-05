@@ -116,19 +116,22 @@ def format_expiry_remaining(seconds: Any) -> str:
     return f"{hours}h {minutes}m" if hours else f"{minutes}m"
 
 
-def _gateway_fast_overlay(agent: Any, tier: str | None) -> dict[str, Any]:
+def fast_mode_base_url(api_mode: Any, base_url: Any, anthropic_base_url: Any) -> Any:
+    """Use the Messages endpoint when it differs from the generic client URL."""
+    return (anthropic_base_url or base_url) if api_mode == "anthropic_messages" else base_url
+
+
+def gateway_fast_overlay(agent: Any, tier: str | None) -> dict[str, Any]:
     """Resolve the Fast-owned wire overlay for one gateway agent and static tier."""
     if tier not in STATIC_TIERS:
         return {}
     from hermes_cli.models import resolve_fast_mode_overrides
-    base_url = getattr(agent, "base_url", None)
-    if getattr(agent, "api_mode", None) == "anthropic_messages":
-        base_url = getattr(agent, "_anthropic_base_url", None) or base_url
     return dict(resolve_fast_mode_overrides(
         getattr(agent, "model", None),
         provider=fast_mode_provider_identity(
             getattr(agent, "provider", None), getattr(agent, "requested_provider", None)),
-        base_url=base_url, tier=tier,
+        base_url=fast_mode_base_url(getattr(agent, "api_mode", None), getattr(agent, "base_url", None),
+                                    getattr(agent, "_anthropic_base_url", None)), tier=tier,
     ) or {})
 
 
@@ -143,7 +146,7 @@ def set_gateway_fast_expiry_state(
         expiry_at if isinstance(expiry_at, (int, float)) and not isinstance(expiry_at, bool) else 0.0
     )
     agent._gateway_session_fast_overlay = (
-        dict(overlay) if isinstance(overlay, dict) else _gateway_fast_overlay(agent, tier)
+        dict(overlay) if isinstance(overlay, dict) else gateway_fast_overlay(agent, tier)
     )
 
 
@@ -161,14 +164,12 @@ def effective_request_overrides(agent: Any) -> dict[str, Any]:
                 overrides.pop(key, None)
     if getattr(agent, "service_tier", None) in BOUNDED_MODES and time.monotonic() < getattr(agent, "_fast_until", 0.0):
         from hermes_cli.models import resolve_fast_mode_overrides
-        base_url = getattr(agent, "base_url", None)
-        if getattr(agent, "api_mode", None) == "anthropic_messages":
-            base_url = getattr(agent, "_anthropic_base_url", None) or base_url
         overrides.update(resolve_fast_mode_overrides(
             getattr(agent, "model", None),
             provider=fast_mode_provider_identity(
                 getattr(agent, "provider", None), getattr(agent, "requested_provider", None)),
-            base_url=base_url) or {})
+            base_url=fast_mode_base_url(getattr(agent, "api_mode", None), getattr(agent, "base_url", None),
+                                        getattr(agent, "_anthropic_base_url", None))) or {})
     if "speed" in overrides and getattr(agent, "model", None) in (getattr(agent, "_fast_mode_unavailable_models", None) or ()):
         overrides.pop("speed", None)
     from agent.codex_service_tiers import apply_daybreak, negotiate_request_tier

@@ -59,7 +59,7 @@ def fast_mode_tool(args: dict, **_kwargs: Any) -> str:
     session_key = bound_session_key()  # never the process env, which any concurrent turn may have written
     source = runner._get_cached_session_source(session_key) if runner is not None and session_key else None
     platform = str(getattr(getattr(source, "platform", None), "value", "") or "").lower()
-    if not platform or platform in NON_MESSAGING_SESSION_SURFACES:
+    if platform in NON_MESSAGING_SESSION_SURFACES or platform in {"acp", "cron", "subagent"}:
         return tool_error("fast_mode works only in a messaging gateway chat session.")
     result = request_fast_mode(runner, session_key, source, args.get("tier") or "fastest", args.get("minutes"))
     if set(result) - {"fast_available"} == {"error"}:

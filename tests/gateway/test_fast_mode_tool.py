@@ -5,6 +5,7 @@ The tool shares /fast's lifecycle, so these drive the real gateway runner method
 """
 
 import json
+from copy import deepcopy
 
 import pytest
 
@@ -61,6 +62,15 @@ def test_url_match_tells_non_anthropic_transports_apart():
     assert fast_limit_seconds(shared, "fast_max_seconds", _route("m", None, api_mode="responses")) == 90
 
 
+def test_auto_detected_first_party_route_does_not_borrow_custom_limits():
+    endpoint = "https://chatgpt.com/backend-api/codex"
+    config = {"providers": {"auto": {"base_url": endpoint, "api_mode": "codex_responses", "fast_max_seconds": 30}},
+              "agent": {"fast_max_seconds": 120}}
+    route = {"provider": "openai-codex", "requested_provider": "auto", "base_url": endpoint,
+             "api_mode": "codex_responses", "model": "gpt-6-astra"}
+    assert fast_limit_seconds(config, "fast_max_seconds", route) == 120
+
+
 def test_invalid_route_limit_warns_and_disables(caplog):
     config = {"providers": {"p": {"base_url": PROXY, "fast_max_seconds": "soon"}}}
     assert fast_limit_seconds(config, "fast_max_seconds", _route("m", "custom:p")) == 0
@@ -70,12 +80,16 @@ def test_invalid_route_limit_warns_and_disables(caplog):
 @pytest.mark.asyncio
 async def test_slash_fast_uses_the_route_timer(monkeypatch, tmp_path):
     runner = _make_runner()
+    config = deepcopy(CONFIG)
+    config["providers"]["claude-proxy"]["capabilities"] = {"fast_mode": True}
+    config["providers"]["another-messages-route"] = {"base_url": PROXY, "api_mode": "anthropic_messages"}
     monkeypatch.setattr(gateway_run, "_hermes_home", tmp_path)
-    monkeypatch.setattr(gateway_run, "_load_gateway_config", lambda: CONFIG)
+    monkeypatch.setattr(gateway_run, "_load_gateway_config", lambda: config)
+    monkeypatch.setattr("hermes_cli.config.load_config_readonly", lambda: config)
     monkeypatch.setattr(runner, "_resolve_session_agent_runtime", lambda **_: (
         "claude-opus-5-5", {"provider": "custom", "requested_provider": "custom:claude-proxy",
                             "base_url": PROXY, "api_mode": "anthropic_messages"}), raising=False)
-    monkeypatch.setattr("gateway.slash_commands_model._fast_route_supports", lambda *_: True)
+
     monkeypatch.setattr("gateway.run_config_loaders.time.time", lambda: 100.0)
     from gateway.platforms.event import MessageEvent
     event = MessageEvent(text="/fast fast", source=_make_source(), message_id="m1")
@@ -113,6 +127,15 @@ def test_tool_minutes_replace_timer_and_cap_at_route_max(monkeypatch):
     assert result["capped"] and result["minutes"] == 120 and result["max_minutes"] == 120
     assert "capped" in result["message"] and "120 min max" in result["message"]
     assert runner._session_service_tier_expiry(key) == (1000.0 + 7200, 7200.0)
+
+
+def test_tool_displays_a_non_integral_minute_cap_without_rounding_up(monkeypatch):
+    runner, key, source = _tool_runner(monkeypatch)
+    monkeypatch.setattr(gateway_run, "_load_gateway_config", lambda: {"agent": {"fast_max_seconds": 90}})
+    result = request_fast_mode(runner, key, source, "fast", 10)
+    assert result["minutes"] == result["max_minutes"] == 1.5
+    assert "(90s)" in result["message"] and "90s max" in result["message"]
+    assert runner._session_service_tier_expiry(key) == (1090.0, 90.0)
 
 
 def test_tool_window_auto_reverts_with_notice(monkeypatch):
@@ -175,6 +198,21 @@ def test_checks_use_the_running_agents_route(monkeypatch):
     monkeypatch.setattr("hermes_cli.models.fast_mode_route_ignored", lambda model, *a: seen.append(model) or True)
     assert request_fast_mode(runner, key, source, "fast", 10)["error"].startswith("No effect")
     assert seen == ["claude-opus-5-5"]
+
+
+def test_tool_and_overlay_follow_the_live_messages_url(monkeypatch):
+    from types import SimpleNamespace
+
+    runner = _make_runner()
+    source = _make_source()
+    key = runner._session_key_for_source(source)
+    agent = SimpleNamespace(model="claude-opus-5-5", provider="anthropic", api_mode="anthropic_messages",
+                            base_url="https://api.anthropic.com", _anthropic_base_url="https://other.invalid/v1",
+                            request_overrides={})
+    runner._running_agents[key] = agent
+    assert request_fast_mode(runner, key, source, "fast", 10)["error"].startswith("No effect")
+    runner._apply_live_service_tier(key, "priority")
+    assert "speed" not in agent.request_overrides
 
 
 def test_fast_refused_when_the_codex_account_lacks_priority(monkeypatch):
@@ -274,7 +312,7 @@ def test_tool_handler_refuses_outside_a_gateway_session(monkeypatch):
     assert "messaging gateway chat" in json.loads(fast_mode_tool({"tier": "fast", "minutes": 5}))["error"]
 
 
-@pytest.mark.parametrize("platform", ["api_server", "webhook", "local"])
+@pytest.mark.parametrize("platform", ["api_server", "webhook", "local", "acp", "cron", "subagent"])
 def test_tool_handler_refuses_non_messaging_sessions(monkeypatch, platform):
     from types import SimpleNamespace
     from gateway.session_context import scoped_session_key
