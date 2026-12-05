@@ -198,6 +198,20 @@ def handle_api_error(
         logger.info("billing error from pooled proxy, retrying once on same route")
         return _verdict("continue")
 
+    # A retry-owner Kanban worker owns CPA's typed pre-send defer: no in-turn retry, rotation or
+    # fallback (another route would leave the admitted family). The run ends as a neutral requeue
+    # and the next claim resumes the durable checkpoint (agent/kanban_defer.py).
+    if getattr(agent, "_quota_retry_owner", None) is not None:
+        from agent.kanban_defer import typed_defer
+        defer = typed_defer(api_error)
+        if defer is not None:
+            logger.info("kanban turn deferred by CPA: %s (retry after %s)", defer["code"], defer["retry_after"])
+            return _verdict("return", {
+                "final_response": None, "messages": messages, "api_calls": api_call_count,
+                "completed": False, "failed": True, "error": f"deferred before send: {defer['code']}",
+                "failure_reason": "quota_deferred", "failure_retryable": False, "quota_defer": defer,
+            })
+
     if getattr(agent, "_turn_independent_attempt_active", False) is True:
         from agent.fallback_endpoint_domain import note_endpoint_failure
         note_endpoint_failure(agent, classified)

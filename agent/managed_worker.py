@@ -514,6 +514,11 @@ def execute(frame, channel):
                 tool_complete_callback=lambda call_id, name, args, result: channel.send('tool.complete',
                                                                                          **tool_frame(call_id, name, args, result)))
             controls.agent = agent
+            if quota_pin is not None:
+                # Only this worker's own agent holds the retry-owner lane; delegated children build
+                # their own agents from the ordinary api_key and never see it (agent/kanban_defer.py).
+                from agent.kanban_defer import retry_owner_for
+                agent._quota_retry_owner = retry_owner_for(policy.config(), kanban.get('quota_first_defer_at'))
             interval = activity_frame_interval(frame)
             if interval is not None:
                 from agent.memory_provider import spawn_context_thread
