@@ -13,6 +13,28 @@ logger = logging.getLogger("gateway.run")
 
 
 class InterruptionNotesMixin:
+    def _fence_unsent_shutdown_notes(self, candidate_keys) -> None:
+        """Route lanes that never reached the transport to the ordinary fallback notice.
+
+        Used when the bounded note phase expired before ``_record_shutdown_misses`` could read the
+        store. Only in-memory state is consulted, so this never waits on the store lock. The
+        ``("fallback",)`` claim stops a detached lane from sending afterwards; a lane that already
+        entered ``sending:`` stays ambiguous and gets no second notice.
+        """
+        note_claims = getattr(self, "_s2_note_claimed_keys", None)
+        if note_claims is None:
+            note_claims = self._s2_note_claimed_keys = {}
+        note_failed = getattr(self, "_s2_note_failed_keys", None)
+        if note_failed is None:
+            note_failed = self._s2_note_failed_keys = set()
+        settled = (set(getattr(self, "_s2_note_delivered_keys", ()))
+                   | set(getattr(self, "_s2_note_ambiguous_keys", ()))
+                   | set(getattr(self, "_s2_note_send_started_keys", ())))
+        for session_key in dict.fromkeys(candidate_keys or ()):
+            if session_key not in settled:
+                note_claims[session_key] = ("fallback",)
+                note_failed.add(session_key)
+
     def _record_interruption_note_receipt(self, session_key: str, note_id: str) -> None:
         # A pending token is a local reservation, not evidence that Telegram saw a message.
         if note_id.startswith("pending:"):
@@ -74,6 +96,8 @@ class InterruptionNotesMixin:
         note_failed = getattr(self, "_s2_note_failed_keys", None)
         if note_failed is None:
             note_failed = self._s2_note_failed_keys = set()
+        if getattr(self, "_s2_note_send_started_keys", None) is None:
+            self._s2_note_send_started_keys = set()
 
         async def _note_destination(session_key, note_claims, note_failed):
             target = (await self._shutdown_notification_target(session_key) if shutdown_markers is None
@@ -176,6 +200,7 @@ class InterruptionNotesMixin:
                     )
                     if not send_started:
                         return 0
+                    self._s2_note_send_started_keys.add(session_key)
                     if note_claims.get(session_key) == ("fallback",):
                         await _store().release_restart_note_after_failed_send(
                             session_key, expected_marker=marker,

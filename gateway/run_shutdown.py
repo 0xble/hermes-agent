@@ -10,6 +10,7 @@ import dataclasses
 import inspect
 import json
 import logging
+import math
 import os
 import shlex
 import sys
@@ -904,8 +905,12 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
 
         return AsyncSessionStore(self.session_store, offload=offload)
 
-    async def _mark_running_sessions_resume_pending(self, log_prefix: str, *, deadline=None, snapshots=None) -> list:
-        """Bulk-mark running turns durably; return all interruption candidates for notes."""
+    async def _mark_running_sessions_resume_pending(self, log_prefix: str, *, deadline=None, snapshots=None,
+                                                    owned_turns=None) -> list:
+        """Bulk-mark running turns durably; return all interruption candidates for notes.
+
+        ``owned_turns`` receives each fenced ``key -> turn_id`` before the write is offloaded, so a
+        caller whose wait expires still knows which markers a late save may have written."""
         from gateway.run import _AGENT_PENDING_SENTINEL
         reason = "restart_timeout" if self._restart_requested else "shutdown_timeout"
         markers = []
@@ -934,6 +939,8 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
         # The timeout pass returns existing markers for notes without re-saving them.
         if markers:
             if deadline is not None:
+                if owned_turns is not None:
+                    owned_turns.update((key, turn_id) for key, turn_id, _human in markers)
                 store = GatewayShutdownMixin._shutdown_session_writer(self)
                 await store.mark_resume_pending_many(markers, reason, shutdown_deadline=deadline, snapshots=snapshots)
                 return [key for key, _turn_id, _human in markers]
@@ -2159,6 +2166,7 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
         from gateway.run import GatewayRunner
         # Pre-mark resume_pending BEFORE the drain so a mid-drain SIGKILL still leaves a durable marker.
         pre_drain_markers = {}
+        pre_drain_turns = {}
         if getattr(ctx, "deadline", None) is None:
             _pre_drain_keys = await GatewayRunner._mark_running_sessions_resume_pending(
                 self, "pre-drain mark_resume_pending",
@@ -2170,9 +2178,12 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
                     snapshots = {}
                     await GatewayRunner._mark_running_sessions_resume_pending(
                         self, "pre-drain mark_resume_pending", deadline=deadline, snapshots=snapshots,
+                        owned_turns=pre_drain_turns,
                     )
                     return snapshots
 
+                # A save that outlives this wait may still land; ``pre_drain_turns`` keeps its
+                # turn ownership so the post-drain clear can retire a marker the drain made stale.
                 pre_drain_markers = await wait_for_shutdown_store_phase(
                     ctx, "pre-drain resume marker save", mark_and_snapshot,
                 ) or {}
@@ -2215,14 +2226,21 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
             return
         # Graceful drain: clear the pre-drain resume_pending markers so sessions that finished
         # during the drain window don't carry a stale flag.
-        if pre_drain_markers:
+        if pre_drain_turns:
             async def clear_completed(deadline):
                 store = GatewayShutdownMixin._shutdown_session_writer(self)
-                for key, marker in pre_drain_markers.items():
+                for key, turn_id in pre_drain_turns.items():
                     if key not in self._running_agents:
-                        await store.clear_resume_pending(key, expected_marker=marker, shutdown_deadline=deadline)
+                        await store.clear_resume_pending(
+                            key, expected_marker=pre_drain_markers.get(key), expected_turn_id=turn_id,
+                            shutdown_deadline=deadline,
+                        )
 
-            await wait_for_shutdown_store_phase(ctx, "completed resume marker clear", clear_completed)
+            # Queued behind any still-running pre-drain save on the store lock, so this may use
+            # the whole store budget; the teardown tail stays reserved by shutdown_store_budget.
+            await wait_for_shutdown_store_phase(
+                ctx, "completed resume marker clear", clear_completed, limit=math.inf,
+            )
         for _sk in _pre_drain_keys:
             if _sk not in self._running_agents:
                 try:
@@ -2269,6 +2287,8 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
         self._s2_note_delivered_keys = set()
         self._s2_note_failed_keys = set()
         self._s2_note_claimed_keys = {}
+        self._s2_note_send_started_keys = set()
+        self._s2_note_ambiguous_keys = set()
         if bounded_store and _marked_keys:
             async def send_notes(deadline):
                 return await self._send_interrupted_turn_notes(
@@ -2278,7 +2298,9 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
                     shutdown_markers=note_markers,
                 )
 
-            await wait_for_shutdown_store_phase(ctx, "interrupted-turn notes", send_notes, limit=2.0)
+            if await wait_for_shutdown_store_phase(ctx, "interrupted-turn notes", send_notes, limit=2.0) is None:
+                # The miss pass may itself have been cut off waiting on the store lock.
+                self._fence_unsent_shutdown_notes(_s2_candidates)
         elif _s2_candidates:
             await self._send_interrupted_turn_notes(
                 _marked_keys, shutdown_fallback_keys=_s2_candidates,
