@@ -73,6 +73,12 @@ Contract tests: `tests/hermes_cli/test_kanban_host_cap.py`, `tests/hermes_cli/te
   head, with a `merge_commit_sha` on that base branch. An open PR or missing merge evidence stays
   refused. A non-string `metadata.published_pr` is refused with a plain reason, not as an
   unavailable-evidence infrastructure error. Brian approved this on 2026-12-02 (issue #6328).
+- Reject literal template contracts on creation. An explicit CLI correction of a
+  non-terminal card records both values, and a concurrent completion must recheck
+  the contract before writing `done`. Upstream [placeholder fix](https://github.com/NousResearch/hermes-agent/pull/143909)
+  and [edit request](https://github.com/NousResearch/hermes-agent/issues/121391) are
+  separate efforts. Keep the fork behavior until both are covered upstream.
+  Regression: `tests/hermes_cli/test_kanban_completion_contract_fix.py`.
 
 ## Scope and retirement
 
