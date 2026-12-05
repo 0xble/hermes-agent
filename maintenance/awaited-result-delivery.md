@@ -16,6 +16,8 @@ Upstream search on 2026-12-04 found no `quiet_guidance` text in NousResearch/her
 
 ## Verification and rollback
 
-Contract tests: `tests/gateway/test_kanban_wake_scope.py`, `tests/gateway/test_unseen_completion.py`, and `tests/gateway/test_automation_runtime_retry.py`. The gateway logs `Requeued unseen delegation completion` with the admission ID. Check that admission's terminal outcome and the destination's delivery receipt separately.
+Contract tests: `tests/gateway/test_kanban_wake_scope.py`, `tests/gateway/test_unseen_completion.py`, and `tests/gateway/test_automation_runtime_retry.py`.
+
+The gateway logs `Requeued unseen delegation completion` with the admission ID. Check that admission's terminal outcome and the destination's delivery receipt separately.
 
 Rollback is a source revert. Do not rewrite live delivery rows.
