@@ -26,6 +26,20 @@ from hermes_cli.providers import determine_api_mode
 from hermes_cli.providers import normalize_provider as normalize_overlay_provider
 from providers import get_provider_profile
 
+def test_model_default_alias_keeps_model_section_endpoint_and_mode(monkeypatch):
+    cfg = {
+        "model": {"default": "opus", "provider": "custom:claude-proxy",
+                  "base_url": "https://old.example/v1", "api_mode": "anthropic_messages"},
+        "model_aliases": {"opus": {"model": "claude-opus-5-5", "provider": "custom:claude-proxy"}},
+    }
+    monkeypatch.setattr(rp, "load_config", lambda: cfg)
+    resolved = rp._get_model_config()
+    assert resolved["default"] == "claude-opus-5-5"
+    assert resolved["provider"] == "custom:claude-proxy"
+    assert resolved["base_url"] == "https://old.example/v1"
+    assert resolved["api_mode"] == "anthropic_messages"
+
+
 def _clear_actual_env(monkeypatch):
     monkeypatch.delenv("ACTUAL_API_KEY", raising=False)
     monkeypatch.delenv("ACTUAL_BASE_URL", raising=False)

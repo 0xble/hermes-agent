@@ -100,6 +100,32 @@ def test_delegation_alias_retargeting_reaches_the_new_wire_route(monkeypatch):
     assert entry["reasoning_effort"] is False
 
 
+def test_same_provider_alias_keeps_entry_transport_fields():
+    cfg = _config()
+    entry = {"provider": "custom:claude-proxy", "model": "sonnet", "base_url": "https://old.example/v1",
+             "api_mode": "anthropic_messages", "transport": "anthropic", "key_env": "OLD_KEY"}
+    expanded = expand_fallback_chain([entry], cfg)
+    assert expanded == [{**entry, "model": "claude-sonnet-5-5", "reasoning_effort": "medium"}]
+
+
+def test_different_provider_alias_replaces_old_transport_fields():
+    cfg = _config()
+    entry = {"provider": "anthropic", "model": "grok", "base_url": "https://old.example/v1",
+             "api_mode": "anthropic_messages", "transport": "anthropic", "key_env": "OLD_KEY"}
+    expanded = expand_fallback_chain([entry], cfg)
+    assert expanded == [{"provider": "xai-oauth", "model": "grok-4.7"}]
+
+
+def test_default_alias_keeps_model_section_transport_when_same_provider():
+    from hermes_cli.model_alias_runtime import read_default_route_field
+    cfg = _config()
+    cfg["model"].update(base_url="https://old.example/v1", api_mode="anthropic_messages")
+    assert read_default_route_field(cfg, "model") == "claude-opus-5-5"
+    assert read_default_route_field(cfg, "provider") == "custom:claude-proxy"
+    assert read_default_route_field(cfg, "base_url") == "https://old.example/v1"
+    assert read_default_route_field(cfg, "api_mode") == "anthropic_messages"
+
+
 def test_aux_reads_default_alias_as_one_route(monkeypatch):
     from agent import auxiliary_client as aux
     from hermes_cli import config
