@@ -102,6 +102,29 @@ def test_review_lane_preload_resolves_sdlc_review_with_seeding_disabled(tmp_path
     assert agent.prompts and '"sdlc-review"' in agent.prompts[0], agent.prompts[:1]
 
 
+def test_worker_that_loses_the_restore_race_still_loads_the_skill(tmp_path, monkeypatch):
+    """Two workers both see the skill missing, and the other one restores it first: this worker's
+    restore finds it ``present``. The skill is in the profile now, so this worker must load it,
+    not run on its stale first probe. A card requirement makes a stale probe visible as a refusal."""
+    import tools.skills_sync_bundled_ops as bundled_ops
+    from gateway.session_kanban import _run_task_turns
+    context = _claimed_context(tmp_path, monkeypatch, skills=['sdlc-review'], review=False)
+    real_ensure = bundled_ops.ensure_bundled_skill
+    outcomes = []
+
+    def other_worker_restores_first(name):
+        real_ensure(name)
+        outcomes.append(real_ensure(name)['action'])
+        return {'ok': True, 'action': outcomes[-1], 'path': None, 'message': ''}
+
+    monkeypatch.setattr(bundled_ops, 'ensure_bundled_skill', other_worker_restores_first)
+    agent = RecordingAgent()
+    result = _run_task_turns(agent, {'text': 'work kanban task t_owned'}, [], context)
+    assert outcomes == ['present']
+    assert result['final_response'] == 'reviewed'
+    assert agent.prompts and '"sdlc-review"' in agent.prompts[0], agent.prompts[:1]
+
+
 def test_review_lane_runs_when_the_lane_default_skill_is_unavailable(tmp_path, monkeypatch, caplog):
     """With no bundled source either, the reviewer's attempt reaches the model, degraded and
     naming the skill, instead of dying before its first turn."""

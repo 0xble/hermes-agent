@@ -546,6 +546,10 @@ def _run_task_turns(agent, frame, history, context):
         restored = [name for name in bundled if ensure_bundled_skill(name)['action'] == 'restored']
         if restored:
             logger.info('Kanban attempt %s: restored bundled skill(s) %s', context.get('task_id'), restored)
+        if bundled:
+            # Re-probe after any offer, not only this worker's own restore: a concurrent worker can
+            # restore the skill between the first probe and the restore lock, so ``present`` here
+            # may mean it just arrived and the first probe's missing list is stale.
             (required_skills, required_loaded, required_missing), (lane_skills, _lane_loaded, lane_missing) = preload()
             missing = [*required_missing, *lane_missing]
     # A lane default (the reviewer's ``sdlc-review``) is optional, never the card's requirement.
