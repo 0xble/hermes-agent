@@ -4,7 +4,7 @@ Load when an awaited background result never reaches its topic.
 
 ## Required behavior
 
-A wake-only Kanban completion does not show the subscriber the raw status line. The wake tells the owning session to post a short result with the proof link when it promised the result or the user is waiting for it. Otherwise the session replies NO_REPLY. The card template should not claim that the board always posts the result.
+A wake-only Kanban completion does not show the subscriber the raw status line. The wake tells the owning session to post the result when it promised it or the user is waiting for it, with a proof link when available. It also surfaces a blocker requiring the user's action or an unrecoverable failure. Routine status still calls for NO_REPLY. The card template must not claim the board always posts the result.
 
 Producer acknowledgment proves a durable delegation result was queued, not that the model saw it. The queue retries the same admission if it made no API calls and was either preempted by a user turn or returned no reply. Do not reopen the producer event: its identity deduplicates to the original admission. A turn that called the model, including a turn that returned NO_REPLY, is not automatically replayed. Explicit Stop still wins.
 
