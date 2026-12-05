@@ -28,6 +28,9 @@ THREAD = "1720000000.000100"
 USER = "U0BCE4NRVKN"
 
 
+pytestmark = pytest.mark.usefixtures("settled_kanban_wakes")
+
+
 class UnscopedAdapter:
     """Push-capable adapter for a platform without tenant scoping."""
 
