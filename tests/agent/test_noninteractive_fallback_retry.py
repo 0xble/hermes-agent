@@ -225,7 +225,11 @@ def _primary_down_fallback_up(error_factory):
 
 def test_unattended_agent_retries_same_provider_inside_window_then_falls_back():
     agent = _agent("subagent")
-    result, calls, _sleeps = _drive(agent, _primary_down_fallback_up(_unavailable))
+    # Production paces 503 retries 10-30 s apart (``capacity_retry_wait``). Keep that cadence so the
+    # window holds about 9 retries, as it does live, rather than ~60 that would also spend the
+    # host-wide retry budget (tests/agent/test_retry_budget.py owns that interaction).
+    with patch("agent.retry_utils.capacity_retry_wait", return_value=20.0):
+        result, calls, _sleeps = _drive(agent, _primary_down_fallback_up(_unavailable))
 
     primary = [t for route, t in calls if route == PRIMARY]
     fallback = [t for route, t in calls if route == FALLBACK]
