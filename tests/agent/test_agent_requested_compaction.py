@@ -250,7 +250,11 @@ def test_turn_note_reports_usage_only_when_a_request_could_be_accepted():
     note = _merge_gateway_notes(agent, [{"role": "user", "content": "hi"}], 0, "")
     assert "context usage is 75% of the auto-compaction threshold (150,000 of 200,000 tokens)" in note
 
-    agent.context_compressor.last_prompt_tokens = 100_000
+    agent.context_compressor.last_prompt_tokens = 120_000
+    note = _merge_gateway_notes(agent, [{"role": "user", "content": "hi"}], 0, "")
+    assert "context usage is 60% of the auto-compaction threshold (120,000 of 200,000 tokens)" in note
+
+    agent.context_compressor.last_prompt_tokens = 119_999
     assert _merge_gateway_notes(agent, [{"role": "user", "content": "hi"}], 0, "") == ""
 
     agent.context_compressor.last_prompt_tokens = 150_000
