@@ -7,6 +7,7 @@ import threading
 from typing import Any, Optional
 
 from agent.model_metadata import estimate_messages_tokens_rough
+from agent.usage_anchor import anchored_context_tokens
 
 
 MAX_COMPACTION_FOCUS_CHARS = 1500
@@ -22,11 +23,16 @@ def context_usage(agent: Any, messages: Optional[list] = None) -> tuple[int, int
     """Return ``(current context tokens, automatic threshold tokens)`` for model feedback."""
     compressor = _compressor(agent)
     threshold = int(getattr(compressor, "threshold_tokens", 0) or 0)
-    current = int(getattr(compressor, "last_prompt_tokens", 0) or 0)
-    if current <= 0 or current == -1:
-        current = int(getattr(agent, "_last_prompt_tokens", 0) or 0)
-    if current <= 0:
-        current = estimate_messages_tokens_rough(messages or getattr(agent, "_session_messages", []) or [])
+    transcript = messages or getattr(agent, "_session_messages", []) or []
+    anchored = anchored_context_tokens(transcript, getattr(agent, "_usage_anchor", None))
+    if anchored is not None:
+        current = anchored
+    else:
+        current = int(getattr(compressor, "last_prompt_tokens", 0) or 0)
+        if current <= 0 or current == -1:
+            current = int(getattr(agent, "_last_prompt_tokens", 0) or 0)
+        if current <= 0:
+            current = estimate_messages_tokens_rough(transcript)
     return max(0, current), max(0, threshold)
 
 
