@@ -1,9 +1,12 @@
 """``gateway.detached_workers``: a restarted owner keeps the turn of a managed worker that outlived
 the previous owner, and only that one. Real SessionDB, real child processes."""
 from contextlib import closing
+import json
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
 from types import SimpleNamespace
 
 import psutil
@@ -153,3 +156,48 @@ def test_a_persist_that_straddles_an_owner_restart_lands_once_under_the_new_owne
                              outcome='completed', result={'final_response': 'done'})
         settled = get_session_admission(db, admission_id=row['admission_id'])
         assert (settled['status'], settled['outcome']) == ('terminal', 'completed')
+
+
+# A listener on the recorded socket that claims, in its hello, the identity it reads from stdin.
+_CLAIMANT = r"""
+import json, os, socket, sys
+claim = json.loads(sys.stdin.readline())
+server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+server.bind(sys.argv[1])
+server.listen(1)
+print('ready', flush=True)
+conn, _ = server.accept()
+conn.sendall(json.dumps({'type': 'hello', 'pid': os.getpid(), **claim}).encode() + b'\n')
+conn.recv(4096)
+"""
+
+
+@pytest.mark.platforms("linux", "macos")
+@pytest.mark.parametrize('reused', [False, True], ids=['original', 'pid-reused'])
+def test_reattach_proves_the_peer_is_the_recorded_process_not_just_its_pid(reused):
+    """The hello's birth is the peer's own word. A process holding the recorded pid under another
+    kernel birth (the recorded worker died and its pid was reused) is refused even when its hello
+    echoes the recorded identity; the recorded process itself is reattached."""
+    from gateway.control_socket import _private_runtime_dir
+    from gateway.session_detached_workers import _handshake
+    short = tempfile.mkdtemp(prefix='hmw-', dir=_private_runtime_dir() or tempfile.gettempdir())  # sun_path limit
+    path = os.path.join(short, 'w.sock')
+    child = subprocess.Popen([sys.executable, '-c', _CLAIMANT, path], stdin=subprocess.PIPE,
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    try:
+        birth = worker_birth(psutil.Process(child.pid))
+        record = {'pid': child.pid, 'birth': birth - 3600 if reused else birth,
+                  'execution_id': 'admission-worker:x', 'generation': 1, 'socket': path}
+        child.stdin.write(json.dumps({k: record[k] for k in ('birth', 'execution_id', 'generation')}).encode() + b'\n')
+        child.stdin.close()
+        assert child.stdout.readline() == b'ready\n'
+        if reused:
+            with pytest.raises(RuntimeStoreError, match='permission_denied'):
+                _handshake(SimpleNamespace(epoch=2), record)
+        else:
+            _handshake(SimpleNamespace(epoch=2), record).close()
+    finally:
+        if child.poll() is None:
+            child.kill()
+        child.wait(timeout=5)
+        shutil.rmtree(short, ignore_errors=True)
