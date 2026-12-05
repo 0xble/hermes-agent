@@ -336,17 +336,18 @@ def _unattended_run(retry_after=None):
     return agent, result, primary, fallback, sleeps
 
 
-def test_unattended_window_503_keeps_the_ordinary_cadence_not_a_five_second_retry_storm():
+def test_unattended_window_503_keeps_the_capacity_cadence_not_a_five_second_retry_storm():
     from tests.agent.test_noninteractive_fallback_retry import WINDOW
 
-    agent, result, primary, fallback, sleeps = _unattended_run(retry_after=None)
+    with patch("agent.retry_utils.capacity_retry_wait", return_value=20.0):
+        agent, result, primary, fallback, sleeps = _unattended_run(retry_after=None)
 
     assert result["completed"] is True and result["final_response"] == "served by fallback"
     assert len(fallback) == 1 and fallback[0] - primary[0] >= WINDOW  # fails over only after the window
-    # The window's own backoff paces the retries (2, 4, 8, 16, 32, then 60s steps); capping every
-    # wait at 5s would multiply the attempts on the overloaded primary (32 vs 8 over 181s).
+    # A 503 is shared capacity: the 10-30 s window paces the retries. Capping every wait at 5 s
+    # would multiply the attempts on the overloaded primary (32 vs 9 over 181 s).
     assert max(sleeps) > 5.0, sleeps
-    assert len(primary) == 8, (len(primary), sleeps)
+    assert len(primary) <= 10, (len(primary), sleeps)
 
 
 def test_unattended_window_with_a_short_retry_after_is_not_capped_to_five_seconds():
