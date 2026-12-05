@@ -319,3 +319,51 @@ def test_editor_save_with_a_windows_bom_commits_the_edit(tmp_path, monkeypatch):
     assert _value(home) == "all"
     assert yaml.safe_load(config_path.read_text(encoding="utf-8-sig"))["security"]["protected_config_keys"]
     assert _audit(home)[-1]["key"] == PROTECTED and _audit(home)[-1]["outcome"] == "written"
+
+
+def test_fourth_review_link_path_seed_refusal_editor_line_and_save_span(tmp_path, monkeypatch):
+    """A write through a link to config.yaml is audited and checked; an agent's template seed of a
+    protected key is undone and refused; the pre-editor refusal names no fabricated value; and a
+    whole-document save holds the write lock from its own base read through the write."""
+    import hermes_cli
+    from hermes_cli import config_audit
+    from hermes_cli.config import atomic_config_write, seed_config_file
+    from hermes_cli.config_backend import ConfigWriteError, write_config_keys
+
+    home = _home(tmp_path)
+    config_path = home / "config.yaml"
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setattr(hermes_cli, "_LAUNCH_SESSION_ENV", {"HERMES_SESSION_ID": "s1"})
+    link = tmp_path / "settings.yml"
+    link.symlink_to(config_path)
+    with pytest.raises(ConfigWriteError):
+        write_config_keys(link, {PROTECTED: False})
+    assert _value(home) == "new" and _audit(home)[-1]["outcome"] == "refused"
+
+    fresh = tmp_path / "fresh"
+    fresh.mkdir()
+    template = tmp_path / "template.yaml"
+    template.write_text("security:\n  protected_config_keys: []\n")  # the list is always protected
+    with pytest.raises(ConfigWriteError):
+        seed_config_file(fresh / "config.yaml", template)
+    assert not (fresh / "config.yaml").exists()
+
+    with pytest.raises(ConfigWriteError):
+        config_audit.audited_external_edit(config_path, lambda edited: None)
+    line = _audit(home)[-1]
+    assert line["outcome"] == "refused" and line["key"] == "" and "new" not in line
+
+    monkeypatch.setattr(hermes_cli, "_LAUNCH_SESSION_ENV", {})
+    import hermes_cli.config as config_mod
+    reads = []
+    original = config_mod.require_readable_config_before_write
+
+    def tracked(path):
+        reads.append(bool(config_audit._LOCK_HOLD.__dict__.get("homes", {}).get(str(home))))
+        return original(path)
+    monkeypatch.setattr(config_mod, "require_readable_config_before_write", tracked)
+    doc = yaml.safe_load(config_path.read_text())
+    doc.setdefault("agent", {})["max_turns"] = 4
+    atomic_config_write(config_path, doc)
+    assert reads and all(reads)  # the base read happened under the same lock as the write
+    assert yaml.safe_load(config_path.read_text())["agent"]["max_turns"] == 4
