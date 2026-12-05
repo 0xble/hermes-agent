@@ -320,6 +320,18 @@ def reap_worker_zombies() -> list[int]:
     return reaped
 
 
+def _psutil_available() -> bool:
+    """psutil is a declared dependency on every non-Android platform; the ``ps`` probe is its fallback.
+
+    Same test ``gateway.status._pid_exists`` uses, so the two agree on whether zombies were checked.
+    """
+    try:
+        import psutil
+    except ImportError:
+        return False
+    return True
+
+
 def _pid_alive(pid: Optional[int]) -> bool:
     """Return True if ``pid`` is still running on this host.
 
@@ -328,10 +340,10 @@ def _pid_alive(pid: Optional[int]) -> bool:
     ``sig=0`` is ``CTRL_C_EVENT`` broadcast to the console group, potentially
     killing unrelated processes.
 
-    Zombies (exited, not yet reaped) still pass the existence check, so a
-    worker would look "alive" forever between exit and reap. Linux: peek at
-    ``/proc/<pid>/status`` and treat ``State: Z`` as dead; macOS: ask ``ps``
-    for the BSD ``stat`` field and treat ``Z`` as dead.
+    Zombies (exited, not yet reaped) still pass a bare existence check, so a
+    worker would look "alive" forever between exit and reap. ``_pid_exists``
+    reports psutil zombies dead; without psutil, Linux peeks at
+    ``/proc/<pid>/status`` (``State: Z``) and macOS asks ``ps`` for ``stat``.
     """
     if not pid or pid <= 0:
         return False
@@ -350,7 +362,9 @@ def _pid_alive(pid: Optional[int]) -> bool:
         except (FileNotFoundError, PermissionError, OSError):
             # proc entry gone → already reaped; treat as dead.
             pass
-    elif sys.platform == "darwin":
+    elif sys.platform == "darwin" and not _psutil_available():
+        # With psutil, ``_pid_exists`` already reports zombies dead. The ``ps`` fork costs ~20 ms
+        # per running worker per tick and dominated reclaim time with many workers live.
         try:
             proc = subprocess.run(
                 ["ps", "-o", "stat=", "-p", str(int(pid))],
