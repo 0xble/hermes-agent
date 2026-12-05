@@ -3,8 +3,10 @@
 import asyncio
 import json
 import threading
+import time
 from dataclasses import replace
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -29,15 +31,122 @@ def _source(index: int) -> SessionSource:
 
 
 def _runner(store, keys):
-    runner = object.__new__(GatewayShutdownMixin)
+    from gateway.run import GatewayRunner
+
+    runner: Any = object.__new__(GatewayShutdownMixin)
     runner.session_store = store
     runner.async_session_store = AsyncSessionStore(store)
     runner._running_agents = {key: object() for key in keys}
+    runner._get_housekeeping_executor = lambda: GatewayRunner._get_housekeeping_executor(runner)
     runner._restart_requested = True
     runner._peek_session_state = lambda _key: SimpleNamespace(
         turn=SimpleNamespace(event=SimpleNamespace(internal=False))
     )
     return runner
+
+
+@pytest.mark.asyncio
+async def test_blocked_resume_save_cannot_hold_zero_second_drain(tmp_path):
+    store = SessionStore(tmp_path / "sessions", GatewayConfig())
+    entry = store.get_or_create_session(_source(0))
+    token = store.mark_turn_active(entry.session_key)
+    assert token
+    runner = _runner(store, [entry.session_key])
+    event = runner._peek_session_state(entry.session_key).turn.event
+    event._gateway_active_turn_session_key = entry.session_key
+    event._gateway_active_turn_token = token
+    runner._peek_session_state = lambda _key: SimpleNamespace(turn=SimpleNamespace(event=event))
+    runner._active_cron_job_count = lambda: 0
+    runner._active_api_run_count = lambda: 0
+    runner._running_agent_count = lambda: 1
+    runner._cron_drain_timeout = 0
+    ctx = GatewayShutdownMixin._StopContext(deferred_count=lambda: 0, started_at=time.monotonic())
+    # Artificially short leash, but preserve a positive store slice.
+    ctx.deadline = time.monotonic() + 10.1
+    save_entered, release_save = threading.Event(), threading.Event()
+    drain_started = asyncio.Event()
+    original_save = store._save
+
+    def blocked_save():
+        save_entered.set()
+        assert release_save.wait(10), "test did not release the real save"
+        original_save()
+
+    async def drain(timeout, cron_timeout=None):
+        drain_started.set()
+        return dict(runner._running_agents), True
+
+    runner._drain_active_agents = drain
+    with patch.object(store, "_save", side_effect=blocked_save):
+        task = asyncio.create_task(runner._stop_drain_active_work(0, ctx))
+        try:
+            assert await asyncio.to_thread(save_entered.wait, 3), "save was not exercised"
+            done, _ = await asyncio.wait({task}, timeout=0.75)
+            assert task in done and drain_started.is_set(), "pre-drain save held even a 0s drain"
+            task.result()
+            assert ctx.store_recovery_owed
+            assert runner._housekeeping_executor is not None
+        finally:
+            release_save.set()
+            await asyncio.wait_for(task, 5)
+            if executor := getattr(runner, "_housekeeping_executor", None):
+                executor.shutdown(wait=True, cancel_futures=True)
+            await asyncio.to_thread(store.close_all_db_handles)
+
+
+@pytest.mark.parametrize("ownership", ["completed", "successor", "expired"])
+def test_delayed_shutdown_mark_never_claims_another_turn(tmp_path, ownership):
+    from gateway.run_shutdown_deadlines import ShutdownStoreDeadlineExceeded
+
+    store = SessionStore(tmp_path / "sessions", GatewayConfig())
+    entry = store.get_or_create_session(_source(0))
+    key = entry.session_key
+    token = store.mark_turn_active(key)
+    assert token is not None
+    try:
+        if ownership == "completed":
+            assert store.clear_turn_active(key, token)
+        elif ownership == "successor":
+            assert store.mark_turn_active(key) != token
+        deadline = time.monotonic() + (-1 if ownership == "expired" else 30)
+        with patch.object(store, "_save", wraps=store._save) as save:
+            if ownership == "expired":
+                with pytest.raises(ShutdownStoreDeadlineExceeded):
+                    store.mark_resume_pending_many([(key, token, True)], shutdown_deadline=deadline)
+            else:
+                assert store.mark_resume_pending_many([(key, token, True)], shutdown_deadline=deadline) == []
+            save.assert_not_called()
+        assert store.get_resume_pending_marker(key) is None
+    finally:
+        store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+async def test_unrecorded_cut_retains_the_exact_token_for_boot_recovery(tmp_path):
+    from gateway.run import GatewayRunner
+
+    store = SessionStore(tmp_path / "sessions", GatewayConfig())
+    entry = store.get_or_create_session(_source(0))
+    key = entry.session_key
+    token = store.mark_turn_active(key)
+    assert token is not None
+    runner = _runner(store, [key])
+    event: Any = SimpleNamespace(
+        _gateway_active_turn_session_key=key,
+        _gateway_active_turn_token=token,
+        _gateway_shutdown_recovery_owed=True,
+    )
+    assert not await GatewayRunner._clear_durable_active_turn(runner, event)
+    assert store.get_resume_pending_marker(key) is None
+    store.close_all_db_handles()
+
+    reopened = SessionStore(store.sessions_dir, store.config)
+    try:
+        assert reopened.recover_interrupted_turns() == 1
+        assert reopened._entries[key].resume_turn_id == token
+        assert reopened._entries[key].active_turn_token is None
+    finally:
+        reopened.close_all_db_handles()
 
 
 @pytest.mark.asyncio
