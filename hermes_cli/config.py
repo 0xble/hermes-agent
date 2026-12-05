@@ -46,6 +46,7 @@ from hermes_constants import LAUNCH_ONLY_ENV_KEYS, get_hermes_home, is_launch_on
 from utils import atomic_replace, fast_safe_load, file_cache_version, file_signature, mkstemp_beside
 from hermes_cli.config_set_scalars import _SCALAR_WORDS, _coerce_float, _coerce_int, _quoted_bool
 from hermes_cli.config_issues import ConfigIssue, _issue
+from hermes_cli.config_audit import audited_seed, write_span
 from hermes_cli.config_credential_values import (
     _check_non_ascii_credential, refuse_redacted_config_credentials, refuse_redacted_env_value)
 from hermes_cli.config_backend import (
@@ -517,8 +518,6 @@ def _secure_file(path):
 
 def seed_config_file(config_path: Path, template: Optional[Path] = None) -> bool:
     """Create a missing config.yaml from the template or stripped defaults, shared by seeders."""
-    from hermes_cli.config_audit import audited_seed
-
     def seed() -> bool:
         from hermes_cli.release_config_owner import ensure_release_owns_config_write
         ensure_release_owns_config_write(config_path)
@@ -1838,29 +1837,30 @@ def _write_config_state(
     extra_content_on_create: Optional[str] = None,
 ) -> None:
     """Shared comment-preserving config writer; omission policy is selected by the public wrapper."""
-    from hermes_cli.release_config_owner import ensure_release_owns_config_write
-    ensure_release_owns_config_write(config_path)  # refuse before the read-back checks, not only at the write
-    _refuse_failed_read(config_path, data)
-    from hermes_cli.config_backend import keeping_read_base
-    refuse_redacted_config_credentials(data, lambda: keeping_read_base(lambda: read_user_config_raw(config_path)))
-    if not allow_omissions:
-        # A guard read, not the caller's read: *data* came from the caller's own earlier read, so a
-        # Remote Config save must still be diffed against THAT read, not a poll that landed since.
-        existing = keeping_read_base(lambda: require_readable_config_before_write(config_path))
-        omitted = _omitted_config_paths(existing, data)
-        if omitted:
-            shown = ", ".join(omitted[:12])
-            if len(omitted) > 12:
-                shown += f", +{len(omitted) - 12} more"
-            exc = ValueError(f"omitted config paths: {shown}")
-            raise _refuse_overwrite(
-                config_path,
-                "would lose settings omitted by this write",
-                exc,
-                "Pass the complete current config, or use atomic_config_replace() only when "
-                "deletion by omission is deliberate.",
-            ) from exc
-    write_config_document(config_path, data, extra_content_on_create=extra_content_on_create)
+    with write_span(config_path):  # what is validated here is what the audited write replaces
+        from hermes_cli.release_config_owner import ensure_release_owns_config_write
+        ensure_release_owns_config_write(config_path)  # refuse before the read-back checks, not only at the write
+        _refuse_failed_read(config_path, data)
+        from hermes_cli.config_backend import keeping_read_base
+        refuse_redacted_config_credentials(data, lambda: keeping_read_base(lambda: read_user_config_raw(config_path)))
+        if not allow_omissions:
+            # A guard read, not the caller's read: *data* came from the caller's own earlier read, so a
+            # Remote Config save must still be diffed against THAT read, not a poll that landed since.
+            existing = keeping_read_base(lambda: require_readable_config_before_write(config_path))
+            omitted = _omitted_config_paths(existing, data)
+            if omitted:
+                shown = ", ".join(omitted[:12])
+                if len(omitted) > 12:
+                    shown += f", +{len(omitted) - 12} more"
+                exc = ValueError(f"omitted config paths: {shown}")
+                raise _refuse_overwrite(
+                    config_path,
+                    "would lose settings omitted by this write",
+                    exc,
+                    "Pass the complete current config, or use atomic_config_replace() only when "
+                    "deletion by omission is deliberate.",
+                ) from exc
+        write_config_document(config_path, data, extra_content_on_create=extra_content_on_create)
 
 
 def atomic_config_write(
@@ -2300,7 +2300,7 @@ def save_config(
     raw config before normalisation), so config.yaml is never contaminated with defaults that
     would hide future default changes. ``merge_existing`` deep-merges the on-disk raw config
     under *config* so partial callers cannot drop sections they omitted."""
-    with _CONFIG_LOCK:
+    with _CONFIG_LOCK, write_span(get_config_path()):  # the base read below is the one replaced
         if is_managed():
             managed_error("save configuration")
             return

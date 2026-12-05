@@ -43,6 +43,7 @@ from typing import Any, Callable, Iterator, Mapping
 logger = logging.getLogger(__name__)
 
 AUDIT_LOG_NAME = "config-audit.log"
+CONFIG_NAME = "config.yaml"
 LOCK_NAME = ".config-write.lock"
 PROTECTED_KEYS_KEY = "security.protected_config_keys"
 _LOCK_TIMEOUT_SECONDS = 15.0
@@ -397,11 +398,36 @@ def refuse_protected_request(key: str, action: str, value: Any = _MISSING) -> No
         raise _refusal(config_path, blocked, actor)
 
 
+def _audited_target(config_path) -> Path | None:
+    """The profile ``config.yaml`` a write lands in, or None for any other file (an import source,
+    a fixture). A differently named link to a ``config.yaml`` is that file, so it is audited and
+    locked where the real file lives; Hermes reads no other file name as its config."""
+    path = Path(config_path)
+    if path.name == CONFIG_NAME:
+        return path
+    with contextlib.suppress(OSError, RuntimeError):  # a symlink loop is not a config file
+        real = path.resolve()
+        return real if real.name == CONFIG_NAME else None
+    return None
+
+
+@contextlib.contextmanager
+def write_span(config_path) -> Iterator[None]:
+    """Hold the profile's write lock across a caller's own read, validate and write, so the state it
+    validated is the state the audited write replaces (re-entrant with :func:`audited_write`)."""
+    path = _audited_target(config_path)
+    if path is None:
+        yield
+        return
+    with _write_lock(path.parent):
+        yield
+
+
 def audited_write(config_path, changes, read_old: Callable[[], Any], write: Callable[[], None]) -> None:
     """Under the profile's write lock: read, refuse an agent's unflagged change to a protected
     key, write, then log what the store actually holds now."""
-    path = Path(config_path)
-    if path.name != "config.yaml":  # an explicit non-config file (import source, fixture)
+    path = _audited_target(config_path)
+    if path is None:
         write()
         return
     with _write_lock(path.parent):
@@ -427,40 +453,34 @@ def audited_write(config_path, changes, read_old: Callable[[], Any], write: Call
         _emit(path, build)
 
 
-def record_external_edit(config_path, *, before: Any = None) -> None:
-    """Log what an external change put on disk: the template seed (nothing existed before) and
-    ``hermes config edit`` after the editor exits. Under the lock, so the line matches the file."""
+def _commit_external(path: Path, before: Any, undo: Callable[[], Any]) -> None:
+    """Check and log a change Hermes did not make key by key (a template copy, an editor repair),
+    already on disk, under the lock the caller holds: an agent's unflagged change to a protected
+    key is undone and refused like a keyed write, anything else is logged."""
     from hermes_cli.config_backend import read_config_doc
-    path = Path(config_path)
-
-    def snapshot() -> Any:
-        try:
-            return read_config_doc(path) or {}
-        except FileNotFoundError:
-            return {}
-
-    with _write_lock(path.parent):
-        _emit(path, lambda: _records(path, changed_leaves(before or {}, snapshot()), "written", _actor()))
+    try:
+        after = read_config_doc(path) or {}
+    except FileNotFoundError:
+        after = {}
+    diffs, actor = changed_leaves(before or {}, after), _actor()
+    if actor["agent_session"] and not actor["user_intent"]:
+        protected = _protected_paths(before)
+        blocked = [d for d in diffs if _is_protected(d[0], protected)]
+        if blocked:
+            undo()
+            raise _refusal(path, blocked, actor)
+    _emit(path, lambda: _records(path, diffs, "written", actor))
 
 
 def audited_seed(config_path: Path, seed: Callable[[], bool]) -> bool:
-    """Run a template seed under the profile lock and audit a newly copied template.
-
+    """Run a template seed under the profile lock, then check and audit a newly copied template.
     The fallback seed uses the normal config writer, which audits itself through the re-entrant
-    lock. A template copy does not, so this hook records its parsed leaves after the copy while
-    preventing another writer from changing the file between those operations.
-    """
+    lock; a template copy does not, so its parsed leaves are checked before anyone can read them."""
     path = Path(config_path)
-    from hermes_cli.config_backend import read_config_doc
-
     with _write_lock(path.parent):
         created = seed()
         if created:
-            try:
-                after = read_config_doc(path) or {}
-            except FileNotFoundError:
-                after = {}
-            _emit(path, lambda: _records(path, changed_leaves({}, after), "written", _actor()))
+            _commit_external(path, {}, lambda: path.unlink(missing_ok=True))
         return created
 
 
@@ -488,7 +508,9 @@ def _refuse_agent_edit(config_path) -> None:
     actor = _actor()
     if not (actor["agent_session"] and not actor["user_intent"]):
         return
-    _emit(path, lambda: _records(path, [((), _MISSING, "<editor>")], "refused", actor))
+    # Refused before the editor opens: nothing was attempted yet, so the line names no key or value.
+    _emit(path, lambda: [{"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "outcome": "refused", "key": "",
+                          "file": str(path), **actor}])
     raise ConfigWriteError(
         f"An agent session cannot edit {path} wholesale; its protected keys could not be checked. "
         "Nothing was written. Use `hermes config set` or `unset` for each key, or, if the user "
@@ -552,7 +574,7 @@ def audited_external_edit(config_path, edit: Callable[[Path], Any]) -> Any:
                 "to edit the current file.", code="config_write_busy")
         if unparseable:
             atomic_write_text(path, edited_text, encoding="utf-8", preserve_mode=True)  # config-reader: ok — file tooling, edit_config gates on supports_file_tooling()
-            record_external_edit(path, before=before)
+            _commit_external(path, before, lambda: path.write_bytes(before_bytes or b""))  # config-reader: ok — file tooling, edit_config gates on supports_file_tooling()
             return result
         from typing import cast
         from hermes_cli.config import atomic_config_replace
