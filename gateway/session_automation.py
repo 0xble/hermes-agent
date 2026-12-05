@@ -637,7 +637,7 @@ def snapshot_automation(authority, adapter, event, identity, captured=None):
     from gateway.run_plugin_injection import reaction_admission
     reaction = reaction_admission({'principal_id': 'automation:' + entry.session_key, 'request_id': identity})
     if reaction and entry.session_id != event.metadata.get('gateway_session_id'):
-        raise RuntimeStoreError('admission_conflict')
+        raise AuthorityRefusal('admission_conflict')
     from gateway.session_detached import detached_route_of
     if event.source.platform == Platform.LOCAL or detached_route_of(event.source):
         return snapshot_local_automation(authority, adapter, event, identity, entry,
