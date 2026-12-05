@@ -170,22 +170,34 @@ def effective_request_overrides(agent: Any) -> dict[str, Any]:
                 getattr(agent, "provider", None), getattr(agent, "requested_provider", None)),
             base_url=fast_mode_base_url(getattr(agent, "api_mode", None), getattr(agent, "base_url", None),
                                         getattr(agent, "_anthropic_base_url", None))) or {})
-    if "speed" in overrides and getattr(agent, "model", None) in (getattr(agent, "_fast_mode_unavailable_models", None) or ()):
+    if getattr(agent, "model", None) in (getattr(agent, "_fast_mode_unavailable_models", None) or ()):
         overrides.pop("speed", None)
+        if overrides.get("service_tier") in STATIC_TIERS:
+            overrides.pop("service_tier", None)
     from agent.codex_service_tiers import apply_daybreak, negotiate_request_tier
     negotiate_request_tier(agent, overrides)
     apply_daybreak(agent, overrides)
     return overrides
 
 
+# CLIProxyAPI's pre-send refusal of a speed-tier request when every Codex account that could serve
+# it would bill purchased usage credits (its ``codex.credit-guard``).
+SPEED_TIER_PLAN_EXHAUSTED = "fast_tier_plan_exhausted"
+
+
 def fast_mode_unprovisioned(api_error: Any, api_kwargs: Any) -> bool:
-    """True for a 429 on a ``speed: "fast"`` request that can never succeed at fast speed: the
-    fast-mode limit header is 0 (no fast capacity for the model), or the body is Anthropic's
-    usage-credit refusal (the account has no credits for fast mode). Proxies may drop the limit
-    headers but relay the body, so both are checked. Waiting or rotating keys cannot help."""
+    """True for a 429 on a fast request that can never succeed at fast speed: the fast-mode limit
+    header is 0 (no fast capacity for the model), the body is Anthropic's usage-credit refusal (the
+    account has no credits for fast mode), or the proxy refused a ``service_tier`` request because
+    only credit-billed accounts remain. Proxies may drop the limit headers but relay the body, so
+    both are checked. Waiting or rotating keys cannot help."""
     if getattr(api_error, "status_code", None) != 429 or not isinstance(api_kwargs, dict):
         return False
-    if (api_kwargs.get("extra_body") or {}).get("speed") != "fast":
+    extra_body = api_kwargs.get("extra_body") or {}
+    tier = api_kwargs.get("service_tier") or extra_body.get("service_tier")
+    if tier in STATIC_TIERS and _error_code(api_error) == SPEED_TIER_PLAN_EXHAUSTED:
+        return True
+    if extra_body.get("speed") != "fast":
         return False
     if _fast_mode_credit_refusal(api_error):
         return True
@@ -193,6 +205,14 @@ def fast_mode_unprovisioned(api_error: Any, api_kwargs: Any) -> bool:
     if headers is None:
         return False
     return any(str(headers.get(name, "")).strip() == "0" for name in _FAST_LIMIT_HEADERS)
+
+
+def _error_code(api_error: Any) -> str | None:
+    body = getattr(api_error, "body", None)
+    if not isinstance(body, dict):
+        return None
+    error = body.get("error")
+    return (error.get("code") if isinstance(error, dict) else None) or body.get("code")
 
 
 def _fast_mode_credit_refusal(api_error: Any) -> bool:
@@ -205,8 +225,9 @@ def _fast_mode_credit_refusal(api_error: Any) -> bool:
 
 
 def mark_fast_mode_unavailable(agent: Any) -> bool:
-    """Stop sending ``speed`` for the current model for the rest of the session. False when the
-    model was already marked, so the caller retries at most once per model."""
+    """Stop sending ``speed`` and a static ``service_tier`` for the current model for the rest of
+    the session. False when the model was already marked, so the caller retries at most once per
+    model."""
     model = getattr(agent, "model", None)
     unavailable = getattr(agent, "_fast_mode_unavailable_models", None)
     if not isinstance(unavailable, set):
