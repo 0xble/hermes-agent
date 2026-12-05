@@ -198,6 +198,15 @@ def resolve_default_route(config: Mapping[str, Any] | None) -> AliasRoute:
                       base_url=str(model.get("base_url") or ""))
 
 
+def default_route_or_raw(config: Mapping[str, Any] | None) -> AliasRoute:
+    """:func:`resolve_default_route` for readers that must keep working on a malformed alias: an
+    alias that fails to resolve yields an empty route, so the caller reads the raw default."""
+    try:
+        return resolve_default_route(config)
+    except ModelAliasError:
+        return AliasRoute()
+
+
 def read_default_route_field(config: Mapping[str, Any], field: str) -> str:
     """A raw default read must not combine a resolved alias with the old route's key or endpoint."""
     model = config.get("model")

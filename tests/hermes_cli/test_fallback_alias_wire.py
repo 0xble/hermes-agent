@@ -169,6 +169,17 @@ def test_retargeting_alias_drops_legacy_inline_api_key():
     assert expand_fallback_chain([entry], cfg) == [{"provider": "xai-oauth", "model": "grok-4.7"}]
 
 
+def test_malformed_default_alias_falls_back_to_raw_default_in_lenient_readers():
+    from hermes_cli.model_alias_runtime import default_route_or_raw
+    from gateway.session_local_migration import _profile_defaults
+    from gateway.slash_commands_session import _branch_session_model
+    cfg = _config()
+    cfg["model_aliases"]["opus"]["reasoning_effort"] = "not-an-effort"
+    assert default_route_or_raw(cfg).name == ""
+    assert _profile_defaults(cfg["model"], cfg) == {"opus"}
+    assert _branch_session_model(cfg) == "opus"
+
+
 def test_legacy_row_saved_with_default_alias_name_still_matches_profile_default():
     from gateway.session_local_migration import _profile_defaults
     cfg = _config()

@@ -193,14 +193,16 @@ def pre_agent_fallback_notice(
 
 
 
-def _iter_fallback_entries(raw: Any, config: Mapping[str, Any] | None = None) -> list[dict[str, Any]]:
-    """Normalize raw chain entries, expanding a model-alias name to its wire route first.
+def _iter_fallback_entries(raw: Any, config: Mapping[str, Any] | None = None, *,
+                           expand: bool = True) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+    """``(entry, wire route)`` pairs, the entry expanded or as written, the route always expanded.
 
     An alias supplies its own provider, so an entry that names only the alias (no provider) survives.
     Entries that still lack a provider or model after expansion are dropped, as before.
     """
-    entries: list[dict[str, Any]] = []
-    for expanded in expand_fallback_chain(raw, config):
+    written = [raw] if isinstance(raw, dict) else raw if isinstance(raw, list) else []
+    pairs: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    for original, expanded in zip(written, expand_fallback_chain(raw, config)):
         if not isinstance(expanded, dict):
             continue
         provider = str(expanded.get("provider") or "").strip()
@@ -211,8 +213,8 @@ def _iter_fallback_entries(raw: Any, config: Mapping[str, Any] | None = None) ->
         base_url = _normalized_base_url(expanded.get("base_url"))
         if base_url:
             normalized["base_url"] = base_url
-        entries.append(normalized)
-    return entries
+        pairs.append((normalized if expand else dict(original), normalized))
+    return pairs
 
 
 def expand_fallback_chain(raw: Any, config: Mapping[str, Any] | None = None) -> list[dict[str, Any]]:
@@ -258,13 +260,14 @@ def same_model_fallbacks(chain: list[dict[str, Any]], model: str) -> list[dict[s
     return [entry for entry in chain if same_fallback_model(model, str(entry.get("model") or ""))]
 
 
-def get_fallback_chain(config: dict[str, Any] | None) -> list[dict[str, Any]]:
+def get_fallback_chain(config: dict[str, Any] | None, *, expand: bool = True) -> list[dict[str, Any]]:
     """Return the effective fallback chain merged across old and new config keys.
 
     ``fallback_providers`` remains the primary source of truth and keeps its order. Legacy
     ``fallback_model`` entries are appended afterwards unless they target the same
     provider/model/base_url route as an earlier entry. The returned list always contains fresh dict
-    copies.
+    copies. ``expand=False`` returns entries as written (alias names kept, no resolved key) for
+    callers that save the chain back to config.
     """
     # Raw effective config and already-expanded config share this boundary.
     # Resolve the complete route before concrete-entry parsing can discard refs.
@@ -272,8 +275,8 @@ def get_fallback_chain(config: dict[str, Any] | None) -> list[dict[str, Any]]:
     chain: list[dict[str, Any]] = []
     seen: set[tuple[str, str, str]] = set()
     for key in ("fallback_providers", "fallback_model"):
-        for entry in _iter_fallback_entries(config.get(key), config):
-            identity = _entry_identity(entry)
+        for entry, route in _iter_fallback_entries(config.get(key), config, expand=expand):
+            identity = _entry_identity(route)
             if identity not in seen:
                 seen.add(identity)
                 chain.append(entry)

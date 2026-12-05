@@ -228,8 +228,8 @@ def _profile_defaults(model_cfg, config=None):
     raw = str(model_cfg.get('default') or '').strip() if isinstance(model_cfg, dict) else str(model_cfg or '').strip()
     names = {raw}
     if config is not None and raw:
-        from hermes_cli.model_alias_runtime import resolve_default_route
-        route = resolve_default_route(config)
+        from hermes_cli.model_alias_runtime import default_route_or_raw
+        route = default_route_or_raw(config)
         if route.name and route.model:
             names.add(route.model)
     return names
