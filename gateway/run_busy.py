@@ -802,7 +802,13 @@ class GatewayBusySessionMixin(GatewayBusyRestartMixin):
         plain_text = (
             event.message_type == MessageType.TEXT and not event.media_urls and not event.media_types
         )
-        if effective_mode == "steer":
+        if preempt:
+            if plain_text and agent_live and getattr(running_agent, "_supports_active_turn_redirect", False) is True:
+                redirected = self._redirect_active_turn(
+                    running_agent, (event.text or "").strip(), session_key, event
+                )
+            effective_mode = "interrupt" if redirected else "queue"
+        elif effective_mode == "steer":
             steer_text = await self._prepare_busy_steer_text(event)
             # Steerable: plain text, OR every attachment is voice media folded into steer_text.
             # A follow-up qualifies for steering when it is plain text, OR when every attachment is
@@ -813,16 +819,7 @@ class GatewayBusySessionMixin(GatewayBusyRestartMixin):
                 len(self._pending_event_audio_paths(event)) == len(_steer_media_urls)
             )
             if (
-                preempt and plain_text and agent_live and hasattr(running_agent, "redirect")
-                and getattr(running_agent, "_supports_active_turn_redirect", False) is True
-            ):
-                # Redirect reaches the model now: it re-issues an in-flight request with the
-                # message, or yields a foreground command to the background; it never kills.
-                redirected = self._redirect_active_turn(
-                    running_agent, (event.text or "").strip(), session_key, event
-                )
-            if (
-                not redirected and steer_text and (plain_text or _steer_all_voice) and agent_live
+                steer_text and (plain_text or _steer_all_voice) and agent_live
                 and hasattr(running_agent, "steer")
             ):
                 steered = self._try_agent_verb(
@@ -1165,7 +1162,16 @@ class GatewayBusySessionMixin(GatewayBusyRestartMixin):
         # Queue as the next turn — skipped after a successful steer/redirect (the text is already in
         # the run and must NOT replay). FIFO gives each text its own turn (raw merge would join them).
         if not _steer.steered and not redirected:
-            self._queue_or_replace_pending_event(session_key, event)
+            queued = self._queue_or_replace_pending_event(session_key, event)
+            if preempt and queued and running_agent is not None:
+                # Queue first. The generation-fenced cut never injects the user's text into the
+                # machine turn, and a pending agent can publish without delaying this receipt.
+                from gateway.run_turn_pending_preemption import schedule_authority_machine_preemption
+                schedule_authority_machine_preemption(
+                    self, event, event.source, session_key, _busy_state, _busy_state.turn,
+                    cast("GatewayRunner", self)._current_session_run_generation(session_key), running_agent,
+                )
+                return True  # the preemption task owns the ack
         else:
             event._gateway_accepted = True  # folded into the running turn: admitted, not queued
         # Store the message so it's processed as the next turn after the current run finishes (or is

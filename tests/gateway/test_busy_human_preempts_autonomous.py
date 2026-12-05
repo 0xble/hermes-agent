@@ -149,17 +149,26 @@ async def test_steer_mode_redirects_autonomous_turn_like_queue() -> None:
 
 
 @pytest.mark.asyncio
-async def test_redirect_miss_steers_instead_of_queueing() -> None:
-    """Between a model response and its tool batch redirect() declines; the text still lands."""
+@pytest.mark.parametrize('voice', [False, True], ids=['redirect-declined', 'voice'])
+async def test_machine_without_redirect_keeps_the_human_as_successor(voice, monkeypatch) -> None:
+    """A redirect miss or attachment must not turn human input into machine-turn steering."""
     runner = _runner()
     agent = _agent(redirect_ok=False)
     key = _start_turn(runner, _goal_tick(), agent)
+    event = _typed() if not voice else MessageEvent(
+        text='', message_type=MessageType.VOICE, source=_SOURCE, media_urls=['voice.ogg'],
+    )
+    runner._prepare_busy_steer_text = AsyncMock(return_value='transcribed follow-up')
+    cuts = []
+    monkeypatch.setattr(runner, '_retain_background_task', cuts.append)
 
-    assert await runner._handle_active_session_busy_message(_typed(), key) is True
+    assert await runner._handle_active_session_busy_message(event, key) is True
+    await cuts[-1]
 
-    agent.steer.assert_called_once()
-    agent.interrupt.assert_not_called()
-    assert key not in runner.adapters[Platform.TELEGRAM]._pending_messages
+    runner._prepare_busy_steer_text.assert_not_awaited()
+    agent.steer.assert_not_called()
+    agent.interrupt.assert_called_once_with(None, tool_reason='gateway user turn preemption')
+    assert runner.adapters[Platform.TELEGRAM]._pending_messages[key] is event
 
 
 @pytest.mark.asyncio

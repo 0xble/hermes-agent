@@ -209,9 +209,7 @@ class SessionAuthority:
         # Stops accepted for a running generation whose agent does not exist yet
         # (first-turn construction); consumed by adopt_agent, keyed session -> generation.
         self.pending_stops = {}
-        # admission id -> monotonic time a relay, cron or Kanban head first waited for an attended
-        # topic (gateway/session_attended_hold.py).
-        self.attended_holds = {}
+
         # session -> (generation, reason): a gateway restart/shutdown Stop latched before that
         # generation's managed worker existed; its pre-bootstrap result carries the cause (GW-22).
         self.pending_stop_causes = {}
@@ -1280,6 +1278,21 @@ class SessionAuthority:
         if self.sessions.get(ref.session_id) is not live or (live is not None and live.route != route):
             raise RuntimeStoreError('admission_conflict')
 
+    async def _select_next(self, ref, live, pending):
+        from gateway.session_attended_hold import held_admissions
+        from gateway.session_automation_retry import claimable_head, retry_ready
+        queued = [row for row in pending if row['status'] == 'queued']
+        first, passing = await claimable_head(self, queued)
+        if first is None:
+            return first, passing, False
+        from gateway.session_unattended_unknown import is_unattended
+        if not is_unattended(first):
+            return first, passing, not await retry_ready(self, first)
+        held = await held_admissions(self, ref, live, queued)
+        if first['admission_id'] in held:
+            first, passing = await claimable_head(self, queued, held=held)
+        return first, passing, first['admission_id'] in held or not await retry_ready(self, first)
+
     async def _claim_next(self, ref, live):
         # False asks the pump to re-read after a queued head changed during preflight.
         async with live.claim_gate, live.mutation_lock:
@@ -1288,8 +1301,9 @@ class SessionAuthority:
             pending = await asyncio.to_thread(list_session_admissions, self.db, session_id=ref.session_id)
             if any(row['status'] == 'unknown' for row in pending):
                 raise RuntimeStoreError('unknown_execution')
-            from gateway.session_automation_retry import claimable_head
-            first, passing = await claimable_head(self, [row for row in pending if row['status'] == 'queued'])
+            first, passing, waiting = await self._select_next(ref, live, pending)
+            if waiting:
+                return 'automation_wait', first
             from gateway.config import Platform
             if live.source.platform == Platform.LOCAL:
                 # A reasoning command or a model pick made while the previous turn ran lands here, at the
@@ -1361,19 +1375,20 @@ class SessionAuthority:
                 # a claim now would hand this row to its busy path and settle it unrun. The head
                 # waits queued, as main's pending slot did; /stop and /new still cancel it.
                 return 'classic_busy', first
-            if first is not None:
-                from gateway.session_attended_hold import head_waits
-                if await head_waits(self, live, first):
-                    return 'automation_wait', first
+
             self._require_admission_open(owned_work=True)
             from gateway.session_runtime_workers import tracked_write
+            from gateway.session_unattended_unknown import is_unattended
+            # A human can arrive during preflight without changing the FIFO head. Do not
+            # claim a machine row from the old snapshot ahead of that new input.
+            queue_through = max(row['seq'] for row in pending) if first is not None and is_unattended(first) else None
             live.rescan = False  # a _schedule from here on may not be visible to this claim's read
             # The row these checks validated, never whichever is first when the write runs: a
             # cancellation commits from a worker thread and can advance the FIFO at any point.
             row = await tracked_write(self, partial(claim_session_input, self.db, epoch=self.epoch,
                                                     session_id=ref.session_id, _guard=self._admission_gate(owned_work=True),
                                                     head=first['admission_id'] if first is not None else None,
-                                                    passing=passing),
+                                                    passing=passing, queue_through=queue_through),
                                       then=partial(self._stamp_claim, ref, live))
             # Input scheduled while this claim's transaction ran may postdate its read: re-read
             # instead of letting the drain exit idle over a committed admission.
@@ -1456,9 +1471,11 @@ class SessionAuthority:
                         # A verdict on the head alone (its route or binding moved under it) that every drain
                         # repeats: pausing behind it strands the FIFO for good. Refused only once the same
                         # head conflicted twice, read after each: never a successor a cancel advanced to.
-                        from gateway.session_automation_retry import claimable_head
-                        head, _passing = await claimable_head(self, [row for row in list_session_admissions(
-                            self.db, session_id=ref.session_id) if row['status'] == 'queued'])
+                        pending = await asyncio.to_thread(list_session_admissions, self.db, session_id=ref.session_id)
+                        head, _passing, waiting = await self._select_next(ref, live, pending)
+                        if waiting:
+                            conflicted = None
+                            continue
                         head = head['admission_id'] if head is not None else None
                         if head is not None and head != conflicted:
                             conflicted = head

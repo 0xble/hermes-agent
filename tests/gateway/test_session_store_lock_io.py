@@ -107,7 +107,7 @@ def _seed_entry(store, key, session_id) -> SessionEntry:
 # Tests
 # ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize("race", ["none", "newer_activity", "repoint"])
+@pytest.mark.parametrize("race", ["none", "newer_activity", "repoint", "fenced_repoint"])
 def test_activity_refresh_reads_outside_lock_and_rechecks_live_entry(tmp_path, race):
     db = _db_with_rows({})
     store = _make_store(tmp_path, db)
@@ -126,14 +126,17 @@ def test_activity_refresh_reads_outside_lock_and_rechecks_live_entry(tmp_path, r
         with store._lock:
             if race == "newer_activity":
                 expected = entry.last_user_activity_at = newer + timedelta(minutes=1)
-            elif race == "repoint":
+            elif race in ("repoint", "fenced_repoint"):
                 replacement = _seed_entry(store, key, "replacement")
                 expected = replacement.last_user_activity_at = old
         return json.dumps(payload)
 
     db.load_gateway_routing_entry.side_effect = load
     try:
-        assert store.get_last_user_activity_at(key, refresh=True) == expected
+        session_id = "original" if race == "fenced_repoint" else None
+        assert store.get_last_user_activity_at(key, refresh=True, expected_session_id=session_id) == (
+            None if session_id else expected
+        )
         db.load_gateway_routing_entry.assert_called_once()
     finally:
         store.close_all_db_handles()

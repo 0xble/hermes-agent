@@ -15,9 +15,8 @@ classification.
   session and can last an hour. A typed message arriving during one of them
   redirects it: an in-flight model request is re-issued with the message, a
   foreground terminal command yields to the background registry, and nothing is
-  killed. When redirect declines (between a model response and its tool batch)
-  the message is steered instead, so it reaches the model at the next tool
-  boundary. Voice is transcribed and steered. Photos and documents still queue.
+  killed. If redirect declines or the message contains media, the message keeps
+  its own queued turn and the gateway asks the machine turn to yield.
 - The running turn answers incorporated typed input. Its reply expectation moves
   only when a steer is inserted into model history. Input buffered after the last
   boundary becomes a human successor without changing the predecessor's silence
@@ -47,12 +46,14 @@ classification.
 - While a person is attended in a topic, a queued relay, cron delivery or Kanban
   wake at the FIFO head waits unclaimed until the topic goes idle or 10 minutes
   pass, so a message typed a moment later is not stuck behind a turn claimed
-  first. The topic's own delegation and process completions, goal and loop wakes,
-  and any relay or cron whose title starts with the urgent marker run at once.
+  first. The hold deadline is durable per admission, so stacked rows and a
+  gateway restart cannot renew it. The topic's own delegation and process
+  completions, goal and loop wakes, and any relay or cron whose title starts
+  with the urgent marker run at once.
 
-- While a person is attended in a topic (genuine message inside the attended idle
-  window, or a pin), every main-agent request there carries the `interactive`
-  proxy class, whatever started the turn. Subagents stay `background`.
+- For 30 minutes after a genuine human message, every main-agent request in
+  that topic carries the `interactive` proxy class, whatever started the turn.
+  This does not depend on model routing or manual pins. Subagents stay `background`.
 
 ## Source surfaces
 
@@ -61,7 +62,7 @@ in `_handle_active_session_busy_message` and `_resolve_busy_steer_or_redirect`.
 `gateway/run_inbound.py` and `gateway/run_turn_pending_preemption.py`: the authority-owned busy path.
 `gateway/run_goals.py`: post-turn continuation admission.
 `gateway/session_automation_retry.py`: `claimable_head`.
-`gateway/session_attended_hold.py`: `hold_head`, checked through `head_waits` in `SessionAuthority._claim_next`.
+`gateway/session_attended_hold.py`: durable `held_admissions`, checked through `SessionAuthority._claim_next`.
 `gateway/run_turn_runner_attended.py`: `topic_attended`; `agent/proxy_request_class.py`: `turn_request_class`.
 
 ## Verification

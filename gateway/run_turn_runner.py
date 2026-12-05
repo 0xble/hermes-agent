@@ -668,7 +668,8 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
         runner = self._runner
         ctx = self._ctx
         from gateway.run_turn_runner_attended import attended_switch_exempt, mark_topic_attended
-        mark_topic_attended(runner, ctx, agent)
+        if commit:
+            mark_topic_attended(runner, ctx, agent)
         if isinstance(getattr(agent, "_pinned_fallback_model", None), str) or attended_switch_exempt(runner, ctx, agent):
             return
         def _handoff(*, conversation=None, runner_state=None):

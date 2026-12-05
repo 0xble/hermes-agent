@@ -466,10 +466,10 @@ async def test_cancelled_receipt_does_not_retry_persistence(busy_activity, monke
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("terminal", ["disabled", "no_session", "no_key", "automation", "older_receipt"])
+@pytest.mark.parametrize("terminal", ["no_session", "no_key", "automation", "older_receipt"])
 async def test_terminal_receipt_does_not_retry(busy_activity, monkeypatch, terminal):
     runner, event, key, _state = busy_activity
-    load_config = Mock(return_value={} if terminal == "disabled" else CONFIG)
+    load_config = Mock(return_value=CONFIG)
     monkeypatch.setattr(gateway_run, "_load_gateway_config", load_config)
     if terminal == "no_session":
         runner.async_session_store.lookup_by_session_key.return_value = None
@@ -487,6 +487,18 @@ async def test_terminal_receipt_does_not_retry(busy_activity, monkeypatch, termi
         await task
     assert load_config.call_count == (0 if terminal == "automation" else 1)
     assert runner.async_session_store.mark_user_activity.await_count == (1 if terminal == "older_receipt" else 0)
+
+
+@pytest.mark.asyncio
+async def test_busy_human_receipt_is_recorded_without_attended_model(busy_activity, monkeypatch):
+    runner, event, key, _state = busy_activity
+    monkeypatch.setattr(gateway_run, "_load_gateway_config", lambda: {})
+
+    runner._schedule_attended_user_activity(event, event.source, key)
+    await event._attended_activity_task
+
+    runner.async_session_store.mark_user_activity.assert_awaited_once()
+    assert event._attended_activity_marked
 
 
 @pytest.mark.platforms("posix")

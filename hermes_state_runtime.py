@@ -295,14 +295,15 @@ _ANY_HEAD = object()
 
 
 def claim_session_input(db, *, epoch: int, session_id: str, _guard=None, head=_ANY_HEAD,
-                        passing=()) -> dict | bool | None:
+                        passing=(), queue_through=None) -> dict | bool | None:
     """Claim the FIFO head. ``_guard(conn)`` (owner admission gate) raises to refuse inside the
     write transaction, so a drain that began while this waited on the writer still wins.
     ``head`` is the admission id the caller's preclaim checks validated (None: it saw nothing
     queued); if the head is another row by the time this write runs, nothing is claimed and False
     tells the caller to re-read and validate the row that is now first. ``passing`` names queued
     rows the caller let ``head`` overtake (an automation retry in backoff); any other row still
-    ahead of it refuses the claim the same way."""
+    ahead of it refuses the claim the same way. ``queue_through`` fences a machine claim against
+    any newly queued tail, which might be human input that must go first."""
     def write(conn):
         _epoch(conn, epoch)
         if _guard is not None:
@@ -330,6 +331,11 @@ def claim_session_input(db, *, epoch: int, session_id: str, _guard=None, head=_A
             return False
         if row is None:
             return None
+        if queue_through is not None and conn.execute(
+            "SELECT 1 FROM session_admissions WHERE target_session_id=? AND status='queued' AND seq>? LIMIT 1",
+            (session_id, queue_through),
+        ).fetchone() is not None:
+            return False
         generation = session['runtime_generation'] + 1
         conn.execute('UPDATE sessions SET runtime_generation=? WHERE id=?', (generation, session_id))
         changed = conn.execute("UPDATE session_admissions SET status='started',owner_epoch=?,generation=? WHERE admission_id=? AND status='queued'", (epoch, generation, row['admission_id']))

@@ -1967,7 +1967,7 @@ class GatewayInboundMixin(
     async def _mark_attended_user_activity(
         self, event, source, session_key: str | None = None, *, retry_on_failure: bool = False,
     ) -> bool:
-        """Persist genuine Brian activity only for an existing session when attended routing is enabled."""
+        """Persist genuine human activity for an existing session, regardless of model routing."""
         if not is_genuine_user_message(event):
             return False
         if getattr(event, "_attended_activity_marked", False):
@@ -1993,8 +1993,7 @@ class GatewayInboundMixin(
             attended_cfg = await asyncio.to_thread(
                 lambda: parse_attended_config(_load_gateway_config()),
             )
-            if not attended_cfg.enabled:
-                return False
+
             if not session_key:
                 session_key = self._session_key_for_source(source)
             if not session_key:
@@ -2004,7 +2003,7 @@ class GatewayInboundMixin(
                 return False
             state = self._session_state(session_key)
             from gateway.session_state import session_opening_pending
-            if attended_cfg.start_new_sessions and session_opening_pending(
+            if attended_cfg.enabled and attended_cfg.start_new_sessions and session_opening_pending(
                 entry, attended_new_session=state.conversation.attended_new_session,
             ):
                 # Preserve the creation boundary before mark_user_activity updates updated_at.

@@ -23,23 +23,14 @@ def attended_switch_exempt(runner, ctx, agent) -> bool:
     return ctx.session_key in (getattr(runner, "_bulk_reset_pending_sessions", set()) or set())
 
 
-def topic_attended(runner, session_key, user_config) -> bool:
-    """Whether a person messaged this topic inside the attended idle window, or pinned it.
-
-    Only genuine user messages move the activity stamp, so relays and wakeups never mark
-    their own topic attended.
-    """
-    from gateway.attended_model import is_active, parse_attended_config
-    from gateway.session_attended import session_attended_pin_until, session_attended_pinned
-    cfg = parse_attended_config(user_config or {})
-    if not cfg.enabled or not session_key:
+def topic_attended(runner, session_key, *, session_id=None) -> bool:
+    """Recent human activity is independent of the attended model and manual pins."""
+    from gateway.attended_model import is_active
+    if not session_key:
         return False
-    store = getattr(runner, "session_store", None)
     return is_active(
-        runner._load_attended_activity_stamp(session_key), now=None,
-        idle_revert_minutes=cfg.idle_revert_minutes,
-        pinned=session_attended_pinned(store, session_key),
-        pin_until=session_attended_pin_until(store, session_key),
+        runner._load_attended_activity_stamp(session_key, refresh=True, expected_session_id=session_id),
+        now=None, idle_revert_minutes=30,
     )
 
 
@@ -47,7 +38,8 @@ def mark_topic_attended(runner, ctx, agent) -> None:
     """Set ``agent._turn_attended`` for this request; subagents and auxiliary agents never are."""
     if getattr(agent, "is_subagent", False) or getattr(agent, "_is_auxiliary", False):
         return
+    agent._turn_attended = False
     try:
-        agent._turn_attended = topic_attended(runner, ctx.session_key, ctx.user_config)
+        agent._turn_attended = topic_attended(runner, ctx.session_key, session_id=getattr(ctx, "session_id", None))
     except Exception:
         logger.debug("attended topic check failed", exc_info=True)

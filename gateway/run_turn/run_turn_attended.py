@@ -21,10 +21,11 @@ from gateway.run_turn import _NO_ATTENDED_ACTIVITY_STAMP
 logger = logging.getLogger("gateway.run")
 
 class GatewayAttendedMixin:
-    def _load_attended_activity_stamp(self, session_key: str, *, refresh: bool = False):
+    def _load_attended_activity_stamp(self, session_key: str, *, refresh: bool = False, expected_session_id=None):
         """Read the durable activity stamp without changing live session state."""
         with suppress(Exception):
-            stamp = self.session_store.get_last_user_activity_at(session_key, refresh=refresh)
+            kwargs = {"expected_session_id": expected_session_id} if expected_session_id else {}
+            stamp = self.session_store.get_last_user_activity_at(session_key, refresh=refresh, **kwargs)
             if stamp is not None and hasattr(stamp, "timestamp"):
                 stamp = stamp.timestamp()
             return stamp

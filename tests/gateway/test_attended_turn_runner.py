@@ -564,18 +564,17 @@ def test_notices_must_be_a_boolean():
     assert parse_attended_config({"model": {"attended": {"model": "opus", "notices": "no"}}}).notices is True
 
 
-@pytest.mark.parametrize(("minutes_ago", "pinned", "expected"), [
-    (2, False, True), (None, False, False), (600, False, False), (None, True, True),
-], ids=["recent-message", "no-message", "idle", "pinned"])
-def test_request_boundary_marks_topic_attended_from_genuine_activity(minutes_ago, pinned, expected):
+@pytest.mark.parametrize(("minutes_ago", "expected"), [
+    (20, True), (None, False), (31, False),
+], ids=["recent-message", "no-message", "idle"])
+def test_request_boundary_marks_topic_attended_from_genuine_activity(minutes_ago, expected):
     """Every request in a topic a person is attending is interactive; the hook reads real state."""
     import time as _time
 
     turn, runner, _ = _runner(None)
+    turn._ctx.user_config = {}
     stamp = None if minutes_ago is None else _time.time() - minutes_ago * 60
-    runner._load_attended_activity_stamp = lambda _key: stamp
-    runner.session_store = SimpleNamespace(get_attended_pinned=lambda _key: pinned,
-                                           get_attended_pin_until=lambda _key: None)
+    runner._load_attended_activity_stamp = lambda _key, *, refresh=False, **_kw: stamp if refresh else None
     agent = SimpleNamespace(model="opus", _turn_attended=None)
 
     with patch("gateway.run._load_gateway_config", return_value={}):
