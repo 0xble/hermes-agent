@@ -54,14 +54,15 @@ class GatewayKanbanWatchersMixin:
         """Sleep *interval* in 1s slices so stop() never waits a full interval.
 
         No floor here: callers validate their interval, and the dispatcher passes the remainder of
-        a fixed-rate period, which a floor would stretch.
+        a fixed-rate period, which a floor would stretch. Progress counts the requested slices, not
+        the wall clock: slice overshoot is milliseconds, and the dispatcher re-anchors each period
+        on its monotonic tick start, so nothing accumulates.
         """
-        deadline = time.monotonic() + interval
-        while self._running:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return
-            await asyncio.sleep(min(1.0, remaining))
+        remaining = interval
+        while self._running and remaining > 0:
+            step = min(1.0, remaining)
+            await asyncio.sleep(step)
+            remaining -= step
 
     async def _kanban_notifier_watcher(self, interval: float = 5.0) -> None:
         """Poll ``kanban_notify_subs`` and deliver terminal events to users.
