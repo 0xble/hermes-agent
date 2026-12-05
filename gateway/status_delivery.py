@@ -37,10 +37,13 @@ def _skip_reason(ctx, result, ids):
 
 
 def log_card_send(ctx, event_type, result, outcome, reason, ids=()):
-    """One line per card send, so a card left in the chat can be traced to what happened to its id."""
+    """One line per card send, so a card left in the chat can be traced to what happened to its id.
+
+    Diagnostics must never break the send they describe, so turn identity is read leniently.
+    """
     logger.info(
         "Progress card send: session=%s generation=%s event=%s success=%s message_id=%s outcome=%s reason=%s message_ids=%s",
-        ctx.session_key, ctx.run_generation, event_type,
+        getattr(ctx, "session_key", None), getattr(ctx, "run_generation", None), event_type,
         None if result is None else bool(getattr(result, "success", False)),
         getattr(result, "message_id", None), outcome, reason or "-", ",".join(ids) or "-",
     )

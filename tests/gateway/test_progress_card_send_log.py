@@ -136,3 +136,19 @@ async def test_tool_progress_bubble_send_is_logged_and_cleanup_off_is_not_tracke
         await runner._send_progress_text(SimpleNamespace(adapter=adapter), "Working")
         assert ctx._cleanup_msg_ids == tracked
         assert "event=tool_progress" in _cards(caplog)[0] and outcome in _cards(caplog)[0]
+
+
+@pytest.mark.asyncio
+async def test_the_send_log_never_breaks_a_send_from_a_context_without_turn_identity(caplog):
+    from gateway.run_turn_runner import TurnRunner
+
+    caplog.set_level(logging.INFO, logger="gateway.run")
+    ctx = SimpleNamespace(source=SimpleNamespace(chat_id="1"), _progress_reply_to=None,
+                          _progress_metadata=None, _cleanup_progress=False)
+    runner = object.__new__(TurnRunner)
+    setattr(runner, "_ctx", ctx)  # the partial context older progress tests build
+    adapter = SimpleNamespace(send=AsyncMock(return_value=SendResult(success=True, message_id="78")))
+    await runner._send_progress_text(SimpleNamespace(adapter=adapter), "Working")
+
+    adapter.send.assert_awaited_once()
+    assert "session=None generation=None event=tool_progress" in _cards(caplog)[0]
