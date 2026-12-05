@@ -138,29 +138,73 @@ async def test_retry_that_fails_again_and_non_transient_failures_are_never_repla
 
 
 @pytest.mark.asyncio
-async def test_context_overflow_retries_once_unless_the_failed_dm_is_still_an_open_tail(bot):
+async def test_context_overflow_retries_once_unless_the_failed_dm_is_still_an_open_tail(bot, monkeypatch):
     """Main re-ran an overflowed delivery once (compress-then-resume: the re-run's own preflight
     compaction does the compress). The owner retry keeps that for an overflow that left no open DM
     row, and refuses (recorded, typed) when the DM is still the durable tail: the owner execution has
     no adoption seam, and a second copy would merge into the unanswered one."""
+    from gateway import session_bot, session_finite
     from gateway.session_bot import deliver
+    from tests.waiting import async_wait_until
     from tools.bot_live_delivery import read_delivery_result
     bot.errors[:] = ["This model's maximum context length is 200000 tokens"]
     await deliver(bot.connection, dict(id=KEY, profile='default', message='ping'))
     receipt = await _settled(bot, 2)
     assert (receipt['status'], receipt['reply']) == ('settled', 'pong'), receipt
+    await _settle_quietly(bot)
 
     other = 'e' * 32
+    # Let settlement commit while the durable receipt is still pending. A
+    # replay can discover the failure and refuse the retry before the watcher
+    # publishes the result. Even its first refusal write must be complete.
+    release = asyncio.Event()
+    execute_turn = asyncio.Event()
+    refused = []
+    execute = session_finite.execute_finite_admission
+    record_reply = session_bot._record_reply
+    refresh_receipt = session_bot.refresh_receipt
+    write_receipt = session_bot.write_receipt
+
+    async def hold_turn(*args, **kwargs):
+        await execute_turn.wait()
+        return await execute(*args, **kwargs)
+
+    async def hold_reply(authority, home, key, future):
+        await release.wait()
+        await record_reply(authority, home, key, future)
+
+    async def hold_refresh(authority, home, key):
+        await release.wait()
+        await refresh_receipt(authority, home, key)
+
+    async def capture_write(home, record, **kwargs):
+        written = await write_receipt(home, record, **kwargs)
+        if written and record['delivery_id'] == other and (record.get('retry') or {}).get('refused'):
+            refused.append(await asyncio.to_thread(read_delivery_result, home, other))
+        return written
+
+    monkeypatch.setattr(session_bot, '_record_reply', hold_reply)
+    monkeypatch.setattr(session_bot, 'refresh_receipt', hold_refresh)
+    monkeypatch.setattr(session_bot, 'write_receipt', capture_write)
+    monkeypatch.setattr(session_finite, 'execute_finite_admission', hold_turn)
     bot.errors[:] = ["This model's maximum context length is 200000 tokens"]
     bot.authority.db.append_message(bot.chat, 'user', content='overflowed dm')
-    await deliver(bot.connection, dict(id=other, profile='default', message='overflowed dm'))
-    for _ in range(100):
-        await asyncio.sleep(0.02)
-        record = (await asyncio.to_thread(read_delivery_result, bot.home, other))
-        if (record.get('retry') or {}).get('refused'):
-            break
-    assert record['retry']['refused'] == 'open_user_tail' and len(_admissions(bot)) == 3
-    assert (record['status'], record['reason']) == ('failed', 'context_overflow'), record
+    params = dict(id=other, profile='default', message='overflowed dm')
+    try:
+        ack = await deliver(bot.connection, params)
+        assert ack['status'] in {'queued', 'claimed'}, ack
+        execute_turn.set()
+        await async_wait_until(lambda: len(_admissions(bot)) == 3 and _admissions(bot)[-1]['status'] == 'terminal',
+                               timeout=10, what='overflow admission to settle')
+        await deliver(bot.connection, params)
+    finally:
+        execute_turn.set()
+        release.set()
+        await _settle_quietly(bot)
+    assert len(_admissions(bot)) == 3 and refused
+    for record in refused:
+        assert record['retry']['refused'] == 'open_user_tail'
+        assert (record['status'], record.get('reason')) == ('failed', 'context_overflow'), record
 
 
 @pytest.mark.asyncio
