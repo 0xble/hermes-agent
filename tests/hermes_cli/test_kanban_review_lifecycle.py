@@ -581,6 +581,32 @@ def test_review_dispatch_preserves_task_skills_and_adds_reviewer_skill(
     assert captured == [["domain-specific-review", "sdlc-review"]]
 
 
+def test_review_dispatch_loads_the_configured_review_skill(
+    kanban_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hermes_cli.config as cfgmod
+    import hermes_cli.profiles as profmod
+
+    monkeypatch.setattr(profmod, "profile_exists", lambda name: True)
+    monkeypatch.setattr(
+        cfgmod,
+        "load_config",
+        lambda *args, **kwargs: {"kanban": {"review_dispatch": True, "review_skill": "review"}},
+    )
+    captured: list[list[str]] = []
+
+    with kbc.connect() as conn:
+        task_id = kb.create_task(conn, title="own reviewer", assignee="reviewer")
+        implementation = kb.claim_task(conn, task_id)
+        assert implementation is not None
+        assert kb.request_review(conn, task_id, summary="ready", expected_run_id=implementation.current_run_id)
+        monkeypatch.setattr(kbd, "check_respawn_guard", lambda _conn, _task_id, **_kw: None)
+        result = kbd.dispatch_once(conn, spawn_fn=lambda task, workspace: captured.append(list(task.skills or [])))
+
+    assert task_id in [task[0] for task in result.spawned]
+    assert captured == [["review"]]
+
+
 def test_review_dispatch_honors_global_and_per_profile_caps(
     kanban_home: Path,
     monkeypatch: pytest.MonkeyPatch,
