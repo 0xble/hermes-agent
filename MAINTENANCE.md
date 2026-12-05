@@ -624,6 +624,7 @@ row:
 | Spare fallback guards | Cap concurrent delegated children and daily tokens on spare fallback upstreams | Fallback admission, spare upstream policy, or delegated-child lease changes | [Spare fallback guards](maintenance/spare-fallback-guards.md) |
 | Updater external supervisor sweep | Protect newly spawned supervised gateways while draining pre-existing processes for supervisor hand-back | Update restart sweeps, gateway PID snapshots, launchd or external-supervisor ownership changes; also load runtime ownership | [Updater external supervisor sweep](maintenance/updater-external-supervisor-sweep.md) |
 | Internal recovered follow-up retirement | Preserve, decline, visibly note, and quarantine shutdown follow-ups when identity is missing or uncertain; retire durable recovered inputs without replay | Shutdown follow-up spooling, restart recovery admission/retirement, or durable recovered-turn failure handling | [Internal recovered follow-up retirement](maintenance/internal-followup-retirement.md) |
+| Fork shrink at v0.23.5 | Record the approved disposition of every fork unit the 2026-11-29 review did not keep, and which retirements are done or still owed | Retiring, moving or re-keeping a unit the fork review classified, or planning the next fork shrink | [Fork shrink at v0.23.5](maintenance/fork-shrink-v0.23.5.md) |
 
 ## Active patch record: bounded temporary-path literal scan
 
