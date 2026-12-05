@@ -268,7 +268,26 @@ def test_public_timeout_output_is_the_owners_masked_view(registry, monkeypatch):
     assert "user [hidden]" in result["output"]
 
 
+@pytest.mark.parametrize("outcome", ["exited", "interrupt", "yield"])
+def test_public_wait_uses_owner_view_on_exit_or_release(registry, monkeypatch, outcome):
+    from tools import interrupt
+
+    _hook(monkeypatch, lambda out, task: out.replace("acct-77731", "[hidden]") if task == "task" else out)
+    session = _running(registry, "proc_owner_outcome", output="user acct-77731\n")
+    if outcome == "exited":
+        session.exited, session.exit_code = True, 0
+    monkeypatch.setattr(interrupt, "is_interrupted", lambda: outcome == "interrupt")
+    monkeypatch.setattr(interrupt, "consume_yield", lambda _: outcome == "yield")
+
+    result = _public_wait(registry, monkeypatch, session.id, timeout=1, until_pattern="READY")
+    assert result["status"] == ("exited" if outcome == "exited" else "interrupted")
+    assert "user [hidden]" in result["output"]
+    assert "acct-77731" not in result["output"]
+
+
 def test_final_check_after_deadline_does_not_refresh_ssh(registry, monkeypatch):
+    from tools import process_registry_wait_policy
+
     session = _running(registry, "proc_ssh", output="booting\n")
     session.pid_scope = "ssh"
     clock = [0.0]
@@ -285,9 +304,10 @@ def test_final_check_after_deadline_does_not_refresh_ssh(registry, monkeypatch):
 
     monkeypatch.setattr(registry, "_refresh_detached_session", refresh)
     monkeypatch.setattr(module, "_monotonic", lambda: clock[0])
+    monkeypatch.setattr(process_registry_wait_policy, "_enabled", lambda: True)
     session._completion_event.wait = idle
 
-    result = registry.wait("proc_ssh", timeout=1, until_pattern="READY")
+    result = _public_wait(registry, monkeypatch, "proc_ssh", timeout=1, until_pattern="READY")
 
     assert result["status"] == "timeout", result
     # Lookup and the first pass refresh inside the window; the final pass, past the deadline, does not.

@@ -1680,7 +1680,7 @@ class ProcessRegistry(ProcessReadersMixin, ProcessTerminationMixin, ProcessCheck
                     if interrupted or _is_interrupted():
                         interrupted = True
                         break
-                    remaining = deadline - _monotonic()
+                    remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         break
                     # Reconcile first so orphaned-pipe and detached exits fire the event.
@@ -2037,9 +2037,7 @@ class ProcessRegistry(ProcessReadersMixin, ProcessTerminationMixin, ProcessCheck
     def wait(self, session_id: str, timeout: int | None = None, until_pattern: str | None = None) -> dict:
         """Block until the process exits, ``until_pattern`` (plain substring, already-printed output
         counts) appears, the timeout elapses, the user interrupts, or a mid-turn user message
-        (steer/redirect → ``request_yield``) releases the wait. ``timeout`` defaults per
-        ``process_registry_wait.wait_plan``, clamped by TERMINAL_TIMEOUT. Returns a dict with status
-        exited|matched|timeout|interrupted|not_found|error and an output snapshot."""
+        (steer/redirect → ``request_yield``) releases the wait. See ``process_registry_wait`` for timeouts."""
         from tools.interrupt import consume_yield as _consume_yield, is_interrupted as _is_interrupted
 
         max_timeout = _wait.max_wait_timeout()
@@ -2067,11 +2065,8 @@ class ProcessRegistry(ProcessReadersMixin, ProcessTerminationMixin, ProcessCheck
             if session is None:
                 return _not_found(session_id)
             self._reconcile_local_exit(session)  # orphaned-pipe reader guard
-            result = None
-            if session.exited and not self._reader_finalizing(session):
-                self._completion_consumed.add(session_id)
-                self._completion_consumed.add(session.id)
-                result = self._exit_snapshot(session, "exited")
+            if result := _wait.consume_settled_exit(self, session_id, session):
+                pass
             elif watch is not None and (result := watch.match(session)) is not None:
                 pass
             elif _is_interrupted():
@@ -2089,6 +2084,7 @@ class ProcessRegistry(ProcessReadersMixin, ProcessTerminationMixin, ProcessCheck
                     "note": ("User sent a new message -- wait released; the process is still running."
                              f"{guidance} Respond to the user now.")}
             if result is not None:
+                result["task_id"] = session.task_id
                 if timeout_note:
                     result["timeout_note"] = timeout_note
                 return result
@@ -2101,9 +2097,8 @@ class ProcessRegistry(ProcessReadersMixin, ProcessTerminationMixin, ProcessCheck
     @staticmethod
     def _exit_snapshot(session: ProcessSession, status: str) -> dict:
         """Result dict for an exited session: exit metadata + the completion-sized output tail."""
-        return {
-            "status": status, "command": session.command,
-            **ProcessRegistry._exit_fields(session), **_completion_output(session), **process_provenance(session)}
+        return {"status": status, "command": session.command, "task_id": session.task_id,
+                **ProcessRegistry._exit_fields(session), **_completion_output(session), **process_provenance(session)}
 
     def _uncollected_gone(self, session: Optional[ProcessSession]) -> bool:
         """True when a detached entry was closed without a collected exit status and the PID is no
@@ -3154,9 +3149,9 @@ def _redact_process_result(result: dict) -> dict:
     from agent.redact import redact_sensitive_text, redact_terminal_output
     final = result.pop(_wait.OUTPUT_FINAL, False)
     command = result.get("command") or ""
-    # The hook's task_id is the process OWNER's (poll/log/wait results carry only session_id).
+    # The hook uses the process owner's task, not that of the caller.
     task_id = str(result.get("task_id") or "")
-    if not task_id and (session := process_registry.get(str(result.get("session_id") or ""))) is not None:
+    if not final and not task_id and (session := process_registry._lookup_session(str(result.get("session_id") or ""))) is not None:
         task_id = str(getattr(session, "task_id", "") or "")
     for key in ("output", "output_preview"):
         if not final and isinstance(value := result.get(key), str) and value:

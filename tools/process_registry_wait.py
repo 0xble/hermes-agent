@@ -222,3 +222,11 @@ def process_deadline_floor(args: dict) -> float | None:
     except (TypeError, ValueError):
         return max_timeout
     return min(requested, max_timeout) if requested > 0 else None
+
+
+def consume_settled_exit(registry, session_id: str, session) -> dict | None:
+    """Consume a settled exit from collected state without another backend probe."""
+    if not session.exited or registry._reader_finalizing(session):
+        return None
+    registry._completion_consumed.update((session_id, session.id))
+    return registry._exit_snapshot(session, "exited")
