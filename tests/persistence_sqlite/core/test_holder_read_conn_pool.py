@@ -759,7 +759,7 @@ def test_failed_initialization_does_not_register_duplicate_writer_handle(db, mon
         registered.append(handle)
         original_register(handle)
 
-    def fail_open_writer(self):
+    def fail_open_writer(self, *, strict_startup=False):
         raise sqlite3.OperationalError("injected initialization failure")
 
     monkeypatch.setattr(budget, "register", remember_register)

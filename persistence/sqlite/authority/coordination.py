@@ -139,20 +139,20 @@ class SQLiteCoordinationRepository(DeliveryObligationVerbs, SubagentLedgerVerbs)
     def __init__(self, store: SQLiteStore) -> None:
         self._store = store
 
-    def _ledger_write(self, fn):
+    def _ledger_write(self, fn, *, strict_startup=False):
         """One ledger transaction on the store's writer (BEGIN IMMEDIATE) with the ledgers' lock wait."""
-        return self._store.holder()._execute_write(fn, patience_s=LEDGER_PATIENCE_S)
+        return self._store.holder(strict_startup=strict_startup)._execute_write(fn, patience_s=LEDGER_PATIENCE_S)
 
-    def _ledger_read(self, read):
+    def _ledger_read(self, read, *, strict_startup=False):
         """``read(conn)`` on a read connection with the ledgers' lock wait."""
-        with self._store.holder()._read_ctx_with_timeout(LEDGER_PATIENCE_S) as conn:
+        with self._store.holder(strict_startup=strict_startup)._read_ctx_with_timeout(LEDGER_PATIENCE_S) as conn:
             return read(conn)
 
-    def _ledger_setup(self, step) -> None:
+    def _ledger_setup(self, step, *, strict_startup=False) -> None:
         """``step(conn)`` (a ledger's table step) once per writer connection of the store, outside any transaction,
         waiting out lock contention for the ledgers' lock wait. A writer reopened on a file restored in place runs it
         again."""
-        holder = self._store.holder()
+        holder = self._store.holder(strict_startup=strict_startup)
         conn, done = _setup_done.get(holder, (None, set()))
         if conn is holder._conn and step in done:
             return

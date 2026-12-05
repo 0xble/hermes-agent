@@ -32,14 +32,16 @@ async def test_reset_clears_a_persisted_override_after_restart(tmp_path, monkeyp
     source = SessionSource(platform=Platform.TELEGRAM, chat_id="c1", user_id="u1", chat_type="dm")
     key = build_session_key(source)
     store = SessionStore(tmp_path / "sessions", GatewayConfig())
-    store.get_or_create_session(source)
+    entry = store.get_or_create_session(source)
     store.set_model_override(key, {"model": "pinned-model", "provider": "pinned-prov"})
+    # The previous switch also published the route on the row used by the dashboard.
+    store.persistence.sessions.update_model(entry.session_id, "pinned-model", provider="pinned-prov")
 
     # A fresh runner: the override exists only in the store, as after a gateway restart.
     runner = object.__new__(GatewayRunner)
     runner.config = SimpleNamespace(multiplex_profiles=False)
     runner.session_store = store
-    runner._session_db = None
+
     evicted = []
     runner._evict_cached_agent = lambda k, **_kw: evicted.append(k)
     runner._normalize_source_for_session_key = lambda s: s
@@ -51,6 +53,8 @@ async def test_reset_clears_a_persisted_override_after_restart(tmp_path, monkeyp
     from agent.i18n import t
     assert reply == t("gateway.model.reset_done", model="cfg-model")
     assert store.get_model_override(key) is None
+    row = store.persistence.sessions.get(entry.session_id)
+    assert (row.model, row.model_config.get("provider")) == ("cfg-model", "cfg-prov")
     assert runner._session_model_overrides.get(key) is None
     assert runner._session_state(key).conversation.one_turn_restore is None  # an armed --once can't re-plant it
     assert evicted == [key]

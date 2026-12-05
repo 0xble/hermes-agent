@@ -99,11 +99,11 @@ _tearing_down: dict[Path, _TeardownBarrier] = {}
 _path_lifecycle_locks: dict[Path, threading.Lock] = {}
 
 
-def _open_holder(path: Path) -> StoreHolder:
+def _open_holder(path: Path, *, strict_startup: bool = False) -> StoreHolder:
     """Construct the StoreHolder for *path* (call-time import avoids cycles; tests patch this)."""
     from persistence.sqlite._holder import StoreHolder
 
-    return StoreHolder(db_path=path)
+    return StoreHolder(db_path=path, strict_startup=True) if strict_startup else StoreHolder(db_path=path)
 
 
 def _teardown(db: StoreHolder) -> None:
@@ -193,7 +193,7 @@ def _finish_opening(path: Path, opening: threading.Event) -> None:
     opening.set()
 
 
-def acquire(db_path: Path) -> StoreHolder:
+def acquire(db_path: Path, *, strict_startup: bool = False) -> StoreHolder:
     """Return the shared StoreHolder for *db_path*, incrementing its refcount. If the file was
     replaced (different inode) since the generation opened, that generation is RETIRED
     but stays alive for its holders, and a fresh one is opened in its place. Raises
@@ -245,7 +245,7 @@ def acquire(db_path: Path) -> StoreHolder:
         # serialising other files, the lifecycle mutex keeps the open off a same-path close.
         try:
             with lifecycle_lock:
-                db = _open_holder(path)
+                db = _open_holder(path, strict_startup=True) if strict_startup else _open_holder(path)
                 db._shared_registry_owned = True
                 identity = _stat_db_file_identity(path)
         except BaseException:

@@ -132,13 +132,13 @@ class DeliveryObligationVerbs:
 
     def _obligation_write(self, fn: Callable[[sqlite3.Connection], T]) -> T:
         """``fn(conn)`` through ``_ledger_write``, after the table step."""
-        self._ledger_setup(_ensure_obligations_table)
-        return self._ledger_write(fn)
+        self._ledger_setup(_ensure_obligations_table, strict_startup=True)
+        return self._ledger_write(fn, strict_startup=True)
 
     def _obligation_read(self, read: Callable[[sqlite3.Connection], T]) -> T:
         """``read(conn)`` through ``_ledger_read``, after the table step."""
-        self._ledger_setup(_ensure_obligations_table)
-        return self._ledger_read(read)
+        self._ledger_setup(_ensure_obligations_table, strict_startup=True)
+        return self._ledger_read(read, strict_startup=True)
 
     # Records a pending obligation owned by ``owner``, replacing a row with the same id, then prunes.
     def record_delivery_obligation(self, *, obligation_id: str, session_key: str, platform: str, chat_id: str,

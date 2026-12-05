@@ -97,6 +97,19 @@ def test_wake_turns_stay_quiet_and_the_next_user_turn_discloses_the_fallback(age
     assert _turn(agent, shown) == []
 
 
+@pytest.mark.parametrize("agent_and_notices", [429], indirect=True)
+def test_wake_turn_after_cooldown_posts_no_restore_or_switch_chatter(agent_and_notices):
+    agent, shown = agent_and_notices
+    assert _turn(agent, shown, WAKE) == []
+    assert agent._rate_limited_until > 0
+    agent._rate_limited_until = 0
+    assert _turn(agent, shown, WAKE) == []
+    assert agent._rate_limited_until > 0  # the quiet turn retried the still-failing primary
+    agent._rate_limited_until = 0
+    notices = _turn(agent, shown)
+    assert len(notices) == 1 and "backup-model" in notices[0] and "Rate limit reached" in notices[0]
+
+
 def test_wake_turn_retrying_a_billing_refusal_posts_no_restore_or_switch_chatter(agent_and_notices):
     agent, shown = agent_and_notices
     assert _turn(agent, shown, WAKE) == []

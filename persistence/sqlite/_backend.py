@@ -231,7 +231,8 @@ class SQLiteBackend:
         # A registry sweep (profile delete) clears the ownership flag of the holders it closes.
         return holder is not None and (self.read_only or holder._shared_registry_owned)
 
-    def _holder(self, key: str, *, reacquire: bool = True, held: Optional[StoreHolder] = None) -> StoreHolder:
+    def _holder(self, key: str, *, reacquire: bool = True, held: Optional[StoreHolder] = None,
+                strict_startup: bool = False) -> StoreHolder:
         """The open holder for one served store, acquired on first touch and, unless ``reacquire`` is False, again after
         a registry sweep. ``held`` is the holder the asking handle already uses: it keeps it while this backend holds
         it, so a handle stays fenced once its file is replaced, as main's open instance does. A handle without one
@@ -251,9 +252,13 @@ class SQLiteBackend:
             if current is not None and (self.read_only or not reacquire):
                 return current
         with translated(), _home_bound(path.parent):
-            fresh = (StoreHolder(path, read_only=True, read_patience_s=self._read_patience_s,
-                                 check_drift=self._check_drift) if self.read_only
-                     else _registry.acquire(path))
+            if self.read_only:
+                fresh = StoreHolder(path, read_only=True, read_patience_s=self._read_patience_s,
+                                    check_drift=self._check_drift)
+            elif strict_startup:
+                fresh = _registry.acquire(path, strict_startup=True)
+            else:
+                fresh = _registry.acquire(path)
         with self._lock:
             current = self._holders.get(key)
             closed = self._closed
@@ -330,10 +335,11 @@ class SQLiteStore:
             if factory is not None:
                 setattr(self, attribute, factory(self))
 
-    def holder(self, *, reacquire: bool = True) -> StoreHolder:
+    def holder(self, *, reacquire: bool = True, strict_startup: bool = False) -> StoreHolder:
         """The open holder for this profile's store, acquired on first touch. ``reacquire=False`` keeps the holder a
         registry sweep closed, so a read through it with ``reopen=False`` refuses instead of opening the store again."""
-        self._held = self._backend._holder(self.scope.hermes_home_key, reacquire=reacquire, held=self._held)
+        self._held = self._backend._holder(self.scope.hermes_home_key, reacquire=reacquire, held=self._held,
+                                          strict_startup=strict_startup)
         return self._held
 
     def ready(self) -> None:

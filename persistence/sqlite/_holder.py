@@ -328,7 +328,8 @@ class StoreHolder:
             logger.warning("%s close failed for %s: %s", label, self.db_path, exc)
 
     def __init__(self, db_path: Path, read_only: bool = False, *, creation_site: Optional[str] = None,
-                 read_patience_s: Optional[float] = None, check_drift: bool = False):
+                 read_patience_s: Optional[float] = None, check_drift: bool = False,
+                 strict_startup: bool = False):
         self.db_path = db_path
         _ensure_test_isolation(self.db_path)  # before any connection/pragma/mkdir
         self.read_only = read_only
@@ -424,13 +425,13 @@ class StoreHolder:
                 # late cleanup must not import ctypes or look up it in a cleared module dictionary.
                 if not _close_time_checkpoint_configurable():
                     self._retire_connection = _prepare_connection_retirement()
-                self._open_writer()
+                self._open_writer(strict_startup=strict_startup)
             self._record_db_file_identity()
             initialization_complete = True
         except Exception as exc:
             # Surface WHY via /resume and friends; callers keep their ``_session_db = None`` path. A browse open
             # (check_drift) reports its own failure to its caller and leaves the process's record alone.
-            if not self._check_drift:
+            if not self._check_drift and not strict_startup:
                 set_last_init_error(f"{type(exc).__name__}: {exc}")
             raise
         finally:
@@ -445,7 +446,7 @@ class StoreHolder:
                 # for the suite-level leak sweep in tests/conftest.py.
                 _register_test_instance(self)
 
-    def _open_writer(self) -> None:
+    def _open_writer(self, *, strict_startup: bool = False) -> None:
         """Writable open: preflight, zero-byte quarantine, connect + schema (one in-place repair of a
         malformed sqlite_master), generation stamp."""
         # Never materialize a deleted/archived named profile's home: a multiplexer or Desktop backend
@@ -456,12 +457,14 @@ class StoreHolder:
             # openers don't race the absent-path -> schema-commit window. Only a positively
             # observed SQLite header can bypass startup serialization: permission repair can
             # reveal a damaged header after an indeterminate probe.
-            if not has_valid_sqlite_header_preopen(self.db_path):
+            if strict_startup or not has_valid_sqlite_header_preopen(self.db_path):
                 # The directory must be writable before the lock file can be created in it; the
                 # directory never vanishes mid-quarantine, so checking it unlocked is race-free.
                 preflight_db_writability(self.db_path, db_label="state.db", directory_only=True)
                 with quarantine_cross_process_lock(self.db_path) as lock_acquired:
                     if not lock_acquired:
+                        if strict_startup:
+                            raise sqlite3.OperationalError(f"state.db startup lock not acquired for {self.db_path}")
                         logger.warning(
                             "startup quarantine lock for %s not acquired within 5s; proceeding",
                             self.db_path,
@@ -470,7 +473,12 @@ class StoreHolder:
                     # concurrent opener renames it aside, and os.access on the vanished path
                     # then reports a writable DB as "read-only for this user".
                     preflight_db_writability(self.db_path, db_label="state.db")
-                    self._handle_quarantine_if_invalid(already_locked=lock_acquired)
+                    if strict_startup:
+                        # Ledger startup must not perform the owner's recovery.
+                        if has_invalid_sqlite_header_preopen(self.db_path):
+                            raise sqlite3.DatabaseError(f"state.db has invalid SQLite header: {self.db_path}")
+                    else:
+                        self._handle_quarantine_if_invalid(already_locked=lock_acquired)
                     self._connect_and_init_with_lock_patience()
             else:
                 # Read-only file/sidecar preflight BEFORE the first connection: an actionable message
@@ -481,7 +489,7 @@ class StoreHolder:
         except sqlite3.DatabaseError as exc:
             # A malformed schema fails on the very first statement (before _init_schema), so the
             # FTS-rebuild layer never sees it: repair sqlite_master in place (backup first), reopen once.
-            if not is_malformed_schema_error(exc) or not _claim_repair_attempt(self.db_path):
+            if strict_startup or not is_malformed_schema_error(exc) or not _claim_repair_attempt(self.db_path):
                 raise
             logger.error(
                 "state.db schema is malformed (%s) — attempting automatic "

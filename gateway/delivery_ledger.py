@@ -245,10 +245,10 @@ def _private_obligations(conn: sqlite3.Connection):
     from persistence.sqlite.gateway._delivery_ledger import DeliveryObligationVerbs
 
     class _PrivateObligations(DeliveryObligationVerbs):
-        def _ledger_setup(self, step) -> None:
+        def _ledger_setup(self, step, *, strict_startup=False) -> None:
             step(conn)
 
-        def _ledger_write(self, fn):
+        def _ledger_write(self, fn, *, strict_startup=False):
             conn.execute("BEGIN IMMEDIATE")
             try:
                 result = fn(conn)
@@ -258,7 +258,7 @@ def _private_obligations(conn: sqlite3.Connection):
             conn.execute("COMMIT")
             return result
 
-        def _ledger_read(self, read):
+        def _ledger_read(self, read, *, strict_startup=False):
             return read(conn)
 
     return _PrivateObligations()
