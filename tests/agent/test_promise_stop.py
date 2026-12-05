@@ -76,6 +76,10 @@ def test_io_dec3_unbacked_followup_promise_is_held_then_replaced(monkeypatch):
     ("delegate_task", {}, {"status": "partial", "mode": "background", "units": [{"delegation_id": "d3"}], "error": "capacity"}),
     ("cronjob_manage", {"action": "run"}, {"success": True, "job": {"execution_mode": "background", "delegation_id": "d4"}}),
     ("terminal", {}, {"session_id": "p1", "notify_on_complete": True}),
+    ("kanban_create", {"title": "check"}, {"ok": True, "task_id": "t_1", "status": "running", "subscribed": True}),
+    ("loop_set", {"action": "set"}, {"success": True, "action": "set", "persisted": True, "state": {"status": "active"}}),
+    ("goal_set", {"action": "set"}, {"success": True, "action": "set", "persisted": True, "state": {"status": "active"}}),
+    ("goal_set", {"action": "wait"}, {"success": True, "action": "wait", "persisted": True, "state": {"status": "active"}}),
 ])
 def test_io_dec3_promise_backed_by_a_same_turn_handle_passes(handle):
     messages = _turn(handle)
@@ -86,11 +90,25 @@ def test_io_dec3_promise_backed_by_a_same_turn_handle_passes(handle):
     assert _gate(_agent(), messages, IO_DEC3_PROMISE).continue_turn
 
 
+@pytest.mark.parametrize("handle", [
+    ("kanban_create", {}, {"ok": True, "task_id": "t_1", "subscribed": False}),
+    ("kanban_create", {}, {"ok": False, "error": "unknown assignee"}),
+    ("loop_set", {"action": "status"}, {"success": True, "action": "status", "state": {"status": "active"}}),
+    ("loop_set", {"action": "set"}, {"success": True, "action": "set", "persisted": False}),
+    ("goal_set", {"action": "complete"}, {"success": True, "action": "complete", "persisted": True, "state": {"status": "done"}}),
+    ("goal_set", {"action": "set"}, {"success": True, "action": "set", "persisted": True, "state": {"status": "paused"}}),
+])
+def test_kanban_goal_loop_results_without_a_live_wake_are_not_handles(handle):
+    assert _gate(_agent(), _turn(handle), IO_DEC3_PROMISE).continue_turn
+
+
 @pytest.mark.parametrize("text", [
     "Joe's link is missing because the form never fired.",
     "I'll report the status: the form never fired.",
     "I'll share what I found: the form never fired.",
     "I'll get back the deleted rows.",
+    "I'll let you know the form never fired.",
+    "I'll report back what I found: the form never fired.",
     'Suggested reply: "I’ll post the answers here."',
 ])
 def test_ordinary_replies_are_unchanged(text):
@@ -100,6 +118,8 @@ def test_ordinary_replies_are_unchanged(text):
 
 @pytest.mark.parametrize("text,matched", [
     ("I'll get back to you tomorrow.", True),
+    ("I'll let you know once the export finishes.", True),
+    ("I'll report back when the import lands.", True),
     ("I'll follow up on your second question now: the job exited at noon.", False),
 ])
 def test_promise_detection_distinguishes_later_commitments_from_immediate_answers(text, matched):
