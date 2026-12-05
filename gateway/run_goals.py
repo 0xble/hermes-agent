@@ -691,6 +691,11 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin):
                     or getattr(event, "_heartbeat_session_id", None)
                     or self._is_goal_continuation_event(event))
 
+    def _quiet_turn_progress(self, event) -> bool:
+        """Suppress routine activity for machine turns, not an admitted human or owed reply."""
+        return bool(event is not None and getattr(event, "reply_expected", None) is not True
+                    and not self._is_user_turn_event(event))
+
     async def _revive_blocked_goal_for_user_turn(self, session_entry, source, event) -> None:
         """Resume only after turn admission, independently of model success or delivery."""
         if not self._is_user_turn_event(event) or _goal_suspended_while_private(session_entry):
