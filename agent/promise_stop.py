@@ -13,15 +13,22 @@ logger = logging.getLogger(__name__)
 # Posting is ambiguous unless the model names a later time or the current delivery location.
 _PROMISE_RE = re.compile(
     r"\b(?:i|we)(?:['’]ll| will)\s+"
-    r"(?:follow[\s-]up(?![^.!?\n]{0,80}\bnow\b)|report back|circle back|"
-    r"let you know|get back to you\s+(?:later|tomorrow|when|once)|"
+    r"(?:follow[\s-]up(?![^.!?\n]{0,80}\bnow\b)|"
+    r"(?:report|circle)\s+back\s+(?:later|tomorrow|when|once)|"
+    r"let you know\s+(?:later|tomorrow|when|once)|"
+    r"get back to you\s+(?:later|tomorrow|when|once)|"
     r"(?:post|share|send)\b[^.!?\n:]{0,100}\b(?:here|in this thread|later|tomorrow|when|once)"
     r"|update you\s+(?:later|tomorrow|when|once))\b",
     re.IGNORECASE,
 )
 # Don't treat a promise quoted in a draft, block quote or code sample as the agent's own.
 _QUOTED_RE = re.compile(r'```[\s\S]*?(?:```|\Z)|`[^`\n]+`|(?m:^\s*>[^\n]*)|"[^"\n]+"|“[^”\n]+”')
-_WAKE_TOOLS = frozenset({"cronjob", "cronjob_manage", "delegate_task", "terminal"})
+_WAKE_TOOLS = frozenset({
+    "cronjob", "cronjob_manage", "delegate_task", "terminal",
+    "goal_set", "loop_set", "kanban_create",
+})
+# Persisted goal/loop mutations that leave an active session wake behind.
+_GOAL_LOOP_WAKE_ACTIONS = frozenset({"set", "revise", "replace", "resume", "wait"})
 PROMISE_STOP_FLAG = "_promise_stop_synthetic"
 PROMISE_STOP_BLOCKER = "I couldn't finish the check or arrange a follow-up in this turn."
 PROMISE_STOP_NUDGE = (
@@ -82,6 +89,20 @@ def _cron_job_delivers_here(job_id: str) -> bool:
 
 
 def _is_handle(name: str, arguments: dict, result: dict) -> bool:
+    if name == "kanban_create":
+        # The card's completion returns here only when it is subscribed to this conversation.
+        task_id = result.get("task_id")
+        return result.get("ok") is True and isinstance(task_id, str) and bool(task_id) and result.get("subscribed") is True
+    if name in ("goal_set", "loop_set"):
+        action = str(result.get("action") or arguments.get("action") or "").strip().lower()
+        state = _object(result.get("state"))
+        return (
+            result.get("success") is True
+            and result.get("persisted") is True
+            and action in _GOAL_LOOP_WAKE_ACTIONS
+            and state.get("status", "active") == "active"
+            and (result.get("loop_status") or "active") == "active"
+        )
     if name == "delegate_task":
         # A partial batch can report an error and still have accepted units.
         return (
