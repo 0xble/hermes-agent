@@ -101,12 +101,14 @@ def _lock_path() -> Path:
     return _state_path().with_name(".model_cooldowns.lock")
 
 
-_locked_provider_owners: ContextVar[dict[str, str | None] | None] = ContextVar(
+# Endpoint -> every configured custom provider on it, as (slug, models it lists).
+_Owners = dict[str, tuple[tuple[str, frozenset[str]], ...]]
+_locked_provider_owners: ContextVar[_Owners | None] = ContextVar(
     "cooldown_provider_owners", default=None,
 )
 
 
-def _provider_owners() -> dict[str, str | None]:
+def _provider_owners() -> _Owners:
     """Cache identity resolution by profile and config revision, never by launch environment."""
     path = get_hermes_home() / "config.yaml"
     try:
@@ -118,22 +120,31 @@ def _provider_owners() -> dict[str, str | None]:
 
 
 @lru_cache(maxsize=32)
-def _load_provider_owners(path: str, revision: tuple | None) -> dict[str, str | None]:
+def _load_provider_owners(path: str, revision: tuple | None) -> _Owners:
     """Load once per revision; *path* keys the cache across multiplexed profiles."""
     try:
         from hermes_cli.config import load_config_readonly
         from hermes_cli.providers import custom_provider_slug
+        from hermes_cli.model_switch import _declared_model_ids
         config = load_config_readonly() or {}
     except (ImportError, OSError, TypeError, ValueError, KeyError):
         return {}
-    matches: dict[str, list[tuple[str, str]]] = {}
+    matches: dict[str, list[tuple[str, frozenset[str]]]] = {}
+
+    def models_of(entry: dict) -> frozenset[str]:
+        # Every configured catalog shape: mapping keys, plain list, [{"id"|"name": ...}], string.
+        names = _declared_model_ids(entry.get("models"))
+        names.extend(entry[key] for key in ("model", "default_model", "defaultModel") if entry.get(key))
+        return frozenset(str(name).strip() for name in names if str(name or "").strip())
+
     providers = config.get("providers") if isinstance(config, dict) else None
     if isinstance(providers, dict):
         for key, entry in providers.items():
             if not isinstance(entry, dict):
                 continue
             url = entry.get("api") or entry.get("url") or entry.get("base_url")
-            matches.setdefault(normalize_route_base_url(url), []).append((str(entry.get("name") or key), str(key)))
+            slug = custom_provider_slug(str(entry.get("name") or key), str(key)).lower()
+            matches.setdefault(normalize_route_base_url(url), []).append((slug, models_of(entry)))
     legacy = config.get("custom_providers") if isinstance(config, dict) else None
     if isinstance(legacy, list):
         for entry in legacy:
@@ -142,17 +153,25 @@ def _load_provider_owners(path: str, revision: tuple | None) -> dict[str, str | 
             url = entry.get("api") or entry.get("url") or entry.get("base_url")
             name = str(entry.get("name") or "").strip()
             if name:
-                matches.setdefault(normalize_route_base_url(url), []).append((name, str(entry.get("provider_key") or "")))
-    return {
-        url: custom_provider_slug(*owners[0]).lower() if len(owners) == 1 else None
-        for url, owners in matches.items()
-    }
+                slug = custom_provider_slug(name, str(entry.get("provider_key") or "")).lower()
+                matches.setdefault(normalize_route_base_url(url), []).append((slug, models_of(entry)))
+    return {url: tuple(owners) for url, owners in matches.items()}
 
 
-def _custom_provider_for_url(base_url: str) -> str | None:
-    """Resolve aliases from one cached snapshot throughout a locked transaction."""
+def _custom_provider_for_url(base_url: str, model: str = "") -> str | None:
+    """The configured provider a bare ``custom`` route belongs to, from one cached snapshot.
+
+    A sole provider on the endpoint owns it. Providers sharing one endpoint (a local proxy
+    serving several upstream families) are told apart by model: the only provider listing
+    the model owns it. Without that, one outage was recorded under 2 keys (bare ``custom``
+    and the named provider), each with its own backoff and probe owner.
+    """
     owners = _locked_provider_owners.get()
-    return (_provider_owners() if owners is None else owners).get(base_url)
+    candidates = (_provider_owners() if owners is None else owners).get(base_url) or ()
+    if len(candidates) == 1:
+        return candidates[0][0]
+    listing = {slug for slug, models in candidates if model and model in models}
+    return next(iter(listing)) if len(listing) == 1 else None
 
 
 def canonical_route(route: tuple[Any, Any, Any]) -> tuple[str, str, str]:
@@ -162,7 +181,7 @@ def canonical_route(route: tuple[Any, Any, Any]) -> tuple[str, str, str]:
     base_url = normalize_route_base_url(base_url)
     model = str(model or "").strip()
     if provider == "custom":
-        owner = _custom_provider_for_url(base_url)
+        owner = _custom_provider_for_url(base_url, model)
         if owner:
             provider = owner
     return provider, base_url, model
@@ -494,6 +513,19 @@ def arm_cooldown(
                 effective_reset = requested_reset
                 source = "provider_reset"
                 backoff_count = max(1, prior_count + (0 if still_active and not distinct_escalation else 1))
+                # A repeat failure proves the hint too short: a proxy cooling its own pool answers
+                # Retry-After of a few seconds on every request, which re-opened the breaker every
+                # few seconds at any backoff level. Past the first arm the doubling window is the
+                # floor and a longer provider reset still wins, the rule _settle_probe applies.
+                if backoff_count > 1:
+                    floor = now + min(60 * (2 ** (backoff_count - 1)), _MAX_BACKOFF_SECONDS)
+                    if floor > effective_reset:
+                        effective_reset, source = floor, "backoff"
+                # An identified request that does not escalate was in flight before the record:
+                # its hint is stale and must not shorten the window everyone else honours.
+                if still_active and request_id and not distinct_escalation and old_reset > effective_reset:
+                    effective_reset = old_reset
+                    source = str(old.get("source") or source)
             elif still_active:
                 backoff_count = max(1, prior_count + (1 if distinct_escalation else 0))
                 floor = _FIRST_BACKOFF_SECONDS if short_window and backoff_count <= 1 else 60 * (2 ** (backoff_count - 1))
