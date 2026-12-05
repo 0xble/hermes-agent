@@ -200,3 +200,22 @@ def test_cancel_during_boot_delay_releases_dispatcher_lock(monkeypatch):
 
     asyncio.run(_scenario())
     assert not runner._owns_kanban_dispatcher_lock()
+
+
+def test_sub_second_remainder_is_not_stretched_to_a_full_second(monkeypatch):
+    """A tick that leaves 0.3 s of its period sleeps 0.3 s, not a 1 s floor (fixed rate)."""
+    runner = object.__new__(GatewayRunner)
+    runner._running = True
+    requested: list[float] = []
+    real_sleep = asyncio.sleep
+
+    async def _record(delay, *a, **k):
+        requested.append(delay)
+        await real_sleep(0)
+
+    async def _scenario():
+        monkeypatch.setattr("gateway.kanban_watchers.asyncio.sleep", _record)
+        await asyncio.wait_for(runner._sleep_between_ticks(0.3), timeout=5)
+
+    asyncio.run(_scenario())
+    assert requested and max(requested) <= 0.3, requested

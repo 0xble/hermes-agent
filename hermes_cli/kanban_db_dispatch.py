@@ -321,10 +321,15 @@ def reap_worker_zombies() -> list[int]:
 
 
 def _psutil_available() -> bool:
-    """psutil is a declared dependency on every non-Android platform; the ``ps`` probe is its fallback."""
-    import importlib.util
+    """psutil is a declared dependency on every non-Android platform; the ``ps`` probe is its fallback.
 
-    return importlib.util.find_spec("psutil") is not None
+    Same test ``gateway.status._pid_exists`` uses, so the two agree on whether zombies were checked.
+    """
+    try:
+        import psutil
+    except ImportError:
+        return False
+    return True
 
 
 def _pid_alive(pid: Optional[int]) -> bool:
