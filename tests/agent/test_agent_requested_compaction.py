@@ -77,10 +77,56 @@ def test_accepted_request_compacts_below_automatic_threshold_and_preserves_focus
     assert verdict.compression_attempts == 1
 
 
+def _boundary(agent, messages):
+    return compress_after_tool_results(
+        agent, messages=messages, system_message="sys", user_message="current",
+        active_system_prompt="sys", conversation_history=None, compression_attempts=0,
+        max_compression_attempts=3, effective_task_id="task", final_response=None,
+        turn_exit_reason=None, current_turn_user_idx=0,
+    )
+
+
+def _pruning_agent(*, current, reclaim_chars):
+    agent = _agent(current=current, threshold=1000)
+    agent.compression_agent_request_floor_ratio = 0.6
+    calls = []
+
+    def prune(messages, current_tokens=None):
+        return [dict(m, content=m["content"][:-reclaim_chars]) for m in messages], 1
+
+    agent.context_compressor.prune_tool_results_only = prune
+    agent._compress_context = lambda messages, system, **kw: (calls.append(kw), (messages[:1], system))[1]
+    return agent, calls
+
+
+def test_prune_that_drops_context_under_the_floor_skips_the_summary():
+    agent, calls = _pruning_agent(current=700, reclaim_chars=800)
+    assert _call(agent, reason="phase complete")["accepted"]
+    messages = [{"role": "tool", "content": "x" * 1000}]
+
+    verdict = _boundary(agent, messages)
+
+    assert calls == []
+    assert verdict.messages is not messages and verdict.messages[0]["content"] == "x" * 200
+    assert verdict.compression_attempts == 0
+    assert agent._pending_agent_compaction is None
+    assert _call(agent, reason="again")["accepted"] is False
+
+
+def test_prune_that_leaves_context_over_the_floor_still_summarizes_the_pruned_list():
+    agent, calls = _pruning_agent(current=900, reclaim_chars=40)
+    assert _call(agent, reason="phase complete")["accepted"]
+
+    verdict = _boundary(agent, [{"role": "tool", "content": "x" * 1000}])
+
+    assert len(calls) == 1 and calls[0]["trigger"] == "agent_requested"
+    assert verdict.compression_attempts == 1
+
+
 def test_gate_refusals_include_usage():
     for agent, expected in [
         (_agent(enabled=False), "disabled"),
-        (_agent(current=100, threshold=1000), "below"),
+        (_agent(current=100, threshold=1000), "10% of the auto-compaction threshold"),
     ]:
         result = _call(agent, reason="test")
         assert result["accepted"] is False
@@ -164,6 +210,30 @@ def test_cooldown_counts_session_api_calls_across_turns():
     assert "cooldown" in _call(agent, reason="too soon")["reason"]
     agent._api_call_count, agent.session_api_calls = 2, 25
     assert _call(agent, reason="next phase")["accepted"]
+
+
+def test_default_floor_refuses_below_sixty_percent_and_reports_usage():
+    agent = _agent(current=500, threshold=1000)
+    del agent.compression_agent_request_floor_ratio
+    refused = _call(agent, reason="phase complete")
+    assert refused["accepted"] is False
+    assert "50% of the auto-compaction threshold (500 of 1,000 tokens)" in refused["reason"]
+    assert "at least 60% (600 tokens)" in refused["reason"]
+    assert _call(_agent(current=600, threshold=1000), reason="phase complete")["accepted"]
+
+
+def test_turn_note_reports_usage_only_when_the_tool_is_offered():
+    from agent.turn_context import _merge_gateway_notes
+
+    agent = _agent(current=150_000, threshold=200_000)
+    assert _merge_gateway_notes(agent, [{"role": "user", "content": "hi"}], 0, "") == ""
+
+    agent.valid_tool_names = {"compact_context"}
+    note = _merge_gateway_notes(agent, [{"role": "user", "content": "hi"}], 0, "")
+    assert "context usage is 75% of the auto-compaction threshold (150,000 of 200,000 tokens)" in note
+
+    agent.compression_enabled = False
+    assert _merge_gateway_notes(agent, [{"role": "user", "content": "hi"}], 0, "") == ""
 
 
 def test_zero_floor_ratio_disables_the_floor():
