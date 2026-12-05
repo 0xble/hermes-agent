@@ -518,40 +518,51 @@ KANBAN_TURN_AUTHOR = {'id': 'kanban:dispatcher', 'name': 'Kanban dispatcher', 'i
 
 def _run_task_turns(agent, frame, history, context):
     from agent.skill_commands import build_preloaded_skills_prompt
-    skills, loaded, missing = build_preloaded_skills_prompt(context['skills'], task_id=agent.session_id)
+
+    optional = set(context.get('optional_skills') or ())
+    # Preload the card's own skills and the lane defaults separately: the preload reports a missing
+    # identifier under a display label (``Ambiguous skill name ...``), so optionality is decided on
+    # the identifiers going in, never matched against the labels coming out.
+    required_identifiers = [name for name in context['skills'] if name not in optional]
+    optional_identifiers = [name for name in context['skills'] if name in optional]
+
+    def preload():
+        required = build_preloaded_skills_prompt(required_identifiers, task_id=agent.session_id)
+        lane = build_preloaded_skills_prompt(optional_identifiers, task_id=agent.session_id)
+        return required, lane
+
+    (required_skills, required_loaded, required_missing), (lane_skills, _lane_loaded, lane_missing) = preload()
+    missing = [*required_missing, *lane_missing]
     if missing:
-        # Card- and lane-listed bundled skills (the review lane always injects sdlc-review) can be
-        # out of the profile: a home that opted out of seeding never gets them, and a manual delete
-        # or curator prune stays deleted. Restore bundled names the connector-catalog way, then
-        # re-probe once. The safe worker reports every listed skill missing and must not mutate the
-        # profile, so it skips the restore; an operator-disabled skill stays missing either way.
+        # Card- and lane-listed bundled skills can be out of the profile: a home that opted out of
+        # seeding never gets them, and a manual delete or curator prune stays deleted. Restore from
+        # the release source, then re-probe once. Every listed identifier is offered: a present copy
+        # is left alone, and the missing list holds display labels, not names. The safe worker
+        # reports every listed skill missing and must not mutate the profile, so it skips the restore.
         from agent.safe_worker_policy import safe_worker_enabled
         from tools.skills_sync_bundled_ops import bundled_skill_for_install, ensure_bundled_skill
-        bundled = [] if safe_worker_enabled() else [name for name in map(bundled_skill_for_install, missing) if name]
-        ensured = [ensure_bundled_skill(name)['ok'] for name in bundled]
-        if any(ensured):
-            logger.info('Kanban attempt %s: restored bundled skill(s) %s', context.get('task_id'),
-                        [name for name, ok in zip(bundled, ensured) if ok])
-            skills, loaded, missing = build_preloaded_skills_prompt(context['skills'], task_id=agent.session_id)
-    # A lane default (the reviewer's ``sdlc-review``) is a default, never the card's requirement: an
-    # attempt whose profile cannot resolve it still runs, degraded, instead of dying before its first
-    # turn — a managed worker that produces no result settles the attempt ``unknown``, which the
-    # submitter must read as final, and repeat spawns only spend the card's failure budget.
-    # A partial miss among the card's own skills proceeds, as on the CLI; only a card whose every
-    # listed skill is missing refuses. The lane default never counts toward that: a reviewer that
-    # loaded only ``sdlc-review`` still lacks everything the card asked for.
-    optional = set(context.get('optional_skills') or ())
-    if [name for name in missing if name not in optional] and not [name for name in loaded if name not in optional]:
+        identifiers = list(dict.fromkeys(context['skills']))
+        bundled = [] if safe_worker_enabled() else [name for name in map(bundled_skill_for_install, identifiers) if name]
+        restored = [name for name in bundled if ensure_bundled_skill(name)['action'] == 'restored']
+        if restored:
+            logger.info('Kanban attempt %s: restored bundled skill(s) %s', context.get('task_id'), restored)
+            (required_skills, required_loaded, required_missing), (lane_skills, _lane_loaded, lane_missing) = preload()
+            missing = [*required_missing, *lane_missing]
+    # A lane default (the reviewer's ``sdlc-review``) is optional, never the card's requirement.
+    # A card whose every required skill is missing still refuses, while an unavailable lane default
+    # reaches the model degraded and named.
+    if required_missing and not required_loaded:
         # Name the skill in the failure. A bare 'kanban_skills_unavailable' is a
         # condition, and every seat that read it read it as a statement about the
         # bot it was dispatched to: five consecutive spawns of one card failed in
         # ~2 s each and the only visible symptom was
         # 'Kanban owner refused: Kanban execution unknown; retained by owner',
         # while the real cause was one skill absent from that seat's profile.
-        raise ValueError('kanban_skills_unavailable:' + ','.join(sorted(missing)))
+        raise ValueError('kanban_skills_unavailable:' + ','.join(sorted(required_missing)))
     if missing:
         logger.warning('Kanban attempt %s: proceeding without unavailable skill(s): %s',
                        context.get('task_id'), ', '.join(missing))
+    skills = '\n\n'.join(p for p in (required_skills, lane_skills) if p)
     prompt = '\n\n'.join(p for p in (skills, context['context'], frame['text']) if p)
     result = agent.run_conversation(prompt, conversation_history=history, turn_author=KANBAN_TURN_AUTHOR)
 

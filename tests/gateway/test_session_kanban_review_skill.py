@@ -146,3 +146,24 @@ def test_card_skill_missing_on_the_review_lane_aborts_even_when_the_lane_default
     with pytest.raises(ValueError, match='kanban_skills_unavailable'):
         _run_task_turns(RecordingAgent(), {'text': 'work kanban task t_owned'}, [], context)
     assert (tmp_path / 'skills' / 'devops' / 'sdlc-review' / 'SKILL.md').is_file()
+
+
+def test_review_lane_runs_when_the_lane_default_skill_is_ambiguous(tmp_path, monkeypatch, caplog):
+    """Two same-tier copies of the lane default make it ambiguous, and the preload reports it under
+    an ``Ambiguous skill name ...`` label rather than the bare name. The lane default is still
+    optional: the reviewer's attempt reaches the model, naming the collision."""
+    from gateway.session_kanban import _run_task_turns
+    _no_bundled_source(tmp_path, monkeypatch)
+    context = _claimed_context(tmp_path, monkeypatch, skills=None, review=True)
+    for category in ('one', 'two'):
+        skill = tmp_path / 'skills' / category / 'sdlc-review'
+        skill.mkdir(parents=True)
+        (skill / 'SKILL.md').write_text(
+            f'---\nname: sdlc-review\ndescription: {category} copy.\n---\n\n# sdlc-review\n', encoding='utf-8')
+    agent = RecordingAgent()
+    with caplog.at_level(logging.WARNING):
+        result = _run_task_turns(agent, {'text': 'work kanban task t_owned'}, [], context)
+    assert result['final_response'] == 'reviewed'
+    assert agent.prompts and 'work kanban task t_owned' in agent.prompts[0]
+    warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    assert any('Ambiguous skill name sdlc-review' in message for message in warnings), warnings
