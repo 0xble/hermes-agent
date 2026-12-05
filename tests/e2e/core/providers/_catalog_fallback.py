@@ -16,7 +16,8 @@ from pathlib import Path
 import pytest
 
 from tests.e2e.core.providers._catalog_helpers import (
-    AUTH_HEADER_OF_DIALECT, FINAL, Known, Row, decoy_keys, discover_catalog, gate, known_gate, run_hermes, write_home,
+    AUTH_HEADER_OF_DIALECT, CATALOG_TURN_WORKERS, FINAL, Known, Row, decoy_keys, discover_catalog, gate,
+    known_gate, run_hermes, shard_of, write_home,
 )
 from tests.fakes.providers.catalog_fake import CatalogFake
 
@@ -72,10 +73,11 @@ def _drive(primary: Row, fallback: Row, root: Path) -> dict:
     }
 
 
-@pytest.fixture(scope="module")
-def results(tmp_path_factory: pytest.TempPathFactory) -> dict[str, dict]:
-    pairs = {r.name: (r, ROWS[(i + 1) % len(ROWS)]) for i, r in enumerate(ROWS)}
-    with ThreadPoolExecutor(max_workers=8, thread_name_prefix="fallback") as pool:
+def drive_fallback_shard(shard: int, tmp_path_factory: pytest.TempPathFactory) -> dict[str, dict]:
+    # Pair in full catalog order before partitioning; every primary keeps its
+    # original fallback regardless of which files the runner schedules.
+    pairs = {r.name: (r, ROWS[(i + 1) % len(ROWS)]) for i, r in enumerate(ROWS) if shard_of(r.name) == shard}
+    with ThreadPoolExecutor(max_workers=CATALOG_TURN_WORKERS, thread_name_prefix="fallback") as pool:
         futs = {n: pool.submit(_drive, p, f, Path(tmp_path_factory.mktemp(f"fb-{n}"))) for n, (p, f) in pairs.items()}
         out = {n: f.result() for n, f in futs.items()}
     for n, (_p, f) in pairs.items():
@@ -83,8 +85,11 @@ def results(tmp_path_factory: pytest.TempPathFactory) -> dict[str, dict]:
     return out
 
 
-@pytest.mark.parametrize("row", [pytest.param(r, id=r.name) for r in ROWS])
-def test_dead_primary_falls_through(row: Row, results: dict[str, dict]) -> None:
+def fallback_params(shard: int) -> list:
+    return [pytest.param(r, id=r.name) for r in ROWS if shard_of(r.name) == shard]
+
+
+def check_fallback(row: Row, results: dict[str, dict]) -> None:
     res = results[row.name]
     cells = res["cells"]
     failed = sorted(c for c, ok in cells.items() if not ok)

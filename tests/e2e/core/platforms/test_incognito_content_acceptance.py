@@ -254,8 +254,9 @@ def test_private_content_tools_memory_and_restored_request(rig):
         uploads_before = len(drv.standin.calls_of("sendPhoto"))
         image_in = drv.dm(f"Generate an image [in:{image_token}]")
         wait_until(lambda: len(director.requests.get(image_token, [])) >= 2, "image tool result", on_timeout=rig.ctx)
-        assert generated, f"image_generate did not return a generated file: {_tool_content(director.requests[image_token][1])}"
+        # The director records the request before invoking deliver_image.
         C.wait_reply(rig, image_in.chat_id, image_aid)
+        assert generated, f"image_generate did not return a generated file: {_tool_content(director.requests[image_token][1])}"
         C.barrier(rig, "image-barrier-" + tag)
         assert len(provider.calls_of("generate")) == 1
         assert provider.calls_of("generate")[0].params["prompt"] == word
