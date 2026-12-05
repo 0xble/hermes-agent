@@ -340,7 +340,7 @@ def test_unattended_window_503_keeps_the_capacity_cadence_not_a_five_second_retr
     from tests.agent.test_noninteractive_fallback_retry import WINDOW
 
     with patch("agent.retry_utils.capacity_retry_wait", return_value=20.0):
-        agent, result, primary, fallback, sleeps = _unattended_run(retry_after=None)
+        _agent, result, primary, fallback, sleeps = _unattended_run(retry_after=None)
 
     assert result["completed"] is True and result["final_response"] == "served by fallback"
     assert len(fallback) == 1 and fallback[0] - primary[0] >= WINDOW  # fails over only after the window

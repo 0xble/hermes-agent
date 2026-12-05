@@ -1411,7 +1411,7 @@ def compute_error_backoff(
     # a short one turns an origin outage into a retry storm.
     _retry_after = provider_retry_after_seconds(api_error)
     _reason = getattr(getattr(classified, "reason", None), "value", None)
-    _status = getattr(classified, "status_code", None) or getattr(api_error, "status_code", None)
+    _status = getattr(classified, "status_code", None)
     # Z.AI Coding overloads keep their own widening schedule unless the provider names a wait.
     _class_wait, _class_policy = (
         (None, None) if is_zai_coding_overload and _retry_after is None

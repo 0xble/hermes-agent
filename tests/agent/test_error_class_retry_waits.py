@@ -176,7 +176,7 @@ def _drive_overloaded_primary(agent):
     fb_client = MagicMock()
     fb_client.api_key, fb_client.base_url = "fallback-key-abcdef12", "http://127.0.0.1:8318/v1"
     fb_client._custom_headers = fb_client.default_headers = None
-    record = lambda _agent, wait, *a, **k: sleeps.append(wait)  # noqa: E731
+    record = lambda _agent, wait, *a, **k: sleeps.append(wait)
     with (
         patch.object(agent, "_interruptible_api_call", side_effect=fake_api_call),
         patch.object(agent, "_persist_session"),
