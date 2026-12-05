@@ -26,7 +26,7 @@ def test_ensure_tab_sends_list_item_id():
     mock_response.raise_for_status = MagicMock()
 
     with patch.object(mod, "_get_session", return_value=fake_session), \
-         patch.object(mod, "get_camofox_url", return_value="http://localhost:9377"), \
+         patch.object(mod, "get_default_camofox_url", return_value="http://localhost:9377"), \
          patch("tools.browser_camofox.requests.post", return_value=mock_response) as mock_post:
         result = mod._ensure_tab("test-task", url="https://example.com")
 

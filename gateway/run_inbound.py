@@ -2317,26 +2317,22 @@ class GatewayInboundMixin(
                 self._session_state(getattr(event, "_hermes_attended_session_key", _quick_key)).conversation.attended_new_session = False
             # One-shot restore runs on every exit; the generation guard ignores displaced turns.
             self._restore_pending_one_turn_model_override(_quick_key, _run_generation)
-            # SIGKILL/OOM skips finally, leaving the durable marker for the next unclean startup's
-            # recovery pass. A turn the adapter delivers hands its marker to that lifecycle, which
-            # clears it only once the reply is in the delivery ledger (else a kill in between
-            # left neither marker nor ledger row and the persisted reply was never sent).
-            if getattr(event, "_gateway_lease_wait_spool", None) is not None:
-                from gateway.run_turn_lease_wait import retire_lease_wait
-                with suppress(Exception):
-                    await asyncio.to_thread(
-                        retire_lease_wait, self, event, discard=not _preserve_lease_wait_on_shutdown,
-                    )
+            try:
+                if getattr(event, "_gateway_lease_wait_spool", None) is not None:
+                    from gateway.run_turn_lease_wait import retire_lease_wait
+                    with suppress(Exception):
+                        await asyncio.to_thread(
+                            retire_lease_wait, self, event, discard=not _preserve_lease_wait_on_shutdown,
+                        )
+            finally:
+                # Cancellation during spool retirement must still release this generation, without
+                # clearing the running state or transcript token of a successor admitted after /stop.
+                self._release_running_agent_state(_quick_key, run_generation=_run_generation)
+                self._release_turn_lease(_quick_key, _run_generation)
+            # Release before the cancellable marker clear (upstream #130341). The token guards
+            # against clearing a successor, and adapter-owned markers stay until delivery is durable.
             if not getattr(event, "_turn_marker_handoff", False):
                 await self._clear_durable_active_turn(event)
-            # Release only this turn's generation. Eviction may immediately admit a replacement
-            # through the cold path; an unconditional release here would then clear the replacement
-            # sentinel/agent and lease. Reset/stop release their stale slot before installing a
-            # successor, preserving reset-zombie cleanup without granting gen-N successor authority.
-            self._release_running_agent_state(_quick_key, run_generation=_run_generation)
-            # Turn lease is keyed by (routing key, run generation) so this unwind can only free
-            # the lease its own turn acquired, never a newer turn's.
-            self._release_turn_lease(_quick_key, _run_generation)
             # Deferred commands wait for the runner's turn, not the adapter task that received them:
             # the two can diverge (an internal wake running after /stop), so resume them here.
             _deferred_adapter = self._delivery_adapter_for(source)

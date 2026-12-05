@@ -947,9 +947,13 @@ def _error_fingerprint(error_text: str) -> str:
 
 
 # A worker that died because the host's state.db could not take its writes (the save-failure /
-# writer-lock family) says nothing about the card, and a retry after a cooldown usually works.
+# writer-lock family) or because the gateway that owns its session stalled or restarted says
+# nothing about the card, and a retry after a cooldown usually works. Only these texts qualify:
+# a plain ``Kanban execution unknown`` may have repeated a non-idempotent effect and stays charged.
 _STORAGE_TRANSIENT_RE = re.compile(
-    r"couldn't save this conversation|holding the database|WriterMutexTimeout", re.IGNORECASE)
+    r"couldn't save this conversation|holding the database|WriterMutexTimeout"
+    r"|gateway restarted or became unavailable"
+    r"|Kanban owner refused: storage_unavailable", re.IGNORECASE)
 # Consecutive uncharged storage retries per card before the next one is charged like any crash,
 # so a permanently broken database ends in a block instead of an endless loop.
 STORAGE_TRANSIENT_RETRY_LIMIT = 5
@@ -1610,18 +1614,10 @@ def check_respawn_guard(
 ) -> Optional[str]:
     """Return a guard reason if ``task_id`` should NOT be re-spawned, else None.
 
-    Called per ready/review row before any claim attempt. Priority order:
-    ``"infrastructure_cooldown"`` (latest run is a ``spawn_failed`` the host
-    refused — no restart-safe scope — or a ``crashed`` managed worker lost to
-    its channel, within the cooldown; never counted),
-    ``"rate_limit_cooldown"`` (latest run ``rate_limited`` within the cooldown;
-    checked BEFORE ``blocker_auth`` because the requeue stamps a quota-flavored
-    ``last_failure_error`` that would otherwise park the task forever — that
-    path never increments ``consecutive_failures``), ``"blocker_auth"``
-    (quota/auth pattern; the breaker still trips eventually), then for the
-    ready lane only ``"recent_success"`` (completed run within the window,
-    unless an explicit re-queue followed it). PR URLs in comments are not
-    admission evidence. Workers reconcile delivery at their work boundary.
+    Both lanes check infrastructure cooldown, provider cooldown, and then
+    authentication evidence before claiming. A recent success holds only the
+    ready lane until the success window expires or an operator requeues it.
+    Workers reconcile previous delivery. A PR URL in a comment cannot block admission.
     """
     row = conn.execute(
         "SELECT last_failure_error FROM tasks WHERE id = ?",
@@ -1639,7 +1635,7 @@ def check_respawn_guard(
     #    reaches the breaker.
     rl_cooldown = _kb._resolve_rate_limit_cooldown_seconds()
     latest_run = conn.execute(
-        "SELECT outcome, ended_at, metadata FROM task_runs "
+        "SELECT outcome, ended_at, metadata, error FROM task_runs "
         "WHERE task_id = ? AND ended_at IS NOT NULL "
         "ORDER BY ended_at DESC, id DESC LIMIT 1",
         (task_id,),
@@ -1663,14 +1659,19 @@ def check_respawn_guard(
         # (spaced by the cooldown) until quota returns or a real run supersedes it.
         return None
 
-    # 2. Quota / auth blocker: retrying immediately will not help.  A plain
-    # crash is different: its persisted error includes the worker's last
-    # captured output, which is context rather than a diagnosis and may contain
-    # benign commands such as ``claude auth status`` (#117097).
-    err = _kb._lossy_text(row["last_failure_error"])
+    # The task stamp is an operator-reset latch. A later run owns the evidence:
+    # a stale quota error cannot turn a successful handoff into an auth hold.
+    # Crash and reclaim errors can contain worker prose rather than a diagnosis.
+    stamp = row["last_failure_error"]
     latest_outcome = latest_run["outcome"] if latest_run is not None else None
-    if err and latest_outcome != "crashed" and _RESPAWN_BLOCKER_RE.search(err):
-        return "blocker_auth"
+    if stamp is not None and latest_outcome not in {"crashed", "reclaimed"}:
+        error = latest_run["error"] if latest_run is not None else stamp
+        if error is None and latest_outcome in {"spawn_failed", "timed_out", "gave_up"}:
+            # Legacy records can lack a run error for failures that set the stamp.
+            error = stamp
+        decoded_error = _kb._lossy_text(error)
+        if decoded_error and _RESPAWN_BLOCKER_RE.search(decoded_error):
+            return "blocker_auth"
 
     # A recent successful run is an input to review, not a reason to defer it.
     if lane == "review":

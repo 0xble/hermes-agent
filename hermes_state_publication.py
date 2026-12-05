@@ -132,7 +132,10 @@ def state_lock(lock, *, db_path, deadline: float | None = None, db=None, site=No
             with writer_mutex_until(lock, deadline, db=db, site=site):
                 yield
         else:
+            waited_from = time.monotonic()
             with lock:
+                from agent.turn_timing import add_wait
+                add_wait("state_mutex", time.monotonic() - waited_from)
                 yield
         return
     started = time.monotonic()

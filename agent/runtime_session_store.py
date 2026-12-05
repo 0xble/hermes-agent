@@ -23,7 +23,18 @@ import time
 logger = logging.getLogger(__name__)
 
 OWNER_RESTART_TIMEOUT = 90.0
-# A slow canonical write (WAL checkpoint, writer-lock queue) can outlast one 20 s answer wait while
+# The owner allows itself the transcript-write patience for the commit behind a worker request, so the
+# worker's answer wait must outlast it (plus dispatch and reply hops), or a slow-but-successful commit
+# books 'execution unknown'. Derived, so retuning the store's patience retunes this with it.
+_ANSWER_MARGIN_S = 15.0
+
+
+def worker_answer_timeout_s():
+    from hermes_state import SessionDB
+    return SessionDB._TRANSCRIPT_WRITE_PATIENCE_S + _ANSWER_MARGIN_S
+
+
+# A slow canonical write (WAL checkpoint, writer-lock queue) can outlast one answer wait while
 # the owner is healthy. The store resends the SAME journal entry to the same owner with this backoff
 # (the last delay repeats); no resend starts past the budget. The owner's (execution, sequence,
 # digest) receipt resolves a resend to the original commit.
@@ -370,11 +381,12 @@ class WorkerRPC:
                     link = self._connection(deadline)
                     link.send(request_id, message)
                 try:
-                    response = link.receive(20)
+                    answer_timeout = worker_answer_timeout_s()
+                    response = link.receive(answer_timeout)
                 except TimeoutError as exc:
                     identity = ' '.join(f'{key}={params[key]}' for key in
                                         ('execution_id', 'session_id', 'generation') if key in params)
-                    raise WorkerAnswerTimeout(f'{method} phase=answer timeout=20s {identity}: {exc}') from exc
+                    raise WorkerAnswerTimeout(f'{method} phase=answer timeout={answer_timeout:g}s {identity}: {exc}') from exc
             except BaseException as exc:
                 # Outcome unknown once sent: surface the error; this call never resends, and the
                 # next call redials. Only the store resends, the identical journal entry, which the
@@ -636,14 +648,15 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
         apply_row_annotations(messages, result['annotations'])
         return result['count']
 
-    def try_acquire_session_turn_lease(self, session_id, holder, *, ttl_seconds=300.0, patience_s=None):
+    def try_acquire_session_turn_lease(self, session_id, holder, *, ttl_seconds=300.0, patience_s=None, on_held=None):
+        # The RPC returns a boolean only. Do not make another RPC just for the wait log.
         self._session(session_id)
         return self._apply('turn.acquire', {'holder': holder, 'ttl_seconds': ttl_seconds})['value']
 
     def acquire_session_turn_lease(self, session_id, holder, *, ttl_seconds=300.0,
             wait_seconds=1800.0, poll_interval_seconds=1.0, on_wait=None,
             wait_notice_interval_seconds=15.0, should_abort=None, acquire_patience_s=0.5,
-            on_contended=None):
+            on_contended=None, on_held=None):
         # Reuse only the local polling orchestrator, not the SQLite mixin surface. Same signature
         # as the owner's (``on_contended``: a busy-database notice; the RPC try never raises it).
         from hermes_state_compression import SessionCompressionMixin
@@ -652,7 +665,7 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
             poll_interval_seconds=poll_interval_seconds, on_wait=on_wait,
             wait_notice_interval_seconds=wait_notice_interval_seconds,
             should_abort=should_abort, acquire_patience_s=acquire_patience_s,
-            on_contended=on_contended)
+            on_contended=on_contended, on_held=on_held)
 
     def refresh_session_turn_lease(self, session_id, holder, *, ttl_seconds=300.0, patience_s=None):
         # The refresher's patience bounds its wait behind another write, as on SessionDB: a busy

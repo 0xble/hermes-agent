@@ -186,6 +186,8 @@ class GatewayTurnPersistenceMixin:
             _model = str(agent_result.get("model") or "").strip() or t("gateway.errors.empty_response_model_label")
             response = t("gateway.shared.warn_passthrough", error=EMPTY_RESPONSE_EXPLANATION.format(model=_model))
         agent_messages = agent_result.get("messages", [])
+        from agent.turn_timing import mark
+        mark("response_ready")
         logger.info(
             "response ready: platform=%s chat=%s session=%s time=%.1fs api_calls=%d response=%d chars",
             _platform_name, source.chat_id or "unknown", session_key or "unknown",

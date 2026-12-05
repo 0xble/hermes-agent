@@ -236,6 +236,12 @@ def _ensure_supervisor(task_id: str):
 
 
 def _eval_js_secret(task_id: str, expression: str) -> dict[str, Any]:
+    from tools.browser_camofox import task_server
+    with task_server(task_id):  # a Camofox task keeps talking to the server it was bound to
+        return _eval_js_secret_pinned(task_id, expression)
+
+
+def _eval_js_secret_pinned(task_id: str, expression: str) -> dict[str, Any]:
     """Evaluate a SECRET-BEARING JS expression over CDP or a protected page transport.
 
     Fails closed: there is deliberately NO subprocess path, because that would
