@@ -2141,7 +2141,7 @@ def find_config_model_settings_drift_all_profiles(
             result = find_config_model_settings_drift(
                 snap_id, hermes_home=profile_home
             )
-        except Exception as exc:
+        except OSError as exc:
             logger.debug(
                 "Config model-settings drift check for profile %s failed: %s",
                 name,
