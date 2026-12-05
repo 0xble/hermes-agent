@@ -1458,3 +1458,28 @@ def test_bare_custom_on_a_shared_proxy_resolves_by_a_providers_single_model_fiel
     spc._load_provider_owners.cache_clear()
     assert spc.canonical_route(("custom", url, "gpt-6.2-sol"))[0] == "custom:openai-proxy"
     assert spc.canonical_route(("custom", url, "claude-opus-5-5"))[0] == "custom:claude-proxy"
+
+
+@pytest.mark.parametrize("same_request", [True, False])
+def test_in_flight_short_provider_reset_never_shortens_an_active_window(same_request):
+    """A short Retry-After from a request already in flight must not shrink the active window."""
+    first = spc.arm_cooldown(_ROUTE, reason="overloaded", request_id="req-0")  # 60 s backoff
+    assert first["reset_at"] - time.time() > 55
+    repeat = spc.arm_cooldown(_ROUTE, reason="overloaded", reset_at=time.time() + 3,
+                              request_id="req-0" if same_request else "req-1")
+    assert repeat["reset_at"] - time.time() > 55
+    assert abs(repeat["reset_at"] - first["reset_at"]) < 1
+    assert repeat["backoff_count"] == 1
+
+
+def test_bare_custom_on_a_shared_proxy_resolves_by_a_list_of_model_objects():
+    """``models: [{"id": ...}]`` (or ``name``) is a supported catalog form and owns the model."""
+    from hermes_constants import get_hermes_home
+    url = "http://127.0.0.1:8317/v1"
+    (get_hermes_home() / "config.yaml").write_text(json.dumps({"providers": {
+        "claude-proxy": {"base_url": url, "models": [{"id": "claude-opus-5-5"}]},
+        "openai-proxy": {"base_url": url, "models": [{"name": "gpt-6.2-sol"}]},
+    }}))
+    spc._load_provider_owners.cache_clear()
+    assert spc.canonical_route(("custom", url, "gpt-6.2-sol"))[0] == "custom:openai-proxy"
+    assert spc.canonical_route(("custom", url, "claude-opus-5-5"))[0] == "custom:claude-proxy"

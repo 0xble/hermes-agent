@@ -125,14 +125,15 @@ def _load_provider_owners(path: str, revision: tuple | None) -> _Owners:
     try:
         from hermes_cli.config import load_config_readonly
         from hermes_cli.providers import custom_provider_slug
+        from hermes_cli.model_switch import _declared_model_ids
         config = load_config_readonly() or {}
     except (ImportError, OSError, TypeError, ValueError, KeyError):
         return {}
     matches: dict[str, list[tuple[str, frozenset[str]]]] = {}
 
     def models_of(entry: dict) -> frozenset[str]:
-        listed = entry.get("models")
-        names = list(listed) if isinstance(listed, (list, tuple, dict)) else []
+        # Every configured catalog shape: mapping keys, plain list, [{"id"|"name": ...}], string.
+        names = _declared_model_ids(entry.get("models"))
         names.extend(entry[key] for key in ("model", "default_model", "defaultModel") if entry.get(key))
         return frozenset(str(name).strip() for name in names if str(name or "").strip())
 
@@ -520,6 +521,11 @@ def arm_cooldown(
                     floor = now + min(60 * (2 ** (backoff_count - 1)), _MAX_BACKOFF_SECONDS)
                     if floor > effective_reset:
                         effective_reset, source = floor, "backoff"
+                # An identified request that does not escalate was in flight before the record:
+                # its hint is stale and must not shorten the window everyone else honours.
+                if still_active and request_id and not distinct_escalation and old_reset > effective_reset:
+                    effective_reset = old_reset
+                    source = str(old.get("source") or source)
             elif still_active:
                 backoff_count = max(1, prior_count + (1 if distinct_escalation else 0))
                 floor = _FIRST_BACKOFF_SECONDS if short_window and backoff_count <= 1 else 60 * (2 ** (backoff_count - 1))
