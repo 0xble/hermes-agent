@@ -128,3 +128,85 @@ def test_no_transient_class_ever_waits_past_the_live_cap(retry_after):
         for status in (429, 500, 502, 503, 529, None):
             wait, _ = class_retry_wait(reason, status, retry_after)
             assert wait is not None and wait <= LIVE_RETRY_WAIT_CAP_S, (reason, status, wait)
+
+
+# --- the real retry loop: a messaging turn on an overloaded primary ---------------------------
+
+_PROXY = "http://127.0.0.1:8317/v1"
+
+
+def _gateway_agent(*, model_pinned):
+    from unittest.mock import MagicMock, patch
+
+    from run_agent import AIAgent
+
+    chain = [{"provider": "custom:claude-proxy", "model": "claude-opus-5-5", "base_url": "http://127.0.0.1:8318/v1"}]
+    with (
+        patch("model_tools.get_tool_definitions", return_value=[]),
+        patch("model_tools.check_toolset_requirements", return_value={}),
+        patch("agent.process_bootstrap.OpenAI", return_value=MagicMock()),
+    ):
+        agent = AIAgent(
+            api_key="primary-key-abcdef12", base_url=_PROXY, provider="custom:openai-proxy", model="gpt-6.2-sol",
+            platform="telegram", quiet_mode=True, skip_context_files=True, skip_memory=True,
+            fallback_model=chain, model_pinned=model_pinned,
+        )
+    agent.client = MagicMock()
+    agent._api_max_retries = 3
+    agent._auto_recovery_cycles = 0
+    return agent
+
+
+def _drive_overloaded_primary(agent):
+    """One turn where the primary answers 503 ``server_is_overloaded`` with ``Retry-After: 300``."""
+    from unittest.mock import MagicMock, patch
+
+    from tests.agent.test_noninteractive_fallback_retry import _ok
+
+    routes, sleeps = [], []
+
+    def fake_api_call(_kwargs):
+        routes.append(agent.model)
+        if len(routes) > 20:
+            raise AssertionError("retry loop did not terminate")
+        if agent.model == "gpt-6.2-sol":
+            raise _Err(503, {"error": {"code": "server_is_overloaded", "message": "overloaded"}}, retry_after=300)
+        return _ok("served by fallback")
+
+    fb_client = MagicMock()
+    fb_client.api_key, fb_client.base_url = "fallback-key-abcdef12", "http://127.0.0.1:8318/v1"
+    fb_client._custom_headers = fb_client.default_headers = None
+    record = lambda _agent, wait, *a, **k: sleeps.append(wait)  # noqa: E731
+    with (
+        patch.object(agent, "_interruptible_api_call", side_effect=fake_api_call),
+        patch.object(agent, "_persist_session"),
+        patch.object(agent, "_save_trajectory"),
+        patch.object(agent, "_cleanup_task_resources"),
+        patch("agent.turn_api_error.interruptible_backoff_sleep", side_effect=record),
+        patch("agent.turn_recovery.interruptible_backoff_sleep", side_effect=record),
+        patch("agent.agent_runtime_helpers.time.sleep"),
+        patch("agent.process_bootstrap.OpenAI", return_value=MagicMock()),
+        patch("agent.auxiliary_client.resolve_provider_client", return_value=(fb_client, "claude-opus-5-5")),
+        patch("hermes_cli.model_normalize.normalize_model_for_provider", side_effect=lambda m, p: m),
+        patch("agent.model_metadata.get_model_context_length", return_value=200000),
+    ):
+        result = agent.run_conversation("hello")
+    return result, routes, sleeps
+
+
+def test_messaging_turn_with_a_fallback_moves_on_after_one_short_retry():
+    agent = _gateway_agent(model_pinned=False)
+    result, routes, sleeps = _drive_overloaded_primary(agent)
+    assert result["final_response"] == "served by fallback"
+    assert routes[-1] == "claude-opus-5-5" and routes.count("gpt-6.2-sol") <= 2
+    assert all(s <= 5.0 for s in sleeps), sleeps
+
+
+def test_pinned_model_without_a_same_model_fallback_retries_within_30_seconds_never_300():
+    """A ``/model`` pin keeps only same-model fallbacks (#1355), so this session has none: each
+    retry still comes inside the 10-30 s capacity window, never the 300 s ``Retry-After``."""
+    agent = _gateway_agent(model_pinned=True)
+    assert agent._fallback_chain == []
+    _result, routes, sleeps = _drive_overloaded_primary(agent)
+    assert set(routes) == {"gpt-6.2-sol"} and sleeps
+    assert all(CAPACITY_RETRY_MIN_S <= s <= CAPACITY_RETRY_MAX_S for s in sleeps), sleeps
