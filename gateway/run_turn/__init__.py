@@ -6,7 +6,6 @@ are imported lazily inside method bodies (import cycle) so ``patch("gateway.run.
 from __future__ import annotations
 
 # Imports are intentionally retained as compatibility exports for methods split into sibling mixins.
-# ruff: noqa: F401
 from pm import install_hint
 import logging
 from typing import TYPE_CHECKING
@@ -835,7 +834,6 @@ class GatewayTurnMixin(GatewayTurnExecutionMixin, GatewayAttendedMixin, GatewayL
                 persist_user_display_kind=prepared.persist_user_display_kind,
                 reply_expected=event.reply_expected,
                 loop_identity=getattr(event, "_loop_completion_identity", None),
-                internal=getattr(event, "internal", False),
             )
             if _intentional_silence:
                 self._hmwa_pause_typing_after_silence(event, source)
