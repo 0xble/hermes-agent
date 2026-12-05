@@ -369,8 +369,8 @@ class _Collector:
             return None
         try:
             conn = _kbc().connect(board=slug)
-        except Exception as exc:
-            logger.debug("kanban notifier: cannot open board %s: %s", slug, exc)
+        except Exception:  # health: allow BLE001 -- connect includes migrations; isolate the board and log the traceback
+            logger.exception("kanban notifier: cannot open board %s", slug)
             return None
         connections.callback(conn.close)
         if self.gc_due:
@@ -387,10 +387,9 @@ class _Collector:
                 claimed = self._claim_for_sub(conn, slug, sub)
                 if claimed is not None:
                     self.deliveries.append(claimed)
-            except Exception as sub_exc:
+            except Exception:  # health: allow BLE001 -- isolate the subscription and log the traceback
                 # One bad subscription must not block the rest of the tick.
-                logger.warning("kanban notifier: subscription for %s on board %s failed: %s",
-                               sub.get("task_id"), slug, sub_exc)
+                logger.exception("kanban notifier: subscription for %s on board %s failed", sub.get("task_id"), slug)
 
 
 # A burst of wake notices for one topic (a lock storm crashing many cards at once) is delivered as
