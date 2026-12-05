@@ -378,6 +378,43 @@ def resolve_attended_model(
     )
 
 
+def attended_fallback_chain(
+    chain: list[dict[str, Any]] | None, decision: Any, config: Mapping[str, Any] | None,
+) -> list[dict[str, Any]] | None:
+    """Put the attended route in front of the configured route instead of in place of it.
+
+    While attended, the agent's primary is the attended model, so its fallbacks must start with the
+    configured primary and then the configured ``fallback_providers``. Any other decision keeps the
+    configured chain unchanged.
+    """
+    if decision is None or getattr(decision, "reason", "") != "attended":
+        return chain
+    from hermes_cli.model_alias_runtime import resolve_default_route
+
+    try:
+        route = resolve_default_route(dict(config or {}))
+    except (ValueError, TypeError):
+        logger.warning("attended fallback: configured default route unavailable; keeping fallback chain")
+        return chain
+    default_model, default_provider = str(route.model or ""), str(route.provider or "")
+    if not default_model or not default_provider:
+        return chain
+
+    def identity(model: Any, provider: Any) -> tuple[str, str]:
+        return str(provider or "").strip().lower(), str(model or "").strip().lower()
+
+    attended = identity(decision.model, decision.provider)
+    default = identity(default_model, default_provider)
+    if attended == default:
+        return chain
+    primary = {"model": default_model, "provider": default_provider}
+    if route.base_url:
+        primary["base_url"] = route.base_url
+    rest = [entry for entry in (chain or [])
+            if identity(entry.get("model"), entry.get("provider")) not in {attended, default}]
+    return [primary, *rest]
+
+
 def is_genuine_user_message(event: Any) -> bool:
     """Return true only for a human message that should reset attended idle time."""
     if event is None or bool(getattr(event, "internal", False)):
