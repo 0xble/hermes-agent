@@ -484,9 +484,10 @@ def _partial_failure(result: Optional[SendResult], sent: list[SendResult], total
     raw = dict(result.raw_response) if isinstance(result.raw_response, dict) else {}
     raw.update({
         "partial_overflow": True, "delivered_chunks": len(sent), "total_chunks": total,
-        "last_message_id": ids[-1] if ids else None, "continuation_message_ids": tuple(ids[1:])})
+        "last_message_id": ids[-1] if ids else None, "continuation_message_ids": tuple(ids[1:]),
+        "delivered_message_ids": tuple(ids)})
     if rest and result.retryable and not raw.get("delivery_uncertain"):
-        raw["undelivered_rich_parts"], raw["delivered_message_ids"] = tuple(rest), tuple(ids)
+        raw["undelivered_rich_parts"] = tuple(rest)
     result.raw_response = raw
     result.message_id = ids[-1] if ids else result.message_id
     result.continuation_message_ids = tuple(ids[1:])
