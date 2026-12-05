@@ -35,7 +35,7 @@ Limits: 5 runs per scenario on 1 model. Summary quality and prompt-cache cost ar
 
 ## Context Usage Visibility
 
-While `compact_context` is offered, each user turn carries a one-shot runtime note with current usage as a percent of the automatic threshold. A refusal below the floor reports the same numbers.
+While `compact_context` is offered and usage is at or above the floor, each user turn carries a one-shot runtime note with current usage as a percent of the automatic threshold. Below the floor the note is omitted. A refusal below the floor reports the same numbers.
 
 ## Rerun
 

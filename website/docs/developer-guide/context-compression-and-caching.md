@@ -368,9 +368,11 @@ phase. Same-topic follow-ups, clarifications, quick questions and small contexts
 never qualify, and a request that would make sense in a brand-new session
 should start one instead. Each agent-requested compaction costs a summary call
 and loses some detail, so the floor keeps it near real context pressure.
-While the tool is offered, each user turn carries a one-shot runtime note with
-current usage as a percent of the threshold, so the model decides from a number
-rather than transcript length. At the boundary, an accepted request first runs
+While the tool is offered and usage is at or above the floor, each user turn
+carries a one-shot runtime note with current usage as a percent of the
+threshold, so the model decides from a number rather than transcript length.
+Below the floor the note is omitted and the user's text reaches the model
+unchanged. At the boundary, an accepted request first runs
 the deterministic tool-result prune; when that alone brings context under the
 floor the request is satisfied and the LLM summary is skipped.
 `evals/agent_requested_compaction` measures that behavior.

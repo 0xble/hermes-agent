@@ -234,19 +234,26 @@ def test_default_floor_refuses_below_sixty_percent_and_reports_usage():
     assert refused["accepted"] is False
     assert "50% of the auto-compaction threshold (500 of 1,000 tokens)" in refused["reason"]
     assert "at least 60% (600 tokens)" in refused["reason"]
-    assert _call(_agent(current=600, threshold=1000), reason="phase complete")["accepted"]
+    at_floor = _agent(current=600, threshold=1000)
+    del at_floor.compression_agent_request_floor_ratio
+    assert _call(at_floor, reason="phase complete")["accepted"]
 
 
-def test_turn_note_reports_usage_only_when_the_tool_is_offered():
+def test_turn_note_reports_usage_only_when_a_request_could_be_accepted():
     from agent.turn_context import _merge_gateway_notes
 
     agent = _agent(current=150_000, threshold=200_000)
+    del agent.compression_agent_request_floor_ratio
     assert _merge_gateway_notes(agent, [{"role": "user", "content": "hi"}], 0, "") == ""
 
     agent.valid_tool_names = {"compact_context"}
     note = _merge_gateway_notes(agent, [{"role": "user", "content": "hi"}], 0, "")
     assert "context usage is 75% of the auto-compaction threshold (150,000 of 200,000 tokens)" in note
 
+    agent.context_compressor.last_prompt_tokens = 100_000
+    assert _merge_gateway_notes(agent, [{"role": "user", "content": "hi"}], 0, "") == ""
+
+    agent.context_compressor.last_prompt_tokens = 150_000
     agent.compression_enabled = False
     assert _merge_gateway_notes(agent, [{"role": "user", "content": "hi"}], 0, "") == ""
 

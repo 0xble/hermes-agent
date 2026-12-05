@@ -45,13 +45,14 @@ def agent_request_floor(agent: Any, threshold: int) -> tuple[float, int]:
 
 def context_usage_note(agent: Any, messages: Optional[list] = None) -> str:
     """One-shot turn note giving the model the number ``compact_context`` gates on. Empty when the
-    tool is not offered or compression is off, so other sessions see no change."""
+    tool is not offered, compression is off, or usage is below the agent-request floor (a request
+    there would be refused), so ordinary turns keep the user's text unchanged."""
     if "compact_context" not in (getattr(agent, "valid_tool_names", None) or ()):
         return ""
     if not bool(getattr(agent, "compression_enabled", True)):
         return ""
     current, threshold = context_usage(agent, messages)
-    if threshold <= 0:
+    if threshold <= 0 or current < agent_request_floor(agent, threshold)[1]:
         return ""
     return (
         f"[Runtime note: context usage is {current * 100 // threshold}% of the auto-compaction "
