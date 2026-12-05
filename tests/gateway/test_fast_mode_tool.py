@@ -258,6 +258,25 @@ def test_anthropic_refusal_stops_offering_fast(monkeypatch):
     assert runner._resolve_session_service_tier(session_key=key) is None
 
 
+def test_refused_fast_ends_the_session_window(monkeypatch):
+    """A turn whose agent found Fast refused (e.g. the proxy's Codex credit guard) ends the window,
+    so the session stops reporting Fast and a rebuilt agent does not ask that route again."""
+    from types import SimpleNamespace
+    from gateway.fast_mode_control import end_refused_window
+
+    runner, key, source = _tool_runner(monkeypatch)
+    request_fast_mode(runner, key, source, "fast", 30)
+    agent = SimpleNamespace(model="gpt-6-astra", _fast_mode_unavailable_models=set())
+    assert end_refused_window(runner, key, agent) is False
+    assert runner._resolve_session_service_tier(session_key=key) == "priority"
+
+    agent._fast_mode_unavailable_models.add("gpt-6-astra")
+    assert end_refused_window(runner, key, agent) is True
+    assert runner._resolve_session_service_tier(session_key=key) is None
+    assert runner._session_service_tier_expiry(key) == (0.0, 0.0)
+    assert end_refused_window(runner, key, agent) is False  # nothing left to end
+
+
 def test_named_custom_provider_decides_opt_in(monkeypatch):
     runner, key, source = _tool_runner(monkeypatch)
     seen = []
