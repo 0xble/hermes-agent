@@ -301,7 +301,7 @@ def _mcp_tool_is_read_only(name: str) -> bool:
     try:
         from tools.mcp_tool_discovery import is_mcp_tool_read_only
         return is_mcp_tool_read_only(name)
-    except Exception:
+    except (ImportError, AttributeError, KeyError, TypeError):
         return False
 
 
