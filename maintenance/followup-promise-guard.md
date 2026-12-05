@@ -18,7 +18,10 @@ handle from this turn:
 - a persisted, enabled one-shot cron job delivering to this chat and thread;
 - an accepted background delegation, including a manual cron run dispatched
   through background delegation;
-- a background terminal process with completion notification armed.
+- a background terminal process with completion notification armed;
+- a Kanban card created and subscribed to this conversation;
+- a persisted `goal_set` or `loop_set` mutation that leaves an active goal or
+  loop on this session.
 
 The guard uses tool results, not model intent, to recognize accepted work.
 It buffers response text because a native Slack stream cannot retract text
