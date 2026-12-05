@@ -57,6 +57,20 @@ def test_an_unreadable_state_file_fails_open():
     assert retry_allowed(_KEY)
 
 
+def test_a_non_finite_record_fails_open():
+    _drain()
+    retry_budget._state_path().write_text(
+        json.dumps({_KEY: {"tokens": float("nan"), "updated_at": retry_budget.time.time()}}), encoding="utf-8",
+    )
+    assert retry_allowed(_KEY)
+    assert record_outcome(_KEY, failed=True) == pytest.approx(MAX_TOKENS - 1)
+
+
+def test_the_endpoint_key_never_carries_credentials():
+    agent = SimpleNamespace(base_url="https://user:s3cret@api.example.com/v1/?api_key=s3cret#frag", provider="custom")
+    assert retry_budget.endpoint_key(agent) == "https://api.example.com/v1"
+
+
 def _drain_in_child(home, count):
     import os
     os.environ["HERMES_HOME"] = home

@@ -24,11 +24,13 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
+from urllib.parse import urlsplit, urlunsplit
 
 from agent.error_classifier import FailoverReason
 from hermes_cli.route_identity import normalize_route_base_url
@@ -54,8 +56,20 @@ def _state_path() -> Path:
 
 
 def endpoint_key(agent: Any) -> str:
-    """The endpoint the agent is calling now (a fallback's own endpoint once one is active)."""
+    """The endpoint the agent is calling now (a fallback's own endpoint once one is active).
+
+    Userinfo, query and fragment are dropped: the key is written to disk and logs, and a URL can
+    carry a key or password there."""
     base_url = normalize_route_base_url(getattr(agent, "base_url", "") or "")
+    try:
+        parts = urlsplit(base_url)
+        if parts.scheme and parts.netloc:
+            path = parts.path.rstrip("/")
+            base_url = urlunsplit((parts.scheme, parts.netloc.rsplit("@", 1)[-1], path, "", ""))
+        else:
+            base_url = base_url.split("?", 1)[0].split("#", 1)[0].rsplit("@", 1)[-1]
+    except ValueError:
+        base_url = ""
     return base_url or str(getattr(agent, "provider", "") or "unknown").strip().lower()
 
 
@@ -109,6 +123,8 @@ def _tokens(buckets: dict[str, Any], key: str, now: float) -> float:
     tokens, updated_at = record.get("tokens"), record.get("updated_at")
     if not isinstance(tokens, (int, float)) or not isinstance(updated_at, (int, float)):
         return MAX_TOKENS
+    if not (math.isfinite(tokens) and math.isfinite(updated_at)):
+        return MAX_TOKENS
     if now - updated_at > IDLE_RESET_S:
         return MAX_TOKENS
     return min(max(float(tokens), 0.0), MAX_TOKENS)
@@ -118,7 +134,8 @@ def record_outcome(key: str, *, failed: bool) -> float | None:
     """Take a token for a failed retry or return ``TOKEN_RATIO`` for a success; the new count.
 
     ``None`` when the state could not be updated (logged; the budget fails open)."""
-    # Healthy host: no file, so a success costs one stat and no lock.
+    # Healthy host: no file, so a success costs one stat and no lock. A failure racing this check
+    # can create the file just after it; the refill lost then is one TOKEN_RATIO, never a refusal.
     if not failed and not _state_path().exists():
         return MAX_TOKENS
     now = time.time()
