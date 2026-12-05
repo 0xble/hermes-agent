@@ -268,7 +268,7 @@ gateway:
       message: "[kanban] المهمة {task_id} {status}.\nالعنوان: {title}\nالمُكلَّف: @{assignee}\nاللوحة: {board}\n\nراجع النتيجة أو قرّر الخطوة التالية."
       handoff: "Result: {summary}"
       handoff_truncated: "(Result cut at {limit} characters. Read the rest with `hermes kanban show {task_id}`.)"
-      quiet_guidance: "This status notice is not visible to the user. If the card has a result you promised or the user is waiting for here, post the result in this topic with a proof link if available. Do not repeat the raw notice. Recover failed work if you can. If the card needs the user's decision or action, or you cannot repair it, briefly say what is blocked. Otherwise reply with exactly NO_REPLY."
+      quiet_guidance: "This status notice is not visible to the user. If the card has a result you promised or the user is waiting for here, post 1 short line in this topic with the result and its proof link if available. Do not repeat the raw notice. Recover failed work if you can. If the card needs the user's decision or action, or you cannot repair it, briefly say what is blocked. Otherwise reply with exactly NO_REPLY."
       review_detail: "ملاحظات المراجعة: {reason}\nافحص البطاقة الحالية وتشغيل المراجعة الجاري؛ أعد العمل إلى مهمة التنفيذ نفسها. لا تعتبر هذا الحجب موافقة ولا تنشئ مهمة مكررة."
       guidance: "This is an automatic task-status notification, not a request to decompose the task again. Inspect the current board before creating follow-up tasks; do not recreate tasks or graphs that already exist."
     ping:
