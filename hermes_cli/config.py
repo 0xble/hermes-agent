@@ -516,22 +516,22 @@ def _secure_file(path):
 
 
 def seed_config_file(config_path: Path, template: Optional[Path] = None) -> bool:
-    """Create a missing config.yaml the way the installers do: copy cli-config.yaml.example (the display keys
-    there are commented out), else write stripped DEFAULT_CONFIG. Never DEFAULT_CONFIG verbatim -- the gateway
-    merges no defaults, so every written display key becomes a global that beats each platform's own default
-    (#121230). Shared by ``hermes config edit`` and ``hermes doctor --fix`` so the seeders cannot drift.
-    Returns True when the template was copied (the fallback, like save_config, writes get_config_path())."""
-    from hermes_cli.release_config_owner import ensure_release_owns_config_write
+    """Create a missing config.yaml from the template or stripped defaults, shared by seeders."""
+    from hermes_cli.config_audit import audited_seed
 
-    ensure_release_owns_config_write(config_path)
-    template = template or get_project_root() / "cli-config.yaml.example"
-    config_path.parent.mkdir(parents=True, exist_ok=True)
-    if template.exists():
-        shutil.copy2(template, config_path)
-        _secure_file(config_path)
-        return True
-    save_config(DEFAULT_CONFIG)
-    return False
+    def seed() -> bool:
+        from hermes_cli.release_config_owner import ensure_release_owns_config_write
+        ensure_release_owns_config_write(config_path)
+        selected_template = template or get_project_root() / "cli-config.yaml.example"
+        config_path.parent.mkdir(parents=True, exist_ok=True)
+        if selected_template.exists():
+            shutil.copy2(selected_template, config_path)
+            _secure_file(config_path)
+            return True
+        save_config(DEFAULT_CONFIG)
+        return False
+
+    return audited_seed(config_path, seed)
 
 
 def _ensure_default_soul_md(home: Path) -> None:
@@ -2806,9 +2806,9 @@ def edit_config():
         print("No editor found. Config file is at:")
         print(f"  {config_path}")
         return
-
     print(f"Opening {config_path} in {editor}...")
-    subprocess.run([editor, str(config_path)], check=False)
+    from hermes_cli.config_audit import edit_with_audit
+    edit_with_audit(config_path, editor)
 
 
 def _default_value_for_key(dotted_key: str):
@@ -3438,7 +3438,7 @@ def _run_write_command(fn, *args) -> None:
 _USAGE_GET = ("Usage: hermes config get <key> [--json] [--raw]", [
     "hermes config get model", "hermes config get terminal.backend",
     "hermes config get skills.config --json"], None)
-_USAGE_SET = ("Usage: hermes config set [--force] <key> <value>", [
+_USAGE_SET = ("Usage: hermes config set [--force] [--user-intent] <key> <value>", [
     "hermes config set model anthropic/claude-sonnet-4", "hermes config set terminal.backend docker",
     "hermes config set OPENROUTER_API_KEY sk-or-..."], [
     "", "  --force: skip the unknown-key notice for unrecognized keys,",
