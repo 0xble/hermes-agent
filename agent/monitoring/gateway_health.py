@@ -238,7 +238,7 @@ def _safe_version() -> str:
 
 
 def _lifecycle_events(
-    previous: Optional[dict[str, Any]], current: dict[str, Any], *, profile: str, version: str
+    previous: Optional[dict[str, Any]], current: dict[str, Any], *, profile: Optional[str], version: Optional[str]
 ) -> list[GatewayHealthEvent | GatewayDiagnosticEvent]:
     """Gateway-level transition events: lifecycle, startup_failed diagnostic, exit."""
     old_state = _optional_state((previous or {}).get("gateway_state"), allowed=_KNOWN_GATEWAY_STATES)
@@ -268,7 +268,7 @@ def _lifecycle_events(
 
 
 def _platform_events(
-    previous: Optional[dict[str, Any]], current: dict[str, Any], *, profile: str, version: str
+    previous: Optional[dict[str, Any]], current: dict[str, Any], *, profile: Optional[str], version: Optional[str]
 ) -> list[GatewayDiagnosticEvent]:
     """Per-platform state_change diagnostics, plus platform.fatal when the new state is fatal."""
     old_platforms = _platforms_of(previous)
@@ -295,8 +295,20 @@ def emit_runtime_status_transition(previous: Optional[dict[str, Any]], current: 
     """Emit immediate content-free gateway events for runtime status changes.  Called by
     gateway.status.write_runtime_status after persisting; fully fail-open."""
     try:
-        ctx = dict(profile=_safe_profile(), version=_safe_version())
-        for ev in _lifecycle_events(previous, current, **ctx) + _platform_events(previous, current, **ctx):
+        events = (_lifecycle_events(previous, current, profile=None, version=None)
+                  + _platform_events(previous, current, profile=None, version=None))
+        if not events:
+            # Nearly every status write (the per-tick heartbeat, active-agent counts) changes no state.
+            # The profile lookup resolves paths, and on the event loop that cost every writer the GIL.
+            return
+        ambient, version = None, _safe_version()
+        for ev in events:
+            # A multiplexed secondary's platform is keyed ``<profile>:<platform>`` and is often
+            # written outside that profile's scope, so the key names its owner, not the ambient scope.
+            owner, qualified, _ = (getattr(ev, "platform", None) or "").partition(":")
+            if not (qualified and owner) and ambient is None:
+                ambient = _safe_profile()
+            ev.profile, ev.version = (owner if qualified and owner else ambient), version
             emitter.emit(ev)
     except Exception:
         logger.debug("gateway runtime status transition emit failed", exc_info=True)
