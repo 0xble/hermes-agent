@@ -9,13 +9,19 @@ from hermes_state_runtime import list_session_admissions
 from tests.gateway.test_automation_notification_category import _native_owner
 
 
+# The executor wrapper always stamps ``tools`` with the agent's catalog, even when nothing ran
+# (gateway/run_turn_runner.py). This mirrors the receipt of the 2026-12-03 preempted delegation.
+_CATALOG = [{'type': 'function', 'function': {'name': 'terminal'}}]
 _PREEMPTED = {'interrupted': True, 'interrupt_source': 'gateway_user_turn_preemption',
-              'api_calls': 0, 'final_response': 'Runtime placeholder, not a model answer.'}
+              'api_calls': 0, 'messages': [], 'tools': _CATALOG,
+              'final_response': 'Stopped before this turn started. Your message was not processed.'}
 
 
 @pytest.mark.parametrize('result, expected', [
     (_PREEMPTED, True),
     ({'api_calls': 0, 'final_response': ''}, True),
+    ({'api_calls': 0, 'final_response': '', 'tools': _CATALOG, 'messages': []}, True),
+    ({**_PREEMPTED, 'messages': [{'role': 'assistant', 'content': 'partial'}]}, False),
     ({**_PREEMPTED, 'api_calls': 1}, False),
     ({'api_calls': 1, 'final_response': 'NO_REPLY'}, False),
     ({'api_calls': 0, 'interrupted': True, 'final_response': ''}, False),

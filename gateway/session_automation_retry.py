@@ -77,8 +77,12 @@ def _unseen_delegation_result(row, result):
 
 
 def unseen_completion(result: object) -> bool:
-    """Prove no model call happened. Never replay a turn that may have run tools."""
-    if not isinstance(result, dict) or result.get('api_calls') != 0 or result.get('tools'):
+    """Prove no model call happened. Never replay a turn that may have run tools.
+
+    A tool runs only after a model call, so ``api_calls == 0`` is the proof. The result's
+    ``tools`` key is the agent's tool catalog, not the tools this turn ran: never read it here.
+    """
+    if not isinstance(result, dict) or result.get('api_calls') != 0 or result.get('messages'):
         return False
     if result.get('interrupted'):
         # User-turn preemption can produce a runtime placeholder, not a model answer.
