@@ -149,6 +149,16 @@ def _not_pinned_sql(alias: str = "s") -> str:
     return f"COALESCE({alias}.pinned, 0) = 0 AND {alias}.id NOT IN ({_PINNED_TAIL_SQL})"
 
 
+# One session's answer to _not_pinned_sql, walking up its continuation edges from the bound id
+# instead of scanning every session for pins: cheap enough to run inside a short write transaction.
+_SESSION_PINNED_SQL = ("WITH RECURSIVE up(id) AS (SELECT ? UNION"
+                       " SELECT p.id FROM up JOIN sessions c ON c.id = up.id"
+                       " JOIN sessions p ON p.id = c.parent_session_id"
+                       f" WHERE {_CONTINUATION_EDGE_SQL}"
+                       ") SELECT EXISTS (SELECT 1 FROM up JOIN sessions s ON s.id = up.id"
+                       " WHERE COALESCE(s.pinned, 0) = 1)")
+
+
 class SessionMaintenanceMixin:
     """Retention pruning, stale-session archiving and VACUUM policy for SessionDB."""
 
