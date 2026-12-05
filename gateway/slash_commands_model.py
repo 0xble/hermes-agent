@@ -40,10 +40,12 @@ _FAST_SELECTIONS = {
 def _fast_route_supports(model: str, runtime: dict, tier: Optional[str] = None) -> bool:
     """The turn's own gate (``run_turn.py::_resolve_turn_agent_config``): a tier /fast accepts must be
     one the session's next request actually carries, so proxies and other providers are refused."""
+    from agent.fast_mode import fast_mode_provider_identity
     from hermes_cli.models import resolve_fast_mode_overrides
 
     return resolve_fast_mode_overrides(
-        model, provider=runtime.get("provider"), base_url=runtime.get("base_url"), tier=tier) is not None
+        model, provider=fast_mode_provider_identity(runtime.get("provider"), runtime.get("requested_provider")),
+        base_url=runtime.get("base_url"), tier=tier) is not None
 
 
 # /reasoning display-toggle arguments -> show_reasoning value.
@@ -1556,8 +1558,7 @@ class GatewayModelCommandsMixin:
         if agent is None:
             self._evict_idle_agent_after_session_control(session_key)
             return
-        from hermes_cli.models import resolve_fast_mode_overrides
-        from agent.fast_mode import DEFAULT_WINDOW_SECONDS
+        from agent.fast_mode import DEFAULT_WINDOW_SECONDS, gateway_fast_overlay, set_gateway_fast_expiry_state
         import time
 
         baseline = getattr(agent, "_gateway_base_request_overrides", None)
@@ -1565,13 +1566,8 @@ class GatewayModelCommandsMixin:
             baseline = dict(getattr(agent, "request_overrides", None) or {})
             agent._gateway_base_request_overrides = dict(baseline)
         overrides = dict(baseline)
-        fast_overlay: dict = {}
-        if tier == "priority":
-            fast_overlay = dict(resolve_fast_mode_overrides(
-                agent.model, provider=getattr(agent, "provider", None),
-                base_url=getattr(agent, "base_url", None),
-            ) or {})
-            overrides.update(fast_overlay)
+        fast_overlay = gateway_fast_overlay(agent, tier)
+        overrides.update(fast_overlay)
         agent.request_overrides = overrides
         agent.service_tier = tier
         expiry_loader = getattr(self, "_session_service_tier_expiry", None)
@@ -1579,13 +1575,15 @@ class GatewayModelCommandsMixin:
             expiry_at, _ = expiry_loader(session_key) if callable(expiry_loader) else (0.0, 0.0)
         except (AttributeError, TypeError, ValueError):
             expiry_at = 0.0
-        from agent.fast_mode import set_gateway_fast_expiry_state
         set_gateway_fast_expiry_state(agent, expiry_at, tier, overlay=fast_overlay)
         agent._fast_until = (time.monotonic() + getattr(agent, "fast_auto_seconds", DEFAULT_WINDOW_SECONDS)
                              if tier == "auto" else 0.0)
 
-    def _apply_fast_selection(self, session_key: str, value: str, persist: bool = False) -> str:
-        """Apply a /fast argument (typed or picked) and return the reply."""
+    def _apply_fast_selection(
+        self, session_key: str, value: str, persist: bool = False, route: Optional[dict] = None,
+    ) -> str:
+        """Apply a /fast argument (typed or picked) and return the reply. ``route`` selects the
+        session route's own Fast timer (``gateway.fast_mode_control.fast_limit_seconds``)."""
         selection = _FAST_SELECTIONS.get(value)
         if selection is None:
             return t("gateway.fast.unknown_arg", arg=value)
@@ -1602,7 +1600,10 @@ class GatewayModelCommandsMixin:
             self._apply_live_service_tier(session_key, tier)
             return ContextNotice(t("gateway.fast.saved", label=label) + self._fast_route_ignored_note(session_key, tier))
         # Session override — also the fallback after a failed config write (as /reasoning --global).
-        self._set_session_service_tier_override(session_key, tier)
+        if route:
+            self._set_session_service_tier_override(session_key, tier, route=route)
+        else:
+            self._set_session_service_tier_override(session_key, tier)
         self._apply_live_service_tier(session_key, tier)
         return ContextNotice(t("gateway.fast.session_only", label=label) + self._fast_route_ignored_note(session_key, tier))
 
@@ -1611,20 +1612,23 @@ class GatewayModelCommandsMixin:
         accepted but changes nothing, so the reply must not imply it applied."""
         if not tier:
             return ""
+        from agent.fast_mode import fast_mode_provider_identity
         from hermes_cli.models import fast_mode_route_ignored
 
         try:
             model, runtime = self._resolve_session_agent_runtime(session_key=session_key)
         except Exception:
             return ""
-        if not fast_mode_route_ignored(model, runtime.get("provider"), runtime.get("base_url")):
+        if not fast_mode_route_ignored(
+            model, fast_mode_provider_identity(runtime.get("provider"), runtime.get("requested_provider")),
+                runtime.get("base_url")):
             return ""
         return "\n" + t("gateway.fast.route_ignored")
 
     async def _handle_fast_command(self, event: MessageEvent) -> Optional[str]:
         """Handle /fast — the CLI Priority Processing toggle; session-scoped unless ``--global``
         (persists agent.service_tier, parity with /model)."""
-        from agent.fast_mode import FAST_ARG_ALIASES, service_tier_word
+        from agent.fast_mode import FAST_ARG_ALIASES, fast_mode_provider_identity, service_tier_word
         from gateway.run import _load_gateway_config, _resolve_gateway_model
 
         # The /reasoning parser strips --global (any position) and normalizes unicode dashes.
@@ -1653,13 +1657,16 @@ class GatewayModelCommandsMixin:
             return reply + ("\n\n" + expiry_notice if expiry_notice else "")
         args = FAST_ARG_ALIASES.get(args, args)
         from agent.codex_service_tiers import ultrafast_offered
-        ultrafast = ultrafast_offered(model, provider=runtime.get("provider"), base_url=runtime.get("base_url"),
-                                      access_token=runtime.get("api_key"))
+        ultrafast = ultrafast_offered(
+            model, provider=fast_mode_provider_identity(runtime.get("provider"), runtime.get("requested_provider")),
+            base_url=runtime.get("base_url"), access_token=runtime.get("api_key"))
         if args == "ultrafast" and not ultrafast:
             reply = t("gateway.fast.ultrafast_not_supported", model=model)
             return reply + ("\n\n" + expiry_notice if expiry_notice else "")
+        from gateway.fast_mode_control import route_of
+        route = route_of(model, runtime)
         if args and args != "status":
-            reply = self._apply_fast_selection(session_key, args, persist=persist_global)
+            reply = self._apply_fast_selection(session_key, args, persist=persist_global, route=route)
             if expiry_notice:
                 combined = expiry_notice + "\n\n" + reply
                 return ContextNotice(combined) if getattr(reply, "notice_style", None) == "context" else combined
@@ -1676,8 +1683,18 @@ class GatewayModelCommandsMixin:
         if expiry_notice:
             status += "\n\n" + expiry_notice
 
+        profile_home = None
+        if getattr(getattr(self, "config", None), "multiplex_profiles", False):
+            profile_home = self._resolve_profile_home_for_source(event.source)
+
         async def _on_fast_choice(_chat_id: str, value: str) -> str:
-            return self._apply_fast_selection(session_key, value, persist=persist_global)
+            if profile_home is None:
+                return self._apply_fast_selection(session_key, value, persist=persist_global, route=route)
+            # Picker taps arrive after the command's profile scope has exited; the route's timer
+            # and the config write must read the opener's profile.
+            from gateway.run import _profile_runtime_scope
+            with _profile_runtime_scope(profile_home):
+                return self._apply_fast_selection(session_key, value, persist=persist_global, route=route)
 
         picker_sent = await self._try_send_choice_picker(
             event,
