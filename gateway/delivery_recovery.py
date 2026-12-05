@@ -3,28 +3,29 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from contextlib import nullcontext
 import sqlite3
 import time
 from collections.abc import Awaitable
+from contextlib import nullcontext
 from typing import Optional, TypeVar
 
 from gateway.config import Platform
 from gateway.platforms.event import MessageEvent
 from gateway.run_shutdown import _log_suppressed
 
+logger = logging.getLogger("gateway.run")
+
+_T = TypeVar("_T")
+
 
 def _recovered_reply_route(row: dict) -> dict:
+    """Recovered text stays in its original thread; Telegram never falls back to the DM root."""
     if not row.get("thread_id"):
         return {}
     route = {"thread_id": row["thread_id"]}
     if row["platform"] == Platform.TELEGRAM.value:
         route["telegram_require_original_topic"] = True
     return route
-
-logger = logging.getLogger("gateway.run")
-
-_T = TypeVar("_T")
 
 
 async def send_obligation_payloads(adapter, chat_id: str, payloads: list, obligation_id: str):
