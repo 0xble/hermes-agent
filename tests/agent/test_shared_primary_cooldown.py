@@ -805,7 +805,7 @@ def test_stale_probe_owner_cannot_clear_or_escalate_newer_outage():
 
 
 def test_probe_success_clears_alias_spellings_and_tombstone_prevents_flap(monkeypatch):
-    monkeypatch.setattr(spc, "_custom_provider_for_url", lambda _url: "custom:proxy")
+    monkeypatch.setattr(spc, "_custom_provider_for_url", lambda _url, _model="": "custom:proxy")
     route = ("custom", _ROUTE[1], _ROUTE[2])
     entry = spc.arm_cooldown(route, reason="rate_limit")
     with spc._locked_state() as (path, state):
@@ -818,7 +818,7 @@ def test_probe_success_clears_alias_spellings_and_tombstone_prevents_flap(monkey
 
 
 def test_custom_alias_merges_only_when_owner_is_unambiguous(monkeypatch):
-    monkeypatch.setattr(spc, "_custom_provider_for_url", lambda _url: "custom:proxy")
+    monkeypatch.setattr(spc, "_custom_provider_for_url", lambda _url, _model="": "custom:proxy")
     first = {**dict(provider="custom", base_url=_ROUTE[1], model="m", reset_at=time.time() + 60,
                       recorded_at=time.time(), backoff_count=1, outage_id="a", notice_claimed=False),
              "reason": "rate_limit"}
@@ -833,7 +833,7 @@ def test_custom_alias_merges_only_when_owner_is_unambiguous(monkeypatch):
 
 
 def test_merged_loser_outage_can_still_settle_or_clear(monkeypatch):
-    monkeypatch.setattr(spc, "_custom_provider_for_url", lambda _url: "custom:proxy")
+    monkeypatch.setattr(spc, "_custom_provider_for_url", lambda _url, _model="": "custom:proxy")
     route = ("custom", _ROUTE[1], "merge-model")
     now = time.time()
     first = {**dict(provider="custom", base_url=_ROUTE[1], model=route[2], reset_at=now + 60,
@@ -1399,3 +1399,48 @@ def test_stream_first_delta_does_not_announce_recovery():
                 turn_id="turn", interrupted=False,
             )
     recovered.assert_not_called()
+
+
+# ── 2026-12-03 Codex overload: the breaker re-opened every few seconds ───────────────────────
+
+def test_repeated_short_provider_resets_still_double_the_window():
+    """A proxy answering every failure with a seconds-long Retry-After must not hold the breaker
+    open: past the first arm the doubling window is the floor (100-190 failed calls per 45 min)."""
+    windows = []
+    for attempt in range(5):
+        entry = spc.arm_cooldown(_ROUTE, reason="overloaded", reset_at=time.time() + 3,
+                                 request_id=f"req-{attempt}")
+        windows.append(round(entry["reset_at"] - time.time()))
+        _age_record(_ROUTE, reset_ago=1, window=windows[-1])  # the probe fires right after expiry
+    assert windows[0] == 3  # the first arm still honours the provider's own hint
+    assert windows[1:] == [120, 240, 480, 960]
+    assert entry["source"] == "backoff"
+
+
+def test_long_provider_reset_still_wins_over_the_backoff_floor():
+    spc.arm_cooldown(_ROUTE, reason="rate_limit", reset_at=time.time() + 3)
+    _age_record(_ROUTE, reset_ago=1, window=3)
+    entry = spc.arm_cooldown(_ROUTE, reason="rate_limit", reset_at=time.time() + 7200)
+    assert entry["reset_at"] - time.time() > 7100
+    assert entry["source"] == "provider_reset"
+
+
+def test_bare_custom_on_a_shared_proxy_resolves_to_the_provider_listing_the_model():
+    """claude-proxy and openai-proxy share one base_url; a bare ``custom`` route for gpt-6.2-sol
+    is the openai-proxy outage, not a second record with its own backoff and probe owner."""
+    from hermes_constants import get_hermes_home
+    url = "http://127.0.0.1:8317/v1"
+    (get_hermes_home() / "config.yaml").write_text(json.dumps({"providers": {
+        "claude-proxy": {"base_url": url, "models": ["claude-opus-5-5", "claude-sonnet-5-5"]},
+        "openai-proxy": {"base_url": url, "models": ["gpt-6.2-sol"]},
+    }}))
+    spc._load_provider_owners.cache_clear()
+    assert spc.canonical_route(("custom", url, "gpt-6.2-sol"))[0] == "custom:openai-proxy"
+    assert spc.canonical_route(("custom", url, "claude-opus-5-5"))[0] == "custom:claude-proxy"
+    assert spc.canonical_route(("custom", url, "unlisted"))[0] == "custom"  # still ambiguous
+    bare = spc.arm_cooldown(("custom", url, "gpt-6.2-sol"), reason="overloaded")
+    named = spc.arm_cooldown(("custom:openai-proxy", url, "gpt-6.2-sol"), reason="overloaded")
+    assert named["outage_id"] == bare["outage_id"]
+    with spc._locked_state() as (_path, state):
+        assert [k for k in state["routes"] if "gpt-6.2-sol" in k] == [
+            spc.route_key(provider="custom:openai-proxy", base_url=url, model="gpt-6.2-sol")]
