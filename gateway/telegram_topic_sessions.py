@@ -186,6 +186,8 @@ def _resolve_topic_model_ref(raw: str, source: Optional[SessionSource] = None, r
 async def _resolve_model(runner, source: SessionSource, spec: TopicSpec, session_key: str = ""):
     if not (spec.model or spec.provider):
         return None
+    if spec.model and not spec.provider and spec.model.strip().lower() in {"default", "reset"}:
+        return ("reset",)
     route = _resolve_topic_model_ref(spec.model.strip(), source, runner) if spec.model else None
     if route is not None and route.name:
         if spec.provider:
@@ -203,6 +205,13 @@ async def _resolve_model(runner, source: SessionSource, spec: TopicSpec, session
         source, spec.model, spec.provider, session_key=session_key)
     if error is not None:
         raise TopicRequestError(error)
+    if getattr(result, "listing_miss", False) and not getattr(result, "resolved_via_alias", ""):
+        # /model warns and stores it; an agent cannot see that warning, so a typo would become the
+        # next turn's route. The prior model and role stay as they were.
+        raise TopicRequestError(
+            f"Model {spec.model.strip()!r} is not in {result.target_provider or 'the provider'}'s model "
+            "listing and is not a configured alias, so nothing was changed. Use a listed model or alias, "
+            "or model=reset to clear the topic's model.")
     return ctx, result
 
 
@@ -253,7 +262,10 @@ async def _apply_session_settings(
     # the overrides set here; ``/model`` consumes the flag for the same reason (#48031).
     entry.was_auto_reset = False
     if model is not None:
-        if isinstance(model, tuple) and model and model[0] == "role":
+        if isinstance(model, tuple) and model and model[0] == "reset":
+            model_status = await runner.reset_session_model_selection_with_status(dest)
+            model_effective_when = "next_turn"
+        elif isinstance(model, tuple) and model and model[0] == "role":
             role = model[1]
             await runner._set_session_model_role(entry.session_key, role)
             model_status = "queued" if runner._is_session_running(entry.session_key) else "applied"
@@ -296,13 +308,14 @@ async def _session_settings_readback(runner, dest: SessionSource, entry, selecti
         "model": None, "provider": None, "effective_model": None,
         "effective_provider": None, "effective_effort": None, "warnings": [],
     }
-    if selection is not None and not (isinstance(selection, tuple) and selection[0] == "role"):
+    if selection is not None and not (isinstance(selection, tuple) and (selection == ("reset",) or (selection and selection[0] == "role"))):
         _ctx, result = selection
         readback.update(model=result.new_model, provider=result.target_provider)
     try:
         if isinstance(selection, tuple) and selection and selection[0] == "role":
             route = await asyncio.to_thread(_resolve_topic_model_ref, selection[1], dest, runner)
-            readback.update(model=route.model, provider=route.provider)
+            if route is not None:
+                readback.update(model=route.model, provider=route.provider)
         async with runner._async_profile_scope_for_source(dest):
             profile_home = runner._profile_scope_key_for_source(dest)
             user_config = await asyncio.to_thread(
