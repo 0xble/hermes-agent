@@ -17,8 +17,23 @@ _PREEMPTED = {'interrupted': True, 'interrupt_source': 'gateway_user_turn_preemp
               'final_response': 'Stopped before this turn started. Your message was not processed.'}
 
 
+def _live_preempted(*suffix):
+    """The live executor result, before ``compact_result``: a lease wait aborted by preemption
+    copies the prior transcript (agent/turn_facade_lease.py) and appends this turn's input
+    flagged as never admitted (``carry_unadmitted_user_message``)."""
+    from agent.session_persistence import _PERSIST_AFTER_ADMISSION_INTERRUPT
+    history = [{'role': 'user', 'content': 'earlier'}, {'role': 'assistant', 'content': 'done'}]
+    carried = {'role': 'user', 'content': 'Finished research', _PERSIST_AFTER_ADMISSION_INTERRUPT: True}
+    return {**_PREEMPTED, 'messages': [*history, carried, *suffix], 'history_offset': len(history)}
+
+
 @pytest.mark.parametrize('result, expected', [
     (_PREEMPTED, True),
+    (_live_preempted(), True),
+    ({**_live_preempted(), 'history_offset': 0}, False),
+    ({**_live_preempted(), 'history_offset': 99}, False),
+    (_live_preempted({'role': 'assistant', 'content': 'partial'}), False),
+    (_live_preempted({'role': 'user', 'content': 'nudge'}), False),
     ({'api_calls': 0, 'final_response': ''}, True),
     ({'api_calls': 0, 'final_response': '', 'tools': _CATALOG, 'messages': []}, True),
     ({**_PREEMPTED, 'messages': [{'role': 'assistant', 'content': 'partial'}]}, False),
@@ -46,11 +61,13 @@ async def test_preempted_delegation_replays_the_same_native_admission(tmp_path, 
             return
         # Producer metadata is not serialized on a Telegram/Discord admission.
         assert 'gateway_completion_ids' not in event.metadata
+        captured = execution_result.get()
+        assert captured is not None
         if clock.now == 1000.0:
-            execution_result.get()['result'] = dict(_PREEMPTED)
+            captured['result'] = _live_preempted()
             return
         seen.append(event.text)
-        execution_result.get()['result'] = {'api_calls': 1, 'final_response': 'NO_REPLY'}
+        captured['result'] = {'api_calls': 1, 'final_response': 'NO_REPLY'}
 
     monkeypatch.setattr(runner, '_handle_message', execute)
     try:

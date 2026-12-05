@@ -82,13 +82,30 @@ def unseen_completion(result: object) -> bool:
     A tool runs only after a model call, so ``api_calls == 0`` is the proof. The result's
     ``tools`` key is the agent's tool catalog, not the tools this turn ran: never read it here.
     """
-    if not isinstance(result, dict) or result.get('api_calls') != 0 or result.get('messages'):
+    if not isinstance(result, dict) or result.get('api_calls') != 0 or not _turn_unexecuted(result):
         return False
     if result.get('interrupted'):
         # User-turn preemption can produce a runtime placeholder, not a model answer.
         # An explicit Stop, reset, or other interrupt is not a replay signal.
         return result.get('interrupt_source') == 'gateway_user_turn_preemption'
     return not str(result.get('final_response') or '').strip()
+
+
+def _turn_unexecuted(result: dict) -> bool:
+    """This turn's own messages hold no model output.
+
+    A live result's ``messages`` start with the prior transcript (``history_offset`` rows). A
+    lease wait aborted by preemption then appends this turn's input, flagged as never admitted
+    (``carry_unadmitted_user_message``). Anything else in the suffix is execution evidence. A
+    stored receipt is already cut to the suffix, so an empty list also passes.
+    """
+    from agent.session_persistence import _PERSIST_AFTER_ADMISSION_INTERRUPT
+    messages = result.get('messages') or []
+    offset = result.get('history_offset') or 0
+    if not isinstance(messages, list) or type(offset) is not int or not 0 <= offset <= len(messages):
+        return False
+    return all(isinstance(m, dict) and m.get('role') == 'user' and m.get(_PERSIST_AFTER_ADMISSION_INTERRUPT)
+               for m in messages[offset:])
 
 
 async def _commit_refusal(authority, ref, row):
