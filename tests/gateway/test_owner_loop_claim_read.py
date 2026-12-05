@@ -2,18 +2,15 @@
 
 Every turn's drain reads the session's pending admissions before its claim (and re-reads the head
 after an awaited preclaim check). On slow storage that read used to stop the whole owner loop, every
-other session's turn, Stop and socket included. Real SessionAuthority + SessionDB; reads are slowed
-only for the session under test and only while the drain claims, and the stall is measured as
-loop-tick lag. The claim still takes the head the read validated.
+other session's turn, Stop and socket included. Real SessionAuthority + SessionDB; hold the
+preclaim read in flight until the owner loop acknowledges it. The claim still takes the head
+the read validated.
 """
 import asyncio
 import threading
-import time
 from types import SimpleNamespace
 
 import pytest
-
-SLOW_S = 2.0
 
 
 @pytest.mark.asyncio
@@ -31,31 +28,36 @@ async def test_claim_pending_read_keeps_the_owner_loop_ticking(tmp_path, monkeyp
     live = authority.sessions['s'] = LiveSession(SimpleNamespace(platform=None, user_id='u'), 'route')
     row = rt.admit_session_input(db, epoch=authority.epoch, principal_id='u', session_id='s',
                                  request_id='r1', payload={'text': 'x'})
-    real, slow = rt.list_session_admissions, threading.Event()
+    real = rt.list_session_admissions
+    loop = asyncio.get_running_loop()
+    owner = threading.get_ident()
+    entered = asyncio.Event()
+    release = threading.Event()
+    reading_head = True
 
     def slow_list(*args, **kwargs):
-        if slow.is_set():
-            time.sleep(SLOW_S)  # health: allow HX013 -- the slow storage read IS the stall under test
+        nonlocal reading_head
+        # Later reads publish a committed claim's snapshot. Only the preclaim
+        # read is under test, so don't inject delays into those callbacks.
+        if reading_head:
+            reading_head = False
+            assert threading.get_ident() != owner, 'preclaim read ran on the owner loop'
+            loop.call_soon_threadsafe(entered.set)
+            assert release.wait(10), 'owner loop did not run while the read was in flight'
         return real(*args, **kwargs)
     monkeypatch.setattr(session_authority, 'list_session_admissions', slow_list)
-    gaps = []
 
-    async def tick():
-        last = time.monotonic()
-        while True:
-            await asyncio.sleep(0.02)  # health: allow HX013 -- the ticker's period is the owner-loop stall measurement
-            now = time.monotonic()
-            gaps.append(now - last)
-            last = now
-    ticker = asyncio.create_task(tick())
-    await asyncio.sleep(0.05)  # health: allow HX013 -- the ticker runs before the claim starts
-    slow.set()
+    async def acknowledge():
+        await asyncio.wait_for(entered.wait(), 10)
+        release.set()
+
     try:
-        claimed, first = await asyncio.wait_for(authority._claim_next(SessionRef('p', 's'), live), 30)
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(acknowledge())
+            claim = tasks.create_task(asyncio.wait_for(authority._claim_next(SessionRef('p', 's'), live), 30))
+        claimed, first = claim.result()
     finally:
-        slow.clear()
-        ticker.cancel()
+        release.set()
         db.close()
     assert first['admission_id'] == row['admission_id']
     assert claimed and claimed['admission_id'] == row['admission_id'] and claimed['status'] == 'started'
-    assert max(gaps) < 0.2, f'owner loop stalled {max(gaps):.2f}s behind the claim read'
