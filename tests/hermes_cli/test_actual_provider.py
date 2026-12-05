@@ -704,3 +704,18 @@ def test_actual_chat_completions_wire_replays_reasoning_through_tool_turn(
     assert second.content == "ACTUAL_CHAT_OK"
     assert second.reasoning == "The tool result confirms the answer."
     assert second.reasoning_content == "The tool result confirms the answer."
+
+
+def test_retargeting_model_default_alias_drops_old_destination_credentials(monkeypatch):
+    cfg = {
+        "model": {"default": "remote", "provider": "custom:claude-proxy", "base_url": "https://old.example/v1",
+                  "key_env": "OLD_KEY", "api_key_env": "OLD_KEY", "transport": "anthropic",
+                  "api_mode": "anthropic_messages"},
+        "model_aliases": {"remote": {"model": "m-1", "provider": "custom:other", "base_url": "https://new.example/v1"}},
+    }
+    monkeypatch.setattr(rp, "load_config", lambda: cfg)
+    resolved = rp._get_model_config()
+    assert resolved["default"] == "m-1"
+    assert resolved["base_url"] == "https://new.example/v1"
+    for key in ("key_env", "api_key_env", "transport", "api_mode"):
+        assert key not in resolved

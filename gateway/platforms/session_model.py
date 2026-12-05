@@ -57,7 +57,8 @@ def _resolve_session_model_settings(runner, source, cfg):
     defaults = {
         "model": (route.model if route.name else "") or model_cfg.get("default") or model_cfg.get("model") or "",
         "provider": (route.provider if route.name else "") or model_cfg.get("provider") or "openrouter",
-        "base_url": (route.base_url if route.name else "") or model_cfg.get("base_url") or "",
+        # A named default alias owns its endpoint, even an empty one: the old URL must not follow a retarget.
+        "base_url": route.base_url if route.name else (model_cfg.get("base_url") or ""),
     }
     if channel is not None:
         defaults.update(

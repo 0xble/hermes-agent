@@ -115,7 +115,7 @@ def resolve_model_alias(value: Any, config: Mapping[str, Any] | None = None, *, 
                       api_key=resolved.api_key)
 
 
-_ROUTE_BINDING_KEYS = ("base_url", "api_key", "key_env", "api_key_env", "api_mode", "transport")
+ROUTE_BINDING_KEYS = ("base_url", "api_key", "key_env", "api_key_env", "api_mode", "transport")
 
 
 def alias_retargets(route: AliasRoute, provider: Any) -> bool:
@@ -155,7 +155,7 @@ def expand_alias_entry(entry: Mapping[str, Any], config: Mapping[str, Any] | Non
     # A key or transport for the old destination must never follow an alias retargeted to another
     # host or provider. A same-provider rename keeps the entry's endpoint, key and transport.
     if alias_retargets(resolved, item.get("provider")):
-        for key in _ROUTE_BINDING_KEYS:
+        for key in ROUTE_BINDING_KEYS:
             item.pop(key, None)
     if resolved.provider:
         item["provider"] = resolved.provider

@@ -139,3 +139,14 @@ def test_aux_reads_default_alias_as_one_route(monkeypatch):
     assert aux._read_main_model() == "claude-opus-5-5"
     assert aux._read_main_provider() == "custom"
     assert aux._read_main_base_url() == "https://relay.example/v1"
+
+
+def test_session_model_settings_do_not_attach_old_url_to_retargeted_default_alias():
+    from types import SimpleNamespace
+    from gateway.platforms.session_model import _resolve_session_model_settings
+    cfg = _config()
+    cfg["model"].update(default="grok", base_url="https://old.example/v1")
+    runner = SimpleNamespace(_session_key_for_source=lambda s: "k", _session_model_override=lambda k: None,
+                             session_store=None, _channel_override_for=lambda s: None)
+    settings = _resolve_session_model_settings(runner, object(), cfg)
+    assert (settings["provider"], settings["model"], settings["base_url"]) == ("xai-oauth", "grok-4.7", "")
