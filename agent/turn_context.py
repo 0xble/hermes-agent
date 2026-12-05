@@ -706,7 +706,7 @@ _PER_TURN_RESET_STATE: tuple[tuple[str, Any], ...] = (
     ("_harness_metrics_turn", None),
     ("_iteration_budget_warning_injected", False),
     ("_run_budget_wrapup_injected", False), ("_verification_stop_nudges", 0),
-    ("_pre_verify_nudges", 0), ("_lsp_turn_end_notes", 0),
+    ("_pre_verify_nudges", 0), ("_lsp_turn_end_notes", 0), ("_promise_stop_nudges", 0),
 )
 
 
@@ -1270,6 +1270,11 @@ def build_turn_context(
         if isinstance(persist_user_display_metadata, dict)
         else None
     )
+    # Slack's native stream is append-only: a stop gate cannot unsend a promise.
+    # Hold answer text on guarded turns; the normal delivery path publishes the accepted final.
+    from agent.promise_stop import promise_guard_applies
+    if promise_guard_applies(agent):
+        agent._hold_stream = True
 
     # Recover a rotated session before binding log/turn ids or copying client history so
     # everything in this turn belongs to the canonical child.
