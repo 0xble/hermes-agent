@@ -7,12 +7,14 @@ from types import SimpleNamespace
 from agent.compact_context import (
     clear_pending_compaction,
     commit_compaction,
+    context_usage,
     release_pending_compaction,
     reset_compaction_request_turn,
     take_pending_compaction,
 )
 from agent.inline_tool_executors import INLINE_TOOL_EXECUTORS, InlineToolContext
 from agent.turn_preflight import compress_after_tool_results
+from agent.usage_anchor import capture_usage_anchor
 
 
 def _agent(*, current=500, threshold=1000, enabled=True, api_mode=""):
@@ -37,6 +39,19 @@ def _call(agent, **args):
         agent, args, InlineToolContext(effective_task_id="task", tool_call_id="call")
     )
     return json.loads(raw)
+
+
+def test_context_usage_accounts_for_tool_results_after_last_provider_sample():
+    priced = [{"role": "user", "content": "x"}]
+    messages = priced + [{"role": "tool", "content": "y" * 4000}]
+    agent = _agent(current=100, threshold=1000)
+    agent._session_messages = messages
+    agent._usage_anchor = capture_usage_anchor(100, 0, priced)
+
+    current, threshold = context_usage(agent, messages)
+
+    assert threshold == 1000
+    assert current > 100
 
 
 def test_result_always_reports_current_tokens_and_threshold_for_accept_and_refusal():
