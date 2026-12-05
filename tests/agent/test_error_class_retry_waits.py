@@ -1,8 +1,9 @@
 """Main-turn retry waits follow the error class, for every provider (Kanban t_36cbab1e).
 
 On 2026-12-04 turns slept a 243-541 s ``Retry-After`` on overloaded OpenAI and Claude proxy routes
-because no fallback was eligible. A transient class now ignores a ``Retry-After`` over 60 s and
-retries shared capacity after a jittered 10-30 s; only a quota wall waits out its reset.
+because no fallback was eligible. A transient class now ignores a ``Retry-After`` over 60 s: shared
+capacity retries after a jittered 10-30 s, a 429 rate limit after 2-10 s, and only a quota wall
+waits out its reset.
 """
 from types import SimpleNamespace
 
@@ -10,7 +11,8 @@ import pytest
 
 from agent.error_classifier import FailoverReason, classify_api_error
 from agent.retry_utils import (
-    CAPACITY_RETRY_MAX_S, CAPACITY_RETRY_MIN_S, LIVE_RETRY_WAIT_CAP_S, RETRY_AFTER_CAP_S, class_retry_wait,
+    CAPACITY_RETRY_MAX_S, CAPACITY_RETRY_MIN_S, LIVE_RETRY_WAIT_CAP_S, RATE_LIMIT_RETRY_MAX_S,
+    RATE_LIMIT_RETRY_MIN_S, RETRY_AFTER_CAP_S, class_retry_wait,
 )
 from agent.turn_recovery import compute_error_backoff
 
@@ -81,13 +83,27 @@ _CLASSES = {
 }
 
 
+_CAPACITY = (CAPACITY_RETRY_MIN_S, CAPACITY_RETRY_MAX_S)
+_RATE_LIMIT = (RATE_LIMIT_RETRY_MIN_S, RATE_LIMIT_RETRY_MAX_S)
+# Shared capacity (503/529, overloaded) waits 10-30 s; a per-route 429 rate limit waits 2-10 s.
+_WINDOWS = {
+    "openai_server_is_overloaded_503": _CAPACITY,
+    "claude_auth_unavailable_503": _CAPACITY,
+    "proxy_model_cooldown_429": _CAPACITY,
+    "anthropic_overloaded_529": _CAPACITY,
+    "account_rate_limit_429": _RATE_LIMIT,
+    "xai_rate_limit_429": _RATE_LIMIT,
+}
+
+
 @pytest.mark.parametrize("name", sorted(_CLASSES))
-def test_long_retry_after_on_a_transient_class_retries_within_30_seconds(name):
+def test_long_retry_after_on_a_transient_class_retries_in_its_class_window(name):
     provider, error = _CLASSES[name]
     wait, agent, classified = _wait(error, provider)
     assert classified.reason is not FailoverReason.billing
-    assert CAPACITY_RETRY_MIN_S <= wait <= CAPACITY_RETRY_MAX_S, (name, classified.reason, wait)
-    # A 10-30 s wait stays on the live status line and is not announced as a long pause.
+    low, high = _WINDOWS[name]
+    assert low <= wait <= high, (name, classified.reason, wait)
+    # A bounded class wait stays on the live status line and is not announced as a long pause.
     assert agent.announced == [] and agent.waits
 
 
