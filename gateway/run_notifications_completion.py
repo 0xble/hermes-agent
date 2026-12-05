@@ -525,6 +525,8 @@ class GatewayNotificationsMixin:
                 from gateway.session_identity import replace_source
                 source = replace_source(source, message_id=None)
             metadata = {"notification_origin": "process_registry_synthetic"}
+            if blocker := self._completion_blocker_metadata(evt, source):
+                metadata.update(blocker, notification_category="result")
             session_key = str(evt.get("session_key") or "").strip()
             if session_key.startswith("agent:"):
                 metadata["gateway_session_key"] = session_key

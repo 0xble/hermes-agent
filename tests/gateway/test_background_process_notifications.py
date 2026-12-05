@@ -366,6 +366,34 @@ async def test_consumed_completion_skips_raw_notification_without_agent_notify(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("exit_code", [0, 1])
+async def test_slack_background_completion_failure_replaces_no_reply(monkeypatch, tmp_path, exit_code):
+    from gateway.response_filters import persisted_user_metadata_for_event, replace_completion_silence
+
+    runner = _build_runner(monkeypatch, tmp_path, "concise")
+    adapter = runner.adapters[Platform.TELEGRAM]
+    runner.adapters[Platform.SLACK] = adapter
+    evt = {
+        "type": "completion", "session_id": "proc_test", "platform": "slack",
+        "chat_type": "group", "chat_id": "C123", "thread_id": "1733000000.000001", "exit_code": exit_code,
+    }
+    handler = adapter.handle_message
+    assert isinstance(handler, AdmittingHandler)
+    assert await runner._inject_watch_notification("Background process completed.", evt)
+    assert handler.await_args is not None
+    event = handler.await_args.args[0]
+    assert event.source.platform == Platform.SLACK
+    assert event.source.thread_id == evt["thread_id"]
+    metadata = persisted_user_metadata_for_event(event)
+    result = replace_completion_silence({"final_response": "NO_REPLY"}, metadata)
+    expected = ("I couldn't finish the follow-up because the background process exited with code 1."
+                if exit_code else "NO_REPLY")
+    assert result["final_response"] == expected
+    real_reply = {"final_response": "The script exited early, but I verified the result manually."}
+    assert replace_completion_silence(real_reply, metadata) == real_reply
+
+
+@pytest.mark.asyncio
 async def test_inject_watch_notification_routes_from_session_store_origin(monkeypatch, tmp_path):
     from gateway.session import SessionSource
 

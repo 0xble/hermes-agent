@@ -1861,6 +1861,8 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
         from hermes_cli.goal_turn_outcome import model_final_response
         # Judge goals on the model's own text, before stream finish may add a recovery marker.
         model_response = model_final_response(result)
+        from gateway.response_filters import replace_completion_silence
+        result = replace_completion_silence(result, ctx.persist_user_display_metadata)
         # The hook returns the (possibly marked) result; hooks that only mutate in place return None.
         result = self._finish_stream_consumer(result, agent_history, stream_consumer) or result
         if _finite_viewer_turn() and getattr(agent, "_codex_session", None) is not None:
