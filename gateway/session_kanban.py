@@ -537,8 +537,11 @@ def _run_task_turns(agent, frame, history, context):
     # attempt whose profile cannot resolve it still runs, degraded, instead of dying before its first
     # turn — a managed worker that produces no result settles the attempt ``unknown``, which the
     # submitter must read as final, and repeat spawns only spend the card's failure budget.
+    # A partial miss among the card's own skills proceeds, as on the CLI; only a card whose every
+    # listed skill is missing refuses. The lane default never counts toward that: a reviewer that
+    # loaded only ``sdlc-review`` still lacks everything the card asked for.
     optional = set(context.get('optional_skills') or ())
-    if [name for name in missing if name not in optional] and not loaded:
+    if [name for name in missing if name not in optional] and not [name for name in loaded if name not in optional]:
         # Name the skill in the failure. A bare 'kanban_skills_unavailable' is a
         # condition, and every seat that read it read it as a statement about the
         # bot it was dispatched to: five consecutive spawns of one card failed in

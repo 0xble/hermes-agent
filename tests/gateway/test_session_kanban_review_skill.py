@@ -135,3 +135,14 @@ def test_review_skill_the_card_asked_for_is_still_required(tmp_path, monkeypatch
     assert context['skills'] == ['sdlc-review']
     with pytest.raises(ValueError, match='kanban_skills_unavailable'):
         _run_task_turns(RecordingAgent(), {'text': 'work kanban task t_owned'}, [], context)
+
+
+def test_card_skill_missing_on_the_review_lane_aborts_even_when_the_lane_default_loads(tmp_path, monkeypatch):
+    """The restored lane default must not stand in for the card's own skills: a reviewer that could
+    load only ``sdlc-review`` still lacks everything the card asked for."""
+    from gateway.session_kanban import _run_task_turns
+    context = _claimed_context(tmp_path, monkeypatch, skills=['owned-missing-skill'], review=True)
+    assert 'owned-missing-skill' in context['skills'] and 'sdlc-review' in context['skills'], context['skills']
+    with pytest.raises(ValueError, match='kanban_skills_unavailable'):
+        _run_task_turns(RecordingAgent(), {'text': 'work kanban task t_owned'}, [], context)
+    assert (tmp_path / 'skills' / 'devops' / 'sdlc-review' / 'SKILL.md').is_file()

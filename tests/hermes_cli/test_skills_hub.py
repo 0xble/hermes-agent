@@ -780,6 +780,56 @@ def test_built_in_restore_survives_leftovers_and_records_every_outcome_as_bundle
     assert rows == [("bundled", "success"), ("bundled", "failed")]
 
 
+def test_concurrent_built_in_restores_all_succeed_and_keep_every_manifest_entry():
+    """Kanban workers restore lane skills concurrently: every caller gets a usable skill and no
+    caller's manifest write drops another's entry."""
+    import threading
+    from tools import skills_sync
+    from tools.skills_sync_bundled_ops import ensure_bundled_skill
+
+    names = ["arxiv", "obsidian"]
+    results: list[dict] = []
+    start = threading.Barrier(8)
+
+    def restore(name: str) -> None:
+        start.wait()
+        results.append(ensure_bundled_skill(name))
+
+    threads = [threading.Thread(target=restore, args=(names[i % 2],)) for i in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert sorted(r["action"] for r in results).count("restored") == 2, results
+    assert all(r["ok"] and r["action"] in {"restored", "present"} for r in results), results
+    assert set(names) <= set(skills_sync._read_manifest())
+
+
+def test_built_in_restore_that_dies_partway_leaves_no_loadable_skill_and_retries_cleanly(monkeypatch):
+    """SKILL.md is published last: a copy that fails partway leaves a dir the loader ignores, and the
+    next restore completes it."""
+    import shutil
+    from tools import skill_usage, skills_sync
+    from tools.skills_sync_bundled_ops import ensure_bundled_skill
+
+    src = dict(skills_sync._discover_bundled_skills(skills_sync._get_bundled_dir()))["arxiv"]
+    dest = skill_usage._skills_dir() / src.parent.name / "arxiv"
+    real_copy2 = shutil.copy2
+
+    def failing_copy2(s, d, *args, **kwargs):
+        if "scripts" in str(d):
+            raise OSError("disk full")
+        return real_copy2(s, d, *args, **kwargs)
+
+    monkeypatch.setattr(shutil, "copy2", failing_copy2)
+    assert ensure_bundled_skill("arxiv")["action"] == "not_restored"
+    assert dest.is_dir() and not (dest / "SKILL.md").exists()
+    monkeypatch.setattr(shutil, "copy2", real_copy2)
+    assert ensure_bundled_skill("arxiv")["action"] == "restored"
+    assert (dest / "SKILL.md").read_bytes() == (src / "SKILL.md").read_bytes()
+    assert (dest / "scripts" / "search_arxiv.py").read_bytes() == (src / "scripts" / "search_arxiv.py").read_bytes()
+
+
 def test_built_in_restore_into_a_leftover_dir_never_writes_through_links_or_over_user_files(tmp_path):
     """The leftover-tolerant restore copied with dirs_exist_ok: it followed a symlinked file out of
     skills/ (clobbering the target), overwrote a user-edited file, and called a dir holding another

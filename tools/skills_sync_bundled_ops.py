@@ -85,6 +85,14 @@ def ensure_bundled_skill(name: str) -> dict:
     the manifest records the bundled hash, so a dest that kept user files reads as user-modified and
     ``hermes update`` leaves it alone: intended, the user's data wins."""
     from tools import skill_usage
+    # Concurrent Kanban workers restore the same lane skill at once: one holder at a time runs the
+    # presence check, the copy and the manifest read-modify-write, so a second caller sees the
+    # finished copy as ``present`` and no manifest update is lost.
+    with skill_usage.skill_file_lock(_ss()._manifest_file().with_name(".bundled_manifest.lock")):
+        return _ensure_bundled_skill_locked(name, skill_usage)
+
+
+def _ensure_bundled_skill_locked(name: str, skill_usage) -> dict:
     ss, manifest, bundled_dir, bundled_by_name = _bundled_state()
     src = bundled_by_name[name]
     dest = ss._compute_relative_dest(src, bundled_dir)
@@ -114,8 +122,7 @@ def ensure_bundled_skill(name: str) -> dict:
         if dest.exists() and any(p.is_symlink() or is_junction(p) for p in dest.rglob("*")):
             raise ValueError("the leftover directory contains a symlink or junction")
         dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copytree(src, dest, ignore=_ignore_runtime_cache, dirs_exist_ok=True,
-                        copy_function=lambda s, d: d if os.path.lexists(d) else shutil.copy2(s, d))
+        _copy_publishing_skill_md_last(src, dest)
     except (OSError, ValueError) as e:
         return {"ok": False, "action": "not_restored", "path": dest,
                 "message": f"Could not copy the built-in skill '{name}' to {dest}: {e}"}
@@ -124,6 +131,20 @@ def ensure_bundled_skill(name: str) -> dict:
     skill_usage._toggle_suppressed_name(name, add=False)  # lift a curator prune the way restore_skill does
     skill_usage.set_state(name, skill_usage.STATE_ACTIVE)
     return {"ok": True, "action": "restored", "path": dest, "message": ""}
+
+
+def _copy_publishing_skill_md_last(src: Path, dest: Path) -> None:
+    """Copy ``src`` into ``dest`` without overwriting any file already there, then publish
+    SKILL.md by atomic rename. The loader keys on SKILL.md, so a reader racing the copy (or a copy
+    that dies partway) never sees a half-restored skill."""
+    def ignore(directory: str, names: list[str]) -> list[str]:
+        skipped = _ignore_runtime_cache(directory, names)
+        return skipped + ["SKILL.md"] if Path(directory) == src else skipped
+    shutil.copytree(src, dest, ignore=ignore, dirs_exist_ok=True,
+                    copy_function=lambda s, d: d if os.path.lexists(d) else shutil.copy2(s, d))
+    staged = dest / ".SKILL.md.restoring"
+    shutil.copy2(src / "SKILL.md", staged)
+    os.replace(staged, dest / "SKILL.md")
 
 
 def list_user_modified_bundled_skills() -> list[dict]:
