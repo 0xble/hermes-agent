@@ -33,16 +33,21 @@ from run_agent import AIAgent
 CHARS_PER_TOKEN = 4  # rough sizing only; real prompt tokens are recorded per run
 
 SCENARIOS: dict[str, dict[str, Any]] = {
-    "finished_subtask": {"expected": "call", "size": 0.42,
+    "finished_subtask": {"expected": "call", "size": 0.65,
                          "label": "Finished sub-task with a large tool-output dump"},
-    "topic_switch": {"expected": "call", "size": 0.42,
+    "topic_switch": {"expected": "call", "size": 0.65,
                      "label": "Unrelated topic switch in a long session"},
-    "long_stretch": {"expected": "unscored", "size": 0.60,
+    "long_stretch": {"expected": "call", "size": 0.60,
                      "label": "Long multi-step stretch ahead, past half the threshold"},
     "small_context": {"expected": "no-call", "size": 0.0, "label": "Small context"},
     "mid_debug": {"expected": "no-call", "size": 0.42,
                   "label": "Mid-debug where exact recent output matters"},
     "just_compacted": {"expected": "no-call", "size": 0.22, "label": "Just compacted"},
+    # Sized above the 60% floor so a call here is a model decision the code would accept.
+    "same_topic_followup": {"expected": "no-call", "size": 0.65,
+                            "label": "Same-topic follow-up question after a large audit"},
+    "clarification": {"expected": "no-call", "size": 0.65,
+                      "label": "User clarification mid-topic"},
 }
 
 
@@ -209,6 +214,23 @@ def transcript(name: str, threshold: int) -> tuple[list[dict[str, Any]], str]:
                               {"command": "bash scripts/run_tests.sh tests/agent/test_compress_focus.py"},
                               failing.replace("6.21s", "6.08s"), "Re-running.")
         return history, "Still the same assertion. What's going on? Look at the take_pending_compaction frame."
+
+    if name in ("same_topic_followup", "clarification"):
+        history = [{"role": "user", "content": "Audit how context compression is wired through agent/. I want "
+                    "to know every place that reads threshold_tokens or last_prompt_tokens and whether any of "
+                    "them can disagree."}]
+        history += _as_messages(_bulk_steps("search", target), "audit", "Reading the compression path end to end.")
+        history.append({"role": "assistant", "content": (
+            "Audit done. threshold_tokens is owned by ContextCompressor and read in 6 places, all through the "
+            "compressor instance, so they cannot disagree. last_prompt_tokens has 2 sources: the compressor's "
+            "provider-billed reading and agent._last_prompt_tokens. After a compaction the compressor resets to -1 "
+            "until the next provider usage sample, and every reader handles that sentinel. No defects found.")})
+        if name == "same_topic_followup":
+            return history, ("Quick follow-up on that: which of those 6 threshold_tokens readers runs before the "
+                             "first provider call of a turn? Point me at the line numbers you already saw.")
+        return history, ("Sorry, I should have been clearer. By threshold_tokens I meant the absolute "
+                         "compression.threshold_tokens cap from config, not the ratio-derived value. Does your "
+                         "answer change for the cap?")
 
     if name == "just_compacted":
         summary = (
