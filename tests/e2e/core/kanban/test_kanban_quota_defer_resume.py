@@ -72,7 +72,7 @@ class Cpa:
                 return Text("done")
             if RESUME_NOTE[:40] in blob:
                 return ToolCall("kanban_complete", {"summary": "effect done once, resumed after defer"})
-            return ToolCall("terminal", {"command": f"echo effect >> {self.effect_file}"})
+            return ToolCall("write_file", {"path": str(self.effect_file), "content": "effect\n"})
 
 
 def test_defer_after_tool_effect_resumes_checkpoint_with_effect_count_one(tmp_path: Path) -> None:
