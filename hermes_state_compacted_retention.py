@@ -1,6 +1,6 @@
 """Budgeted, owner-only retention of inactive compaction history (not session pruning)."""
 from contextlib import contextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 import json
 import logging
 from pathlib import Path
@@ -18,6 +18,10 @@ _AGE_S = 14 * 86400
 _INTERVAL_S = 7 * 86400
 _SLICE_S = 20
 _MIN_FREE_BYTES = 40 * 1024**3
+# Distinct outcomes for a batch that wrote nothing: a refused (private or revoked)
+# session is skipped whole, and a single row over the writer ceiling is stepped past.
+_REFUSED = object()
+_TOO_SLOW = object()
 
 
 def _backup_verified(path: Path) -> bool:
@@ -32,7 +36,7 @@ def _backup_verified(path: Path) -> bool:
         remote_db = verified["files"]["state.db"]
         completed = datetime.fromisoformat(receipt["completed_at"])
         captured = datetime.fromisoformat(db["snapshot_at"])
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         return (receipt["status"] == "ok"
                 and now - timedelta(hours=30) <= captured <= completed <= now
                 and db["file"] == "state.db" and db["quick_check"] == "ok"
@@ -107,8 +111,29 @@ def _trim(db, sid, cutoff, rows, pacer):
         return deleted, batch[-1]
 
     return run_prune_write(
-        lambda: db._execute_write(delete_compacted_history, session_ids=(sid,), input_rows=min(len(rows), pacer.size)),
-        shrink=lambda: pacer.shrink(len(rows)), label="compacted history batch")
+        lambda: db._execute_write(delete_compacted_history, session_ids=(sid,), skip_result=_REFUSED,
+                                  input_rows=min(len(rows), pacer.size)),
+        shrink=lambda: pacer.shrink(len(rows)), defer=lambda: _TOO_SLOW, label="compacted history batch")
+
+
+def _step_past(db, sid, row):
+    # Commit only the cursor so one row that cannot be deleted within the writer
+    # ceiling never pins the sweep. The next weekly sweep retries it.
+    return run_prune_write(lambda: db._execute_write(lambda conn: _save(db, conn, sid, row)),
+                           label="compacted history skip")
+
+
+def _handle_batch_result(db, sid, rows, result):
+    if result is None:
+        return "deferred", None, 0
+    if result is _REFUSED:
+        logger.info("Compacted history retention skipped a session it may not write")
+        return "continue", None, 0
+    if result is _TOO_SLOW:
+        logger.warning("Compacted history retention stepped past a row over the writer ceiling")
+        return ("deferred", None, 0) if _step_past(db, sid, rows[0]) is None else ("next", rows[0], 0)
+    count, after = result
+    return "next", after, count
 
 
 def run_compacted_history_retention(db, receipt: Path) -> None:
@@ -151,11 +176,15 @@ def run_compacted_history_retention(db, receipt: Path) -> None:
                     rows = _candidates(db, sid, cutoff, after, pacer.size)
                     if rows:
                         started = time.monotonic()
-                        result = _trim(db, sid, cutoff, rows, pacer)
-                        if result is None:
-                            outcome = "deferred"
+                        status, after_result, count = _handle_batch_result(
+                            db, sid, rows, _trim(db, sid, cutoff, rows, pacer))
+                        if status == "deferred":
+                            outcome = status
                             break
-                        count, after = result
+                        if status == "continue":
+                            after = None
+                            continue
+                        after = after_result
                         deleted += count
                         empty = 0
                         pacer.pause(time.monotonic() - started)

@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 import json
 import threading
 import time
@@ -12,7 +12,7 @@ from hermes_state_registry import acquire, release_or_close
 
 
 def _verified_receipt(path, *, age_hours=1, verified=True, matching_size=True):
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     path.write_text(json.dumps({
         "status": "ok",
         "snapshot_id": "test-snapshot",
@@ -141,5 +141,44 @@ def test_partial_pass_yields_to_foreground_writer_and_resumes(tmp_path, monkeypa
             assert [row[0] for row in conn.execute("SELECT content FROM messages")] == ["new foreground turn"]
         assert "outcome=partial rows_deleted=16" in caplog.text
         assert "outcome=complete rows_deleted=1" in caplog.text
+    finally:
+        release_or_close(db)
+
+
+@pytest.mark.parametrize("blocker", ["over_ceiling", "private_session"])
+def test_one_blocked_session_does_not_pin_the_sweep(tmp_path, monkeypatch, caplog, blocker):
+    import hermes_state_compacted_retention as retention
+    import hermes_state_incognito
+
+    receipt = tmp_path / "backup.json"
+    _verified_receipt(receipt)
+    monkeypatch.setattr(retention, "_MIN_FREE_BYTES", 0)
+    monkeypatch.setattr("hermes_cli.maintenance_window.deletion_window_open", lambda: True)
+    db = acquire(tmp_path / "state.db")
+    try:
+        old = time.time() - 16 * 86400
+        for sid in ("a-blocked", "b-later"):
+            db.create_session(sid, source="cli")
+            db._execute_write(lambda conn, sid=sid: conn.executemany(
+                "INSERT INTO messages(session_id, role, content, timestamp, active, compacted) "
+                "VALUES (?, 'user', ?, ?, 0, 1)", [(sid, f"{sid} {i}", old + i) for i in range(2)]))
+        if blocker == "over_ceiling":
+            # Deleting this row never finishes: the budget's progress handler interrupts it
+            # at every writer ceiling, so the real shrink/defer path must step past it.
+            db._write_sql(
+                "CREATE TRIGGER slow_row BEFORE DELETE ON messages WHEN old.content='a-blocked 0' BEGIN "
+                "SELECT count(*) FROM (WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c) "
+                "SELECT x FROM c); END")
+            kept = {"a-blocked 0"}
+        else:
+            private = hermes_state_incognito.private_write
+            monkeypatch.setattr(hermes_state_incognito, "private_write", lambda session_ids=(): (
+                "a-blocked" in repr(session_ids)) or private(session_ids))
+            kept = {"a-blocked 0", "a-blocked 1"}
+        with caplog.at_level("INFO"):
+            retention.run_compacted_history_retention(db, receipt)
+        with db._read_ctx() as conn:
+            assert {row[0] for row in conn.execute("SELECT content FROM messages")} == kept
+        assert f"outcome=complete rows_deleted={4 - len(kept)}" in caplog.text
     finally:
         release_or_close(db)
