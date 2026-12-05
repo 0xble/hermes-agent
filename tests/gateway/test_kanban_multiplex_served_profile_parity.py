@@ -21,6 +21,9 @@ from hermes_cli import kanban_db_notify as kbn
 from hermes_constants import get_hermes_home
 
 
+pytestmark = pytest.mark.usefixtures("settled_kanban_wakes")
+
+
 @pytest.fixture
 def served(tmp_path, monkeypatch):
     root = tmp_path / ".hermes"

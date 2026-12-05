@@ -11,11 +11,16 @@ the thread's own id (Discord) still cannot reach a channel-level route.
 import asyncio
 from pathlib import Path
 
+import pytest
+
 from gateway.config import GatewayConfig, Platform
 from gateway.kanban_watchers_notifier import _KanbanNotification, _notifier_collect
 from gateway.profile_routing import parse_profile_routes
 from gateway.run import GatewayRunner
 from hermes_cli import kanban_db as kb, kanban_db_connect as kbc, kanban_db_notify as kbn
+
+pytestmark = pytest.mark.usefixtures("settled_kanban_wakes")
+
 
 DM = "D_TEST"
 THREAD_TS = "1234567890.123456"

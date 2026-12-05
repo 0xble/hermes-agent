@@ -268,6 +268,7 @@ gateway:
       block_loop_detected: "ismételt blokkolások után triázsra irányítva; orkesztrációs figyelmet igényel"
       status_default: "állapota megváltozott"
       status_joiner: ", "
+      batch_header: "[kanban] {count} cards reported to this topic together: {task_ids}. Handle them in this one turn."
       message: "[kanban] A(z) {task_id} feladat {status}.\nCím: {title}\nFelelős: @{assignee}\nTábla: {board}\n\nNézd meg az eredményt, vagy dönts a következő lépésről."
       handoff: "Eredmény: {summary}"
       handoff_truncated: "(Result cut at {limit} characters. Read the rest with `hermes kanban show {task_id}`.)"
