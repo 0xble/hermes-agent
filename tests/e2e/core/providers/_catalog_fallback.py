@@ -16,8 +16,8 @@ from pathlib import Path
 import pytest
 
 from tests.e2e.core.providers._catalog_helpers import (
-    AUTH_HEADER_OF_DIALECT, CATALOG_TURN_WORKERS, FINAL, Known, Row, decoy_keys, discover_catalog, gate,
-    known_gate, run_hermes, shard_of, write_home,
+    AUTH_HEADER_OF_DIALECT, CATALOG_TURN_WORKERS, FINAL, Row, decoy_keys, discover_catalog, run_hermes,
+    shard_of, write_home,
 )
 from tests.fakes.providers.catalog_fake import CatalogFake
 
@@ -25,18 +25,6 @@ CATALOG = discover_catalog()
 # Rows whose primary can be redirected; xai cannot (#121347), so it is never a primary/fallback
 # here. Rows with no loopback dialect FAIL in the matrix shards.
 ROWS = [r for r in CATALOG if r.skip_reason() is None and r.dialect and r.name != "xai"]
-# Keyed on the FALLBACK provider (pairs follow catalog order, so primaries shift as plugins are
-# added). Signature: the fallback's own fake got nothing while its vendor host was CONNECTed.
-_FB_CELLS = frozenset({"fallback_answered", "fallback_tool_round_trip", "fallback_used_own_key"})
-
-
-def _fb_known(name: str) -> Known:
-    host = next(r.vendor_host() for r in CATALOG if r.name == name)
-    return Known(rf"^alive_inference=0 egress=\[[^\]]*'{host.replace('.', r'[.]')}'",
-                 "#121359 fallback entry ignores its base_url; goes to the vendor host", _FB_CELLS)
-
-
-KNOWN: dict[str, Known] = {n: _fb_known(n) for n in ("anthropic", "openrouter")}
 
 
 def _drive(primary: Row, fallback: Row, root: Path) -> dict:
@@ -93,10 +81,6 @@ def check_fallback(row: Row, results: dict[str, dict]) -> None:
     res = results[row.name]
     cells = res["cells"]
     failed = sorted(c for c, ok in cells.items() if not ok)
-    known = KNOWN.get(res["fallback"])
-    unlisted = [c for c in failed if not known or c not in known.cells]
     facts = json.dumps({k: v for k, v in res.items() if k != "cells"})[:2500]
-    assert not unlisted, f"{row.name} -> {res['fallback']}: cells red: {unlisted}\n{facts}"
-    with known_gate(known):
-        gate(not failed, f"alive_inference={res['alive_inference']} egress={res['egress']}\n"
-                         f"{row.name} -> {res['fallback']}: cells red: {failed}\n{facts}")
+    assert not failed, (f"alive_inference={res['alive_inference']} egress={res['egress']}\n"
+                        f"{row.name} -> {res['fallback']}: cells red: {failed}\n{facts}")
