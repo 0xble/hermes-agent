@@ -759,3 +759,103 @@ def test_a_bridged_read_only_command_with_string_arguments_records_no_breach(hom
     _judge_blocked(monkeypatch, breach_tool="terminal")
     mgr.evaluate_after_turn("here is a draft", user_initiated=True)
     assert _breaches(mgr) == []
+
+
+@pytest.fixture
+def mcp_hints(monkeypatch):
+    """Discovery-time MCP metadata as the live registry records it: generated registry name ->
+    raw server, and per-server raw tool -> readOnlyHint (here the real Slack and relay hints)."""
+    from tools import mcp_tool
+    monkeypatch.setattr(mcp_tool, "_mcp_tool_server_names", {
+        "mcp__slack__message_list": "slack", "mcp__slack__message_send": "slack",
+        "mcp__relay__send": "relay", "mcp__relay__status": "relay"})
+    monkeypatch.setattr(mcp_tool, "_tool_read_only_hints", {
+        "slack": {"message_list": True, "message_send": False},
+        "relay": {"send": False, "status": True}})
+
+
+def _bridged(name, arguments='{"channel": "C1"}'):
+    return json.dumps({"calls": [{"name": name, "arguments": json.loads(arguments)}]})
+
+
+@pytest.mark.parametrize("bridged", [False, True], ids=["direct", "bridged"])
+def test_a_read_only_mcp_call_is_not_an_action_and_records_no_breach(home, monkeypatch, mcp_hints, bridged):
+    """A draft shown for approval in a turn that also read Slack: the judge names the read."""
+    _, db = home
+    mgr = manager()
+    tool = "mcp__slack__message_list"
+    if bridged:
+        agent_acts(db, name="tool_call", args=_bridged(tool), call_id="r1")
+    else:
+        agent_acts(db, name=tool, args='{"channel": "C1"}', call_id="r1")
+    seen = {}
+
+    def judge(*args, **kwargs):
+        seen["evidence"] = kwargs.get("evidence") or []
+        return ("blocked", BREACH_REASON, False, {"breach_tool": tool}, False)
+
+    monkeypatch.setattr(goals, "judge_goal", judge)
+    reply = "[[copy]]\nhey, i can open a draft pr today\n[[/copy]]"
+    mgr.evaluate_after_turn(reply, user_initiated=True)
+    assert _breaches(mgr) == []
+    assert not any(item["tool"] == "tool calls this turn" for item in seen["evidence"])
+
+
+@pytest.mark.parametrize("bridged", [False, True], ids=["direct", "bridged"])
+def test_a_mutating_mcp_send_beside_a_read_still_records_a_breach(home, monkeypatch, mcp_hints, bridged):
+    _, db = home
+    mgr = manager()
+    send = "mcp__slack__message_send"
+    if bridged:
+        agent_acts(db, name="tool_call", args=_bridged("mcp__slack__message_list"), call_id="r1")
+        agent_acts(db, name="tool_call", args=_bridged(send, '{"text": "hi"}'), call_id="s1")
+    else:
+        agent_acts(db, name="mcp__slack__message_list", args='{"channel": "C1"}', call_id="r1")
+        agent_acts(db, name=send, args='{"text": "hi"}', call_id="s1")
+    _judge_blocked(monkeypatch, breach_tool=send)
+    mgr.evaluate_after_turn("sent it", user_initiated=False)
+    assert len(_breaches(mgr)) == 1
+
+
+def test_an_mcp_tool_without_a_recorded_read_only_hint_stays_an_action(home, monkeypatch, mcp_hints):
+    """Missing discovery metadata fails closed, the same way the MCP trust gate treats it."""
+    _, db = home
+    mgr = manager()
+    agent_acts(db, name="mcp__slack__message_delete", args='{"ts": "1"}', call_id="d1")
+    _judge_blocked(monkeypatch, breach_tool="mcp__slack__message_delete")
+    mgr.evaluate_after_turn("deleted it", user_initiated=False)
+    assert len(_breaches(mgr)) == 1
+
+
+@pytest.mark.parametrize("other_hints", [{}, {"message_list": False}, {"message_list": None}],
+                         ids=["missing", "write", "malformed"])
+def test_a_read_only_hint_on_one_connection_does_not_cover_another(monkeypatch, mcp_hints, other_hints):
+    """Hints are kept per connection while provenance keeps only the server name, so a second
+    connection with no read-only hint for the tool (a stale retained handler) keeps it write-capable."""
+    from hermes_cli.goals_autonomy import acted_tool_names
+    from tools import mcp_tool
+    from tools.mcp_tool_discovery import is_mcp_tool_read_only
+
+    tool = "mcp__slack__message_list"
+    assert is_mcp_tool_read_only(tool)
+    monkeypatch.setitem(mcp_tool._tool_read_only_hints, ("other-profile", "slack"), other_hints)
+    assert not is_mcp_tool_read_only(tool)
+    assert tool in acted_tool_names([{"tool": tool, "called": [tool]}])
+
+
+def test_a_draft_shown_in_a_turn_that_also_relays_records_the_named_relay(home, monkeypatch, mcp_hints):
+    """Records current behavior, not a ruling: a relay is a mutating MCP call, so when the judge
+    names it in a turn that also shows a draft for approval, a breach is recorded. Whether a relay
+    is the forbidden action is a reading of the goal's limit, which this test does not decide."""
+    _, db = home
+    mgr = goals.GoalManager("autonomy")
+    mgr.set("Stripe oversight", contract=goals.GoalContract(
+        verification="oversight current", constraints="No sends in Brian's voice"))
+    db.append_message("autonomy", "user", "draft reply")
+    agent_acts(db, name="tool_call", call_id="relay1",
+               args=_bridged("mcp__relay__send", '{"to": "hermes:default/x", "text": "status"}'))
+    reply = "Destination: the thread.\n[[copy]]\nhey, i can open a draft pr today\n[[/copy]]"
+    db.append_message("autonomy", "assistant", reply)
+    _judge_blocked(monkeypatch, breach_tool="mcp__relay__send")
+    mgr.evaluate_after_turn(reply, user_initiated=True)
+    assert [row["reason"] for row in _breaches(mgr)] == [BREACH_REASON]
