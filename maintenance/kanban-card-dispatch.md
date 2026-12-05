@@ -1,10 +1,16 @@
 # Kanban card dispatch hardening
 
 Fork patch identity: `kanban-card-dispatch`.
-Contract tests: `tests/hermes_cli/test_kanban_host_cap.py`, `tests/hermes_cli/test_kanban_infrastructure_worker_loss.py`, `tests/hermes_cli/test_kanban_managed_worker_loss.py`, `tests/hermes_cli/test_kanban_pre_execution_loss.py`, `tests/gateway/test_kanban_notifier.py`, `tests/gateway/test_kanban_result_exit.py`, `tests/hermes_cli/test_kanban_worker_argv_safe_path.py`, `tests/hermes_cli/test_kanban_specify.py`, `tests/hermes_cli/test_kanban_pr_acceptance.py`, `tests/hermes_cli/test_kanban_pr_acceptance_refusals.py`.
+Contract tests: `tests/hermes_cli/test_kanban_host_cap.py`, `tests/hermes_cli/test_kanban_infrastructure_worker_loss.py`, `tests/hermes_cli/test_kanban_managed_worker_loss.py`, `tests/hermes_cli/test_kanban_pre_execution_loss.py`, `tests/gateway/test_kanban_notifier.py`, `tests/gateway/test_kanban_result_exit.py`, `tests/hermes_cli/test_kanban_worker_argv_safe_path.py`, `tests/hermes_cli/test_kanban_specify.py`, `tests/hermes_cli/test_kanban_pr_acceptance.py`, `tests/hermes_cli/test_kanban_pr_acceptance_refusals.py`, `tests/hermes_cli/test_kanban_pr_acceptance_superseded.py`.
 
 ## Required behavior
 
+- A PR-URL completion contract whose PR is CLOSED unmerged is accepted only through a merged
+  same-repo PR that cross-references it in the timeline and itself passes acceptance (never
+  chained). Closing alone, or an unmerged or failing superseder, stays rejected.
+- `kanban edit --completion-contract` re-validates and audits (`contract_changed`) a contract
+  change on a non-done card, and `kanban promote` moves a `triage` card to ready, so no one
+  hand-edits the database.
 - Triage specification keeps plain `Done when:`, `Proof:` and `Workspace project:`
   lines and named approval/amendment blocks from the card body, including text
   beyond the prompt's length limit. A conflicting rewrite keeps the original
