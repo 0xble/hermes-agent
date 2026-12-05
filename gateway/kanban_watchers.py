@@ -24,7 +24,7 @@ from gateway.kanban_watchers_common import (
     _to_thread_process_service,
     logger,
 )
-from gateway.kanban_watchers_notifier import _KanbanNotification, _notifier_collect
+from gateway.kanban_watchers_notifier import _KanbanNotification, _notifier_collect, deliver_notifications
 from gateway.kanban_watchers_dispatcher import (
     _KanbanDispatcher,
     _log_spawn_results,
@@ -62,7 +62,9 @@ class GatewayKanbanWatchersMixin:
 
         Per subscription, claims ``task_events`` newer than the stored cursor
         (kinds in TERMINAL_KINDS), sends one message per event, then advances
-        the cursor. The subscription is removed only when the task is
+        the cursor. Wakes for one topic in a tick share one turn, and a burst
+        still arriving waits for it to settle (``WAKE_QUIET_SECONDS``). The
+        subscription is removed only when the task is
         ``archived``: ``done`` is reversible, so the cursor — not unsubscribing
         — is the dedup mechanism (unsub-on-terminal dropped users when the
         dispatcher respawned a crashed task). All SQLite work runs in a thread;
@@ -112,10 +114,10 @@ class GatewayKanbanWatchersMixin:
                     _notifier_collect, self, _kb,
                     notifier_profile=notifier_profile, gc_due=_gc_due, gc_retention_days=_retention,
                 )
-                for d in deliveries:
-                    await _KanbanNotification(
-                        self, d, platform_cls=_Platform, sub_fail_counts=sub_fail_counts,
-                    ).deliver()
+                await deliver_notifications([
+                    _KanbanNotification(self, d, platform_cls=_Platform, sub_fail_counts=sub_fail_counts)
+                    for d in deliveries
+                ])
             except Exception as exc:
                 logger.warning("kanban notifier tick failed: %s", exc)
             await self._sleep_between_ticks(interval)
