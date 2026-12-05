@@ -130,6 +130,11 @@ native active-conversation replay access paths in `hermes_state_messages.py`.
 - HTTP admission binds, restores, and checks API sessions through the tracked worker steps.
   Response retries and the subsequent claim and execution checks also restore off the owner
   loop, so the session-store lock cannot stall unrelated gateway traffic at those boundaries.
+- API progress notifications use the owner's executing generation under the event-stream lock,
+  not the durable approval check. This adapts [upstream PR #161699](https://github.com/NousResearch/hermes-agent/pull/161699)
+  (donor `3b1d488e247e412ce97d02f272deaa12d13d5d48`) to the fork's progress-only observers and
+  managed worker tool frames. Keep the durable check for approvals and controls. Retire this
+  adaptation when the upstream baseline covers all notification paths retained by the fork.
 - Generation stamping checkpoints only until its `application_id` is visible in the main DB file.
   A reader can block the first PASSIVE checkpoint and leave both the header and `state_meta` row
   WAL-only; later warm opens retry until the header is durable. The lock-safe header probe avoids
@@ -349,6 +354,7 @@ upstream bounds restart replay and cron catch-up itself.
 
 Contract tests: `tests/tools/test_completed_process_results.py`, `tests/hermes_state/test_active_conversation_replay.py`, `tests/gateway/test_lifecycle_state_db_check.py`, `tests/gateway/test_lifecycle_ledger.py`, `tests/gateway/test_admission_adapter_reconnect_wait.py`, `tests/gateway/test_startup_resume_admission.py`, `tests/gateway/test_reaped_eviction_interrupts_run.py`, `tests/gateway/test_classic_slot_holds_fifo_head.py`, `tests/cron/test_scheduler.py`, `tests/agent/test_turn_facade_lease.py`, `tests/hermes_state/test_wal_checkpoint_strategy.py`, `tests/hermes_state/test_generation_checkpoint_durability.py`, `tests/hermes_state/test_hermes_state.py`, `tests/hermes_state/test_gateway_routing_replace_diff.py`, `tests/hermes_state/test_db_identity_probe_off_lock.py`, `tests/hermes_state/test_archive_compact_off_writer_lock.py`, `tests/agent/test_turn_liveness_watchdog.py`, `tests/hermes_state/test_loop_guard.py`, `tests/hermes_state/test_holder_scan_bounded.py`, `tests/gateway/test_turn_state_db_off_loop.py`, `tests/hermes_cli/test_worktree_pushed_tier.py`, `tests/gateway/test_loop_thread_statedb_sites.py`, `tests/gateway/test_loop_thread_statedb_sweep.py`,
   `tests/gateway/test_routing_save_delta.py`, `tests/gateway/test_api_admission_off_loop.py`,
+  `tests/gateway/test_api_observer_generation.py`,
   `tests/gateway/test_adversarial_responses_eviction.py`, and
   `tests/gateway/test_responses_idem_replay_record.py`,
   `tests/hermes_state/test_display_fold_writer_steps.py`.
