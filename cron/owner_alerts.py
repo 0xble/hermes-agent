@@ -7,8 +7,9 @@ def queue_owner_failure(job: dict, receipt: str, content: str, *, output_file=No
     The outbox keeps attempted-send tombstones, including after restart. A caller must
     commit this receipt BEFORE consuming its occurrence from jobs.json. Transport
     delivery is at-most-once (not a claim of exactly-once remote acknowledgement).
-    Honor an explicit remote failure lane. Local-only jobs leave an incident for
-    the failure router to screen instead of notifying their origin directly.
+    Honor an explicit remote failure lane. Local-only jobs record a ``detected``
+    incident (``hermes cron incidents``) for an incident router to screen instead of
+    notifying their origin directly.
     """
     from cron import delivery_queue
     from cron.scheduler import _upsert_incident_for_failure
@@ -21,7 +22,8 @@ def queue_owner_failure(job: dict, receipt: str, content: str, *, output_file=No
         # Storage errors must reach the occurrence owner. Don't consume a missed window
         # on the assumption that a best-effort incident write succeeded.
         from cron.incidents import upsert_incident
-        upsert_incident(job["id"], content, job_name=job.get("name"), output_file=output_file)
+        upsert_incident(job["id"], content, job_name=job.get("name"), output_file=output_file,
+                        failure_type="script" if job.get("_script_failed") else None)
         return
     notice = dict(job)
     for key in ("output_local_only", "failure_deliver", "execution_id"):

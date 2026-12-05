@@ -733,12 +733,19 @@ class GatewayStartupMixin(GatewayStartupHandoffMixin, GatewayStartupSecretsMixin
         )
 
     @staticmethod
-    def _build_startup_resume_event(source: SessionSource, resume_marker: Optional[str]) -> MessageEvent:
-        """Build the exact internal event used to auto-continue one restart marker."""
+    def _build_startup_resume_event(
+        source: SessionSource, resume_marker: Optional[str], *, human: bool = True,
+    ) -> MessageEvent:
+        """Build the exact internal event used to auto-continue one restart marker.
+
+        ``human`` is the interrupted turn's ``resume_human``: a person's resumed turn keeps
+        attended activity (progress, preview adoption) although the event itself is internal.
+        """
         # This turn continues the original platform message, not a synthetic producer identity.
         event = MessageEvent(text="", message_type=MessageType.TEXT, source=source,
                              message_id=getattr(source, "message_id", None), internal=True,
                              reply_anchor_override=getattr(source, "message_id", None))
+        event._resume_human = bool(human)
         if resume_marker:
             # Keep the transport reply anchor for threading, but admit each interruption marker
             # under its own outbox identity so one marker resumes at most once.
