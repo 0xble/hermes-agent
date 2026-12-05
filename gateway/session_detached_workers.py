@@ -227,9 +227,12 @@ def _handshake(authority, record):
         sock.settimeout(HANDSHAKE_SECONDS)
         sock.connect(record['socket'])
         from hermes_cli.gateway_runtime_discovery import socket_peer_pid, socket_peer_uid
-        # A platform without kernel peer credentials cannot prove the listener is the worker.
+        # A platform without kernel peer credentials cannot prove the listener is the worker. The
+        # hello's birth is the peer's own claim, so the kernel's birth for the peer pid is re-read
+        # here: a process that reused the recorded pid after the boot fence is refused.
         if (socket_peer_pid(sock) != record['pid']
-                or socket_peer_uid(sock) != os.getuid()):  # windows-footgun: ok — POSIX only (detach_enabled)
+                or socket_peer_uid(sock) != os.getuid()  # windows-footgun: ok — POSIX only (detach_enabled)
+                or not _worker_alive(record)):
             raise RuntimeStoreError('permission_denied')
         reader = sock.makefile('rb', buffering=0)  # unbuffered: nothing past the hello is consumed here
         hello = read_frame(reader)
