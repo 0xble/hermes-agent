@@ -211,7 +211,7 @@ def test_matched_output_is_the_snapshot_that_matched(registry, monkeypatch):
 
 def _hook(monkeypatch, transform):
     """Install a transform_terminal_output hook; *transform* gets (output, task_id)."""
-    import hermes_cli.lifecycle as lifecycle
+    from hermes_cli import lifecycle
 
     monkeypatch.setattr(lifecycle, "invoke_hook", lambda name, **kw: [transform(kw["output"], kw["task_id"])]
                         if name == "transform_terminal_output" else [])
@@ -322,3 +322,17 @@ def test_match_outside_the_output_tail_is_shown_to_the_caller(registry):
     assert result["status"] == "matched", result
     assert "SERVER_READY" not in result["output"]
     assert "SERVER_READY on :8080" in result["match_context"]
+
+
+def test_public_timeout_never_splits_a_credential_from_its_label(registry, monkeypatch):
+    # The 1000-char tail must be cut from the redacted view, not cut first: a raw cut that
+    # drops "Authorization: Bearer " leaves a bare value the redactor no longer recognises.
+    value = "Zq8xLmN3pR7tVw2YbK9cHf4JqQ"
+    prefix = "Authorization: Bearer "
+    session = _running(registry, "proc_cut", output=prefix + value + "\n" + "." * (999 - len(value)))
+    assert session.output_buffer[-1000:].startswith(value)
+
+    result = _public_wait(registry, monkeypatch, "proc_cut", timeout=1, until_pattern="SERVER_READY")
+
+    assert result["status"] == "timeout", result
+    assert value not in result["output"]

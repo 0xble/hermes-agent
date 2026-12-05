@@ -131,6 +131,26 @@ PATTERN_POLL_SECONDS = 0.1
 OUTPUT_FINAL = "_output_final"
 
 
+def caller_view(session, buffer: str) -> str:
+    """The public result pipeline over the whole retained buffer, in its order: ANSI strip, the
+    owner's output hook, redaction. Callers cut their tail from this, never before it."""
+    from agent.redact import redact_terminal_output
+    from tools.ansi_strip import strip_ansi
+    from tools.process_registry import transform_process_output
+
+    return redact_terminal_output(transform_process_output(
+        strip_ansi(buffer), command=session.command, returncode=None,
+        task_id=str(getattr(session, "task_id", "") or "")), session.command)
+
+
+def visible_tail(session) -> dict:
+    """``command`` and the caller-view 1000-char ``output`` of a still-running wait result. The cut
+    comes after redaction: a raw cut can drop a credential's label and leave its bare value."""
+    with session._lock:
+        buffer = session.output_buffer
+    return {"command": session.command, "output": caller_view(session, buffer)[-1000:], OUTPUT_FINAL: True}
+
+
 class PatternWatch:
     """Matches ``until_pattern`` against what the caller is allowed to see: the retained output
     through the owner's output-transform hook, ANSI-stripped and redacted the way the wait result
@@ -150,14 +170,7 @@ class PatternWatch:
         if buffer is self._scanned:
             return None
         self._scanned = buffer
-        from agent.redact import redact_terminal_output
-        from tools.ansi_strip import strip_ansi
-        from tools.process_registry import transform_process_output
-
-        # The public result pipeline, in its order: ANSI strip, the owner's output hook, redaction.
-        visible = redact_terminal_output(transform_process_output(
-            strip_ansi(buffer), command=session.command, returncode=None,
-            task_id=str(getattr(session, "task_id", "") or "")), session.command)
+        visible = caller_view(session, buffer)
         start = visible.rfind(self.pattern)
         if start < 0:
             return None
@@ -180,17 +193,9 @@ def timeout_result(session, task_id: str, effective_timeout: float, guidance: st
 
     ``output`` is the caller's view (the owner's hook, then redaction) and ``task_id`` is the
     process owner's, so the dispatcher applies the same hook a poll result would."""
-    from agent.redact import redact_terminal_output
-    from tools.ansi_strip import strip_ansi
-    from tools.process_registry import _output_tail, transform_process_output
-
-    visible = redact_terminal_output(transform_process_output(
-        strip_ansi(_output_tail(session, 1000)), command=session.command, returncode=None,
-        task_id=str(getattr(session, "task_id", "") or "")), session.command)
     # Not a failure: models re-issued identical waits after misreading this as an error.
-    result = {"status": "timeout", "command": session.command, "output": visible,
-              "task_id": str(getattr(session, "task_id", "") or task_id), "process_running": True,
-              OUTPUT_FINAL: True}
+    result = {"status": "timeout", **visible_tail(session),
+              "task_id": str(getattr(session, "task_id", "") or task_id), "process_running": True}
     note = f"Wait window of {effective_timeout}s elapsed — the process is still running. This is not an error."
     if session.started_at:
         note += f" Uptime: {int(time.time() - session.started_at)}s."

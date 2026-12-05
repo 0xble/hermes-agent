@@ -2065,22 +2065,19 @@ class ProcessRegistry(ProcessReadersMixin, ProcessTerminationMixin, ProcessCheck
             if session is None:
                 return _not_found(session_id)
             self._reconcile_local_exit(session)  # orphaned-pipe reader guard
-            if result := _wait.consume_settled_exit(self, session_id, session):
-                pass
-            elif watch is not None and (result := watch.match(session)) is not None:
-                pass
-            elif _is_interrupted():
-                result = {
-                    "status": "interrupted", "command": session.command, "output": _output_tail(session, 1000),
-                    "note": "User sent a new message -- wait interrupted"}
-            elif _consume_yield(threading.current_thread().ident):
+            result = _wait.consume_settled_exit(self, session_id, session)
+            if result is None and watch is not None:
+                result = watch.match(session)
+            if result is None and _is_interrupted():
+                result = {"status": "interrupted", **_wait.visible_tail(session),
+                          "note": "User sent a new message -- wait interrupted"}
+            elif result is None and _consume_yield(threading.current_thread().ident):
                 # A steer/redirect landed mid-turn: redirect() asks tool workers to YIELD so
                 # the user's message is delivered instead of parked behind this wait. The
                 # process is untouched and still notify-tracked; the model should read the
                 # steer text and respond, not re-issue the wait (kimi-code#3697 class).
                 result = {
-                    "status": "interrupted", "command": session.command, "output": _output_tail(session, 1000),
-                    "process_running": True,
+                    "status": "interrupted", **_wait.visible_tail(session), "process_running": True,
                     "note": ("User sent a new message -- wait released; the process is still running."
                              f"{guidance} Respond to the user now.")}
             if result is not None:
