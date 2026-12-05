@@ -1,0 +1,203 @@
+"""``gateway.detached_workers``: a restarted owner keeps the turn of a managed worker that outlived
+the previous owner, and only that one. Real SessionDB, real child processes."""
+from contextlib import closing
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from types import SimpleNamespace
+
+import psutil
+import pytest
+
+from hermes_cli.process_identity import worker_birth
+from hermes_state import SessionDB
+from hermes_state_runtime import (
+    RuntimeStoreError, admit_session_input, claim_session_input, recover_session_inputs,
+)
+from tests.fakes.runtime_owner import begin_runtime_epoch
+
+
+def _hello(process):
+    return {'type': 'hello', 'pid': process.pid, 'birth': worker_birth(psutil.Process(process.pid)),
+            'ancestors': [os.getpid()]}
+
+
+def _reserve(tmp_path, db, *, detach):
+    from gateway.session_worker_reservation import reserve_admission_worker
+    db.create_session('owned', 'cli')
+    epoch = begin_runtime_epoch(db, instance_id='first')
+    owner = SimpleNamespace(db=db, epoch=epoch, profile_id=str(tmp_path), _require_admission_open=lambda: None)
+    admit_session_input(db, epoch=epoch, principal_id='human', session_id='owned', request_id='turn', payload={})
+    row = claim_session_input(db, epoch=epoch, session_id='owned')
+    child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    scope = reserve_admission_worker(owner, admission_id=row['admission_id'], process=child, principal_id='human',
+                                     hello=_hello(child), worker_subject='uid:1',
+                                     detach_socket=str(tmp_path / 'w.sock') if detach else None)
+    return row, child, scope
+
+
+def _restart(tmp_path, db):
+    """What the next owner's boot does (``initialize_session_authority``) before any FIFO runs."""
+    from gateway.session_detached_workers import spare_live_workers
+    epoch = begin_runtime_epoch(db, instance_id='second')
+    spared = spare_live_workers(db, epoch)
+    recover_session_inputs(db, epoch=epoch)
+    return epoch, spared
+
+
+def _adopt(db, epoch, scope):
+    from hermes_state_runtime import adopt_worker_execution
+    from gateway.session_admission import admission_fingerprint
+    identity = {k: v for k, v in scope.items() if k != 'epoch'}
+    claim = admission_fingerprint(canonical_target=scope['session_id'], payload=identity | {'principal': 'uid:1'})
+    return adopt_worker_execution(db, epoch=epoch, execution_id=scope['execution_id'], session_id=scope['session_id'],
+                                  generation=scope['generation'], adoption_secret=claim)
+
+
+@pytest.mark.platforms("linux", "macos")
+def test_a_live_detached_worker_keeps_its_turn_across_an_owner_restart(tmp_path):
+    from hermes_state_runtime import mutate_worker_execution
+    with closing(SessionDB(tmp_path / 'state.db')) as db:
+        _row, child, scope = _reserve(tmp_path, db, detach=True)
+        try:
+            epoch, spared = _restart(tmp_path, db)
+            assert [r['pid'] for r in spared] == [child.pid]
+            assert db._read_one('SELECT status,owner_epoch FROM session_admissions')[:] == ('started', epoch)
+            # The worker's own handshake with the new owner now passes, and its finish settles the execution.
+            assert _adopt(db, epoch, scope)['owner_epoch'] == epoch
+            mutate_worker_execution(db, epoch=epoch, execution_id=scope['execution_id'], session_id=scope['session_id'],
+                                    generation=scope['generation'], sequence=1, operation='execution.finish', payload={})
+            assert db._read_one('SELECT status FROM worker_executions')[0] == 'terminal'
+            assert db._read_one("SELECT COUNT(*) FROM state_meta WHERE key LIKE 'gateway.detached_worker.v1.%'")[0] == 0
+        finally:
+            child.kill()
+            child.wait(timeout=5)
+
+
+@pytest.mark.platforms("linux", "macos")
+@pytest.mark.parametrize('detach', [False, True], ids=['legacy', 'detached-but-dead'])
+def test_a_dead_or_undeclared_worker_is_still_unknown_after_a_restart(tmp_path, detach):
+    with closing(SessionDB(tmp_path / 'state.db')) as db:
+        _row, child, scope = _reserve(tmp_path, db, detach=detach)
+        if detach:
+            child.kill()
+            child.wait(timeout=5)
+        try:
+            epoch, spared = _restart(tmp_path, db)
+            assert spared == []
+            assert db._read_one('SELECT status FROM session_admissions')[0] == 'unknown'
+            with pytest.raises(RuntimeStoreError, match='stale_epoch'):
+                _adopt(db, epoch, scope)
+            assert db._read_one("SELECT COUNT(*) FROM state_meta WHERE key LIKE 'gateway.detached_worker.v1.%'")[0] == 0
+        finally:
+            if child.poll() is None:
+                child.kill()
+            child.wait(timeout=5)
+
+
+class _Reattaching:
+    """The worker's ``DetachableChannel`` as ``DetachedRPC`` sees it: the owner went away, and the
+    next owner's boot ran (``_restart``) and reattached with its epoch before the resend."""
+
+    def __init__(self, restart):
+        self.restart, self.attachments, self.epoch = restart, 0, None
+
+    def await_reattach(self, seen):
+        if self.attachments:  # one owner restart; a second refusal is final
+            return False
+        self.epoch, _spared = self.restart()
+        self.attachments += 1
+        return True
+
+
+@pytest.mark.platforms("linux", "macos")
+@pytest.mark.parametrize('committed', [False, True], ids=['before-commit', 'committed-unanswered'])
+def test_a_persist_that_straddles_an_owner_restart_lands_once_under_the_new_owner(tmp_path, monkeypatch, committed):
+    """The resend of a ``worker.persist`` cut off by an owner restart is adopted by the new owner:
+    the same execution, sequence and digest, one transcript mutation and receipt, and the original
+    admission settles. Without a detached record the same resend is refused ``stale_epoch``."""
+    from agent.managed_worker_detach import DetachedRPC
+    from agent.runtime_session_store import RuntimeSessionStore, WorkerOwnerLinkLost
+    from hermes_state_runtime import get_session_admission, mutate_worker_execution, settle_session_input
+    monkeypatch.setattr('agent.managed_worker_detach.REATTACH_SERVE_SECONDS', 0)
+    with closing(SessionDB(tmp_path / 'state.db')) as db:
+        row, child, scope = _reserve(tmp_path, db, detach=True)
+        sends = []
+
+        def owner(method, **params):
+            assert method == 'worker.persist'
+            sends.append((params['epoch'], params['sequence']))
+            if len(sends) == 1:
+                if committed:  # the old owner wrote it, then went away before answering
+                    mutate_worker_execution(db, **params)
+                raise WorkerOwnerLinkLost('owner_link_lost: ConnectionResetError')
+            return mutate_worker_execution(db, **params)
+
+        channel = _Reattaching(lambda: _restart(tmp_path, db))
+        worker_scope = {key: scope[key] for key in ('epoch', 'session_id', 'execution_id', 'generation')}
+        store = RuntimeSessionStore(DetachedRPC(owner, channel), worker_scope, tmp_path / 'outbox')
+        try:
+            assert store.append_messages_batch('owned', [{'role': 'assistant', 'content': 'held write'}]) == 1
+            store.finish()
+        finally:
+            store.close()
+            child.kill()
+            child.wait(timeout=5)
+        new_epoch = channel.epoch
+        assert sends == [(scope['epoch'], 1), (new_epoch, 1), (new_epoch, 2)]
+        assert [m['content'] for m in db.get_messages('owned')] == ['held write']
+        assert db._read_one('SELECT status,owner_epoch,last_sequence FROM worker_executions')[:] == (
+            'terminal', new_epoch, 2)
+        settle_session_input(db, epoch=new_epoch, admission_id=row['admission_id'], generation=row['generation'],
+                             outcome='completed', result={'final_response': 'done'})
+        settled = get_session_admission(db, admission_id=row['admission_id'])
+        assert (settled['status'], settled['outcome']) == ('terminal', 'completed')
+
+
+# A listener on the recorded socket that claims, in its hello, the identity it reads from stdin.
+_CLAIMANT = r"""
+import json, os, socket, sys
+claim = json.loads(sys.stdin.readline())
+server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+server.bind(sys.argv[1])
+server.listen(1)
+print('ready', flush=True)
+conn, _ = server.accept()
+conn.sendall(json.dumps({'type': 'hello', 'pid': os.getpid(), **claim}).encode() + b'\n')
+conn.recv(4096)
+"""
+
+
+@pytest.mark.platforms("linux", "macos")
+@pytest.mark.parametrize('reused', [False, True], ids=['original', 'pid-reused'])
+def test_reattach_proves_the_peer_is_the_recorded_process_not_just_its_pid(reused):
+    """The hello's birth is the peer's own word. A process holding the recorded pid under another
+    kernel birth (the recorded worker died and its pid was reused) is refused even when its hello
+    echoes the recorded identity; the recorded process itself is reattached."""
+    from gateway.control_socket import _private_runtime_dir
+    from gateway.session_detached_workers import _handshake
+    short = tempfile.mkdtemp(prefix='hmw-', dir=_private_runtime_dir() or tempfile.gettempdir())  # sun_path limit
+    path = os.path.join(short, 'w.sock')
+    child = subprocess.Popen([sys.executable, '-c', _CLAIMANT, path], stdin=subprocess.PIPE,
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    try:
+        birth = worker_birth(psutil.Process(child.pid))
+        record = {'pid': child.pid, 'birth': birth - 3600 if reused else birth,
+                  'execution_id': 'admission-worker:x', 'generation': 1, 'socket': path}
+        child.stdin.write(json.dumps({k: record[k] for k in ('birth', 'execution_id', 'generation')}).encode() + b'\n')
+        child.stdin.close()
+        assert child.stdout.readline() == b'ready\n'
+        if reused:
+            with pytest.raises(RuntimeStoreError, match='permission_denied'):
+                _handshake(SimpleNamespace(epoch=2), record)
+        else:
+            _handshake(SimpleNamespace(epoch=2), record).close()
+    finally:
+        if child.poll() is None:
+            child.kill()
+        child.wait(timeout=5)
+        shutil.rmtree(short, ignore_errors=True)
