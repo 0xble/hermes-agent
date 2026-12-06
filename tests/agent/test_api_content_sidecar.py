@@ -1083,7 +1083,9 @@ class TestSessionRowExistsBeforePreflightCompaction:
                 )
             assert agent._last_compaction_in_place is True
             live = ctx.messages[ctx.current_turn_user_idx]["content"]
-            assert live == [*turn, {"type": "text", "text": "PLUGIN-CTX"}]
+            # Turn notes (e.g. the compact_context usage note) may ride as extra text parts.
+            assert live[:len(turn)] == turn
+            assert live[-1] == {"type": "text", "text": "PLUGIN-CTX"}
             # Reload: the durable row carries the same parts the model saw.
             reloaded = [m for m in conversation(db, sid) if m["role"] == "user"]
             assert reloaded[-1]["content"] == live

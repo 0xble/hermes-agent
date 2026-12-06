@@ -1,18 +1,6 @@
----
-targets:
-  - ../hermes_state_transactions.py
-  - ../hermes_state_write_stalls.py
-  - ../hermes_state_runtime.py
-  - ../hermes_state.py
-  - ../tests/persistence_sqlite/core/test_commit_tail_attribution.py
-  - ../tests/persistence_sqlite/core/test_write_stall_sampling.py
-  - ../tests/persistence_sqlite/core/test_write_stall_native.py
-  - ../tests/persistence_sqlite/core/test_write_stall_lifecycle.py
-maintenance:
-  mode: local
----
-
 # State write commit-tail attribution
+
+Surfaces: `hermes_state_transactions.py`, `hermes_state_write_stalls.py`, `hermes_state_runtime.py`, `hermes_state.py`, `tests/persistence_sqlite/core/test_commit_tail_attribution.py`, `tests/persistence_sqlite/core/test_write_stall_sampling.py`, `tests/persistence_sqlite/core/test_write_stall_native.py`, `tests/persistence_sqlite/core/test_write_stall_lifecycle.py`.
 
 Fork patch identity: `state-write-stall-attribution`.
 
