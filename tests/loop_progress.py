@@ -57,6 +57,21 @@ class LoopProgressProbe:
                 return
         self.proven += 1
 
+    def slow_writes(self, monkeypatch, what: str) -> None:
+        """From now on, hold every ``SessionDB`` write (its ``_execute_write`` choke point) here."""
+        from hermes_state import SessionDB
+        real = SessionDB._execute_write
+
+        def held(db, *args, **kwargs):
+            self.hold(what)
+            return real(db, *args, **kwargs)
+        monkeypatch.setattr(SessionDB, '_execute_write', held)
+
+    async def measured(self, what: str, timeout: float = 30.0) -> None:
+        """Wait until a slowed call has proved or failed progress (call from a coroutine on ``loop``)."""
+        from tests.waiting import async_wait_until
+        await async_wait_until(lambda: self.proven or self.stalls, timeout=timeout, what=f'{what} to be measured')
+
     def assert_kept_serving(self, what: str) -> None:
         """No slowed call stopped the loop, and at least one ran (else the probe proved nothing)."""
         assert not self.stalls, f'the owner loop stalled behind {what}:\n' + '\n'.join(self.stalls)
