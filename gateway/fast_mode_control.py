@@ -154,8 +154,9 @@ def _duration(seconds: float) -> str:
 def _tier_offers(runner: Any, session_key: str, model: Any, runtime: Mapping[str, Any]) -> dict[str, bool | None]:
     """Per static tier, whether this session's next request carries it: the route gate and Codex
     account catalog (``None`` when that catalog can't be read), the transport's own vocabulary
-    (codex app-server has no word for ``ultrafast``), and the running agent's record of Anthropic
-    refusing Fast this session (``agent.fast_mode.mark_fast_mode_unavailable``)."""
+    (codex app-server has no word for ``ultrafast``), and the running agent's record of the route
+    refusing a speed tier this session, from Anthropic or the proxy's Codex credit guard
+    (``agent.fast_mode.mark_fast_mode_unavailable``)."""
     from agent.codex_service_tiers import route_tier_offer
     from agent.fast_mode import CODEX_TIER_WORDS, STATIC_TIERS
     from hermes_cli.models import resolve_fast_mode_overrides
