@@ -855,7 +855,7 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
             agent.tool_complete_callback = self.combined_tool_complete_callback
         agent.step_callback = ctx._step_callback_sync if (ctx._hooks_ref.loaded_hooks or self._approval_owner is not None) else None
         agent.stream_delta_callback = stream_delta_cb
-        _consumer = ctx.stream_consumer_holder[0]
+        _consumer = (getattr(ctx, "stream_consumer_holder", None) or (None,))[0]
         agent.stream_retract_callback = (
             _consumer.retract_segment if _consumer and getattr(_consumer, "stream_deltas_enabled", False) else None)
         agent.interim_assistant_callback = interim_assistant_cb if want_interim_messages else None
