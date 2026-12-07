@@ -211,6 +211,7 @@ class ManagedWorker:
         self.secrets = []
         # Bootstrapped with ``detach_v1``: a stopping owner hands it over instead of stopping it.
         self.detachable = False
+        self.detach_socket: str | None = None  # its reattach listener path, for fallback-dir cleanup
         self.handed_off = False
         # A detachable worker's durable Stop fence (``fence_stop``): written once, off the loop, by
         # the control writer before the first Stop reaches the worker.
@@ -754,7 +755,12 @@ async def admit_managed(authority, ref, row, policy):
     like the in-process runner: a worker failing in its policy scope reads as a LOST execution
     (``unknown``) and parks every follower behind it."""
     from gateway.run_plugin_injection import reaction_admission
+    from gateway.session_detached_workers import has_resume
     from gateway.session_policy import workspace_ready, workspace_unavailable_result
+    if has_resume(authority, row):
+        # The turn already started in its spared worker: the pre-spawn gates below decide
+        # whether to start one and would settle this admission out from under it.
+        return await execute_managed(authority, ref, row, policy)
     if reaction_admission(row):
         raise RuntimeStoreError('permission_denied')  # the worker process is not given the reaction tool policy
     if not workspace_ready(policy):
@@ -861,6 +867,7 @@ async def execute_managed(authority, ref, row, policy):
         worker.secrets.extend(v for v in (frame['api_key'], scope['secret']) if isinstance(v, str) and v)
         await asyncio.to_thread(worker.send, frame)
         worker.detachable = detach is not None
+        worker.detach_socket = detach
         if detach is not None:
             from gateway.session_detached_workers import fence_stop
             worker.on_stop = partial(fence_stop, authority.db, scope['execution_id'])
@@ -871,6 +878,9 @@ async def execute_managed(authority, ref, row, policy):
     finally:
         workers.pop(ref.session_id, None)
         await asyncio.to_thread(_closer(worker))
+        if not worker.handed_off and worker.detach_socket:
+            from gateway.session_detached_workers import cleanup_socket_dir
+            cleanup_socket_dir(worker.detach_socket)
 
 
 def _closer(worker):
@@ -896,6 +906,9 @@ async def _resume_managed(authority, ref, row, policy, record):
         if worker is not None:
             authority._managed_workers.pop(ref.session_id, None)
             await asyncio.to_thread(_closer(worker))
+        if worker is None or not worker.handed_off:
+            from gateway.session_detached_workers import cleanup_socket_dir
+            cleanup_socket_dir(record['socket'])
 
 
 async def _pump(authority, ref, row, worker, process, scope):

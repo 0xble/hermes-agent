@@ -100,14 +100,53 @@ def _worker_alive(record):
         return False
 
 
+def _record_shape(value):
+    """A detached record as ``write_record`` wrote it, or None: a malformed row (a partial or
+    hand-edited ``state_meta`` value) is dropped, never a boot failure for every later owner."""
+    try:
+        record = json.loads(value)
+    except ValueError:
+        return None
+    if not isinstance(record, dict):
+        return None
+    if any(not isinstance(record.get(key), str) or not record[key]
+           for key in ('execution_id', 'session_id', 'admission_id', 'socket')):
+        return None
+    if type(record.get('pid')) is not int or type(record.get('generation')) is not int:
+        return None
+    if not isinstance(record.get('birth'), (int, float)) or isinstance(record.get('birth'), bool):
+        return None
+    return record
+
+
+def cleanup_socket_dir(path):
+    """Remove a fallback socket's ``mkdtemp`` directory (``socket_path``) once no owner will
+    listen on it again. The outbox-directory socket's parent is the worker's outbox and stays."""
+    parent = Path(path).parent
+    if parent.name.startswith('hmw-'):
+        import shutil
+        shutil.rmtree(parent, ignore_errors=True)
+
+
 def spare_live_workers(db, epoch):
     """Boot fence, before ``recover_session_inputs``: move each live recorded worker's execution,
     its delegated children and its still-started admission to ``epoch``; forget dead records. A
     worker a Stop reached (``fence_stop``) is never spared: its group is ended and its admission
     recovers ``unknown``. Returns the spared records."""
     with db._read_ctx() as conn:
-        records = [json.loads(value) for (value,) in conn.execute(
-            'SELECT value FROM state_meta WHERE key>=? AND key<?', (RECORD_PREFIX, RECORD_PREFIX[:-1] + '/'))]
+        rows = conn.execute(
+            'SELECT key,value FROM state_meta WHERE key>=? AND key<?', (RECORD_PREFIX, RECORD_PREFIX[:-1] + '/')).fetchall()
+    records, malformed = [], []
+    for key, value in rows:
+        record = _record_shape(value)
+        if record is None:
+            malformed.append(key)
+            logger.warning('Dropping malformed detached managed-worker record %s', key)
+        else:
+            records.append(record)
+    if malformed:
+        db._execute_write(lambda conn: conn.executemany(
+            'DELETE FROM state_meta WHERE key=?', [(key,) for key in malformed]))
     for record in records:
         if record.get('stopped') is True:
             kill_recorded(record)
@@ -138,8 +177,10 @@ def spare_live_workers(db, epoch):
     # its tools, every write refused, until its adopt grace runs out.
     kept = {record['execution_id'] for record in spared}
     for record in records:
-        if alive[record['execution_id']] and record['execution_id'] not in kept:
-            kill_recorded(record)
+        if record['execution_id'] not in kept:
+            if alive[record['execution_id']]:
+                kill_recorded(record)
+            cleanup_socket_dir(record['socket'])
     return spared
 
 
@@ -185,11 +226,17 @@ async def lose_recorded(authority, row, record):
 
 
 def kill_recorded(record):
-    """SIGKILL the recorded worker's process group, only while its pid still carries its birth."""
+    """SIGKILL the recorded worker's process group, only while its pid still carries its birth.
+    The group signal goes only to a group this worker leads (it was spawned ``start_new_session``):
+    a pid that is not its group leader is killed alone, never as another group's id."""
     import signal
-    if _worker_alive(record):
-        with contextlib.suppress(ProcessLookupError, PermissionError):
+    if not _worker_alive(record):
+        return
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        if os.getpgid(record['pid']) == record['pid']:
             os.killpg(record['pid'], signal.SIGKILL)  # windows-footgun: ok — POSIX only (detach_enabled)
+        else:
+            os.kill(record['pid'], signal.SIGKILL)
 
 
 async def _resume(authority, ref, live, row):
@@ -201,6 +248,33 @@ async def _resume(authority, ref, live, row):
 def take_resume(authority, row):
     """The spared record ``execute_managed`` reattaches to for this claim, or None (spawn)."""
     return getattr(authority, 'detached_resumes', {}).pop(row['admission_id'], None)
+
+
+def has_resume(authority, row):
+    """A spared worker is still waiting to resume this claim: its turn already started, so the
+    gates that decide whether to start one (a removed workspace, a refused command, no viewer)
+    do not re-decide it and settle the admission out from under the running worker."""
+    return row['admission_id'] in getattr(authority, 'detached_resumes', {})
+
+
+async def drop_unresumed(authority, row):
+    """Safety net at the settlement boundary: a claim that settled without consuming its spared
+    record (a route that never reaches ``execute_managed``) ends that worker instead of leaving
+    it running its tools, every write refused, into a settled session. The admission keeps the
+    verdict the settling route gave it; only the worker's execution is closed out."""
+    record = take_resume(authority, row)
+    if record is None:
+        return
+    await asyncio.to_thread(kill_recorded, record)
+    cleanup_socket_dir(record['socket'])
+
+    def write(conn):
+        conn.execute("UPDATE worker_executions SET status='terminal' WHERE execution_id=? AND status!='terminal'",
+                     (record['execution_id'],))
+        from hermes_state_runtime_workers import compact_terminal_receipts
+        compact_terminal_receipts(conn, record['execution_id'])
+
+    await asyncio.to_thread(authority.db._execute_write, write)
 
 
 def resume_scope(authority, record):

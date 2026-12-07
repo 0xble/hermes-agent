@@ -560,10 +560,21 @@ async def execute_admission(authority, ref, row):
             and getattr(event, '_outbox_admission_id', None) != admission_id
         ]
     busy_turn_started(row['admission_id'])
-    from gateway.session_completion_notes import note_if_unviewed
-    noted = await note_if_unviewed(authority, ref, row)  # #134889 LC-7: no viewer, no turn
-    if noted is not None:
-        return noted
+    from gateway.session_detached_workers import has_resume
+    if has_resume(authority, row):
+        # The record is a managed-worker turn, so resume it before source-specific routes
+        # (cron/native notes) can settle a claim that already has a live producer.
+        from gateway.session_managed_worker import managed_policy, admit_managed
+        policy = managed_policy(authority, ref)
+        if policy is not None:
+            return await admit_managed(authority, ref, row, policy)
+    if not has_resume(authority, row):
+        # A spared detached worker already started this turn under the previous owner:
+        # noting it instead of running would settle the admission under the running worker.
+        from gateway.session_completion_notes import note_if_unviewed
+        noted = await note_if_unviewed(authority, ref, row)  # #134889 LC-7: no viewer, no turn
+        if noted is not None:
+            return noted
     from gateway.session_policy import policy_for_source
     policy = policy_for_source(authority.runner, authority.sessions[ref.session_id].source)
     if policy is not None and policy.source == 'cron':

@@ -110,3 +110,122 @@ def test_detached_worker_outlives_its_owner_and_reattaches_to_the_next_one():
             with contextlib.suppress(ProcessLookupError):
                 os.killpg(worker_pid, signal.SIGKILL)  # windows-footgun: ok — POSIX-only test
         shutil.rmtree(short, ignore_errors=True)
+
+
+def _channel():
+    import io
+    from agent.managed_worker_detach import DetachableChannel
+    stream = io.BytesIO()
+    channel = DetachableChannel(stream, '/tmp/hmw-test.sock', {'pid': 1, 'birth': 1.0,
+                                                               'execution_id': 'admission-worker:x', 'generation': 1})
+    return channel, stream
+
+
+@pytest.mark.platforms("linux", "macos")
+def test_a_settled_approval_leaves_no_prompt_to_replay(monkeypatch):
+    """Every settled approval used to stay in the channel's prompts forever, so reattach
+    replayed them all to the new owner (re-asking answered prompts, and tripping the owner's
+    control-backpressure cap past 16). The settle observer pops it for every wait outcome."""
+    import agent.managed_worker as mw
+    channel, _stream = _channel()
+    observers = {}
+    monkeypatch.setattr('tools.approval.observe_gateway_settle',
+                        lambda route, prompt_id, observer: observers.setdefault(prompt_id, observer) or True)
+    controls = object.__new__(mw.WorkerControls)
+    controls.channel, controls.route = channel, 'route'
+    for number in range(20):
+        prompt_id = f'p{number}'
+        controls.approval({'request_id': prompt_id, 'command': 'ls'})
+        assert prompt_id in channel.prompts
+        observers[prompt_id]('resolved')
+        assert prompt_id not in channel.prompts
+    assert channel.prompts == {}
+
+
+@pytest.mark.platforms("linux", "macos")
+def test_an_orphaned_prompt_that_settles_is_scrubbed_from_the_buffer():
+    """A prompt sent while orphaned lives in the replay buffer; settling before any owner
+    reattaches removes it there too, so the next owner is never asked it at all."""
+    channel, _stream = _channel()
+    channel.orphaned = True
+    channel.send('approval', data={'request_id': 'p1', 'command': 'ls'})
+    assert len(channel.buffer) == 1 and 'p1' in channel.prompts
+    channel.send('prompt_settled', prompt_id='p1')
+    assert channel.prompts == {} and not channel.buffer and channel.buffered == 0
+
+
+class _FakeChannel:
+    def __init__(self):
+        self.attachments, self.epoch, self.reattaches = 0, None, 0
+
+    def await_reattach(self, seen):
+        self.reattaches += 1
+        if self.reattaches > 1:
+            return False
+        self.attachments, self.epoch = seen + 1, 2
+        return True
+
+
+def _detached_rpc(monkeypatch, outcomes):
+    import types as _types
+    import agent.managed_worker_detach as detach
+    calls = []
+
+    def rpc(method, **params):
+        calls.append(params.get('epoch'))
+        outcome = outcomes[min(len(calls) - 1, len(outcomes) - 1)]
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
+
+    monkeypatch.setattr(detach, 'REATTACH_SERVE_SECONDS', 0.2)
+    monkeypatch.setattr(detach, 'time', _types.SimpleNamespace(monotonic=time.monotonic, sleep=lambda _s: None))
+    return detach.DetachedRPC(rpc, _FakeChannel()), calls
+
+
+@pytest.mark.platforms("linux", "macos")
+def test_a_definitive_refusal_after_reattach_fails_at_once(monkeypatch):
+    """Post-reattach the retry window covers a link still coming up, not the new owner's
+    verdict: its stale_epoch (a plain WorkerPersistenceError) ends the persist immediately
+    instead of spinning a doomed write for the whole window."""
+    from agent.runtime_session_store import WorkerOwnerLinkLost, WorkerPersistenceError
+    rpc, calls = _detached_rpc(monkeypatch, [WorkerOwnerLinkLost('owner_link_lost'),
+                                             WorkerPersistenceError('stale_epoch')])
+    with pytest.raises(WorkerPersistenceError, match='stale_epoch'):
+        rpc('worker.persist', epoch=1)
+    assert calls == [1, 2]  # resent once under the new owner's epoch, then refused for good
+
+
+@pytest.mark.platforms("linux", "macos")
+def test_a_link_still_coming_up_after_reattach_keeps_retrying(monkeypatch):
+    from agent.runtime_session_store import WorkerOwnerLinkLost
+    rpc, calls = _detached_rpc(monkeypatch, [WorkerOwnerLinkLost('owner_link_lost'),
+                                             WorkerOwnerLinkLost('owner_unavailable'),
+                                             WorkerOwnerLinkLost('owner_unavailable'), {'ok': True}])
+    assert rpc('worker.persist', epoch=1) == {'ok': True}
+    assert calls == [1, 2, 2, 2]
+
+
+@pytest.mark.platforms("linux", "macos")
+@pytest.mark.parametrize('with_resume', [True, False], ids=['resumed', 'fresh'])
+def test_the_pre_spawn_gates_never_settle_a_resumed_claim(monkeypatch, with_resume):
+    """admit_managed's workspace/command gates settle a never-run result, which is false for a
+    turn already running in its spared worker: a resumed claim goes straight to reattach,
+    while a fresh claim keeps the gate verdict."""
+    import asyncio
+    from types import SimpleNamespace
+    import gateway.session_managed_worker as managed
+
+    async def resumed(_authority, _ref, _row, _policy):
+        return 'reattached'
+
+    monkeypatch.setattr(managed, 'execute_managed', resumed)
+    monkeypatch.setattr('gateway.session_policy.workspace_ready', lambda _policy: False)
+    authority = SimpleNamespace(
+        detached_resumes={'a1': {'execution_id': 'admission-worker:x'}} if with_resume else {},
+        pending_results={})
+    row = {'admission_id': 'a1', 'payload': {}}
+    result = asyncio.run(managed.admit_managed(
+        authority, SimpleNamespace(session_id='s'), row, SimpleNamespace(cwd='/nope-hmw')))
+    assert (result == 'reattached') is with_resume
+    assert ('a1' in authority.pending_results) is not with_resume

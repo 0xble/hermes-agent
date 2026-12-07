@@ -1594,6 +1594,11 @@ class SessionAuthority:
             from gateway.session_settlement_recovery import requeue_shutdown_unstarted
             if await requeue_shutdown_unstarted(self, ref, live, row):
                 return True  # the next claim refuses (runtime_draining) and pauses this FIFO
+            if admission_id in getattr(self, 'detached_resumes', {}):
+                # This claim is about to settle without its spared worker (a route that never
+                # reached execute_managed): end the worker instead of orphaning it.
+                from gateway.session_detached_workers import drop_unresumed
+                await drop_unresumed(self, row)
         except BaseException as exc:
             # No settlement follows (a lost managed worker, a cancelled drain): the turn is never
             # replayed, so its deferred reset is dropped (the next turn re-detects the overflow),

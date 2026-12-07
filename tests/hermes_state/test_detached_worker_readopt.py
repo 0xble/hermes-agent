@@ -313,3 +313,68 @@ def test_reattach_proves_the_peer_is_the_recorded_process_not_just_its_pid(reuse
             child.kill()
         child.wait(timeout=5)
         shutil.rmtree(short, ignore_errors=True)
+
+
+@pytest.mark.platforms("linux", "macos")
+@pytest.mark.parametrize('value', ['not json', '[]', '{"pid": 1}', '{"execution_id": "x"}'],
+                         ids=['bad-json', 'not-a-dict', 'missing-fields', 'wrong-types'])
+def test_a_malformed_detached_record_is_dropped_never_a_boot_failure(tmp_path, value):
+    """The epoch claim runs spare_live_workers over a row a bug or a hand edit could corrupt:
+    it is dropped, the claim proceeds, and it does not brick every later owner."""
+    from gateway.session_detached_workers import spare_live_workers
+    from hermes_state_runtime_workers import DETACHED_RECORD_PREFIX
+    db = SessionDB(tmp_path / 'state.db')
+    try:
+        begin_runtime_epoch(db, instance_id='first')
+        db._execute_write(lambda conn: conn.execute(
+            'INSERT INTO state_meta(key,value) VALUES(?,?)', (DETACHED_RECORD_PREFIX + 'admission-worker:x', value)))
+        epoch = begin_runtime_epoch(db, instance_id='second')
+        assert spare_live_workers(db, epoch) == []
+        assert db._read_one("SELECT COUNT(*) FROM state_meta WHERE key LIKE 'gateway.detached_worker.v1.%'")[0] == 0
+    finally:
+        db.close()
+
+
+@pytest.mark.platforms("linux", "macos")
+def test_kill_recorded_ends_a_worker_that_does_not_lead_its_group():
+    """killpg(recorded pid) assumes pid == pgid; a worker that is not its group leader is
+    killed alone, so the signal can neither miss it nor land on an unrelated group."""
+    from gateway.session_detached_workers import kill_recorded
+    child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        assert os.getpgid(child.pid) != child.pid
+        kill_recorded({'pid': child.pid, 'birth': worker_birth(psutil.Process(child.pid))})
+        child.wait(timeout=5)
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait(timeout=5)
+
+
+@pytest.mark.platforms("linux", "macos")
+def test_a_claim_that_settles_without_its_spared_worker_ends_it(tmp_path):
+    """drop_unresumed is the settlement-boundary net: the worker is ended and its execution
+    closed out, while the admission keeps the verdict the settling route gives it."""
+    import asyncio
+    import time
+    from gateway.session_detached_workers import drop_unresumed
+    db = SessionDB(tmp_path / 'state.db')
+    row, child, _scope = _reserve(tmp_path, db, detach=True)
+    try:
+        _epoch, spared = _restart(tmp_path, db)
+        authority = SimpleNamespace(db=db, detached_resumes={row['admission_id']: spared[0]})
+        asyncio.run(drop_unresumed(authority, row))
+        assert authority.detached_resumes == {}
+        deadline = time.monotonic() + 5
+        while child.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert child.poll() is not None, 'the unresumed worker outlived its claim settlement'
+        assert db._read_one('SELECT status FROM worker_executions')[0] == 'terminal'
+        assert db._read_one('SELECT status FROM session_admissions')[0] == 'started'  # not re-verdicted
+        assert db._read_one("SELECT COUNT(*) FROM state_meta WHERE key LIKE 'gateway.detached_worker.v1.%'")[0] == 0
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait(timeout=5)
+        db.close()

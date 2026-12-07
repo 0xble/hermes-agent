@@ -74,7 +74,13 @@ class DetachableChannel(WorkerChannel):
             elif kind in ('approval', 'clarify'):
                 self.prompts[payload['data']['request_id'] if kind == 'approval' else payload['prompt_id']] = data
             elif kind == 'prompt_settled':
-                self.prompts.pop(payload['prompt_id'], None)
+                settled = self.prompts.pop(payload['prompt_id'], None)
+                if settled is not None and settled in self.buffer:
+                    # The prompt was only ever buffered for a future owner, which must now
+                    # never see it (nor this settled frame answering a prompt it never got).
+                    self.buffer.remove(settled)
+                    self.buffered -= len(settled)
+                    return
             if not self.orphaned:
                 try:
                     self.stream.write(data)
@@ -220,10 +226,16 @@ class DetachedRPC:
                 params = {**params, 'epoch': self.channel.epoch}
             try:
                 return self.rpc(method, **params)
-            except Exception:  # health: allow BLE001 -- re-raised unless the owner provably restarted
+            except Exception as exc:  # health: allow BLE001 -- re-raised unless the owner provably restarted
                 if method not in _RETRY_METHODS:
                     raise
                 if deadline is not None and time.monotonic() < deadline:
+                    # Inside the post-reattach window only a link still coming up is retried:
+                    # the new owner's own refusal (a plain WorkerPersistenceError for
+                    # stale_epoch/permission_denied/...) is definitive and fails at once.
+                    from agent.runtime_session_store import WorkerOwnerLinkLost
+                    if not isinstance(exc, (WorkerOwnerLinkLost, TimeoutError)):
+                        raise
                     time.sleep(1)  # a just-reattached owner may adopt before its RPC endpoint serves
                     continue
                 if not self.channel.await_reattach(seen):
