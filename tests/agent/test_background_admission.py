@@ -145,6 +145,47 @@ def test_a_first_byte_spike_cuts_like_a_503():
     assert _limit() == 2
 
 
+def test_a_slow_model_never_cuts_its_accounts_other_models():
+    """Only an account rate limit is evidence against the whole account, never one model's latency."""
+    def attempt(ttfb):
+        agent = _bg()
+        assert ba.try_acquire(agent, (_ROUTE, _ACCOUNT)) is True
+        start = ba.time.time()
+        agent._current_api_request_started_at = start
+        agent._last_api_first_chunk_at = start + ttfb
+        ba.release_background_attempt(agent, succeeded=True)
+
+    for _ in range(5):
+        attempt(4.0)
+    attempt(60.0)
+    assert _limit(_ROUTE) == 1
+    assert _limit(_ACCOUNT) is None
+
+
+def test_mistyped_state_fails_open():
+    now = ba.time.time()
+    ba._state_path().parent.mkdir(parents=True, exist_ok=True)
+    ba._state_path().write_text(ba.json.dumps({
+        "permits": {"bad": {"keys": 5, "pid": os.getpid(), "started_at": now}},
+        "domains": {_ROUTE: {"limit": 2, "successes": "many", "cut_at": now, "updated_at": now}},
+    }), encoding="utf-8")
+    held = _hold(2)
+    for agent in held:
+        ba.release_background_attempt(agent, succeeded=True)
+    assert _limit() == 3
+
+
+@pytest.mark.parametrize(("extra", "background"), [
+    ({"_turn_origin": "background_review"}, True),
+    ({"_turn_origin": "background_review", "_turn_user_intervened": True}, False),
+    ({"_turn_origin": "side_question"}, False),
+    ({}, False),
+])
+def test_a_review_fork_of_an_attended_chat_is_background(extra, background):
+    agent = SimpleNamespace(platform="telegram", **extra)
+    assert ba.is_background_turn(agent) is background
+
+
 def test_permits_of_dead_processes_and_unreadable_state_fail_open():
     _hold(4)
     _congest()

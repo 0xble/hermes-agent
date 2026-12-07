@@ -13,8 +13,9 @@ called from `nous_rate_limit_guard` in `agent/turn_api_call.py`). State lives at
 gateway session, kanban worker and cron run shares it.
 
 - **Background** means a dispatcher-owned Kanban worker, a `cron`, `subagent` or `batch` platform,
-  a delegated or side agent, or a `cron`/`kanban` turn origin. A turn the user steered and a side
-  question are attended. Attended turns never wait and take no permit.
+  a delegated or side agent, a `cron`/`kanban` turn origin, or a `background_review` fork (memory,
+  skill and curator review after a chat turn). A turn the user steered and a side question are
+  attended. Attended turns never wait and take no permit.
 - **Quota domains.** The route `(provider, endpoint, model)` always; the account
   `(provider, endpoint)` too when the error is an account `rate_limit`. Keys never carry
   credentials (`retry_budget.endpoint_key`).
@@ -23,8 +24,8 @@ gateway session, kanban worker and cron run shares it.
 - **Cut sharply.** A failure in `retry_budget.BUDGET_REASONS` (429, 503, overload, timeout, 5xx)
   from any turn, attended included, halves the domain's limit (from the in-flight count when it
   had none), floor 1. A background attempt whose first byte is 3 times its domain's average and
-  at least 20 s also cuts. One cut per congestion epoch: a failure from an attempt that started
-  before the last cut is ignored.
+  at least 20 s also cuts, its route only: models on one account differ in speed. One cut per
+  congestion epoch: a failure from an attempt that started before the last cut is ignored.
 - **Grow slowly.** After `limit` consecutive background successes the limit grows by 1, only while
   in-flight is at least half the limit (Netflix `AIMDLimit`).
 - **Throttle locally.** An attempt over its limit waits in 2 s interruptible slices. A fresh
@@ -32,7 +33,8 @@ gateway session, kanban worker and cron run shares it.
   exits 75 so the dispatcher requeues it without charging a failure.
 - **Per physical attempt.** The permit is released when the call returns or raises, before any
   backoff, and on interrupt. Permits from dead processes or older than 30 minutes are pruned.
-- State errors fail open: the attempt is admitted and a warning is logged.
+- State errors fail open: the attempt is admitted and a warning is logged. A mistyped permit is
+  dropped and a mistyped success count reads as 0.
 
 ## Why
 
