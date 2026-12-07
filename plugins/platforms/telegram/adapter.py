@@ -206,7 +206,8 @@ _MEDIA_KIND_KEYS = {
 
 from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome
 from plugins.platforms.telegram.rich_messages import project_rich_message
-from plugins.platforms.telegram.reply_anchor import REPLY_ANCHOR_KEY, new_reply_anchor, with_reply_anchor
+from plugins.platforms.telegram.reply_anchor import (
+    DELIVERED_ANCHOR_KEY, REPLY_ANCHOR_KEY, carry_reply_anchor, new_reply_anchor, with_reply_anchor)
 from plugins.platforms.telegram.rich_delivery import is_rich_capability_error, is_rich_fallback_error, rich_message_payload
 from plugins.platforms.telegram.rich_markdown import RICH_EMAIL_TOKEN_RE
 from plugins.platforms.telegram.telegram_audio_meta import (
@@ -4719,8 +4720,15 @@ class TelegramAdapter(TelegramDailyQuotaMixin, TelegramProgressMixin, TelegramCo
     async def _resume_partial_send(
         self, chat_id: str, result: SendResult, *, reply_to: Optional[str], metadata: Optional[dict[str, Any]]) -> Optional[SendResult]:
         """Send only the chunks a partial ``send()`` could not deliver (``undelivered_chunks``, or the never-attempted
-        ``unattempted_chunks``), continuing the message-id sequence; ``None`` when no tail is certain-undelivered."""
+        ``unattempted_chunks``), continuing the message-id sequence; ``None`` when no tail is certain-undelivered.
+        The reply's first-part anchor, when one was delivered, rides along so the eventual success binds it."""
         raw = result.raw_response if isinstance(result.raw_response, dict) else {}
+        return carry_reply_anchor(await self._resume_partial_send_tail(
+            chat_id, result, raw, reply_to=reply_to, metadata=metadata), raw.get(DELIVERED_ANCHOR_KEY))
+
+    async def _resume_partial_send_tail(
+        self, chat_id: str, result: SendResult, raw: dict[str, Any], *, reply_to: Optional[str],
+        metadata: Optional[dict[str, Any]]) -> Optional[SendResult]:
         if raw.get("undelivered_rich_parts") and self._bot:  # a rich part that never left: resend it rich
             return await resume_rich_parts(self, chat_id, result, metadata)
         undelivered = raw.get("undelivered_chunks") or raw.get("unattempted_chunks")

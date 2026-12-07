@@ -11,6 +11,8 @@ import secrets
 from typing import Any
 
 REPLY_ANCHOR_KEY = "reply_anchor"
+# The first part's anchor on a partial split failure, so the resumed tail's success can still bind it.
+DELIVERED_ANCHOR_KEY = "delivered_reply_anchor"
 
 
 def new_reply_anchor() -> str:
@@ -20,3 +22,22 @@ def new_reply_anchor() -> str:
 def with_reply_anchor(rich_message: dict[str, Any], name: str) -> dict[str, Any]:
     """Return the rich message with one empty anchor appended; visible text is unchanged."""
     return {**rich_message, "markdown": f'{rich_message["markdown"]}\n\n<a name="{name}"></a>'}
+
+
+def carry_reply_anchor(result: Any, anchor: dict[str, Any] | None) -> Any:
+    """Keep an already-delivered first part's anchor on a later outcome of the same reply.
+
+    A success binds it only when its ``message_id`` is the anchored message; a failure keeps it under
+    ``DELIVERED_ANCHOR_KEY`` for the next resume. Anything else gets no anchor, never a guess.
+    """
+    if result is None or not isinstance(anchor, dict):
+        return result
+    raw = dict(result.raw_response) if isinstance(result.raw_response, dict) else {}
+    if not result.success:
+        raw[DELIVERED_ANCHOR_KEY] = anchor
+    elif str(result.message_id) == str(anchor.get("message_id")):
+        raw[REPLY_ANCHOR_KEY] = anchor  # a resume reports the first delivered id, the anchored part
+    else:
+        return result
+    result.raw_response = raw
+    return result

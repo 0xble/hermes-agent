@@ -179,3 +179,33 @@ async def test_split_reply_anchors_only_its_first_part():
     assert all("<a name=" not in m for m in _sent_markdowns(tail))
     assert _delivered_reply_anchor(resumed) is None
     print("PROOF (a, chunked): first part carries exactly 1 anchor bound to its message id; later and resumed parts none")
+
+
+@pytest.mark.asyncio
+async def test_split_reply_resumed_after_partial_failure_keeps_first_part_binding(monkeypatch):
+    """Part 1 lands anchored, part 2 never leaves, the retry resumes it: the reply still binds to part 1."""
+    import httpx
+    from plugins.platforms.telegram import rich_parts
+
+    ids = iter(range(700, 710))
+    calls = {"n": 0}
+
+    async def api(*_a, **_k):
+        calls["n"] += 1
+        if calls["n"] == 2:  # the 2nd part never reached Telegram (connect error), so it is resumable
+            raise httpx.ConnectError("connect failed")
+        return SimpleNamespace(message_id=next(ids))
+
+    adapter = _adapter(AsyncMock(side_effect=api))
+    monkeypatch.setattr(rich_parts, "_fitting_parts", lambda *_a: ["part one", "part two", "part three"])
+    monkeypatch.setattr(adapter, "_should_attempt_rich", lambda *_a, **_k: False)
+    monkeypatch.setattr(adapter, "_needs_rich_rendering", lambda *_a: True)
+    monkeypatch.setattr("gateway.platforms.base.asyncio.sleep", AsyncMock())
+    result = await adapter._send_with_retry(chat_id="12345", content="x" * 40000, reply_to="42", metadata=dict(TOPIC))
+
+    markdowns = _sent_markdowns(adapter)
+    assert result.success and calls["n"] == 4 and len(markdowns) == 4
+    (name,) = ANCHOR_TAG.findall(markdowns[0])
+    assert all("<a name=" not in m for m in markdowns[1:])
+    assert _delivered_reply_anchor(result) == {"name": name, "chat_id": "12345", "message_id": "700"}
+    print("PROOF (a, resumed): a split reply resumed after a partial failure still binds its first-part anchor")
