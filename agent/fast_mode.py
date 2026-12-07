@@ -36,6 +36,20 @@ SERVICE_TIER_WORDS: dict[str, str] = {
 FAST_ARG_ALIASES: dict[str, str] = {"ultra": "ultrafast"}
 
 
+def fast_mode_provider_identity(provider: Any, requested_provider: Any) -> str | None:
+    """Use a named custom entry when present, otherwise the resolved adapter.
+
+    ``requested_provider`` is ``auto`` for provider auto-detection, not a route
+    identity. Treating it as one makes the Fast gate disagree with the route
+    that actually serves the request.
+    """
+    resolved = provider.strip() if isinstance(provider, str) else ""
+    requested = requested_provider.strip() if isinstance(requested_provider, str) else ""
+    if requested and requested.lower() not in {"auto", "custom"}:
+        return requested
+    return resolved or None
+
+
 def parse_service_tier(raw: Any) -> str | None:
     """``agent.service_tier`` for a user/config word; None for normal and for unknown words."""
     value = str(raw or "").strip().lower()
@@ -102,17 +116,22 @@ def format_expiry_remaining(seconds: Any) -> str:
     return f"{hours}h {minutes}m" if hours else f"{minutes}m"
 
 
-def _gateway_fast_overlay(agent: Any, tier: str | None) -> dict[str, Any]:
+def fast_mode_base_url(api_mode: Any, base_url: Any, anthropic_base_url: Any) -> Any:
+    """Use the Messages endpoint when it differs from the generic client URL."""
+    return (anthropic_base_url or base_url) if api_mode == "anthropic_messages" else base_url
+
+
+def gateway_fast_overlay(agent: Any, tier: str | None) -> dict[str, Any]:
     """Resolve the Fast-owned wire overlay for one gateway agent and static tier."""
     if tier not in STATIC_TIERS:
         return {}
     from hermes_cli.models import resolve_fast_mode_overrides
-    base_url = getattr(agent, "base_url", None)
-    if getattr(agent, "api_mode", None) == "anthropic_messages":
-        base_url = getattr(agent, "_anthropic_base_url", None) or base_url
     return dict(resolve_fast_mode_overrides(
-        getattr(agent, "model", None), provider=getattr(agent, "provider", None),
-        base_url=base_url, tier=tier,
+        getattr(agent, "model", None),
+        provider=fast_mode_provider_identity(
+            getattr(agent, "provider", None), getattr(agent, "requested_provider", None)),
+        base_url=fast_mode_base_url(getattr(agent, "api_mode", None), getattr(agent, "base_url", None),
+                                    getattr(agent, "_anthropic_base_url", None)), tier=tier,
     ) or {})
 
 
@@ -127,7 +146,7 @@ def set_gateway_fast_expiry_state(
         expiry_at if isinstance(expiry_at, (int, float)) and not isinstance(expiry_at, bool) else 0.0
     )
     agent._gateway_session_fast_overlay = (
-        dict(overlay) if isinstance(overlay, dict) else _gateway_fast_overlay(agent, tier)
+        dict(overlay) if isinstance(overlay, dict) else gateway_fast_overlay(agent, tier)
     )
 
 
@@ -145,28 +164,41 @@ def effective_request_overrides(agent: Any) -> dict[str, Any]:
                 overrides.pop(key, None)
     if getattr(agent, "service_tier", None) in BOUNDED_MODES and time.monotonic() < getattr(agent, "_fast_until", 0.0):
         from hermes_cli.models import resolve_fast_mode_overrides
-        base_url = getattr(agent, "base_url", None)
-        if getattr(agent, "api_mode", None) == "anthropic_messages":
-            base_url = getattr(agent, "_anthropic_base_url", None) or base_url
-        overrides.update(
-            resolve_fast_mode_overrides(getattr(agent, "model", None), provider=getattr(agent, "provider", None), base_url=base_url) or {}
-        )
-    if "speed" in overrides and getattr(agent, "model", None) in (getattr(agent, "_fast_mode_unavailable_models", None) or ()):
+        overrides.update(resolve_fast_mode_overrides(
+            getattr(agent, "model", None),
+            provider=fast_mode_provider_identity(
+                getattr(agent, "provider", None), getattr(agent, "requested_provider", None)),
+            base_url=fast_mode_base_url(getattr(agent, "api_mode", None), getattr(agent, "base_url", None),
+                                        getattr(agent, "_anthropic_base_url", None))) or {})
+    unavailable = getattr(agent, "_fast_mode_unavailable_models", None)
+    if isinstance(unavailable, set) and getattr(agent, "model", None) in unavailable:
         overrides.pop("speed", None)
+        if overrides.get("service_tier") in STATIC_TIERS:
+            overrides.pop("service_tier", None)
     from agent.codex_service_tiers import apply_daybreak, negotiate_request_tier
     negotiate_request_tier(agent, overrides)
     apply_daybreak(agent, overrides)
     return overrides
 
 
+# CLIProxyAPI's pre-send refusal of a speed-tier request when every Codex account that could serve
+# it would bill purchased usage credits (its ``codex.credit-guard``).
+SPEED_TIER_PLAN_EXHAUSTED = "fast_tier_plan_exhausted"
+
+
 def fast_mode_unprovisioned(api_error: Any, api_kwargs: Any) -> bool:
-    """True for a 429 on a ``speed: "fast"`` request that can never succeed at fast speed: the
-    fast-mode limit header is 0 (no fast capacity for the model), or the body is Anthropic's
-    usage-credit refusal (the account has no credits for fast mode). Proxies may drop the limit
-    headers but relay the body, so both are checked. Waiting or rotating keys cannot help."""
+    """True for a 429 on a fast request that can never succeed at fast speed: the fast-mode limit
+    header is 0 (no fast capacity for the model), the body is Anthropic's usage-credit refusal (the
+    account has no credits for fast mode), or the proxy refused a ``service_tier`` request because
+    only credit-billed accounts remain. Proxies may drop the limit headers but relay the body, so
+    both are checked. Waiting or rotating keys cannot help."""
     if getattr(api_error, "status_code", None) != 429 or not isinstance(api_kwargs, dict):
         return False
-    if (api_kwargs.get("extra_body") or {}).get("speed") != "fast":
+    extra_body = api_kwargs.get("extra_body") or {}
+    tier = api_kwargs.get("service_tier") or extra_body.get("service_tier")
+    if tier in STATIC_TIERS and _error_code(api_error) == SPEED_TIER_PLAN_EXHAUSTED:
+        return True
+    if extra_body.get("speed") != "fast":
         return False
     if _fast_mode_credit_refusal(api_error):
         return True
@@ -174,6 +206,14 @@ def fast_mode_unprovisioned(api_error: Any, api_kwargs: Any) -> bool:
     if headers is None:
         return False
     return any(str(headers.get(name, "")).strip() == "0" for name in _FAST_LIMIT_HEADERS)
+
+
+def _error_code(api_error: Any) -> str | None:
+    body = getattr(api_error, "body", None)
+    if not isinstance(body, dict):
+        return None
+    error = body.get("error")
+    return (error.get("code") if isinstance(error, dict) else None) or body.get("code")
 
 
 def _fast_mode_credit_refusal(api_error: Any) -> bool:
@@ -186,8 +226,9 @@ def _fast_mode_credit_refusal(api_error: Any) -> bool:
 
 
 def mark_fast_mode_unavailable(agent: Any) -> bool:
-    """Stop sending ``speed`` for the current model for the rest of the session. False when the
-    model was already marked, so the caller retries at most once per model."""
+    """Stop sending ``speed`` and a static ``service_tier`` for the current model for the rest of
+    the session. False when the model was already marked, so the caller retries at most once per
+    model."""
     model = getattr(agent, "model", None)
     unavailable = getattr(agent, "_fast_mode_unavailable_models", None)
     if not isinstance(unavailable, set):

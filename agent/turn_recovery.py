@@ -129,12 +129,13 @@ def recover_before_classification(
         if _recovered:
             return True, active_system_prompt
 
-    # Anthropic fast mode that can never succeed (fast-mode limit header 0, or the usage-credit
-    # refusal): it says nothing about the key's standard-speed limits. Stop sending ``speed`` to
-    # this model and retry now, before credential rotation benches the key.
+    # Fast mode that can never succeed (Anthropic fast-mode limit header 0 or usage-credit refusal,
+    # or the proxy's refusal to bill a speed tier to Codex credits): it says nothing about the
+    # key's standard-speed limits. Stop sending the speed tier to this model and retry now,
+    # before credential rotation benches the key.
     if fast_mode_unprovisioned(api_error, api_kwargs) and mark_fast_mode_unavailable(agent):
-        _vlines(agent, f"⚠️  Fast mode isn't available for {agent.model} on this account — using standard speed for this session, retrying...")
-        logger.warning("%sFast mode: %s refused fast speed (no capacity or usage credits); standard speed for this session", agent.log_prefix, agent.model)
+        _vlines(agent, f"⚠️  Fast mode isn't available for {agent.model} right now — using standard speed for this session, retrying...")
+        logger.warning("%sFast mode: %s refused fast speed (no capacity, or only credit-billed accounts left); standard speed for this session", agent.log_prefix, agent.model)
         return True, active_system_prompt
 
     # Some providers 4xx on image_url content: record the (provider, model) and retry;
