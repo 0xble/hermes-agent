@@ -1194,10 +1194,14 @@ def camofox_handoff(account: str, task_id: Optional[str] = None, release: bool =
         status = exc.response.status_code if exc.response is not None else None
         if status == 404:
             return tool_error("This account is not configured as a shared visible identity on the Camofox server. Configure it there before handoff or release.", success=False)
+        action = "release" if release else "handoff"
         if status == 409:
-            action = "release" if release else "handoff"
             return tool_error(f"Camofox account {action} is currently busy; no task tab binding was changed. Retry the {action} later.", success=False)
-        return tool_error("Camofox account handoff/release failed; check the server and its authentication", success=False)
+        if status in (401, 403):
+            return tool_error("Camofox rejected the account handoff/release credentials; check CAMOFOX_API_KEY", success=False)
+        if status == 503:
+            return tool_error(f"Camofox timed out showing or hiding the account window; no task tab binding was changed. Retry the {action}.", success=False)
+        return tool_error(f"Camofox account {action} failed with a server error (HTTP {status}); check the Camofox server log", success=False)
     except requests.RequestException:
         return tool_error("Camofox account handoff/release failed; check the server connection", success=False)
     except ValueError as exc:

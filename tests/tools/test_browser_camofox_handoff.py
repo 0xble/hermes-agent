@@ -121,3 +121,17 @@ def test_open_reports_what_the_user_can_see(handoff, monkeypatch, payload, view,
         assert "userAction" not in result
     else:
         assert action in result["userAction"]
+
+
+@pytest.mark.parametrize("status,needle", [
+    (503, "timed out showing or hiding"),
+    (500, "HTTP 500"),
+    (401, "credentials"),
+])
+def test_open_failure_names_the_actual_cause(handoff, monkeypatch, status, needle):
+    cf, session = handoff
+    monkeypatch.setattr(cf, "_post", Mock(side_effect=_conflict({"error": "x"}, status)))
+    result = json.loads(cf.camofox_handoff("test", "test-task"))
+    assert result["success"] is False
+    assert needle in result["error"]
+    assert session["tab_id"] == "owned-tab"
