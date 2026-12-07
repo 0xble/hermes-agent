@@ -228,25 +228,46 @@ def test_a_pin_spares_every_unpinned_segment_of_its_chat(tmp_path, monkeypatch, 
         release_or_close(db)
 
 
-def test_write_lock_queries_stay_on_primary_keys(tmp_path):
+@pytest.mark.parametrize("analyzed", [False, True])
+def test_write_lock_queries_stay_on_primary_keys(tmp_path, analyzed):
     import hermes_state_compacted_retention as retention
-    from tools.tool_result_storage import SPILLOVER_SQL_FILTER
+    from hermes_state_media import retire_spillover
 
     db = acquire(tmp_path / "state.db")
     try:
+        if analyzed:
+            # One huge session in the stats invites the planner onto a session index range.
+            db.create_session("s", source="cli")
+            db._execute_write(lambda conn: conn.executemany(
+                "INSERT INTO messages(session_id, role, content, timestamp, active, compacted) "
+                "VALUES ('s', 'user', 'spillover x', ?, 0, 1)", [(float(i),) for i in range(2000)]))
+            db._execute_write(lambda conn: conn.execute("ANALYZE"))
         markers = ",".join("?" for _ in range(16))
         with db._read_ctx() as conn:
             def plan(sql, params):
                 return [row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + sql, params)]
             pinned = plan(retention._LINEAGE_PINNED_SQL, ("s", "s"))
             eligible = plan(retention._ELIGIBLE_SQL.format(markers=markers), (*range(16), "s", 1.0, "s", 1.0))
-            spill = plan(f"SELECT content, api_content FROM messages WHERE session_id IN (?)"
-                         f" AND {SPILLOVER_SQL_FILTER} AND id IN ({markers})", ("s", *range(16)))
-        # No full scan of sessions or messages while the writer is held, with no ANALYZE stats.
-        assert not any(step.startswith("SCAN s") or step == "SCAN sessions" for step in pinned), pinned
-        assert any("SEARCH child USING INDEX idx_sessions_parent" in step for step in pinned), pinned
-        assert eligible[0] == "SEARCH messages USING INTEGER PRIMARY KEY (rowid=?)", eligible
-        assert all("SCAN messages" not in step for step in spill), spill
+        # The spillover read retention issues inside its delete transaction, captured verbatim.
+        spill_sql = []
+
+        def capture(conn):
+            conn.set_trace_callback(lambda sql: spill_sql.append(sql) if sql.startswith("SELECT") else None)
+            try:
+                retire_spillover(conn, ["s"], message_ids=list(range(1, 17)))
+            finally:
+                conn.set_trace_callback(None)
+            conn.execute("SELECT 1")  # keep the write transaction non-empty
+            return [row[3] for sql in spill_sql for row in conn.execute("EXPLAIN QUERY PLAN " + sql)]
+        spill = db._execute_write(capture)
+        # The spillover read stays on the bound rowids even when stats favour a session range.
+        assert spill and spill[0] == "SEARCH messages USING INTEGER PRIMARY KEY (rowid=?)", spill
+        if not analyzed:
+            # Hermes never runs ANALYZE, so the live planner sees no stats: no full scan of
+            # sessions or messages while the writer is held.
+            assert not any(step.startswith("SCAN s") or step == "SCAN sessions" for step in pinned), pinned
+            assert any("SEARCH child USING INDEX idx_sessions_parent" in step for step in pinned), pinned
+            assert eligible[0] == "SEARCH messages USING INTEGER PRIMARY KEY (rowid=?)", eligible
     finally:
         release_or_close(db)
 
