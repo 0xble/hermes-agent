@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- card mapping persistence and validation extend this established SQLite facade; the mapping module owns route resolution.
 """SQLite-backed Kanban board shared across profiles (the cross-profile coordination primitive).
 
 Lives under the shared Hermes root: ``default`` board DB at ``<root>/kanban.db`` (pre-boards
