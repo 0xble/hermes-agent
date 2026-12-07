@@ -373,3 +373,37 @@ def test_concurrent_local_proxy_watchdog_uses_cloud_patience(capabilities, stale
         assert call._stream_stale_timeout < 900.0
     else:
         assert call._stream_stale_timeout == expected_stale
+
+
+@pytest.mark.parametrize(("capabilities", "local_grace"), [
+    ("    capabilities:\n      concurrent_requests: true\n", False),
+    ("", True),
+])
+@pytest.mark.parametrize("api_mode", ["chat_completions", "codex_responses"])
+def test_concurrent_local_proxy_non_stream_stale_uses_cloud_patience(capabilities, local_grace, api_mode, monkeypatch):
+    """The buffered (worker and inline cron) stale budgets follow the same rule as the stream
+    watchdog: a proxy declaring ``concurrent_requests`` gets a finite cloud budget, while a
+    single-slot local server keeps no kill at all. The model has no reasoning
+    stale floor, so only the local/cloud split decides the budget."""
+    from agent.chat_completion_helpers import _resolve_direct_stale_timeout
+    from hermes_constants import get_hermes_home
+    from run_agent import AIAgent
+
+    for key in ("HERMES_API_CALL_STALE_TIMEOUT", "HERMES_STREAM_STALE_TIMEOUT", "HERMES_CODEX_HARD_TIMEOUT_SECONDS"):
+        monkeypatch.delenv(key, raising=False)
+    (get_hermes_home() / "config.yaml").write_text(
+        f"providers:\n  claude-proxy:\n    base_url: {PROXY_URL}\n{capabilities}"
+    )
+    with patch("model_tools.get_tool_definitions", return_value=[]), \
+            patch("model_tools.check_toolset_requirements", return_value={}):
+        agent = AIAgent(provider="custom:claude-proxy", model="local-model", api_key="fixture",
+                        base_url=PROXY_URL, api_mode=api_mode, enabled_toolsets=[], quiet_mode=True,
+                        skip_context_files=True, skip_memory=True, platform="cron")
+    api_kwargs = {"model": agent.model, "messages": [{"role": "user", "content": "hi"}]}
+    worker = agent._compute_non_stream_stale_timeout(api_kwargs)
+    inline = _resolve_direct_stale_timeout(agent, api_kwargs)
+    if local_grace:
+        assert worker == inline == float("inf")
+    else:
+        assert math.isfinite(worker) and math.isfinite(inline)
+        assert inline <= 900.0
