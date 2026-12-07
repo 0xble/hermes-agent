@@ -16,6 +16,7 @@ worker is gone, or that fails its handshake, keeps today's verdict: the admissio
 """
 import asyncio
 import contextlib
+import functools
 import json
 import logging
 import os
@@ -68,6 +69,18 @@ def drop_record(conn, execution_id):
     conn.execute('DELETE FROM state_meta WHERE key=?', (RECORD_PREFIX + execution_id,))
 
 
+def fence_stop(db, execution_id):
+    """A Stop reached this worker: mark its record so no later owner re-adopts the turn (the Stop
+    itself lives only in this owner's memory, which a crash loses). An UPDATE, never an insert: a
+    record the terminal transition already dropped stays gone."""
+    try:
+        db._execute_write(lambda conn: conn.execute(
+            "UPDATE state_meta SET value=json_set(value,'$.stopped',json('true')) WHERE key=?",
+            (RECORD_PREFIX + execution_id,)))
+    except Exception:  # health: allow BLE001 -- the Stop itself still proceeds; the boot fence then spares it
+        logger.warning('Could not record Stop for detached managed worker %s', execution_id, exc_info=True)
+
+
 def _worker_alive(record):
     import psutil
     from hermes_cli.process_identity import worker_birth
@@ -81,12 +94,17 @@ def _worker_alive(record):
 
 def spare_live_workers(db, epoch):
     """Boot fence, before ``recover_session_inputs``: move each live recorded worker's execution,
-    its delegated children and its still-started admission to ``epoch``; forget dead records.
-    Returns the spared records."""
+    its delegated children and its still-started admission to ``epoch``; forget dead records. A
+    worker a Stop reached (``fence_stop``) is never spared: its group is ended and its admission
+    recovers ``unknown``. Returns the spared records."""
     with db._read_ctx() as conn:
         records = [json.loads(value) for (value,) in conn.execute(
             'SELECT value FROM state_meta WHERE key>=? AND key<?', (RECORD_PREFIX, RECORD_PREFIX[:-1] + '/'))]
-    alive = {record['execution_id']: _worker_alive(record) for record in records}
+    for record in records:
+        if record.get('stopped') is True:
+            kill_recorded(record)
+    alive = {record['execution_id']: record.get('stopped') is not True and _worker_alive(record)
+             for record in records}
 
     def write(conn):
         spared = []
@@ -256,6 +274,7 @@ async def reattach(authority, ref, row, record, worker_class):
         raise RuntimeStoreError('managed_worker_lost') from exc
     worker = worker_class(AdoptedProcess(sock, record))
     worker.worker, worker.detachable = (record['pid'], record['birth']), True
+    worker.on_stop = functools.partial(fence_stop, authority.db, record['execution_id'])
     workers = getattr(authority, '_managed_workers', None)
     if workers is None:
         workers = authority._managed_workers = {}
