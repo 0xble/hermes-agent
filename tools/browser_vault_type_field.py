@@ -107,16 +107,116 @@ def _protected_post(browser_key: str, ref: str, text: str, origin: str,
         return reply
 
 
+class _Refused(Exception):
+    """A finished refusal payload; raised so each phase stays a straight line."""
+
+    def __init__(self, payload: str) -> None:
+        super().__init__("refused")
+        self.payload = payload
+
+
+def _card_backend(handle: str, effective_task_id: str):
+    """The unlocked backend and payment metadata for ``handle``, or a refusal."""
+    from agent.vault_backends import UnlockRequired, backend_for_handle
+    from tools import browser_vault_tool as vault
+
+    backend = backend_for_handle(handle)
+    if backend is None:
+        raise _Refused(_refuse("unknown_handle", f"No vault item with handle {handle!r}. Use browser_vault action=list."))
+    if refusal := vault._browser_account_refusal(backend, effective_task_id):
+        raise _Refused(refusal)
+    if backend.needs_unlock and not backend.is_unlocked():
+        unlocked = json.loads(vault.browser_vault_unlock(backend.name))
+        if not unlocked.get("success"):
+            raise _Refused(json.dumps(unlocked))
+    try:
+        _raw, _saved, meta = vault._fill_metadata(backend, handle)
+    except UnlockRequired:
+        raise _Refused(_refuse("unlock_required", f"{backend.display_name} locked again; call browser_vault action=unlock."))
+    if meta is None or meta.kind != "payment":
+        raise _Refused(_refuse("not_a_card", "type_field takes a payment card handle from browser_vault action=list."))
+    return backend, meta
+
+
+def _authorize(backend, handle: str, meta, browser_key: str, effective_task_id: str):
+    """Bind the card to the current page and take the payment confirmation (once per card and page)."""
+    from agent.vault_store import origin_matches_lookup
+    from tools import browser_vault_tool as vault
+
+    page_origin = vault._current_page_origin(browser_key)
+    if not page_origin:
+        raise _Refused(_refuse("no_origin", "Could not determine the current page origin. Navigate to the checkout first."))
+    allowed = list(meta.allowed_origins) or ([str(meta.origin)] if meta.origin else [])
+    if allowed and not any(origin_matches_lookup(saved, page_origin, kind="payment") for saved in allowed):
+        raise _Refused(_refuse("origin_mismatch", f"Refused: {page_origin} is not this card's saved origin."))
+    if not allowed and not backend.binds_cards_to_page:
+        raise _Refused(_refuse("no_origin", f"Vault item {handle!r} has no bound origin."))
+    retry_key = vault._payment_retry_key(effective_task_id, page_origin)
+    if vault._payment_retry_blocked(retry_key):
+        raise _Refused(_refuse("payment_retry_refused",
+                               "Card confirmation was declined or unanswered on this origin. "
+                               "Do not retry; hand card entry to the user."))
+    consent_key = (hermes_home_key(), browser_key, handle, page_origin)
+    if not _consented(consent_key):
+        decision = vault._confirm_payment_fill(meta.label, page_origin)
+        if decision != "accept":
+            raise _Refused(vault._payment_fill_refusal(decision, retry_key))
+        _remember_consent(consent_key)
+    if not allowed:
+        from dataclasses import replace
+        meta = replace(meta, origin=page_origin, allowed_origins=(page_origin,))
+    return page_origin, meta
+
+
+def _register(secret, field: str, value: str, browser_key: str, page_origin: str) -> None:
+    """Register before the write so no later browser output can echo the value, and mark the
+    session so pixel captures are refused while the card is on the page."""
+    from agent.redact import mark_vault_card_tab, register_vault_card_component, register_vault_redaction_value
+    from tools.browser_vault_payment import register_redaction
+
+    register_redaction(secret, browser_key, page_origin, register_vault_redaction_value)
+    if field in ("card_number", "cvc"):
+        register_vault_redaction_value(value)
+    else:
+        component = "exp_year" if field == "exp_year_2digit" else field
+        register_vault_card_component(component, value, tab=browser_key, origin=page_origin)
+    mark_vault_card_tab(browser_key, page_origin)
+
+
+def _write(backend, handle: str, meta, field: str, ref: str, page_origin: str,
+           browser_key: str, effective_task_id: str) -> dict[str, Any]:
+    """Resolve the one field inside the backend's fill context and post it to the ref."""
+    from agent.vault_backends import UnlockRequired
+    from tools import browser_vault_tool as vault
+    from tools.browser_vault_context import snapshot_refusal
+
+    tokens, build = _FIELDS[field]
+    with backend.fill_context():
+        if (refusal := snapshot_refusal(backend, handle, meta, page_origin)) is not None:
+            raise _Refused(json.dumps(refusal))
+        try:
+            secret = backend.resolve_secret(handle)
+            value = build(secret)
+        except UnlockRequired:
+            raise _Refused(_refuse("unlock_required", f"{backend.display_name} locked again; call browser_vault action=unlock."))
+        except (KeyError, ValueError, TypeError):
+            value = ""
+        if not value:
+            raise _Refused(_refuse("field_unavailable", f"The saved card has no usable {field}."))
+        _register(secret, field, value, browser_key, page_origin)
+        if refusal := vault._browser_account_refusal(backend, effective_task_id):
+            raise _Refused(refusal)
+        result = _protected_post(browser_key, ref, value, page_origin, tokens)
+    if isinstance(result, str):
+        raise _Refused(result)
+    return result
+
+
 @plugin_errors_as_refusal
 def browser_vault_type_field(handle: str, field: str, ref: str, task_id: Optional[str] = None) -> str:
     """Type one card field from ``handle`` into ``ref`` on the bound merchant page or its processor frame."""
-    from agent.redact import mark_vault_card_tab, register_vault_card_component, register_vault_redaction_value
-    from agent.vault_backends import UnlockRequired, backend_for_handle
-    from agent.vault_store import origin_matches_lookup
     from tools import browser_camofox as camofox
     from tools import browser_vault_tool as vault
-    from tools.browser_vault_context import snapshot_refusal
-    from tools.browser_vault_payment import register_redaction
 
     if field not in _FIELDS:
         return _refuse("invalid_field", f"field must be one of: {', '.join(FIELDS)}.")
@@ -128,83 +228,17 @@ def browser_vault_type_field(handle: str, field: str, ref: str, task_id: Optiona
 
     effective_task_id = task_id or "default"
     browser_key = vault._browser_key(effective_task_id)
-    backend = backend_for_handle(handle)
-    if backend is None:
-        return _refuse("unknown_handle", f"No vault item with handle {handle!r}. Use browser_vault action=list.")
-    if refusal := vault._browser_account_refusal(backend, effective_task_id):
-        return refusal
-    if backend.needs_unlock and not backend.is_unlocked():
-        unlocked = json.loads(vault.browser_vault_unlock(backend.name))
-        if not unlocked.get("success"):
-            return json.dumps(unlocked)
     try:
-        _raw, _saved, meta = vault._fill_metadata(backend, handle)
-    except UnlockRequired:
-        return _refuse("unlock_required", f"{backend.display_name} locked again; call browser_vault action=unlock.")
-    if meta is None or meta.kind != "payment":
-        return _refuse("not_a_card", "type_field takes a payment card handle from browser_vault action=list.")
-
-    def discard() -> None:
+        backend, meta = _card_backend(handle, effective_task_id)
+    except _Refused as refused:
+        return refused.payload
+    try:
+        page_origin, meta = _authorize(backend, handle, meta, browser_key, effective_task_id)
+        result = _write(backend, handle, meta, field, ref, page_origin, browser_key, effective_task_id)
+    except _Refused as refused:
         if callable(getattr(backend, "discard_fill_metadata", None)):
             backend.discard_fill_metadata(handle)
-
-    page_origin = vault._current_page_origin(browser_key)
-    if not page_origin:
-        discard()
-        return _refuse("no_origin", "Could not determine the current page origin. Navigate to the checkout first.")
-    allowed = list(meta.allowed_origins) or ([str(meta.origin)] if meta.origin else [])
-    if allowed and not any(origin_matches_lookup(saved, page_origin, kind="payment") for saved in allowed):
-        discard()
-        return _refuse("origin_mismatch", f"Refused: {page_origin} is not this card's saved origin.")
-    if not allowed and not backend.binds_cards_to_page:
-        discard()
-        return _refuse("no_origin", f"Vault item {handle!r} has no bound origin.")
-
-    retry_key = vault._payment_retry_key(effective_task_id, page_origin)
-    if vault._payment_retry_blocked(retry_key):
-        discard()
-        return _refuse("payment_retry_refused",
-                       "Card confirmation was declined or unanswered on this origin. Do not retry; hand card entry to the user.")
-    consent_key = (hermes_home_key(), browser_key, handle, page_origin)
-    if not _consented(consent_key):
-        decision = vault._confirm_payment_fill(meta.label, page_origin)
-        if decision != "accept":
-            discard()
-            return vault._payment_fill_refusal(decision, retry_key)
-        _remember_consent(consent_key)
-
-    tokens, build = _FIELDS[field]
-    with backend.fill_context():
-        if not allowed:
-            from dataclasses import replace
-            meta = replace(meta, origin=page_origin, allowed_origins=(page_origin,))
-        refusal = snapshot_refusal(backend, handle, meta, page_origin)
-        if refusal is not None:
-            discard()
-            return json.dumps(refusal)
-        try:
-            secret = backend.resolve_secret(handle)
-            value = build(secret)
-        except UnlockRequired:
-            return _refuse("unlock_required", f"{backend.display_name} locked again; call browser_vault action=unlock.")
-        except (KeyError, ValueError, TypeError):
-            return _refuse("field_unavailable", f"The saved card has no usable {field}.")
-        if not value:
-            return _refuse("field_unavailable", f"The saved card has no usable {field}.")
-        # Register before the write so no later browser output can echo the value,
-        # and mark the session so pixel captures are refused while the card is on the page.
-        register_redaction(secret, browser_key, page_origin, register_vault_redaction_value)
-        if field in ("card_number", "cvc"):
-            register_vault_redaction_value(value)
-        else:
-            component = "exp_year" if field == "exp_year_2digit" else field
-            register_vault_card_component(component, value, tab=browser_key, origin=page_origin)
-        mark_vault_card_tab(browser_key, page_origin)
-        if refusal := vault._browser_account_refusal(backend, effective_task_id):
-            return refusal
-        result = _protected_post(browser_key, ref, value, page_origin, tokens)
-    if isinstance(result, str):
-        return result
+        return refused.payload
     filled = result.get("filled") is True
     out = {"success": filled, "field": field, "ref": ref, "control": result.get("kind"), "origin": page_origin,
            "backend": backend.name}
