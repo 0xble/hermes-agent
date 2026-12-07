@@ -67,15 +67,17 @@ def _state_path() -> Path:
 
 
 def is_background_turn(agent: Any) -> bool:
-    """True for kanban, cron, subagent, side-agent and batch turns no user has steered."""
-    if getattr(agent, "_turn_user_intervened", False) or getattr(agent, "_turn_origin", None) == "side_question":
+    """True for kanban, cron, subagent, side-agent, batch and background-review turns no user has steered."""
+    origin = getattr(agent, "_turn_origin", None)
+    if getattr(agent, "_turn_user_intervened", False) or origin == "side_question":
         return False
     from agent.delegation_context import owned_kanban_task
     if owned_kanban_task():
         return True
     platform = str(getattr(agent, "platform", "") or "").strip().lower()
     return (
-        platform in _BACKGROUND_PLATFORMS
+        origin == "background_review"  # memory/skill review and curator forks of a finished turn
+        or platform in _BACKGROUND_PLATFORMS
         or bool(getattr(agent, "is_subagent", False))
         or bool(getattr(agent, "_delegate_depth", 0))
         or getattr(agent, "side_agent", False) is True
@@ -146,7 +148,8 @@ def _finite(value: Any) -> TypeGuard[float]:
 def _prune(state: dict[str, Any], now: float) -> None:
     permits = state["permits"]
     for permit_id, permit in list(permits.items()):
-        started = permit.get("started_at") if isinstance(permit, dict) else None
+        well_formed = isinstance(permit, dict) and isinstance(permit.get("keys"), list)
+        started = permit.get("started_at") if well_formed else None
         if not _finite(started) or now - started > PERMIT_STALE_S or not _pid_alive(permit.get("pid")):
             del permits[permit_id]
     domains = state["domains"]
@@ -162,7 +165,7 @@ def _prune(state: dict[str, Any], now: float) -> None:
 
 
 def _in_flight(state: dict[str, Any], key: str) -> int:
-    return sum(1 for permit in state["permits"].values() if key in (permit.get("keys") or ()))
+    return sum(1 for permit in state["permits"].values() if key in permit["keys"])
 
 
 def _limit(record: Optional[dict[str, Any]]) -> Optional[float]:
@@ -195,7 +198,8 @@ def _grow(state: dict[str, Any], key: str, *, in_flight: int, now: float) -> Non
     limit = _limit(record)
     if limit is None or in_flight * 2 < limit:
         return  # unlimited, or not using enough of the limit to learn anything about it
-    successes = int(record.get("successes") or 0) + 1
+    prior = record.get("successes")
+    successes = (int(prior) if _finite(prior) else 0) + 1
     if successes >= limit:
         record.update(limit=limit + 1, successes=0)
         logger.info("Background admission for %s grew to %d", key, int(limit + 1))
@@ -230,7 +234,10 @@ def try_acquire(agent: Any, keys: tuple[str, ...]) -> Optional[bool]:
 
 
 def release_background_attempt(agent: Any, *, succeeded: bool = False) -> None:
-    """Return the attempt's permit; a success grows its domains or, on a latency spike, cuts them."""
+    """Return the attempt's permit; a success grows its domains or, on a latency spike, cuts its route.
+
+    Latency is judged per route only: an account's models have different speeds, and only an
+    account rate limit is evidence against the whole account."""
     held = getattr(agent, "_background_permit", None)
     if not held:
         return
@@ -248,9 +255,9 @@ def release_background_attempt(agent: Any, *, succeeded: bool = False) -> None:
             state["permits"].pop(permit_id, None)
             if not succeeded:
                 return
-            for key in keys:
+            for index, key in enumerate(keys):
                 record = state["domains"].setdefault(key, {"updated_at": now})
-                if ttfb is not None and ttfb >= 0 and _latency_spiked(record, ttfb):
+                if index == 0 and ttfb is not None and ttfb >= 0 and _latency_spiked(record, ttfb):
                     _cut(state, key, started_at=started, now=now, cause=f"first byte after {ttfb:.0f}s")
                 else:
                     _grow(state, key, in_flight=counts[key], now=now)
