@@ -3294,6 +3294,9 @@
     const [priority, setPriority] = useState(0);
     const [parent, setParent] = useState("");
     const [skills, setSkills] = useState("");
+    // The model_map role that runs the card; the server refuses a blank or
+    // unknown one and its error lists the valid roles.
+    const [mapping, setMapping] = useState("");
     // A board with a configured workdir defaults to a persistent workspace:
     // worktree for git repositories, dir for ordinary directories. Boards
     // without one keep scratch for disposable research and ops tasks.
@@ -3318,6 +3321,7 @@
         priority: Number(priority) || 0,
         triage: props.columnName === "triage",
       };
+      if (mapping.trim()) body.mapping = mapping.trim();
       if (parent) body.parents = [parent];
       // Parse comma-separated skills into a clean list. Blank = no
       // extras (omit key so backend leaves it null). The dispatcher
@@ -3342,7 +3346,7 @@
         if (Number.isFinite(gmt) && gmt > 0) body.goal_max_turns = gmt;
       }
       props.onSubmit(body);
-      setTitle(""); setAssignee(""); setPriority(0); setParent(""); setSkills("");
+      setTitle(""); setAssignee(""); setPriority(0); setParent(""); setSkills(""); setMapping("");
       setWorkspaceKind(defaultWorkspaceKind); setWorkspacePath(defaultWorkspacePath);
       setGoalMode(false); setGoalMaxTurns("");
     };
@@ -3420,6 +3424,19 @@
                 title: "Priority. Higher-priority tasks are claimed first by the dispatcher. 0 = default.",
               }),
             ),
+          ),
+          h("div", { className: "flex flex-col gap-1" },
+            fieldLabel(tx(t, "mappingLabel", "Mapping"),
+              tx(t, "mappingLabelHint", "(required role: model, effort and fallbacks)")),
+            h(Input, {
+              value: mapping,
+              onChange: function (e) { setMapping(e.target.value); },
+              placeholder: "capacity, coding, research…",
+              className: "h-8 text-sm",
+              autoCapitalize: "off",
+              autoCorrect: "off",
+              spellCheck: false,
+            }),
           ),
           h("div", { className: "flex flex-col gap-1" },
             fieldLabel(tx(t, "skillsLabel", "Skills"),
