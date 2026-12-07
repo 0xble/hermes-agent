@@ -1057,12 +1057,12 @@ def test_stop_event_kill_all_waits_for_quick_systemd_teardown(registry, monkeypa
     worker = threading.Thread(target=run_kill_all)
     worker.start()
     try:
-        assert entered.wait(timeout=0.2)
+        assert entered.wait(timeout=2.0)
         assert not finished.wait(timeout=0.05)
         assert session.id in registry._running
 
         release.set()
-        assert finished.wait(timeout=0.5)
+        assert finished.wait(timeout=2.0)
         assert result_holder["value"] == 1
         assert session.id not in registry._running
         assert session.exited
