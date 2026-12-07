@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import threading
 from unittest.mock import MagicMock
 
@@ -134,6 +135,7 @@ def test_shutdown_interrupt_reaches_a_managed_worker_without_a_message_parameter
     worker = object.__new__(ManagedWorker)
     frames = []
     worker.control = frames.append
+    worker.handed_off, worker.stop_cause, worker.stop = False, None, asyncio.Event()
 
     assert request_hard_interrupt(worker, "Profile stopping", tool_reason="gateway shutdown",
                                   interrupt_source="system") is True
