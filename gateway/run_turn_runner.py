@@ -432,9 +432,10 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
         # stream, never the projected block). getattr: a partial test runner has no resolver → stream.
         _resolve_reasoning = getattr(self._runner, "_show_reasoning_for_source", None)
         _reasoning_leads = bool(_resolve_reasoning(ctx.source)) if callable(_resolve_reasoning) else False
-        want_stream_deltas = (not held and not ctx.scheduled_heartbeat and not _reasoning_leads
+        show_activity = not held and not (ctx.scheduled_heartbeat or getattr(ctx, "quiet_progress", False))
+        want_stream_deltas = (show_activity and not _reasoning_leads
                               and scfg.enabled_for(plat_streaming))
-        want_interim_messages = bool(ctx.interim_assistant_messages_enabled) and not ctx.scheduled_heartbeat and not held
+        want_interim_messages = show_activity and bool(ctx.interim_assistant_messages_enabled)
         if want_stream_deltas or want_interim_messages:
             try:
                 from gateway.stream_consumer import GatewayStreamConsumer
