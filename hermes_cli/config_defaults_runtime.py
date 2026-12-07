@@ -88,6 +88,11 @@ DEFAULT_QUOTA_ROUTING = {
     # The concrete Grok route admitted in its final 48 hours, and the burn job's state directory
     # ("" = <HERMES_HOME>/state/quota-burn) with its sample interval.
     "grok": {"provider": "", "model": "", "state_dir": "", "poll_interval_seconds": 300},
+    # The .env variable holding the CLIProxyAPI client key with the ``retry-owner`` attribute. Only a
+    # Kanban worker's own turn requests send it; "" keeps every request on the ordinary key.
+    "retry_owner_key_env": "",
+    # After the first typed defer, the worker drops the retry-owner key once this many seconds pass.
+    "retry_owner_deadline_seconds": 1800,
 }
 
 BACKGROUND_WORK_DEFAULTS = {"quota_routing": DEFAULT_QUOTA_ROUTING, "kanban": KANBAN_DEFAULTS}

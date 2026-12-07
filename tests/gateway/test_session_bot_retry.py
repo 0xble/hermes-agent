@@ -295,20 +295,28 @@ async def test_receipt_file_stays_pending_while_a_draining_owner_leaves_the_retr
 
 
 @pytest.mark.asyncio
-async def test_mailbox_file_lock_held_elsewhere_never_stalls_the_owner_loop(bot):
+async def test_mailbox_file_lock_held_elsewhere_never_stalls_the_owner_loop(bot, monkeypatch):
     """The cross-process mailbox lock guards one receipt write, taken off the event loop: a DM
     runner (another process) holding it delays only that write, never every other session, socket
     and delivery on the owner's loop, and never across an admission await."""
     import sys
     import threading
-    import time
+    import tools.bot_live_delivery as live_delivery
     from gateway.session_bot import deliver
     from hermes_cli.active_sessions import _FileLock
     from tools.bot_live_delivery import _locked, _root
+    from tests.loop_progress import LoopProgressProbe
     with _locked(bot.home):
         pass
     from tests.waiting import async_wait_until
     held, release = threading.Event(), threading.Event()
+    probe = LoopProgressProbe()
+
+    class ProbedLock(_FileLock):
+        def __enter__(self):
+            probe.hold('the mailbox receipt write')
+            return super().__enter__()
+    monkeypatch.setattr(live_delivery, '_FileLock', ProbedLock)
 
     def foreign_holder():
         with _FileLock(_root(bot.home) / '.lock'):
@@ -329,11 +337,11 @@ async def test_mailbox_file_lock_held_elsewhere_never_stalls_the_owner_loop(bot)
                 frame = frame.f_back
         return False
     delivering = asyncio.create_task(deliver(bot.connection, dict(id=KEY, profile='default', message='ping')))
-    started = time.monotonic()
-    # The loop keeps polling while the write waits off it; a write on the loop would block every poll.
-    await async_wait_until(queued_behind_holder, timeout=10, what='the mailbox write to wait off the loop')
-    loop_stall = time.monotonic() - started
-    release.set()
+    try:
+        await probe.measured('the mailbox receipt write')
+        probe.assert_kept_serving('the mailbox receipt write')
+        await async_wait_until(queued_behind_holder, timeout=10, what='the mailbox write to wait behind the holder')
+    finally:
+        release.set()
     receipt = await asyncio.wait_for(delivering, 5)
-    assert loop_stall < 0.5, f'event loop blocked {loop_stall:.2f}s behind a foreign mailbox lock holder'
     assert receipt['status'] in {'queued', 'claimed', 'settled'}, receipt

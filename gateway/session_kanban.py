@@ -41,6 +41,7 @@ def build_kanban_policy(connection, params, config):
             if bound and json.loads(bound[0])['request_id'] != 'kanban:' + json.dumps([board, task.id, task.current_run_id], separators=(',', ':')):
                 raise AuthorityRefusal('stale_kanban_claim')
             context = kb.build_worker_context(conn, task.id)
+            checkpoint = _prior_checkpoint(conn, task)
             skills = list(task.skills or ())
             if kb._retry_status_for_run(conn, task.id, task.current_run_id) == 'review':
                 # Same rule as the dispatcher's review lane: the reviewer always loads sdlc-review.
@@ -50,7 +51,17 @@ def build_kanban_policy(connection, params, config):
     cwd = task.workspace_path
     private = {}
     policy = kanban_launch_policy(task, cwd, config, private, path=path)
-    quota = _admit_kanban(connection, params, board, task, policy, config)
+    if checkpoint is not None and checkpoint.get('uncertain'):
+        # Never resume a tool whose external effect cannot be proved. Park for reconciliation.
+        from hermes_cli.kanban_db_connect import connect_closing
+        with connect_closing(path) as conn:
+            kb.block_task(conn, task.id, kind='needs_input', expected_run_id=task.current_run_id,
+                          reason=f"quota defer left an uncertain tool effect in session {checkpoint.get('session_id')}: "
+                                 'reconcile it, then unblock')
+        raise AuthorityRefusal('stale_kanban_claim', detail='uncertain_checkpoint_parked')
+    quota = (checkpoint['quota_admission'] if checkpoint is not None
+             and checkpoint.get('quota_admission') is not None
+             else _admit_kanban(connection, params, board, task, policy, config))
     if quota is not None and quota['route'] is not None and (quota['route']['provider'], quota['route']['model']) != (policy.provider, policy.model):
         private = {}
         policy = kanban_launch_policy(task, cwd, config, private, path=path,
@@ -62,7 +73,9 @@ def build_kanban_policy(connection, params, config):
         max_runtime_seconds=task.max_runtime_seconds, accept_hooks=True,
         background_request_class=(isinstance(config.get('kanban'), dict)
                                   and config['kanban'].get('background_request_class') is True),
-        **({'quota_admission': quota} if quota is not None else {}))
+        **({'quota_admission': quota} if quota is not None else {}),
+        **({'resume_session_id': checkpoint['session_id'], 'quota_first_defer_at': checkpoint.get('first_defer_at')}
+           if checkpoint is not None else {}))
     context['db'] = str(path)
     request = json.loads(policy.request_json)
     request.update(source='kanban', board=board, task_id=task.id, run_id=task.current_run_id)
@@ -97,6 +110,39 @@ def kanban_launch_policy(task, cwd, config, private=None, *, path=None, route=No
             raise AuthorityRefusal('invalid_params', field='model', detail=missing_model_detail(task.assignee, get_hermes_home()))
         policy = replace(policy, model=model)
     return policy
+
+
+def _seed_from_checkpoint(store, source, target):
+    """Copy the deferred run's live transcript, including completed tool results, into a new
+    session exactly once. Existing restored content wins."""
+    sqlite_store = store._bound_store()
+    holder = sqlite_store.holder()
+    from persistence.sqlite.conversation._store.messages import _clone_message_rows, _tail_rows_after_watermark
+
+    def seed(conn):
+        if conn.execute('SELECT 1 FROM messages WHERE session_id=? LIMIT 1', (target,)).fetchone():
+            return
+        ids, tools = _tail_rows_after_watermark(holder, conn,
+            'SELECT id,tool_calls FROM messages WHERE session_id=? AND active=1 ORDER BY id', (source,))
+        if ids:
+            _clone_message_rows(holder, conn, ids, session_id=target)
+            conn.execute('UPDATE sessions SET message_count=?,tool_call_count=? WHERE id=?',
+                         (len(ids), tools, target))
+
+    holder._execute_write(seed, session_ids=(target,), skip_result=None)
+
+
+def _prior_checkpoint(conn, task):
+    """Return the checkpoint from the immediately preceding card run, if any."""
+    from agent.kanban_defer import CHECKPOINT_EVENT
+    previous = conn.execute(
+        'SELECT MAX(id) FROM task_runs WHERE task_id=? AND id<?', (task.id, task.current_run_id)).fetchone()[0]
+    if previous is None:
+        return None
+    row = conn.execute(
+        'SELECT payload FROM task_events WHERE task_id=? AND run_id=? AND kind=? ORDER BY id DESC LIMIT 1',
+        (task.id, previous, CHECKPOINT_EVENT)).fetchone()
+    return json.loads(row[0]) if row else None
 
 
 def _admit_kanban(connection, params, board, task, policy, config):
@@ -192,6 +238,9 @@ async def run_task(connection, params):
         # The creation commit (state.db writer) and the store restore run off the loop.
         ref = await create_local_session_async(authority, connection.actor, {'request_id': request_id},
                                                trusted_policy=policy, trusted_secrets=private)
+        resume_from = json.loads(policy.kanban_json or '{}').get('resume_session_id')
+        if resume_from:
+            await asyncio.to_thread(_seed_from_checkpoint, store, resume_from, ref.session_id)
     from hermes_cli.kanban_db_connect import connect_closing
     from hermes_cli import kanban_db as kb
     import os
@@ -385,12 +434,40 @@ def _run_worker_turns(agent, frame, history, owner_stopped=lambda: False):
             # leaves a body the redactor no longer recognises.
             from hermes_cli import kanban_db as kb
             last_output = kb.redact_review_value(str(result.get('final_response') or ''))[-500:]
+            if context.get('quota_admission') is not None:
+                _record_checkpoint(context, agent, result, code)
         return result
     except Exception as exc:
         code = turn_exit_code(None, kanban_worker=True, **credential_failure_flags(exc))
         raise
     finally:
         _record_worker_result(context, code, last_output)
+
+
+def _record_checkpoint(context, agent, result, code):
+    """Record the durable transcript checkpoint for a quota requeue.
+
+    The next claim resumes completed tool results. An uncertain external effect parks the card
+    instead of replaying it, while the first defer timestamp and admission remain stable."""
+    import time
+    from agent.kanban_defer import CHECKPOINT_EVENT, run_effects
+    from hermes_cli.kanban_db_connect import connect_closing
+    from hermes_cli import kanban_db as kb
+    if code != kb.KANBAN_RATE_LIMIT_EXIT_CODE:
+        return
+    deferred = result.get('failure_reason') == 'quota_deferred'
+    effects, uncertain = run_effects(result.get('messages'))
+    if not deferred and effects == 0 and not uncertain:
+        return
+    with connect_closing(Path(context['db'])) as conn, kb.write_txn(conn):
+        if not _bound_worker_matches(conn, context):
+            return
+        first = context.get('quota_first_defer_at') or (time.time() if deferred else None)
+        kb._append_event(conn, context['task_id'], CHECKPOINT_EVENT,
+                         {'session_id': agent.session_id, 'quota_admission': context['quota_admission'],
+                          'first_defer_at': first, 'tool_effects': effects, 'uncertain': uncertain,
+                          'reason': result.get('failure_reason'), 'defer': result.get('quota_defer')},
+                         run_id=context['run_id'])
 
 
 def record_start_failure(frame, exc):
@@ -530,6 +607,9 @@ def _run_task_turns(agent, frame, history, context):
     if missing and not loaded:
         raise ValueError('kanban_skills_unavailable')
     prompt = '\n\n'.join(p for p in (skills, context['context'], frame['text']) if p)
+    if context.get('resume_session_id') and history:
+        from agent.kanban_defer import RESUME_NOTE
+        prompt = RESUME_NOTE
     result = agent.run_conversation(prompt, conversation_history=history, turn_author=KANBAN_TURN_AUTHOR)
 
     def recover(nudge):
