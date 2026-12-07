@@ -1,5 +1,6 @@
 """Admission-owned production exec; observers never own the worker lifetime."""
 import asyncio
+from collections.abc import Callable
 from contextlib import contextmanager, suppress
 from collections import deque
 from dataclasses import asdict, replace
@@ -211,6 +212,9 @@ class ManagedWorker:
         # Bootstrapped with ``detach_v1``: a stopping owner hands it over instead of stopping it.
         self.detachable = False
         self.handed_off = False
+        # A detachable worker's durable Stop fence (``fence_stop``): written once, off the loop, by
+        # the control writer before the first Stop reaches the worker.
+        self.on_stop: Callable[[], None] | None = None
 
     def _write_controls(self):
         try:
@@ -219,6 +223,9 @@ class ManagedWorker:
                     frame = self.commands.get(timeout=.5)
                 except queue.Empty:
                     continue
+                if frame.get('type') == 'stop' and self.on_stop is not None:
+                    fence, self.on_stop = self.on_stop, None
+                    fence()
                 self.send(frame)
         except (OSError, ValueError):
             self.closed.set()
@@ -284,6 +291,10 @@ class ManagedWorker:
         try:
             self.commands.put_nowait(frame)
         except queue.Full as exc:
+            if frame.get('type') == 'stop' and self.on_stop is not None:
+                # The writer never sees this Stop; the latch escalates it, and the fence still lands.
+                fence, self.on_stop = self.on_stop, None
+                threading.Thread(target=fence, name='managed-stop-fence', daemon=True).start()
             raise RuntimeStoreError('worker_control_backpressure') from exc
 
     def _stop_budget(self, ack):
@@ -847,6 +858,9 @@ async def execute_managed(authority, ref, row, policy):
         worker.secrets.extend(v for v in (frame['api_key'], scope['secret']) if isinstance(v, str) and v)
         await asyncio.to_thread(worker.send, frame)
         worker.detachable = detach is not None
+        if detach is not None:
+            from gateway.session_detached_workers import fence_stop
+            worker.on_stop = partial(fence_stop, authority.db, scope['execution_id'])
         worker.writer.start()
         return await _pump(authority, ref, row, worker, process, scope)
     except (Exception, asyncio.CancelledError) as exc:  # health: allow BLE001 -- every loss settles unknown (or hands off)

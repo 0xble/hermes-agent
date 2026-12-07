@@ -32,7 +32,7 @@ def _reserve(tmp_path, db, *, detach):
     owner = SimpleNamespace(db=db, epoch=epoch, profile_id=str(tmp_path), _require_admission_open=lambda: None)
     admit_session_input(db, epoch=epoch, principal_id='human', session_id='owned', request_id='turn', payload={})
     row = claim_session_input(db, epoch=epoch, session_id='owned')
-    child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'],
+    child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], start_new_session=True,
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     scope = reserve_admission_worker(owner, admission_id=row['admission_id'], process=child, principal_id='human',
                                      hello=_hello(child), worker_subject='uid:1',
@@ -93,6 +93,51 @@ def test_a_dead_or_undeclared_worker_is_still_unknown_after_a_restart(tmp_path, 
             with pytest.raises(RuntimeStoreError, match='stale_epoch'):
                 _adopt(db, epoch, scope)
             assert db._read_one("SELECT COUNT(*) FROM state_meta WHERE key LIKE 'gateway.detached_worker.v1.%'")[0] == 0
+        finally:
+            if child.poll() is None:
+                child.kill()
+            child.wait(timeout=5)
+
+
+@pytest.mark.platforms("linux", "macos")
+@pytest.mark.parametrize('stopped', [False, True], ids=['running', 'user-stopped'])
+def test_a_stop_the_old_owner_sent_survives_its_crash(tmp_path, stopped):
+    """A Stop lives in the owner's memory. When that owner crashes before the stopped worker ends,
+    the next owner must not re-adopt the turn: the worker group ends and the admission is
+    ``unknown``. A worker nobody stopped is still re-adopted."""
+    import io
+    import threading
+    from gateway.session_detached_workers import fence_stop
+    from gateway.session_managed_worker import ManagedWorker
+    from tests.waiting import wait_until
+    with closing(SessionDB(tmp_path / 'state.db')) as db:
+        _row, child, scope = _reserve(tmp_path, db, detach=True)
+        sent = threading.Event()
+
+        class _Pipe(io.BytesIO):
+            def flush(self):
+                sent.set()
+
+        worker = ManagedWorker(SimpleNamespace(pid=child.pid, stdin=_Pipe(), stdout=None, stderr=None,
+                                               poll=lambda: None))
+        worker.detachable = True
+        worker.on_stop = lambda: fence_stop(db, scope['execution_id'])
+        worker.writer.start()
+        try:
+            if stopped:
+                worker.interrupt('user Stop')
+                assert sent.wait(10)  # the Stop went out, and the old owner then dies with it unsettled
+            worker.closed.set()
+            worker.writer.join(timeout=5)
+            epoch, spared = _restart(tmp_path, db)
+            if not stopped:
+                assert [r['pid'] for r in spared] == [child.pid]
+                return
+            assert spared == []
+            assert db._read_one('SELECT status FROM session_admissions')[0] == 'unknown'
+            with pytest.raises(RuntimeStoreError, match='stale_epoch'):
+                _adopt(db, epoch, scope)
+            assert wait_until(lambda: child.poll() is not None, timeout=10)
         finally:
             if child.poll() is None:
                 child.kill()
