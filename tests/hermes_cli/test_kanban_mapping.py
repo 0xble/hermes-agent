@@ -16,6 +16,7 @@ CONFIG = {
             {"name": "capacity", "description": "Routine mechanical work.", "model": "raw-model",
              "provider": "custom:x", "reasoning_effort": "low"},
             {"name": "", "model": "astra"},
+            {"name": "coder", "description": "Legacy name for coding.", "model": "astra"},
         ],
         "redirects": {"coder": "coding"},
     }}},

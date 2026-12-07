@@ -52,11 +52,16 @@ def _text(value: Any) -> str:
 def mapping_options(config: Mapping[str, Any] | None) -> dict[str, Mapping[str, Any]]:
     """``{name: entry}`` in config order; entries without a name or model, and repeated names, are skipped
     (the delegation plugin warns about them)."""
-    raw = _settings(config).get("options")
+    settings = _settings(config)
+    raw = settings.get("options")
+    # A redirected (renamed) role may stay listed for older delegate callers; cards store its new name.
+    redirects = settings.get("redirects")
+    renamed = {_text(k) for k in redirects} if isinstance(redirects, Mapping) else set()
     options: dict[str, Mapping[str, Any]] = {}
     for entry in raw if isinstance(raw, list) else ():
         if isinstance(entry, Mapping) and _text(entry.get("name")) and _text(entry.get("model")):
-            options.setdefault(_text(entry.get("name")), entry)
+            if _text(entry.get("name")) not in renamed:
+                options.setdefault(_text(entry.get("name")), entry)
     return options
 
 
