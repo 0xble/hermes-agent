@@ -1154,8 +1154,22 @@ def camofox_handoff(account: str, task_id: Optional[str] = None, release: bool =
                     _handoffs_in_flight[user_id] = remaining
                 else:
                     _handoffs_in_flight.pop(user_id, None)
-        result = {"success": True, "account": session["account"], "focused": bool(data.get("focused")),
+        focused = data.get("focused") is True
+        result = {"success": True, "account": session["account"], "focused": focused,
                   "tabId": tab_id}
+        # What the user can actually see, separate from whether the model may use the tab.
+        if data.get("targetUnconfirmed") is True:
+            result["userView"] = "unconfirmed"
+            result["userAction"] = ("Camofox showed the browser app, but could not confirm this tab's "
+                                    "window placement. Ask the user to check that the Camoufox window "
+                                    "shows the expected page, or retry the handoff.")
+        elif not focused:
+            result["userView"] = "behind_other_windows"
+            result["userAction"] = ("The tab's window is on the main display but macOS kept another app "
+                                    "in front. Ask the user to click the Camoufox Dock icon to bring it "
+                                    "forward.")
+        else:
+            result["userView"] = "frontmost"
         if detached_from_other_task:
             result["modelDetached"] = True
             result["note"] = ("The visible window is showing another task's tab. Keep working in your "
