@@ -2,11 +2,11 @@
 from pathlib import Path
 
 
-def test_restore_config_model_settings_is_a_no_op_without_file_tooling(tmp_path: Path, monkeypatch):
-    """The snapshot is a LOCAL copy, so the net must never write its values into a backend
-    without a config file: that would PATCH stale local values into the plane."""
+def test_find_config_model_settings_drift_is_a_no_op_without_file_tooling(tmp_path: Path, monkeypatch):
+    """The snapshot is a LOCAL copy that does not describe a backend without a config file,
+    so the net reports no drift there and writes nothing to the plane."""
     from hermes_cli import backup, config_backend
-    from hermes_cli.backup import create_quick_snapshot, restore_config_model_settings_if_rewritten
+    from hermes_cli.backup import create_quick_snapshot, find_config_model_settings_drift
 
     hermes_home = tmp_path / ".hermes"
     hermes_home.mkdir()
@@ -18,6 +18,6 @@ def test_restore_config_model_settings_is_a_no_op_without_file_tooling(tmp_path:
     writes = []
     monkeypatch.setattr(backup, "supports_file_tooling", lambda: False)
     monkeypatch.setattr(config_backend, "write_config_document", lambda *a, **k: writes.append(a))
-    assert restore_config_model_settings_if_rewritten(snap_id, hermes_home=hermes_home) is None
+    assert find_config_model_settings_drift(snap_id, hermes_home=hermes_home) is None
     assert writes == []
     assert "deepseek" in cfg.read_text(encoding="utf-8")

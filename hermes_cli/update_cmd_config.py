@@ -80,10 +80,7 @@ def _migrate_sibling_profile_configs(notes: dict[str, list[str]] | None = None,
 
 
 def _restore_snapshot_safety_nets(pre_update_snapshot_id) -> None:
-    """Post-migration safety nets (never break an otherwise-good update): restore cron jobs
-    emptied by migrations/the desktop scheduler and protected model settings (model.provider /
-    model.default / moa:) rewritten by Desktop repair cycles — for the active profile (from
-    *pre_update_snapshot_id*) and every sibling profile (against ITS OWN snapshot)."""
+    """Recover known cron loss and report model-setting drift for each profile."""
     def _cron_line(r):
         return (
             f"cron/jobs.json lost jobs during this update — restored {r['job_count']} job(s) "
@@ -97,8 +94,9 @@ def _restore_snapshot_safety_nets(pre_update_snapshot_id) -> None:
 
     def _cfg_line(r):
         return (
-            f"config.yaml user model settings were rewritten during this update — restored "
-            f"{', '.join(r['keys'])} from pre-update snapshot {r['snapshot_id']}.")
+            f"config.yaml settings differ from pre-update snapshot {r['snapshot_id']}: "
+            f"{', '.join(r['keys'])}. Current settings left unchanged. "
+            "Review the snapshot if the difference was unexpected.")
 
     with _best_effort("Cron jobs auto-restore check failed: %s"):
         # Safety net: config-version migrations have been observed to leave cron/jobs.json valid-but-empty,
@@ -119,12 +117,12 @@ def _restore_snapshot_safety_nets(pre_update_snapshot_id) -> None:
         if prompt_restore:
             print()
             print(f"  ⚠️  {_prompt_line(prompt_restore)}")
-    with _best_effort("Config model-settings auto-restore check failed: %s"):
-        from hermes_cli.backup import restore_config_model_settings_if_rewritten
-        cfg_restore = restore_config_model_settings_if_rewritten(pre_update_snapshot_id)
-        if cfg_restore:
+    with _best_effort("Config model-settings drift check failed: %s"):
+        from hermes_cli.backup import find_config_model_settings_drift
+        drift = find_config_model_settings_drift(pre_update_snapshot_id)
+        if drift:
             print()
-            print(f"  ⚠️  {_cfg_line(cfg_restore)}")
+            print(f"  ⚠️  {_cfg_line(drift)}")
     with _best_effort('Sibling cron auto-restore check failed: %s'):
         from hermes_cli.backup import restore_cron_jobs_all_profiles
         for _restored in restore_cron_jobs_all_profiles(_LAST_SIBLING_SNAPSHOTS):
@@ -135,11 +133,11 @@ def _restore_snapshot_safety_nets(pre_update_snapshot_id) -> None:
         for _prompt_restored in restore_cron_prompt_fields_all_profiles(_LAST_SIBLING_SNAPSHOTS):
             print()
             print(f"  ⚠️  Profile '{_prompt_restored['profile']}': {_prompt_line(_prompt_restored)}")
-    with _best_effort('Sibling config auto-restore check failed: %s'):
-        from hermes_cli.backup import restore_config_model_settings_all_profiles
-        for _cfg_restored in restore_config_model_settings_all_profiles(_LAST_SIBLING_SNAPSHOTS):
+    with _best_effort('Sibling config drift check failed: %s'):
+        from hermes_cli.backup import find_config_model_settings_drift_all_profiles
+        for drift in find_config_model_settings_drift_all_profiles(_LAST_SIBLING_SNAPSHOTS):
             print()
-            print(f"  ⚠️  Profile '{_cfg_restored['profile']}': {_cfg_line(_cfg_restored)}")
+            print(f"  ⚠️  Profile '{drift['profile']}': {_cfg_line(drift)}")
 
 
 def _ask_configure_new_options(*, assume_yes: bool, gateway_mode: bool) -> str:
