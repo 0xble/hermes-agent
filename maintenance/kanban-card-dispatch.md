@@ -82,6 +82,12 @@ Contract tests: `tests/hermes_cli/test_kanban_host_cap.py`, `tests/hermes_cli/ka
   other repos. Scratch and dir creation are unchanged. Regression:
   `tests/hermes_cli/kanban_db/test_worktree_anchor.py`. Upstream report
   NousResearch/hermes-agent#159047 (its PR #159048 closed unmerged).
+- Reject literal template contracts on creation. An explicit CLI correction of a
+  non-terminal card records both values, and a concurrent completion must recheck
+  the contract before writing `done`. Upstream [placeholder fix](https://github.com/NousResearch/hermes-agent/pull/143909)
+  and [edit request](https://github.com/NousResearch/hermes-agent/issues/121391) are
+  separate efforts. Keep the fork behavior until both are covered upstream.
+  Regression: `tests/hermes_cli/test_kanban_completion_contract_fix.py`.
 
 ## Scope and retirement
 
