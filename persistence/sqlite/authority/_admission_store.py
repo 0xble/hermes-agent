@@ -415,7 +415,7 @@ def retarget_local_automation(holder, *, epoch: int, session_id: str, principal_
         if moved:
             conn.execute('UPDATE sessions SET runtime_revision=runtime_revision+1 WHERE id=?', (session_id,))
         return moved
-    return holder._execute_write(write, session_ids=(session_id, old_targets, new_target), skip_result=0)
+    return holder._execute_write(write, session_ids=(session_id, old_targets, new_target), skip_result=[])
 
 
 def recover_session_inputs(holder, *, epoch: int) -> int:

@@ -499,7 +499,7 @@ def shrink(monkeypatch):
 
 
 def _shrink(resize):
-    from agent.conversation_compression import _shrink_data_url
+    from agent.conversation_compression_image_shrink import _shrink_data_url
     big = "data:image/png;base64," + "A" * (5 * 1024 * 1024)
     return _shrink_data_url(big, max_dimension=2000, resize_fn=resize)
 
