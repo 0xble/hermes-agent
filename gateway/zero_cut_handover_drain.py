@@ -178,6 +178,10 @@ async def _handover(runner) -> None:
         state["updates_settled"] = True
         for adapter in adapters:
             release_handover_lock(adapter)
+        # The successor promotes once the lock is released and reattaches every detachable worker
+        # at its epoch claim: each must already be off this slot's pipe and listening by then.
+        from gateway.session_detached_workers import hand_off_workers
+        hand_off_workers(runner)
         state["token_lock_released"] = True
         await _wait_for_idle(runner)
     except asyncio.CancelledError:
