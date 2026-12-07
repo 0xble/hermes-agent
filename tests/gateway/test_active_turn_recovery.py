@@ -597,7 +597,7 @@ async def test_crash_left_failed_turn_respects_reply_obligation(tmp_path, prompt
         history = await runner.async_session_store.load_transcript(entry.session_id)
         assert history[-1]["display_kind"] == FAILED_TURN_DISPLAY_KIND
     finally:
-        _close_store_db(store)
+        _close_store_handles(store)
 
 
 @pytest.mark.asyncio
@@ -680,7 +680,7 @@ async def test_resumed_turn_keeps_its_attended_flag_across_a_second_crash(tmp_pa
         recovered = _entry_for(store, source)
         assert (recovered.resume_pending, recovered.resume_human) == (True, human)
     finally:
-        _close_store_db(store)
+        _close_store_handles(store)
 
 
 @pytest.mark.parametrize(("offset", "owed"), [(0.0, False), (0.5, True)])
