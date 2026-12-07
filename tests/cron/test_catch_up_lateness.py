@@ -80,15 +80,16 @@ def test_expired_occurrence_skips_and_alerts_owner_once(store, monkeypatch, path
     if path == "provider":
         # A late hosted retry must not execute the newly advanced future slot early.
         assert make_cron_provider().claim_fire(job["id"]) is None
+    # A local failure lane records one detected incident for the cron failure router to screen;
+    # nothing is sent to the origin topic directly.
+    from cron import incidents
     with patch("cron.scheduler_delivery._deliver_standalone") as send:
-        assert scheduler.drain_delivery_queue({}, None) == 1
-        assert send.call_count == 1
-        target, content = send.call_args.args[:2]
-        assert target.chat_id == "owner" and target.thread_id == "topic"
-        assert "missed window" in content and slot in content and "300" in content
-        assert jobs.get_due_jobs() == []
         assert scheduler.drain_delivery_queue({}, None) == 0
-        assert send.call_count == 1
+        assert jobs.get_due_jobs() == []
+        send.assert_not_called()
+    incident, = incidents.list_incidents(state="detected")
+    assert incident["job_id"] == job["id"]
+    assert "missed window" in incident["error"] and slot in incident["error"] and "300" in incident["error"]
 
 
 @pytest.mark.usefixtures("store")
@@ -96,7 +97,7 @@ def test_expired_occurrence_skips_and_alerts_owner_once(store, monkeypatch, path
 def test_missed_window_routes_notice_to_failure_owner(failure_lane, thread):
     job = recurring(16 * 3600)
     job.update(origin={"platform": "telegram", "chat_id": "123", "thread_id": "789"},
-               deliver="telegram:123:555", failure_deliver=failure_lane)
+               deliver="telegram:123:555", failure_deliver=failure_lane, output_local_only=False)
     jobs.save_jobs([job])
     assert jobs.get_due_jobs() == []
     with patch("cron.scheduler_delivery._deliver_standalone") as send:
@@ -186,6 +187,7 @@ def test_invalid_policy_never_persists(store, value):
 @pytest.mark.parametrize("fault", ["outbox", "store"])
 def test_expiration_is_retryable_and_alert_receipt_survives_restart(store, monkeypatch, fault):
     job = recurring(3600)
+    job["failure_deliver"] = "telegram:owner:topic"
     jobs.save_jobs([job])
     with monkeypatch.context() as m:
         def fail(*args, **kwargs):
@@ -269,6 +271,7 @@ def test_repeated_misses_share_one_incident_but_keep_occurrence_notices(store, m
     from cron import incidents
 
     job = recurring(3600)
+    job["failure_deliver"] = "telegram:owner:topic"
     jobs.save_jobs([job])
     assert jobs.get_due_jobs() == []
     first = incidents.list_incidents()

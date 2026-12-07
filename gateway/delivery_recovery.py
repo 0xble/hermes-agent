@@ -6,6 +6,7 @@ import logging
 import sqlite3
 import time
 from collections.abc import Awaitable
+from contextlib import nullcontext
 from typing import Optional, TypeVar
 
 from gateway.config import Platform
@@ -15,6 +16,16 @@ from gateway.run_shutdown import _log_suppressed
 logger = logging.getLogger("gateway.run")
 
 _T = TypeVar("_T")
+
+
+def _recovered_reply_route(row: dict) -> dict:
+    """Recovered text stays in its original thread; Telegram never falls back to the DM root."""
+    if not row.get("thread_id"):
+        return {}
+    route = {"thread_id": row["thread_id"]}
+    if row["platform"] == Platform.TELEGRAM.value:
+        route["telegram_require_original_topic"] = True
+    return route
 
 
 async def send_obligation_payloads(adapter, chat_id: str, payloads: list, obligation_id: str):
@@ -70,6 +81,71 @@ async def _retire_legacy_supervisor_obligation(row) -> bool:
 
 class RuntimeDeliveryRecoveryMixin:
     """Runtime reconnect sweep and settlement methods for GatewayRunner."""
+
+    def _crash_left_reply(
+        self, history: list, started: float, origin, *, silence_decision=None, active_token=None,
+    ) -> Optional[str]:
+        """What a crash-left turn owes, judged as live delivery would have: ``None`` when it never
+        persisted a final reply after *started*; ``""`` when nothing would have been presented (a
+        silence marker on a machinery turn or on a turn the adapter reported as not addressed to the
+        bot, a muted diagnostic wake or an unowed failed-turn boundary); otherwise the text to
+        send, with any other bare silence marker replaced by the same notice the live path sends."""
+        from agent.turn_failure_copy import FAILED_TURN_DISPLAY_KIND
+        from gateway.platforms.base import _strip_media_directives
+        from gateway.response_filters import (
+            failed_turn_reply_owed, is_intentional_silence_response, is_machinery_display_kind, silence_allowed,
+            strip_trailing_silence_marker,
+        )
+        from gateway.run import _sanitize_gateway_final_response
+        from gateway.run_turn import _unexpected_silence_reply
+        from gateway.warning_notifications import diagnostic_turn_muted
+        from hermes_cli.timefmt import coerce_epoch
+        visible = [m for m in history if m.get("role") not in ("session_meta", "system")]
+        last = visible[-1] if visible else {}
+        if (last.get("role") != "assistant" or last.get("tool_calls") or not isinstance(last.get("content"), str)
+                or (coerce_epoch(last.get("timestamp")) or 0) <= started):
+            return None
+        prompt = next((m for m in reversed(visible) if m.get("role") == "user"), {})
+        expected = (prompt.get("display_metadata") or {}).get("reply_expected")
+        if last.get("display_kind") == FAILED_TURN_DISPLAY_KIND and not failed_turn_reply_owed(
+            prompt.get("display_kind"), expected,
+        ):
+            return ""  # Leave the boundary in the transcript, but don't resume or redeliver it.
+        if is_machinery_display_kind(prompt.get("display_kind")):
+            try:  # the owning profile's display policy, as the adapter reads it at delivery
+                scope = self._media_delivery_scope_for_source(origin)
+            except Exception:
+                logger.debug("Crash-left reply: no routed scope for %s", origin.chat_id, exc_info=True)
+                scope = nullcontext()
+            with scope:
+                if diagnostic_turn_muted(prompt.get("display_metadata"), origin.platform):
+                    return ""
+        if is_intentional_silence_response(last["content"]):
+            decision = silence_decision or {}
+            proven_silent = (active_token is not None and decision.get("token") == active_token
+                             and decision.get("timestamp") == last.get("timestamp")
+                             and decision.get("silent") is True)
+            silent_ok = silence_allowed(
+                prompt.get("display_kind"), expected,
+                allow_silence=proven_silent, agent_result={})
+            return "" if silent_ok else _unexpected_silence_reply()
+        # The ledger redelivers text only, so a reply that carries attachments is not settled here:
+        # it stays marked and resumes, instead of being redelivered with its attachments dropped.
+        from gateway.copy_blocks import map_outside_copy_blocks, strip_copy_blocks
+        from gateway.platforms.base import BasePlatformAdapter
+        # Copy bodies are literal paste-ready text: only text outside them can carry attachments
+        # or directives, as in live delivery.
+        outside = strip_copy_blocks(last["content"])
+        media, rest = BasePlatformAdapter.extract_media(outside)
+        images, rest = BasePlatformAdapter.extract_images(rest)
+        if media or images or BasePlatformAdapter.extract_local_files(rest)[0]:
+            return None
+        from gateway.response_filters import strip_trailing_loop_complete_marker
+        # Sanitize first (provider terminal tokens), then hide the /loop marker, matching the
+        # normal and queued delivery lanes. Markers stay so redelivery can split or inline them.
+        sanitized = strip_trailing_loop_complete_marker(
+            _sanitize_gateway_final_response(origin.platform, strip_trailing_silence_marker(last["content"])))
+        return map_outside_copy_blocks(sanitized, _strip_media_directives, keep_markers=True).strip() or None
 
     async def _redeliver_failed_obligations_for_platform(
         self, platform: Platform, *, profile: Optional[str] = None,
@@ -163,7 +239,7 @@ class RuntimeDeliveryRecoveryMixin:
             content, copy_blocks = split_copy_blocks_for(adapter, row["content"], inline_quotes=False)
             if row.get("needs_marker"):
                 content = row.get("marker", RECOVERED_MARKER) + content
-            metadata = {"thread_id": row["thread_id"]} if row.get("thread_id") else {}
+            metadata = _recovered_reply_route(row)
             payloads = [(content, metadata)] if content.strip() else []
             payloads.extend((block, {**metadata, "copy_block": True, "plain": True}) for block in copy_blocks)
             if runtime_settlement is not None and runtime_settlement.cancelled:
