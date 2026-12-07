@@ -389,6 +389,10 @@ def _handshake(authority, record):
                 or socket_peer_uid(sock) != os.getuid()  # windows-footgun: ok — POSIX only (detach_enabled)
                 or not _worker_alive(record)):
             raise RuntimeStoreError('permission_denied')
+        # A Stop the predecessor fenced after this owner spared the record still wins.
+        with authority.db._read_ctx() as conn:
+            if _fenced(conn, record['execution_id']):
+                raise RuntimeStoreError('managed_worker_stopped')
         reader = sock.makefile('rb', buffering=0)  # unbuffered: nothing past the hello is consumed here
         hello = read_frame(reader)
         reader.close()

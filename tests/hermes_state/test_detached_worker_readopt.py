@@ -272,6 +272,40 @@ def test_a_persist_that_straddles_an_owner_restart_lands_once_under_the_new_owne
         assert (settled['status'], settled['outcome']) == ('terminal', 'completed')
 
 
+@pytest.mark.platforms("linux", "macos")
+def test_a_session_interrupt_on_a_handed_off_worker_ends_it_after_the_spare(tmp_path):
+    """``session.interrupt`` tries ``interrupt_managed`` first, and a handed-off worker stays
+    registered there until its drain settles. Once the successor has already spared it, a Stop
+    frame into the closed stream would reach nobody: the worker is ended before the Stop is
+    acknowledged, and its record is fenced."""
+    from gateway.session_contract import SessionActor, SessionRef
+    from gateway.session_detached_workers import RECORD_PREFIX, fence_stop
+    from gateway.session_managed_worker import ManagedWorker, interrupt_managed
+    from tests.waiting import wait_until
+    with closing(SessionDB(tmp_path / 'state.db')) as db:
+        _row, child, scope = _reserve(tmp_path, db, detach=True)
+        worker = ManagedWorker(SimpleNamespace(pid=child.pid, stdin=open(os.devnull, 'wb'), stdout=None,
+                                               stderr=None, poll=lambda: None))
+        worker.worker, worker.detachable = (scope['pid'], scope['birth']), True
+        worker.on_stop = lambda: fence_stop(db, scope['execution_id'], scope['pid'], scope['birth'])
+        worker.hand_off()
+        authority = SimpleNamespace(_managed_workers={'owned': worker}, authorize=lambda *a: None,
+                                    check_approval_generation=lambda *a: None)
+        try:
+            _epoch, spared = _restart(tmp_path, db)
+            assert [r['pid'] for r in spared] == [child.pid]
+            actor = SessionActor('human', 'p', frozenset({'session:control'}), 'cli')
+            assert interrupt_managed(authority, actor, SessionRef('p', 'owned'), scope['generation']) is True
+            assert child.poll() is not None or wait_until(lambda: child.poll() is not None, timeout=10)
+            assert wait_until(lambda: db._read_one(
+                "SELECT json_extract(value,'$.stopped') FROM state_meta WHERE key=?",
+                (RECORD_PREFIX + scope['execution_id'],))[0] == 1, timeout=10)
+        finally:
+            if child.poll() is None:
+                child.kill()
+            child.wait(timeout=5)
+
+
 # A listener on the recorded socket that claims, in its hello, the identity it reads from stdin.
 _CLAIMANT = r"""
 import json, os, socket, sys
@@ -287,7 +321,7 @@ conn.recv(4096)
 
 
 @pytest.mark.platforms("linux", "macos")
-def test_handshake_retries_until_a_handed_off_worker_is_listening(monkeypatch):
+def test_handshake_retries_until_a_handed_off_worker_is_listening(tmp_path, monkeypatch):
     """Zero-cut promotion: the successor claims the epoch while the predecessor's worker is still
     on its pipe and not yet listening. A single connect fails ENOENT and the live worker would be
     killed as lost, so the handshake retries within its window until the worker binds."""
@@ -317,7 +351,8 @@ def test_handshake_retries_until_a_handed_off_worker_is_listening(monkeypatch):
         child.stdin.close()
         assert child.stdout.readline() == b'ready\n'
         monkeypatch.setattr(socket_module, 'socket', _NotYetListening)
-        _handshake(SimpleNamespace(epoch=2), record).close()
+        with closing(SessionDB(tmp_path / 'state.db')) as db:
+            _handshake(SimpleNamespace(epoch=2, db=db), record).close()
         assert missed.is_set()
     finally:
         if child.poll() is None:
@@ -355,7 +390,7 @@ def test_a_zero_cut_handover_hands_off_only_running_detachable_workers():
 
 @pytest.mark.platforms("linux", "macos")
 @pytest.mark.parametrize('reused', [False, True], ids=['original', 'pid-reused'])
-def test_reattach_proves_the_peer_is_the_recorded_process_not_just_its_pid(reused):
+def test_reattach_proves_the_peer_is_the_recorded_process_not_just_its_pid(tmp_path, reused):
     """The hello's birth is the peer's own word. A process holding the recorded pid under another
     kernel birth (the recorded worker died and its pid was reused) is refused even when its hello
     echoes the recorded identity; the recorded process itself is reattached."""
@@ -372,11 +407,40 @@ def test_reattach_proves_the_peer_is_the_recorded_process_not_just_its_pid(reuse
         child.stdin.write(json.dumps({k: record[k] for k in ('birth', 'execution_id', 'generation')}).encode() + b'\n')
         child.stdin.close()
         assert child.stdout.readline() == b'ready\n'
-        if reused:
-            with pytest.raises(RuntimeStoreError, match='permission_denied'):
-                _handshake(SimpleNamespace(epoch=2), record)
-        else:
-            _handshake(SimpleNamespace(epoch=2), record).close()
+        with closing(SessionDB(tmp_path / 'state.db')) as db:
+            if reused:
+                with pytest.raises(RuntimeStoreError, match='permission_denied'):
+                    _handshake(SimpleNamespace(epoch=2, db=db), record)
+            else:
+                _handshake(SimpleNamespace(epoch=2, db=db), record).close()
+    finally:
+        if child.poll() is None:
+            child.kill()
+        child.wait(timeout=5)
+        shutil.rmtree(short, ignore_errors=True)
+
+
+@pytest.mark.platforms("linux", "macos")
+def test_reattach_refuses_a_worker_fenced_after_it_was_spared(tmp_path):
+    """The predecessor keeps serving while the successor boots: a Stop fence it writes after the
+    spare transaction is still read at the handshake, so the stopped turn is never reattached."""
+    from gateway.control_socket import _private_runtime_dir
+    from gateway.session_detached_workers import RECORD_PREFIX, _handshake
+    short = tempfile.mkdtemp(prefix='hmw-', dir=_private_runtime_dir() or tempfile.gettempdir())
+    path = os.path.join(short, 'w.sock')
+    child = subprocess.Popen([sys.executable, '-c', _CLAIMANT, path], stdin=subprocess.PIPE,
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    try:
+        record = {'pid': child.pid, 'birth': worker_birth(psutil.Process(child.pid)),
+                  'execution_id': 'admission-worker:x', 'generation': 1, 'socket': path}
+        child.stdin.write(json.dumps({k: record[k] for k in ('birth', 'execution_id', 'generation')}).encode() + b'\n')
+        child.stdin.close()
+        assert child.stdout.readline() == b'ready\n'
+        with closing(SessionDB(tmp_path / 'state.db')) as db:
+            db._execute_write(lambda conn: conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?)', (
+                RECORD_PREFIX + record['execution_id'], json.dumps({**record, 'stopped': True}))))
+            with pytest.raises(RuntimeStoreError, match='managed_worker_stopped'):
+                _handshake(SimpleNamespace(epoch=2, db=db), record)
     finally:
         if child.poll() is None:
             child.kill()
