@@ -236,7 +236,7 @@ def kill_recorded(record):
         if os.getpgid(record['pid']) == record['pid']:
             os.killpg(record['pid'], signal.SIGKILL)  # windows-footgun: ok — POSIX only (detach_enabled)
         else:
-            os.kill(record['pid'], signal.SIGKILL)
+            os.kill(record['pid'], signal.SIGKILL)  # windows-footgun: ok — POSIX only (detach_enabled)
 
 
 async def _resume(authority, ref, live, row):
