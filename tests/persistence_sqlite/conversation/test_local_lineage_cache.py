@@ -9,7 +9,9 @@ from threading import Barrier
 import pytest
 
 from persistence.conversation.sessions import NewSession, SessionCountQuery, SessionQuery, SessionWindow
-from persistence.sqlite.conversation._store.local import POLICY_PREFIX, _cached_local_lineage_index
+from persistence.sqlite.conversation._store.local import (
+    _MULTI_SEGMENT_RECEIPTS_SQL, POLICY_PREFIX, _cached_local_lineage_index, local_lineage_index,
+)
 from tests.persistence_sqlite.conftest import store_for
 
 RECEIPT = json.dumps({"session_id": "owner", "lineage": ["owner", "head"]})

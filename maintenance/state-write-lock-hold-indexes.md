@@ -19,6 +19,13 @@ caps, queues, pauses, or chunking:
   `LIKE` cannot imply it and the planner would scan every row and parse every receipt's JSON. On a
   70k-receipt clone (2026-11-28) the scan dropped from 462 s to 17.9 s cold (0.3 s warm), and the
   404-row result was identical. A missing index falls back to the unforced query.
+- The local reset lookup (`hermes_state_local.local_lineage_index`), which runs on every session list
+  and count and on each cache miss after a commit, reads the same covering index. A receipt has more
+  than one lineage segment only when its entry no longer points at its own id, so the scan compares
+  the index's parsed entry session id with the key and parses receipt JSON only for those rows. The
+  old query parsed every receipt's frozen config. On the 2026-12-03 store (83k receipts, about 65 KB
+  each) that took 144 to 390 s and pinned a WAL read snapshot for the whole call, while the indexed
+  form took 0.09 s. Its results are the same, and a missing index falls back to the unforced query.
 - Held-media collection uses the partial `idx_session_admissions_held` index. The
   exact predicate is shared by the schema DDL and production query, with no
   `json_valid` guard.
@@ -79,7 +86,8 @@ work removed. Live latency also depends on storage and process scheduling.
 
 ## Verification
 
-**Contract tests:** `tests/persistence_sqlite/core/test_lock_hold_indexes.py`
+**Contract tests:** `tests/persistence_sqlite/core/test_lock_hold_indexes.py`,
+  `tests/persistence_sqlite/conversation/test_local_lineage_cache.py`, and
   `tests/gateway/test_spillover_sweep_housekeeping.py`.
 
 The tests record SQL and bound parameters at the production function boundary,

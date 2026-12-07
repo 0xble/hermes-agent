@@ -1,5 +1,6 @@
 """User priority through Telegram's real adapter and authority, with no external sends."""
 import asyncio
+import threading
 from json import loads
 from unittest.mock import AsyncMock
 
@@ -209,12 +210,26 @@ async def test_preempted_unstarted_machine_turn_sends_no_resend_notice(topic, mo
 
 
 @pytest.mark.asyncio
-async def test_typed_message_passes_queued_goal_burst_after_preempting_first(topic, monkeypatch, caplog):
+@pytest.mark.parametrize('commit', ['prompt', 'held-writer'])
+async def test_typed_message_passes_queued_goal_burst_after_preempting_first(topic, monkeypatch, caplog, commit):
     from hermes_cli.goals import GoalManager
+    from gateway.session_authority import SessionAuthority
 
     runner, adapter, _, source, key, rows = topic
     opener_running, release_opener, goal_running, cut = (asyncio.Event() for _ in range(4))
     starts, interrupts = [], []
+    if commit == 'held-writer':
+        # The person's row commits only after the cut turn would have settled: a cut that ran
+        # before the commit let that turn's drain claim the next queued continuation first.
+        # Nothing sets this event: it holds the worker-thread write like a busy SQLite writer.
+        writer = threading.Event()
+        write = SessionAuthority._admit_native_write
+
+        def held_write(self, *, request_id, **kwargs):
+            if request_id == 'new':
+                writer.wait(timeout=0.5)
+            return write(self, request_id=request_id, **kwargs)
+        monkeypatch.setattr(SessionAuthority, '_admit_native_write', held_write)
 
     class Machine:
         def interrupt(self, *args, **kwargs):

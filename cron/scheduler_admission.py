@@ -11,10 +11,12 @@ import threading
 import time
 from datetime import datetime
 
-from cron.constants import is_protected_interval, job_priority_rank
+from cron.constants import PROTECTED_INTERVAL_MAX_SECONDS, is_protected_interval, job_priority_rank
 from hermes_constants import hermes_home_key
 
 logger = logging.getLogger("cron.scheduler")
+_CRON_CADENCE_SAMPLES = 30
+_frequent_cron_cache: dict[str, bool] = {}
 _reserved_pools: dict[str, concurrent.futures.ThreadPoolExecutor] = {}
 _lane_pools: dict[str, dict[str, concurrent.futures.ThreadPoolExecutor]] = {
     "reserved": _reserved_pools, "script": {}, "person-send": {},
@@ -152,6 +154,44 @@ def script_pool(home, lane="script"):
         return _get_lane_pool(hermes_home_key(home), lane)
 
 
+def _frequent_cron_expr(expr: str) -> bool:
+    """Median gap over the next fires is at most the protected bound.
+
+    The median keeps the answer stable across a window edge: ``* 9-17 * * *`` stays frequent
+    at 17:59, while ``0,1 18 * * *`` (two fires a minute apart once a day) does not.
+    """
+    if expr in _frequent_cron_cache:
+        return _frequent_cron_cache[expr]
+    from cron import jobs as job_store
+
+    if not job_store._ensure_croniter():
+        return False  # Not cached: a transient import failure must not pin the answer.
+    try:
+        fires = job_store.croniter(expr, job_store._hermes_now())
+        times = [fires.get_next(datetime) for _ in range(_CRON_CADENCE_SAMPLES + 1)]
+    except Exception:  # health: allow BLE001 -- croniter raises several types for a bad expression
+        result = False
+    else:
+        gaps = sorted((b - a).total_seconds() for a, b in zip(times, times[1:]))
+        result = 0 < gaps[len(gaps) // 2] <= PROTECTED_INTERVAL_MAX_SECONDS
+    _frequent_cron_cache[expr] = result
+    return result
+
+
+def _is_protected(job: dict) -> bool:
+    """Short intervals, plus agent cron expressions with the same cadence.
+
+    The guarantee must survive an every-minute job changing notation. Script-only cron jobs
+    stay out: they already bypass agent waiters on the script lane and would otherwise take
+    the single reservation ahead of the agent job that needs it.
+    """
+    if is_protected_interval(job):
+        return True
+    schedule = job.get("schedule") or {}
+    return (not job.get("no_agent") and isinstance(schedule, dict)
+            and schedule.get("kind") == "cron" and _frequent_cron_expr(str(schedule.get("expr") or "")))
+
+
 def reserved_job_id(jobs: list[dict], home) -> str | None:
     """Select the best-impact eligible protected job; ties retain persisted store order."""
     from cron.jobs import is_job_runnable, is_terminal_job
@@ -159,7 +199,7 @@ def reserved_job_id(jobs: list[dict], home) -> str | None:
     eligible = tuple(
         str(job["id"]) for job in sorted(
             jobs, key=job_priority_rank)
-        if is_protected_interval(job) and is_job_runnable(job) and not is_terminal_job(job))
+        if _is_protected(job) and is_job_runnable(job) and not is_terminal_job(job))
     key = hermes_home_key(home)
     with _lock:
         held = _reserved_claims.get(key)

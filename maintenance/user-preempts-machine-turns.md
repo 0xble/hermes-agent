@@ -14,9 +14,12 @@ There are two contention paths. Authority-owned sessions enter
 FIFO admission; cold turns on a resolved session wait in
 `SessionTurnLeaseRegistry.acquire` (`gateway/turn_lease.py`). Both paths preserve
 the user's message as one queued FIFO row, then cooperatively soft-interrupt the
-machine turn with no user text. The adapter remains free to commit the row while
-the interrupt and any pending-agent publication wait run in a tracked background
-task.
+machine turn with no user text. On the authority path the interrupt starts from
+the row's commit hook, never before: a cut turn's drain claims the next FIFO
+head, so a cut that landed while the person's row was still in flight (a held
+state.db writer) let a queued goal continuation run first. Admission never
+waits on the interrupt or any pending-agent publication wait, which run in a
+tracked background task.
 
 Preemption happens only when all of these hold:
 

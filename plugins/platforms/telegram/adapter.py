@@ -4690,11 +4690,11 @@ class TelegramAdapter(TelegramDailyQuotaMixin, TelegramProgressMixin, TelegramCo
         if not tail_certain and len(undelivered) > 1:
             raw["unattempted_chunks"] = tuple(undelivered[1:])
         if delivered:
-            raw.update({
-                "partial_overflow": True, "delivered_chunks": len(delivered), "total_chunks": len(delivered) + len(undelivered),
-                "last_message_id": delivered[-1], "continuation_message_ids": tuple(delivered[1:])})
+            raw.update({"partial_overflow": True, "delivered_chunks": len(delivered), "total_chunks": len(delivered) + len(undelivered),
+                "last_message_id": delivered[-1], "continuation_message_ids": tuple(delivered[1:]),
+                "delivered_message_ids": tuple(delivered)})
             if tail_certain and undelivered:
-                raw["undelivered_chunks"], raw["delivered_message_ids"] = tuple(undelivered), tuple(delivered)
+                raw["undelivered_chunks"] = tuple(undelivered)
         result.raw_response = raw or result.raw_response
         return result
 

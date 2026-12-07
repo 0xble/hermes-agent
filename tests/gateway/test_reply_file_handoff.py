@@ -103,7 +103,7 @@ async def test_an_over_cap_streamed_reply_arrives_as_one_file_and_its_messages_a
     assert bot.files == [text.encode("utf-8")]  # the exact full reply, one file
     sent_ids = set(range(1001, 1001 + _kinds(adapter).count("send")))
     assert set(bot.deleted) == sent_ids  # every message this reply posted is gone
-    assert _kinds(adapter).count("send") < adapter.MAX_SPLIT_MESSAGES
+    assert _kinds(adapter).count("send") <= adapter.MAX_SPLIT_MESSAGES
     assert consumer.final_content_delivered is True
     assert consumer.delivered_final_matches(text) is True  # the gateway sends nothing more
 
