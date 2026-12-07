@@ -1,7 +1,7 @@
 # Kanban card dispatch hardening
 
 Fork patch identity: `kanban-card-dispatch`.
-Contract tests: `tests/hermes_cli/test_kanban_host_cap.py`, `tests/hermes_cli/test_kanban_infrastructure_worker_loss.py`, `tests/hermes_cli/test_kanban_managed_worker_loss.py`, `tests/hermes_cli/test_kanban_pre_execution_loss.py`, `tests/gateway/test_kanban_notifier.py`, `tests/gateway/test_kanban_result_exit.py`, `tests/hermes_cli/test_kanban_worker_argv_safe_path.py`, `tests/hermes_cli/test_kanban_specify.py`, `tests/hermes_cli/test_kanban_pr_acceptance.py`, `tests/hermes_cli/test_kanban_pr_acceptance_refusals.py`, `tests/gateway/test_kanban_dispatcher_cadence.py`.
+Contract tests: `tests/hermes_cli/test_kanban_host_cap.py`, `tests/hermes_cli/kanban_db/test_worktree_anchor.py`, `tests/hermes_cli/test_kanban_infrastructure_worker_loss.py`, `tests/hermes_cli/test_kanban_managed_worker_loss.py`, `tests/hermes_cli/test_kanban_pre_execution_loss.py`, `tests/gateway/test_kanban_notifier.py`, `tests/gateway/test_kanban_result_exit.py`, `tests/hermes_cli/test_kanban_worker_argv_safe_path.py`, `tests/hermes_cli/test_kanban_specify.py`, `tests/hermes_cli/test_kanban_pr_acceptance.py`, `tests/hermes_cli/test_kanban_pr_acceptance_refusals.py`, `tests/gateway/test_kanban_dispatcher_cadence.py`.
 
 ## Required behavior
 
@@ -73,6 +73,15 @@ Contract tests: `tests/hermes_cli/test_kanban_host_cap.py`, `tests/hermes_cli/te
   head, with a `merge_commit_sha` on that base branch. An open PR or missing merge evidence stays
   refused. A non-string `metadata.published_pr` is refused with a plain reason, not as an
   unavailable-evidence infrastructure error. Brian approved this on 2026-12-02 (issue #6328).
+- A worktree card with no `workspace_path`, no project repo and no board `default_workdir` is
+  refused before the insert, on every create path: `create_task` (CLI, `kanban_create`, dashboard,
+  swarm) and decomposed children, whose whole fan-out aborts. The message is the one spawn gives,
+  naming `--workspace worktree:<absolute-repo-path>`. Such cards used to be accepted and then fail
+  both spawn attempts hours later (4 cards on 2026-12-04 and 2026-12-05, Kanban card `t_ab5b3be2`).
+  Setting a board `default_workdir` is not the fix here, since one anchor would misroute cards for
+  other repos. Scratch and dir creation are unchanged. Regression:
+  `tests/hermes_cli/kanban_db/test_worktree_anchor.py`. Upstream report
+  NousResearch/hermes-agent#159047 (its PR #159048 closed unmerged).
 
 ## Scope and retirement
 
