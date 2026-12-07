@@ -17,6 +17,11 @@ def stream_error_allows_unmask(agent: Any, error: Exception, deltas_were_sent: b
     status = _extract_status_code(error)
     if status is None or status < 500 or deltas_were_sent:
         return False
+    if getattr(agent, "_quota_retry_owner", None) is not None:
+        # CPA's typed pre-send defer is a verdict, not an opaque 5xx: a probe would be a second send.
+        from agent.kanban_defer import typed_defer
+        if typed_defer(error) is not None:
+            return False
     if getattr(agent, "api_mode", "") not in ("", "chat_completions"):
         return False  # replay handles chat-completions shapes only
     classified = classify_api_error(
