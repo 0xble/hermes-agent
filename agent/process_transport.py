@@ -20,12 +20,47 @@ def is_local_server(base_url: Any, provider: Any) -> bool:
     return bool(base_url) and is_local_endpoint(str(base_url)) and not _is_external_process_provider(str(provider or ""))
 
 
+def endpoint_declares_concurrent_requests(base_url: Any) -> bool:
+    """A matching provider entry needs a literal true and no contradictory false.
+
+    A local endpoint serving many requests at once is a proxy/gateway fronting hosted
+    models (e.g. a 127.0.0.1 proxy whose *upstream* dial can time out), not a single-slot
+    local inference server silently prefilling one request. The title generator keeps its
+    own copy of this lookup because it also canonicalises title-pin route identities.
+    A config read failure never strips the local grace: it just means no declaration found.
+    """
+    if not base_url:
+        return False
+    try:
+        from hermes_cli.config import get_compatible_custom_providers, load_config_readonly
+        from hermes_cli.route_identity import normalize_route_base_url
+
+        target = normalize_route_base_url(str(base_url))
+        declarations = [
+            (entry.get("capabilities") or {}).get("concurrent_requests")
+            for entry in get_compatible_custom_providers(load_config_readonly())
+            if normalize_route_base_url(str(entry.get("base_url") or "")) == target
+        ]
+    except Exception:  # health: allow BLE001 -- unreadable config keeps today's local behaviour
+        return False
+    return any(value is True for value in declarations) and not any(value is False for value in declarations)
+
+
 def waits_like_local(base_url: Any, provider: Any) -> bool:
-    """Silent for minutes before the first token, so the stream detectors use the local ceiling."""
+    """Silent for minutes before the first token, so the stream detectors use the local ceiling.
+
+    A local proxy declaring ``capabilities.concurrent_requests`` fronts hosted models: its
+    silence is an upstream connect/read stall, not a local prefill, so it gets cloud
+    patience. Otherwise one dead-upstream attempt could burn the whole 900 s local grace
+    before any watchdog cut it (the 2026-12-05/06 all-routes outage). An explicitly
+    configured stale/TTFB timeout still wins over either default.
+    """
     from agent.model_metadata import is_local_endpoint
     from hermes_cli.runtime_provider_backends import _is_external_process_provider
 
-    return _is_external_process_provider(str(provider or "")) or (bool(base_url) and is_local_endpoint(str(base_url)))
+    if _is_external_process_provider(str(provider or "")):
+        return True
+    return bool(base_url) and is_local_endpoint(str(base_url)) and not endpoint_declares_concurrent_requests(base_url)
 
 
 def implicit_non_stream_stale_timeout(agent: Any, uses_implicit_default: bool) -> float | None:
