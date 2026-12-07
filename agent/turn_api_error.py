@@ -19,6 +19,7 @@ from typing import Any, Dict, Optional
 
 from agent.api_error_summary import is_provider_stream_parse_error
 from agent.error_classifier import RETRYABLE_CLIENT_REASONS, FailoverReason, classify_api_error
+from agent.retry_budget import record_failed_attempt, retry_refused
 from agent.route_verdicts import route_visit
 from agent.turn_overflow import recover_from_overflow
 from agent.turn_recovery import (
@@ -574,6 +575,13 @@ def settle_unrecovered_error(  # health: allow CC -- preserves the ordered recov
         ))
 
     over_wait_cap = exceeds_retry_wait_cap(agent, api_error)
+    # Host-wide retry budget (gRPC A6 throttling): a failed retry charges this endpoint's shared
+    # bucket, and once it is spent no process on the host retries the endpoint, so an outage costs
+    # one attempt per turn instead of several. Same exit as ``over_wait_cap``.
+    record_failed_attempt(agent, classified, retry_count=retry_count)
+    if not over_wait_cap and retry_refused(agent, classified):
+        agent._buffer_diagnostic_status("⚠️ Provider is failing for every session — not retrying it now")
+        over_wait_cap = True
     if over_wait_cap:
         # The route owner would rather move on than sit out this cooldown: settle now as an
         # exhausted attempt so its own fallback runs in seconds instead of after the wait. The
