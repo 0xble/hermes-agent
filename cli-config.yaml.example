@@ -412,11 +412,14 @@ model:
 # Kanban Review Dispatch
 # =============================================================================
 # First-class review tasks are dispatched automatically by default. The worker
-# is spawned with the bundled sdlc-review skill and can approve, request changes
-# back to the original implementer, or escalate a genuine external blocker.
-# Disable this only when every review is performed manually from the dashboard.
+# is spawned with the review_skill skill (default: the bundled sdlc-review) and
+# can approve, request changes back to the original implementer, or escalate a
+# genuine external blocker. Set review_skill to your own skill to replace the
+# bundled reviewer. Disable dispatch only when every review is performed
+# manually from the dashboard.
 kanban:
   review_dispatch: true
+  review_skill: sdlc-review
 
 # =============================================================================
 # Terminal Tool Configuration

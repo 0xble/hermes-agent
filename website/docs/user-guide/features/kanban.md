@@ -323,8 +323,11 @@ kanban:
   dispatch_in_gateway: true        # default
   dispatch_interval_seconds: 60    # default
   review_dispatch: true            # default: spawn the assigned profile with
-                                   # the bundled sdlc-review skill. Set false
-                                   # for human-only review boards.
+                                   # review_skill. Set false for human-only
+                                   # review boards.
+  review_skill: sdlc-review        # default: the skill every review-lane
+                                   # worker force-loads. Name your own skill
+                                   # to replace the bundled reviewer.
   # dispatch_profiles: [sage]       # unset (key omitted): this home may claim
                                    # cards for any existing profile. Set to a
                                    # list (or comma-separated string) of profile
