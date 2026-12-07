@@ -14,6 +14,7 @@ from hermes_cli.tools_config import (
     _apply_toolset_change,
     _checklist_toolset_keys,
     _get_platform_tools,
+    _platform_default_toolset,
     _run_post_setup,
     _save_platform_tools,
     _toolset_has_keys,
@@ -159,10 +160,10 @@ def test_explicit_empty_gateway_platform_toolsets_keep_mcp_controls():
     assert {"alpha", "beta"} <= _get_platform_tools({"mcp_servers": servers}, "email")
     assert _get_platform_tools(
         {"mcp_servers": servers, "platform_toolsets": {"email": ["terminal", "alpha"]}}, "email",
-    ) == {"terminal", "alpha"}
+    ) - _RECENTLY_SHIPPED_TOOLSETS == {"terminal", "alpha"}
     assert _get_platform_tools(
         {"mcp_servers": servers, "platform_toolsets": {"email": ["terminal"]}}, "email",
-    ) == {"terminal", "alpha", "beta"}
+    ) - _RECENTLY_SHIPPED_TOOLSETS == {"terminal", "alpha", "beta"}
 
 
 def test_scalar_platform_toolsets_fall_back_to_platform_default():
@@ -852,7 +853,11 @@ _requires_recently_shipped = pytest.mark.skipif(
 )
 
 
-def _saved_list_from_before(platform="cli"):
+#: A chat platform: chat-only toolsets (fast_mode) are on its composite, not on hermes-cli's.
+_CHAT = "telegram"
+
+
+def _saved_list_from_before(platform=_CHAT):
     """A saved explicit list as it looked before the new toolsets existed."""
     from hermes_cli.tools_config import (
         _CONFIG_ONLY_TOOLSETS,
@@ -878,12 +883,12 @@ def test_saved_list_gains_toolsets_that_shipped_after_it_was_written():
     """The bug: a frozen list never gained a newly shipped toolset, so
     composite users got it on upgrade and picker users silently did not."""
     on_composite = _get_platform_tools(
-        {"platform_toolsets": {"cli": ["hermes-cli"]}},
-        "cli",
+        {"platform_toolsets": {_CHAT: [_platform_default_toolset(_CHAT)]}},
+        _CHAT,
         include_default_mcp_servers=False,
     )
     on_saved_list = _get_platform_tools(
-        _saved_list_from_before(), "cli", include_default_mcp_servers=False
+        _saved_list_from_before(_CHAT), _CHAT, include_default_mcp_servers=False
     )
 
     assert _RECENTLY_SHIPPED_TOOLSETS <= (on_composite & on_saved_list)
@@ -893,12 +898,12 @@ def test_saved_list_gains_toolsets_that_shipped_after_it_was_written():
 def test_unchecking_the_new_toolset_sticks():
     """Saving records it as offered, so the next read reads absence as a
     decline instead of turning it back on."""
-    config = {"platform_toolsets": {"cli": ["hermes-cli"]}}
-    enabled = _get_platform_tools(config, "cli", include_default_mcp_servers=False)
+    config = {"platform_toolsets": {_CHAT: [_platform_default_toolset(_CHAT)]}}
+    enabled = _get_platform_tools(config, _CHAT, include_default_mcp_servers=False)
     with patch("hermes_cli.tools_config.save_config"):
-        _save_platform_tools(config, "cli", enabled - _RECENTLY_SHIPPED_TOOLSETS)
+        _save_platform_tools(config, _CHAT, enabled - _RECENTLY_SHIPPED_TOOLSETS)
 
-    reread = _get_platform_tools(config, "cli", include_default_mcp_servers=False)
+    reread = _get_platform_tools(config, _CHAT, include_default_mcp_servers=False)
 
     assert not (_RECENTLY_SHIPPED_TOOLSETS & reread)
 
@@ -906,10 +911,10 @@ def test_unchecking_the_new_toolset_sticks():
 @_requires_recently_shipped
 def test_agent_disabled_toolsets_still_wins():
     """The other way to say no — a global suppression list applied last."""
-    config = _saved_list_from_before()
+    config = _saved_list_from_before(_CHAT)
     config["agent"] = {"disabled_toolsets": sorted(_RECENTLY_SHIPPED_TOOLSETS)}
 
-    enabled = _get_platform_tools(config, "cli", include_default_mcp_servers=False)
+    enabled = _get_platform_tools(config, _CHAT, include_default_mcp_servers=False)
 
     assert not (_RECENTLY_SHIPPED_TOOLSETS & enabled)
 
@@ -919,14 +924,14 @@ def test_agent_disabled_toolsets_json_array_string_form_still_wins():
     """#86661: the suppression list may arrive as a JSON-array string (e.g.
     `hermes config set agent.disabled_toolsets '["memory"]'`). It must be
     parsed, not treated as one dead toolset name that filters nothing."""
-    config = _saved_list_from_before()
+    config = _saved_list_from_before(_CHAT)
     import json as _json
 
     config["agent"] = {
         "disabled_toolsets": _json.dumps(sorted(_RECENTLY_SHIPPED_TOOLSETS))
     }
 
-    enabled = _get_platform_tools(config, "cli", include_default_mcp_servers=False)
+    enabled = _get_platform_tools(config, _CHAT, include_default_mcp_servers=False)
 
     assert not (_RECENTLY_SHIPPED_TOOLSETS & enabled)
 
@@ -935,11 +940,11 @@ def test_agent_disabled_toolsets_json_array_string_form_still_wins():
 def test_agent_disabled_toolsets_python_literal_string_form_still_wins():
     """Single-quoted Python-literal form (as written by some config editors)
     must resolve the same way as the JSON form."""
-    config = _saved_list_from_before()
+    config = _saved_list_from_before(_CHAT)
     quoted = ", ".join(repr(ts) for ts in sorted(_RECENTLY_SHIPPED_TOOLSETS))
     config["agent"] = {"disabled_toolsets": f"[{quoted}]"}
 
-    enabled = _get_platform_tools(config, "cli", include_default_mcp_servers=False)
+    enabled = _get_platform_tools(config, _CHAT, include_default_mcp_servers=False)
 
     assert not (_RECENTLY_SHIPPED_TOOLSETS & enabled)
 
