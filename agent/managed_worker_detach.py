@@ -121,12 +121,14 @@ class DetachableChannel(WorkerChannel):
         with contextlib.suppress(FileNotFoundError):
             os.unlink(self.path)
         server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        bound = None
         try:
             old = os.umask(0o177)
             try:
                 server.bind(self.path)
             finally:
                 os.umask(old)
+            bound = os.stat(self.path).st_ino
             server.listen(4)
             while True:
                 conn, _ = server.accept()
@@ -136,8 +138,11 @@ class DetachableChannel(WorkerChannel):
                 return
         finally:
             server.close()
+            # Only the path this listener bound: after a quick second owner loss a newer
+            # listener may already have bound the same path, and its file must stay.
             with contextlib.suppress(FileNotFoundError):
-                os.unlink(self.path)
+                if bound is not None and os.stat(self.path).st_ino == bound:
+                    os.unlink(self.path)
 
     def _reattach(self, conn):
         """Hand the turn to a verified same-user owner: hello, its epoch, then the buffered frames."""

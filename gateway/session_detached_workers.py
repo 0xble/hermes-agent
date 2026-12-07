@@ -77,16 +77,19 @@ def drop_record(conn, execution_id):
     conn.execute('DELETE FROM state_meta WHERE key=?', (RECORD_PREFIX + execution_id,))
 
 
-def fence_stop(db, execution_id):
+def fence_stop(db, execution_id, pid, birth):
     """A Stop reached this worker: mark its record so no later owner re-adopts the turn (the Stop
     itself lives only in this owner's memory, which a crash loses). An UPDATE, never an insert: a
-    record the terminal transition already dropped stays gone."""
+    record the terminal transition already dropped stays gone. A fence that cannot be written
+    ends the worker's group instead, so a later owner finds it dead rather than spares it."""
     try:
         db._execute_write(lambda conn: conn.execute(
             "UPDATE state_meta SET value=json_set(value,'$.stopped',json('true')) WHERE key=?",
             (RECORD_PREFIX + execution_id,)))
-    except Exception:  # health: allow BLE001 -- the Stop itself still proceeds; the boot fence then spares it
-        logger.warning('Could not record Stop for detached managed worker %s', execution_id, exc_info=True)
+    except Exception:  # health: allow BLE001 -- any failed fence write ends the worker instead
+        logger.warning('Could not record Stop for detached managed worker %s; ending it', execution_id,
+                       exc_info=True)
+        kill_recorded({'pid': pid, 'birth': birth})
 
 
 def _worker_alive(record):
@@ -98,6 +101,12 @@ def _worker_alive(record):
                 and proc.username() == psutil.Process().username())
     except psutil.Error:
         return False
+
+
+def _fenced(conn, execution_id):
+    row = conn.execute("SELECT json_extract(value,'$.stopped') FROM state_meta WHERE key=?",
+                       (RECORD_PREFIX + execution_id,)).fetchone()
+    return row is not None and row[0] == 1
 
 
 def _record_shape(value):
@@ -157,7 +166,8 @@ def spare_live_workers(db, epoch):
         spared = []
         for record in records:
             execution_id = record['execution_id']
-            moved = alive[execution_id] and conn.execute(
+            # A Stop fence the still-serving predecessor wrote after the read above still wins.
+            moved = alive[execution_id] and not _fenced(conn, execution_id) and conn.execute(
                 "UPDATE worker_executions SET owner_epoch=? WHERE execution_id=? AND generation=? "
                 "AND status IN ('registered','running')", (epoch, execution_id, record['generation'])).rowcount
             admitted = moved and conn.execute(
@@ -297,7 +307,7 @@ class AdoptedProcess:
         from hermes_cli.process_identity import worker_birth
         try:
             proc = psutil.Process(self.pid)
-            return proc if worker_birth(proc) == self.birth else None
+            return proc if worker_birth(proc) == self.birth and proc.status() != psutil.STATUS_ZOMBIE else None
         except psutil.Error:
             return None
 
@@ -335,8 +345,15 @@ class AdoptedProcess:
         """Hand the worker to the next owner: end this side's writes; the worker reads EOF."""
         with contextlib.suppress(OSError):
             self.stdin.flush()
-        with contextlib.suppress(OSError):
-            socket.socket(fileno=os.dup(self.stdin.fileno())).shutdown(socket.SHUT_WR)
+        with contextlib.suppress(OSError, ValueError):
+            fd = os.dup(self.stdin.fileno())
+            try:
+                sock = socket.socket(fileno=fd)
+            except OSError:
+                os.close(fd)
+                raise
+            with sock:
+                sock.shutdown(socket.SHUT_WR)
 
 
 def _connect(path):
@@ -394,7 +411,7 @@ async def reattach(authority, ref, row, record, worker_class):
         raise RuntimeStoreError('managed_worker_lost') from exc
     worker = worker_class(AdoptedProcess(sock, record))
     worker.worker, worker.detachable = (record['pid'], record['birth']), True
-    worker.on_stop = functools.partial(fence_stop, authority.db, record['execution_id'])
+    worker.on_stop = functools.partial(fence_stop, authority.db, record['execution_id'], record['pid'], record['birth'])
     workers = getattr(authority, '_managed_workers', None)
     if workers is None:
         workers = authority._managed_workers = {}

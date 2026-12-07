@@ -183,7 +183,7 @@ class ManagedWorker:
     def __init__(self, process):
         self.process = process
         # Verified interpreter behind the handle (a launcher trampoline may sit between).
-        self.worker = None
+        self.worker: tuple[int, float] | None = None
         self.write_lock = threading.Lock()
         self.commands = queue.Queue(maxsize=16)
         self.closed = threading.Event()
@@ -339,7 +339,7 @@ class ManagedWorker:
             stopper.cancel()
             arrived.cancel()
 
-    def interrupt(self, message=None, *, tool_reason=None):
+    def interrupt(self, message=None, *, tool_reason=None, interrupt_source=None):
         """The legacy ``interrupt(message)`` ABI ``request_hard_interrupt`` falls back to, which every
         drain reaches a worker through: a turn stays adopted after ``execute_managed`` has dropped it
         from ``_managed_workers``, so profile stop and ``session.interrupt`` resolve it as an agent.
@@ -351,9 +351,18 @@ class ManagedWorker:
         the turn already ended, and ``worker_control_backpressure`` latched Stop first, so the owner's
         read loop escalates on that latch. Raising either would abort a graceful profile restart —
         the drain has no handler for it.
+
+        A handed-off worker (``gateway.detached_workers``) belongs to the next owner: a system stop
+        (this owner's shutdown, its watchdog) leaves it running. A person's Stop cannot reach it as a
+        frame (this side's stream is closed), so its record is fenced and its group ended instead:
+        the next owner never re-adopts a turn the user stopped.
         """
         if self.handed_off:
-            return True  # gateway.detached_workers: the turn belongs to the next owner now
+            from agent.interrupt_compat import SYSTEM_INTERRUPT_SOURCE
+            if interrupt_source != SYSTEM_INTERRUPT_SOURCE:
+                from agent.memory_provider import spawn_context_thread
+                spawn_context_thread(self._end_handed_off, name='managed-stop-fence').start()
+            return True
         if message is not None and self.stop_cause is None and not self.stop.is_set():
             self.stop_cause = message
         try:
@@ -361,6 +370,16 @@ class ManagedWorker:
         except RuntimeStoreError as exc:
             logger.debug('managed Stop not queued (%s); the latch escalates it', exc.reason)
         return True
+
+    def _end_handed_off(self):
+        """Off the loop: the durable Stop fence first (a boot fence racing this sees it), then
+        the verified worker's group."""
+        fence, self.on_stop = self.on_stop, None
+        if fence is not None:
+            fence()
+        if self.worker is not None:
+            from gateway.session_detached_workers import kill_recorded
+            kill_recorded({'pid': self.worker[0], 'birth': self.worker[1]})
 
     def respond(self, kind, prompt_id, value):
         self.control({'type': kind, 'prompt_id': prompt_id, 'value': value})
@@ -871,7 +890,7 @@ async def execute_managed(authority, ref, row, policy):
         worker.detach_socket = detach
         if detach is not None:
             from gateway.session_detached_workers import fence_stop
-            worker.on_stop = partial(fence_stop, authority.db, scope['execution_id'])
+            worker.on_stop = partial(fence_stop, authority.db, scope['execution_id'], scope['pid'], scope['birth'])
         worker.writer.start()
         return await _pump(authority, ref, row, worker, process, scope)
     except (Exception, asyncio.CancelledError) as exc:  # health: allow BLE001 -- every loss settles unknown (or hands off)

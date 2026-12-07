@@ -121,7 +121,7 @@ def test_a_stop_the_old_owner_sent_survives_its_crash(tmp_path, stopped):
         worker = ManagedWorker(SimpleNamespace(pid=child.pid, stdin=_Pipe(), stdout=None, stderr=None,
                                                poll=lambda: None))
         worker.detachable = True
-        worker.on_stop = lambda: fence_stop(db, scope['execution_id'])
+        worker.on_stop = lambda: fence_stop(db, scope['execution_id'], scope['pid'], scope['birth'])
         worker.writer.start()
         try:
             if stopped:
@@ -138,6 +138,75 @@ def test_a_stop_the_old_owner_sent_survives_its_crash(tmp_path, stopped):
             with pytest.raises(RuntimeStoreError, match='stale_epoch'):
                 _adopt(db, epoch, scope)
             assert wait_until(lambda: child.poll() is not None, timeout=10)
+        finally:
+            if child.poll() is None:
+                child.kill()
+            child.wait(timeout=5)
+
+
+@pytest.mark.platforms("linux", "macos")
+@pytest.mark.parametrize('source', ['user', 'system'])
+def test_a_user_stop_after_hand_off_still_fences_the_worker(tmp_path, source):
+    """A handed-off worker stays adopted on the predecessor until its drain settles, so a person's
+    Stop can still resolve it as the turn's agent. That Stop cannot travel as a frame any more: the
+    record is fenced and the group ended, so the successor never re-adopts the stopped turn. A
+    system stop (the predecessor's own shutdown) leaves the handed-off worker to the successor."""
+    from agent.interrupt_compat import request_hard_interrupt
+    from gateway.session_detached_workers import fence_stop
+    from gateway.session_managed_worker import ManagedWorker
+    from tests.waiting import wait_until
+    with closing(SessionDB(tmp_path / 'state.db')) as db:
+        _row, child, scope = _reserve(tmp_path, db, detach=True)
+        worker = ManagedWorker(SimpleNamespace(pid=child.pid, stdin=open(os.devnull, 'wb'), stdout=None,
+                                               stderr=None, poll=lambda: None))
+        worker.worker, worker.detachable = (scope['pid'], scope['birth']), True
+        worker.on_stop = lambda: fence_stop(db, scope['execution_id'], scope['pid'], scope['birth'])
+        worker.hand_off()
+        try:
+            if source == 'user':
+                assert request_hard_interrupt(worker) is True
+                assert wait_until(lambda: child.poll() is not None, timeout=10)
+            else:
+                assert request_hard_interrupt(worker, 'Profile stopping', tool_reason='gateway shutdown',
+                                              interrupt_source='system') is True
+            epoch, spared = _restart(tmp_path, db)
+            if source == 'system':
+                assert [r['pid'] for r in spared] == [child.pid]
+                return
+            assert spared == []
+            assert db._read_one('SELECT status FROM session_admissions')[0] == 'unknown'
+            with pytest.raises(RuntimeStoreError, match='stale_epoch'):
+                _adopt(db, epoch, scope)
+        finally:
+            if child.poll() is None:
+                child.kill()
+            child.wait(timeout=5)
+
+
+@pytest.mark.platforms("linux", "macos")
+def test_a_stop_fence_written_during_boot_still_fences(tmp_path, monkeypatch):
+    """The zero-cut predecessor still serves while the successor boots: a fence landing after the
+    boot fence read its records, but before it spares them, still keeps the worker from the
+    successor."""
+    import gateway.session_detached_workers as detached
+    with closing(SessionDB(tmp_path / 'state.db')) as db:
+        _row, child, scope = _reserve(tmp_path, db, detach=True)
+        alive = detached._worker_alive
+
+        def alive_then_fenced(record):
+            verdict = alive(record)
+            db._execute_write(lambda conn: conn.execute(
+                "UPDATE state_meta SET value=json_set(value,'$.stopped',json('true')) WHERE key=?",
+                (detached.RECORD_PREFIX + record['execution_id'],)))
+            return verdict
+
+        monkeypatch.setattr(detached, '_worker_alive', alive_then_fenced)
+        try:
+            epoch, spared = _restart(tmp_path, db)
+            assert spared == []
+            assert db._read_one('SELECT status FROM session_admissions')[0] == 'unknown'
+            with pytest.raises(RuntimeStoreError, match='stale_epoch'):
+                _adopt(db, epoch, scope)
         finally:
             if child.poll() is None:
                 child.kill()
