@@ -295,7 +295,8 @@ class ManagedWorker:
             if frame.get('type') == 'stop' and self.on_stop is not None:
                 # The writer never sees this Stop; the latch escalates it, and the fence still lands.
                 fence, self.on_stop = self.on_stop, None
-                threading.Thread(target=fence, name='managed-stop-fence', daemon=True).start()
+                from agent.memory_provider import spawn_context_thread
+                spawn_context_thread(fence, name='managed-stop-fence').start()
             raise RuntimeStoreError('worker_control_backpressure') from exc
 
     def _stop_budget(self, ack):
