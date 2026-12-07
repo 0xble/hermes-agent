@@ -27,7 +27,8 @@ def test_empty_final_after_reaction_is_a_clean_stop(monkeypatch, delivered, fini
     monkeypatch.setattr(final, "answer_in_reasoning_capability", lambda _: False)
     monkeypatch.setattr("agent.agent_runtime_helpers.intent_ack_continuation_mode", lambda _: "off")
     monkeypatch.setattr(final, "apply_stop_gates", lambda *a, **kw: SimpleNamespace(
-        continue_turn=False, pending_verification_response=None, pending_verification_response_previewed=False))
+        continue_turn=False, final_response=kw.get("final_response"),
+        pending_verification_response=None, pending_verification_response_previewed=False))
     monkeypatch.setattr("agent.turn_finalizer.apply_llm_output_transform", lambda a, text, **kw: (text, False, None))
     messages = [{"role": "user", "content": "thanks"}, {"role": "tool", "content": "{}", "tool_call_id": "reaction"}]
     tokens = set_session_vars(platform="slack", chat_id="chat", message_id="trigger")

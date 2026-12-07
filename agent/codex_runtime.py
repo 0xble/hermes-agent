@@ -731,6 +731,18 @@ def _transform_codex_reply(agent, turn, turn_id: Any) -> dict[str, Any]:
     too; a held turn rewrites even an interrupted one, and its earlier agentMessages (commentary the
     user never saw) are typed hidden for every history load."""
     held = getattr(agent, "_hold_stream", False)
+    if turn.final_text:
+        from agent.promise_stop import promise_guard_applies, reply_promises_followup, turn_has_wake_handle, withdraw_promise
+        # Projected rows are this turn only. Codex has no recovery iteration here, so it fails closed.
+        if (reply_promises_followup(turn.final_text) and promise_guard_applies(agent)
+                and not turn_has_wake_handle(turn.projected_messages or [])):
+            original = turn.final_text
+            turn.final_text = withdraw_promise(original)
+            for message in reversed(turn.projected_messages or []):
+                if message.get("role") == "assistant" and message.get("content") == original:
+                    message["content"] = turn.final_text
+                    break
+            logger.info("Unbacked follow-up promise replaced on codex app-server path")
     if not turn.final_text or (turn.interrupted and not held):
         return {"final_response": turn.final_text}
     from agent.turn_finalizer import apply_llm_output_transform, public_pre_transform

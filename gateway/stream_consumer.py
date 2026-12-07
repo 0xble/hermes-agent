@@ -58,6 +58,7 @@ _FINAL_TEXT = object()
 _FLUSH = object()
 _APPROVAL_BOUNDARY = object()
 _REOPEN_SEED = object()
+_RETRACT_SEGMENT = object()  # withdraw the current segment's preview (a held reply)
 _FUTURE_TYPES = (asyncio.Future, concurrent.futures.Future)
 
 # Boundary finalize text when nothing has accumulated yet (overridable per boundary).
@@ -94,6 +95,7 @@ class _Tick:
     got_flush: bool = False
     flush_event: Any = None
     got_reopen_seed: bool = False
+    got_retract: bool = False
     approval_boundary: Optional[tuple] = None  # (future, cancelled_flag)
     commentary_text: Optional[str] = None
     # Set by _push_update for _finalize_turn / _end_segment.
@@ -428,6 +430,11 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
         """Finalize the current stream segment and start a fresh message."""
         self._queue.put(_NEW_SEGMENT)
 
+    def retract_segment(self) -> None:
+        """Withdraw the current segment's streamed preview: the agent held that reply after it
+        streamed, so the user must not keep seeing it. Later text starts a fresh message."""
+        self._queue.put(_RETRACT_SEGMENT)
+
     def close_for_approval_prompt(
         self, placeholder: str | None = None, reason: str = "Approval", reopen: bool = False,
     ) -> asyncio.Future:
@@ -624,9 +631,9 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
                     await self._eager_reopen_seed()
                     continue
 
-                if tick.got_segment_break and _is_intentional_silence_response(
+                if tick.got_segment_break and (tick.got_retract or _is_intentional_silence_response(
                     self._clean_for_display(self._accumulated[self._segment_start:])
-                ):
+                )):
                     await self._suppress_silence_marker(terminal=False)
                     self._copy_filter.message_boundary()
                     await self._end_segment(tick)
@@ -755,6 +762,9 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
                 return tick
             if item is _REOPEN_SEED:
                 tick.got_reopen_seed = True
+                return tick
+            if item is _RETRACT_SEGMENT:
+                tick.got_retract = tick.got_segment_break = True
                 return tick
             kind = item[0] if isinstance(item, tuple) and item else None
             if kind is _FINAL_TEXT:

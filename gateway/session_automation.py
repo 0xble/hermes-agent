@@ -458,7 +458,13 @@ def automation_notification_metadata(metadata):
     category = metadata.get('notification_category', 'result')
     if category not in ('result', 'diagnostic'):
         raise RuntimeStoreError('invalid_params')
-    return {'notification_category': category} if category == 'diagnostic' else {}
+    stamp = {'notification_category': category} if category == 'diagnostic' else {}
+    blocker = metadata.get('background_completion_blocker')
+    if blocker is not None:
+        if not isinstance(blocker, str) or not blocker:
+            raise RuntimeStoreError('invalid_params')
+        stamp['background_completion_blocker'] = blocker
+    return stamp
 
 
 _DISPLAY_TEXT_LIMIT = 2000
@@ -500,7 +506,8 @@ def automation_retry_metadata(descriptor):
 _AUTOMATION_METADATA = frozenset({'gateway_session_key', 'gateway_session_id', 'automation_identities',
     'turn_author', 'notification_origin', 'original_trigger_message_id', 'notification_category',
     'display_kind', 'display_text', 'gateway_proven_session_id', 'gateway_completion_ids', 'heartbeat_tick',
-    'delegation_retry_notice', 'checkin'})
+    'delegation_retry_notice', 'checkin',
+    'background_completion_blocker'})
 
 
 def admission_display(payload):

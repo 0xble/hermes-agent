@@ -1025,6 +1025,9 @@ class TurnRunner(TurnRunnerApprovalMixin, TurnSessionTitlesMixin, TaskCardProgre
             agent.tool_complete_callback = self.combined_tool_complete_callback
         agent.step_callback = ctx._step_callback_sync if (ctx._hooks_ref.loaded_hooks or self._approval_owner is not None) else None
         agent.stream_delta_callback = stream_delta_cb
+        _consumer = (getattr(ctx, "stream_consumer_holder", None) or (None,))[0]
+        agent.stream_retract_callback = (
+            _consumer.retract_segment if _consumer and getattr(_consumer, "stream_deltas_enabled", False) else None)
         agent.interim_assistant_callback = interim_assistant_cb if want_interim_messages else None
         agent._gateway_interim_messages_enabled = bool(want_interim_messages)
         agent._session_interim_assistant_messages_enabled = bool(getattr(ctx, "interim_assistant_messages_enabled", False))
@@ -1103,7 +1106,7 @@ class TurnRunner(TurnRunnerApprovalMixin, TurnSessionTitlesMixin, TaskCardProgre
             agent.tool_start_callback = None
             agent.tool_complete_callback = None
             # Keep diagnostic observers installed; concrete sinks veto display.
-            agent.stream_delta_callback = None
+            agent.stream_delta_callback = agent.stream_retract_callback = None
             agent.interim_assistant_callback = None
             agent.thinking_progress = False
         ctx.agent_holder[0] = agent  # interrupt support
@@ -1984,6 +1987,8 @@ class TurnRunner(TurnRunnerApprovalMixin, TurnSessionTitlesMixin, TaskCardProgre
         from hermes_cli.goal_turn_outcome import model_final_response
         # Judge goals on the model's own text, before stream finish may add a recovery marker.
         model_response = model_final_response(result)
+        from gateway.response_filters import replace_completion_silence
+        result = replace_completion_silence(result, ctx.persist_user_display_metadata)
         # The hook returns the (possibly marked) result; hooks that only mutate in place return None.
         result = self._finish_stream_consumer(result, agent_history, stream_consumer) or result
         if _finite_viewer_turn() and getattr(agent, "_codex_session", None) is not None:
