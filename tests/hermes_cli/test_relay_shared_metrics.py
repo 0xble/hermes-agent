@@ -161,7 +161,18 @@ def _record_client_active_in_process(
 ) -> None:
     store = SharedMetricsStore(Path(database_path), Path(outbox_directory))
     start_barrier.wait()
-    store.record_client_active(_resource())
+    # A latch waits only the short caller-path busy timeout for the write lock and raises past it. On a
+    # loaded runner the other process's latch transaction can hold the lock longer, so a refused
+    # attempt (nothing written: BEGIN IMMEDIATE failed) is retried. What this test pins is the
+    # compare-and-set: across processes the latch records exactly one install.
+    deadline = time.monotonic() + 10
+    while True:
+        try:
+            store.record_client_active(_resource())
+            return
+        except sqlite3.OperationalError as exc:
+            if "locked" not in str(exc) or time.monotonic() >= deadline:
+                raise
 
 
 def test_model_call_counter_survives_restart_and_exports_only_new_deltas(tmp_path):
