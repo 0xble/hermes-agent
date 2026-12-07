@@ -505,8 +505,7 @@ def config_exists(config_path: PathLike) -> bool:
 
 def write_config_document(config_path: PathLike, document: dict, *, extra_content_on_create: Optional[str] = None) -> None:
     """Replace a config file's document (comment-preserving merge for the file backend)."""
-    backend, home = _route(config_path)
-    backend.write_changes(home, Changes(document=document, extra_content_on_create=extra_content_on_create))
+    _audited_write(config_path, Changes(document=document, extra_content_on_create=extra_content_on_create))
 
 
 def config_destination(config_path: PathLike) -> str:
@@ -528,9 +527,24 @@ def write_config_keys(config_path: PathLike, updates: Mapping[str, Any]) -> None
     check) changes none of them: a grouped edit such as a model switch (default + provider + ...)
     never lands half-applied. The file backend applies them key by key, as before."""
     _refuse_redacted_sets(config_path, {k: v for k, v in updates.items() if v is not None})
-    backend, home = _route(config_path)
-    backend.write_changes(home, Changes(set={k: v for k, v in updates.items() if v is not None},
+    _audited_write(config_path, Changes(set={k: v for k, v in updates.items() if v is not None},
                                         unset=tuple(k for k, v in updates.items() if v is None)))
+
+
+def _audited_write(config_path: PathLike, changes: Changes) -> None:
+    """Every user-layer write: protected-key check, the write, then the audit line (config_audit)."""
+    from hermes_cli.config_audit import audited_write
+    backend, home = _route(config_path)
+
+    def read_old() -> Any:  # a guard read, like _refuse_redacted_sets'; unreadable refuses the write
+        try:
+            return keeping_read_base(lambda: read_config_doc(config_path)) or {}
+        except FileNotFoundError:
+            return {}
+        except OSError as exc:
+            raise ConfigWriteError(f"{config_path} could not be read before writing: {exc}") from exc
+
+    audited_write(config_path, changes, read_old, lambda: backend.write_changes(home, changes))
 
 
 def _refuse_redacted_sets(config_path: PathLike, sets: Mapping[str, Any]) -> None:
@@ -605,8 +619,7 @@ def write_changes(config_path: PathLike, changes: Changes) -> None:
     an explicit null (Remote Config: "no value", masking an inherited scalar); the file backend
     writes it as YAML null."""
     _refuse_redacted_sets(config_path, changes.set)
-    backend, home = _route(config_path)
-    backend.write_changes(home, changes)
+    _audited_write(config_path, changes)
 
 
 def deployment_env_names() -> frozenset:

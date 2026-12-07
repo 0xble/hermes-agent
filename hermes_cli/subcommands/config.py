@@ -15,7 +15,7 @@ def build_config_parser(subparsers, *, cmd_config: Callable) -> None:
     config_subparsers = config_parser.add_subparsers(dest="config_command")
 
     config_subparsers.add_parser("show", help="Show current configuration")
-    config_subparsers.add_parser("edit", help="Open config file in editor")
+    config_edit = config_subparsers.add_parser("edit", help="Open config file in editor")
 
     config_get = config_subparsers.add_parser("get", help="Print a resolved configuration value")
     config_get.add_argument("key", nargs="?", help="Configuration key (e.g., model)")
@@ -35,6 +35,11 @@ def build_config_parser(subparsers, *, cmd_config: Callable) -> None:
 
     config_unset = config_subparsers.add_parser("unset", help="Remove a configuration value")
     config_unset.add_argument("key", nargs="?", help="Configuration key to remove")
+    for sub in (config_set, config_unset, config_edit):
+        sub.add_argument(
+            "--user-intent", action="store_true",
+            help="The user explicitly asked for this change: lets an agent session change a key "
+            "listed in security.protected_config_keys (recorded in logs/config-audit.log)")
 
     config_subparsers.add_parser("path", help="Print config file path")
     config_subparsers.add_parser("env-path", help="Print .env file path")
