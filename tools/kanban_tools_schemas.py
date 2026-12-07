@@ -448,7 +448,9 @@ KANBAN_CREATE_SCHEMA = _schema(
             "description": (
                 "Workspace flavor: 'scratch' (fresh tmp dir, "
                 "default), 'dir' (shared directory, requires "
-                "absolute workspace_path), 'worktree' (git worktree)."
+                "absolute workspace_path), 'worktree' (git worktree; "
+                "needs workspace_path=<absolute-repo-path>, a project, "
+                "or a board default_workdir, else creation is refused)."
             ),
         },
         "workspace_path": _prop("string", (

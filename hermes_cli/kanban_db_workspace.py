@@ -712,6 +712,43 @@ def _anchored_worktree(repo_root: Path, task_id: str, branch_name: str) -> tuple
     return target, branch_name
 
 
+def missing_worktree_anchor(subject: str, board_slug: str) -> ValueError:
+    """One refusal for create and spawn, so both name the same fix."""
+    return ValueError(
+        f"{subject} has workspace_kind=worktree but no workspace_path or project, "
+        f"and board {board_slug!r} has no default_workdir set. Create the task with "
+        "--workspace worktree:<absolute-repo-path> (kanban_create: "
+        "workspace_path=<absolute-repo-path>) or a project, or set a board default "
+        "workdir (a git repo)."
+    )
+
+
+def anchor_workspace_path(
+    workspace_kind: str, workspace_path: Optional[str], *,
+    project_repo: Optional[str] = None, board: Optional[str] = None,
+    inherit_default: bool = True,
+) -> Optional[str]:
+    """The ``workspace_path`` a new task is stored with.
+
+    Only persistent kinds inherit the board ``default_workdir``: a scratch task
+    inheriting it would point cleanup at the user's source tree. A worktree with
+    no path, no project repo and no board default can never be materialized, so
+    it is refused before the insert instead of failing every spawn attempt later.
+    ``inherit_default=False`` only checks the anchor (decomposed worktree children
+    keep no path so each one gets its own ``<repo>/.worktrees/<id>``).
+    """
+    if workspace_kind not in ("dir", "worktree") or project_repo is not None \
+            or (workspace_path or "").strip():
+        return workspace_path
+    board_slug = board if board else _kb.get_current_board()
+    board_default = str(_kb.read_board_metadata(board_slug).get("default_workdir") or "").strip()
+    if not board_default and workspace_kind == "worktree":
+        raise missing_worktree_anchor("new task", board_slug)
+    if board_default and workspace_path is None and inherit_default:
+        return board_default
+    return workspace_path
+
+
 def _resolve_worktree_workspace(task: Task, *, board: Optional[str] = None) -> tuple[Path, str]:
     """Resolve + materialize a linked git worktree for ``task``. With no
     ``task.workspace_path`` the anchor is the board's ``default_workdir`` so
@@ -723,12 +760,7 @@ def _resolve_worktree_workspace(task: Task, *, board: Optional[str] = None) -> t
         board_slug = board if board else _kb.get_current_board()
         board_default = (_kb.read_board_metadata(board_slug).get("default_workdir") or "").strip()
         if not board_default:
-            raise ValueError(
-                f"task {task.id} has workspace_kind=worktree but no workspace_path, "
-                f"and board {board_slug!r} has no default_workdir set. Set a board "
-                "default workdir (a git repo) or create the task with "
-                "--workspace worktree:<absolute-repo-path>."
-            )
+            raise missing_worktree_anchor(f"task {task.id}", board_slug)
         anchor = Path(board_default).expanduser()
         if not anchor.is_absolute():
             raise ValueError(
