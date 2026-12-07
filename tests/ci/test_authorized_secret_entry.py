@@ -65,7 +65,7 @@ def test_live_browser_schemas_and_bundled_guidance_allow_authorized_secret_entry
     for value in ("may be typed", "1Password", "card number", "expiry", "CVC", "password", "code"):
         assert value in text, value
     for path in (guidance, ROOT / "website/docs/user-guide/features/credential-vault.md",
-                 ROOT / "maintenance/agent-secret-entry.md"):
+                 ROOT / "maintenance/agent-secret-entry.md", ROOT / "MAINTENANCE.md"):
         doc = path.read_text(encoding="utf-8")
         assert "type_field" in doc, path
         assert not re.search(r"onepass[^\n]*\bread\b[^\n]*op://|op item get|read live from", doc), path
