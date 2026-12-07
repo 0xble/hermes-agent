@@ -85,7 +85,8 @@ async def _prune(authority, filters, never_active, within_window, max_seconds=No
 
     def prune_never_active():
         from persistence.sqlite.admin.prune_pacing import prune_pass
-        with prune_pass(store.holder().db_path):
+        from persistence_assembly import store_location
+        with prune_pass(store_location(store.scope)):
             return _prune_never_active()
 
     def _prune_never_active():

@@ -11,6 +11,8 @@ import threading
 from types import SimpleNamespace
 from typing import Any
 
+from persistence_assembly import profile_scope
+
 
 def _digest(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
@@ -236,7 +238,8 @@ def _resident_db(store, session_key):
     if home is None or not cache.lock.acquire(blocking=False):
         raise RuntimeError("Session snapshot unavailable")
     try:
-        return cache.handles.get(Path(home))
+        # The cache keys each handle by its scope's canonical profile folder.
+        return cache.handles.get(profile_scope(home=Path(home)).profile_dir)
     finally:
         cache.lock.release()
 
