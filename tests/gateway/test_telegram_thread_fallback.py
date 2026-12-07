@@ -215,10 +215,18 @@ async def test_delivery_obligation_preserves_root_fallback(settlement, fallback,
         runner._obligation_adapter = AsyncMock(return_value=adapter)
         runner._redelivery_restart_note_event = AsyncMock(return_value=None)
         runner._arm_flood_timers_for_waiting_rows = AsyncMock()
+        # Recovered replies stay in their original topic: a dead topic fails the replay
+        # instead of falling back to the DM root.
         assert await runner._redeliver_claimed_obligations([{
             "obligation_id": "test", "platform": "telegram", "chat_id": "123", "thread_id": "20197",
             "content": "reply\n[[copy]]\ncopy part\n[[/copy]]\n", "session_key": "test", "attempts": 0,
-        }]) == 1
+        }]) == int(not fallback)
+        if fallback:
+            assert not delivered_to_root
+            with sqlite3.connect(path) as conn:
+                state, = conn.execute("SELECT state FROM delivery_obligations WHERE obligation_id='test'").fetchone()
+            assert state != "delivered"
+            return
     else:
         result = await adapter.send("123", "reply", metadata={"thread_id": "20197"})
         if settlement == "cancelled":

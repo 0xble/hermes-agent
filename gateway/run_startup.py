@@ -20,7 +20,7 @@ import os
 import signal
 import threading
 import time
-from contextlib import nullcontext, suppress
+from contextlib import suppress
 from contextvars import copy_context
 from pathlib import Path
 from agent.i18n import t
@@ -733,12 +733,19 @@ class GatewayStartupMixin(GatewayStartupHandoffMixin, GatewayStartupSecretsMixin
         )
 
     @staticmethod
-    def _build_startup_resume_event(source: SessionSource, resume_marker: Optional[str]) -> MessageEvent:
-        """Build the exact internal event used to auto-continue one restart marker."""
+    def _build_startup_resume_event(
+        source: SessionSource, resume_marker: Optional[str], *, human: bool = True,
+    ) -> MessageEvent:
+        """Build the exact internal event used to auto-continue one restart marker.
+
+        ``human`` is the interrupted turn's ``resume_human``: a person's resumed turn keeps
+        attended activity (progress, preview adoption) although the event itself is internal.
+        """
         # This turn continues the original platform message, not a synthetic producer identity.
         event = MessageEvent(text="", message_type=MessageType.TEXT, source=source,
                              message_id=getattr(source, "message_id", None), internal=True,
                              reply_anchor_override=getattr(source, "message_id", None))
+        event._resume_human = bool(human)
         if resume_marker:
             # Keep the transport reply anchor for threading, but admit each interruption marker
             # under its own outbox identity so one marker resumes at most once.
@@ -918,65 +925,6 @@ class GatewayStartupMixin(GatewayStartupHandoffMixin, GatewayStartupSecretsMixin
             else:
                 owed.append((ref, content))
         return owed
-
-    def _crash_left_reply(
-        self, history: list, started: float, origin, *, silence_decision=None, active_token=None,
-    ) -> Optional[str]:
-        """What a crash-left turn owes, judged as live delivery would have: ``None`` when it never
-        persisted a final reply after *started*; ``""`` when nothing would have been presented (a
-        silence marker on a machinery turn or on a turn the adapter reported as not addressed to the
-        bot, a muted diagnostic wake); else the text to send, with any other bare silence marker
-        replaced by the same notice the live path sends."""
-        from gateway.platforms.base import _strip_media_directives
-        from gateway.response_filters import (
-            is_intentional_silence_response, is_machinery_display_kind, silence_allowed,
-            strip_trailing_silence_marker,
-        )
-        from gateway.run import _sanitize_gateway_final_response
-        from gateway.run_turn import _unexpected_silence_reply
-        from gateway.warning_notifications import diagnostic_turn_muted
-        from hermes_cli.timefmt import coerce_epoch
-        visible = [m for m in history if m.get("role") not in ("session_meta", "system")]
-        last = visible[-1] if visible else {}
-        if (last.get("role") != "assistant" or last.get("tool_calls") or not isinstance(last.get("content"), str)
-                or (coerce_epoch(last.get("timestamp")) or 0) < started):
-            return None
-        prompt = next((m for m in reversed(visible) if m.get("role") == "user"), {})
-        if is_machinery_display_kind(prompt.get("display_kind")):
-            try:  # the owning profile's display policy, as the adapter reads it at delivery
-                scope = self._media_delivery_scope_for_source(origin)
-            except Exception:
-                logger.debug("Crash-left reply: no routed scope for %s", origin.chat_id, exc_info=True)
-                scope = nullcontext()
-            with scope:
-                if diagnostic_turn_muted(prompt.get("display_metadata"), origin.platform):
-                    return ""
-        if is_intentional_silence_response(last["content"]):
-            decision = silence_decision or {}
-            proven_silent = (active_token is not None and decision.get("token") == active_token
-                             and decision.get("timestamp") == last.get("timestamp")
-                             and decision.get("silent") is True)
-            silent_ok = silence_allowed(
-                prompt.get("display_kind"), (prompt.get("display_metadata") or {}).get("reply_expected"),
-                allow_silence=proven_silent, agent_result={})
-            return "" if silent_ok else _unexpected_silence_reply()
-        # The ledger redelivers text only, so a reply that carries attachments is not settled here:
-        # it stays marked and resumes, instead of being redelivered with its attachments dropped.
-        from gateway.copy_blocks import map_outside_copy_blocks, strip_copy_blocks
-        from gateway.platforms.base import BasePlatformAdapter
-        # Copy bodies are literal paste-ready text: only text outside them can carry attachments
-        # or directives, as in live delivery.
-        outside = strip_copy_blocks(last["content"])
-        media, rest = BasePlatformAdapter.extract_media(outside)
-        images, rest = BasePlatformAdapter.extract_images(rest)
-        if media or images or BasePlatformAdapter.extract_local_files(rest)[0]:
-            return None
-        from gateway.response_filters import strip_trailing_loop_complete_marker
-        # Sanitize first (provider terminal tokens), then hide the /loop marker, matching the
-        # normal and queued delivery lanes. Markers stay so redelivery can split or inline them.
-        sanitized = strip_trailing_loop_complete_marker(
-            _sanitize_gateway_final_response(origin.platform, strip_trailing_silence_marker(last["content"])))
-        return map_outside_copy_blocks(sanitized, _strip_media_directives, keep_markers=True).strip() or None
 
     @staticmethod
     def _start_hosted_room_worker_sync():
