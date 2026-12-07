@@ -11,7 +11,15 @@ from hermes_constants import get_hermes_home
 from hermes_state_registry import acquire, release_or_close
 
 
-def _verified_receipt(path, *, age_hours=1, verified=True, matching_size=True):
+def _verified_receipt(path, *, age_hours=1, verified=True, matching_size=True, store=None):
+    """A backup receipt for the store at *store* (default: ``state.db`` beside the receipt)."""
+    import sqlite3
+    from hermes_state import SessionDB
+    store = store or path.parent / "state.db"
+    if not store.exists():
+        SessionDB(store).close()
+    with sqlite3.connect(store) as conn:
+        store_id = conn.execute("SELECT value FROM state_meta WHERE key='store_instance_id'").fetchone()[0]
     now = datetime.now(UTC)
     path.write_text(json.dumps({
         "status": "ok",
@@ -19,6 +27,7 @@ def _verified_receipt(path, *, age_hours=1, verified=True, matching_size=True):
         "completed_at": (now - timedelta(hours=age_hours)).isoformat(),
         "state_db": {
             "file": "state.db",
+            "store_instance_id": store_id,
             "bytes": 4096,
             "sha256": "0" * 64,
             "quick_check": "ok",
@@ -238,5 +247,107 @@ def test_write_lock_queries_stay_on_primary_keys(tmp_path):
         assert any("SEARCH child USING INDEX idx_sessions_parent" in step for step in pinned), pinned
         assert eligible[0] == "SEARCH messages USING INTEGER PRIMARY KEY (rowid=?)", eligible
         assert all("SCAN messages" not in step for step in spill), spill
+    finally:
+        release_or_close(db)
+
+
+def test_a_backup_of_another_store_does_not_open_the_gate(tmp_path, monkeypatch, caplog):
+    import hermes_state_compacted_retention as retention
+
+    (tmp_path / "other").mkdir()
+    receipt = tmp_path / "backup.json"
+    _verified_receipt(receipt, store=tmp_path / "other" / "state.db")
+    monkeypatch.setattr(retention, "_MIN_FREE_BYTES", 0)
+    monkeypatch.setattr("hermes_cli.maintenance_window.deletion_window_open", lambda: True)
+    db = acquire(tmp_path / "state.db")
+    try:
+        db.create_session("main", source="cli")
+        db._write_sql("INSERT INTO messages(session_id, role, content, timestamp, active, compacted) "
+                      "VALUES ('main', 'user', 'old', ?, 0, 1)", (time.time() - 16 * 86400,))
+        assert not retention._backup_verified(receipt, retention._store_id(db))
+        with caplog.at_level("INFO"):
+            retention.run_compacted_history_retention(db, receipt)
+        with db._read_ctx() as conn:
+            assert conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0] == 1
+        assert "rows_deleted" not in caplog.text
+        _verified_receipt(receipt)
+        retention.run_compacted_history_retention(db, receipt)
+        with db._read_ctx() as conn:
+            assert conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0] == 0
+    finally:
+        release_or_close(db)
+
+
+def test_delete_retires_spillover_and_keeps_display_and_search_indexes(tmp_path, monkeypatch):
+    import hermes_state_compacted_retention as retention
+    from hermes_state_media import SPILLOVER_PREFIX
+
+    receipt = tmp_path / "backup.json"
+    _verified_receipt(receipt)
+    monkeypatch.setattr(retention, "_MIN_FREE_BYTES", 0)
+    monkeypatch.setattr("hermes_cli.maintenance_window.deletion_window_open", lambda: True)
+    db = acquire(tmp_path / "state.db")
+    try:
+        old = time.time() - 16 * 86400
+        db.create_session("indexed", source="cli")
+        db._execute_write(lambda conn: conn.executemany(
+            "INSERT INTO messages(session_id, role, content, timestamp, active, compacted, "
+            "display_identity, display_order) VALUES ('indexed', 'user', ?, ?, ?, ?, x'aa', ?)",
+            [("see spillover/retired-output.txt redotter", old, 0, 1, 1),
+             ("kept redotter", old, 1, 0, 1)]))
+        with db._read_ctx() as conn:
+            kept_id = conn.execute("SELECT id FROM messages WHERE content='kept redotter'").fetchone()[0]
+            def matches(table):
+                return conn.execute(f"SELECT COUNT(*) FROM {table} WHERE {table} MATCH 'redotter'").fetchone()[0]
+            assert (matches("messages_fts"), matches("messages_fts_trigram")) == (2, 2)
+        retention.run_compacted_history_retention(db, receipt)
+        with db._read_ctx() as conn:
+            assert [tuple(r) for r in conn.execute("SELECT id, display_order FROM messages")] == [(kept_id, kept_id)]
+            assert (matches("messages_fts"), matches("messages_fts_trigram")) == (1, 1)
+            assert conn.execute("SELECT value FROM state_meta WHERE key=?",
+                                (SPILLOVER_PREFIX + "retired-output.txt",)).fetchone() is not None
+    finally:
+        release_or_close(db)
+
+
+def test_a_crash_inside_the_delete_rolls_back_and_the_next_pass_resumes(tmp_path, monkeypatch, caplog):
+    import hermes_state_compacted_retention as retention
+
+    receipt = tmp_path / "backup.json"
+    _verified_receipt(receipt)
+    monkeypatch.setattr(retention, "_MIN_FREE_BYTES", 0)
+    monkeypatch.setattr("hermes_cli.maintenance_window.deletion_window_open", lambda: True)
+    db = acquire(tmp_path / "state.db")
+    try:
+        old = time.time() - 16 * 86400
+        db.create_session("crash", source="cli")
+        db._execute_write(lambda conn: conn.executemany(
+            "INSERT INTO messages(session_id, role, content, timestamp, active, compacted) "
+            "VALUES ('crash', 'user', ?, ?, 0, 1)", [(f"crash {i}", old + i) for i in range(3)]))
+        save = retention._save
+
+        def crash_after_delete(db_, conn, *args, **kwargs):
+            # The DELETE already ran in this transaction; failing before the cursor
+            # commit must roll back the rows and the cursor together.
+            raise RuntimeError("process died mid-batch")
+
+        with monkeypatch.context() as mp, caplog.at_level("INFO"):
+            mp.setattr(retention, "_save", crash_after_delete)
+            with pytest.raises(RuntimeError, match="mid-batch"):
+                retention.run_compacted_history_retention(db, receipt)
+        assert "outcome=failed rows_deleted=0" in caplog.text
+        with db._read_ctx() as conn:
+            assert conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0] == 3
+            assert conn.execute("SELECT COUNT(*) FROM messages_fts").fetchone()[0] == 3
+            assert conn.execute("SELECT value FROM state_meta WHERE key=?", (retention._PROGRESS,)).fetchone() is None
+        assert retention._save is save
+        with caplog.at_level("INFO"):
+            retention.run_compacted_history_retention(db, receipt)
+            retention.run_compacted_history_retention(db, receipt)
+        with db._read_ctx() as conn:
+            assert conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0] == 0
+            assert conn.execute("SELECT COUNT(*) FROM messages_fts").fetchone()[0] == 0
+        # The second call inside the weekly interval is a no-op, not a second sweep.
+        assert caplog.text.count("outcome=complete rows_deleted=3") == 1
     finally:
         release_or_close(db)

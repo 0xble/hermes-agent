@@ -36,8 +36,10 @@ _ELIGIBLE_SQL = ("SELECT id FROM messages WHERE id IN ({markers}) AND +session_i
                  "AND NOT EXISTS (SELECT 1 FROM compression_locks WHERE session_id=? AND expires_at>?)")
 
 
-def _backup_verified(path: Path) -> bool:
-    """Accept the daily backup's current (or last known good) verified receipt."""
+def _backup_verified(path: Path, store_id: str | None) -> bool:
+    """Accept the daily backup's current (or last known good) verified receipt, only when its
+    snapshot carries this store's ``store_instance_id``: a receipt for another profile's
+    database never authorizes deleting rows from this one."""
     try:
         with path.open(encoding="utf-8") as handle:
             receipt = json.loads(handle.read(65536))
@@ -51,6 +53,7 @@ def _backup_verified(path: Path) -> bool:
         now = datetime.now(UTC)
         return (receipt["status"] == "ok"
                 and now - timedelta(hours=30) <= captured <= completed <= now
+                and bool(store_id) and db["store_instance_id"] == store_id
                 and db["file"] == "state.db" and db["quick_check"] == "ok"
                 and re.fullmatch(r"[a-fA-F0-9]{64}", db["sha256"]) is not None
                 and type(db["bytes"]) is int and db["bytes"] > 0 and remote_db["bytes"] == db["bytes"]
@@ -75,6 +78,12 @@ def _pages(db):
     with _reader(db) as conn:
         return tuple(conn.execute(f"PRAGMA {name}").fetchone()[0]
                      for name in ("page_count", "freelist_count"))
+
+
+def _store_id(db):
+    with _reader(db) as conn:
+        row = conn.execute("SELECT value FROM state_meta WHERE key='store_instance_id'").fetchone()
+        return row[0] if row is not None else None
 
 
 def _save(db, conn, session_id, after, *, finished=False):
@@ -166,7 +175,7 @@ def run_compacted_history_retention(db, receipt: Path) -> None:
                 now = time.time()
                 if now - progress.get("finished_at", 0) < _INTERVAL_S:
                     return
-                if not _backup_verified(receipt):
+                if not _backup_verified(receipt, _store_id(db)):
                     logger.debug("Compacted history retention skipped: no fresh verified backup")
                     return
                 if shutil.disk_usage(Path(db.db_path).parent).free < _MIN_FREE_BYTES:
