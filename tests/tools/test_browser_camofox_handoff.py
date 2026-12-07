@@ -110,6 +110,8 @@ def test_context_consent_retry_is_bounded(handoff, monkeypatch, release, code):
     ({"focused": True}, "frontmost", None),
     ({"focused": False, "visible": True}, "behind_other_windows", "Dock icon"),
     ({"focused": False, "visible": True, "targetUnconfirmed": True}, "unconfirmed", "could not confirm"),
+    ({"focused": False, "visible": False}, "unconfirmed", "could not confirm"),
+    ({"focused": False}, "unconfirmed", "could not confirm"),
 ])
 def test_open_reports_what_the_user_can_see(handoff, monkeypatch, payload, view, action):
     cf, _session = handoff
@@ -127,6 +129,7 @@ def test_open_reports_what_the_user_can_see(handoff, monkeypatch, payload, view,
     (503, "timed out showing or hiding"),
     (500, "HTTP 500"),
     (401, "credentials"),
+    (422, "unexpected response (HTTP 422)"),
 ])
 def test_open_failure_names_the_actual_cause(handoff, monkeypatch, status, needle):
     cf, session = handoff

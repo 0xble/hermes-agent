@@ -57,12 +57,13 @@ _USER_ACTIONS = {
 
 def user_view(data: dict) -> dict:
     """Describe what the user can see, separate from whether the model may use the tab."""
-    if data.get("targetUnconfirmed") is True:
-        view = "unconfirmed"
-    elif data.get("focused") is not True:
-        view = "behind_other_windows"
-    else:
+    if data.get("focused") is True and data.get("targetUnconfirmed") is not True:
         return {"userView": "frontmost"}
+    # Claim the window is on screen only when the server confirmed it.
+    if data.get("targetUnconfirmed") is True or data.get("visible") is not True:
+        view = "unconfirmed"
+    else:
+        view = "behind_other_windows"
     return {"userView": view, "userAction": _USER_ACTIONS[view]}
 
 
@@ -79,4 +80,7 @@ def http_failure_message(status, *, release: bool) -> str:
     if status == 503:
         return (f"Camofox timed out showing or hiding the account window; no task tab binding was changed. "
                 f"Retry the {action}.")
-    return f"Camofox account {action} failed with a server error (HTTP {status}); check the Camofox server log"
+    if status is None:
+        return f"Camofox account {action} failed without an HTTP response; check that the Camofox server is running"
+    kind = "a server error" if status >= 500 else "an unexpected response"
+    return f"Camofox account {action} failed with {kind} (HTTP {status}); check the Camofox server log"
