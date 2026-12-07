@@ -1095,7 +1095,7 @@ def _navigate_tab(task_id: Optional[str], browser_url: str, account: Optional[st
 @task_pinned
 def camofox_handoff(account: str, task_id: Optional[str] = None, release: bool = False) -> str:
     """Open/focus a shared identity, or release it back to headless-by-default."""
-    from tools.browser_camofox_handoff import post_lifecycle
+    from tools.browser_camofox_handoff import http_failure_message, post_lifecycle, user_view
 
     try:
         session = _get_session(task_id, account)
@@ -1157,19 +1157,7 @@ def camofox_handoff(account: str, task_id: Optional[str] = None, release: bool =
         focused = data.get("focused") is True
         result = {"success": True, "account": session["account"], "focused": focused,
                   "tabId": tab_id}
-        # What the user can actually see, separate from whether the model may use the tab.
-        if data.get("targetUnconfirmed") is True:
-            result["userView"] = "unconfirmed"
-            result["userAction"] = ("Camofox showed the browser app, but could not confirm this tab's "
-                                    "window placement. Ask the user to check that the Camoufox window "
-                                    "shows the expected page, or retry the handoff.")
-        elif not focused:
-            result["userView"] = "behind_other_windows"
-            result["userAction"] = ("The tab's window is on the main display but macOS kept another app "
-                                    "in front. Ask the user to click the Camoufox Dock icon to bring it "
-                                    "forward.")
-        else:
-            result["userView"] = "frontmost"
+        result.update(user_view(data))
         if detached_from_other_task:
             result["modelDetached"] = True
             result["note"] = ("The visible window is showing another task's tab. Keep working in your "
@@ -1192,16 +1180,7 @@ def camofox_handoff(account: str, task_id: Optional[str] = None, release: bool =
         return json.dumps(result)
     except requests.HTTPError as exc:
         status = exc.response.status_code if exc.response is not None else None
-        if status == 404:
-            return tool_error("This account is not configured as a shared visible identity on the Camofox server. Configure it there before handoff or release.", success=False)
-        action = "release" if release else "handoff"
-        if status == 409:
-            return tool_error(f"Camofox account {action} is currently busy; no task tab binding was changed. Retry the {action} later.", success=False)
-        if status in (401, 403):
-            return tool_error("Camofox rejected the account handoff/release credentials; check CAMOFOX_API_KEY", success=False)
-        if status == 503:
-            return tool_error(f"Camofox timed out showing or hiding the account window; no task tab binding was changed. Retry the {action}.", success=False)
-        return tool_error(f"Camofox account {action} failed with a server error (HTTP {status}); check the Camofox server log", success=False)
+        return tool_error(http_failure_message(status, release=release), success=False)
     except requests.RequestException:
         return tool_error("Camofox account handoff/release failed; check the server connection", success=False)
     except ValueError as exc:
