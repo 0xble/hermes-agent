@@ -15,9 +15,9 @@ from tools.registry import registry, tool_error
 FAST_MODE_SCHEMA = {
     "name": "fast_mode",
     "description": (
-        "Switch this chat session to faster (higher-priority, more expensive) model responses for a "
-        "set number of minutes, after which it returns to normal on its own and the user gets a "
-        "notice. Call it whenever the user asks for speed in any wording, such as \"go fast for "
+        "Switch this chat to faster, pricier model responses for a set number of minutes. "
+        "Afterward it returns to normal on its own and the user gets a notice. Call it whenever "
+        "the user asks for speed in any wording, such as \"go fast for "
         "this meeting\", \"speed up for the next hour\", \"ultrafast please\" or \"back to normal\". "
         "Do not call it on your own initiative. Use tier=fastest unless the user named fast or "
         "ultrafast; it picks Ultrafast where this route offers it, else Fast. Choose minutes from "

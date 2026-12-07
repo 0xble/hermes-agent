@@ -43,8 +43,8 @@ def fast_mode_provider_identity(provider: Any, requested_provider: Any) -> str |
     identity. Treating it as one makes the Fast gate disagree with the route
     that actually serves the request.
     """
-    resolved = str(provider or "").strip()
-    requested = str(requested_provider or "").strip()
+    resolved = provider.strip() if isinstance(provider, str) else ""
+    requested = requested_provider.strip() if isinstance(requested_provider, str) else ""
     if requested and requested.lower() not in {"auto", "custom"}:
         return requested
     return resolved or None
@@ -170,7 +170,8 @@ def effective_request_overrides(agent: Any) -> dict[str, Any]:
                 getattr(agent, "provider", None), getattr(agent, "requested_provider", None)),
             base_url=fast_mode_base_url(getattr(agent, "api_mode", None), getattr(agent, "base_url", None),
                                         getattr(agent, "_anthropic_base_url", None))) or {})
-    if getattr(agent, "model", None) in (getattr(agent, "_fast_mode_unavailable_models", None) or ()):
+    unavailable = getattr(agent, "_fast_mode_unavailable_models", None)
+    if isinstance(unavailable, set) and getattr(agent, "model", None) in unavailable:
         overrides.pop("speed", None)
         if overrides.get("service_tier") in STATIC_TIERS:
             overrides.pop("service_tier", None)
