@@ -2288,21 +2288,21 @@ def try_activate_fallback(
 
         reservation_committed = False
         try:
-            from agent.route_binding import bind_route_entry
+            from agent.route_binding import try_bind_route_entry
             old_route = resolved_route(agent)
             agent._billing_fallback_attempt = reason == FailoverReason.billing
-            bound = bind_route_entry(agent, fb, fb_provider, fb_model)
+            bind = try_bind_route_entry(agent, fb, fb_provider, fb_model)
+            bound = bind.bound
             agent._billing_fallback_attempt = False
             if bound is None:
-                logger.warning("Fallback to %s failed: provider not configured", fb_provider)
-                from hermes_cli.fallback_config import same_fallback_model
-                pinned = getattr(agent, "_pinned_fallback_model", None)
-                pin_rejection = (
-                    isinstance(pinned, str)
-                    and pinned
-                    and not same_fallback_model(pinned, fb_model)
-                )
-                if not pin_rejection:
+                if bind.refusal == "pinned":
+                    # Policy, not a broken provider: a pinned session fails over only to its own model.
+                    logger.info("Fallback to %s/%s skipped: session pinned to %s",
+                                fb_provider, fb_model, agent._pinned_fallback_model)
+                elif bind.refusal == "fenced":
+                    pass  # recovery_allowed already logged the quota fence's refusal
+                else:
+                    logger.warning("Fallback to %s failed: provider not configured", fb_provider)
                     unavailable.add(fb_key)
                 _release_spare_lease(agent, reservation)
                 continue
