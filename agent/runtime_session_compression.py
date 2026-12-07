@@ -15,6 +15,12 @@ def _handoff_rows(messages):
 
 
 class RuntimeSessionCompressionMixin:
+    def _session(self, session_id):  # implemented by RuntimeSessionStore
+        raise NotImplementedError
+
+    def _apply(self, operation, payload, *, best_effort=False, patience_s=None):  # implemented by RuntimeSessionStore
+        raise NotImplementedError
+
     def _append_compression_messages(self, session_id, messages, compression_lock_holder,
                                      turn_lease_holder, turn_lease_ttl_seconds):
         self._session(session_id)
@@ -111,6 +117,31 @@ class RuntimeSessionCompressionMixin:
     def archive_and_compact_best_effort(self, *args, **kwargs):
         """Optional prune only: an unsent capacity rejection must not poison the turn."""
         return self.archive_and_compact(*args, **kwargs, best_effort=True)
+
+    def rewrite_pruned_rows(self, session_id, changes, *, model_config_patch=None,
+                            turn_lease_holder=None, turn_lease_ttl_seconds=300.0):
+        """Rewrite only changed durable rows through the owner's prune transaction.
+
+        Proactive pruning edits a few tool rows in place. Sending the whole compacted transcript
+        through ``compression.archive`` can exceed the worker frame and payload bounds even though
+        the actual durable change is small.
+        """
+        self._session(session_id)
+        from hermes_state_runtime import HANDOFF_MESSAGE_FIELDS
+        projected = [
+            [{k: v for k, v in message.items() if k in HANDOFF_MESSAGE_FIELDS}
+             for message in pair]
+            for pair in changes
+        ]
+        result = getattr(self, '_apply')('compression.prune.rewrite', dict(
+            changes=projected,
+            model_config_patch=model_config_patch,
+            turn_lease_holder=turn_lease_holder,
+            turn_lease_ttl_seconds=turn_lease_ttl_seconds,
+        ))
+        from agent.runtime_session_store import apply_row_annotations
+        apply_row_annotations([pair[1] for pair in changes], result['annotations'])
+        return result['value']
 
     def publish_compression_child(self, *, parent_session_id, child_session_id, source, messages,
             model=None, model_config=None, system_prompt=None, cwd=None, profile_name=None,

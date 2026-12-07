@@ -456,6 +456,32 @@ def worker_compression_append(db, conn, sid, payload):
     return {'count': count, 'annotations': row_annotations(payload['messages'])}
 
 
+def worker_prune_rewrite(db, conn, sid, payload):
+    _fields(payload, ('changes', 'model_config_patch', 'turn_lease_holder', 'turn_lease_ttl_seconds'))
+    changes = payload['changes']
+    if not isinstance(changes, list) or len(changes) > 1000:
+        raise RuntimeStoreError('invalid_params')
+    normalized = []
+    for pair in changes:
+        if not isinstance(pair, list) or len(pair) != 2 or any(not isinstance(message, dict) for message in pair):
+            raise RuntimeStoreError('invalid_params')
+        _handoff_messages(conn, sid, pair)
+        normalized.append((pair[0], pair[1]))
+    holder = payload['turn_lease_holder']
+    if holder is not None:
+        _text(holder)
+    if not 0.1 <= _number(payload['turn_lease_ttl_seconds']) <= 3600:
+        raise RuntimeStoreError('invalid_params')
+    patch = payload['model_config_patch']
+    from hermes_state_worker_context import SIDECAR_KEYS
+    if patch is not None and (not isinstance(patch, dict) or set(patch) - SIDECAR_KEYS):
+        raise RuntimeStoreError('invalid_params')
+    value = db.rewrite_pruned_rows(sid, normalized, model_config_patch=patch,
+        turn_lease_holder=holder, turn_lease_ttl_seconds=payload['turn_lease_ttl_seconds'], _conn=conn)
+    from hermes_state_runtime import row_annotations
+    return {'value': value, 'annotations': row_annotations([pair[1] for pair in normalized])}
+
+
 def worker_turn_cleanup(db, conn, sid, payload):
     _fields(payload, ('target', 'holder'))
     target = _text(payload['target'])
@@ -471,6 +497,7 @@ def worker_turn_cleanup(db, conn, sid, payload):
 WORKER_COMPRESSION_HANDLERS = {
     'turn.cleanup': worker_turn_cleanup,
     'compression.append': worker_compression_append,
+    'compression.prune.rewrite': worker_prune_rewrite,
     'compression.reopen': worker_reopen,
     'compression.cleanup': worker_compression_cleanup,
     'compression.watermark': worker_watermark,

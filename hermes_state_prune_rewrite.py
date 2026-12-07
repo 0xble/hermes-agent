@@ -133,7 +133,7 @@ class SessionPruneRewriteMixin:
 
     def rewrite_pruned_rows(self, session_id: str, changes: list[tuple[dict[str, Any], dict[str, Any]]], *,
         model_config_patch: Optional[dict[str, Any]] = None, turn_lease_holder: Optional[str] = None,
-        turn_lease_ttl_seconds: float = 300.0) -> int:
+        turn_lease_ttl_seconds: float = 300.0, _conn: Any = None) -> int:
         """Proactive-prune commit that rewrites only the changed rows, in place (#124102).
 
         ``archive_and_compact`` is a generation writer: it archives every active row and re-inserts the whole
@@ -268,6 +268,8 @@ class SessionPruneRewriteMixin:
             if patch:
                 conn.execute("UPDATE sessions SET model_config = ? WHERE id = ?", (patched_model_config, session_id))
             return len(updates)
+        if _conn is not None:
+            return _do(_conn)
         self._ensure_display_order(session_id)  # every row holds its stored slot before one is carried over
         # execute_transcript_write restores each dict's row state (id/digest/timestamp) on rollback, so a
         # failed or retried commit never leaves the replacements stamped with an uncommitted digest.
