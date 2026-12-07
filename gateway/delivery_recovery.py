@@ -103,7 +103,7 @@ class RuntimeDeliveryRecoveryMixin:
         visible = [m for m in history if m.get("role") not in ("session_meta", "system")]
         last = visible[-1] if visible else {}
         if (last.get("role") != "assistant" or last.get("tool_calls") or not isinstance(last.get("content"), str)
-                or (coerce_epoch(last.get("timestamp")) or 0) < started):
+                or (coerce_epoch(last.get("timestamp")) or 0) <= started):
             return None
         prompt = next((m for m in reversed(visible) if m.get("role") == "user"), {})
         expected = (prompt.get("display_metadata") or {}).get("reply_expected")

@@ -691,18 +691,23 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin):
                     or getattr(event, "_heartbeat_session_id", None)
                     or self._is_goal_continuation_event(event))
 
-    def _quiet_turn_progress(self, event) -> bool:
-        """Suppress routine activity for machine turns, not an admitted human or owed reply.
+    def _is_attended_turn_event(self, event) -> bool:
+        """A person's turn: one they sent, or the restart auto-resume of one they started.
 
-        A restart auto-resume of a person's interrupted turn is internal but still attended.
+        The resume event is internal, so this is the human flag durable turn and restart markers
+        persist; otherwise a second interruption would demote the person's turn to a machine turn.
+        """
+        return bool(getattr(event, "_resume_human", False)) or self._is_user_turn_event(event)
+
+    def _quiet_turn_progress(self, event) -> bool:
+        """Suppress routine activity for machine turns, not an attended turn or owed reply.
+
         Decided once at turn start: a person folded into a running machine turn later gets its
         final reply (``reply_expected``) but not the progress chrome the turn started without.
         """
         if event is None or getattr(event, "reply_expected", None) is True:
             return False
-        if getattr(event, "_resume_human", False):
-            return False
-        return not self._is_user_turn_event(event)
+        return not self._is_attended_turn_event(event)
 
     async def _revive_blocked_goal_for_user_turn(self, session_entry, source, event) -> None:
         """Resume only after turn admission, independently of model success or delivery."""

@@ -68,3 +68,16 @@ async def test_restart_resume_keeps_progress_only_for_a_persons_turn(monkeypatch
 
     assert result["final_response"] == "done"
     assert bool(adapter.sent) is visible
+
+
+@pytest.mark.parametrize("human", [True, False])
+def test_resume_event_attended_flag_matches_the_interrupted_turn(human):
+    """Durable turn and restart markers persist this flag; it must survive the internal resume."""
+    from gateway.run_startup import GatewayStartupMixin
+
+    runner = _make_runner(ProgressCaptureAdapter())
+    source = SessionSource(platform=Platform.TELEGRAM, chat_id="123", chat_type="dm", thread_id="456")
+    event = GatewayStartupMixin._build_startup_resume_event(source, "marker", human=human)
+
+    assert runner._is_attended_turn_event(event) is human
+    assert runner._quiet_turn_progress(event) is (not human)
