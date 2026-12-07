@@ -738,6 +738,39 @@ def test_review_dispatch_reads_the_review_skill_from_the_assignee_profile(
     assert captured == [["review"]]
 
 
+def test_review_dispatch_releases_the_claim_when_the_review_skill_cannot_be_read(
+    kanban_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An unreadable assignee config is a spawn failure: the claim is released, the card goes
+    back to the review column, and the tick does not abort."""
+    import hermes_cli.config as cfgmod
+    import hermes_cli.profiles as profmod
+
+    monkeypatch.setattr(profmod, "profile_exists", lambda name: True)
+    monkeypatch.setattr(cfgmod, "load_config", lambda *args, **kwargs: {"kanban": {"review_dispatch": True}})
+
+    def unreadable(_assignee: str) -> str:
+        raise RuntimeError("assignee config unreadable")
+
+    monkeypatch.setattr(kbd, "_assignee_review_skill", unreadable)
+    spawned: list[str] = []
+
+    with kbc.connect() as conn:
+        task_id = kb.create_task(conn, title="unreadable reviewer config", assignee="reviewer")
+        implementation = kb.claim_task(conn, task_id)
+        assert implementation is not None
+        assert kb.request_review(conn, task_id, summary="ready", expected_run_id=implementation.current_run_id)
+        monkeypatch.setattr(kbd, "check_respawn_guard", lambda _conn, _task_id, **_kw: None)
+        result = kbd.dispatch_once(conn, spawn_fn=lambda task, workspace: spawned.append(task.id))
+        task = kb.get_task(conn, task_id)
+        run = _last_run(conn, task_id)
+
+    assert spawned == []
+    assert task_id not in [t[0] for t in result.spawned]
+    assert task is not None and task.status == "review" and task.claim_lock is None
+    assert run["outcome"] == "spawn_failed"
+
+
 def test_review_dispatch_honors_global_and_per_profile_caps(
     kanban_home: Path,
     monkeypatch: pytest.MonkeyPatch,
