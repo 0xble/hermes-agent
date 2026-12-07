@@ -23,7 +23,9 @@ import os
 from pathlib import Path
 import socket
 import subprocess
+import sys
 import tempfile
+import time
 
 from agent.managed_worker import encode_frame, outbox_dir, read_frame
 from gateway.session_contract import SessionRef
@@ -37,9 +39,15 @@ _MAX_UNIX_PATH = 100  # sun_path is 104 bytes on macOS/BSD, 108 on Linux
 
 
 def detach_enabled(policy):
-    """The frozen session config opts in (with ``managed_workers``, which routed it here)."""
+    """The frozen session config opts in (with ``managed_workers``, which routed it here), on a host
+    whose kernel names a unix socket's peer (``_handshake``): elsewhere no owner could re-adopt the
+    worker, so it keeps dying with its owner."""
     gateway = policy.config().get('gateway', {})
-    return os.name != 'nt' and isinstance(gateway, dict) and gateway.get('detached_workers') is True
+    return (_PEER_CREDENTIALS and isinstance(gateway, dict) and gateway.get('detached_workers') is True)
+
+
+#: SO_PEERCRED (Linux) or LOCAL_PEERPID/getpeereid (macOS): ``socket_peer_pid``/``socket_peer_uid``.
+_PEER_CREDENTIALS = hasattr(socket, 'SO_PEERCRED') or sys.platform == 'darwin'
 
 
 def socket_path(home, execution_id):
@@ -125,7 +133,27 @@ def spare_live_workers(db, epoch):
                          "AND status!='terminal'", (epoch, *descendant_range(execution_id)))
             spared.append(record)
         return spared
-    return db._execute_write(write)
+    spared = db._execute_write(write)
+    # A live worker this owner will not run has no owner left: end it now rather than let it run
+    # its tools, every write refused, until its adopt grace runs out.
+    kept = {record['execution_id'] for record in spared}
+    for record in records:
+        if alive[record['execution_id']] and record['execution_id'] not in kept:
+            kill_recorded(record)
+    return spared
+
+
+def hand_off_workers(runner):
+    """A zero-cut handover, before it releases ownership: hand every running detachable worker to
+    the successor, as a stopping owner does (``stop_authority_turns``). The successor claims the
+    epoch while this slot still finishes its other turns, and a worker still on this slot's pipe is
+    not listening when the successor reattaches. A worker a Stop reached is left to settle here."""
+    from gateway.session_authorities import all_authorities
+    for authority in all_authorities(runner):
+        for worker in list(getattr(authority, '_managed_workers', {}).values()):
+            if (getattr(worker, 'detachable', False) and not worker.handed_off
+                    and not worker.closed.is_set() and not worker.stop.is_set()):
+                worker.hand_off()
 
 
 async def resume_live_workers(authority, records):
@@ -237,13 +265,31 @@ class AdoptedProcess:
             socket.socket(fileno=os.dup(self.stdin.fileno())).shutdown(socket.SHUT_WR)
 
 
+def _connect(path):
+    """The worker's listener. A worker handed off a moment ago binds it only once it reads its old
+    owner's EOF, so a missing or refusing socket is retried within ``HANDSHAKE_SECONDS``."""
+    deadline = time.monotonic() + HANDSHAKE_SECONDS
+    while True:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(HANDSHAKE_SECONDS)
+        try:
+            sock.connect(path)
+            return sock
+        except (FileNotFoundError, ConnectionRefusedError):
+            sock.close()
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.05)  # health: allow HX013 -- bounded wait for the worker's own bind
+        except BaseException:
+            sock.close()
+            raise
+
+
 def _handshake(authority, record):
     """Connect, check the listener is the recorded worker (kernel peer pid, then its hello), and
     tell it this owner's epoch. Returns the connected socket."""
-    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock = _connect(record['socket'])
     try:
-        sock.settimeout(HANDSHAKE_SECONDS)
-        sock.connect(record['socket'])
         from hermes_cli.gateway_runtime_discovery import socket_peer_pid, socket_peer_uid
         # A platform without kernel peer credentials cannot prove the listener is the worker. The
         # hello's birth is the peer's own claim, so the kernel's birth for the peer pid is re-read

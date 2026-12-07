@@ -843,8 +843,11 @@ async def execute_managed(authority, ref, row, policy):
             # Stopped before the child could receive controls: hello raced the latch; never bootstrap.
             raise _ManagedWorkerStopped()
         from gateway.session_detached_workers import detach_enabled, socket_path
+        from gateway.zero_cut_handover_drain import handover_runs_followups
+        # A slot that released a zero-cut handover already handed its workers to the successor; a
+        # turn it starts now is its own to finish, never one the successor could reattach to.
         detach = (await asyncio.to_thread(socket_path, authority.profile_id, 'admission-worker:' + row['admission_id'])
-                  if detach_enabled(policy) else None)
+                  if detach_enabled(policy) and not handover_runs_followups(authority.runner) else None)
         # psutil + BEGIN IMMEDIATE: off-loop and retirement-tracked, like admission and claim.
         from gateway.session_runtime_workers import tracked_write
         scope = await tracked_write(authority, partial(reserve_admission_worker, authority,
@@ -948,6 +951,12 @@ async def _turn_lost(authority, ref, row, policy, worker, scope, exc):
     import logging
     if getattr(worker, 'handed_off', False):
         logging.getLogger(__name__).info('Managed worker handed off for re-adoption: pid %s', (worker.worker or (None,))[0])
+        # The next owner answers this turn. A zero-cut slot keeps serving until idle, so its chat
+        # handler is released now (a stopping owner's retire would release it later anyway).
+        authority.native_waiters.discard(row['admission_id'])
+        waiter = authority.waiters.pop(row['admission_id'], None)
+        if waiter is not None and not waiter.done():
+            waiter.set_exception(RuntimeStoreError('runtime_draining'))
         raise ManagedWorkerHandedOff() from exc
     reason = exc.reason if isinstance(exc, RuntimeStoreError) else type(exc).__name__
     logging.getLogger(__name__).warning('Managed worker lost: %s', reason)

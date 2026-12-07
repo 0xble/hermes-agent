@@ -218,6 +218,73 @@ conn.recv(4096)
 
 
 @pytest.mark.platforms("linux", "macos")
+def test_handshake_retries_until_a_handed_off_worker_is_listening(monkeypatch):
+    """Zero-cut promotion: the successor claims the epoch while the predecessor's worker is still
+    on its pipe and not yet listening. A single connect fails ENOENT and the live worker would be
+    killed as lost, so the handshake retries within its window until the worker binds."""
+    import socket as socket_module
+    import threading
+    from gateway.control_socket import _private_runtime_dir
+    from gateway.session_detached_workers import _handshake
+    short = tempfile.mkdtemp(prefix='hmw-', dir=_private_runtime_dir() or tempfile.gettempdir())
+    path = os.path.join(short, 'w.sock')
+    child = subprocess.Popen([sys.executable, '-c', _CLAIMANT, path], stdin=subprocess.PIPE,
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    missed = threading.Event()
+    real_socket = socket_module.socket
+
+    class _NotYetListening(real_socket):
+        def connect(self, address):
+            if not missed.is_set():
+                missed.set()
+                raise FileNotFoundError(address)  # the worker has not bound its socket yet
+            return super().connect(address)
+
+    try:
+        birth = worker_birth(psutil.Process(child.pid))
+        record = {'pid': child.pid, 'birth': birth, 'execution_id': 'admission-worker:x',
+                  'generation': 1, 'socket': path}
+        child.stdin.write(json.dumps({k: record[k] for k in ('birth', 'execution_id', 'generation')}).encode() + b'\n')
+        child.stdin.close()
+        assert child.stdout.readline() == b'ready\n'
+        monkeypatch.setattr(socket_module, 'socket', _NotYetListening)
+        _handshake(SimpleNamespace(epoch=2), record).close()
+        assert missed.is_set()
+    finally:
+        if child.poll() is None:
+            child.kill()
+        child.wait(timeout=5)
+        shutil.rmtree(short, ignore_errors=True)
+
+
+def test_a_zero_cut_handover_hands_off_only_running_detachable_workers():
+    """The predecessor hands every running detachable worker to the successor before the
+    successor reattaches at its epoch claim. A worker a Stop reached, one already handed off,
+    a closed one and a non-detachable one stay with the predecessor."""
+    import asyncio
+    import threading
+    from gateway.session_detached_workers import hand_off_workers
+    handed = []
+
+    def fake_worker(name, **overrides):
+        worker = SimpleNamespace(detachable=True, handed_off=False, closed=threading.Event(),
+                                 stop=asyncio.Event(), hand_off=lambda: handed.append(name))
+        for key, value in overrides.items():
+            setattr(worker, key, value)
+        return worker
+
+    stopped = fake_worker('stopped')
+    stopped.stop.set()
+    closed = fake_worker('closed')
+    closed.closed.set()
+    authority = SimpleNamespace(_managed_workers={
+        'a': fake_worker('running'), 'b': stopped, 'c': closed,
+        'd': fake_worker('already', handed_off=True), 'e': fake_worker('plain', detachable=False)})
+    hand_off_workers(SimpleNamespace(session_authority=authority))
+    assert handed == ['running']
+
+
+@pytest.mark.platforms("linux", "macos")
 @pytest.mark.parametrize('reused', [False, True], ids=['original', 'pid-reused'])
 def test_reattach_proves_the_peer_is_the_recorded_process_not_just_its_pid(reused):
     """The hello's birth is the peer's own word. A process holding the recorded pid under another
