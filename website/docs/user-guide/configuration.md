@@ -2321,6 +2321,7 @@ agent:
   fast_auto_seconds: 60     # window for auto / cold
   fast_expiry_seconds: 1800     # gateway session fast: 30 minutes, then normal
   ultrafast_expiry_seconds: 300 # gateway session ultrafast: 5 minutes, then normal
+  fast_max_seconds: 7200        # longest window the fast_mode tool may set: 2 hours
 ```
 
 | Mode | When fast params are sent | Use it for |
@@ -2331,6 +2332,20 @@ agent:
 | `cold` | Same window, but only on the **first turn** of a session (no prior history) | Fast onboarding reply, standard pricing afterwards |
 
 `/fast normal|fast|ultrafast|auto|cold` switches the mode for the session. Add `--global` to persist to `config.yaml`. `/fast` alone shows the current mode. `fast_expiry_seconds` and `ultrafast_expiry_seconds` apply only to messaging gateway session overrides, with defaults of 30 minutes and 5 minutes respectively. Set either to `0` to disable expiry for that tier. On expiry the session switches to explicit normal, even when the configured default is fast. `auto`, `cold`, explicit normal, and global settings do not use these deadlines. CLI and TUI sessions do not expire.
+
+In messaging chats the agent can also switch Fast on itself when you ask for speed in your own words ("go fast for this meeting", "speed up for the next hour"). It calls the `fast_mode` tool with a tier and a number of minutes, which replace the default timer for that one switch. Requests longer than `fast_max_seconds` (default 2 hours, `0` for no cap) are capped, and the reply says so. Ultrafast is never swapped for Fast silently: on a route without Ultrafast the tool reports it and offers Fast, and on a route that never sends fast parameters it reports that nothing would change. The countdown, `/fast status` and expiry notice are the same as for `/fast`. The tool is included in messaging platform toolsets and can be removed with `hermes tools`.
+
+Each route can have its own timers. `fast_expiry_seconds`, `ultrafast_expiry_seconds` and `fast_max_seconds` are read from `providers.<name>.models.<model>`, then `providers.<name>`, then `agent`:
+
+```yaml
+providers:
+  claude-proxy:
+    fast_expiry_seconds: 600   # /fast on this route lasts 10 minutes
+    fast_max_seconds: 3600     # the fast_mode tool may ask for at most 1 hour
+    models:
+      claude-opus-5-5:
+        fast_max_seconds: 1800 # narrower for this one model
+```
 
 **Cost note:** both providers bill fast requests at a multiplier on standard rates (Anthropic: $8 / $40 per MTok in/out on Opus 5.5, $10 / $50 on Opus 5 and Opus 4.8), stacking with prompt-cache pricing. Hermes prices each Anthropic response from the speed the API reports in `usage.speed`. `auto`/`cold` bound that premium to the window only. Fast params are only sent to the first-party endpoint that supports them (`api.openai.com` / Codex subscription, `api.anthropic.com`, `api.x.ai`); OpenRouter, Nous Portal, Copilot, Azure, Bedrock, and custom `base_url` routes never receive them in any mode, unless a custom provider opts in with `capabilities.fast_mode` (below).
 
