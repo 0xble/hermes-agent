@@ -710,6 +710,34 @@ def test_review_dispatch_loads_the_configured_review_skill(
     assert captured == [["review"]]
 
 
+def test_review_dispatch_reads_the_review_skill_from_the_assignee_profile(
+    kanban_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A shared board's dispatcher runs under its own launch profile. The review skill it
+    force-loads is the ASSIGNEE's ``kanban.review_skill``, the same value that profile's gateway
+    policy reads, never the dispatcher's."""
+    import hermes_cli.profiles as profmod
+
+    (kanban_home / "config.yaml").write_text("kanban:\n  review_skill: sdlc-review\n", encoding="utf-8")
+    reviewer_home = kanban_home / "profiles" / "reviewer"
+    reviewer_home.mkdir(parents=True)
+    (reviewer_home / "config.yaml").write_text("kanban:\n  review_skill: review\n", encoding="utf-8")
+    monkeypatch.setattr(profmod, "profile_exists", lambda name: True)
+    monkeypatch.setattr(profmod, "resolve_profile_env", lambda name: str(reviewer_home))
+    captured: list[list[str]] = []
+
+    with kbc.connect() as conn:
+        task_id = kb.create_task(conn, title="own reviewer", assignee="reviewer")
+        implementation = kb.claim_task(conn, task_id)
+        assert implementation is not None
+        assert kb.request_review(conn, task_id, summary="ready", expected_run_id=implementation.current_run_id)
+        monkeypatch.setattr(kbd, "check_respawn_guard", lambda _conn, _task_id, **_kw: None)
+        result = kbd.dispatch_once(conn, spawn_fn=lambda task, workspace: captured.append(list(task.skills or [])))
+
+    assert task_id in [task[0] for task in result.spawned]
+    assert captured == [["review"]]
+
+
 def test_review_dispatch_honors_global_and_per_profile_caps(
     kanban_home: Path,
     monkeypatch: pytest.MonkeyPatch,
