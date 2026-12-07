@@ -354,14 +354,15 @@ class ManagedWorker:
 
         A handed-off worker (``gateway.detached_workers``) belongs to the next owner: a system stop
         (this owner's shutdown, its watchdog) leaves it running. A person's Stop cannot reach it as a
-        frame (this side's stream is closed), so its record is fenced and its group ended instead:
-        the next owner never re-adopts a turn the user stopped.
+        frame (this side's stream is closed), so its group is ended here, before the Stop is
+        acknowledged: a dead worker is never spared, and one already reattached hits EOF, so no
+        owner runs the turn the user stopped, even if this one exits right after. Its record is then
+        fenced off the loop.
         """
         if self.handed_off:
             from agent.interrupt_compat import SYSTEM_INTERRUPT_SOURCE
             if interrupt_source != SYSTEM_INTERRUPT_SOURCE:
-                from agent.memory_provider import spawn_context_thread
-                spawn_context_thread(self._end_handed_off, name='managed-stop-fence').start()
+                self._end_handed_off()
             return True
         if message is not None and self.stop_cause is None and not self.stop.is_set():
             self.stop_cause = message
@@ -372,14 +373,15 @@ class ManagedWorker:
         return True
 
     def _end_handed_off(self):
-        """Off the loop: the durable Stop fence first (a boot fence racing this sees it), then
-        the verified worker's group."""
-        fence, self.on_stop = self.on_stop, None
-        if fence is not None:
-            fence()
+        """End the verified worker's group now (a few syscalls), then write its Stop fence on a
+        side thread."""
         if self.worker is not None:
             from gateway.session_detached_workers import kill_recorded
             kill_recorded({'pid': self.worker[0], 'birth': self.worker[1]})
+        fence, self.on_stop = self.on_stop, None
+        if fence is not None:
+            from agent.memory_provider import spawn_context_thread
+            spawn_context_thread(fence, name='managed-stop-fence').start()
 
     def respond(self, kind, prompt_id, value):
         self.control({'type': kind, 'prompt_id': prompt_id, 'value': value})
@@ -476,6 +478,10 @@ def interrupt_managed(authority, actor, ref, generation):
         return False
     authority.authorize(actor, ref, 'session:control')
     authority.check_approval_generation(ref.session_id, generation)
+    if worker.handed_off:
+        # Still registered until its drain settles, but its stream is closed: a Stop frame would
+        # never arrive. The person's Stop ends it the way ``interrupt`` does.
+        return worker.interrupt()
     worker.control({'type': 'stop'})
     return True
 
