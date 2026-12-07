@@ -578,8 +578,10 @@ class GatewayConfigLoadersMixin:
 
     def _set_session_service_tier_override(
         self, session_key: str, service_tier, clear: bool = False, expiry_seconds: float | None = None,
+        route: Optional[dict] = None,
     ) -> None:
-        """Set or clear a session tier and start a static Fast deadline when enabled."""
+        """Set or clear a session tier and start a static Fast deadline when enabled. Without an
+        explicit ``expiry_seconds`` the deadline is ``route``'s configured timer."""
         if not session_key:
             return
         conversation = self._session_state(session_key).conversation
@@ -595,7 +597,7 @@ class GatewayConfigLoadersMixin:
                 if not callable(loader):
                     from gateway.run_config_loaders import GatewayConfigLoadersMixin
                     loader = GatewayConfigLoadersMixin._load_service_tier_expiry_seconds
-                seconds = float(cast(float, loader(service_tier)))
+                seconds = float(cast(float, loader(service_tier, route) if route else loader(service_tier)))
             else:
                 seconds = expiry_seconds
             if seconds > 0:
@@ -603,23 +605,13 @@ class GatewayConfigLoadersMixin:
                 conversation.service_tier_override_expiry_seconds = seconds
 
     @classmethod
-    def _load_service_tier_expiry_seconds(cls, service_tier: str) -> float:
-        """Read a static tier's gateway expiry; invalid values warn and disable it."""
+    def _load_service_tier_expiry_seconds(cls, service_tier: str, route: Optional[dict] = None) -> float:
+        """A static tier's gateway expiry for ``route`` (model, then provider, then ``agent``);
+        invalid values warn and disable it."""
+        from gateway.fast_mode_control import EXPIRY_KEYS, fast_limit_seconds
         from gateway.run import _load_gateway_config
-        from hermes_cli.config_defaults import DEFAULT_CONFIG
 
-        key = {"priority": "fast_expiry_seconds", "ultrafast": "ultrafast_expiry_seconds"}[service_tier]
-        raw = cfg_get(_load_gateway_config(), "agent", key, default=DEFAULT_CONFIG["agent"][key])
-        try:
-            if isinstance(raw, bool):
-                raise ValueError(raw)
-            value = float(raw)
-            if value < 0 or not math.isfinite(value):
-                raise ValueError(raw)
-        except (TypeError, ValueError, OverflowError):
-            logger.warning("agent.%s=%r is not a non-negative finite number; using 0", key, raw)
-            return 0.0
-        return value
+        return fast_limit_seconds(_load_gateway_config(), EXPIRY_KEYS[service_tier], route)
 
     def _session_service_tier_expiry(self, session_key: Optional[str]) -> tuple[float, float]:
         """Return the active session deadline and configured duration."""
