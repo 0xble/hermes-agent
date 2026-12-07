@@ -123,7 +123,7 @@ def restore_cron_prompt_fields_if_degraded(
     empty prompt wearing its name.
 
     Mirrors the field-level pattern of
-    :func:`restore_config_model_settings_if_rewritten`: compare the live
+    :func:`find_config_model_settings_drift`: compare the live
     file against the pre-update snapshot taken minutes earlier by this same
     update run, and restore ONLY the ``prompt`` field of a live agent job
     whose id matches a snapshot job — never the whole record, never jobs the
