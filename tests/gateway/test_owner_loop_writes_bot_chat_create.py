@@ -1,14 +1,15 @@
 """The Bot Chat a first delivery mints commits off the owner loop (N90): a held SQLite writer must
 not stall every session, Stop and socket the owner serves while the profile's Bot Chat is created;
-concurrent first deliveries and a titled ``session.create`` still converge on one Bot Chat."""
+concurrent first deliveries and a titled ``session.create`` still converge on one Bot Chat. A stall is
+decided by loop progress while each write waits, not wall time (``tests.loop_progress``)."""
 import asyncio
 import sqlite3
 import threading
-import time
 
 import pytest
 
 from tests.gateway import test_session_bot_target_lifecycle as lifecycle
+from tests.loop_progress import LoopProgressProbe
 
 bot = lifecycle.bot  # the shared Bot Chat owner fixture
 
@@ -19,7 +20,7 @@ async def _resolve(bot):
 
 
 @pytest.mark.asyncio
-async def test_bot_chat_creation_commits_off_the_owner_loop(bot):
+async def test_bot_chat_creation_commits_off_the_owner_loop(bot, monkeypatch):
     db = bot.authority.db
     # A serving owner discovered plugins at startup (_start_register_plugins_relay_hooks); this
     # bare fixture has not, so the first policy build would load every plugin ON the loop and
@@ -37,27 +38,17 @@ async def test_bot_chat_creation_commits_off_the_owner_loop(bot):
         other.close()
     threading.Thread(target=hold_writer, daemon=True).start()
     assert await asyncio.to_thread(held.wait, 5)
-    gaps = []
-
-    async def ticker():
-        last = time.monotonic()
-        while True:
-            await asyncio.sleep(0.02)  # health: allow HX013 -- the ticker's period is the owner-loop stall measurement
-            now = time.monotonic()
-            gaps.append(now - last)
-            last = now
-    tick = asyncio.create_task(ticker())
-    await asyncio.sleep(0)
+    probe = LoopProgressProbe()
+    probe.slow_writes(monkeypatch, 'the Bot Chat creation')
     first = asyncio.ensure_future(_resolve(bot))
     second = asyncio.ensure_future(_resolve(bot))
     try:
-        await asyncio.sleep(1.0)  # health: allow HX013 -- the writer hold IS the stall window the ticker measures
+        await probe.measured('the Bot Chat creation')
         release.set()
         ids = await asyncio.wait_for(asyncio.gather(first, second), 30)
     finally:
         release.set()
-        tick.cancel()
-    assert max(gaps) < 0.5, f'the owner loop stalled {max(gaps):.2f}s behind a held writer'
+    probe.assert_kept_serving('the Bot Chat creation')
     assert ids[0] == ids[1] and db.get_session(ids[0])['title'] == 'Bot Chat'
     with db._read_ctx() as c:
         assert c.execute("SELECT COUNT(*) FROM sessions WHERE title='Bot Chat'").fetchone()[0] == 1
