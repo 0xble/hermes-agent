@@ -17,7 +17,7 @@ from gateway.config import Platform
 from gateway.platforms.base import BasePlatformAdapter, ProcessingOutcome
 from gateway.platforms.event import turn_origin_for_event
 from gateway.platforms.helpers import typing_metadata_for_turn
-from gateway.response_filters import display_kind_for_event, reply_expected_metadata
+from gateway.response_filters import completion_blocker_metadata, display_kind_for_event, reply_expected_metadata
 from gateway.run_turn import (
     TurnContext, SessionSource, _NO_ATTENDED_ACTIVITY_STAMP, _tool_call_logger,
     _unexpected_silence_reply,
@@ -1064,7 +1064,9 @@ class GatewayTurnExecutionMixin:
                         reply_expected=next_reply_expected,
                         quiet_progress=self._quiet_turn_progress(pending_event),
                         persist_user_display_metadata={
-                            **reply_expected_metadata(next_reply_expected), **diagnostic_metadata(pending_event)} or None,
+                            **reply_expected_metadata(next_reply_expected), **diagnostic_metadata(pending_event),
+                            **completion_blocker_metadata(pending_event),
+                        } or None,
                     )
                 from gateway.run import _should_clear_resume_pending_after_turn
                 for consumed_event in _consumed_events:

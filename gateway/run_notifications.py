@@ -1716,9 +1716,7 @@ class GatewayNotificationsMixin(
             synth_text = _mark_internal_notification(synth_text)
             session_key = str(evt.get("session_key") or "").strip()
             metadata = {} if platform_name == Platform.SLACK.value else _watch_notification_metadata(evt, source)
-            from agent.notification_presentation import diagnostic_process_event
-            if diagnostic_process_event(evt):
-                metadata["notification_category"] = "diagnostic"
+            synth_text = self._prepare_completion_message(synth_text, evt, source, metadata)
             if session_key.startswith("agent:"):
                 metadata["gateway_session_key"] = session_key
             parent_session_id = str(evt.get("parent_session_id") or "").strip()
