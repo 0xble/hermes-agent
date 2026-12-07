@@ -62,6 +62,7 @@ Or in-session:
 | `delegation` | `delegate_task` | Spawn isolated subagent instances for parallel work. |
 | `discord` | `discord` | Core Discord text/embed/DM actions (gateway-only). Active on the `hermes-discord` toolset. |
 | `discord_admin` | `discord_admin` | Discord moderation (bans, role changes, channel management). Active on the `hermes-discord` toolset; requires the bot to hold the relevant Discord permissions. |
+| `fast_mode` | `fast_mode` | Switch the current chat session to Fast or Ultrafast for a bounded number of minutes when the user asks for speed. Active on every messaging platform toolset (gateway only). |
 | `telegram_topic` | `telegram_topic` | Create and edit topics in the user's Telegram DM as Hermes sessions: name, native icon, model, reasoning and an opening brief. Active on the `hermes-telegram` toolset; needs Threaded Mode enabled for the bot. |
 | `feishu_doc` | `feishu_doc_read` | Read Feishu/Lark document content. Used by the Feishu document-comment intelligent-reply handler. |
 | `feishu_drive` | `feishu_drive_add_comment`, `feishu_drive_list_comments`, `feishu_drive_list_comment_replies`, `feishu_drive_reply_comment` | Feishu/Lark drive comment operations. Scoped to the comment agent; not exposed on `hermes-cli` or other messaging toolsets. |
@@ -89,7 +90,7 @@ Or in-session:
 
 ## Platform Toolsets
 
-Platform toolsets define the complete tool configuration for a deployment target. Most messaging platforms use the same set as `hermes-cli`:
+Platform toolsets define the complete tool configuration for a deployment target. Most messaging platforms use the same set as `hermes-cli`, plus `fast_mode`, which every messaging platform adds:
 
 | Toolset | Differences from `hermes-cli` |
 |---------|-------------------------------|

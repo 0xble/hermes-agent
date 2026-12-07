@@ -22,6 +22,17 @@ session-scoped `/fast fast` / `/fast ultrafast` override lifecycle.
 - The first user turn after expiry receives one sidecar notice. `/fast status`
   and the picker title report active remaining time in hours/minutes.
 - Invalid, boolean, negative, NaN, or infinite values warn and behave as `0`.
+- All 3 timer keys (`fast_expiry_seconds`, `ultrafast_expiry_seconds`,
+  `fast_max_seconds`) resolve per route: `providers.<name>.models.<model>`, then
+  `providers.<name>`, then `agent`, then the default
+  (`gateway/fast_mode_control.py:fast_limit_seconds`). A route matches its entry
+  by name, else by an unambiguous base URL plus transport.
+- The `fast_mode` tool (gateway chat toolsets only) sets the same session
+  override with its own `minutes` as the deadline, capped at the route's
+  `fast_max_seconds` (default `7200`, `0` = no cap). The result says when it
+  capped. `ultrafast` on a route without it is refused with Fast offered, never
+  downgraded; a route that drops fast parameters returns "no effect" and changes
+  nothing. A live running turn gets the Ultrafast overlay the same way as Fast.
 
 ## Provenance
 
@@ -142,9 +153,12 @@ second notice if another path already consumed it.
 | 12 | Invalid values for either tier warn with that key and count as `0` | `test_invalid_fast_expiry_is_disabled_with_warning` |
 | 13 | Status and picker remaining time use the correct tier's duration in h/m | `test_fast_status_reports_remaining_time_in_hours_and_minutes`; `test_fast_picker_title_includes_human_readable_expiry` |
 | 14 | Running-agent transition matches `/fast off` | `test_live_agent_read_time_filter_is_non_mutating_until_resolution` |
+| 15 | Timer keys resolve model, then provider, then `agent`, by name or unambiguous URL | `tests/gateway/test_fast_mode_tool.py::test_limits_resolve_model_then_provider_then_agent` and siblings |
+| 16 | Tool window replaces the timer, caps at the route max and says so | `test_tool_minutes_replace_timer_and_cap_at_route_max` |
+| 17 | Ultrafast refusal offers Fast; ignored route reports no effect; nothing switches | `test_ultrafast_refused_without_downgrade`; `test_ignored_route_reports_no_effect` |
 
 Tests use frozen virtual clocks; no sleeps are used. Rows 1, 2, 4, and 5
 exercise the production ordering through preparation, tier resolution, cache
 selection, and wire-time reads rather than adding another Fast-state writer.
 
-Contract tests: `tests/gateway/test_custom_provider_request_overrides.py`.
+Contract tests: `tests/gateway/test_custom_provider_request_overrides.py`, `tests/gateway/test_fast_mode_tool.py`.
