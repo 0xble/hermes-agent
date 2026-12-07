@@ -47,6 +47,11 @@ class _Open:
 
     def __init__(self, ref, db, ahead):
         self.ref, self.db, self.ahead = ref, db, ahead
+        # ``profile_id`` is a home path in production, but several protocol tests use a symbolic
+        # relative id. Resolve it while the caller still has the authority's cwd. The delivery runs
+        # later on a worker thread, which may outlive a test's cwd fixture and otherwise resolve the
+        # same id against the checkout root.
+        self.profile_home = Path(ref.profile_id).resolve()
         # The profile's ``plugins.hook_callback_timeout``, read by the delivery (off-loop, in that
         # profile's scope, only for a session that loads plugins); 0 until then.
         self.callback_timeout = 0.0
@@ -82,7 +87,7 @@ class _Open:
         from hermes_cli.plugins import _resolve_hook_callback_timeout
         sid = self.ref.session_id
         try:
-            with _profile_runtime_scope(Path(self.ref.profile_id)), scoped_session_key(route):
+            with _profile_runtime_scope(self.profile_home), scoped_session_key(route):
                 if has_hook('on_session_open'):  # plugins not loaded until now: none of them consumes it
                     self.callback_timeout = _resolve_hook_callback_timeout()
                     invoke_hook('on_session_open', session_id=sid, platform=SURFACES.get(policy.source, policy.source),

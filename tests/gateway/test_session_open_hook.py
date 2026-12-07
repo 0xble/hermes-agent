@@ -226,6 +226,59 @@ async def test_opens_behind_a_hung_open_stay_bounded_and_fire_once_after_it(monk
 
 
 @pytest.mark.asyncio
+async def test_a_late_open_keeps_a_relative_profile_home_bound_before_the_cwd_moves(monkeypatch, tmp_path):
+    """A delivery that starts after a cwd fixture restores the checkout still uses the home's original
+    absolute path, rather than seeding ``<checkout>/fixture`` from its symbolic profile id."""
+    import asyncio
+    import threading
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    from gateway import run, session_open
+    from gateway.session_contract import SessionRef
+
+    entered, release = threading.Event(), threading.Event()
+    original = session_open._Open._deliver
+    original_scope = run._profile_runtime_scope
+    scoped_homes = []
+
+    @contextmanager
+    def capture_scope(home, *args, **kwargs):
+        scoped_homes.append(Path(home))
+        with original_scope(home, *args, **kwargs):
+            yield
+
+    def delayed(self, *args):
+        entered.set()
+        assert release.wait(5), 'the delayed open did not reach its delivery'
+        return original(self, *args)
+
+    monkeypatch.setattr(run, '_profile_runtime_scope', capture_scope)
+    monkeypatch.setattr(session_open._Open, '_deliver', delayed)
+    monkeypatch.setattr('hermes_cli.lifecycle.hook_known_unused', lambda _name: False)
+    monkeypatch.setattr('hermes_cli.lifecycle.has_hook', lambda _name: True)
+
+    def invoke_hook(*_args, **_kwargs):
+        from hermes_cli.config import ensure_hermes_home
+        ensure_hermes_home()
+
+    monkeypatch.setattr('hermes_cli.lifecycle.invoke_hook', invoke_hook)
+    monkeypatch.chdir(tmp_path)
+    checkout = Path(__file__).resolve().parents[2]
+    assert not (checkout / 'fixture').exists()
+    ref = SessionRef('fixture', 'late-open')
+    authority = SimpleNamespace(db=SimpleNamespace(get_session=lambda _sid: None))
+    gate = session_open.open_local(authority, ref)
+    gate.fire(SimpleNamespace(ignore_user_config=False, source='gui'), 'route')
+    assert await asyncio.to_thread(entered.wait, 10), 'the open delivery never started'
+    monkeypatch.chdir(checkout)
+    release.set()
+    await asyncio.wait({gate.delivery.task}, timeout=10)
+    assert gate.delivery.task.done()
+    assert scoped_homes == [tmp_path / 'fixture']
+    assert not (checkout / 'fixture').exists()
+
+
+@pytest.mark.asyncio
 async def test_a_finished_open_is_freed_while_the_next_one_still_runs(monkeypatch):
     """A session reopened while each delivery runs keeps only live deliveries: a finished one is not
     held by its successor (it would chain every open since the queue was last idle)."""
