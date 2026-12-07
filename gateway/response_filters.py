@@ -675,6 +675,13 @@ def reply_expected_metadata(reply_expected: Optional[bool]) -> dict:
     return {} if reply_expected is None else {"reply_expected": reply_expected}
 
 
+def failed_turn_reply_owed(display_kind: Any, reply_expected: Optional[bool]) -> bool:
+    """Failed-turn boundaries are local evidence unless this turn owes the user a reply."""
+    if reply_expected is not None:
+        return reply_expected
+    return not is_machinery_display_kind(display_kind)
+
+
 def is_partial_silence_marker(text: Any) -> bool:
     """True while streamed ``text`` could still resolve to a silence marker.
 
