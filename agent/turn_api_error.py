@@ -272,9 +272,8 @@ def handle_api_error(
     )
     # Count this failure in the turn-wide outage ledger before any routing: an eager transport
     # fallback below returns before the settle path, and its failures belong to the same outage.
-    from agent.turn_recovery_autorecover import record_outage_attempt
-    if classified.reason in TRANSIENT_REASONS:
-        record_outage_attempt(agent)
+    from agent.turn_recovery_autorecover import record_transient_outage_attempt
+    record_transient_outage_attempt(agent, classified)
 
     _ce = route_classified_error(
         agent, api_error, classified, _retry, error_msg=error_msg, error_context=error_context,

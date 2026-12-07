@@ -99,6 +99,15 @@ def record_outage_attempt(agent: Any) -> dict[str, float]:
     return totals
 
 
+def record_transient_outage_attempt(agent: Any, classified: Any) -> bool:
+    """Count ``classified`` in the outage ledger when it is a transient failure; True if counted."""
+    from agent.error_classifier import TRANSIENT_REASONS
+    if classified.reason not in TRANSIENT_REASONS:
+        return False
+    record_outage_attempt(agent)
+    return True
+
+
 def outage_bound_exceeded(agent: Any) -> bool:
     """True once this outage has spent its wall bound."""
     totals = getattr(agent, "_recovery_totals", None)
