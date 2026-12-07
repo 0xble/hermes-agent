@@ -74,9 +74,19 @@ def correct_contract(conn, task_id: str, value: str) -> bool:
         ).fetchone()
         if row is None or row["status"] in ("done", "archived"):
             return False
-        conn.execute("UPDATE tasks SET completion_contract = ? WHERE id = ?", (contract, task_id))
-        _append_event(conn, task_id, "contract_changed",
-                      {"from": row["completion_contract"] or "local-only", "to": contract})
+        old_contract = row["completion_contract"] or "local-only"
+        if old_contract == contract:
+            return True
+        # The old contract's acceptance failure no longer applies, and an
+        # auth-shaped one would otherwise hold the card in the respawn guard.
+        # Other failure stamps are not the contract's and stay latched.
+        conn.execute(
+            "UPDATE tasks SET completion_contract = ?, last_failure_error = CASE "
+            "WHEN last_failure_error LIKE 'PR acceptance %' THEN NULL "
+            "ELSE last_failure_error END WHERE id = ?",
+            (contract, task_id),
+        )
+        _append_event(conn, task_id, "contract_changed", {"from": old_contract, "to": contract})
     return True
 
 
