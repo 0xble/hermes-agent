@@ -4723,30 +4723,28 @@ class TelegramAdapter(TelegramDailyQuotaMixin, TelegramProgressMixin, TelegramCo
         ``unattempted_chunks``), continuing the message-id sequence; ``None`` when no tail is certain-undelivered.
         The reply's first-part anchor, when one was delivered, rides along so the eventual success binds it."""
         raw = result.raw_response if isinstance(result.raw_response, dict) else {}
-        return carry_reply_anchor(await self._resume_partial_send_tail(
-            chat_id, result, raw, reply_to=reply_to, metadata=metadata), raw.get(DELIVERED_ANCHOR_KEY))
-
-    async def _resume_partial_send_tail(
-        self, chat_id: str, result: SendResult, raw: dict[str, Any], *, reply_to: Optional[str],
-        metadata: Optional[dict[str, Any]]) -> Optional[SendResult]:
+        anchor = raw.get(DELIVERED_ANCHOR_KEY)
         if raw.get("undelivered_rich_parts") and self._bot:  # a rich part that never left: resend it rich
-            return await resume_rich_parts(self, chat_id, result, metadata)
+            return carry_reply_anchor(await resume_rich_parts(self, chat_id, result, metadata), anchor)
         undelivered = raw.get("undelivered_chunks") or raw.get("unattempted_chunks")
         if not undelivered or not self._bot:
             return None
-        delivered = list(raw.get("delivered_message_ids") or ())
+        delivered: list[str] = list(raw.get("delivered_message_ids") or ())
         prior = len(delivered)
         async with self._chat_send_lock(chat_id):
             cooldown = self._send_flood_cooldown_remaining(chat_id)
             if cooldown is not None:
-                return self._with_partial_send(_flood_cap_result(cooldown), list(undelivered), delivered)
+                return carry_reply_anchor(
+                    self._with_partial_send(_flood_cap_result(cooldown), list(undelivered), delivered), anchor)
             error_types = self._telegram_error_types()
             try:
-                return await self._send_chunks(chat_id, list(undelivered), delivered, reply_to, metadata, error_types)
+                return carry_reply_anchor(await self._send_chunks(
+                    chat_id, list(undelivered), delivered, reply_to, metadata, error_types), anchor)
             except Exception as e:
                 classified = classify_send_exception(self, e)
-                return self._with_partial_send(
-                    classified, list(undelivered)[len(delivered) - prior:], delivered, tail_certain=classified.retryable)
+                return carry_reply_anchor(self._with_partial_send(
+                    classified, list(undelivered)[len(delivered) - prior:], delivered,
+                    tail_certain=classified.retryable), anchor)
 
     async def send_or_update_status(
         self, chat_id: str, status_key: str, content: str, *, metadata: Optional[dict[str, Any]] = None) -> SendResult:
