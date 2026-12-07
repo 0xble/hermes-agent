@@ -1853,6 +1853,38 @@ def review_dispatch_enabled() -> bool:
         return True
 
 
+DEFAULT_REVIEW_SKILL = "sdlc-review"
+
+
+def review_skill(config: Optional[Mapping[str, Any]] = None) -> str:
+    """The skill every review-lane worker force-loads: ``kanban.review_skill``.
+
+    Both force-load sites (this dispatcher and the gateway's Kanban policy) read it here, so a
+    profile that replaces the bundled reviewer with its own skill gets it on every review run.
+    ``config`` is the caller's already-loaded config; an absent, blank or non-string value is
+    the bundled ``sdlc-review``.
+    """
+    if config is None:
+        from hermes_cli.config import load_config
+        config = load_config() or {}
+    kanban = config.get("kanban") if isinstance(config, Mapping) else None
+    name = kanban.get("review_skill") if isinstance(kanban, Mapping) else None
+    return name.strip() if isinstance(name, str) and name.strip() else DEFAULT_REVIEW_SKILL
+
+
+def _assignee_review_skill(assignee: str) -> str:
+    """:func:`review_skill` from the ASSIGNEE profile's config, the one its gateway's Kanban policy
+    reads, never the dispatcher's launch profile (a shared board serves many profiles)."""
+    from hermes_cli.profiles import normalize_profile_name, resolve_profile_env
+    try:
+        profile_home = resolve_profile_env(normalize_profile_name(assignee))
+    except FileNotFoundError:
+        # No profile dir (isolated fixtures): the same fallback _default_spawn takes.
+        return review_skill()
+    with _worker_profile_scope(profile_home):
+        return review_skill()
+
+
 # Host concurrency: ``kanban.max_in_progress`` caps running cards on this host
 # (``DEFAULT_MAX_IN_PROGRESS`` when unset), and a live memory-PRESSURE guard
 # inside the tick (``_memory_pressure_level``) holds spawns back when the host
@@ -2150,11 +2182,12 @@ def _dispatch_lane_task(
     if claimed.workspace_kind == "worktree":
         _kbw.set_branch_name(conn, claimed.id, resolved_branch_name or (claimed.branch_name or "").strip() or f"wt/{claimed.id}")
     _kbw._maybe_emit_scratch_tip(conn, claimed.id, claimed.workspace_kind)
-    if lane == "review":
-        # Force-load sdlc-review; the kanban lifecycle is already in every
-        # worker's system prompt via KANBAN_GUIDANCE.
-        claimed.skills = list(dict.fromkeys([*(claimed.skills or []), "sdlc-review"]))
     try:
+        if lane == "review":
+            # Force-load the configured review skill; the kanban lifecycle is already in every
+            # worker's system prompt via KANBAN_GUIDANCE. Inside the guard: reading the assignee's
+            # config can raise, and that must release the claim like any other spawn failure.
+            claimed.skills = list(dict.fromkeys([*(claimed.skills or []), _assignee_review_skill(assignee)]))
         pid = _call_spawn_fn(spawn_fn if spawn_fn is not None else _default_spawn, claimed, str(workspace), board)
         if pid:
             _set_worker_pid(conn, claimed.id, int(pid), run_id=claimed.current_run_id, claim_lock=claimed.claim_lock)
@@ -2429,7 +2462,7 @@ def _dispatch_once_locked(
         if _dispatch_lane_task(conn, row, row_assignee, result, lane="ready", **lane_kwargs):
             spawned += 1
 
-    # A review agent (sdlc-review) approves (→ done) or requests changes
+    # A review agent (kanban.review_skill) approves (→ done) or requests changes
     # (→ ready/todo). Review spawns share max_spawn with ready tasks. The loop
     # checks the FULL shared ``spawn_budget`` — the reservation above caps the
     # ready lane, it grants no extra capacity here.

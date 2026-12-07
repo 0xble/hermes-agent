@@ -1,7 +1,7 @@
 # Kanban card dispatch hardening
 
 Fork patch identity: `kanban-card-dispatch`.
-Contract tests: `tests/hermes_cli/test_kanban_host_cap.py`, `tests/hermes_cli/kanban_db/test_worktree_anchor.py`, `tests/hermes_cli/test_kanban_infrastructure_worker_loss.py`, `tests/hermes_cli/test_kanban_managed_worker_loss.py`, `tests/hermes_cli/test_kanban_pre_execution_loss.py`, `tests/gateway/test_kanban_notifier.py`, `tests/gateway/test_kanban_result_exit.py`, `tests/hermes_cli/test_kanban_worker_argv_safe_path.py`, `tests/hermes_cli/test_kanban_specify.py`, `tests/hermes_cli/test_kanban_pr_acceptance.py`, `tests/hermes_cli/test_kanban_pr_acceptance_refusals.py`, `tests/gateway/test_kanban_dispatcher_cadence.py`.
+Contract tests: `tests/hermes_cli/test_kanban_host_cap.py`, `tests/hermes_cli/kanban_db/test_worktree_anchor.py`, `tests/hermes_cli/test_kanban_infrastructure_worker_loss.py`, `tests/hermes_cli/test_kanban_managed_worker_loss.py`, `tests/hermes_cli/test_kanban_pre_execution_loss.py`, `tests/gateway/test_kanban_notifier.py`, `tests/gateway/test_kanban_result_exit.py`, `tests/hermes_cli/test_kanban_worker_argv_safe_path.py`, `tests/hermes_cli/test_kanban_specify.py`, `tests/hermes_cli/test_kanban_pr_acceptance.py`, `tests/hermes_cli/test_kanban_pr_acceptance_refusals.py`, `tests/gateway/test_kanban_dispatcher_cadence.py`, `tests/gateway/test_session_kanban_review_skill.py`.
 
 ## Required behavior
 
@@ -82,9 +82,15 @@ Contract tests: `tests/hermes_cli/test_kanban_host_cap.py`, `tests/hermes_cli/ka
   other repos. Scratch and dir creation are unchanged. Regression:
   `tests/hermes_cli/kanban_db/test_worktree_anchor.py`. Upstream report
   NousResearch/hermes-agent#159047 (its PR #159048 closed unmerged).
+- `kanban.review_skill` (default `sdlc-review`) names the skill the review lane force-loads, at
+  both the dispatcher's review lane and the gateway Kanban policy. A profile that opts out of
+  bundled skills (`.no-bundled-skills`) has no `sdlc-review`, so every review run died at startup
+  with `kanban_skills_unavailable`. Brian chose on 2026-12-05 to load his own `review` skill
+  instead of turning bundled skills back on (Kanban card `t_d48c7e60`). Offered upstream; retire
+  when upstream ships an equivalent key.
 
 ## Scope and retirement
 
 The source delta extends the existing `kanban.*` dispatch settings and dispatcher accounting. It
-adds no configuration keys, schema or services. Retire a bullet when upstream ships the same
+adds 1 configuration key (`kanban.review_skill`) and no schema or services. Retire a bullet when upstream ships the same
 behavior. Rollback is a source revert.

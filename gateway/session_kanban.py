@@ -13,6 +13,7 @@ from hermes_state_runtime import RuntimeStoreError
 
 def build_kanban_policy(connection, params, config):
     from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_dispatch as kbd
     from hermes_cli.profiles import resolve_profile_env
     from gateway.session_policy import build_policy
     authority, actor = connection.authority, connection.actor
@@ -45,8 +46,8 @@ def build_kanban_policy(connection, params, config):
             checkpoint = _prior_checkpoint(conn, task)
             skills = list(task.skills or ())
             if kb._retry_status_for_run(conn, task.id, task.current_run_id) == 'review':
-                # Same rule as the dispatcher's review lane: the reviewer always loads sdlc-review.
-                skills = list(dict.fromkeys([*skills, 'sdlc-review']))
+                # Same rule as the dispatcher's review lane: the reviewer always loads kanban.review_skill.
+                skills = list(dict.fromkeys([*skills, kbd.review_skill(config)]))
     except (ValueError, OSError, sqlite3.Error) as exc:
         raise RuntimeStoreError('invalid_kanban_claim') from exc
     cwd = task.workspace_path
