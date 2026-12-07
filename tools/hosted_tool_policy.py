@@ -122,7 +122,7 @@ REACTION_TURN_DENYLIST = frozenset({
     "browser_get_images", "browser_handoff", "browser_navigate", "browser_press", "browser_scroll",
     "browser_snapshot", "browser_tabs", "browser_type", "browser_upload", "browser_vault",
     "browser_vault_list", "browser_vision", "browser_cdp", "browser_dialog", "browser_exec",
-    "computer_use", "manage_catalog", "manage_connections", "setup_mcp", "delegate_task",
+    "computer_use", "manage_catalog", "manage_connections", "setup_mcp", "delegate_task", "fast_mode",
     "a2a_call", "a2a_discover", "a2a_history", "a2a_list", "a2a_orchestrate",
     "image_generate", "text_to_speech", "video_generate", "xai_video_edit", "xai_video_extend", "x_search",
     "annotate_preview", "close_terminal", "desktop_preview", "drive_preview", "focus_pane", "gui_tour",

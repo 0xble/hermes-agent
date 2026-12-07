@@ -1061,6 +1061,7 @@ class GatewayTurnExecutionMixin:
                         _post_delivery_adapter=getattr(turn_ctx, "_post_delivery_adapter", None) or adapter,
                         persist_user_display_kind=next_display_kind,
                         reply_expected=next_reply_expected,
+                        quiet_progress=self._quiet_turn_progress(pending_event),
                         persist_user_display_metadata={
                             **reply_expected_metadata(next_reply_expected), **diagnostic_metadata(pending_event)} or None,
                     )

@@ -1370,7 +1370,10 @@ startup. An expired occurrence does not execute or consume its repeat budget.
 Instead, Hermes records `last_status: "skipped"`, a `skipped: missed window`
 diagnostic and a structured `last_missed_window` result, then advances to the
 next future occurrence. It queues one owner notice through the cron failure
-route even when normal or failure delivery is `local`.
+route, or the explicit `failure_deliver` lane when set. A job whose failure
+delivery is `local` (or a local-only job with no failure lane) sends no
+message: the miss is recorded as a `detected` failure incident, visible in
+`hermes cron incidents`, for whatever screens your incidents to pick up.
 
 This deadline is independent of the backlog grace window and applies to both
 interval and cron schedules. An explicit manual Run now is unchanged. A one-shot

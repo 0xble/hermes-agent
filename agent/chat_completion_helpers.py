@@ -1460,9 +1460,11 @@ def _anthropic_fast_route_supported(agent) -> bool:
     and URL rather than the shared URL alone. Fallback activation, primary restore and model switch
     each assign ``requested_provider`` together with ``provider``/``base_url``, so it names the live
     route; a bare ``custom`` identity falls back to the all-entries-at-this-URL rule."""
+    from agent.fast_mode import fast_mode_provider_identity
     from hermes_cli.models import _fast_mode_route_supported
 
-    provider = getattr(agent, "requested_provider", None) or getattr(agent, "provider", None)
+    provider = fast_mode_provider_identity(
+        getattr(agent, "provider", None), getattr(agent, "requested_provider", None))
     base_url = getattr(agent, "_anthropic_base_url", None) or getattr(agent, "base_url", None)
     return _fast_mode_route_supported(getattr(agent, "model", None), provider, base_url)
 
