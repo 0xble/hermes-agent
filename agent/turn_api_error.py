@@ -18,6 +18,7 @@ import time
 from typing import Any, Dict, Optional
 
 from agent.api_error_summary import is_provider_stream_parse_error
+from agent.background_admission import record_congestion, release_background_attempt
 from agent.error_classifier import RETRYABLE_CLIENT_REASONS, TRANSIENT_REASONS, FailoverReason, classify_api_error
 from agent.retry_budget import record_failed_attempt, retry_refused
 from agent.route_verdicts import route_visit
@@ -173,6 +174,10 @@ def handle_api_error(
         base_url=str(getattr(agent, "base_url", "") or ""),
         api_key=getattr(agent, "api_key", None),
     )
+    # The attempt is over: return its background permit, and let a server-class failure from any
+    # turn cut background admission on the route (agent/background_admission.py).
+    release_background_attempt(agent)
+    record_congestion(agent, classified)
     logger.debug(
         "Error classified: reason=%s status=%s retryable=%s compress=%s rotate=%s fallback=%s",
         classified.reason.value, classified.status_code,
