@@ -3,8 +3,8 @@ from pathlib import Path
 
 
 def test_find_config_model_settings_drift_is_a_no_op_without_file_tooling(tmp_path: Path, monkeypatch):
-    """The snapshot is a LOCAL copy, so the net must never write its values into a backend
-    without a config file: that would PATCH stale local values into the plane."""
+    """The snapshot is a LOCAL copy that does not describe a backend without a config file,
+    so the net reports no drift there and writes nothing to the plane."""
     from hermes_cli import backup, config_backend
     from hermes_cli.backup import create_quick_snapshot, find_config_model_settings_drift
 

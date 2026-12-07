@@ -2098,7 +2098,7 @@ def find_config_model_settings_drift(
     """
     if not snapshot_id:
         return None
-    if not supports_file_tooling():  # Remote Config: never write a LOCAL snapshot's values to the plane
+    if not supports_file_tooling():  # Remote Config: a LOCAL snapshot does not describe the plane
         return None
 
     home = hermes_home or get_hermes_home()
@@ -2152,6 +2152,23 @@ def find_config_model_settings_drift_all_profiles(
             result["profile"] = name
             drifted.append(result)
     return drifted
+
+
+def restore_config_model_settings_if_rewritten(
+    snapshot_id: str,
+    hermes_home: Optional[Path] = None,
+) -> Optional[dict[str, Any]]:
+    # Shim to stop the old updater doing work until relaunch. None, not the drift dict:
+    # an old updater prints "restored <keys>" for any truthy result.
+    return None
+
+
+def restore_config_model_settings_all_profiles(
+    profile_snapshots: dict[str, str],
+    invoking_home: Optional[Path] = None,
+) -> list[dict[str, Any]]:
+    # Shim to stop the old updater doing work until relaunch. Nothing was restored.
+    return []
 
 
 def restore_cron_jobs_all_profiles(

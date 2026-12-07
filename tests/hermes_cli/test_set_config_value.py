@@ -138,6 +138,19 @@ def test_model_set_does_not_claim_success_without_effective_readback(
     assert config.load_config()["model"]["default"] == "original-model"
 
 
+@pytest.mark.parametrize(("key", "value", "loaded"), [
+    ("model.default", "{provider: p, model: m}", "m"),
+    ("model.provider", "2", "2"),
+])
+def test_model_set_verifies_against_the_loaded_canon(_isolated_hermes_home, capsys, key, value, loaded):
+    from hermes_cli import config
+
+    config.set_config_value(key, value)
+
+    assert "✓ Set" in capsys.readouterr().out
+    assert config.load_config()["model"][key.split(".", 1)[1]] == loaded
+
+
 class TestConfigYamlRouting:
     """Regular config keys should go to config.yaml, NOT .env."""
 

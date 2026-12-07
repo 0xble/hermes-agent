@@ -3209,7 +3209,7 @@ class TestFindConfigModelSettingsDrift:
         assert cfg.read_text(encoding="utf-8") == before
 
     def test_noop_when_user_never_set_protected_keys(self, tmp_path):
-        """A config that never had model.provider/moa set gets no restore even
+        """A config that never had model.provider/moa set reports no drift even
         if the update writes those keys fresh — nothing of the user's was lost."""
         from hermes_cli.backup import find_config_model_settings_drift
 
