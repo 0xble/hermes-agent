@@ -12,6 +12,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from functools import partial
+from pathlib import Path
 from typing import Any, Callable, Optional
 
 from persistence.sqlite._state.holders import foreign_state_db_holders, in_process_state_db_holders
@@ -694,6 +695,11 @@ class MaintenanceAdmin(AdminFile):
 
     def release_auto_maintenance_lock(self, handle: Any) -> None:
         _release_auto_maintenance_lock(handle)
+
+    def run_compacted_history_retention(self, receipt: Path) -> None:
+        from .compacted_retention import run_compacted_history_retention
+        with self._writer("compacted history retention") as holder:
+            run_compacted_history_retention(holder, receipt)
 
     def fts_optimize_available(self) -> bool:
         with self._reader() as holder:

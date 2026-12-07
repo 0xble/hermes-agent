@@ -175,6 +175,14 @@ class StoreAdmin(Protocol):
         """Release a lock :meth:`try_acquire_auto_maintenance_lock` returned."""
         ...
 
+    def run_compacted_history_retention(self, receipt: Path) -> None:
+        """Advance one weekly sweep that deletes inactive, compacted message rows older than 14 days, in short
+        budgeted write slices inside ``maintenance.deletion_window``, resuming from committed progress. It runs only
+        when ``receipt`` is a fresh verified backup receipt for this store's ``store_instance_id`` and the disk keeps
+        its headroom; a pinned conversation, a private session and a row under a live compression lock are spared.
+        It never checkpoints or vacuums."""
+        ...
+
     def backup_to(self, dst: Path, *, timeout_seconds: float = 10.0) -> bool:
         """Write a consistent copy of the store to ``dst``; whether it completed."""
         ...

@@ -183,6 +183,7 @@ def _insert_decomposed_child(
     from hermes_cli.kanban_db import (
         _new_task_id, _canonical_assignee, _append_event,
     )
+    from hermes_cli.kanban_db_workspace import anchor_workspace_path
 
     root_ws_kind = root_row["workspace_kind"] or "scratch"
     child_ws_kind = child.get("workspace_kind") or root_ws_kind
@@ -190,6 +191,9 @@ def _insert_decomposed_child(
         child_ws_path = child.get("workspace_path")
     elif child_ws_kind == "worktree":
         child_ws_path = None
+        # Same refusal as create_task: a pathless worktree child needs the board
+        # anchor, or it is written undispatchable. Raising aborts the whole fan-out.
+        anchor_workspace_path(child_ws_kind, None, inherit_default=False)
     elif child_ws_kind == root_ws_kind:
         child_ws_path = root_row["workspace_path"]
     else:

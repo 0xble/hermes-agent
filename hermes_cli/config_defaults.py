@@ -2284,10 +2284,10 @@ DEFAULT_CONFIG = {
         # Inactive days of ended-session history to keep (= `hermes sessions prune`).
         "retention_days": 90,
         "cron_retention_days": None,  # shorter, for finished cron fires nobody talked in; None = retention_days
+        "compacted_history_backup_receipt": None,  # gateway-only: absolute path to this store's verified backup receipt enables weekly deletion of inactive, compacted rows older than 14 days (no VACUUM)
         # Auto-archive (soft-hide, never delete) sessions idle auto_archive_days, once per min_interval_hours; pins exempt.
         "auto_archive": False,
-        # Idle days before auto-archive hides a session (only when auto_archive is true).
-        "auto_archive_days": 3,
+        "auto_archive_days": 3,  # idle days before auto-archive hides a session (only when auto_archive is true)
         # List delegate_task subagent runs in session lists (desktop sidebar, dashboard, session.list),
         # nested under their parent. Off by default: they are machinery, not conversations.
         "show_subagents": False,
