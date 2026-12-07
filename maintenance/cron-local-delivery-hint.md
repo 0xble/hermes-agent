@@ -48,10 +48,10 @@ agent job with an existing chat route, requires a nonblank `user_delivery_reason
 do not require a reason. Another profile's Bot Chat does, because the output lands
 in that transcript before any agent reads it. The reason is an explicit override on
 the operation, not a stored job field. Tool updates recheck the merged record under
-the store lock. Existing definitions are not migrated. Missed-run and retired
-one-shot notices keep their origin backstop (see
-[cron admission](cron-admission.md)): they report a deadline the job never ran for,
-not script output.
+the store lock. Existing definitions are not migrated. Retired one-shot notices keep
+their origin backstop. Missed recurring runs on a local failure lane record a
+`detected` incident for the cron failure router instead (see
+[cron admission](cron-admission.md)).
 
 ## Upstream
 
