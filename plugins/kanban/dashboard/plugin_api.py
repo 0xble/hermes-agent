@@ -427,6 +427,7 @@ class CreateTaskBody(BaseModel):
     model_override: Optional[str] = None
     provider_override: Optional[str] = None
     reasoning_effort: Optional[str] = None  # none|minimal|…|ultra; None inherits the profile's level
+    mapping: Optional[str] = None  # required when the profile configures model_map options
     project_id: Optional[str] = None  # None inherits the board's scoped project (if any)
 
 

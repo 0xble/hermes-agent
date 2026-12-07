@@ -484,6 +484,9 @@ def execute(frame, channel):
     quota_pin = pin_from_payload(kanban.get('quota_admission'), policy.config())
     if quota_pin is not None:
         construct['quota_admission'] = quota_pin
+    if 'fallback_chain' in kanban:
+        # The card's mapping chain is cross-model by design: the mapping pin must not narrow it.
+        construct['fallback_chain_owned'] = True
     controls = WorkerControls(channel, frame['route'])
     # From here until the owner's finish, a persist that got no answer is resent, and the
     # owner's Stop, which this reader sees, ends the resends and any redial.

@@ -27,6 +27,10 @@ def _fallback_chain(authority, policy):
     takes its frozen explicit snapshot (never the profile); safe mode carries none."""
     if policy.safe_mode:
         return None
+    kanban = json.loads(policy.kanban_json or 'null') or {}
+    if 'fallback_chain' in kanban:
+        # A Kanban card's mapping owns its chain, resolved by the owner at claim time.
+        return kanban['fallback_chain'] or None
     if policy.ignore_user_config:
         from hermes_cli.fallback_config import get_fallback_chain
         return get_fallback_chain(policy.config(authority)) or None

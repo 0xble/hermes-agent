@@ -1,0 +1,139 @@
+"""Kanban card mappings: the ``delegation.backends.model_map.options`` role a card names at creation.
+
+A mapping is the same named route subagents pick with ``delegate_task``'s ``option``: a model (usually a
+``model_aliases`` name, so retargeting the alias retargets every role that uses it), a reasoning effort and
+a fallback chain. A card stores only the name. Dispatch resolves it from the owner's current config, so
+editing a mapping retargets every future attempt, and a name the config no longer defines blocks the card
+instead of running it on the profile default.
+
+When ``options`` is empty (an install without the model map) cards carry no mapping and run as before.
+``kanban.default_mapping`` names the mapping for cards created before mappings were required.
+``delegation.backends.model_map.redirects`` maps a renamed role's old name to its new one.
+"""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass
+from typing import Any, Mapping, Optional
+
+logger = logging.getLogger(__name__)
+
+SETTINGS_PATH = "delegation.backends.model_map"
+
+
+class MappingError(ValueError):
+    """A card names no mapping, or one the config does not define."""
+
+
+@dataclass(frozen=True)
+class MappingRoute:
+    """What a mapping launches: ``model`` is ``@<alias>`` for an alias (expanded by ``card_launch_route``)
+    or a raw id paired with ``provider``. ``fallback_providers`` is None when the mapping declares none."""
+
+    name: str
+    model: str
+    provider: Optional[str]
+    reasoning_effort: Optional[str]
+    fallback_providers: Optional[list[Any]]
+
+
+def _settings(config: Mapping[str, Any] | None) -> Mapping[str, Any]:
+    node: Any = config or {}
+    for key in SETTINGS_PATH.split("."):
+        node = node.get(key) if isinstance(node, Mapping) else None
+    return node if isinstance(node, Mapping) else {}
+
+
+def _text(value: Any) -> str:
+    return " ".join(value.split()) if isinstance(value, str) else ""
+
+
+def mapping_options(config: Mapping[str, Any] | None) -> dict[str, Mapping[str, Any]]:
+    """``{name: entry}`` in config order; entries without a name or model, and repeated names, are skipped
+    (the delegation plugin warns about them)."""
+    raw = _settings(config).get("options")
+    options: dict[str, Mapping[str, Any]] = {}
+    for entry in raw if isinstance(raw, list) else ():
+        if isinstance(entry, Mapping) and _text(entry.get("name")) and _text(entry.get("model")):
+            options.setdefault(_text(entry.get("name")), entry)
+    return options
+
+
+def mapping_names(config: Mapping[str, Any] | None) -> list[str]:
+    return list(mapping_options(config))
+
+
+def mapping_guide(config: Mapping[str, Any] | None) -> str:
+    """One ``name: use when`` line per mapping, for tool schemas and error messages."""
+    return "\n".join(f"{name}: {_text(entry.get('description'))}".rstrip(": ")
+                     for name, entry in mapping_options(config).items())
+
+
+def unknown_mapping_message(value: Any, names: list[str]) -> str:
+    if not names:
+        return f"unknown mapping {value!r}: no mappings are configured ({SETTINGS_PATH}.options)."
+    return f"unknown mapping {value!r}. Pick one of: {', '.join(names)} ({SETTINGS_PATH}.options)."
+
+
+def canonical_mapping(value: Any, config: Mapping[str, Any] | None) -> str:
+    """The configured mapping *value* names, following one redirect for a renamed role."""
+    options = mapping_options(config)
+    key = _text(value)
+    if key not in options:
+        redirects = _settings(config).get("redirects")
+        if isinstance(redirects, Mapping):
+            key = _text(redirects.get(key)) or key
+    if key in options:
+        return key
+    raise MappingError(unknown_mapping_message(value, list(options)))
+
+
+def required_mapping(value: Any, config: Mapping[str, Any] | None) -> Optional[str]:
+    """Creation rule: with mappings configured a card must name one (returned canonical); without any,
+    a card carries none (None) and naming one is an error."""
+    names = mapping_names(config)
+    if not names:
+        if _text(value):
+            raise MappingError(unknown_mapping_message(value, names))
+        return None
+    if not _text(value):
+        raise MappingError(
+            "mapping is required: name the role whose model, effort and fallbacks run this card. "
+            f"Pick one of ({SETTINGS_PATH}.options):\n{mapping_guide(config)}")
+    return canonical_mapping(value, config)
+
+
+def mapping_route(value: Any, config: Mapping[str, Any] | None) -> MappingRoute:
+    name = canonical_mapping(value, config)
+    entry = mapping_options(config)[name]
+    model = _text(entry.get("model"))
+    from hermes_cli.model_alias_runtime import alias_name
+    alias = alias_name(model, config)
+    effort = _text(entry.get("reasoning_effort")) or None
+    chain = entry.get("fallback_providers")
+    return MappingRoute(name=name, model=f"@{alias}" if alias else model,
+                        provider=None if alias else (_text(entry.get("provider")) or None),
+                        reasoning_effort=effort, fallback_providers=list(chain) if isinstance(chain, list) else None)
+
+
+def default_mapping(config: Mapping[str, Any] | None) -> Optional[str]:
+    kanban = (config or {}).get("kanban")
+    value = kanban.get("default_mapping") if isinstance(kanban, Mapping) else None
+    return _text(value) or None
+
+
+def dispatch_mapping(mapping: Optional[str], model_override: Optional[str],
+                     config: Mapping[str, Any] | None) -> tuple[Optional[MappingRoute], bool]:
+    """``(route, defaulted)`` a claimed card runs on. The card's own mapping when it has one; for a card
+    with neither a mapping nor a model override, ``kanban.default_mapping`` (``defaulted`` True), else
+    None (the profile's route, as before mappings existed). Raises ``MappingError`` when the named mapping
+    no longer exists."""
+    if mapping:
+        return mapping_route(mapping, config), False
+    if model_override:
+        return None, False
+    fallback = default_mapping(config)
+    if not fallback:
+        return None, False
+    return mapping_route(fallback, config), True
