@@ -64,7 +64,23 @@ quota_routing:
     model: grok-4.3
     state_dir: ""           # burn job state ("" = <HERMES_HOME>/state/quota-burn)
     poll_interval_seconds: 300
+  retry_owner_key_env: ""   # .env variable holding the CLIProxyAPI retry-owner client key
+  retry_owner_deadline_seconds: 1800
 ```
 
 A route that matches no row has no family and is never admitted. Under an active fence it is also
 refused as a fallback.
+
+## Kanban owns proxy defers
+
+When `retry_owner_key_env` names a key, a quota-admitted Kanban worker sends that key on its own turn
+requests, alongside its execution ID. CLIProxyAPI answers that key, and only that key, with a typed
+pre-send defer (`quota_floor`, `quota_stale` or `traffic_defer`) instead of waiting inside the
+request. The worker then ends the run as a neutral rate-limited requeue and records a checkpoint on
+the card. The next claim resumes that checkpoint under the same admission and execution ID, keeping
+the completed tool results, so no tool effect runs twice. If an effect is uncertain, such as a tool
+that timed out, the card is blocked for you to reconcile instead.
+
+`retry_owner_deadline_seconds` after the first defer, the worker drops back to the ordinary key.
+Delegated children and spawned sessions always use the ordinary key. A direct Grok 429 or 5-hour
+limit after a tool effect resumes the same way. A run with no tool effect restarts its prompt.
