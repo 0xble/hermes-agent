@@ -57,7 +57,6 @@ _ACTIVITY_EVERY_S = 30.0
 
 # Platforms whose turns no person reads as they run. Kanban workers are found by ownership.
 _BACKGROUND_PLATFORMS = frozenset({"cron", "subagent", "batch"})
-_BACKGROUND_ORIGINS = frozenset({"cron", "kanban"})
 # Only an account rate limit is evidence against every model on the account.
 _ACCOUNT_REASONS = frozenset({FailoverReason.rate_limit})
 
@@ -67,21 +66,19 @@ def _state_path() -> Path:
 
 
 def is_background_turn(agent: Any) -> bool:
-    """True for kanban, cron, subagent, side-agent, batch and background-review turns no user has steered."""
-    origin = getattr(agent, "_turn_origin", None)
-    if getattr(agent, "_turn_user_intervened", False) or origin == "side_question":
+    """True for turns no user is steering: the proxy's background class (autonomous provenances,
+    subagents, background-review forks) plus Kanban workers, side agents and background platforms."""
+    from agent.proxy_request_class import turn_request_class
+    if getattr(agent, "_turn_user_intervened", False) or getattr(agent, "_turn_origin", None) == "side_question":
         return False
-    from agent.delegation_context import owned_kanban_task
-    if owned_kanban_task():
+    if turn_request_class(agent) == "background":
         return True
+    from agent.delegation_context import owned_kanban_task
     platform = str(getattr(agent, "platform", "") or "").strip().lower()
     return (
-        origin == "background_review"  # memory/skill review and curator forks of a finished turn
+        bool(owned_kanban_task())
         or platform in _BACKGROUND_PLATFORMS
-        or bool(getattr(agent, "is_subagent", False))
-        or bool(getattr(agent, "_delegate_depth", 0))
         or getattr(agent, "side_agent", False) is True
-        or getattr(agent, "_turn_provenance", None) in _BACKGROUND_ORIGINS
     )
 
 

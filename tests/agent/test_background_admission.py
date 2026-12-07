@@ -179,11 +179,34 @@ def test_mistyped_state_fails_open():
     ({"_turn_origin": "background_review"}, True),
     ({"_turn_origin": "background_review", "_turn_user_intervened": True}, False),
     ({"_turn_origin": "side_question"}, False),
+    ({"_turn_provenance": "relay"}, True),
+    ({"_turn_provenance": "process"}, True),
+    ({"_turn_provenance": "goal_loop"}, True),
+    ({"_turn_provenance": "goal_loop", "_turn_user_intervened": True}, False),
     ({}, False),
 ])
 def test_a_review_fork_of_an_attended_chat_is_background(extra, background):
     agent = SimpleNamespace(platform="telegram", **extra)
     assert ba.is_background_turn(agent) is background
+
+
+def test_an_error_recovered_before_classification_returns_its_permit():
+    from agent import turn_api_error
+
+    [agent] = _hold(1)
+    agent.thinking_callback = None
+    agent._invoke_api_request_error_hook = lambda **_kw: None
+    with patch.object(turn_api_error, "recover_before_classification", return_value=(True, "prompt")):
+        verdict = turn_api_error.handle_api_error(
+            agent, api_error=RuntimeError("boom"), _retry=SimpleNamespace(), thinking_spinner=None,
+            messages=[], api_messages=[], api_kwargs={}, system_message=None, active_system_prompt="prompt",
+            conversation_history=[], approx_tokens=0, retry_count=0, max_retries=3, compression_attempts=0,
+            max_compression_attempts=3, api_call_count=1, api_request_id="r", api_start_time=0.0,
+            effective_task_id="t", turn_id="u",
+        )
+    assert verdict.action == "continue"
+    assert _no_permits_left()
+    assert getattr(agent, "_background_permit", None) is None
 
 
 def test_permits_of_dead_processes_and_unreadable_state_fail_open():
