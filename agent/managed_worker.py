@@ -320,10 +320,18 @@ class WorkerControls:
                         state['event'].set()
 
     def approval(self, data):
-        from tools.approval import ack_gateway_approval
+        from tools.approval import ack_gateway_approval, observe_gateway_settle
         fields = {'request_id', 'command', 'description', 'allow_session', 'allow_permanent', 'smart_denied', 'edit'}
         self.channel.send('approval', data={k: v for k, v in data.items() if k in fields})
         ack_gateway_approval(self.route, data['request_id'])
+        # The settle observer fires when the wait ends by any path (answer, timeout, interrupt),
+        # mirroring clarify's prompt_settled: the owner drops the pending prompt, and a detached
+        # channel stops carrying it for replay to the next owner. An entry already gone settled
+        # before the observer could attach, so say so at once.
+        prompt_id = data['request_id']
+        if not observe_gateway_settle(self.route, prompt_id,
+                                       lambda _reason: self.channel.send('prompt_settled', prompt_id=prompt_id)):
+            self.channel.send('prompt_settled', prompt_id=prompt_id)
 
     def clarify(self, questions):
         """clarify_tool's batch contract: ``callback(questions) -> {answers, outcome, notice?}``.
