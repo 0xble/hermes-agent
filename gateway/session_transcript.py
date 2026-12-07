@@ -466,8 +466,13 @@ class SessionTranscriptMixin:
         key = (session_id, str(message.get("message_uid") or "")) if message.get("role") == "assistant" else None
         if key in pending:
             message = {**message, "platform_message_id": message.get("platform_message_id") or pending[key]}
+            from gateway.reply_anchor import anchor_metadata
+            meta = anchor_metadata(self._lazy("_pending_outbound_reply_anchors", dict).get(key))
+            if meta:
+                message["display_metadata"] = {**(message.get("display_metadata") or {}), **meta}
         _db.append_message(**transcript_append_kwargs(session_id, message))
         pending.pop(key, None)  # Consume only after the exact row was successfully written.
+        self._lazy("_pending_outbound_reply_anchors", dict).pop(key, None)
 
     @staticmethod
     def _is_fts_corruption_error(exc: Exception) -> bool:
@@ -531,10 +536,14 @@ class SessionTranscriptMixin:
             for key in tuple(pending):
                 if key[0] == session_id:
                     pending.pop(key, None)
+            anchors = self._lazy("_pending_outbound_reply_anchors", dict)
+            for key in tuple(anchors):
+                if key[0] == session_id:
+                    anchors.pop(key, None)
 
     def record_outbound_platform_message(
         self, session_key: str, platform_message_id: str, content: str,
-        message_uid: str | None = None,
+        message_uid: str | None = None, anchor: dict | None = None,
     ) -> bool:
         """Record a delivered reply, or retain its UID receipt until the row is appended.
 
@@ -554,10 +563,13 @@ class SessionTranscriptMixin:
             if db is None:
                 return False
             if db.record_outbound_platform_message(
-                    session_id, platform_message_id, content, message_uid=message_uid):
+                    session_id, platform_message_id, content, message_uid=message_uid, anchor=anchor):
                 return True
-            self._lazy("_pending_outbound_platform_messages", dict).setdefault(
-                (session_id, str(message_uid)), str(platform_message_id))
+            key = (session_id, str(message_uid))
+            pending = self._lazy("_pending_outbound_platform_messages", dict)
+            if key not in pending and anchor:
+                self._lazy("_pending_outbound_reply_anchors", dict)[key] = anchor
+            pending.setdefault(key, str(platform_message_id))
             return False
 
     def has_platform_message_id(self, session_id: str, platform_message_id: str) -> bool:
