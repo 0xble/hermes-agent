@@ -2,16 +2,20 @@
 run on its own thread by the housekeeping loop (``gateway.run._start_gateway_housekeeping``)."""
 from __future__ import annotations
 
+import logging
 import threading
 from pathlib import Path
 from typing import Optional
 
+logger = logging.getLogger(__name__)
 
-def housekeeping_state_db_maintenance(launch: Optional[tuple[Path, Path]] = None) -> None:
+
+def housekeeping_state_db_maintenance(launch: Optional[tuple[Path, Path]] = None, *, startup=False) -> None:
     """Stale-session auto-archive plus auto-prune/VACUUM for ONE profile's state.db; both are gated
     by sessions.min_interval_hours (VACUUM additionally by its own throttles). Opens its own
     SessionDB — SQLite connections are thread-bound.
 
+    Compacted history retention runs only on the scheduled active gateway pass, never on startup.
     Profile-scoped by its caller: ``acquire()``, ``get_hermes_home()`` and ``load_config()`` all
     resolve through the active scope, so an unscoped run swept only the LAUNCH profile's store with
     the LAUNCH profile's retention settings and a multiplexed secondary was never archived, pruned
@@ -23,19 +27,39 @@ def housekeeping_state_db_maintenance(launch: Optional[tuple[Path, Path]] = None
     from hermes_cli.config import load_config as _load_full_config
     from hermes_state_registry import acquire, release_or_close
     _sess_cfg = (_load_full_config().get("sessions") or {})
-    if not (_sess_cfg.get("auto_archive", False) or _sess_cfg.get("auto_prune", False)):
-        return
-    if _sess_cfg.get("auto_prune", False) and not _sess_cfg.get("auto_archive", False):
+    archive = _sess_cfg.get("auto_archive", False)
+    prune = _sess_cfg.get("auto_prune", False)
+    receipt_path = _sess_cfg.get("compacted_history_backup_receipt")
+    receipt = Path(receipt_path).expanduser() if isinstance(receipt_path, str) and receipt_path else None
+    if receipt is not None and not receipt.is_absolute():
+        logger.warning("Compacted history retention requires an absolute backup receipt path")
+        receipt = None
+    if receipt is not None:
+        from gateway.runtime_ownership import held_by_this_process, process_ownership
+        from gateway.zero_cut_standby import is_standby
+        from hermes_constants import get_hermes_home
+        home = get_hermes_home()
+        if startup or is_standby() or not (process_ownership.owns(home) and held_by_this_process(home)):
+            receipt = None
+    window_open = False
+    if prune or receipt is not None:
         from hermes_cli.maintenance_window import deletion_window_open
-        if not deletion_window_open():
-            return
+        window_open = deletion_window_open()
+    if not (archive or (window_open and (prune or receipt is not None))):
+        return
     _adb = acquire()
     try:
-        if _sess_cfg.get("auto_archive", False):
+        if archive:
             _adb.maybe_auto_archive(
                 idle_days=float(_sess_cfg.get("auto_archive_days", 3)),
                 min_interval_hours=int(_sess_cfg.get("min_interval_hours", 24)))
-        if _sess_cfg.get("auto_prune", False):
+        if window_open and receipt is not None:
+            from hermes_state_compacted_retention import run_compacted_history_retention
+            try:
+                run_compacted_history_retention(_adb, receipt)
+            except Exception:
+                logger.exception("Compacted history retention failed")
+        if prune:
             # Keep the 24-hour throttle unspent until the configured low-I/O window.  This
             # maintenance path can delete a large FTS cascade and must never do so during the day.
             from hermes_cli.maintenance_window import deletion_window_open

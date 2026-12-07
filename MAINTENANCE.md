@@ -405,6 +405,15 @@ Fork-Patch-Backfill: 0f3af0ef0c43ad57eeedc58dd375566f83698699; gateway-transport
 - **Retirement:** Remove when upstream provides equivalent deletion-window gating, bounded guard-safe pruning, and cross-platform long-lock diagnostics.
 - **Rollback:** Revert the commit carrying `Fork-Patch: state-prune-lock-batching`.
 
+## Active patch record: gateway compacted-history retention
+
+- **Patch identity:** `gateway-compacted-history-retention`. The archive-first offline CLI draft ([#1385](https://github.com/0xble/hermes-agent/pull/1385)) keeps its separate `compacted-history-retention` identity.
+- **Behavior:** Default off. Set `sessions.compacted_history_backup_receipt` to the absolute path of a trusted backup producer's verification receipt for this profile only after archive and authority checks. The receipt's `state_db.store_instance_id` must equal this store's `state_meta.store_instance_id`, so a receipt for another profile or database never opens the gate. The active gateway checks the configured deletion window and a fresh verified daily backup, then ages out inactive, compacted rows older than 14 days in bounded write transactions. This removes those rows from historical recovery/search. The pass neither shrinks the SQLite file nor requests a checkpoint or VACUUM. Age is the message timestamp, so rows imported with old timestamps after the receipt's snapshot can be deleted before any backup of this store holds them; keep the import source until the next verified backup.
+- **Source surfaces:** `gateway/state_db_maintenance.py`, `gateway/run_runtime_init.py`, `hermes_state_compacted_retention.py`, `hermes_state_media.py` (rowid-bound spillover read), `hermes_cli/config_defaults.py`, and `website/docs/user-guide/sessions.md`.
+- **Upstream status:** Fork-only. Upstream removed the legacy state store ([#151855](https://github.com/NousResearch/hermes-agent/pull/151855)).
+- **Focused regression:** `scripts/run_tests.sh tests/gateway/test_compacted_history_housekeeping.py tests/gateway/test_state_db_maintenance_window.py tests/gateway/test_background_housekeeping_chore.py tests/hermes_state/test_auto_prune_window_close.py tests/hermes_state/test_prune_pacing_regressions.py`.
+- **Retirement and rollback:** Retire when the legacy store is replaced. Leave the setting unset to stop retention. Reverting this patch does not recover rows already deleted; recovery requires the pre-trim archive or a verified backup appropriate to the missing rows.
+
 ## Active patch record: relay silence (S1)
 
 - **Patch identity:** `relay-silence`.
