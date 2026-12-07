@@ -109,9 +109,10 @@ def test_context_consent_retry_is_bounded(handoff, monkeypatch, release, code):
 @pytest.mark.parametrize("payload,view,action", [
     ({"focused": True}, "frontmost", None),
     ({"focused": False, "visible": True}, "behind_other_windows", "Dock icon"),
-    ({"focused": False, "visible": True, "targetUnconfirmed": True}, "unconfirmed", "could not confirm"),
-    ({"focused": False, "visible": False}, "unconfirmed", "could not confirm"),
-    ({"focused": False}, "unconfirmed", "could not confirm"),
+    ({"focused": False, "visible": True, "targetUnconfirmed": True}, "unconfirmed", "placement"),
+    ({"focused": True, "visible": True, "targetUnconfirmed": True}, "unconfirmed", "placement"),
+    ({"focused": False, "visible": False}, "unconfirmed", "did not confirm"),
+    ({"focused": False}, "unconfirmed", "did not confirm"),
 ])
 def test_open_reports_what_the_user_can_see(handoff, monkeypatch, payload, view, action):
     cf, _session = handoff
@@ -123,6 +124,8 @@ def test_open_reports_what_the_user_can_see(handoff, monkeypatch, payload, view,
         assert "userAction" not in result
     else:
         assert action in result["userAction"]
+        if payload.get("visible") is not True:
+            assert "showed the browser app" not in result["userAction"]
 
 
 @pytest.mark.parametrize("status,needle", [

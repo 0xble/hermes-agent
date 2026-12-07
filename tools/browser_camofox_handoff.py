@@ -48,8 +48,11 @@ def release_identity(session: dict, task_id, *, timeout: int) -> str:
 
 
 _USER_ACTIONS = {
-    "unconfirmed": ("Camofox showed the browser app, but could not confirm this tab's window placement. "
-                    "Ask the user to check that the Camoufox window shows the expected page, or retry the handoff."),
+    "placement_unconfirmed": ("Camofox showed the browser app, but could not confirm this tab's window placement. "
+                              "Ask the user to check that the Camoufox window shows the expected page, "
+                              "or retry the handoff."),
+    "unconfirmed": ("Camofox did not confirm that the browser window is showing. Ask the user to check that "
+                    "a Camoufox window shows the expected page, or retry the handoff."),
     "behind_other_windows": ("The tab's window is on the main display but macOS kept another app in front. "
                              "Ask the user to click the Camoufox Dock icon to bring it forward."),
 }
@@ -60,11 +63,11 @@ def user_view(data: dict) -> dict:
     if data.get("focused") is True and data.get("targetUnconfirmed") is not True:
         return {"userView": "frontmost"}
     # Claim the window is on screen only when the server confirmed it.
-    if data.get("targetUnconfirmed") is True or data.get("visible") is not True:
-        view = "unconfirmed"
-    else:
-        view = "behind_other_windows"
-    return {"userView": view, "userAction": _USER_ACTIONS[view]}
+    if data.get("visible") is not True:
+        return {"userView": "unconfirmed", "userAction": _USER_ACTIONS["unconfirmed"]}
+    if data.get("targetUnconfirmed") is True:
+        return {"userView": "unconfirmed", "userAction": _USER_ACTIONS["placement_unconfirmed"]}
+    return {"userView": "behind_other_windows", "userAction": _USER_ACTIONS["behind_other_windows"]}
 
 
 def http_failure_message(status, *, release: bool) -> str:
