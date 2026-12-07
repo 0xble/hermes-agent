@@ -666,3 +666,38 @@ async def test_turn_marker_start_survives_a_timezone_change_across_the_crash(tmp
     assert _entry_for(store, source).resume_pending is True
     assert sweep_recoverable(deliverable_platforms={"discord"}) == []
     _close_store_db(store)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("human", [True, False])
+async def test_resumed_turn_keeps_its_attended_flag_across_a_second_crash(tmp_path, human):
+    """The restart auto-resume event is internal; a second crash must still recover a person's
+    turn as attended (and a machine turn as unattended), not demote it to a quiet machine turn."""
+    from gateway.run_startup import GatewayStartupMixin
+
+    runner, store = _db_runner(tmp_path)
+    try:
+        source = _make_source("resumed")
+        entry = store.get_or_create_session(source)
+        event = GatewayStartupMixin._build_startup_resume_event(source, "marker", human=human)
+
+        assert await runner._mark_durable_active_turn(event, entry.session_key)
+        assert await runner._recover_unclean_sessions() == (1, 0)
+
+        recovered = _entry_for(store, source)
+        assert (recovered.resume_pending, recovered.resume_human) == (True, human)
+    finally:
+        _close_store_db(store)
+
+
+@pytest.mark.parametrize(("offset", "owed"), [(0.0, False), (0.5, True)])
+def test_crash_left_reply_must_persist_strictly_after_turn_start(offset, owed):
+    """A final reply stamped at the turn's start instant is not proof this turn answered."""
+    runner = object.__new__(GatewayRunner)
+    started = time.time()
+    history = [{"role": "user", "content": "question", "timestamp": started - 1},
+               {"role": "assistant", "content": "the answer", "timestamp": started + offset}]
+
+    reply = runner._crash_left_reply(history, started, _make_source("fence"))
+
+    assert (reply == "the answer") is owed and (reply is None) is (not owed)
