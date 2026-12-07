@@ -1,12 +1,14 @@
 """Ingress admissions commit off the owner loop: a SQLite writer held by another process must
 not freeze every session, timer and socket while a producer waits for its ACK (andrexibiza-21,
-JoaoMarcos44-R7). One row per ingress admission site this lane owns (see SWEEP_owner-loop-writes)."""
+JoaoMarcos44-R7). One row per ingress admission site this lane owns (see SWEEP_owner-loop-writes).
+A stall is decided by loop progress while the write waits, not wall time (``tests.loop_progress``)."""
 import asyncio
 import sqlite3
 import threading
-import time
 
 import pytest
+
+from tests.loop_progress import LoopProgressProbe
 
 
 async def _msgraph(tmp_path):
@@ -44,20 +46,16 @@ async def test_ingress_admission_never_blocks_the_owner_loop_on_a_held_writer(tm
     holder = threading.Thread(target=hold_writer, daemon=True)
     holder.start()
     assert await asyncio.to_thread(held.wait, 10)
+    probe = LoopProgressProbe()
+    probe.slow_writes(monkeypatch, 'the ingress admission write')
     try:
         task = asyncio.create_task(admit())
-        # A loop parked in a blocking BEGIN IMMEDIATE runs no ticks until the writer lets go (held
-        # 30 s here; the store's write patience is 20 s), so no gap between ticks reaches 2 s.
-        ticks, last = 0, time.monotonic()
-        while ticks < 10:
-            await asyncio.sleep(0.05)
-            ticks += 1
-            gap, last = time.monotonic() - last, time.monotonic()
-            assert gap < 2.0, f'owner loop stalled behind the held writer ({gap:.1f}s before tick {ticks})'
+        await probe.measured('the ingress admission write')
         assert not task.done(), 'the admission must wait for the writer, not skip the commit'
     finally:
         release.set()
     receipt = await asyncio.wait_for(task, 30)
     assert receipt.status == 'queued'  # committed before the ACK, as before
+    probe.assert_kept_serving('the ingress admission write')
     await asyncio.to_thread(holder.join, 10)
     await asyncio.to_thread(authority.db.close)
