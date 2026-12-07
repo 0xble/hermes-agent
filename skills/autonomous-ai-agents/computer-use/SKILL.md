@@ -289,8 +289,11 @@ in your conversation context.
   iPhone Mirroring. Phone-only approval taps, passkeys not in 1Password, hardware
   security keys, and Touch ID/Face ID sensor reads remain physical handoffs.
 - For an approved exact charge on the verified merchant origin, card number, expiry,
-  and CVC read live from the routed 1Password Credit Card item may be typed with
-  `browser_type` or `fill_input`. An approved exact charge means the user explicitly
+  and CVC from the routed 1Password Credit Card item may be typed with
+  `browser_vault(action=type_field, handle, field, ref)`, which moves the value from
+  the vault into the ref (including processor-frame refs and expiry selects) without
+  it entering the conversation. Never read card values with `op`, `onepass`, or a
+  terminal. An approved exact charge means the user explicitly
   approved the merchant, amount, and selected card in this session's conversation.
   Prefer `browser_vault(action=fill)` first; direct entry may follow in two cases:
   (1) a real fill or field failure: `no_payment_fields`, a partial fill, missed

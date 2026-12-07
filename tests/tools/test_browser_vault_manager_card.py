@@ -338,7 +338,8 @@ def test_card_fill_that_cannot_pay_never_prompts(controls):
     assert "may be typed" in error
     assert "approved exact charge" in error
     assert "verified merchant origin" in error
-    assert "read live from the routed 1Password Credit Card item" in error
+    assert "action=type_field" in error and "never enters the conversation" in error
+    assert "never read card values with op, onepass, or a terminal" in error
     for code in ("payment_declined", "payment_prompt_unanswered", "payment_retry_refused"):
         assert code in error
 

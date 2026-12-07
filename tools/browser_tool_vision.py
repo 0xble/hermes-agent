@@ -15,19 +15,22 @@ from tools import browser_tool_lightpanda_fallback as _lp
 
 
 def blocked_protected_date_pixels(task_id: str) -> Optional[str]:
-    """Refuse unredactable pixels for the browser session that received a protected fill.
+    """Refuse unredactable pixels for the browser session that received a protected or card fill.
 
-    The refusal lasts until the session closes: the focused tab's origin cannot prove
-    the filled tab is gone, because another tab may simply have been focused.
+    Card numbers, CVCs and protected dates cannot be masked in a screenshot, so any capture is
+    refused while one may be on screen. The refusal lasts until the session closes: the focused
+    tab's origin cannot prove the filled tab is gone, because another
+    tab may simply have been focused.
     """
-    from agent.redact import has_vault_date_components
+    from agent.redact import has_vault_scoped_components
     from tools.browser_tool import _last_session_key
     task_id = _last_session_key(task_id or "default")  # same key the fill registered under
-    if has_vault_date_components(task_id):
+    if has_vault_scoped_components(task_id):
         from tools.registry import tool_error
         return tool_error(
-            "Screenshot unavailable: a protected date was filled in this browser session. "
-            "Use browser_handoff for the user to see it. The protected state clears when the browser task ends.",
+            "Screenshot unavailable: card or protected data was filled in this browser session. "
+            "Use browser_snapshot (values are masked) to check fields, or browser_handoff for the user to see it. "
+            "The protected state clears when the browser task ends.",
             success=False)
     return None
 

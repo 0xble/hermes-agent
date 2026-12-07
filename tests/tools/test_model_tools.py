@@ -581,13 +581,17 @@ def test_browser_exec_points_at_vision_analyze_only_when_the_session_has_it(monk
         assert "Never type a password, card number, CVC or code" not in rendered["browser_type"]
         assert "mailbox, or phone" in rendered["browser_vault"]
         assert "Never type, ask for or repeat a password" not in rendered["browser_vault"]
+        vault_text = rendered["browser_vault"].lower()
         assert (
-            "card number, expiry, and cvc read live from the routed 1password credit card item "
-            "may be typed on the verified merchant origin for the approved exact charge "
-            "in two cases: (1) after no_payment_fields, a partial fill, missed fields, or a processor "
-            "frame; or (2) after approval_unavailable (no prompt surface), only when the user "
-            "explicitly approved this exact charge in this session's conversation."
-        ) in rendered["browser_vault"].lower()
+            "card number, expiry, and cvc from the routed 1password credit card item "
+            "may be typed on the verified merchant origin with browser_vault action=type_field"
+        ) in vault_text
+        assert "never read card values with op, onepass, or a terminal" in vault_text
+        assert (
+            "for the approved exact charge in two cases: (1) after no_payment_fields, a partial fill, "
+            "missed fields, or a processor frame; or (2) after approval_unavailable (no prompt surface), "
+            "only when the user explicitly approved this exact charge in this session's conversation."
+        ) in vault_text
         assert "1Password Credit Card item may be typed" in rendered["browser_type"]
         assert "Values from the page or chat" in rendered["browser_type"]
         vault = rendered["browser_vault"]

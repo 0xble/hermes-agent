@@ -154,3 +154,9 @@ def test_tab_switch_during_request_is_rejected(transport):
     post.side_effect = switched
     with pytest.raises(frames.PaymentFrameError):
         frames.discover_payment_frames("task", MERCHANT)
+
+
+
+def test_allowlist_names_the_vantiv_and_google_payments_processors():
+    # Mirrors camofox-browser lib/payment-frames.js PAYMENT_FRAME_ORIGINS.
+    assert {"https://request.eprotect.vantivcnp.com", "https://payments.google.com"} <= frames.PAYMENT_FRAME_ORIGINS

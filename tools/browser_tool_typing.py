@@ -4,7 +4,7 @@ import re
 from typing import Any, Callable
 
 from agent.display import redact_browser_typed_text_for_display, redact_tool_args_for_display
-from agent.redact import register_vault_card_component, register_vault_redaction_value
+from agent.redact import mark_vault_card_tab, register_vault_card_component, register_vault_redaction_value
 from tools import browser_tool_snapshot as snapshot
 
 def _typed_card_parts(token: str, text: str) -> list[tuple[str, str]]:
@@ -40,6 +40,14 @@ def _typed_card_token(ref: str, tree: str) -> str:
     return ""
 
 
+def _page_origin(task: str) -> str:
+    from tools.browser_vault_tool import _current_page_origin
+    try:
+        return _current_page_origin(task) or ""
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError):
+        return ""
+
+
 def register_typed_card_value(ref: str, text: str, task: str,
                               read_snapshot: Callable[[], str]) -> str:
     """Register before injection, including attempts whose backend later reports failure.
@@ -51,7 +59,10 @@ def register_typed_card_value(ref: str, text: str, task: str,
     digits = re.sub(r"[\s-]", "", text)
     if digits.isascii() and digits.isdigit() and 13 <= len(digits) <= 19:
         register_vault_redaction_value(digits)
-        return ""
+        # The PAN is masked in text everywhere, but pixels cannot be: refuse captures here.
+        origin = _page_origin(task)
+        mark_vault_card_tab(task, origin)
+        return origin
     if not (text.isascii() and re.fullmatch(r"[0-9 /]{1,12}", text)):
         return ""
     try:
@@ -64,11 +75,7 @@ def register_typed_card_value(ref: str, text: str, task: str,
     parts = _typed_card_parts(_typed_card_token(ref, tree), text)
     if not parts:
         return ""
-    from tools.browser_vault_tool import _current_page_origin
-    try:
-        origin = _current_page_origin(task) or ""
-    except (OSError, RuntimeError, ValueError, TypeError, KeyError):
-        origin = ""
+    origin = _page_origin(task)
     for field, value in parts:
         register_vault_card_component(field, value, tab=task, origin=origin)
         if field == "exp_month":

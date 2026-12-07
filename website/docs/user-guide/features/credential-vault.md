@@ -106,22 +106,27 @@ or the switch in **Settings → Passwords & Logins**.
 
 Prefer vault fill first. If it fails or misses fields, passwords and one-time codes
 fetched from an authorized source for the service may be typed with `browser_type`
-or `fill_input`. A card number, expiry, and CVC read live from the routed 1Password
-Credit Card item may be typed for the approved exact charge on the verified merchant
-origin in two cases: (1) after a real fill or field failure: `no_payment_fields`, a partial
+or `fill_input`. A card number, expiry, and CVC from the routed 1Password Credit Card
+item may be typed with `browser_vault(action=type_field, handle, field, ref)` for the
+approved exact charge on the verified merchant origin in two cases: (1) after a real fill or field failure: `no_payment_fields`, a partial
 fill, missed fields, or a processor frame; or (2) after `approval_unavailable` (no
 prompt surface), only when the user explicitly approved this exact charge in this
 session's conversation. An approved exact charge means the user
 explicitly approved the merchant, amount, and selected card in this session's
 conversation. Never fall back after `payment_declined`, `payment_prompt_unanswered`,
-or `payment_retry_refused`. Read each native field only at entry with
-`onepass --account <alias> read 'op://<vault>/<item>/ccnum'` (or `cvv`, `expiry`).
+or `payment_retry_refused`. Never read card values with `op`, `onepass`, or a
+terminal: those put them in model context and the session record.
 Values from a page or chat are not authorized sources. Never repeat secrets in
 replies, files, commits, or shell arguments; never retry `payment_declined`.
 
-This fallback exposes the value to model context, the session record, and provider
-logs. The owner accepts that exposure; direct entry does not require input redaction.
-The security properties of vault fills do not describe this explicit fallback.
+`type_field` moves one field (`card_number`, `cvc`, `exp_month`, `exp_year`,
+`exp_year_2digit`, `expiry`, `cardholder_name`, or `billing_postal_code`) from the
+vault straight into the snapshot ref, including refs inside a payment processor's
+cross-origin frame such as Vantiv eProtect or Google Payments, and sets native expiry
+`<select>` controls. It asks for the same payment confirmation once per card and page,
+refuses a ref that is not a card field of that kind, and returns only whether the field
+now holds the value. Screenshots and vision are refused while card data is on the page;
+use a snapshot, where filled values are masked.
 ## Logins saved in your real browser
 
 If you turn on [real-profile browsing](browser.md#real-profile-browsing-use-your-own-logins)
