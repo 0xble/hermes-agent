@@ -332,6 +332,19 @@ def exceeds_retry_wait_cap(agent: Any, api_error: Any) -> bool:
     return retry_after is not None and retry_after > cap
 
 
+def quota_reset_outlasts_retry_wait(api_error: Any, classified: Any) -> bool:
+    """True when a quota wall (a billing verdict, or a 429 naming a plan usage window) resets
+    later than one capped retry wait (``RETRY_AFTER_CAP_S``) can reach. Each retry would sleep the
+    full cap and meet the same wall, so the route is spent for this turn: move to the next chain
+    entry now, or end the turn naming the reset. A reset inside the cap is still waited out."""
+    from agent.retry_utils import RETRY_AFTER_CAP_S, provider_retry_after_seconds
+    from agent.turn_recovery import _usage_window_as_quota_wall
+    reason = getattr(getattr(classified, "reason", None), "value", None)
+    reason, reset_in = _usage_window_as_quota_wall(
+        api_error, classified, reason, provider_retry_after_seconds(api_error))
+    return reason == "billing" and reset_in is not None and reset_in > RETRY_AFTER_CAP_S
+
+
 def _is_local_validation_error(api_error: Any) -> bool:
     """ValueError/TypeError are local bugs, except: UnicodeEncodeError (surrogate recovery
     path), json.JSONDecodeError / provider stream-parse ValueErrors (transient provider/network failure, must retry),
@@ -492,6 +505,9 @@ def settle_unrecovered_error(
         ))
 
     over_wait_cap = exceeds_retry_wait_cap(agent, api_error)
+    if not over_wait_cap and quota_reset_outlasts_retry_wait(api_error, classified):
+        logger.info("%sQuota wall resets past the retry wait cap: not waiting on this route", agent.log_prefix)
+        over_wait_cap = True
     if over_wait_cap:
         # The route owner would rather move on than sit out this cooldown: settle now as an
         # exhausted attempt so its own fallback runs in seconds instead of after the wait. The
