@@ -35,7 +35,11 @@ def test_only_batch_and_bootstrap_heads_run_every_test_lane():
     assert set(jobs["pr-checks"]["needs"]) == {"route", "repository-guards", "linux", "prompt-surface"}
     # A batch qualifies only after every lane, every Python and e2e shard included, has finished.
     assert set(jobs["qualification"]["needs"]) == {"route", "linux", "python-shard", "prompt-surface", "repository-guards"}
-    assert jobs["qualification"]["if"] == "always()"
+    # Every head that can merge reports it; an ordinary draft leaves it skipped (neutral).
+    assert jobs["qualification"]["if"].split() == (
+        "${{ always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft || "
+        "github.event.pull_request.user.login == 'mergify[bot]') }}"
+    ).split()
 
 
 def test_route_trusts_only_the_queue_bot_draft_and_a_base_without_a_queue():
