@@ -14,6 +14,26 @@ def _handoff_rows(messages):
             for m in messages]
 
 
+def _prune_pair(original, replacement):
+    """Project one prune change onto the owner's handoff fields, without resending pruned bodies.
+
+    The owner names a row by ``_row_id`` and CAS-checks it by the stored-row digest, so a digested
+    original does not need the body the prune replaced: resending every pruned byte would let one
+    prune of many large results outgrow the worker frame. Only a body the replacement overwrites
+    with a value is dropped, so the owner's before/after column diff writes the same columns.
+    Without a digest the owner compares content, and the original travels whole.
+    """
+    from agent.message_metadata import DB_ROW_SNAPSHOT
+    from hermes_state_runtime import HANDOFF_MESSAGE_FIELDS
+    before = {k: v for k, v in original.items() if k in HANDOFF_MESSAGE_FIELDS}
+    after = {k: v for k, v in replacement.items() if k in HANDOFF_MESSAGE_FIELDS}
+    if isinstance(before.get(DB_ROW_SNAPSHOT), str) and isinstance(before.get('_row_id'), int):
+        for key in ('content', 'tool_calls'):
+            if after.get(key) is not None and after.get(key) != before.get(key):
+                before.pop(key, None)
+    return [before, after]
+
+
 class RuntimeSessionCompressionMixin:
     def _session(self, session_id):  # implemented by RuntimeSessionStore
         raise NotImplementedError
@@ -124,23 +144,25 @@ class RuntimeSessionCompressionMixin:
 
         Proactive pruning edits a few tool rows in place. Sending the whole compacted transcript
         through ``compression.archive`` can exceed the worker frame and payload bounds even though
-        the actual durable change is small.
+        the actual durable change is small. The request is optional work, so it goes best-effort: a
+        capacity refusal raises without poisoning the store for the turn's mandatory writes.
         """
         self._session(session_id)
-        from hermes_state_runtime import HANDOFF_MESSAGE_FIELDS
-        projected = [
-            [{k: v for k, v in message.items() if k in HANDOFF_MESSAGE_FIELDS}
-             for message in pair]
-            for pair in changes
-        ]
-        result = getattr(self, '_apply')('compression.prune.rewrite', dict(
-            changes=projected,
+        result = self._apply('compression.prune.rewrite', dict(
+            changes=[_prune_pair(original, replacement) for original, replacement in changes],
             model_config_patch=model_config_patch,
             turn_lease_holder=turn_lease_holder,
             turn_lease_ttl_seconds=turn_lease_ttl_seconds,
-        ))
+        ), best_effort=True)
+        refused = result.get('prune_rewrite_refused')
+        if refused is not None:
+            from hermes_state_errors import PruneRowStaleError, PruneRowUnresolvedError
+            raise (PruneRowStaleError if refused == 'stale' else PruneRowUnresolvedError)(result.get('detail', refused))
         from agent.runtime_session_store import apply_row_annotations
         apply_row_annotations([pair[1] for pair in changes], result['annotations'])
+        if result['value']:
+            # The prompt-cache clock's compaction witness, as archive_and_compact keeps it.
+            self.context_rewrites = getattr(self, 'context_rewrites', 0) + 1
         return result['value']
 
     def publish_compression_child(self, *, parent_session_id, child_session_id, source, messages,

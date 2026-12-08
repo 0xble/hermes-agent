@@ -476,8 +476,17 @@ def worker_prune_rewrite(db, conn, sid, payload):
     from hermes_state_worker_context import SIDECAR_KEYS
     if patch is not None and (not isinstance(patch, dict) or set(patch) - SIDECAR_KEYS):
         raise RuntimeStoreError('invalid_params')
-    value = db.rewrite_pruned_rows(sid, normalized, model_config_patch=patch,
-        turn_lease_holder=holder, turn_lease_ttl_seconds=payload['turn_lease_ttl_seconds'], _conn=conn)
+    from hermes_state_errors import PruneRowStaleError, PruneRowUnresolvedError
+    try:
+        value = db.rewrite_pruned_rows_on_connection(conn, sid, normalized, model_config_patch=patch,
+            turn_lease_holder=holder, turn_lease_ttl_seconds=payload['turn_lease_ttl_seconds'])
+    # Both are raised before anything is written. They are the caller's fallback/skip signals, so they
+    # settle as a stored receipt like worker_archive's stale_held_history: raised, they would reach the
+    # worker as an opaque internal error that sticks and replays the same refused entry forever.
+    except PruneRowStaleError as exc:
+        return {'prune_rewrite_refused': 'stale', 'detail': str(exc)}
+    except PruneRowUnresolvedError as exc:
+        return {'prune_rewrite_refused': 'unresolved', 'detail': str(exc)}
     from hermes_state_runtime import row_annotations
     return {'value': value, 'annotations': row_annotations([pair[1] for pair in normalized])}
 

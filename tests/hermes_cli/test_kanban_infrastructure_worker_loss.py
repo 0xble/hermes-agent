@@ -301,8 +301,8 @@ def test_a_burst_of_save_failure_crashes_leaves_every_card_ready_and_uncharged(b
         assert _gave_up(board, tid) is None
 
 
-def test_a_burst_of_outbox_full_crashes_leaves_every_card_ready_and_uncharged(board):  # noqa: F811
-    output = "Hermes couldn't save this conversation: WorkerPersistenceError: outbox_full"
+def test_a_burst_of_outbox_full_crashes_leaves_every_card_ready_and_uncharged(board):
+    output = "agent.runtime_session_store.WorkerPersistenceError: outbox_full"
     runs = {f"t_outbox{n}": _crash_with_output(board, f"t_outbox{n}", output) for n in range(4)}
     result = board.tick()
     assert result.auto_blocked == []
@@ -319,6 +319,8 @@ def test_a_burst_of_outbox_full_crashes_leaves_every_card_ready_and_uncharged(bo
     "WriterMutexTimeout: waited 30s",
     "another Hermes process is holding the database",
     "Hermes couldn't save this conversation: WorkerPersistenceError: outbox_full",
+    # A managed-worker exception without the save-failure explanation (worker_lost managed_worker_exception).
+    "agent.runtime_session_store.WorkerPersistenceError: outbox_full",
 ])
 def test_each_storage_marker_is_classified_transient(text):
     assert kbd._is_storage_transient(f"pid 1 exited with code 1 Worker's last output: {text!r}")
