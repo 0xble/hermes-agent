@@ -1,9 +1,36 @@
 """Task graph initialization and atomic decomposition persistence."""
 from __future__ import annotations
 
+import logging
 import sqlite3
 import time
-from typing import Any, Optional
+from typing import Any, Iterable, Optional
+
+_log = logging.getLogger(__name__)
+
+
+def persisted_session_id(session_id: Optional[str]) -> Optional[str]:
+    """Return a session id only when it is present in this profile's state.db.
+
+    Provenance points at a session a reader can open; an id with no ``sessions``
+    row (a synthetic sender marker, a rotated or never-persisted session) is not
+    the creating session, so it is dropped rather than recorded as one.
+    """
+    if not session_id:
+        return None
+    try:
+        from hermes_state import SessionDB
+        from hermes_constants import get_hermes_home
+
+        state = SessionDB(db_path=get_hermes_home() / "state.db", read_only=True)
+    except (sqlite3.Error, OSError):  # state.db may not exist for a CLI/dashboard invocation
+        _log.debug("Could not open state.db to verify Kanban provenance", exc_info=True)
+        return None
+    try:
+        return session_id if state.get_session(session_id) else None
+    finally:
+        state.close()
+
 
 def inherit_creator_origin(
     conn: sqlite3.Connection, task_id: str, creator_task_id: Optional[str], *,
@@ -12,8 +39,6 @@ def inherit_creator_origin(
     """Copy durable origin inside creation's transaction, never adding dependencies."""
     if not creator_task_id:
         return
-    from hermes_cli.kanban_db import _inherit_notify_subs
-
     conn.execute(
         "UPDATE tasks SET session_id = COALESCE(session_id, "
         "(SELECT session_id FROM tasks WHERE id = ?)) WHERE id = ?",
@@ -216,3 +241,41 @@ def _insert_decomposed_child(
     )
     inherit_creator_origin(conn, new_id, root_id, created_at=now)
     return new_id
+
+
+def _inherit_notify_subs(
+    conn: sqlite3.Connection, child_id: str, parents: Iterable[str], *,
+    created_at: Optional[int] = None,
+) -> None:
+    """Copy parents' notify subscriptions to a child, cursor caught up to the
+    child's current event so a late ``link_tasks`` never replays history.
+
+    Single owner of inheritance (create_task, link_tasks, decompose). It must
+    copy EVERY routing/delivery column: dropping ``chat_type`` made DM-originated
+    completions wake a fresh group session instead of the originating DM.
+
+    Omitting columns here silently degrades routing: a DM-originated child completion falls back to
+    chat_type='group' and wakes a fresh group-scoped session instead of the originating DM (issue #73030).
+    """
+    parent_ids = tuple(dict.fromkeys(p for p in parents if p))
+    if not parent_ids:
+        return
+    row = conn.execute(
+        "SELECT COALESCE(MAX(id), 0) AS cursor FROM task_events WHERE task_id = ?", (child_id,),
+    ).fetchone()
+    cursor = int(row["cursor"] if row is not None else 0)
+    placeholders = ",".join("?" * len(parent_ids))
+    conn.execute(
+        f"""
+        INSERT OR IGNORE INTO kanban_notify_subs
+            (task_id, platform, chat_id, thread_id, user_id, user_id_alt,
+             chat_type, notifier_profile, delivery_mode, delivery_metadata,
+             created_at, last_event_id)
+        SELECT ?, platform, chat_id, thread_id, user_id, user_id_alt,
+               COALESCE(chat_type, 'dm'), notifier_profile,
+               COALESCE(delivery_mode, 'notify'), delivery_metadata, ?, ?
+          FROM kanban_notify_subs
+         WHERE task_id IN ({placeholders})
+        """,
+        (child_id, int(created_at if created_at is not None else time.time()), cursor, *parent_ids),
+    )

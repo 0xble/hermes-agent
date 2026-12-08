@@ -1121,9 +1121,9 @@ def _handle_attachments(args: dict, **kw) -> str:
 
 def _persisted_session_id(session_id: Optional[str]) -> Optional[str]:
     """Return a session id only when it is present in this profile's state.db."""
-    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_graph import persisted_session_id
 
-    return kb.persisted_session_id(session_id)
+    return persisted_session_id(session_id)
 
 
 def _assignee_spawnable(name: str) -> bool:

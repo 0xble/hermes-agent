@@ -336,6 +336,7 @@ def _cmd_assignees(args: argparse.Namespace) -> int:
 
 def _cmd_create(args: argparse.Namespace) -> int:
     from agent.delegation_context import is_dispatcher_owned_worker_context
+    from hermes_cli.kanban_db_graph import persisted_session_id
 
     body = args.body
     body_file = getattr(args, "body_file", None)
@@ -380,7 +381,7 @@ def _cmd_create(args: argparse.Namespace) -> int:
             # A CLI add launched from a session (terminal tool, cron script, worker) carries
             # that session's id in env; record it so the card's origin topic stays resolvable.
             # A plain terminal has no session, and an unpersisted/synthetic id is dropped.
-            session_id=kb.persisted_session_id(os.environ.get("HERMES_SESSION_ID")),
+            session_id=persisted_session_id(os.environ.get("HERMES_SESSION_ID")),
             creator_task_id=(os.environ.get("HERMES_KANBAN_TASK")
                              if is_dispatcher_owned_worker_context() else None),
         )
