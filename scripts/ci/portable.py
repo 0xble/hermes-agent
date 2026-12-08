@@ -56,6 +56,7 @@ GATE_LANES = ('static', 'node-gate')
 # torture chamber remains nightly-only while its environment race is resolved.
 NIGHTLY_ONLY_E2E = ('tests/e2e/core/upgrade', 'tests/e2e/core/sqlite/test_torture_chamber.py')
 NIGHTLY_ONLY_TESTS = NIGHTLY_ONLY_E2E
+_UPSTREAM_RELEASE_MERGE = re.compile(r'^Merge upstream v\d+\.\d+\.\d+(?:\b| )')
 
 
 def is_nightly_only(path: Path, root: Path = ROOT) -> bool:
@@ -1047,10 +1048,27 @@ def history_policy() -> None:
         raise RuntimeError('Tracked PR infographics: ' + ', '.join(offenders))
 
 
+def code_health_base() -> str:
+    """Use the release merge as the base for a maintained upstream sync.
+
+    Upstream release ancestry has its own qualification. A sync PR must still
+    ratchet every fork repair made after that merge, while comparing the whole
+    release tree against the fork merge-base would re-judge thousands of
+    upstream files under the fork's local health caps.
+    """
+    merge_base = git('merge-base', 'origin/main', 'HEAD').strip()
+    records = git('log', '--first-parent', '--format=%H%x00%s', f'{merge_base}..HEAD')
+    fields = records.rstrip('\n').split('\0') if records.strip() else []
+    for sha, subject in zip(fields[0::2], fields[1::2]):
+        if _UPSTREAM_RELEASE_MERGE.match(subject):
+            return sha
+    return merge_base
+
+
 def static(env: dict[str, str]) -> None:
     require_tools(('uv',), env)
     py = python(env)
-    base = git('merge-base', 'origin/main', 'HEAD').strip()
+    base = code_health_base()
     commands = [
         [py, '-m', 'unittest', 'discover', '-s', 'scripts/ci/tests', '-p', 'test_*.py'],
         # ``ruff.toml`` is the contributor/pre-commit ratchet and intentionally retains a

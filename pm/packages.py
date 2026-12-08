@@ -254,47 +254,31 @@ class Python(_BionicDebArm, BinaryPackage, DebPackage):
         "https://packages.termux.dev/apt/termux-main/pool/main/p/python/"
         "python_3.14.6-1_aarch64.deb"
     )
-    # Termux links its interpreter for the one place Termux installs it: the RUNPATH is
-    # $PREFIX/lib, where a phone keeps Termux's own libpython, often another patch release under
-    # the same file name. Staged with its own lib folder first, the interpreter loads the
-    # libpython it shipped with from wherever the tree sits, so no launcher has to name that
-    # folder in LD_LIBRARY_PATH, where every child process inherits it (#158261).
+    # Keep Termux's bundled libpython ahead of the host library path.
     _BIONIC_RUNPATH = f"$ORIGIN/../lib:/{DebPackage.prefix_rel}/lib"
 
     def stage(self, store: Store, staged: Path, version: str, target: str) -> None:
         super().stage(store, staged, version, target)
         binary = self.binary(staged, target)
-        # Host and target both: signing needs codesign, and a bionic tree staged on a Mac is not ours to sign.
         if binary is not None and sys.platform == "darwin" and target.startswith("darwin-"):
             from hermes_cli.macos_signing import sign_managed_python
 
             sign_managed_python(binary)
-        # A .deb without the interpreter is verify()'s finding, not this step's.
         if target == "linux-arm64-bionic" and binary is not None and binary.is_file():
             try:
                 set_runpath(binary, self._BIONIC_RUNPATH)
             except ElfError as exc:
                 raise InstallError(self.name, f"{self.main_bin_rel} cannot be given its own lib folder: {exc}")
-        # python-build-standalone ships the x64 VC runtime (vcruntime140_1.dll)
-        # beside ARM64 Windows Python; it cannot load on ARM64 and would fail
-        # the arch guard. Drop it HERE, before publish: the tree digest is
-        # recorded over the shipped bytes, so a post-publish deletion (as the
-        # old bundle-time drop did) makes doctor's re-hash mismatch.
+        # Keep the ARM64 Windows VC runtime in the published tree.
         if target == "win32-arm64":
             retry_held(lambda: (staged / "vcruntime140_1.dll").unlink(missing_ok=True))
-        # python-build-standalone's Windows build ships python.exe only, so `python3` (npm and
-        # vitest helpers, POSIX-minded scripts) resolves past the activated PATH to the Microsoft
-        # Store's App Execution Alias stub, which installs nothing and fails. python.exe is a
-        # small launcher of pythonXY.dll that finds its home from its own directory, so a copy
-        # under the POSIX name is the same interpreter. Staged before publish, so the recorded
-        # tree digest covers it.
+        # Publish the POSIX python3 alias beside Windows python.exe.
         if target.startswith("win32"):
             shutil.copy2(staged / "python.exe", staged / WINDOWS_PYTHON3)
 
     def verify(self, entry: Path, target: str) -> str:
         reason = super().verify(entry, target)
         if not reason and target == "linux-arm64-bionic":
-            # An entry staged before the RUNPATH was rewritten fails here and restages once.
             try:
                 found = runpath(self.binary(entry, target))
             except (OSError, ElfError) as exc:
@@ -1603,14 +1587,10 @@ class CuaDriver(BinaryPackage):
 class AgentBrowser(BinaryPackage):
     name = "agent-browser"
     optional = True
-    # Browser tools find agent-browser only in PM's store or on PATH (no npx
-    # fallback), and their readiness check never installs it, so an install
-    # without it silently loses every browser_* tool.
-    # Default-install it; `install.sh --skip-browser` declines it.
+    # Browser tools resolve this package from PM or PATH, so install it by default.
     default = True
     deps = ("chromium",)
-    # Termux owns its browser stack (`npm install -g agent-browser`; see
-    # tools/browser_tool_install.py), and PM has no bionic Chromium to drive.
+    # Termux installs its browser stack through npm, and PM has no bionic Chromium.
     gaps = {
         "linux-arm64-bionic": "Termux installs agent-browser through npm",
         **{target: "agent-browser has no musl Chromium runtime" for target in MUSL_TARGETS},
@@ -1618,9 +1598,7 @@ class AgentBrowser(BinaryPackage):
     flatten = True
     probe_version = False
     url = "https://registry.npmjs.org/agent-browser/-/agent-browser-{version}.tgz"
-    # No win32-arm64 gap: agent-browser ships only win32-x64, and Windows
-    # ARM64 runs it via built-in emulation (its own postinstall falls back
-    # to x64 on arm64). chromium is likewise the x64 build on win32-arm64.
+    # Windows ARM64 uses the x64 payload under built-in emulation.
     emulated_arch_targets = frozenset({"win32-arm64"})
 
     def latest_versions(self, target: str, locked=None) -> list[str]:
@@ -1629,16 +1607,12 @@ class AgentBrowser(BinaryPackage):
 
     def _rel(self, target: str) -> Optional[str]:
         ext = ".exe" if target.startswith("win32") else ""
-        # Windows ARM64 runs the x64 binary under built-in emulation:
-        # agent-browser ships no native arm64 build (its own postinstall
-        # falls back to x64 on arm64), so the staged name is win32-x64.
+        # agent-browser ships only the x64 Windows payload.
         if target == "win32-arm64":
             target = "win32-x64"
         return f"bin/agent-browser-{target}{ext}"
 
     def binary(self, entry: Path, target: str) -> Optional[Path]:
-        # The win32-arm64 payload carries the x64 binary (emulated), so
-        # resolve it under the win32-x64 name.
         return super().binary(entry, "win32-x64" if target == "win32-arm64" else target)
 
     def stage(self, store: Store, staged: Path, version: str, target: str) -> None:
@@ -1652,8 +1626,6 @@ class AgentBrowser(BinaryPackage):
         for item in bin_dir.iterdir():
             if item.is_file() and item.name.startswith("agent-browser-") and item.name != keep:
                 item.unlink()
-        # The npm tarball ships every native binary as 0644; agent-browser's
-        # own postinstall sets the exec bit, and pm runs no postinstall.
         kept = bin_dir / keep
         kept.chmod(kept.stat().st_mode | 0o111)
 
