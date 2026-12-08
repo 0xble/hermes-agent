@@ -104,3 +104,40 @@ def test_context_consent_retry_is_bounded(handoff, monkeypatch, release, code):
     result = json.loads(cf.camofox_handoff("test", "test-task", release=release))
     assert result["success"] is False
     assert post.call_count == 2
+
+
+@pytest.mark.parametrize("payload,view,action", [
+    ({"focused": True}, "frontmost", None),
+    ({"focused": False, "visible": True}, "behind_other_windows", "Dock icon"),
+    ({"focused": False, "visible": True, "targetUnconfirmed": True}, "unconfirmed", "placement"),
+    ({"focused": True, "visible": True, "targetUnconfirmed": True}, "unconfirmed", "placement"),
+    ({"focused": False, "visible": False}, "unconfirmed", "did not confirm"),
+    ({"focused": False}, "unconfirmed", "did not confirm"),
+])
+def test_open_reports_what_the_user_can_see(handoff, monkeypatch, payload, view, action):
+    cf, _session = handoff
+    monkeypatch.setattr(cf, "_post", Mock(return_value={"ok": True, "tabId": "owned-tab", **payload}))
+    result = json.loads(cf.camofox_handoff("test", "test-task"))
+    assert result["success"] is True
+    assert result["userView"] == view
+    if action is None:
+        assert "userAction" not in result
+    else:
+        assert action in result["userAction"]
+        if payload.get("visible") is not True:
+            assert "showed the browser app" not in result["userAction"]
+
+
+@pytest.mark.parametrize("status,needle", [
+    (503, "timed out showing or hiding"),
+    (500, "HTTP 500"),
+    (401, "credentials"),
+    (422, "unexpected response (HTTP 422)"),
+])
+def test_open_failure_names_the_actual_cause(handoff, monkeypatch, status, needle):
+    cf, session = handoff
+    monkeypatch.setattr(cf, "_post", Mock(side_effect=_conflict({"error": "x"}, status)))
+    result = json.loads(cf.camofox_handoff("test", "test-task"))
+    assert result["success"] is False
+    assert needle in result["error"]
+    assert session["tab_id"] == "owned-tab"
