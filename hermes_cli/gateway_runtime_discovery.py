@@ -136,6 +136,18 @@ def socket_peer_uid(sock: socket.socket) -> int | None:
     return uid.value
 
 
+def socket_peer_pid(sock: socket.socket) -> int | None:
+    """Kernel-reported pid of the process on the other end of a connected AF_UNIX socket
+    (SO_PEERCRED on Linux, LOCAL_PEERPID on macOS); None where neither exists."""
+    import struct
+    if hasattr(socket, "SO_PEERCRED"):
+        return struct.unpack("3i", sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[0]
+    if sys.platform != "darwin":
+        return None
+    # <sys/un.h>: SOL_LOCAL is 0 and LOCAL_PEERPID is 2; the socket module exports neither.
+    return struct.unpack("i", sock.getsockopt(0, 2, 4))[0]
+
+
 def connect_private(home: Path, timeout: float) -> socket.socket:
     """Connected control socket for *home* whose listener runs as this user (caller closes it).
     The path is validated by lstat first, but connect() follows a symlink swapped in afterwards,
