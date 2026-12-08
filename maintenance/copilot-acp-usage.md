@@ -16,7 +16,7 @@ Found by the scheduled fork nightly on 2026-09-26 (run 36234305522 at `c8e334259
 
 ## Verification
 
-`scripts/run_tests.sh tests/agent/test_copilot_acp_client.py tests/hermes_cli/test_config_edit_seed.py` on any host, plus `tests/e2e/core/providers/test_native_copilot_acp.py` on Linux (it skips elsewhere) as a non-root user.
+`scripts/run_tests.sh tests/agent/test_copilot_acp_client.py tests/hermes_cli/test_config_edit_seed.py` on any host, plus `tests/agent/test_copilot_acp_client.py` on Linux (it skips elsewhere) as a non-root user.
 
 ## Retirement and rollback
 

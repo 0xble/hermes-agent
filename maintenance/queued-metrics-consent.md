@@ -9,7 +9,7 @@ subscriber ran.
 Removed: the subscriber's persistence-time consent recheck (`consent_check`, `_collection_enabled`),
 the export-worker join before the final shutdown flush, busy-store latch and export deferral, the
 idle WAL anchor connection, the parked export-flush fixture adaptation and their exclusive tests,
-including `tests/hermes_cli/test_shared_metrics_shutdown_worker.py`.
+including `tests/hermes_cli/test_shared_metrics_exit_flush.py`.
 `hermes_cli/observability/shared_metrics.py`, `shared_metrics_subscriber.py` and
 `relay_shared_metrics.py` match upstream `v0.23.2`, apart from the incognito collection gate. The
 exit-flush test keeps its subscriber drain before the revocation baseline, a test-only guard against

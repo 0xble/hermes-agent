@@ -180,7 +180,7 @@ files change.
 | `tests/hermes_cli/test_gateway_startup_validation.py` | Assert finite mode takes the correct startup validation boundary. |
 | `tests/hermes_cli/test_stream_json.py` | Preserve existing JSONL protocol coverage with the new connect keyword. |
 | `tests/cron/test_detached_owner_restart.py` | Complete absent/ready discovery mocks through detached owner retry and receipt replay. |
-| `tests/gateway/test_goal_peer_rpc.py`, `tests/gateway/test_bot_dm_held_by_session_writer.py`, `tests/tools/test_bot_live_owner_delivery.py` | Keep all sibling discovery doubles aligned with the real reason-code field. |
+| `tests/gateway/test_goal_peer_rpc.py`, `tests/gateway/test_bot_dm_held_by_session_writer.py`, `tests/tui_gateway/test_bot_live_owner_delivery.py` | Keep all sibling discovery doubles aligned with the real reason-code field. |
 | `hermes_cli/_startup_fast.py`, `hermes_cli/gateway_runtime_cli.py`, `hermes_cli/gateway_runtime_discovery.py` | Own argv detection, run options and finite-owner refusal policy without growing capped entrypoints. |
 
 Tracked tool cleanup is not generic process hardening: execution review found

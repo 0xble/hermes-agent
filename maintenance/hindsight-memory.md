@@ -472,7 +472,7 @@ Upstream v2026.9.24 moved Hindsight to an external catalog plugin and removed
 client construction calls `ensure("memory.hindsight")`, so `hindsight-bundled-provider`
 keeps that allowlist entry, mirroring the range in its `plugin.yaml`. Without it every
 client build raises `FeatureUnavailable` and retain and recall stop.
-`tests/plugins/memory/test_memory_lazy_install.py` guards the entry. Drop this patch
+`tests/plugins/memory/test_hindsight_provider.py` guards the entry. Drop this patch
 only together with the bundled provider.
 
 

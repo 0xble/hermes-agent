@@ -333,7 +333,7 @@ Raw stdout/stderr and malformed/timeout diagnostics are not logged.
 
 Verify with `scripts/run_tests.sh tests/tools/test_browser_typed_card_privacy.py
  tests/tools/test_browser_typed_expiry_privacy.py
- tests/tools/test_browser_typed_card_expiry.py tests/tools/test_browser_open_timeout.py
+ tests/tools/test_browser_typed_card_expiry.py tests/browser/test_browser_open_timeout.py
  tests/agent/test_browser_output_egress.py` and the browser transport, cleanup,
 redaction and PM fixture regressions. Windows pipe behavior needs the native
 Windows-marked test; macOS does not qualify that branch. No live account or

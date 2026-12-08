@@ -1134,7 +1134,7 @@ here; move a section into a behavior-specific unit when that unit starts owning 
   expects immediate completion cards and has a 300-second total file deadline. Linux tracing
   proved the child had completed and persisted its result before the test's 90-second card wait
   expired. Keep the real fan-in floor, delivery assertions and all timeouts unchanged.
-- The merge resurrected upstream's `tests/ci/test_cache_report_collection.py` without its
+- The merge resurrected upstream's `the former cache-report collection test` without its
   `scripts/ci/timings_report.py` dependency. Fork main had already retired both with its cache-report
   CI tooling (`d77a654d8605` and retirement), so the orphan test is removed consistently with main.
   No remaining successor source imports `timings_report`.

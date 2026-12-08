@@ -676,7 +676,7 @@ released upstream revision provides the same hermetic tests.
 ## Escalated-kill finalization ownership
 
 The `fork-ci-reliability` identity also covers
-`tests/tools/test_kill_verify_tree_death.py::test_escalated_kill_of_sigterm_ignoring_child_reports_killed`.
+`tests/terminal_backends/test_kill_verify_tree_death.py::test_escalated_kill_of_sigterm_ignoring_child_reports_killed`.
 After SIGKILL, the reader thread can observe exit and claim finalization before
 the kill commits. The kill then returns `killed` without waiting for the owner's
 receipt IO, by design. The owner moves the session to `_finished` and then sets
