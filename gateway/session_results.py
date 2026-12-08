@@ -126,6 +126,9 @@ def finish_result(db, *, epoch, row, response, outcome, result=None, prepared=No
     notice, display_metadata = owner_stop_notice(result, outcome, row), None
     if notice is None and (refusal := gateway_refusal_boundary(result, outcome)) is not None:
         notice, display_metadata = refusal
+    if notice is None and outcome == 'failed':
+        from gateway.session_automation_retry import exhausted_automation_notice
+        notice = exhausted_automation_notice(((result or {}).get('result')), row)
     write = None if notice is None else (lambda conn, _current: close_discarded_turn(
         db, conn, row, notice, replace_after=row.get('transcript_mark'), display_metadata=display_metadata))
     settled = settle_session_input(db, epoch=epoch, admission_id=row['admission_id'],
