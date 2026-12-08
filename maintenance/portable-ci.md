@@ -8,11 +8,12 @@ checks an existing setup. `bin/ci list` describes the seven default lanes.
 
 After each setup's dependency publish, `collect_ci_dependency_generations`
 collects the gate's pm-home immediately (`min_generation_age_seconds=0`), not
-after the default one-day grace. Gate reruns are short and bursty, so the
-grace would retain one dependency generation per rerun and a burst can grow a
-worktree's cache past 100 GiB. The collectors still skip the selected
-generation, held leases, non-lease-managed trees, and in-flight installs; the
-default grace is unchanged for every other caller. Guards:
+after the default one-day grace. Fork patch identity: `portable-ci`. Gate
+reruns are short and bursty, so the grace would retain one dependency
+generation per rerun and a burst can grow a worktree's cache past 100 GiB.
+The collectors still skip the selected generation, held leases,
+non-lease-managed trees, and in-flight installs; the default grace is unchanged
+for every other caller. Guards:
 `scripts/ci/tests/test_portable.py::PortableGateTests::test_ci_generation_collector_collects_immediately`
 and `tests/hermes_cli/test_venv_sync.py::test_collect_superseded_generations_threads_the_age_bound`.
 
