@@ -27,7 +27,7 @@ def _clean_state(monkeypatch, tmp_path):
     """Reset the shared async-delegation world around each test.
 
     The dispatch tests below submit real workers onto the process-wide
-    daemon executor in ``tools.async_delegation``. A finished worker parks
+    daemon executor in ``agent.subagents.background``. A finished worker parks
     idle holding an ``_idle_semaphore`` token, so the NEXT dispatch in this
     process REUSES that thread instead of spawning a fresh one — and only
     the fresh-spawn path keeps upstream's dispatch-and-return test winning
@@ -44,8 +44,8 @@ def _clean_state(monkeypatch, tmp_path):
     ``tests/tools/test_async_delegation.py::_clean_state``.
     """
     from cron import executions
-    from tools import async_delegation as ad
-    from tools.process_registry import process_registry
+    from agent.subagents import background as ad
+    from terminal_backends.process_registry import process_registry
 
     monkeypatch.setattr(executions, "EXECUTIONS_FILE", tmp_path / "executions.db")
     ad._reset_for_tests()
@@ -80,7 +80,7 @@ def _job(job_id, deliver):
 @contextlib.contextmanager
 def _bound_session_key(key):
     """Bind the approval session key contextvar (background dispatch gate)."""
-    from tools.approval_context import _approval_session_key
+    from approval.context import _approval_session_key
 
     token = _approval_session_key.set(key)
     try:
@@ -106,7 +106,7 @@ def _drain_completion_event(delegation_id):
     The runner executes on a daemon thread, so this must be called while the
     test's patches are still active.
     """
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
 
     for _ in range(100):
         try:

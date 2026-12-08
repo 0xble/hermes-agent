@@ -295,9 +295,9 @@ class TestSendMessageTool:
         )
 
         with patch("gateway.config.load_gateway_config", return_value=config), \
-             patch("tools.interrupt.is_interrupted", return_value=False), \
+             patch("tools.context.is_interrupted", return_value=False), \
              patch("gateway.channel_directory.resolve_channel_name", side_effect=AssertionError("should not resolve ntfy topics")), \
-             patch("model_tools._run_async", side_effect=_run_async_immediately), \
+             patch("gateway.outbound.send.run_async", side_effect=_run_async_immediately), \
              patch("gateway.outbound.send._send_to_platform", new=AsyncMock(return_value={"success": True})) as send_mock, \
              patch("gateway.mirror.mirror_to_session", return_value=True):
             result = json.loads(
@@ -337,8 +337,8 @@ class TestSendMessageTool:
         secret.write_bytes(b"%PDF secret")
 
         with patch("gateway.config.load_gateway_config", return_value=config), \
-             patch("tools.interrupt.is_interrupted", return_value=False), \
-             patch("model_tools._run_async", side_effect=_run_async_immediately), \
+             patch("tools.context.is_interrupted", return_value=False), \
+             patch("gateway.outbound.send.run_async", side_effect=_run_async_immediately), \
              patch("gateway.outbound.send._send_to_platform", new=AsyncMock(return_value={"success": True})) as send_mock, \
              patch("gateway.mirror.mirror_to_session", return_value=True):
             result = json.loads(
@@ -380,8 +380,8 @@ class TestSendMessageTool:
         missing = tmp_path / "missing.pdf"
 
         with patch("gateway.config.load_gateway_config", return_value=config), \
-             patch("tools.interrupt.is_interrupted", return_value=False), \
-             patch("model_tools._run_async", side_effect=_run_async_immediately), \
+             patch("tools.context.is_interrupted", return_value=False), \
+             patch("gateway.outbound.send.run_async", side_effect=_run_async_immediately), \
              patch("gateway.outbound.send._send_to_platform", new=AsyncMock(return_value={"success": True})) as send_mock, \
              patch("gateway.mirror.mirror_to_session", return_value=True):
             raw = send_message_tool({
@@ -412,8 +412,8 @@ class TestSendMessageTool:
             )
 
         with patch("gateway.config.load_gateway_config", return_value=config), \
-             patch("tools.interrupt.is_interrupted", return_value=False), \
-             patch("model_tools._run_async", side_effect=_raise_and_close):
+             patch("tools.context.is_interrupted", return_value=False), \
+             patch("gateway.outbound.send.run_async", side_effect=_raise_and_close):
             result = json.loads(
                 send_message_tool(
                     {
@@ -1269,7 +1269,7 @@ class TestEmailHomeChannelErrorHint:
             get_home_channel=lambda _platform: None,
         )
         with patch("gateway.config.load_gateway_config", return_value=config), \
-             patch("tools.interrupt.is_interrupted", return_value=False):
+             patch("tools.context.is_interrupted", return_value=False):
             result = json.loads(
                 send_message_tool(
                     {
@@ -1967,3 +1967,4 @@ def test_not_configured_error_names_default_root_gateway_and_secret_sources(tmp_
     assert str(os.getpid()) in err and str(profile) in err
     assert "bitwarden" in err
     assert "SECRET-VALUE" not in err
+

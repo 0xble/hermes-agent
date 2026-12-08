@@ -341,7 +341,7 @@ def failure_log_tail(ph: ParityHome, *, max_lines: int = 60) -> str:
 
 
 def disabled_tool_names() -> set[str]:
-    from toolsets import resolve_toolset
+    from tools.toolsets import resolve_toolset
 
     return set(resolve_toolset(DISABLED_TOOLSET))
 
@@ -353,7 +353,7 @@ _FEATURE_TOOLS = ("terminal", "read_file", "write_file", "patch", "search_files"
 
 def required_tool_names(toolset: str) -> set[str]:
     """The core feature tools the surface's documented toolset promises, plus the MCP tool."""
-    from toolsets import resolve_toolset
+    from tools.toolsets import resolve_toolset
 
     promised = set(resolve_toolset(toolset))
     return {t for t in _FEATURE_TOOLS if t in promised} | {MCP_TOOL_NAME}

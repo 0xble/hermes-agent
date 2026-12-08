@@ -143,7 +143,7 @@ async def probe(peer):
             names = {t['function']['name'] for t in requests[0]['tools']}
             assert 'terminal' in names
             assert ('desktop_ui' in agent.enabled_toolsets) == (source == 'gui')
-            from toolsets import resolve_toolset
+            from tools.toolsets import resolve_toolset
             desktop_names = resolve_toolset('desktop_ui')
             # Count tool identifiers, not arbitrary prose such as "react to mid-run".
             catalog = next((t['function'].get('description', '') for t in requests[0]['tools']

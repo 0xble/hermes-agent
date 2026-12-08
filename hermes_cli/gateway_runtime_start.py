@@ -72,7 +72,7 @@ DAEMON_STRIPPED_ENV = (
 
 def strip_supervisor_markers(env: dict) -> dict:
     """Drop supervisor markers from a detached gateway environment in place."""
-    from tools.environments.local_env_policy import GATEWAY_PROFILE_PIN_ENV, carry_gateway_profile_pin
+    from terminal_backends.local_env_policy import GATEWAY_PROFILE_PIN_ENV, carry_gateway_profile_pin
     carry_gateway_profile_pin(env)
     if env.get("INVOCATION_ID"):
         env[GATEWAY_PROFILE_PIN_ENV] = "1"
@@ -107,12 +107,22 @@ def spawn_unmanaged_gateway(profile_home: Path, *, deadline: float, idle_exit: b
     # _apply_profile_override follows the sticky active_profile and boots the wrong
     # profile's daemon. A <root>/profiles/<name> home is already trusted as-is.
     selector = [] if home.parent.name == "profiles" else ["--profile", "default"]
-    command = [sys.executable, "-m", "hermes_cli.main", *selector, "gateway", "run", "--quiet",
+    # The daemon runs on PM's committed Python tool when one is recorded -- never the
+    # invoking client's interpreter: a client shim on pre-PM Python must not decide the
+    # daemon's ABI (its dependency generation, linked SQLite and logging all follow this
+    # interpreter). get_python_path() falls back to sys.executable when nothing is committed.
+    # A launcher that named an install state (HERMES_INSTALL_STATE_DIR, inherited by the child)
+    # chose this interpreter itself: under it bootstrap selects no recorded environment, so the
+    # bare store Python would exit with nothing to import. Keep the launcher's prepared one.
+    from hermes_cli.gateway import get_python_path
+    from pm.environments import named_install_state_dir
+    python = sys.executable if named_install_state_dir() is not None else get_python_path()
+    command = [python, "-m", "hermes_cli.main", *selector, "gateway", "run", "--quiet",
                *(["--client-owned"] if client_lease is not None else ["--idle-exit"] if idle_exit else []),
                *(["--force"] if force else [])]
     # The target profile's own secrets, never the launching client's: a `hermes -p work` client's
     # dotenv would otherwise become the default daemon's frozen launch env (host_gateway_child_env).
-    from tools.environments.local import gateway_child_env
+    from terminal_backends.local import gateway_child_env
     env = gateway_child_env(home, base=dict(os.environ))
     if sys.platform == "win32":
         from hermes_cli.gateway_windows import windowless_gateway_restart_spec
@@ -126,7 +136,7 @@ def spawn_unmanaged_gateway(profile_home: Path, *, deadline: float, idle_exit: b
     # name. Launch-only approval/context/config flags ride the launching session's frozen
     # policy, not the shared daemon or every later session.
     from gateway.session_context import _VAR_MAP  # the launching turn's session identity, too
-    from tools.environments.local_env_policy import carry_gateway_profile_pin
+    from terminal_backends.local_env_policy import carry_gateway_profile_pin
     carry_gateway_profile_pin(env)  # the supervisor markers go; the daemon's tools keep their pin
     for key in (*DAEMON_STRIPPED_ENV, *_VAR_MAP):
         env.pop(key, None)

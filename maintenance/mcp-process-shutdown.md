@@ -22,7 +22,7 @@ Retire this patch when upstream demonstrates that ordinary CPython process exit 
 
 ## Verification
 
-`scripts/run_tests.sh tests/tools/test_mcp_process_shutdown.py tests/tools/test_mcp_cancelled_error_propagation.py tests/tools/test_mcp_park_log_dedupe.py tests/agent/test_interpreter_shutdown_turn_exit.py tests/cron/test_scheduler_shutdown_guard.py`
+`scripts/run_tests.sh tests/tools/test_mcp_process_shutdown.py tests/tools/mcp/test_mcp_cancelled_error_propagation.py tests/tools/mcp/test_mcp_park_log_dedupe.py tests/agent/test_interpreter_shutdown_turn_exit.py tests/cron/test_scheduler_shutdown_guard.py`
 
 The process-exit regression creates a real DNS executor and returns from main without manually shutting it down. It verifies that MCP stops on the first error before `sys.is_finalizing()` changes. The negative control shuts down one real local executor and verifies the existing retry and warning behavior. Existing shared-predicate callers and task-cancellation regressions remain covered.
 
@@ -30,4 +30,4 @@ The process-exit regression creates a real DNS executor and returns from main wi
 
 Remove only the `concurrent.futures.thread` state check in `tools/interpreter_shutdown.py`, the process-state guard, PID attribution and their imports in `tools/mcp_tool_server_run.py`, the focused regression file, this unit and its index row. The aggregate audit commit may contain unrelated fixes and must not be reverted wholesale.
 
-Contract tests: `tests/tools/test_mcp_process_shutdown.py`, `tests/tools/test_mcp_cancelled_error_propagation.py`, `tests/tools/test_mcp_park_log_dedupe.py`, `tests/agent/test_interpreter_shutdown_turn_exit.py`, `tests/cron/test_scheduler_shutdown_guard.py`.
+Contract tests: `tests/tools/test_mcp_process_shutdown.py`, `tests/tools/mcp/test_mcp_cancelled_error_propagation.py`, `tests/tools/mcp/test_mcp_park_log_dedupe.py`, `tests/agent/test_interpreter_shutdown_turn_exit.py`, `tests/cron/test_scheduler_shutdown_guard.py`.

@@ -10,6 +10,7 @@ import pytest
 
 from persistence.housekeeping.maintenance import SESSION_PROJECTION_FIELDS, PruneCriteria
 from persistence.sqlite.conversation._store.sessions import create_session
+from tests.fixtures.storage_holder import omit_session_list_revision
 
 
 NOW = time.time()
@@ -81,6 +82,8 @@ def test_session_projection_digest_changes_with_the_legacy_probe(seeded):
 
     store = seeded(_seed_selection)
     maintenance = store.maintenance
+    store.holder()._execute_write(omit_session_list_revision)
+    assert maintenance.session_projection_revision() is None
     digest = maintenance.session_projection_digest()
     assert digest is not None and digest[0] == SESSION_PROJECTION_FIELDS
     watched = _session_db_content_sig(store.store_path)

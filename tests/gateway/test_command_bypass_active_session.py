@@ -305,7 +305,7 @@ class TestAllResolvableCommandsBypassGuard:
             ("/model claude-sonnet-4", "model"),
             ("/model", "model"),
             ("/resume yesterday", "resume"),
-            ("/reload-mcp", "reload-mcp"),
+            ("/reload mcp", "reload"),
             ("/new", "new"),
             ("/bg summarize HN", "background"),
         ],

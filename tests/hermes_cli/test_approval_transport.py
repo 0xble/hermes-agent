@@ -13,7 +13,7 @@ import hermes_yaml as yaml
 from tests.plugin_helpers import mark_plugin_discovery_complete
 
 from hermes_cli.plugins import PluginContext, PluginManager, PluginManifest
-from tools import approval_context, approval_prompt
+from approval import context as approval_context, prompt as approval_prompt
 
 
 def _manifest(name: str = "fixture-approval") -> PluginManifest:
@@ -271,7 +271,7 @@ def _configure_manual_guard(monkeypatch, approval_module, manager, *, fallback=N
 
 
 def test_cli_selected_transport_replaces_builtin_prompt(monkeypatch):
-    from tools import approval
+    from approval import gate as approval
 
     manager = PluginManager()
     seen = []
@@ -295,8 +295,8 @@ def test_cli_selected_transport_replaces_builtin_prompt(monkeypatch):
 
 
 def test_gateway_selected_transport_does_not_require_gateway_notifier(monkeypatch):
-    from tools import approval
-    import tools.approval_context as tools_approval_context
+    from approval import gate as approval
+    import approval.context as tools_approval_context
 
     manager = PluginManager()
     seen = []
@@ -317,8 +317,8 @@ def test_gateway_selected_transport_does_not_require_gateway_notifier(monkeypatc
 
 
 def test_execute_code_gateway_uses_selected_transport(monkeypatch):
-    from tools import approval
-    import tools.approval_context as tools_approval_context
+    from approval import gate as approval
+    import approval.context as tools_approval_context
 
     manager = PluginManager()
     seen = []
@@ -352,7 +352,7 @@ def test_execute_code_gateway_uses_selected_transport(monkeypatch):
 
 
 def test_transport_failure_denies_without_builtin_fallback(monkeypatch):
-    from tools import approval
+    from approval import gate as approval
 
     manager = PluginManager()
     _context(manager).register_approval_transport("phone", lambda request: {"choice": "once"})
@@ -371,7 +371,7 @@ def test_transport_failure_denies_without_builtin_fallback(monkeypatch):
 
 
 def test_transport_resolution_error_does_not_log_plugin_exception(monkeypatch, caplog):
-    from tools import approval
+    from approval import gate as approval
 
     monkeypatch.setattr(
         approval_context, "_get_approval_transport_config", lambda: ("phone", None)
@@ -400,7 +400,7 @@ def test_transport_resolution_error_does_not_log_plugin_exception(monkeypatch, c
 
 def test_redaction_failure_denies_before_transport_callback(monkeypatch):
     import agent.redact
-    from tools import approval
+    from approval import gate as approval
 
     manager = PluginManager()
     calls = []
@@ -425,7 +425,7 @@ def test_redaction_failure_denies_before_transport_callback(monkeypatch):
 
 
 def test_explicit_builtin_fallback_uses_existing_surface(monkeypatch):
-    from tools import approval
+    from approval import gate as approval
 
     manager = PluginManager()
     _context(manager).register_approval_transport("phone", lambda request: {"choice": "once"})
@@ -447,7 +447,7 @@ def test_live_temp_home_fixture_plugin_routes_and_hardline_stays_core_owned(
 ):
     """Real discovery + config + guard path under an isolated HERMES_HOME."""
     import hermes_cli.plugins as plugins_module
-    from tools import approval
+    from approval import gate as approval
 
     home = tmp_path / "hermes-home"
     plugin_dir = home / "plugins" / "fixture-approval"
@@ -546,8 +546,8 @@ def register(ctx):
 
 
 def test_hardline_blocks_before_selected_transport(monkeypatch):
-    from tools import approval
-    from tools import approval_detection
+    from approval import gate as approval
+    from approval.detection import patterns as approval_detection
 
     manager = PluginManager()
     calls = []

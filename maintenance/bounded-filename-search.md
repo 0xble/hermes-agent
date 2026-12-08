@@ -1,7 +1,7 @@
 # Bounded filename search
 
 Fork patch identity: `bounded-filename-search`.
-Contract tests: `tests/tools/test_search_filename_globs.py`, `tests/tools/test_search_cwd_preservation.py`, `tests/tools/test_search_files_engine_selection.py`, `tests/tools/test_search_budget_truncation.py`, `tests/tools/test_macos_protected_search.py`, `tests/tools/test_search_supplement_safety.py`, `tests/tools/test_search_timeout_diagnostics.py`, `tests/tools/environments/test_execute_timeouts.py`.
+Contract tests: `tests/tools/test_search_filename_globs.py`, `tests/tools/test_search_cwd_preservation.py`, `tests/tools/test_search_files_engine_selection.py`, `tests/tools/test_search_budget_truncation.py`, `tests/tools/test_macos_protected_search.py`, `tests/tools/test_search_supplement_safety.py`, `tests/tools/test_search_timeout_diagnostics.py`, `tests/terminal_backends/test_execute_timeouts.py`.
 
 ## Current contract
 

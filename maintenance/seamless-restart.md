@@ -49,7 +49,7 @@ the shared temp directory for orphan atomic snapshots; ordinary session teardown
 still removes those immediately. The managed default terminal cache is pruned by
 housekeeping, while an explicitly configured `TMPDIR` remains caller-owned.
 Verify `tests/gateway/test_process_exit_after_stop.py`, gateway process-exit,
-bounded-adapter and shutdown-kill tests, plus `tests/tools/test_local_temp_dir.py`.
+bounded-adapter and shutdown-kill tests, plus `tests/terminal_backends/test_local_temp_dir.py`.
 
 ## Shutdown Notice Routing
 
@@ -356,7 +356,7 @@ S3 landed before S2 (its code-SHA ledger column works without releases). S2 is *
 - **Some hardening paths have only test evidence.** The manual-run kill, double-fork sweep and commit/enqueue-gap paths have regression tests but no live trigger yet.
 - **The full unscoped update path can only be proven live.** Disposable rehearsals cover it with throwaway launchd labels.
 
-Contract tests: `tests/gateway/test_process_exit_after_stop.py`, `tests/gateway/test_shutdown_settlement_budget.py`, `tests/tools/test_local_temp_dir.py`, `tests/gateway/test_multiplex_notice_egress_profile_adapter.py`, `tests/gateway/test_native_fifo_outbox_identity.py`, `tests/gateway/test_shutdown_unstarted_turn_replay.py`, `tests/gateway/test_restart_resume_pending.py`, `tests/gateway/test_resume_queued_followup.py`, `tests/gateway/test_turn_state_db_off_loop.py`, `tests/plugins/test_telegram_update_admission.py`, `tests/gateway/test_fifo_media_settlement_no_stall.py`, `tests/gateway/test_superseded_queued_rows.py`, `tests/tools/test_process_registry_shutdown_survivors.py`,
+Contract tests: `tests/gateway/test_process_exit_after_stop.py`, `tests/gateway/test_shutdown_settlement_budget.py`, `tests/terminal_backends/test_local_temp_dir.py`, `tests/gateway/test_multiplex_notice_egress_profile_adapter.py`, `tests/gateway/test_native_fifo_outbox_identity.py`, `tests/gateway/test_shutdown_unstarted_turn_replay.py`, `tests/gateway/test_restart_resume_pending.py`, `tests/gateway/test_resume_queued_followup.py`, `tests/gateway/test_turn_state_db_off_loop.py`, `tests/plugins/test_telegram_update_admission.py`, `tests/gateway/test_fifo_media_settlement_no_stall.py`, `tests/gateway/test_superseded_queued_rows.py`, `tests/tools/test_process_registry_shutdown_survivors.py`,
   `tests/gateway/test_progress_card_restart_cleanup.py`.
 
 ## Restart reasons

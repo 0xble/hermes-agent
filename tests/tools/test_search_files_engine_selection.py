@@ -7,7 +7,7 @@ import shlex
 
 import pytest
 
-from tools.environments.local import LocalEnvironment
+from terminal_backends.local import LocalEnvironment
 from tools.file_operations import SearchResult, ShellFileOperations
 from tools.file_tools import search_tool
 from tools.registry import registry

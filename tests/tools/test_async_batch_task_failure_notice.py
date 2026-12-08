@@ -11,9 +11,9 @@ from unittest.mock import patch
 
 import pytest
 
-from tools import async_delegation as ad
+from agent.subagents import background as ad
 from tools.process_registry import process_registry
-from tools.process_registry_notifications import format_process_notification
+from agent.completion_notices.rendering import format_process_notification
 
 
 def _drain_completion_queue():
@@ -142,7 +142,7 @@ def test_failure_notice_reaches_the_queue_while_the_batch_keeps_running_and_form
     entry = {"task_index": 1, "status": "error", "error": "401 authentication_error: key invalid", "duration_seconds": 12.5,
              "live_transcript": "/tmp/live/task-1.log"}
     with patch.object(ad, "_records", {"deleg_x": _record()}), \
-         patch("tools.process_registry.process_registry") as reg:
+         patch("terminal_backends.process_registry.process_registry") as reg:
         reg.completion_queue = q
         ad.push_task_failure_notice("deleg_x", entry, n_tasks=3)
         assert ad._records["deleg_x"]["status"] == "running"  # not finalized
@@ -210,7 +210,7 @@ def test_terminal_write_failure_keeps_completion_replayable(tmp_path, monkeypatc
 def test_notice_is_not_sent_for_a_finished_batch():
     q = queue.Queue()
     with patch.object(ad, "_records", {"deleg_x": _record(status="completed")}), \
-         patch("tools.process_registry.process_registry") as reg:
+         patch("terminal_backends.process_registry.process_registry") as reg:
         reg.completion_queue = q
         ad.push_task_failure_notice("deleg_x", {"task_index": 0, "status": "error"}, n_tasks=3)
     assert q.empty()

@@ -40,7 +40,7 @@ def nested_tool_call_id(task_id) -> str:
 
 
 def _default_dispatch(task_id, session_id=None, turn_id=None, conversation_id=None):
-    from model_tools import handle_function_call
+    from tools.calls import handle_function_call
     from tools.file_tools_read_tracking import programmatic_file_read
     from tools.web_search_attribution import search_call_context
 

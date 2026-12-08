@@ -44,7 +44,7 @@ def _bound_session_key(key="agent:main:telegram:dm:123"):
     """Context manager binding the approval session key contextvar."""
     import contextlib
 
-    from tools.approval_context import _approval_session_key
+    from approval.context import _approval_session_key
 
     @contextlib.contextmanager
     def _cm():
@@ -90,7 +90,7 @@ class TestBackgroundDispatch:
         the job outcome onto process_registry.completion_queue."""
         import time
 
-        from tools.process_registry import process_registry
+        from terminal_backends.process_registry import process_registry
 
         # The runner executes on a daemon thread — the patches must stay
         # active until the completion event lands, so poll INSIDE the blocks.
@@ -149,7 +149,7 @@ class TestBackgroundDispatch:
         delivered externally, the completion must report status without copying
         the payload into that other session.
         """
-        from tools.process_registry import process_registry
+        from terminal_backends.process_registry import process_registry
 
         job = {
             **_job("job-bg-explicit-target"),
@@ -190,7 +190,7 @@ class TestBackgroundDispatch:
     def test_failed_run_reports_error_status_in_event(self):
         import time
 
-        from tools.process_registry import process_registry
+        from terminal_backends.process_registry import process_registry
 
         with _bound_session_key("agent:main:telegram:dm:778"):
             with patch("tools.cronjob_tools.claim_job_for_fire", side_effect=lambda jid, **kw: {**_job(jid), "fire_claim": {"by": "bg-owner"}}), \
@@ -225,7 +225,7 @@ class TestBackgroundDispatch:
             with patch("tools.cronjob_tools.claim_job_for_fire", return_value=False), \
                  patch("tools.cronjob_tools.get_job",
                        return_value={**_JOB, "enabled": False}), \
-                 patch("tools.async_delegation.dispatch_async_delegation") as m_disp:
+                 patch("agent.subagents.background.dispatch_async_delegation") as m_disp:
                 res = _try_dispatch_background_run(_job('job-bg-04'))
         assert res["claimed"] is False
         assert "paused/disabled" in res["error"]
@@ -258,7 +258,7 @@ class TestSyncFallbacks:
             return True
         with _bound_session_key():
             with patch("tools.cronjob_tools.claim_job_for_fire", side_effect=lambda jid, **kw: {**_job(jid), "fire_claim": {"by": "bg-owner"}}), \
-                 patch("tools.async_delegation.dispatch_async_delegation",
+                 patch("agent.subagents.background.dispatch_async_delegation",
                        return_value={"status": "rejected", "error": "capacity"}), \
                  patch("cron.scheduler.run_one_job", side_effect=run) as m_run, \
                  patch("tools.cronjob_tools.get_job",
@@ -438,7 +438,7 @@ class TestInFlightDedupe:
         try:
             with _bound_session_key():
                 with patch("tools.cronjob_tools.claim_job_for_fire") as m_claim, \
-                     patch("tools.async_delegation.dispatch_async_delegation") as m_disp:
+                     patch("agent.subagents.background.dispatch_async_delegation") as m_disp:
                     res = _try_dispatch_background_run(_job('job-bg-10'))
             assert res["claimed"] is False
             assert "already running" in res["error"]

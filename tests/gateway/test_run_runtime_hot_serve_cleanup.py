@@ -10,7 +10,7 @@ import pytest
 from gateway import run_runtime
 from gateway.session_authority import LiveSession
 import sys
-from tools.bot_live_delivery import _locked, _write
+from bots.live_delivery import _locked, _write
 from tests.fixtures.storage_seed import seed_session
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 from tests.fakes.runtime_owner import begin_runtime_epoch
