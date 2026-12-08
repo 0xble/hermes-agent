@@ -926,6 +926,9 @@ CREATE TABLE IF NOT EXISTS task_runs (
     -- worker_pid after the run ends so a worker that outlives its terminal transition can
     -- still be found and reaped; NULL = legacy row, never signalled.
     worker_started_at   INTEGER,
+    -- Session the admitted worker executed under (local-<hash> or legacy session id), written
+    -- at owner admission. NULL = claimed but never admitted, or a run predating the column.
+    worker_session_id   TEXT,
     max_runtime_seconds INTEGER,
     last_heartbeat_at   INTEGER,
     started_at          INTEGER NOT NULL,
@@ -1157,6 +1160,29 @@ def _normalize_task_skills(skills: Optional[Iterable[str]]) -> Optional[list[str
             "capabilities (e.g. `web`, `browser`, `terminal`)."
         )
     return cleaned
+
+
+def persisted_session_id(session_id: Optional[str]) -> Optional[str]:
+    """Return a session id only when it is present in this profile's state.db.
+
+    Provenance points at a session a reader can open; an id with no ``sessions``
+    row (a synthetic sender marker, a rotated or never-persisted session) is not
+    the creating session, so it is dropped rather than recorded as one.
+    """
+    if not session_id:
+        return None
+    try:
+        from hermes_state import SessionDB
+        from hermes_constants import get_hermes_home
+
+        state = SessionDB(db_path=get_hermes_home() / "state.db", read_only=True)
+    except Exception:  # state.db may not exist for a CLI/dashboard invocation
+        _log.debug("Could not open state.db to verify Kanban provenance", exc_info=True)
+        return None
+    try:
+        return session_id if state.get_session(session_id) else None
+    finally:
+        state.close()
 
 
 def create_task(

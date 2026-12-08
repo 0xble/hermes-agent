@@ -31,6 +31,7 @@ def test_run_task_kanban_write_never_blocks_the_loop(tmp_path, monkeypatch):
         task_id = kb.create_task(conn, title='Owned', assignee='default', workspace_kind='dir', workspace_path=str(workspace))
         kb.recompute_ready(conn)
         task = kb.claim_task(conn, task_id)
+        assert task is not None
         board_db = conn.execute('PRAGMA database_list').fetchone()[2]
     config = {'model': {'default': 'loop-model', 'provider': 'custom'}, 'platform_toolsets': {'cli': ['terminal']}}
     monkeypatch.setattr('gateway.run._load_gateway_config', lambda: config)
@@ -84,4 +85,7 @@ def test_run_task_kanban_write_never_blocks_the_loop(tmp_path, monkeypatch):
     assert calls == ['resume', 'submit']
     with closing(connect(board='owned')) as conn:
         assert conn.execute("SELECT count(*) FROM task_events WHERE task_id=? AND kind='owner_admitted'", (task_id,)).fetchone()[0] == 1
+        columns = {row[1] for row in conn.execute('PRAGMA table_info(task_runs)')}
+        assert 'worker_session_id' in columns
+        assert conn.execute('SELECT worker_session_id FROM task_runs WHERE id=?', (task.current_run_id,)).fetchone()[0] == 'owner-session'
     assert gap < HOLD_S / 2, f'the owner loop stalled {gap:.2f}s behind a held Kanban writer'

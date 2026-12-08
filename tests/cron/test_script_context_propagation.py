@@ -22,6 +22,7 @@ def test_job_script_callers_propagate_cron_context(tmp_path, monkeypatch, mode):
     monkeypatch.setenv("HERMES_SESSION_ID", "stale-launch-session")
     monkeypatch.setenv("HERMES_SESSION_KEY", "stale-launch-route")
     monkeypatch.setenv("HERMES_CRON_SESSION", "stale-launch-marker")
+    monkeypatch.setenv("HERMES_CRON_JOB_ID", "stale-launch-job")
     monkeypatch.setenv("HERMES_CRON_AUTO_DELIVER_CHAT_ID", "stale-launch-chat")
     observed = tmp_path / "observed.json"
     (scripts / "probe.py").write_text(
@@ -29,7 +30,7 @@ def test_job_script_callers_propagate_cron_context(tmp_path, monkeypatch, mode):
         "from pathlib import Path\n"
         "names = [name for name in os.environ if name.startswith('HERMES_SESSION_') "
         "or name.startswith('HERMES_CRON_AUTO_DELIVER_') "
-        "or name == 'HERMES_CRON_SESSION']\n"
+        "or name in ('HERMES_CRON_SESSION', 'HERMES_CRON_JOB_ID')]\n"
         f"Path({str(observed)!r}).write_text(json.dumps({{name: os.environ[name] for name in names}}))\n"
         "print(json.dumps({'wakeAgent': False}))\n",
         encoding="utf-8",
@@ -79,6 +80,7 @@ def test_job_script_callers_propagate_cron_context(tmp_path, monkeypatch, mode):
             "HERMES_SESSION_ID": "cron_context-probe",
             "HERMES_SESSION_PROFILE": "default",
             "HERMES_CRON_SESSION": "1",
+            "HERMES_CRON_JOB_ID": "context-probe",
         }
         assert os.environ["HERMES_CRON_SESSION"] == "stale-launch-marker"
         assert os.environ["HERMES_SESSION_ID"] == "stale-launch-session"
