@@ -70,6 +70,7 @@ candidate sync/check/rollback scripts, or the pre-contract context ports.
   `maintenance-tooling`, `update-lifecycle`, `trailer-floor`, `HERMES-123`,
   `cron-profile-timezone-reanchor`,
   `backup-zip-timestamps`, `vanished-entry-test-contract`, `snapshot-prune-latch`,
+  `backup-and-tooling`, `compatibility`,
   `full-zip-failure-accounting`, `config-backup-content`, `sqlite-backup-wal-snapshot`,
   `sqlite-close-guard-upstream`, `update-backup-outcome`,
   `cron-restore-respects-deletes`,
