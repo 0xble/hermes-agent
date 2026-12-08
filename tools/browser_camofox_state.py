@@ -6,12 +6,15 @@ active profile so Camofox maps it to the same persistent browser profile across 
 
 from __future__ import annotations
 
+import logging
 import re
 import uuid
 from pathlib import Path
 from typing import Dict, Optional
 
 from hermes_constants import get_hermes_home
+
+logger = logging.getLogger(__name__)
 
 
 def get_camofox_state_dir() -> Path:
@@ -74,6 +77,7 @@ def _configured_servers() -> Dict[str, Dict[str, str]]:
         from hermes_cli.config import load_config
         raw = load_config().get("browser", {}).get("camofox", {}).get("servers")
     except Exception:
+        logger.debug("Camofox server configuration unreadable; using the default server", exc_info=True)
         return {}
     servers: Dict[str, Dict[str, str]] = {}
     for alias, entry in (raw.items() if isinstance(raw, dict) else ()):
