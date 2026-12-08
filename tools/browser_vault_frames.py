@@ -18,6 +18,8 @@ PAYMENT_FRAME_ORIGINS = frozenset({
     "https://assets.braintreegateway.com",
     "https://checkoutshopper-live.adyen.com",
     "https://checkoutshopper-test.adyen.com",
+    "https://request.eprotect.vantivcnp.com",  # Worldpay (Vantiv) eProtect
+    "https://payments.google.com",  # Google Payments embedded instruments
 })
 _ERROR = "Payment processor frame access refused or unavailable; rediscover before retrying."
 
