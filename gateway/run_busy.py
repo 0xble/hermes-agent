@@ -799,6 +799,13 @@ class GatewayBusySessionMixin(GatewayBusyRestartMixin):
             effective_mode = self._demote_interrupt(session_key, "context compression is in flight (#56391)")
         steered = redirected = False
         agent_live = running_agent is not None and running_agent is not _AGENT_PENDING_SENTINEL
+        if (
+            effective_mode == "queue" and agent_live
+            and getattr(running_agent, "_attended_waiting", False) is True
+        ):
+            # The turn is only sleeping until a route reopens: a new message ends that wait and runs
+            # next, instead of sitting behind it (#7049).
+            effective_mode = "interrupt"
         plain_text = (
             event.message_type == MessageType.TEXT and not event.media_urls and not event.media_types
         )
