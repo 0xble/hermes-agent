@@ -23,7 +23,9 @@ def persisted_session_id(session_id: Optional[str]) -> Optional[str]:
         from hermes_constants import get_hermes_home
 
         state = SessionDB(db_path=get_hermes_home() / "state.db", read_only=True)
-    except (sqlite3.Error, OSError):  # state.db may not exist for a CLI/dashboard invocation
+    except Exception:  # state.db may not exist for a CLI/dashboard invocation, and the
+        # session store raises (live-system/loop-thread guards) in shared processes;
+        # provenance stays best-effort and must never block the creation path.
         _log.debug("Could not open state.db to verify Kanban provenance", exc_info=True)
         return None
     try:
