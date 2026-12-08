@@ -1376,6 +1376,12 @@ agent:
   # instead of ending the turn. Auth/format/billing/policy errors never enter.
   # Set 0 to disable (default 5).
   # auto_recovery_cycles: 5
+  # Turn-wide wall bound on one transient outage, counted from its first failure across
+  # retries, fallback repeats, transport rebuilds and the cycles above: once spent, no
+  # repeat attempt or cycle starts (each untried fallback route still gets its first
+  # attempt) and the turn fails with the true totals. A successful response starts a
+  # fresh outage. 0 removes the bound (default 300).
+  # auto_recovery_max_wall_seconds: 300
 
   # After the agent edits code without fresh passing verification, nudge it to
   # verify before finishing. Off by default (false). Set true to force it on
