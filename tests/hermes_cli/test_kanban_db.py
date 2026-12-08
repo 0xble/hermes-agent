@@ -306,12 +306,10 @@ def test_stale_claim_extend_live_worker_does_not_count_failure(
 
 
 # ---------------------------------------------------------------------------
-# Rate-limit requeue: a worker that bails on a provider quota wall must NOT be
-# relaunched into the same wall by the next free slot. It is parked
-# ``scheduled`` until the earliest cooldown reset on its chain (shared cooldown
-# records), else a bounded doubling backoff, still WITHOUT counting a failure,
-# so a long (e.g. 5-hour) quota window can't trip the circuit breaker. The
-# dispatcher tick wakes it back to its lane once the deadline passes.
+# Rate-limit requeue: a worker that bails on a provider quota wall is parked
+# ``scheduled`` until its chain's earliest cooldown reset (else a bounded
+# backoff) WITHOUT counting a failure, and the tick wakes it back to its lane.
+# The full contract lives in kanban_db/test_rate_limit_park.py.
 # ---------------------------------------------------------------------------
 
 
@@ -320,165 +318,39 @@ def _exited_status(code: int) -> int:
     return code << 8
 
 
-def _hit_quota_wall(conn, tid: str, host: str, i: int) -> None:
-    """Claim ``tid`` to open a real run, then point the claim at this host + a
-    dead pid that exited ``KANBAN_RATE_LIMIT_EXIT_CODE`` and reap it."""
-    pid = 70000 + i
-    kb.claim_task(conn, tid, claimer=f"{host}:w{i}")
-    conn.execute("UPDATE tasks SET worker_pid=? WHERE id=?", (pid, tid))
-    conn.commit()
-    kbd._record_worker_exit(pid, _exited_status(kb.KANBAN_RATE_LIMIT_EXIT_CODE))
-    assert tid not in kbd.detect_crashed_workers(conn)  # a rate-limited requeue is not a crash
-    assert tid in getattr(kbd.detect_crashed_workers, "_last_rate_limited", [])
-
-
-def _clock(monkeypatch, start: int) -> dict:
-    """Frozen wall clock every kanban module reads (they share the ``time`` module)."""
+def test_rate_limit_exit_parks_scheduled_without_counting_failure(kanban_home, monkeypatch):
+    """Regression for the kanban-rate-limit-failure report: FAR more quota-wall hits than
+    DEFAULT_FAILURE_LIMIT never trip the breaker; each hit parks the card instead of leaving it
+    ``ready`` for the next slot, and the dispatcher tick wakes it once the deadline passes."""
     import hermes_cli.kanban_db as _kb
-    clock = {"t": start}
-    monkeypatch.setattr(_kb.time, "time", lambda: clock["t"])
-    return clock
 
-
-@pytest.fixture
-def quota_wall(kanban_home, monkeypatch):
-    """Dead workers are reaped at once; the rate-limit cooldown window is the default 300 s."""
-    import hermes_cli.kanban_db as _kb
     monkeypatch.setattr(_kb, "_pid_alive", lambda _pid: False)
     monkeypatch.setenv("HERMES_KANBAN_CRASH_GRACE_SECONDS", "0")
     monkeypatch.setenv("HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS", "300")
-    return _kb._claimer_id().split(":", 1)[0]
-
-
-def test_rate_limit_exit_parks_with_bounded_backoff_without_counting_failure(
-    kanban_home, monkeypatch, quota_wall,
-):
-    """With no shared cooldown record on the card's chain, each rate-limit exit parks the card
-    ``scheduled`` for 5 min doubling per consecutive exit (capped at 1 h), never counts a
-    failure, and the dispatcher tick wakes it back to ``ready`` once the deadline passes —
-    FAR more quota-wall hits than DEFAULT_FAILURE_LIMIT must never trip the breaker."""
-    clock = _clock(monkeypatch, 1_700_000_000)
+    clock = {"t": 1_700_000_000}
+    monkeypatch.setattr(_kb.time, "time", lambda: clock["t"])
     with kbc.connect() as conn:
+        host = _kb._claimer_id().split(":", 1)[0]
         tid = kb.create_task(conn, title="rl", assignee="a")
-        waits = [300, 600, 1200, 2400, 3600, 3600]
-        for i, wait in enumerate(waits):
-            hit_at = clock["t"]
-            _hit_quota_wall(conn, tid, quota_wall, i)
-
+        for i in range(4):
+            kb.claim_task(conn, tid, claimer=f"{host}:w{i}")
+            conn.execute("UPDATE tasks SET worker_pid=? WHERE id=?", (70000 + i, tid))
+            conn.commit()
+            kbd._record_worker_exit(70000 + i, _exited_status(_kb.KANBAN_RATE_LIMIT_EXIT_CODE))
+            assert tid not in kbd.detect_crashed_workers(conn)  # a quota wall is not a crash
             task = kb.get_task(conn, tid)
-            assert task.status == "scheduled", f"hit {i}: should park scheduled, got {task.status}"
-            assert task.scheduled_until == hit_at + wait, f"hit {i}: backoff did not double as expected"
-            assert task.consecutive_failures == 0, f"hit {i}: rate-limit must not count a failure"
-            assert task.last_failure_error and "rate-limited" in task.last_failure_error
-            event = conn.execute(
-                "SELECT payload FROM task_events WHERE task_id=? AND kind='scheduled' ORDER BY id DESC LIMIT 1",
-                (tid,),
-            ).fetchone()
-            assert json.loads(event["payload"]) == {
-                "reason": "rate_limited", "scheduled_until": hit_at + wait,
-                "retry_status": "ready", "source": "backoff", "streak": i + 1,
-            }
-
-            # Not woken a second early; woken by the tick once the deadline passes.
-            clock["t"] = hit_at + wait - 1
+            assert (task.status, task.consecutive_failures) == ("scheduled", 0)
+            assert task.scheduled_until == clock["t"] + 300 * 2 ** i  # 5 min, doubling
+            clock["t"] = task.scheduled_until - 1
             kb.recompute_ready(conn)
-            assert kb.get_task(conn, tid).status == "scheduled"
-            clock["t"] = hit_at + wait
+            assert kb.get_task(conn, tid).status == "scheduled"  # never a second early
+            clock["t"] += 1
             kb.recompute_ready(conn)
-            task = kb.get_task(conn, tid)
-            assert (task.status, task.scheduled_until) == ("ready", None)
+            assert kb.get_task(conn, tid).status == "ready"
             assert kbd.check_respawn_guard(conn, tid) is None
-
-        # Every attempt is a ``rate_limited`` run (never ``crashed``) and the card is unblocked.
         outcomes = [r["outcome"] for r in conn.execute(
-            "SELECT outcome FROM task_runs WHERE task_id=? ORDER BY id", (tid,),
-        )]
-        assert outcomes == ["rate_limited"] * len(waits)
-        assert kb.get_task(conn, tid).status != "blocked"
-
-
-def test_rate_limited_exit_parks_until_earliest_chain_cooldown_reset(
-    kanban_home, monkeypatch, quota_wall,
-):
-    """A shared cooldown record on any route of the card's effective chain (here: the profile
-    default and one fallback) sets ``scheduled_until`` to the EARLIEST reset, rounded up —
-    even when that is shorter than the respawn guard's own window, which then must not hold
-    the woken card a second time."""
-    from agent.shared_primary_cooldown import arm_cooldown
-
-    start = 1_700_000_000
-    clock = _clock(monkeypatch, start)
-    primary = ("custom", "http://127.0.0.1:8317/v1", "glm-coding-5.4")
-    fallback = ("custom", "http://127.0.0.1:9/v1", "glm-fallback")
-    (kanban_home / "config.yaml").write_text(
-        "model:\n"
-        "  default: glm-coding-5.4\n"
-        "  provider: custom\n"
-        "  base_url: http://127.0.0.1:8317/v1\n"
-        "fallback_providers:\n"
-        "  - provider: custom\n"
-        "    model: glm-fallback\n"
-        "    base_url: http://127.0.0.1:9/v1\n",
-        encoding="utf-8",
-    )
-    arm_cooldown(primary, reason="rate_limit", reset_at=start + 7200)
-    arm_cooldown(fallback, reason="rate_limit", reset_at=start + 60.5)
-
-    with kbc.connect() as conn:
-        tid = kb.create_task(conn, title="rl-record", assignee="a")
-        _hit_quota_wall(conn, tid, quota_wall, 0)
-
-        task = kb.get_task(conn, tid)
-        assert (task.status, task.scheduled_until) == ("scheduled", start + 61)
-        assert task.consecutive_failures == 0
-        event = conn.execute(
-            "SELECT payload FROM task_events WHERE task_id=? AND kind='scheduled'", (tid,),
-        ).fetchone()
-        assert json.loads(event["payload"])["source"] == "cooldown_record"
-
-        clock["t"] = start + 61
-        kb.recompute_ready(conn)
-        assert kb.get_task(conn, tid).status == "ready"
-        # 61 s after the exit is inside the guard's 300 s window: the elapsed park wins.
-        assert kbd.check_respawn_guard(conn, tid) is None
-
-
-def test_rate_limited_reviewer_wakes_back_into_review_lane(kanban_home, monkeypatch, quota_wall):
-    """A reviewer that hits the quota wall parks and resumes as a REVIEWER — the wake must not
-    turn it into an implementation run."""
-    start = 1_700_000_000
-    clock = _clock(monkeypatch, start)
-    with kbc.connect() as conn:
-        tid = kb.create_task(conn, title="rl-review", assignee="a")
-        claimed = kb.claim_task(conn, tid)
-        assert kb.request_review(conn, tid, summary="done", reviewer="r", expected_run_id=claimed.current_run_id)
-        assert kb.claim_review_task(conn, tid, claimer=f"{quota_wall}:r0") is not None
-        pid = 71000
-        conn.execute("UPDATE tasks SET worker_pid=? WHERE id=?", (pid, tid))
-        conn.commit()
-        kbd._record_worker_exit(pid, _exited_status(kb.KANBAN_RATE_LIMIT_EXIT_CODE))
-        assert tid not in kbd.detect_crashed_workers(conn)
-
-        task = kb.get_task(conn, tid)
-        assert (task.status, task.scheduled_until) == ("scheduled", start + 300)
-        assert task.consecutive_failures == 0
-
-        clock["t"] = start + 300
-        kb.recompute_ready(conn)
-        assert kb.get_task(conn, tid).status == "review"
-        assert kb.claim_review_task(conn, tid, claimer=f"{quota_wall}:r1") is not None
-
-
-def test_rate_limit_cooldown_zero_keeps_legacy_immediate_requeue(kanban_home, monkeypatch, quota_wall):
-    """``HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS=0`` is the documented "next tick" seam: no
-    park, the card is released ``ready`` at once and the guard does not hold it."""
-    monkeypatch.setenv("HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS", "0")
-    with kbc.connect() as conn:
-        tid = kb.create_task(conn, title="rl-zero", assignee="a")
-        _hit_quota_wall(conn, tid, quota_wall, 0)
-        task = kb.get_task(conn, tid)
-        assert (task.status, task.scheduled_until) == ("ready", None)
-        assert kbd.check_respawn_guard(conn, tid) is None
+            "SELECT outcome FROM task_runs WHERE task_id=?", (tid,))]
+        assert outcomes == ["rate_limited"] * 4
 
 
 @pytest.mark.parametrize("lane", ["ready", "review"])

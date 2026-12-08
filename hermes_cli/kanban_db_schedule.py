@@ -10,11 +10,14 @@ from __future__ import annotations
 
 import contextlib
 import datetime
+import logging
 import math
 import re
 import sqlite3
 import time
 from typing import Any, Optional, Sequence
+
+logger = logging.getLogger(__name__)
 
 # Mirrors the keeper watchdog's UNTIL_RE so legacy reason markers keep parsing.
 _SCHEDULED_UNTIL_RE = re.compile(r"SCHEDULED_UNTIL=([0-9T:+.\-Z]+)")
@@ -209,6 +212,12 @@ def earliest_route_reset(
         _, reset_at = earliest_available(routes, now=now)
         return reset_at
     except Exception:
+        # A dispatcher tick must never fail on this read; the traceback is kept so a card that
+        # keeps backing off for want of a record is diagnosable.
+        logger.debug(
+            "kanban: rate-limit park could not read the chain's cooldown records for %r",
+            assignee, exc_info=True,
+        )
         return None
 
 
