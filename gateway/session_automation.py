@@ -549,6 +549,8 @@ def committed_route_envelope(authority, entry, *, human_only=False, user_id=None
         envelope = payload.get('native_text_v1')
         if not envelope or (human_only and 'automation' in envelope):
             return False
+        if (envelope.get('automation') or {}).get('relay_topic') is True:
+            return False  # a relay topic wake carries no connector proof to lend
         return user_id is None or str((envelope.get('source') or {}).get('user_id') or '') == str(user_id)
     # Admissions belong to the logical root; ``entry.session_id`` is only the transcript tip. Newest
     # first, stopping at the first match: every automation wake reads this, and loading (and
@@ -728,6 +730,9 @@ def _check_automation_route(runner, payload, session_id, available_source, adapt
     authority = active_authority(runner)
     if authority is None:
         raise RuntimeStoreError('not_found')
+    if envelope['automation'].get('relay_topic') is True:
+        from gateway.session_relay_topic import check_source
+        event.source = check_source(runner, envelope, entry, adapter)
     reaction_pin = envelope['automation'].get('reaction_session_id')
     if (entry.session_id != session_id
             or (reaction_pin is not None and reaction_pin != session_id)
@@ -865,7 +870,7 @@ def restore_local_automation(authority, ref, row):
     return event
 
 
-async def admit_automation(authority, adapter, event, identity, replaces=None, fold=None, *, authorize_write=None, owned_work=False):
+async def admit_automation(authority, adapter, event, identity, replaces=None, fold=None, *, authorize_write=None, owned_work=False, relay_topic=False):
     """Capture and commit within the existing ordered tracked admission reservation.
 
     ``replaces`` cancels a queued predecessor in this admission's own transaction.
@@ -890,7 +895,11 @@ async def admit_automation(authority, adapter, event, identity, replaces=None, f
         entry = await asyncio.to_thread(_owner, authority.runner, event, authority)
         owner = None
         from gateway.session_detached import detached_route_of
-        if detached_route_of(event.source):
+        if relay_topic:
+            from gateway.session_relay_topic import snapshot
+            owner = await asyncio.to_thread(authority.logical_owner, entry.session_id)
+            payload = snapshot(authority, adapter, event, identity, entry, owner)
+        elif detached_route_of(event.source):
             captured, _live = _local_automation_owner(authority, adapter, event, entry)
         elif event.source.platform == Platform.LOCAL:
             from gateway.session_local_recovery import restore_local_session_async
@@ -902,11 +911,12 @@ async def admit_automation(authority, adapter, event, identity, replaces=None, f
                          authority.logical_owner(entry.session_id)))
         authority._require_admission_open(owned_work=owned_work)
         # Provenance/adapter identity and all live publication remain on the owner loop.
-        payload, entry = snapshot_automation(authority, adapter, event, identity, (entry, captured, owner))
+        if not relay_topic:
+            payload, entry = snapshot_automation(authority, adapter, event, identity, (entry, captured, owner))
         sid = (payload.get('local_automation_v1') or payload['native_text_v1']['automation'])['owner']
         prepared['ref'] = SessionRef(authority.profile_id, sid)
         source, envelope = event.source, payload.get('native_text_v1')
-        if envelope is not None and 'relay' in envelope['provenance']:
+        if envelope is not None and 'relay' in envelope.get('provenance', {}):
             from gateway.session_envelope import restore_native_source
             source = restore_native_source(payload, authority.runner)
         if sid not in authority.sessions:
