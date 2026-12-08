@@ -1352,6 +1352,23 @@ def reset_hint(api_error: Exception) -> str:
     return f"~{format_duration_compact(remaining)}" if remaining >= 1 else ""
 
 
+def _usage_window_as_quota_wall(
+    api_error: Exception, classified: Any, reason: Optional[str], retry_after: Optional[float],
+) -> tuple[Optional[str], Optional[float]]:
+    """A 429 that names a plan usage window (Codex ``usage_limit_reached``) classifies as a rate
+    limit when it carries a reset, but it reopens on that clock, not in seconds. Treat it as a
+    quota wall on the classifier's reset. Any other error passes through unchanged."""
+    if reason not in ("rate_limit", "upstream_rate_limit"):
+        return reason, retry_after
+    from agent.agent_runtime_helpers import extract_api_error_context, is_usage_limit_context
+    if not is_usage_limit_context(extract_api_error_context(api_error)):
+        return reason, retry_after
+    reset_at = (getattr(classified, "error_context", None) or {}).get("reset_at")
+    if isinstance(reset_at, (int, float)):
+        retry_after = max(retry_after or 0.0, float(reset_at) - time.time())
+    return "billing", retry_after
+
+
 def compute_error_backoff(
     agent: Any, api_error: Exception, *, retry_count: int, max_retries: int, is_rate_limited: bool,
     is_zai_coding_overload: bool, base_url: Any, model: Any,
