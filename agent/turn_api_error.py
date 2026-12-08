@@ -351,6 +351,19 @@ def exceeds_retry_wait_cap(agent: Any, api_error: Any) -> bool:
     return retry_after is not None and retry_after > cap
 
 
+def quota_reset_outlasts_retry_wait(api_error: Any, classified: Any) -> bool:
+    """True when a quota wall (a billing verdict, or a 429 naming a plan usage window) resets
+    later than one capped retry wait (``RETRY_AFTER_CAP_S``) can reach. Each retry would sleep the
+    full cap and meet the same wall, so the route is spent for this turn: move to the next chain
+    entry now, or end the turn naming the reset. A reset inside the cap is still waited out."""
+    from agent.retry_utils import RETRY_AFTER_CAP_S, provider_retry_after_seconds
+    from agent.turn_recovery import _usage_window_as_quota_wall
+    reason = getattr(getattr(classified, "reason", None), "value", None)
+    reason, reset_in = _usage_window_as_quota_wall(
+        api_error, classified, reason, provider_retry_after_seconds(api_error))
+    return reason == "billing" and reset_in is not None and reset_in > RETRY_AFTER_CAP_S
+
+
 # Gateway/capacity statuses a pending fallback may take over from after one short retry. Other
 # 4xx never qualify (a 400/401/403 body may echo user or tool text), 429 is judged on its Retry-After.
 # A generic 500/502/504 remains on the established retry path; only explicit capacity statuses
@@ -579,6 +592,9 @@ def settle_unrecovered_error(  # health: allow CC -- preserves the ordered recov
         ))
 
     over_wait_cap = exceeds_retry_wait_cap(agent, api_error)
+    if not over_wait_cap and quota_reset_outlasts_retry_wait(api_error, classified):
+        logger.info("%sQuota wall resets past the retry wait cap: not waiting on this route", agent.log_prefix)
+        over_wait_cap = True
     # Host-wide retry budget (gRPC A6 throttling): a failed retry charges this endpoint's shared
     # bucket, and once it is spent no process on the host retries the endpoint, so an outage costs
     # one attempt per turn instead of several. Same exit as ``over_wait_cap``.
