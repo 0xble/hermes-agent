@@ -78,6 +78,31 @@ def is_noninteractive_session(agent) -> bool:
     return platform in _NONINTERACTIVE_PLATFORMS or bool(getattr(agent, "side_agent", False))
 
 
+def attended_turn(agent) -> bool:
+    """True when a person is waiting on this turn's reply: a chat platform, the CLI or a UI.
+
+    The other side of :func:`is_noninteractive_session`, for the shared route breaker. Kanban
+    workers, cron runs and delegated children share one record per route by the hundreds, so
+    their turns keep honouring it; a person's turn is the one case where reporting the chain
+    exhausted without a single request is worse than trying the route most likely to have
+    recovered. The machine-paced vocabulary is the one the prompt-cache TTL already draws.
+    """
+    platform = str(getattr(agent, "platform", "") or "").strip().lower()
+    if not platform or bool(getattr(agent, "side_agent", False)):
+        return False
+    try:
+        delegated = int(getattr(agent, "_delegate_depth", 0) or 0) > 0
+    except (TypeError, ValueError):
+        delegated = False
+    if delegated:
+        return False
+    from agent.prompt_caching import MACHINE_PACED_SOURCES
+    if platform in MACHINE_PACED_SOURCES:
+        return False
+    from agent.session_source import session_source_for
+    return session_source_for(platform) not in MACHINE_PACED_SOURCES
+
+
 def is_noninteractive_transient(classified, error_message: str = "") -> bool:
     """Classify only the transient failures eligible for delayed fallback.
 
@@ -297,7 +322,8 @@ def _arm_rate_limit_cooldown(
 
     ``reset_at`` is an absolute wall-clock timestamp while ``_rate_limited_until`` is monotonic;
     convert through a duration so wall-clock epoch values never enter the monotonic comparison.
-    Missing, invalid, or expired provider resets retain the 60s → 2m → ... → 4h fallback.
+    Missing, invalid, or expired provider resets keep the 60 s → 2 min → 4 min → 5 min fallback,
+    whose ceiling is the shared record's (``shared_primary_cooldown._NO_RESET_COOLDOWN_SECONDS``).
     Only arm when leaving the primary: chain-switching from an active fallback means the primary
     was not the failing source. Return the armed cooldown in seconds, or None when not armed.
     """
@@ -348,7 +374,10 @@ def _arm_rate_limit_cooldown(
         backoff_seconds = math.ceil(provider_delay)
         source = "provider reset"
     else:
-        backoff_seconds = min(60 * (2 ** backoff_count), 14400)
+        # The same ceiling as the shared record: this ladder only runs when that record cannot
+        # be written, and an in-memory cooldown must never outlive what the record would accept.
+        from agent.shared_primary_cooldown import _backoff_window
+        backoff_seconds = int(_backoff_window(backoff_count + 1))
         source = "exponential fallback"
     agent._rate_limited_until = time.monotonic() + backoff_seconds
     agent._fallback_episode_cooled = True

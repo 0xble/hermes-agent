@@ -647,6 +647,8 @@ def test_overload_no_reset_backoff_escalates_only_after_the_window_lapses():
     assert held is not None
     assert held["outage_id"] == armed["outage_id"] and held["backoff_count"] == 1
     assert 59 <= held["reset_at"] - held["recorded_at"] <= 61
+    # The window stands exactly as recorded: an in-flight failure never pushes its end back.
+    assert held["reset_at"] == armed["reset_at"] and held["recorded_at"] == armed["recorded_at"]
     assert _pending(in_flight) == []  # the claimed outage notice already covers it
     # The window lapsed and a real re-probe is overloaded again: 120 s.
     _age_record(route, reset_ago=1, window=60)
@@ -1405,15 +1407,21 @@ def test_stream_first_delta_does_not_announce_recovery():
 
 def test_repeated_short_provider_resets_still_double_the_window():
     """A proxy answering every failure with a seconds-long Retry-After must not hold the breaker
-    open: past the first arm the doubling window is the floor (100-190 failed calls per 45 min)."""
+    open: past the first arm the doubling window is the floor (100-190 failed calls per 45 min).
+    The floor itself stops at the five-minute cap: the level is host-wide, and 2026-12-08 showed
+    an unbounded ladder turning a transient overload into a multi-hour ban."""
     windows = []
-    for attempt in range(5):
+    counts = []
+    for attempt in range(6):
         entry = spc.arm_cooldown(_ROUTE, reason="overloaded", reset_at=time.time() + 3,
                                  request_id=f"req-{attempt}")
         windows.append(round(entry["reset_at"] - time.time()))
+        counts.append(entry["backoff_count"])
         _age_record(_ROUTE, reset_ago=1, window=windows[-1])  # the probe fires right after expiry
     assert windows[0] == 3  # the first arm still honours the provider's own hint
-    assert windows[1:] == [120, 240, 480, 960]
+    assert entry is not None
+    assert windows[1:] == [120, 240, 300, 300, 300]
+    assert counts == [1, 2, 3, 4, 5, 5]  # the level stops once it no longer lengthens the window
     assert entry["source"] == "backoff"
 
 
