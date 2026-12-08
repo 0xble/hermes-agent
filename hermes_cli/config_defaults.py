@@ -134,6 +134,10 @@ DEFAULT_CONFIG = {
         # 15/30/60/60/60s, Retry-After wins up to 120s) behind a visible countdown; Esc stops it.
         "auto_recovery_cycles": 5,  # auth/format/billing/policy errors never enter; 0 disables
         "auto_recovery_max_wall_seconds": 300,  # turn-wide bound on one outage (0 = unbounded)
+        # A chat you started waits this long (total) for a route that comes back on its own, then
+        # retries from the top of the chain, instead of ending with "fallback chain exhausted". A reset
+        # further away fails at once, naming the time. 0 disables. Not for cron, workers or subagents.
+        "attended_reset_wait_seconds": 1200,
         # Seconds the Codex/Responses stream may keep reading after its terminal frame so the relay
         # finalizer can run. Relays that never close the SSE socket after response.completed would
         # otherwise wedge the turn until the idle watchdog discards the already-billed response

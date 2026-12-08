@@ -876,6 +876,16 @@ Verify with `scripts/run_tests.sh tests/hermes_cli/test_goal_replacement_preserv
 - **Retirement:** Remove when upstream bounds a whole transient outage per turn and reports its true totals, and no longer grants the local prefill grace to concurrent local proxies.
 - **Rollback:** Revert the commits carrying `Fork-Patch: provider-outage-turn-bound`, or set `agent.auto_recovery_max_wall_seconds: 0` to disable the bound without a code change.
 
+## Active patch record: attended reset wait
+
+- **Patch identity:** `attended-reset-wait`.
+- **Behavior:** a chat a person started (gateway, TUI, CLI) that has spent its retries, fallback chain and auto-recovery ladder waits for the earliest route to reopen instead of ending with "The fallback chain was exhausted". The reset comes from the failing call's `reset_at` / `Retry-After`, shared cooldown records for the primary and each chain entry, and a local cooldown over 10 s. A reset inside `agent.attended_reset_wait_seconds` (default 1200, `0` = off) posts 1 status line ("Models are busy, retrying at 9:32 AM"), sleeps in 5 s slices, then restarts from the top of the chain with the per-turn route ledgers reopened. Waits repeat until the turn succeeds or 20 minutes of wall time from the first wait pass. A transient overload with no reset time backs off on the auto-recovery ladder schedule inside the same budget. A reset past the budget fails at once and the copy names the time. A queued message while the turn waits is redirected into it (`gateway/run_busy.py`), and /stop interrupts it like any turn. Cron, Kanban workers, subagents, one-shot runs and non-user turn origins never wait (#6976).
+- **Source surfaces:** `agent/attended_reset_wait.py`, `agent/turn_api_error.py`, `agent/turn_iteration_prep.py`, `agent/turn_context.py`, `agent/fallback_endpoint_domain.py`, `gateway/run_busy.py`, `hermes_cli/config_defaults.py`, `locales/en.yaml`.
+- **Focused regression:** `scripts/run_tests.sh tests/agent/test_attended_reset_wait.py tests/gateway/test_busy_attended_wait.py tests/agent/test_noninteractive_fallback_retry.py tests/agent/test_quota_wall_past_retry_cap.py`.
+- **Upstream:** none. Upstream ends the turn when the chain is exhausted.
+- **Retirement:** Remove when upstream waits out a known short reset for user-started turns.
+- **Rollback:** Revert the commits carrying `Fork-Patch: attended-reset-wait`, or set `agent.attended_reset_wait_seconds: 0` to disable the wait without a code change.
+
 ## Test Worker Isolation
 
 Fork patch identity: `test-isolation`. Fake-agent prompt-submit rewind tests share a containment fixture that stubs real build/turn/deferred execution and joins the submit dispatcher before their mocks and session mapping are removed. A prior deferred-run-only stub left an earlier dispatcher able to enter a real prompt after monkeypatch teardown and contaminate a later poller test. Preserve every rewind assertion, real-conversation rewind coverage and the poller's owner-session assertion. Production behavior is unchanged.

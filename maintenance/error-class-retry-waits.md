@@ -36,6 +36,13 @@ the wait by their window.
 Auxiliary calls already refuse a `Retry-After` over 5 s and rotate or fall back
 (`agent/auxiliary_rate_limit_backoff.py`), so they need no change.
 
+## User-started chats wait out a short reset
+
+When retries, the chain and the auto-recovery ladder are spent, a user-started chat does not end at
+once. `agent/attended_reset_wait.py` waits for the earliest known reset when it is inside
+`agent.attended_reset_wait_seconds` (default 1200 s, total per turn) and retries from the top of the
+chain. See `MAINTENANCE.md` "attended reset wait".
+
 ## Why
 
 On 2026-12-04 the OpenAI and Claude proxies returned 503s with `Retry-After` 243-541 s. Turns with

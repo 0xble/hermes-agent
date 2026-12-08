@@ -105,4 +105,7 @@ def append_attempt_summary(agent, text: str) -> str:
         return text
     if getattr(agent, '_turn_fallback_chain_exhausted', False) is True:
         text += '\n\n' + t('explainer.shared.chain_exhausted')
+        from agent.attended_reset_wait import earliest_reset_line
+        if reset_line := earliest_reset_line(agent):
+            text += ' ' + reset_line
     return text + '\n\n' + t('explainer.shared.attempted_routes', routes=attempted_routes_summary(agent))
