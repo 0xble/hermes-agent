@@ -299,6 +299,29 @@ def test_a_backup_of_another_store_does_not_open_the_gate(tmp_path, monkeypatch,
         release_or_close(db)
 
 
+@pytest.mark.parametrize("readback", ["full_restore", "full_restore_other_hash", "full_restore_unverified"])
+def test_a_restore_drill_receipt_opens_the_gate_only_for_the_copied_bytes(tmp_path, readback):
+    """Restore-drill nights replace the byte-range samples with per-file SHA-256 of a full restore."""
+    import hermes_state_compacted_retention as retention
+
+    receipt = tmp_path / "backup.json"
+    _verified_receipt(receipt)
+    data = json.loads(receipt.read_text())
+    data["state_db"]["sha256"] = "a" * 64
+    data["remote_verification"] = {
+        "status": "pending" if readback == "full_restore_unverified" else "verified",
+        "mode": "full_restore_sha256",
+        "sha256": {"state.db": "b" * 64 if readback == "full_restore_other_hash" else "a" * 64,
+                   "manifest.json": "c" * 64},
+    }
+    receipt.write_text(json.dumps(data))
+    db = acquire(tmp_path / "state.db")
+    try:
+        assert retention._backup_verified(receipt, retention._store_id(db)) is (readback == "full_restore")
+    finally:
+        release_or_close(db)
+
+
 def test_delete_retires_spillover_and_keeps_display_and_search_indexes(tmp_path, monkeypatch):
     import hermes_state_compacted_retention as retention
     from hermes_state_media import SPILLOVER_PREFIX

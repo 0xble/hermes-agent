@@ -47,7 +47,6 @@ def _backup_verified(path: Path, store_id: str | None) -> bool:
             receipt = receipt["last_verified_success"]
         db = receipt["state_db"]
         verified = receipt["remote_verification"]
-        remote_db = verified["files"]["state.db"]
         completed = datetime.fromisoformat(receipt["completed_at"])
         captured = datetime.fromisoformat(db["snapshot_at"])
         now = datetime.now(UTC)
@@ -56,12 +55,21 @@ def _backup_verified(path: Path, store_id: str | None) -> bool:
                 and bool(store_id) and db["store_instance_id"] == store_id
                 and db["file"] == "state.db" and db["quick_check"] == "ok"
                 and re.fullmatch(r"[a-fA-F0-9]{64}", db["sha256"]) is not None
-                and type(db["bytes"]) is int and db["bytes"] > 0 and remote_db["bytes"] == db["bytes"]
-                and bool(receipt["snapshot_id"]) and verified["snapshot_id"] == receipt["snapshot_id"]
-                and ((verified.get("status") == "sampled" and remote_db.get("mode") == "sampled_byte_ranges"
-                      and bool(remote_db.get("ranges"))) or verified.get("full_restore_verified") is True))
+                and type(db["bytes"]) is int and db["bytes"] > 0
+                and bool(receipt["snapshot_id"]) and _remote_copy_verified(receipt, verified, db))
     except (OSError, AttributeError, KeyError, TypeError, ValueError):
         return False
+
+
+def _remote_copy_verified(receipt, verified, db) -> bool:
+    """The two readbacks the daily backup records: byte-range samples of the uploaded snapshot, or
+    (on restore-drill nights) a full restore whose per-file SHA-256 must match the copied store."""
+    if verified.get("status") == "verified" and verified.get("mode") == "full_restore_sha256":
+        return verified["sha256"]["state.db"] == db["sha256"]
+    remote_db = verified["files"]["state.db"]
+    return (verified["snapshot_id"] == receipt["snapshot_id"] and remote_db["bytes"] == db["bytes"]
+            and ((verified.get("status") == "sampled" and remote_db.get("mode") == "sampled_byte_ranges"
+                  and bool(remote_db.get("ranges"))) or verified.get("full_restore_verified") is True))
 
 
 @contextmanager
