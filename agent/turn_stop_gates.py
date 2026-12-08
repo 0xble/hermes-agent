@@ -1,9 +1,11 @@
 """Text-response stop gates for the conversation turn loop.
 
-When the model stops with a text answer, four gates may instead append the answer as an
+When the model stops with a text answer, a gate may instead append the answer as an
 interim row plus a user-role nudge and continue the turn: late language-server verdicts on this
 turn's edits (a durable row, see ``_late_lsp_verdicts``), verify-on-stop (#65919),
-the ``pre_verify`` plugin hook after code edits, and the kanban worker terminal-tool guard.
+the ``pre_verify`` plugin hook after code edits, the kanban worker terminal-tool guard, and the
+promise guard (a messaging reply promising a later update with no wake handle, see
+``agent.promise_stop``).
 Each keeps the candidate answer as a budget-exhaustion fallback
 (``pending_verification_response``) and clears ``final_response`` so the finalizer can tell
 this gate from error exits (#61631). Nothing here imports ``agent.conversation_loop`` at
@@ -20,6 +22,10 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
 from agent.message_metadata import append_message
+from agent.promise_stop import (
+    PROMISE_STOP_BLOCKER, PROMISE_STOP_FLAG, PROMISE_STOP_NUDGE,
+    promise_guard_applies, reply_promises_followup, turn_has_wake_handle, withdraw_promise,
+)
 
 logger = logging.getLogger("agent.conversation_loop")
 
@@ -133,12 +139,26 @@ def _append_interim_answer(agent, final_msg, messages, conversation_history, flu
         logger.debug(flush_fail_msg, exc_info=True)
 
 
+def _retract_streamed_reply(agent) -> None:
+    """A held reply may already be on screen as a streamed preview: withdraw it, so the user never
+    keeps an unbacked promise and the recovery answer starts a fresh message."""
+    if not getattr(agent, "_display_streamed_assistant_text", ""):
+        return
+    retract = getattr(agent, "stream_retract_callback", None)
+    if callable(retract):
+        try:
+            retract()
+        except Exception:
+            logger.debug("streamed promise retract failed", exc_info=True)
+    agent._current_streamed_assistant_text = ""
+
+
 def apply_stop_gates(
     agent: Any, final_msg: dict[str, Any], *, final_response: Any, messages: list[dict[str, Any]],
     conversation_history: Any, pending_verification_response: Any,
     pending_verification_response_previewed: Any,
 ) -> StopGateVerdict:
-    """Run verify-on-stop → pre_verify hook → kanban stop guard, in that order. Nudges
+    """Check the promise before verification gates can publish interim answers. Nudges
     are user-role rows appended only after the assistant answer row, so role alternation
     holds. Hook lookups are imported lazily from their origin modules (tests patch them
     there)."""
@@ -160,6 +180,22 @@ def apply_stop_gates(
             ),
         )
 
+    if (reply_promises_followup(final_response) and promise_guard_applies(agent)
+            and not turn_has_wake_handle(messages, getattr(agent, "_persist_user_message_idx", None))):
+        _retract_streamed_reply(agent)
+        if not getattr(agent, "_promise_stop_nudges", 0):
+            agent._promise_stop_nudges = 1
+            append_message(messages, {**final_msg, PROMISE_STOP_FLAG: True})
+            append_message(messages, {"role": "user", "content": PROMISE_STOP_NUDGE, PROMISE_STOP_FLAG: True})
+            agent._session_messages = messages
+            logger.info("Unbacked follow-up promise held; requesting one recovery iteration")
+            return StopGateVerdict(True, None, PROMISE_STOP_BLOCKER, False)
+        # Bounded retry, not a fail-open. Drop the provider's original replay carriers too.
+        final_response = withdraw_promise(final_response)
+        final_msg.clear()
+        final_msg.update(role="assistant", content=final_response)
+        logger.info("Unbacked follow-up promise replaced after recovery iteration")
+
     _lsp_note = _late_lsp_verdicts(agent)
     if _lsp_note:
         agent._lsp_turn_end_notes = getattr(agent, "_lsp_turn_end_notes", 0) + 1  # int: checked above
@@ -168,7 +204,7 @@ def apply_stop_gates(
             agent, final_msg, messages, conversation_history, "late-LSP interim flush failed"
         )
         # A durable row (no scaffolding flag): it is never stripped, so no sent byte changes later.
-        append_message(messages, {"role": "user", "content": _lsp_note})
+        append_message(messages, {"role": "user", "content": _lsp_note, "_late_lsp_note": True})
         agent._session_messages = messages
         logger.debug("late LSP verdicts delivered before the final answer (%d)", agent._lsp_turn_end_notes)
         return StopGateVerdict(
@@ -218,6 +254,7 @@ def apply_stop_gates(
             "(kanban_complete/kanban_request_review/kanban_block) — nudging to finish"),
         )
         return verdict
+
     return StopGateVerdict(
         continue_turn=False, final_response=final_response,
         pending_verification_response=pending_verification_response,
