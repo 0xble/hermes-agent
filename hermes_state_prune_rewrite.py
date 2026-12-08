@@ -162,6 +162,26 @@ class SessionPruneRewriteMixin:
         Returns the rows rewritten. Each rewritten dict is stamped with its row's new digest, so a second
         prune of the same transcript compares against what this commit wrote, not what it replaced.
         """
+        self._ensure_display_order(session_id)  # every row holds its stored slot before one is carried over
+        # execute_transcript_write restores each dict's row state (id/digest/timestamp) on rollback, so a
+        # failed or retried commit never leaves the replacements stamped with an uncommitted digest.
+        return execute_transcript_write(
+            self, lambda conn: self.rewrite_pruned_rows_on_connection(
+                conn, session_id, changes, model_config_patch=model_config_patch,
+                turn_lease_holder=turn_lease_holder, turn_lease_ttl_seconds=turn_lease_ttl_seconds),
+            [replacement for _, replacement in changes], session_id=session_id)
+
+    def rewrite_pruned_rows_on_connection(self, conn: Any, session_id: str,
+        changes: list[tuple[dict[str, Any], dict[str, Any]]], *, model_config_patch: Optional[dict[str, Any]] = None,
+        turn_lease_holder: Optional[str] = None, turn_lease_ttl_seconds: float = 300.0) -> int:
+        """:meth:`rewrite_pruned_rows` inside a transaction the caller already holds (the worker receipt's).
+
+        Runs the legacy display-order backfill on *conn* first, so a carried-over slot is the stored one.
+        """
+        from hermes_state_messages import _DISPLAY_INDEX_MISSING_SQL
+        if ({"display_order", "display_identity"} <= set(self._message_column_names(conn))
+                and conn.execute(_DISPLAY_INDEX_MISSING_SQL, (session_id,)).fetchone()):
+            self._reconcile_display_orders(conn, session_id)
         from agent.conversation_compression_archive import ABSORBED_ROW_IDS
         from agent.message_metadata import DB_ROW_SNAPSHOT
         from agent.transcript_repair import transcript_row_snapshot
@@ -268,8 +288,4 @@ class SessionPruneRewriteMixin:
             if patch:
                 conn.execute("UPDATE sessions SET model_config = ? WHERE id = ?", (patched_model_config, session_id))
             return len(updates)
-        self._ensure_display_order(session_id)  # every row holds its stored slot before one is carried over
-        # execute_transcript_write restores each dict's row state (id/digest/timestamp) on rollback, so a
-        # failed or retried commit never leaves the replacements stamped with an uncommitted digest.
-        return execute_transcript_write(
-            self, _do, [replacement for _, replacement in changes], session_id=session_id)
+        return _do(conn)
