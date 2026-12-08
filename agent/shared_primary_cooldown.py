@@ -44,6 +44,14 @@ logger = logging.getLogger(__name__)
 
 _STATE_VERSION = 1
 _MAX_BACKOFF_SECONDS = 14_400
+# Transient failures without a provider reset are not quota evidence.  Keep their
+# host-wide hold bounded even when an old process left a large backoff counter in
+# the shared record; otherwise a burst of unrelated workers turns a short outage
+# into a multi-hour ban for interactive sessions.
+_NO_RESET_COOLDOWN_SECONDS = 5 * 60
+# The shared backoff level stops at the level whose window reaches the cap (60 s * 2**2 = 240 s,
+# then the cap): a higher number no longer changes the window, so it is not stored.
+_MAX_BACKOFF_COUNT = 4
 # An expired record stays as the same outage only while a recovery probe is plausibly pending.
 # Busy profiles probe within seconds of expiry, so a record nobody re-armed within the larger of
 # 10 minutes and its own window (capped at the 4 h backoff ceiling) describes an outage that
@@ -372,6 +380,8 @@ def _merge_duplicate_routes(state: dict[str, Any]) -> bool:
         route = route_from_record(raw_entry)
         key = route_key(provider=route[0], base_url=route[1], model=route[2])
         entry = dict(raw_entry)
+        if _cap_backoff_window(entry):
+            changed = True
         fields = _route_fields(route)
         if any(entry.get(k) != v for k, v in fields.items()) or raw_key != key:
             changed = True
@@ -401,6 +411,55 @@ def _merge_duplicate_routes(state: dict[str, Any]) -> bool:
     if set(state["routes"]) != set(merged) or any(state["routes"].get(k) != v for k, v in merged.items()):
         state["routes"] = merged
         changed = True
+    return changed
+
+
+def _backoff_window(count: int) -> float:
+    """The doubling window for a failure with no provider reset, never past the short cap.
+
+    A transient outage (overload, a 429 with no reset time) is not quota evidence.  Every
+    worker on the host shares one record per route, so an unbounded ladder let hundreds of
+    unrelated processes walk a route to the 4 h ceiling while the provider was already
+    healthy again.  Escalation past this cap follows a provider-declared reset only.
+    """
+    return float(min(60 * (2 ** max(0, int(count) - 1)), _NO_RESET_COOLDOWN_SECONDS))
+
+
+def _capped_backoff_count(count: Any) -> int:
+    """Clamp a shared backoff level to the last level that still changes the window.
+
+    The counter is shared by every process on the host and used to keep climbing with each
+    worker's own in-memory level.  Holding it here keeps one stored number from describing
+    hundreds of unrelated failures, and keeps ``60 * 2 ** n`` exact.
+    """
+    try:
+        level = int(count or 0)
+    except (TypeError, ValueError):
+        return 0
+    return min(max(0, level), _MAX_BACKOFF_COUNT)
+
+
+def _cap_backoff_window(entry: dict[str, Any]) -> bool:
+    """Shorten a record an older release let escalate past the cap; True when it changed.
+
+    The level is clamped on every record (no window depends on a level past the cap any more).
+    The time is touched only on an exponential window: a provider-declared reset (a quota
+    wall) keeps the time the provider gave, whatever its length.
+    """
+    changed = False
+    count = int(entry.get("backoff_count", 0) or 0)
+    if count > _capped_backoff_count(count):
+        entry["backoff_count"] = _capped_backoff_count(count)
+        changed = True
+    if str(entry.get("source") or "") != "backoff":
+        return changed
+    recorded_at = _finite_float(entry.get("recorded_at"))
+    reset_at = _finite_float(entry.get("reset_at"))
+    if recorded_at is not None and reset_at is not None:
+        capped = recorded_at + _NO_RESET_COOLDOWN_SECONDS
+        if reset_at > capped:
+            entry["reset_at"] = capped
+            changed = True
     return changed
 
 
@@ -492,13 +551,14 @@ def arm_cooldown(
             same_outage = isinstance(old, dict) and old.get("state") != "tombstone"
             if same_outage:
                 outage_id = str(old.get("outage_id") or f"{now:.6f}-{os.getpid()}-{threading.get_ident()}")
-                prior_count = max(int(old.get("backoff_count", 0) or 0), int(backoff_count or 0))
+                # A re-arm escalates from the shared level only.  The caller's in-memory level is a
+                # hint capped the same way: every worker on the host passes its own, and taking the
+                # larger one stored let unrelated sessions walk one route to the 4 h ceiling.
+                prior_count = _capped_backoff_count(
+                    max(int(old.get("backoff_count", 0) or 0), int(backoff_count or 0)))
             else:
                 outage_id = f"{now:.6f}-{os.getpid()}-{threading.get_ident()}"
-                prior_count = max(0, int(backoff_count or 0))
-            # A 429 that lands while the record is still active comes from a request that was
-            # already in flight before the outage was recorded, not from a fresh probe, so it
-            # must neither escalate the backoff nor shorten the window everyone else honours.
+                prior_count = 0
             still_active = _active(old, now)
             old_reset = float(old.get("reset_at", 0) or 0) if still_active else 0.0
             prior_ids = set(old.get("failure_request_ids") or ()) if same_outage else set()
@@ -507,6 +567,14 @@ def arm_cooldown(
                 distinct_request and isinstance(old, dict)
                 and old_reset - float(old.get("recorded_at", 0) or 0) <= 20
             )
+            # An identified failure that lands while the record is still active comes from a request
+            # that was already in flight before the outage was recorded, not from a fresh probe, so
+            # it must neither escalate the backoff nor move the window everyone else honours. The
+            # window stands exactly as recorded: re-basing it on "now" let every such failure push
+            # the end back again, so a busy host (hundreds of workers retrying a cooled route) held
+            # the route closed for as long as the failures kept arriving and the half-open probe
+            # never came due.
+            in_flight = still_active and bool(request_id) and not distinct_escalation and old_reset > now
             if request_id:
                 prior_ids.add(str(request_id))
             if requested_reset:
@@ -517,29 +585,33 @@ def arm_cooldown(
                 # Retry-After of a few seconds on every request, which re-opened the breaker every
                 # few seconds at any backoff level. Past the first arm the doubling window is the
                 # floor and a longer provider reset still wins, the rule _settle_probe applies.
-                if backoff_count > 1:
-                    floor = now + min(60 * (2 ** (backoff_count - 1)), _MAX_BACKOFF_SECONDS)
+                if backoff_count > 1 and not in_flight:
+                    floor = now + _backoff_window(backoff_count)
                     if floor > effective_reset:
                         effective_reset, source = floor, "backoff"
-                # An identified request that does not escalate was in flight before the record:
-                # its hint is stale and must not shorten the window everyone else honours.
-                if still_active and request_id and not distinct_escalation and old_reset > effective_reset:
+                # Its hint is stale and must not move the window everyone else honours.
+                if in_flight and old_reset > effective_reset:
                     effective_reset = old_reset
+                    # Keep the provider label when the longer time is itself a provider reset: a
+                    # quota wall that lands inside an exponential window must stay recognisable.
                     source = str(old.get("source") or source)
             elif still_active:
                 backoff_count = max(1, prior_count + (1 if distinct_escalation else 0))
-                floor = _FIRST_BACKOFF_SECONDS if short_window and backoff_count <= 1 else 60 * (2 ** (backoff_count - 1))
-                effective_reset = now + min(floor, _MAX_BACKOFF_SECONDS)
+                floor = _FIRST_BACKOFF_SECONDS if short_window and backoff_count <= 1 else _backoff_window(backoff_count)
+                effective_reset = old_reset if in_flight else now + floor
                 source = str(old.get("source") or "backoff")
             else:
                 backoff_count = max(1, prior_count + 1)
-                floor = _FIRST_BACKOFF_SECONDS if short_window and backoff_count <= 1 else 60 * (2 ** (backoff_count - 1))
-                effective_reset = now + min(floor, _MAX_BACKOFF_SECONDS)
+                floor = _FIRST_BACKOFF_SECONDS if short_window and backoff_count <= 1 else _backoff_window(backoff_count)
+                effective_reset = now + floor
                 source = "backoff"
             if old_reset > effective_reset and not requested_reset:
                 effective_reset = old_reset
                 source = str(old.get("source") or source)
-            retained_reason = str(old.get("reason") or "") if same_outage and old_reset > effective_reset else ""
+            # A window that stands keeps its start and its reason: the record describes the same
+            # failure, and the in-flight test above reads the window length off these two fields.
+            window_kept = in_flight and effective_reset == old_reset
+            retained_reason = str(old.get("reason") or "") if same_outage and window_kept else ""
             entry = {
                 **_route_fields(route),
                 "reset_at": effective_reset,
@@ -548,7 +620,7 @@ def arm_cooldown(
                 "backoff_count": backoff_count,
                 "notice_claimed": bool(old.get("notice_claimed")) if same_outage else False,
                 "outage_id": outage_id,
-                "recorded_at": now,
+                "recorded_at": float(old.get("recorded_at", now) or now) if window_kept else now,
             }
             if same_outage:
                 for field in ("merged_outage_ids", "probe_owner", "probe_until", "state"):
@@ -714,12 +786,12 @@ def _settle_probe(
                 _write_state(path, state)
                 logger.info("Primary cooldown probe settled route=%s outage_id=%s token=%s", key, outage_id, token)
                 return True
-            count = max(1, int(entry.get("backoff_count", 0) or 0)) + 1
+            count = max(1, _capped_backoff_count(entry.get("backoff_count", 0))) + 1
             entry.pop("probe_owner", None)
             entry.pop("probe_until", None)
             entry["state"] = "active"
             entry["backoff_count"] = count
-            backoff_reset = now + min(60 * (2 ** max(0, count - 1)), _MAX_BACKOFF_SECONDS)
+            backoff_reset = now + _backoff_window(count)
             from agent.fallback_cooldown import _provider_reset_epoch
             provider_reset = _provider_reset_epoch(reset_at)
             if (provider_reset is not None
