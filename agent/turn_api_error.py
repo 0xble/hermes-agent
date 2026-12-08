@@ -509,6 +509,21 @@ def settle_unrecovered_error(  # health: allow CC -- preserves the ordered recov
                 reset_at=error_context.get("reset_at") if isinstance(error_context, dict) else None,
             )
 
+    def _wait_out() -> Optional[UnrecoveredErrorVerdict]:
+        nonlocal active_system_prompt, retry_count, compression_attempts
+        w = wait_out_short_reset(
+            agent, api_error, classified, _retry, error_context=error_context, messages=messages,
+            conversation_history=conversation_history, api_call_count=api_call_count,
+            api_messages=api_messages, active_system_prompt=active_system_prompt)
+        if w is None:
+            return None
+        active_system_prompt = w.get("active_system_prompt", active_system_prompt)
+        if w["action"] == "continue":
+            retry_count = compression_attempts = 0
+        elif w["action"] == "return":
+            _settle_primary_exit()
+        return _verdict(w["action"], w.get("result"))
+
     if hold_noninteractive_transient is None:
         hold_noninteractive_transient = hold_noninteractive_transient_retry(
             agent, classified, error_message=error_msg,
@@ -590,18 +605,8 @@ def settle_unrecovered_error(  # health: allow CC -- preserves the ordered recov
                 retry_count = compression_attempts = 0
                 return _verdict("break")
         # A quota wall that reopens within the attended wait budget is waited out, not reported (#7049).
-        _waited = wait_out_short_reset(
-            agent, api_error, classified, _retry, error_context=error_context, messages=messages,
-            conversation_history=conversation_history, api_call_count=api_call_count,
-            api_messages=api_messages, active_system_prompt=active_system_prompt,
-        ) if classified.reason == FailoverReason.billing else None
-        if _waited is not None:
-            if _waited["action"] == "continue":
-                active_system_prompt = _waited["active_system_prompt"]
-                retry_count = compression_attempts = 0
-            elif _waited["action"] == "return":
-                _settle_primary_exit()
-            return _verdict(_waited["action"], _waited.get("result"))
+        if classified.reason == FailoverReason.billing and (_w := _wait_out()) is not None:
+            return _w
         # Terminal from here: collapse the continuation trail once, before the persist.
         _notify_billing_exhausted(agent, classified)
         _settle_primary_exit()
@@ -747,20 +752,9 @@ def settle_unrecovered_error(  # health: allow CC -- preserves the ordered recov
             elif _ladder["action"] == "return":
                 _settle_primary_exit()
             return _verdict(_ladder["action"], _ladder.get("result"))
-        # Last resort for a user-started chat: a route that is only briefly out comes back on its
-        # own, so wait and retry from the top of the chain instead of ending the turn (#7049).
-        _waited = wait_out_short_reset(
-            agent, api_error, classified, _retry, error_context=error_context, messages=messages,
-            conversation_history=conversation_history, api_call_count=api_call_count,
-            api_messages=api_messages, active_system_prompt=active_system_prompt,
-        )
-        if _waited is not None:
-            if _waited["action"] == "continue":
-                active_system_prompt = _waited["active_system_prompt"]
-                retry_count = compression_attempts = 0
-            elif _waited["action"] == "return":
-                _settle_primary_exit()
-            return _verdict(_waited["action"], _waited.get("result"))
+        # Last resort for a user-started chat: a briefly-out route comes back on its own (#7049).
+        if (_w := _wait_out()) is not None:
+            return _w
         _notify_billing_exhausted(agent, classified)
         _settle_primary_exit()
         _delivered = settle_delivered_partial(agent, messages, current_turn_user_idx)
