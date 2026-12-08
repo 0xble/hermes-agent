@@ -223,6 +223,8 @@ def clear_noninteractive_transient_retry(agent) -> None:
     """Forget a provider outage after a successful response or at turn start."""
     agent._noninteractive_transient_retry_route = None
     agent._noninteractive_transient_retry_started_at = None
+    # Same lifetime for the turn-wide outage ledger (turn_recovery_autorecover).
+    agent._recovery_totals = None
 
 
 def _provider_reset_epoch(reset_at) -> float | None:
