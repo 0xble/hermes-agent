@@ -437,6 +437,11 @@ def automation_notification_metadata(metadata):
     origin = metadata.get('notification_origin')
     if origin in _GOAL_WAIT_ORIGINS:
         stamp['notification_origin'] = origin
+    blocker = metadata.get('background_completion_blocker')
+    if blocker is not None:
+        if not isinstance(blocker, str) or not blocker:
+            raise RuntimeStoreError('invalid_params')
+        stamp['background_completion_blocker'] = blocker
     return stamp
 
 
@@ -486,7 +491,7 @@ _AUTOMATION_METADATA = frozenset({'gateway_session_key', 'gateway_session_id', '
     'turn_author', 'notification_origin', 'original_trigger_message_id', 'notification_category',
     'display_kind', 'display_text', 'gateway_proven_session_id', 'gateway_completion_ids', 'heartbeat_tick',
     'delegation_retry_notice', 'checkin', 'completion_wakes_parent', 'completion_resumes_parent', 'requester_user_id',
-    'plugin_card'})
+    'plugin_card', 'background_completion_blocker'})
 
 
 def admission_display(payload):
