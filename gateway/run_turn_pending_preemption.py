@@ -169,6 +169,24 @@ async def _authority_preemption(
     await runner._busy_interrupt_and_ack(event, quick_key, adapter, state, agent, preempted)
 
 
+def schedule_busy_turn_preemption(
+    runner: Any, event: Any, source: Any, quick_key: str, state: Any, turn: Any, generation: int,
+    running_agent: Any,
+) -> None:
+    """Cut the machine turn from the in-process busy path, as one tracked background task.
+
+    That path writes the adapter's pending slot synchronously and never crosses the authority's
+    commit hook, so unlike ``schedule_authority_machine_preemption`` it must not wait for one.
+    """
+    task = asyncio.create_task(_authority_preemption(
+        runner, event, source, quick_key, state, turn, generation, running_agent, turn.running_event()))
+    retain = getattr(runner, "_retain_background_task", None)
+    if callable(retain):
+        retain(task)
+    else:
+        task.add_done_callback(lambda done: done.cancelled() or done.exception())
+
+
 def schedule_authority_machine_preemption(
     runner: Any, event: Any, source: Any, quick_key: str, state: Any, turn: Any, generation: int,
     running_agent: Any,

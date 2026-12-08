@@ -209,7 +209,6 @@ class SessionAuthority:
         # Stops accepted for a running generation whose agent does not exist yet
         # (first-turn construction); consumed by adopt_agent, keyed session -> generation.
         self.pending_stops = {}
-
         # session -> (generation, reason): a gateway restart/shutdown Stop latched before that
         # generation's managed worker existed; its pre-bootstrap result carries the cause (GW-22).
         self.pending_stop_causes = {}

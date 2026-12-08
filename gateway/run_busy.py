@@ -1166,8 +1166,8 @@ class GatewayBusySessionMixin(GatewayBusyRestartMixin):
             if preempt and queued and running_agent is not None:
                 # Queue first. The generation-fenced cut never injects the user's text into the
                 # machine turn, and a pending agent can publish without delaying this receipt.
-                from gateway.run_turn_pending_preemption import schedule_authority_machine_preemption
-                schedule_authority_machine_preemption(
+                from gateway.run_turn_pending_preemption import schedule_busy_turn_preemption
+                schedule_busy_turn_preemption(
                     self, event, event.source, session_key, _busy_state, _busy_state.turn,
                     cast("GatewayRunner", self)._current_session_run_generation(session_key), running_agent,
                 )

@@ -231,7 +231,7 @@ async def claimable_head(authority, queued, *, held=frozenset()):
     if not queued:
         return None, ()
     head = queued[0]
-    if await retry_ready(authority, head) and not _yields_to_person(head):
+    if head['admission_id'] not in held and await retry_ready(authority, head) and not _yields_to_person(head):
         return head, ()
     for index, row in enumerate(queued[1:], 1):
         if not _yields_to_person(row):
