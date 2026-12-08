@@ -427,13 +427,17 @@ class CreateTaskBody(BaseModel):
     model_override: Optional[str] = None
     provider_override: Optional[str] = None
     reasoning_effort: Optional[str] = None  # none|minimal|…|ultra; None inherits the profile's level
+    mapping: Optional[str] = None  # required when the profile configures model_map options
     project_id: Optional[str] = None  # None inherits the board's scoped project (if any)
 
 
 @router.post("/tasks")
 def create_task(payload: CreateTaskBody, board: Optional[str] = Query(None)):
     with _board_conn(board) as (board, conn), _value_error_400():
-        # CreateTaskBody field names match create_task's keyword parameters.
+        # CreateTaskBody field names match create_task's keyword parameters. The mapping requirement
+        # is enforced there against the roles this process can read, so a blank submission is a 400
+        # naming the valid roles rather than a NULL-mapping card; dispatch blocks loudly if a card
+        # still arrives without one while roles are configured and no default is set.
         task_id = kanban_db.create_task(conn, created_by="dashboard", board=board, **payload.model_dump())
         task = kanban_db.get_task(conn, task_id)
         body: dict[str, Any] = {"task": _task_dict(

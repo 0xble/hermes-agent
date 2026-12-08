@@ -504,13 +504,14 @@ def execute(frame, channel):
     from tools.approval_context import set_current_session_key
     set_current_session_key(frame['route'])
     os.environ['HERMES_GATEWAY_SESSION'] = '1'
-    from gateway.session_worker_construct import checkpoint_agent_kwargs, construct_kwargs, routing_agent_kwargs
+    from gateway.session_worker_construct import checkpoint_agent_kwargs, chain_ownership, construct_kwargs, routing_agent_kwargs
     construct = {'ephemeral_system_prompt': policy.skills_prompt, **construct_kwargs(frame)}
     from agent.quota_routing import pin_from_payload
     kanban = json.loads(policy.kanban_json) if policy.kanban_json else {}
     quota_pin = pin_from_payload(kanban.get('quota_admission'), policy.config())
     if quota_pin is not None:
         construct['quota_admission'] = quota_pin
+    construct.update(chain_ownership(kanban))
     controls = WorkerControls(channel, frame['route'])
     # From here until the owner's finish, a persist that got no answer is resent, and the
     # owner's Stop, which this reader sees, ends the resends and any redial.
