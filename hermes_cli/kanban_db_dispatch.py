@@ -963,7 +963,8 @@ def _error_fingerprint(error_text: str) -> str:
 # A worker that died because the host's state.db could not take its writes (the save-failure /
 # writer-lock family) says nothing about the card, and a retry after a cooldown usually works.
 _STORAGE_TRANSIENT_RE = re.compile(
-    r"couldn't save this conversation|holding the database|WriterMutexTimeout", re.IGNORECASE)
+    r"couldn't save this conversation|holding the database|WriterMutexTimeout"
+    r"|outbox_full", re.IGNORECASE)
 # An unavailable owner says nothing about the card only while the owner never admitted the attempt.
 # The text is a hint, not proof: a started turn the gateway lost reports the same words with "Do not
 # resend the turn", and its effects are unknown. Proof is the board, see ``_owner_never_admitted``.
