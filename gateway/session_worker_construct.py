@@ -204,6 +204,12 @@ def route_runtime(policy, frozen, model, key, *, fallback=True):
             **({'model_pinned': True} if policy_pins_model(policy, frozen) else {}))
 
 
+def chain_ownership(kanban):
+    """Child side: the ``AIAgent`` arguments a Kanban card's chain needs. The mapping's chain is
+    cross-model by design, so the mapping pin must not narrow it to the card's own model."""
+    return {'fallback_chain_owned': True} if 'fallback_chain' in (kanban or {}) else {}
+
+
 def worker_route(policy, construct):
     """Child side: the ``api_key`` / ``base_url`` / ``api_mode`` overrides for the worker's agent, resolved
     as the in-process turn resolves its route (``route_runtime`` with the launch key, if one was bound),

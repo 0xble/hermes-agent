@@ -182,13 +182,16 @@ def _block_unresolved_alias(path, task, reason):
 
 def _log_default_mapping(path, task, name):
     """A card from before mappings were required runs on ``kanban.default_mapping``: record it on the
-    card (one event per attempt) so legacy dispatches stay visible without editing the card."""
+    card, once per card rather than once per attempt, so legacy dispatches stay visible without
+    editing the card."""
     import logging
     from hermes_cli.kanban_db_connect import connect_closing, write_txn
     from hermes_cli import kanban_db as kb
     logging.getLogger(__name__).info('kanban %s has no mapping; dispatching on default mapping %s', task.id, name)
     with connect_closing(path) as conn, write_txn(conn):
-        kb._append_event(conn, task.id, 'mapping_defaulted', {'mapping': name}, run_id=task.current_run_id)
+        if conn.execute("SELECT 1 FROM task_events WHERE task_id = ? AND kind = 'mapping_defaulted' LIMIT 1",
+                        (task.id,)).fetchone() is None:
+            kb._append_event(conn, task.id, 'mapping_defaulted', {'mapping': name}, run_id=task.current_run_id)
 
 
 def _pin_alias_credential(policy, private, name, config):

@@ -71,7 +71,7 @@ def mapping_names(config: Mapping[str, Any] | None) -> list[str]:
 
 def mapping_guide(config: Mapping[str, Any] | None) -> str:
     """One ``name: use when`` line per mapping, for tool schemas and error messages."""
-    return "\n".join(f"{name}: {_text(entry.get('description'))}".rstrip(": ")
+    return "\n".join(f"{name}: {_text(entry.get('description'))}" if _text(entry.get("description")) else name
                      for name, entry in mapping_options(config).items())
 
 
@@ -82,13 +82,16 @@ def unknown_mapping_message(value: Any, names: list[str]) -> str:
 
 
 def canonical_mapping(value: Any, config: Mapping[str, Any] | None) -> str:
-    """The configured mapping *value* names, following one redirect for a renamed role."""
+    """The configured mapping *value* names, following redirects for a renamed role (a redirect
+    chain is followed to its end; a cycle stops at the first repeated name)."""
     options = mapping_options(config)
+    redirects = _settings(config).get("redirects")
+    redirects = redirects if isinstance(redirects, Mapping) else {}
     key = _text(value)
-    if key not in options:
-        redirects = _settings(config).get("redirects")
-        if isinstance(redirects, Mapping):
-            key = _text(redirects.get(key)) or key
+    seen: set[str] = set()
+    while key not in options and key in redirects and key not in seen:
+        seen.add(key)
+        key = _text(redirects.get(key)) or key
     if key in options:
         return key
     raise MappingError(unknown_mapping_message(value, list(options)))
@@ -128,17 +131,46 @@ def default_mapping(config: Mapping[str, Any] | None) -> Optional[str]:
     return _text(value) or None
 
 
+def decomposed_mapping(child_value: Any, root_value: Any,
+                       config: Mapping[str, Any] | None) -> tuple[Optional[str], bool]:
+    """``(mapping, defaulted)`` for a decomposed child: its own role, else the root's, else (for a root
+    from before mappings were required) ``kanban.default_mapping``, recorded as defaulted. Raises when
+    the named role no longer exists, or when mappings are configured and nothing names one."""
+    options = mapping_options(config)
+    for value in (child_value, root_value):
+        if _text(value):
+            return canonical_mapping(value, config), False
+    if not options:
+        return None, False
+    fallback = default_mapping(config)
+    if not fallback:
+        raise MappingError(
+            "mapping is required: a decomposed child names its own role or inherits the root's. "
+            f"Pick one of ({SETTINGS_PATH}.options):\n{mapping_guide(config)}")
+    return canonical_mapping(fallback, config), True
+
+
 def dispatch_mapping(mapping: Optional[str], model_override: Optional[str],
                      config: Mapping[str, Any] | None) -> tuple[Optional[MappingRoute], bool]:
     """``(route, defaulted)`` a claimed card runs on. The card's own mapping when it has one; for a card
-    with neither a mapping nor a model override, ``kanban.default_mapping`` (``defaulted`` True), else
-    None (the profile's route, as before mappings existed). Raises ``MappingError`` when the named mapping
-    no longer exists."""
+    with neither a mapping nor a model override, ``kanban.default_mapping`` (``defaulted`` True). With no
+    mappings configured at all, ``None`` (the profile's route, as before mappings existed).
+
+    A raw ``model_override`` is the explicit escape hatch: it runs the profile's route and never logs
+    ``mapping_defaulted``, even when a default is configured. Raises ``MappingError`` when the named
+    mapping no longer exists, and when mappings are configured but the card names none and no default is
+    set: that card blocks loudly instead of silently running on the profile's model, however it was
+    created (a creating process that could not read the roles must not smuggle a card onto ``main``)."""
     if mapping:
         return mapping_route(mapping, config), False
     if model_override:
         return None, False
     fallback = default_mapping(config)
     if not fallback:
+        if mapping_options(config):
+            raise MappingError(
+                f"card has no mapping and kanban.default_mapping is not set: set it to one of "
+                f"{SETTINGS_PATH}.options ({', '.join(mapping_names(config))}), name a mapping on the "
+                "card, or pin a raw model_override.")
         return None, False
     return mapping_route(fallback, config), True

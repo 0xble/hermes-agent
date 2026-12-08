@@ -181,9 +181,11 @@ def _insert_decomposed_child(
     ``<repo>/.worktrees/<child-id>`` per child from the board anchor.
     """
     from hermes_cli.kanban_db import (
-        _new_task_id, _canonical_assignee, _append_event, _validate_mapping,
+        _new_task_id, _canonical_assignee, _append_event,
     )
     from hermes_cli.kanban_db_workspace import anchor_workspace_path
+    from hermes_cli.config import load_config_readonly
+    from hermes_cli.kanban_mapping import decomposed_mapping
 
     root_ws_kind = root_row["workspace_kind"] or "scratch"
     child_ws_kind = child.get("workspace_kind") or root_ws_kind
@@ -198,6 +200,11 @@ def _insert_decomposed_child(
         child_ws_path = root_row["workspace_path"]
     else:
         child_ws_path = None
+    # A child names its own role or inherits the root's; a root from before mappings were required
+    # leaves its children on the configured default, recorded on the child. A name the config no
+    # longer defines aborts the fan-out here rather than inserting an undispatchable card.
+    child_mapping, defaulted = decomposed_mapping(child.get("mapping"), root_row["mapping"],
+                                                  load_config_readonly() or {})
     new_id = _new_task_id()
     body = child.get("body")
     conn.execute(
@@ -208,13 +215,13 @@ def _insert_decomposed_child(
         (
             new_id, child["title"].strip(), body if isinstance(body, str) else None,
             _canonical_assignee(child.get("assignee")), child_ws_kind, child_ws_path,
-            root_row["tenant"], now, (author or "decomposer"),
-            # A child names its own role or inherits the root's.
-            _validate_mapping(child.get("mapping")) if child.get("mapping") else root_row["mapping"],
+            root_row["tenant"], now, (author or "decomposer"), child_mapping,
         ),
     )
     _append_event(
         conn, new_id, "created", {"by": author or "decomposer", "from_decompose_of": root_id},
     )
+    if defaulted:
+        _append_event(conn, new_id, "mapping_defaulted", {"mapping": child_mapping})
     inherit_creator_origin(conn, new_id, root_id, created_at=now)
     return new_id

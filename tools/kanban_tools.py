@@ -1403,20 +1403,23 @@ _TOOLS = (
 
 def _create_schema_overrides() -> dict | None:
     """``kanban_create``'s ``mapping`` lists the profile's live roles (enum + one "use when" line each),
-    re-read with the config on every schema build; no mappings configured drops the requirement."""
+    re-read with the config on every schema build. It is required only while the profile configures
+    roles, so the static schema leaves it out and ``create_task`` enforces it either way."""
     from hermes_cli.config import load_config_readonly
     from hermes_cli.kanban_mapping import mapping_guide, mapping_names
     config = load_config_readonly() or {}
     names = mapping_names(config)
     params = {**KANBAN_CREATE_SCHEMA["parameters"]}
     props = {k: dict(v) for k, v in params["properties"].items()}
+    required = list(params["required"])
     if not names:
         props.pop("mapping")
-        params["required"] = [r for r in params["required"] if r != "mapping"]
     else:
         props["mapping"]["enum"] = names
         props["mapping"]["description"] += " Roles (name: use when):\n" + mapping_guide(config)
+        required.append("mapping")
     params["properties"] = props
+    params["required"] = required
     return {"parameters": params}
 
 

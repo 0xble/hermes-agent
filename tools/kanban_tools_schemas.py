@@ -523,10 +523,12 @@ KANBAN_CREATE_SCHEMA = _schema(
                 "true. Defaults to the goal-engine default (20)."
         )),
         "mapping": _prop("string", (
-                "Required. The role whose model, reasoning effort and fallback chain run "
-                "this card (delegation.backends.model_map.options, the same roles "
-                "delegate_task's option picks). Pick the role that fits the work; the "
-                "dispatcher resolves it at each attempt, so a mapping edit retargets the card."
+                "Required whenever this profile configures delegation.backends.model_map.options. "
+                "The role whose model, reasoning effort and fallback chain run "
+                "this card (the same roles delegate_task's option picks). Pick the "
+                "role that fits the work; the dispatcher resolves it at each attempt, "
+                "so a mapping edit retargets the card. The live role list is in this "
+                "field's description when the tool is served."
         )),
         "model": _prop("string", (
                 "Escape hatch only: pin the dispatched worker to this exact model "
@@ -543,7 +545,7 @@ KANBAN_CREATE_SCHEMA = _schema(
                 "to a different one. Requires 'model'."
         )),
     },
-    ["title", "assignee", "mapping"],
+    ["title", "assignee"],
 )
 
 KANBAN_UNBLOCK_SCHEMA = _schema(

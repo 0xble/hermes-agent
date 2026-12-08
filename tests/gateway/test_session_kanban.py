@@ -161,8 +161,52 @@ def test_a_mapped_card_runs_its_mappings_model_effort_and_chain(tmp_path, monkey
     assert context['mapping'] == 'coding'
     assert [(e['model'], e.get('reasoning_effort')) for e in context['fallback_chain']] == [('claude-opus-5-5', 'medium')]
     # The worker's construct inputs take that chain, never the profile's.
-    from gateway.session_worker_construct import _fallback_chain
+    from gateway.session_worker_construct import _fallback_chain, chain_ownership
     assert _fallback_chain(None, policy) == context['fallback_chain']
+    # Child side: a mapping's chain is cross-model, so the worker owns it rather than the mapping pin.
+    assert chain_ownership(context) == {'fallback_chain_owned': True}
+    assert chain_ownership({}) == {}
+
+
+def _legacy_card(tmp_path, monkeypatch):
+    """A card from before mappings were required: created while no roles were configured, then
+    dispatched under ``_MAPPED``."""
+    monkeypatch.setattr('hermes_cli.config.load_config_readonly', lambda *a, **k: {})
+    task, workspace, connection, params = _claimed_card(tmp_path, monkeypatch)
+    assert task is not None
+    monkeypatch.setattr('hermes_cli.config.load_config_readonly', lambda *a, **k: _MAPPED)
+    return task, workspace, connection, params
+
+
+def test_a_legacy_card_logs_its_default_once_per_card(tmp_path, monkeypatch):
+    """Retried and reclaimed attempts must not accumulate one ``mapping_defaulted`` event each."""
+    from hermes_cli.kanban_db_connect import connect_closing
+    from gateway.session_kanban import build_kanban_policy
+    task, _ws, connection, params = _legacy_card(tmp_path, monkeypatch)
+    for _attempt in range(2):
+        policy, _secrets = build_kanban_policy(connection, params, {**_PROFILE, **_MAPPED})
+        assert json.loads(policy.kanban_json)['mapping'] == 'capacity'
+    with connect_closing(board='owned') as conn:
+        events = [r[0] for r in conn.execute(
+            "SELECT kind FROM task_events WHERE task_id = ? AND kind = 'mapping_defaulted'", (task.id,))]
+    assert events == ['mapping_defaulted']
+
+
+def test_a_card_without_a_mapping_and_no_default_blocks_instead_of_running_the_profile_model(
+        tmp_path, monkeypatch):
+    """A card created by a process that could not read the roles still cannot land on main: with
+    roles configured and no default, dispatch blocks it loudly."""
+    from hermes_state_runtime import RuntimeStoreError
+    from gateway.session_kanban import build_kanban_policy
+    task, _ws, connection, params = _legacy_card(tmp_path, monkeypatch)
+    no_default = {**_MAPPED, 'kanban': {}}
+    with pytest.raises(RuntimeStoreError, match='invalid_kanban_claim'):
+        build_kanban_policy(connection, params, {**_PROFILE, **no_default})
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_connect import connect_closing
+    with connect_closing(board='owned') as conn:
+        blocked = kb.get_task(conn, task.id)
+    assert blocked is not None and blocked.status == 'blocked' and blocked.block_kind == 'needs_input'
 
 
 def test_a_card_whose_mapping_was_removed_blocks_and_a_legacy_card_runs_the_default(tmp_path, monkeypatch):
