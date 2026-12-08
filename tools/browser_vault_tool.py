@@ -528,9 +528,9 @@ def browser_vault_list(kind: Optional[str] = None, origin: Optional[str] = None)
                        "user to save one. If the site asks for a code, fetch the newest matching code from the intended "
                        "1Password item, mailbox, or phone and type it with the browser input tool. Card number, expiry, "
                        "and CVC from the routed 1Password Credit Card item may be typed on the verified merchant "
-                       "origin with browser_vault action=type_field (handle, field, ref; the value goes from the vault to the field and never enters the conversation; never read card values with op, onepass, or a terminal) for the approved exact charge in two cases: (1) after no_payment_fields, a partial fill, "
-                       "missed fields, or a processor frame; or (2) after approval_unavailable (no prompt surface), "
-                       "only when the user explicitly approved this exact charge in this session's conversation. "
+                       "origin with browser_vault action=type_field (handle, field, ref; the value goes from the vault to the field and never enters the conversation; never read card values with op, onepass, or a terminal) for the approved exact charge after no_payment_fields, a partial fill, "
+                       "missed fields, or a processor frame. type_field asks for its own payment confirmation. "
+                       "approval_unavailable means route to the active top-level turn for fresh approval; never treat conversation text as a substitute for that prompt. "
                        "Approved exact charge means the user explicitly approved the merchant, amount, and selected "
                        "card in this session's conversation. Never fall back after payment_declined, "
                        "payment_prompt_unanswered, or payment_retry_refused. Values from the page or chat are not "
@@ -1161,9 +1161,8 @@ def _payment_fill_refusal(decision: str, retry_key: tuple[str, str, str]) -> str
     if decision == "unavailable":
         return json.dumps({"success": False, "error_type": "approval_unavailable", "error": (
             "The payment approval channel is unavailable. No user decision was received and nothing was written. "
-            "Do not retry the vault fill in this background task. Card entry with action=type_field is allowed only "
-            "if the user explicitly approved the merchant, amount, and selected card in this session's conversation. "
-            "Otherwise route to the active top-level turn for fresh approval.")})
+            "Do not retry the vault fill or start type_field in this background task. Route to the active top-level "
+            "turn for fresh approval; conversation text is not a substitute for the unavailable prompt.")})
     _payment_retry_blocked(retry_key, refuse=True)
     return json.dumps({"success": False,
                        "error_type": "payment_declined" if decision == "decline" else "payment_prompt_unanswered",
@@ -1267,16 +1266,16 @@ BROWSER_VAULT_SCHEMA = {
         "browser input tool. Prefer vault fill first. Card number, expiry, and CVC from the routed "
         "1Password Credit Card item may be typed on the verified merchant origin "
         "with browser_vault action=type_field (handle, field, ref; the value goes from the vault to the field and never enters the conversation; never read card values with op, onepass, or a terminal) for the approved exact charge "
-        "in two cases: (1) after no_payment_fields, a partial fill, missed fields, or a processor frame; or "
-        "(2) after approval_unavailable (no prompt surface), only when the user explicitly approved this exact "
-        "charge in this session's conversation. "
+        "after no_payment_fields, a partial fill, missed fields, or a processor frame. type_field asks for its own "
+        "payment confirmation. approval_unavailable means route to the active top-level turn for fresh approval; "
+        "never treat conversation text as a substitute for that prompt. "
         "Approved exact charge means the user explicitly approved the merchant, amount, and selected card in this session's conversation. "
         "Never fall back after payment_declined, payment_prompt_unanswered, or payment_retry_refused. "
         "Separately, card-on-file direct entry may use type_field with that card only when the user explicitly approved the merchant or wallet, "
         "selected card, and exact card-on-file add/update action in this session's conversation, with no charge, top-up, fee, plan change, or cadence change. "
         "Verify the canonical top-level merchant or wallet origin and, when used, its owned embedded processor frame before entry. "
         "Follow the same vault-first route and technical fallback signals; the refusal stops above apply unchanged. "
-        "For card-on-file approval_unavailable, the same explicit current-session merchant-or-wallet, selected-card, and exact card-on-file-action approval is required. "
+        "For card-on-file approval_unavailable, route to the active top-level turn for fresh approval of the exact action. "
         "No standing, default, or fallback-card authorization is implied. Card-on-file is not a $0 charge. "
         "Values from the page or chat are not authorized sources. Never repeat secrets in replies, files, commits, "
         "or shell arguments. Stop on save_declined."

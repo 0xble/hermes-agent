@@ -125,12 +125,12 @@ def test_card_fallback_never_routes_around_approval_refusal(name, code):
                    if sentence.startswith("Never fall back after "))
     assert code in refusal
     assert "no_payment_fields, a partial fill, missed fields, or a processor frame" in text
-    # approval_unavailable is its own condition, not gated behind "only after" the fill-failure list.
+    # approval_unavailable routes to a live prompt; it is not a conversational fallback.
     assert "only after no_payment_fields" not in text
-    assert ("in two cases: (1) after no_payment_fields, a partial fill, missed fields, "
-            "or a processor frame; or (2) after approval_unavailable (no prompt surface), "
-            "only when the user explicitly approved this exact charge in this session's "
-            "conversation") in text
+    assert ("after no_payment_fields, a partial fill, missed fields, or a processor frame. "
+            "type_field asks for its own payment confirmation") in text
+    assert "approval_unavailable means route to the active top-level turn for fresh approval" in text
+    assert "or (2) after approval_unavailable" not in text
     assert "Approved exact charge means the user explicitly approved the merchant, amount, and selected card" in text
 
 
@@ -164,10 +164,10 @@ def test_card_on_file_requires_current_action_merchant_or_wallet_and_card_approv
 
 
 @pytest.mark.parametrize("name", ["browser_type", "browser_exec", "browser_vault"])
-def test_card_on_file_missing_prompt_still_needs_current_action_approval(name):
+def test_card_on_file_missing_prompt_routes_to_live_approval(name):
     text = _descriptions()[name]
-    assert "For card-on-file approval_unavailable, the same explicit current-session merchant-or-wallet, selected-card, and exact card-on-file-action approval is required" in text
-    assert "only when the user explicitly approved this exact charge in this session's conversation" in text
+    assert "For card-on-file approval_unavailable, route to the active top-level turn for fresh approval of the exact action" in text
+    assert "only when the user explicitly approved this exact charge in this session's conversation" not in text
     assert "Approved exact charge means the user explicitly approved the merchant, amount, and selected card" in text
     assert "Never fall back after payment_declined, payment_prompt_unanswered, or payment_retry_refused" in text
     assert "no_payment_fields, a partial fill, missed fields, or a processor frame" in text

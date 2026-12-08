@@ -607,7 +607,7 @@ def test_browser_exec_points_at_vision_analyze_only_when_the_session_has_it(monk
             assert "Verify the canonical top-level merchant or wallet origin and, when used, its owned embedded processor frame before entry" in description, name
             assert "no charge, top-up, fee, plan change, or cadence change" in description, name
             assert "same vault-first route and technical fallback signals" in description, name
-            assert "For card-on-file approval_unavailable, the same explicit current-session merchant-or-wallet, selected-card, and exact card-on-file-action approval is required" in description, name
+            assert "For card-on-file approval_unavailable, route to the active top-level turn for fresh approval of the exact action" in description, name
             assert "No standing, default, or fallback-card authorization is implied" in description, name
             assert "Card-on-file is not a $0 charge" in description, name
 

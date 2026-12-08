@@ -48,9 +48,9 @@ def test_close_only_requested_tab_and_read_back(camofox, explicit):
 
 
 @pytest.mark.parametrize("refusal", ["unbound", "sibling", "account", "unknown", "profile", "server",
-                                     "adopted", "protected", "live_protection", "unreadable_protection", "lease", "shared_owner",
+                                     "adopted", "protected", "live_protection", "live_card_protection", "unreadable_protection", "lease", "shared_owner",
                                      "handoff_kept"])
-def test_close_refuses_unowned_scope_without_mutation(camofox, monkeypatch, refusal, tmp_path):
+def test_close_refuses_unowned_scope_without_mutation(camofox, monkeypatch, refusal, tmp_path, request):
     c = camofox
     target = _open(c, account="brianle" if refusal == "handoff_kept" else None)
     from tools import browser_camofox_leases as leases
@@ -68,6 +68,11 @@ def test_close_refuses_unowned_scope_without_mutation(camofox, monkeypatch, refu
         assert record.get("session_key") != c.cf.SHARED_IDENTITY_GROUP
         assert not c.cf._handoffs_in_flight
 
+    def live_card():
+        from agent.redact import clear_vault_date_components, register_vault_card_component
+        register_vault_card_component("exp_month", "07", tab="owner", origin="https://a.example.test")
+        request.addfinalizer(lambda: clear_vault_date_components("owner"))
+
     # Each refusal's setup; a setup returning None keeps the owner's own call.
     setups = {
         "unbound": lambda: ("unbound", {}),
@@ -78,7 +83,8 @@ def test_close_refuses_unowned_scope_without_mutation(camofox, monkeypatch, refu
         "server": lambda: monkeypatch.setenv("CAMOFOX_URL", c.server.url + "/different-origin"),
         "adopted": c.cf._owned_tabs.clear,  # Merely bound, like an adopted user/shared tab.
         "protected": lambda: c.cf.quarantine_current_protected_tab("owner"),
-        "live_protection": lambda: monkeypatch.setattr("agent.redact.has_vault_date_components", lambda task: True),
+        "live_protection": lambda: monkeypatch.setattr("agent.redact.has_vault_scoped_components", lambda task: True),
+        "live_card_protection": live_card,
         "unreadable_protection": lambda: monkeypatch.setattr(c.cf, "_protected_tabs_on_disk", lambda: None),
         "lease": lambda: monkeypatch.setattr(leases, "claim", lambda *args: False),
         "shared_owner": lambda: c.cf._sessions.__setitem__(

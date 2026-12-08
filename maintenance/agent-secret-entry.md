@@ -61,13 +61,13 @@ Unchanged boundaries:
   keys, and Touch ID/Face ID sensor reads remain physical handoffs
   (`no_code_field`).
 
-An upstream overwrite restored a blanket "never type" instruction after an
-earlier dogfood fix. Preserve the useful boundary against page/chat values
-without blocking authorized self-fetched passwords or codes. The owner accepts
-that typed values pass through model context, the session record, and provider
-logs, including card numbers, expiry and CVC. There is no redaction requirement
-or session-record gate. The agents `credentials` skill and shared execution
-instructions own route order and blocker rules.
+Preserve the useful boundary against page/chat values without blocking authorized
+self-fetched passwords or codes. Directly typed passwords and one-time codes pass
+through model context, the session record, and provider logs. Card values are not
+an accepted exposure: `browser_vault action=type_field` moves them from the routed
+1Password item into a verified ref without entering context, and the
+`vault-payment-controls` patch owns card redaction and pixel refusal. The agents
+`credentials` skill and shared execution instructions own route order and blocker rules.
 
 ## Surfaces
 
@@ -78,10 +78,10 @@ instructions own route order and blocker rules.
 `/Users/brianle/Repos/agents/sources/skills/credentials/references/entry.md` and
 `/Users/brianle/Repos/agents/sources/instructions/shared/execution.md`.
 
-The patch changes secret-entry guidance and post-fill routing text, and removes
-a duplicate availability-check wrapper. It changes no fill, redaction, or
-origin-binding enforcement. Browser input previews do not guarantee redaction
-for PAN/CVC-shaped values; that is accepted exposure, not a direct-entry gate.
+This patch changes secret-entry guidance and post-fill routing text. The companion
+`vault-payment-controls` patch owns card entry, redaction, origin binding and pixel
+refusal. Browser input previews do not guarantee redaction for PAN/CVC-shaped values,
+which is why cards use `type_field` instead of value-carrying browser input tools.
 
 ## Verification
 
@@ -100,7 +100,7 @@ scripts/run_tests.sh tests/ci/test_authorized_secret_entry.py \
 Fresh rendered schemas must allow passwords/codes fetched from 1Password, email
 or SMS, plus `type_field` card entry for an approved exact charge on the
 verified merchant origin. Each refusal code must remain excluded from fallback;
-`approval_unavailable` must retain the explicit conversation-approval condition.
+`approval_unavailable` must route to an active top-level turn for a fresh prompt.
 Page/chat values are not authorized sources. The contract test must fail when
 blanket restrictions return while preserving source/destination safeguards, even
 if upstream regenerates prompt snapshots. Run it on every upstream sync.

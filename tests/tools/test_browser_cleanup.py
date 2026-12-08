@@ -105,7 +105,7 @@ class TestBrowserCleanup:
         finally:
             clear_vault_date_components(task)
 
-    def test_failed_card_close_releases_scope_on_force_reap(self):
+    def test_failed_card_close_preserves_scope_until_confirmed_close(self):
         from agent.redact import (
             clear_vault_date_components, has_vault_scoped_components,
             register_vault_card_component,
@@ -113,10 +113,11 @@ class TestBrowserCleanup:
         from tools import browser_tool
 
         task = "card-reap-check"
-        browser_tool._active_sessions[task] = {
+        session = {
             "session_key": task, "session_name": "", "bb_session_id": None,
             "features": {"local": True},
         }
+        browser_tool._active_sessions[task] = session
         register_vault_card_component("exp_month", "07", tab=task, origin="https://checkout.test")
         try:
             with patch("tools.browser_tool_lifecycle._cdp._stop_cdp_supervisor"), \
@@ -124,18 +125,40 @@ class TestBrowserCleanup:
                  patch("tools.browser_tool_lifecycle._session_has_expired", return_value=False), \
                  patch("tools.browser_tool_lifecycle._session._run_browser_command", return_value={"success": False}):
                 bt_lifecycle.cleanup_browser(task)
-            assert task not in browser_tool._active_sessions
-            assert not has_vault_scoped_components(task)
+            assert browser_tool._active_sessions[task] is session
+            assert has_vault_scoped_components(task)
 
-            browser_tool._active_sessions[task] = {
-                "session_key": task, "session_name": "", "bb_session_id": None,
-                "features": {"local": True},
-            }
-            register_vault_card_component("exp_month", "07", tab=task, origin="https://checkout.test")
             with patch("tools.browser_tool_lifecycle._cdp._stop_cdp_supervisor"):
                 bt_lifecycle._force_reap_browser_session(task)
+            assert browser_tool._active_sessions[task] is session
+            assert has_vault_scoped_components(task)
+
+            with patch("tools.browser_tool_lifecycle._cdp._stop_cdp_supervisor"), \
+                 patch("tools.browser_tool_lifecycle._session_has_expired", return_value=False), \
+                 patch("tools.browser_tool_lifecycle._session._run_browser_command", return_value={"success": True}):
+                bt_lifecycle.cleanup_browser(task)
             assert task not in browser_tool._active_sessions
             assert not has_vault_scoped_components(task)
+        finally:
+            clear_vault_date_components(task)
+
+    def test_untracked_card_page_keeps_mark_without_a_confirmed_close(self):
+        """Browser Use local-engine tasks have no tracked session, so cleanup closes nothing:
+        the harness browser may still show the card, and the mark must outlive the call."""
+        from agent.redact import (
+            clear_vault_date_components, has_vault_scoped_components,
+            register_vault_card_component,
+        )
+        from tools import browser_tool
+
+        task = "card-untracked"
+        register_vault_card_component("exp_month", "07", tab=task, origin="https://checkout.test")
+        try:
+            assert task not in browser_tool._active_sessions
+            with patch("tools.browser_tool_lifecycle._cdp._stop_cdp_supervisor"), \
+                 patch("tools.browser_tool_lifecycle._bt._is_camofox_mode", return_value=False):
+                bt_lifecycle.cleanup_browser(task)
+            assert has_vault_scoped_components(task)
         finally:
             clear_vault_date_components(task)
 

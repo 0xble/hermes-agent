@@ -32,13 +32,17 @@ _FIELDS: dict[str, tuple[frozenset[str], Any]] = {
 }
 FIELDS = tuple(_FIELDS)
 
-# One confirmation covers every field of the same card on the same page for a short window,
-# so a four-field processor form asks once, not four times.
+# One confirmation covers a contiguous sequence of fields for the same card on the same page.
+# Any activity refreshes the window, so an abandoned session must confirm again even when an
+# absolute first-fill deadline has already passed.
 _CONSENT_TTL_SECONDS = 600
 _consents: dict[tuple[str, str, str, str], float] = {}
 _consents_lock = threading.Lock()
 
 _FAILED = "Protected card entry failed; take a fresh snapshot and retry with the current ref."
+# The companion's reply codes for its protected route; any other string is collapsed to the
+# generic failure so a page-controlled payload cannot put arbitrary text in error_type.
+_COMPANION_CODES = frozenset({"stale_refs", "protected_type_refused", "protected_type_failed"})
 
 
 def _refuse(error_type: str, error: str) -> str:
@@ -48,15 +52,18 @@ def _refuse(error_type: str, error: str) -> str:
 def _consented(key: tuple[str, str, str, str]) -> bool:
     now = time.monotonic()
     with _consents_lock:
-        for old, expiry in list(_consents.items()):
-            if expiry <= now:
+        for old, last_seen in list(_consents.items()):
+            if now - last_seen > _CONSENT_TTL_SECONDS:
                 del _consents[old]
-        return key in _consents
+        if key not in _consents:
+            return False
+        _consents[key] = now
+        return True
 
 
 def _remember_consent(key: tuple[str, str, str, str]) -> None:
     with _consents_lock:
-        _consents[key] = time.monotonic() + _CONSENT_TTL_SECONDS
+        _consents[key] = time.monotonic()
 
 
 def _target_token(ref: str, tree: str) -> str:
@@ -109,7 +116,8 @@ def _protected_post(browser_key: str, ref: str, text: str, origin: str,
                 return _refuse("unsupported_capability",
                                "The Camofox companion has no protected type route; update it before retrying.")
             code = payload.get("code")
-            return _refuse(code if isinstance(code, str) and code else "protected_type_failed", _FAILED)
+            known = code if isinstance(code, str) and code in _COMPANION_CODES else "protected_type_failed"
+            return _refuse(known, _FAILED)
         except Exception:  # health: allow BLE001 -- transport errors may retain the secret request body
             return _refuse("protected_type_failed", _FAILED)
         if not isinstance(reply, dict):
@@ -222,6 +230,12 @@ def _write(backend, handle: str, meta, field: str, ref: str, page_origin: str,
     return result
 
 
+def _discard_metadata(backend, handle: str) -> None:
+    """Drop the backend's per-fill metadata on any failed write, so it cannot outlive the attempt."""
+    if backend is not None and callable(getattr(backend, "discard_fill_metadata", None)):
+        backend.discard_fill_metadata(handle)
+
+
 @plugin_errors_as_refusal
 def browser_vault_type_field(handle: str, field: str, ref: str, task_id: Optional[str] = None) -> str:
     """Type one card field from ``handle`` into ``ref`` on the bound merchant page or its processor frame."""
@@ -244,13 +258,13 @@ def browser_vault_type_field(handle: str, field: str, ref: str, task_id: Optiona
         page_origin, meta = _authorize(backend, handle, meta, browser_key, effective_task_id)
         result = _write(backend, handle, meta, field, ref, page_origin, browser_key, effective_task_id)
     except _Refused as refused:
-        if backend is not None and callable(getattr(backend, "discard_fill_metadata", None)):
-            backend.discard_fill_metadata(handle)
+        _discard_metadata(backend, handle)
         return refused.payload
     except Exception as exc:  # health: allow BLE001 -- a backend error's text may carry the resolved card
         # Never surface exception text on this path: unlike the sibling fill, this tool's whole
         # purpose is keeping the value out of model context, so the refusal is fixed-text.
         logger.warning("type_field failed before the write: %s", type(exc).__name__)
+        _discard_metadata(backend, handle)
         return _refuse("protected_type_failed", _FAILED)
     filled = result.get("filled") is True
     out = {"success": filled, "field": field, "ref": ref, "control": result.get("kind"), "origin": page_origin,

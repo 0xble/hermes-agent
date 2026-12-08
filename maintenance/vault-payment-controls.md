@@ -50,7 +50,8 @@ snapshot ref through Camofox `/type` `mode=protected`
 origin is pinned, the ref's document must be the merchant or an allowed processor
 behind merchant or processor frames only, native expiry selects resolve one
 matching option, and the reply is only whether the field holds the value. It
-takes the same payment confirmation, once per card and page, and refuses a ref
+takes the same payment confirmation, once per card and page while activity continues,
+and asks again after 10 minutes idle. It refuses a ref
 that is not a card field of that kind. Card fills, `type_field` and typed card
 numbers mark the browser session so screenshots and vision refuse until the task
 ends, because pixels cannot be masked.

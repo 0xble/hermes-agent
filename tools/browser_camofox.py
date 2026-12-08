@@ -629,7 +629,7 @@ def _delete_owned_tabs(task_id: Optional[str]) -> None:
     from tools import browser_camofox_leases as leases
     task = task_id or "default"
     candidates = []
-    from agent.redact import has_vault_date_components
+    from agent.redact import has_vault_scoped_components
     with _sessions_lock:
         protected = _protected_tabs_on_disk()
         if protected is None:
@@ -638,7 +638,7 @@ def _delete_owned_tabs(task_id: Optional[str]) -> None:
         # task's protection keeps an owned tab open; after close/drop no reader needs it.
         live_protected = {
             session["tab_id"] for owner, session in _sessions.items()
-            if session.get("tab_id") and (has_vault_date_components(owner)
+            if session.get("tab_id") and (has_vault_scoped_components(owner)
                                          or _protected_tab_owners.get(session["tab_id"]) == owner)
         }
         live_protected |= {tab_id for tab_id, owner in _protected_tab_owners.items()
@@ -843,9 +843,9 @@ def _release_unused_tab_lease(tab_id: Optional[str], user_id: str) -> None:
 def _drop_session_locked(key: str) -> Optional[dict[str, Any]]:
     """Remove a session (caller holds the lock); quarantine a protected managed tab before
     dropping its scope."""
-    from agent.redact import clear_vault_date_components, has_vault_date_components
+    from agent.redact import clear_vault_date_components, has_vault_scoped_components
     session = _sessions.pop(key, None)
-    if session and session.get("tab_id") and has_vault_date_components(key):
+    if session and session.get("tab_id") and has_vault_scoped_components(key):
         _quarantine_protected_tab(session["tab_id"])
     for tab_id in [t for t, owner in _protected_tab_owners.items() if owner == key]:
         del _protected_tab_owners[tab_id]
@@ -898,12 +898,12 @@ def carry_task_binding(old_task_id: str, new_task_id: str, *, move: bool = False
     and is detached from the new id."""
     if not old_task_id or not new_task_id or old_task_id == new_task_id:
         return
-    from agent.redact import has_vault_date_components
+    from agent.redact import has_vault_scoped_components
     with _sessions_lock:
         old = _sessions.get(old_task_id)
         if old is None or not old.get("managed") or new_task_id in _sessions:
             return
-        protected = bool(old.get("tab_id")) and has_vault_date_components(old_task_id)
+        protected = bool(old.get("tab_id")) and has_vault_scoped_components(old_task_id)
         old["superseded"] = True
         # A protected tab stays with the id that holds its protection; the continuation keeps
         # only the account and rebinds by navigating.
@@ -1122,12 +1122,12 @@ def camofox_handoff(account: str, task_id: Optional[str] = None, release: bool =
             # earlier task or before a restart) must never become this task's model-readable
             # tab: its protection state is gone, so reads and screenshots would expose it.
             # Only the task that still holds that tab's live protection may keep it.
-            from agent.redact import has_vault_date_components
+            from agent.redact import has_vault_scoped_components
             with _sessions_lock:
                 quarantined = _protected_tabs_on_disk()
                 is_protected = quarantined is None or tab_id in (_protected_tab_ids | quarantined)
                 owns_protection = (_protected_tab_owners.get(tab_id) == (task_id or "default")
-                                   and has_vault_date_components(task_id or "default"))
+                                   and has_vault_scoped_components(task_id or "default"))
                 from tools import browser_camofox_leases as leases
                 bound_to_other = any(other is not session and tab_id in _session_tab_ids(other)
                                      for other in _sessions.values())
@@ -1427,7 +1427,7 @@ def camofox_close_tab(task_id: Optional[str] = None, tab_id: Optional[str] = Non
     Fence it exactly as cleanup does, but require a validated GET /tabs readback.
     Failed or ambiguous closure retains ownership so the caller can retry safely.
     """
-    from agent.redact import has_vault_date_components
+    from agent.redact import has_vault_scoped_components
     from tools import browser_camofox_leases as leases
     from urllib.parse import quote
 
@@ -1452,7 +1452,7 @@ def camofox_close_tab(task_id: Optional[str] = None, tab_id: Optional[str] = Non
                 or (server, session["user_id"], target) in _closing_tabs):
             return tool_error("Tab is unavailable or was not created by this browser task", success=False, closed=False)
         protected = _protected_tabs_on_disk()
-        if protected is None or target in (protected | _protected_tab_ids) or has_vault_date_components(task):
+        if protected is None or target in (protected | _protected_tab_ids) or has_vault_scoped_components(task):
             return tool_error("Cannot close a tab while protected browser data is active", success=False, closed=False)
         user = record["user_id"]
         if not leases.claim(server, user, target):
@@ -1548,7 +1548,7 @@ def camofox_tabs(tab_id: Optional[str] = None, task_id: Optional[str] = None) ->
         tabs = _get("/tabs", params=_user_params(session)).get("tabs")
         if not isinstance(tabs, list):
             return tool_error("Camofox did not return a tab list", success=False)
-        from agent.redact import has_vault_date_components
+        from agent.redact import has_vault_scoped_components
         from tools import browser_camofox_leases as leases
         with _sessions_lock:
             if _sessions.get(task) is not session:
@@ -1565,7 +1565,7 @@ def camofox_tabs(tab_id: Optional[str] = None, task_id: Optional[str] = None) ->
             refused |= {tab for server, user, tab in _closing_tabs
                         if server == get_camofox_url() and user == session["user_id"]}
             # Protected scoped data belongs to the task, not to an arbitrary selected tab.
-            if has_vault_date_components(task):
+            if has_vault_scoped_components(task):
                 return tool_error("Cannot list or switch tabs while protected browser data is active", success=False)
             by_id = {tab["tabId"]: tab for tab in tabs if isinstance(tab, dict)
                      and isinstance(tab.get("tabId"), str) and tab["tabId"]}

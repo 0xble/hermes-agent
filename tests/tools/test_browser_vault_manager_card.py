@@ -132,7 +132,7 @@ def test_card_fill_scopes_low_entropy_values_but_not_pan_or_cvc(monkeypatch):
         assert redact.redact_registered_vault_values(log, tab="elsewhere", origin="https://shop.test") == log
         assert redact.redact_registered_vault_values(log, tab="sidecar", origin="https://other.test") == log
         assert redact.redact_sensitive_text(log, force=True) == log
-        assert not redact.has_vault_date_components("sidecar")  # card metadata must not block pixels
+        assert not redact.has_vault_date_components("sidecar")  # card metadata is not a protected date
         page = 'name=A User zip=94110 month=7 padded=07 year=2029 short=29 n=1708 x94110y'
         with patch.object(browser_vault_tool, "_current_page_origin", return_value="https://other.test"):
             assert json.loads(scrub_browser_result("browser_snapshot", json.dumps({"snapshot": page}), "sidecar"))["snapshot"] == page
@@ -303,13 +303,13 @@ def test_card_retry_guard_expires_and_is_session_scoped():
         assert not vault._payment_retry_blocked(key)
 
 
-def test_manager_card_approval_unavailable_requires_exact_conversation_approval():
+def test_manager_card_approval_unavailable_routes_to_live_prompt():
     raw, prompts, secret_exprs = _run_fill("https://shop.test/checkout", decision="unavailable")
     out = json.loads(raw)
     assert out["success"] is False and out["error_type"] == "approval_unavailable"
-    assert "explicitly approved the merchant, amount, and selected card" in out["error"]
-    assert "this session's conversation" in out["error"]
-    assert "Otherwise route to the active top-level turn for fresh approval" in out["error"]
+    assert "Do not retry the vault fill or start type_field" in out["error"]
+    assert "active top-level turn for fresh approval" in out["error"]
+    assert "conversation text is not a substitute" in out["error"]
     assert prompts == ["Fill payment card 'Amex' on https://shop.test"] and not secret_exprs
 
 

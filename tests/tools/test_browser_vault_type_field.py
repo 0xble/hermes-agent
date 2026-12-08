@@ -1,5 +1,6 @@
 """browser_vault action=type_field writes one card field from a handle into a ref without exposing it."""
 import json
+import time
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -62,7 +63,7 @@ def _reset():
 
 
 def _run(field, ref, *, decision="accept", reply=None, error=None, tree=TREE, page=PAGE, calls=None,
-         backend=None, pages=None):
+         backend=None, pages=None, now=None):
     from tools import browser_camofox as camofox
     from tools import browser_vault_tool
     from tools.browser_vault_type_field import browser_vault_type_field
@@ -92,6 +93,7 @@ def _run(field, ref, *, decision="accept", reply=None, error=None, tree=TREE, pa
          patch.object(camofox, "_snapshot_data", return_value={"snapshot": tree}), \
          patch.object(camofox, "_request", side_effect=fake_request), \
          patch.object(browser_vault_tool, "_eval_js", side_effect=fake_eval), \
+         patch("tools.browser_vault_type_field.time.monotonic", return_value=now) if now is not None else patch("tools.browser_vault_type_field.time.monotonic", wraps=time.monotonic), \
          patch("tools.approval_prompt.request_elicitation_consent",
                side_effect=lambda message, *a, **k: prompts.append(message) or decision):
         raw = browser_vault_type_field("mg:card", field, ref)
@@ -120,6 +122,19 @@ def test_types_processor_frame_fields_and_confirms_once():
     _, prompts3, _ = _run("cvc", "f1e5", calls=calls)
     assert prompts2 == [] and prompts3 == []  # same card and page: one confirmation
     assert calls[1][2]["text"] == "07" and calls[2][2]["text"] == "9876"
+
+
+def test_card_confirmation_expires_after_inactivity_not_elapsed_activity():
+    calls = []
+    for field, ref, now in [
+        ("card_number", "f1e2", 100.0),
+        ("exp_month", "f1e3", 400.0),
+        ("exp_year", "f1e4", 700.0),
+        ("cvc", "f1e5", 1400.0),
+    ]:
+        _, prompts, _ = _run(field, ref, calls=calls, now=now)
+        assert len(prompts) == (1 if field in ("card_number", "cvc") else 0)
+    assert len(calls) == 4
 
 
 def test_card_values_are_redacted_and_pixels_refused_after_entry():
@@ -164,6 +179,32 @@ def test_old_companion_without_protected_mode_is_reported():
     response.json.return_value = {"error": "mode must be 'fill' or 'keyboard'"}
     raw, _, _ = _run("cvc", "f1e5", error=requests.HTTPError("400", response=response))
     assert json.loads(raw)["error_type"] == "unsupported_capability"
+
+
+@pytest.mark.parametrize("code", ["stale_refs", "protected_type_refused", "4111111111111111 is not a code", ["x"], None])
+def test_companion_error_code_is_an_allowlist_not_free_text(code):
+    """error_type comes from a fixed set; a companion payload cannot put other text there."""
+    response = MagicMock(status_code=422)
+    response.json.return_value = {"error": "refused", "code": code}
+    raw, _, _ = _run("card_number", "f1e2", error=requests.HTTPError("boom", response=response))
+    out = json.loads(raw)
+    assert out["error_type"] == (code if code in ("stale_refs", "protected_type_refused") else "protected_type_failed")
+    _no_card_values(raw)
+
+
+def test_any_failed_write_discards_per_fill_metadata():
+    discarded = []
+
+    class _Exploding(_Manager):
+        def resolve_secret(self, handle):
+            raise RuntimeError("backend echoed 4111111111111111")
+
+        def discard_fill_metadata(self, handle=None):
+            discarded.append(handle)
+
+    raw, _, calls = _run("card_number", "f1e2", backend=_Exploding())
+    assert json.loads(raw)["error_type"] == "protected_type_failed"
+    assert discarded == ["mg:card"] and calls == []
 
 
 def test_unfilled_field_is_not_success():
