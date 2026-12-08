@@ -1058,8 +1058,10 @@ def code_health_base() -> str:
     """
     merge_base = git('merge-base', 'origin/main', 'HEAD').strip()
     records = git('log', '--first-parent', '--format=%H%x00%s', f'{merge_base}..HEAD')
-    fields = records.rstrip('\n').split('\0') if records.strip() else []
-    for sha, subject in zip(fields[0::2], fields[1::2]):
+    for record in records.splitlines():
+        sha, separator, subject = record.partition('\0')
+        if not separator:
+            continue
         if _UPSTREAM_RELEASE_MERGE.match(subject):
             return sha
     return merge_base

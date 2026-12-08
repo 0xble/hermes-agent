@@ -109,7 +109,7 @@ jobs:
       - name: Code health ratchet (blocking)
         shell: bash
         run: |
-          base=$(git merge-base origin/main HEAD)
+          base=$(python3 -c 'from scripts.ci.portable import code_health_base; print(code_health_base())')
           git show "origin/main:scripts/ci/prefetch_tree.py" > "$RUNNER_TEMP/prefetch_tree.py"
           python3 "$RUNNER_TEMP/prefetch_tree.py" "$base"
           uv run --no-project --python 3.14.7 --with "$(python3 -m scripts.code_health --print-pins)" \
