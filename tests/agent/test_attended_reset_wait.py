@@ -82,7 +82,6 @@ def _drive(agent: AIAgent, behaviour, *, steer_during_wait: str | None = None):
             slices.append(wait)
             if steer_during_wait is not None and len(slices) == 2:
                 agent_._pending_steer = steer_during_wait
-        return None
 
     fb_client = MagicMock()
     fb_client.api_key, fb_client.base_url = "fallback-key-abcdef12", _FALLBACK_BASE
@@ -122,7 +121,7 @@ def _every_route_cooling_until(reset_in: int):
 
 def test_every_route_cooling_for_under_20_minutes_waits_then_succeeds():
     agent = _agent()
-    result, calls, slices, statuses, clock = _drive(agent, _every_route_cooling_until(300))
+    result, calls, slices, statuses, _clock = _drive(agent, _every_route_cooling_until(300))
 
     assert result["completed"] is True and result["final_response"].startswith("served by")
     assert "fallback chain" not in result["final_response"]
@@ -135,7 +134,7 @@ def test_every_route_cooling_for_under_20_minutes_waits_then_succeeds():
 
 def test_reset_past_20_minutes_fails_at_once_and_names_the_reset_time():
     agent = _agent()
-    result, calls, slices, statuses, _clock = _drive(agent, _every_route_cooling_until(3 * 3600))
+    result, _calls, slices, statuses, _clock = _drive(agent, _every_route_cooling_until(3 * 3600))
 
     assert slices == [] and statuses == []
     assert result["completed"] is False
@@ -159,7 +158,7 @@ def test_budget_spent_across_repeated_waits_fails_as_before():
 
 def test_new_message_during_the_wait_cancels_it_and_is_handed_on():
     agent = _agent()
-    result, calls, slices, statuses, _clock = _drive(
+    result, _calls, slices, _statuses, _clock = _drive(
         agent, _every_route_cooling_until(600), steer_during_wait="actually use the other repo",
     )
 
@@ -173,7 +172,7 @@ def test_new_message_during_the_wait_cancels_it_and_is_handed_on():
 @pytest.mark.parametrize("platform", ["cron", "subagent"])
 def test_unattended_turns_keep_failing_over_without_waiting(platform):
     agent = _agent(platform)
-    result, _calls, slices, statuses, _clock = _drive(agent, _every_route_cooling_until(300))
+    _result, _calls, slices, statuses, _clock = _drive(agent, _every_route_cooling_until(300))
 
     assert slices == [] and statuses == []
 
@@ -181,7 +180,7 @@ def test_unattended_turns_keep_failing_over_without_waiting(platform):
 def test_kanban_worker_turn_never_waits(monkeypatch):
     monkeypatch.setattr("agent.delegation_context.owned_kanban_task", lambda: "t_worker")
     agent = _agent()
-    result, _calls, slices, statuses, _clock = _drive(agent, _every_route_cooling_until(300))
+    _result, _calls, slices, statuses, _clock = _drive(agent, _every_route_cooling_until(300))
 
     assert slices == [] and statuses == []
 
@@ -219,3 +218,12 @@ def test_budget_config_default_is_20_minutes():
     assert DEFAULT_CONFIG["agent"]["attended_reset_wait_seconds"] == 1200
     assert wait_mod.wait_budget_seconds(SimpleNamespace(_attended_reset_wait_s=1200)) == 1200.0
     assert wait_mod.wait_budget_seconds(SimpleNamespace(_attended_reset_wait_s=0)) == 0.0
+
+
+def test_clock_text_has_no_leading_zero():
+    from datetime import UTC, datetime
+
+    epoch = datetime(2026, 12, 8, 9, 5, tzinfo=UTC).timestamp()
+    text = wait_mod._clock_text(epoch)
+
+    assert text[0] != "0" and text.endswith(("AM", "PM")) and ":05 " in text
