@@ -25,9 +25,13 @@
   tests/cron/test_cron_script.py
   tests/cron/test_scheduler_cron_session_isolation.py
   tests/cron/test_script_context_propagation.py`.
-- **Contract tests:** The focused files above cover migration, exact-run write
-  fencing, the real owner-admission boundary, CLI and tool creation, stale-origin
-  rejection, isolated cron bindings, and sanitized script subprocesses.
+- **Contract tests:** `tests/gateway/test_session_kanban_worker_session.py`,
+  `tests/hermes_cli/test_kanban_cli_creator_session.py`,
+  `tests/cron/test_scheduler_cron_session_isolation.py` and
+  `tests/cron/test_script_context_propagation.py`. They cover migration,
+  exact-run write fencing, the real owner-admission boundary, CLI and tool
+  creation, stale-origin rejection, isolated cron bindings, and sanitized script
+  subprocesses.
 - **Retire when:** Upstream persists worker/card provenance and exports cron job
   identity with equivalent isolation and stale-id behavior.
 - **Rollback:** Revert commits carrying `Fork-Patch: trail-session-identity`.
