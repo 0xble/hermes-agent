@@ -588,12 +588,13 @@ class SessionAuthority:
         from gateway.session_pause_announce import schedule_pause_announcement
         schedule_pause_announcement(self, ref, reason)
 
-    async def admit_automation(self, adapter, event, identity, replaces=None, fold=None, *, authorize_write=None, owned_work=False):
+    async def admit_automation(self, adapter, event, identity, replaces=None, fold=None, *, authorize_write=None, owned_work=False, relay_topic=False):
         from gateway.admission_canary import refusal_evidence
         from gateway.session_automation import admit_automation
         with refusal_evidence('automation', identity):
             return await admit_automation(self, adapter, event, identity, replaces, fold,
-                                          authorize_write=authorize_write, owned_work=owned_work)
+                                          authorize_write=authorize_write, owned_work=owned_work,
+                                          relay_topic=relay_topic)
 
     async def admit_native(self, event):
         """Await current connector policy, then commit before ACK or scheduling execution."""
