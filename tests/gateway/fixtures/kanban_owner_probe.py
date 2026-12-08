@@ -159,7 +159,7 @@ def main():
                         run_metadata=kb._json_dict(run['metadata']), rate_limited=swept.rate_limited,
                         cooldown=dispatch.check_respawn_guard(conn, tid))
                     if peer.mode in {'rate_limit', 'billing'}:
-                        assert task.status == 'ready' and task.consecutive_failures == 0 and run['outcome'] == 'rate_limited', receipt
+                        assert task.status == 'scheduled' and task.consecutive_failures == 0 and run['outcome'] == 'rate_limited', receipt  # parked until the cooldown, not relaunched
                         assert receipt['client_exit'] == ('rate_limited', kb.KANBAN_RATE_LIMIT_EXIT_CODE), receipt
                         assert receipt['cooldown'] == 'rate_limit_cooldown', receipt
                     elif peer.mode == 'crash':

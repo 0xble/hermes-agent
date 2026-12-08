@@ -56,17 +56,21 @@ def resolve_deadline(reason: Optional[str], until: Optional[str]) -> Optional[in
     return parse_until_iso(match.group(1)) if match else None
 
 
-def _park_resume_lane(conn: sqlite3.Connection, task_id: str) -> str:
-    """The lane the card's newest ``scheduled`` park said to resume in (``retry_status`` in the
-    event payload), else ``ready``. Only ``park_rate_limited`` writes it: a manual
-    ``schedule_task`` park never leaves ``review`` and keeps waking to ``ready``."""
+def _park_payload(conn: sqlite3.Connection, task_id: str) -> dict:
+    """The newest ``scheduled`` event's payload (``{}`` when none). ``park_rate_limited`` stamps
+    ``reason`` and ``retry_status`` here; a manual ``schedule_task`` park never leaves ``review``
+    and carries neither, so it keeps waking to ``ready`` and forgiving failures."""
     row = conn.execute(
         "SELECT payload FROM task_events WHERE task_id = ? AND kind = 'scheduled' "
         "ORDER BY id DESC LIMIT 1", (task_id,),
     ).fetchone()
     from hermes_cli import kanban_db as _kb
-    payload = _kb._json_dict(_kb._row_get(row, "payload"))
-    return str(payload.get("retry_status") or "ready")
+    return _kb._json_dict(_kb._row_get(row, "payload")) if row else {}
+
+
+def park_resume_lane(conn: sqlite3.Connection, task_id: str) -> str:
+    """The lane a ``scheduled`` card resumes in: ``review`` for a rate-limited reviewer."""
+    return "review" if _park_payload(conn, task_id).get("retry_status") == "review" else "ready"
 
 
 def wake_due_scheduled(conn: sqlite3.Connection, now: int) -> int:
@@ -85,12 +89,16 @@ def wake_due_scheduled(conn: sqlite3.Connection, now: int) -> int:
             note="invariant recovery on scheduled wake",
         )
         landing = _kb._landing_status_after_parents(conn, task_id)
-        if landing == "ready" and _park_resume_lane(conn, task_id) == "review":
+        payload = _park_payload(conn, task_id)
+        if landing == "ready" and payload.get("retry_status") == "review":
             # A rate-limited reviewer wakes back into its own lane, never the implementation's.
             landing = "review"
+        # A quota-wall park never counted a failure, so its wake must not forgive earlier ones.
+        reset = "" if payload.get("reason") == "rate_limited" else (
+            ", consecutive_failures = 0, last_failure_error = NULL")
         conn.execute(
-            "UPDATE tasks SET status = ?, scheduled_until = NULL, current_run_id = NULL, "
-            "consecutive_failures = 0, last_failure_error = NULL WHERE id = ?", (landing, task_id),
+            "UPDATE tasks SET status = ?, scheduled_until = NULL, current_run_id = NULL"
+            + reset + " WHERE id = ?", (landing, task_id),
         )
         _kb._append_event(conn, task_id, "unblocked", {
             "reason": "scheduled deadline elapsed", "status": landing,
@@ -163,8 +171,14 @@ def _canonical_routes(
     if model_override or provider_override:
         fields, _ = card_launch_route(model_override, provider_override, None, config)
     else:
+        fields = {}
+    if not fields.get("provider") or not fields.get("model"):
+        # A raw model pin runs on the profile's provider; no pin runs the profile default.
         route = resolve_default_route(config)
-        fields = {"model": route.model, "provider": route.provider, "base_url": route.base_url}
+        fields = {
+            "model": fields.get("model") or route.model, "provider": route.provider,
+            "base_url": route.base_url,
+        }
     routes: list[tuple[str, str, str]] = []
     for entry in [fields, *get_fallback_chain(config)]:
         provider = str(entry.get("provider") or "").strip().lower()
@@ -197,19 +211,19 @@ def earliest_route_reset(
     from hermes_cli.kanban_db_dispatch import _worker_profile_scope
     from hermes_cli.profiles import normalize_profile_name, resolve_profile_env
 
-    scope: Any = contextlib.nullcontext()
-    if assignee:
-        try:
-            scope = _worker_profile_scope(resolve_profile_env(normalize_profile_name(assignee)))
-        except FileNotFoundError:
-            pass  # no profile dir: the ambient config, as _assignee_review_skill falls back
     try:
-        with scope:
+        scope: Any = contextlib.nullcontext()
+        if assignee:
+            try:
+                scope = _worker_profile_scope(resolve_profile_env(normalize_profile_name(assignee)))
+            except FileNotFoundError:
+                pass  # no profile dir: the ambient config, as _assignee_review_skill falls back
+        with scope:  # the store path (HERMES_HOME) is the assignee's too, so read it in scope
             from hermes_cli.config import load_config_readonly
             routes = _canonical_routes(model_override, provider_override, load_config_readonly() or {})
-        if not routes:
-            return None
-        _, reset_at = earliest_available(routes, now=now)
+            if not routes:
+                return None
+            _, reset_at = earliest_available(routes, now=now)
         return reset_at
     except Exception:
         # A dispatcher tick must never fail on this read; the traceback is kept so a card that

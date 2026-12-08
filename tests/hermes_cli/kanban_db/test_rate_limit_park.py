@@ -168,3 +168,76 @@ def test_cooldown_zero_keeps_the_legacy_immediate_requeue(kanban_home, monkeypat
         task = _task(conn, tid)
         assert (task.status, task.scheduled_until) == ("ready", None)
         assert kbd.check_respawn_guard(conn, tid) is None
+
+
+def test_rate_limit_wake_keeps_the_failure_streak_a_crash_started(kanban_home, monkeypatch, quota_wall):
+    """A quota-wall park never counted a failure, so its wake must not forgive one: a card that
+    alternates crashes and rate-limit exits still reaches the breaker."""
+    start = 1_700_000_000
+    clock = _clock(monkeypatch, start)
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="rl-streak", assignee="a")
+        conn.execute("UPDATE tasks SET consecutive_failures = 2 WHERE id = ?", (tid,))
+        conn.commit()
+        _hit_quota_wall(conn, tid, quota_wall, 0)
+        clock["t"] = start + 300
+        kb.recompute_ready(conn)
+        task = _task(conn, tid)
+        assert (task.status, task.consecutive_failures) == ("ready", 2)
+
+
+def test_unblocking_a_parked_reviewer_resumes_review_not_implementation(kanban_home, monkeypatch, quota_wall):
+    """An operator unblock of a rate-limited reviewer's park lands it back in ``review``."""
+    _clock(monkeypatch, 1_700_000_000)
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="rl-unblock", assignee="a")
+        claimed = kb.claim_task(conn, tid)
+        assert kb.request_review(conn, tid, summary="done", reviewer="r", expected_run_id=claimed.current_run_id)
+        assert kb.claim_review_task(conn, tid, claimer=f"{quota_wall}:r0") is not None
+        conn.execute("UPDATE tasks SET worker_pid = 71001 WHERE id = ?", (tid,))
+        conn.commit()
+        kbd._record_worker_exit(71001, kb.KANBAN_RATE_LIMIT_EXIT_CODE << 8)
+        kbd.detect_crashed_workers(conn)
+        assert _task(conn, tid).status == "scheduled"
+        assert kb.unblock_task(conn, tid)
+        assert _task(conn, tid).status == "review"
+
+
+def test_cooldown_records_are_read_from_the_assignees_profile(kanban_home, monkeypatch):
+    """The shared store lives under the profile's HERMES_HOME: a card assigned to another
+    profile is parked by THAT profile's record, not the dispatcher's."""
+    from agent.shared_primary_cooldown import arm_cooldown
+    from hermes_cli import kanban_db_schedule as kbs
+
+    _clock(monkeypatch, 1_700_000_000)  # the store drops records already past at the real time
+    route = ("custom", "http://127.0.0.1:9/v1", "glm-profile")
+    profile = kanban_home / "profiles" / "worker"
+    profile.mkdir(parents=True)
+    (profile / "config.yaml").write_text(
+        "model:\n  default: glm-profile\n  provider: custom\n  base_url: http://127.0.0.1:9/v1\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HERMES_HOME", str(profile))
+    arm_cooldown(route, reason="rate_limit", reset_at=1_700_000_500)
+    monkeypatch.setenv("HERMES_HOME", str(kanban_home))
+
+    got = kbs.earliest_route_reset(assignee="worker", model_override=None, provider_override=None, now=1_700_000_000)
+    assert got == 1_700_000_500
+    # The dispatcher's own profile has no record for that route.
+    assert kbs.earliest_route_reset(assignee=None, model_override=None, provider_override=None, now=1_700_000_000) is None
+
+
+def test_invalid_assignee_name_falls_back_instead_of_raising(kanban_home):
+    from hermes_cli import kanban_db_schedule as kbs
+
+    assert kbs.earliest_route_reset(
+        assignee="Not A Valid/Profile!", model_override=None, provider_override=None, now=1_700_000_000,
+    ) is None
+
+
+def test_model_pin_without_provider_keeps_the_profile_provider(kanban_home):
+    from hermes_cli import kanban_db_schedule as kbs
+
+    config = {"model": {"default": "glm-a", "provider": "custom", "base_url": "http://127.0.0.1:9/v1"}}
+    routes = kbs._canonical_routes("glm-pinned", None, config)
+    assert ("custom", "http://127.0.0.1:9/v1", "glm-pinned") in routes
