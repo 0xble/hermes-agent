@@ -16,14 +16,13 @@ import pytest
 from agent import background_admission as ba
 from agent.error_classifier import FailoverReason
 
-_ROUTE = '["custom","http://127.0.0.1:8317/v1","gpt-6.2-sol"]'
-_ACCOUNT = '["custom","http://127.0.0.1:8317/v1"]'
-
-
 def _bg(**extra):
     return SimpleNamespace(
         platform="cron", provider="custom", base_url="http://127.0.0.1:8317/v1", model="gpt-6.2-sol", **extra,
     )
+
+
+_ROUTE, _ACCOUNT = ba._route_domains(_bg())
 
 
 def _limit(key=_ROUTE):
@@ -45,6 +44,16 @@ def _congest(reason=FailoverReason.overloaded, *, started_at=None):
 
 
 # --- the controller ------------------------------------------------------------------------------
+
+def test_the_shared_state_never_names_a_profiles_model_or_endpoint():
+    """The file is shared by every profile on the host (tenancy E2E: no foreign model id)."""
+    agent = _bg()
+    _hold(4)
+    ba.record_congestion(agent, SimpleNamespace(reason=FailoverReason.rate_limit, status_code=429))
+    assert _limit() == 2 and _limit(_ACCOUNT) == 1
+    raw = ba._state_path().read_text(encoding="utf-8")
+    assert "gpt-6.2-sol" not in raw and "127.0.0.1" not in raw
+
 
 def test_a_domain_with_no_congestion_has_no_ceiling():
     _hold(200)
@@ -281,8 +290,8 @@ def test_a_background_turn_waits_for_room_then_runs():
     refusals = []
     real_acquire = ba.try_acquire
 
-    def acquire(agent_, keys):
-        admitted = real_acquire(agent_, keys)
+    def acquire(agent_, keys, labels=None):
+        admitted = real_acquire(agent_, keys, labels)
         if admitted is False:
             refusals.append(keys)
             ba.release_background_attempt(holder, succeeded=True)  # the other attempt finishes

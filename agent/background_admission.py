@@ -22,11 +22,13 @@ Attended and live turns (CLI, TUI, desktop, messaging chats, side questions, any
 steered) never wait and take no permit. Their failures still cut, since they hit the same quota.
 
 State lives under the Hermes root next to the retry budget, so every profile and process on the
-host shares it. Permits held by dead processes or older than ``PERMIT_STALE_S`` are pruned. State
+host shares it. Domains are stored as digests, so the shared file never names a profile's model or
+endpoint; only the owning process's logs carry the readable route. Permits held by dead processes or older than ``PERMIT_STALE_S`` are pruned. State
 errors fail open: the attempt is admitted and a warning is logged.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
@@ -82,13 +84,27 @@ def is_background_turn(agent: Any) -> bool:
     )
 
 
-def _route_domains(agent: Any) -> tuple[str, str]:
-    """``(route, account)`` keys for the route the agent is calling now; never carry credentials."""
+def _route_parts(agent: Any) -> tuple[str, str, str]:
+    """``(provider, endpoint, model)`` the agent is calling now; the endpoint never carries credentials."""
     from agent.shared_primary_cooldown import live_route_from_agent
     provider, _base_url, model = live_route_from_agent(agent)
-    endpoint = endpoint_key(agent)
-    dump = lambda parts: json.dumps(parts, ensure_ascii=True, separators=(",", ":"))
-    return dump([provider, endpoint, model]), dump([provider, endpoint])
+    return provider, endpoint_key(agent), model
+
+
+def _domain_key(*parts: str) -> str:
+    return hashlib.sha256(json.dumps(parts, ensure_ascii=True).encode("utf-8")).hexdigest()[:32]
+
+
+def _route_domains(agent: Any) -> tuple[str, str]:
+    """``(route, account)`` on-disk keys for the route the agent is calling now."""
+    provider, endpoint, model = _route_parts(agent)
+    return _domain_key(provider, endpoint, model), _domain_key(provider, endpoint)
+
+
+def _route_labels(agent: Any) -> tuple[str, str]:
+    """Readable names for ``_route_domains``, for this process's logs only."""
+    provider, endpoint, model = _route_parts(agent)
+    return f"{provider}/{model} at {endpoint}", f"{provider} account at {endpoint}"
 
 
 @contextmanager
@@ -172,7 +188,7 @@ def _limit(record: Optional[dict[str, Any]]) -> Optional[float]:
     return float(limit)
 
 
-def _cut(state: dict[str, Any], key: str, *, started_at: float, now: float, cause: str) -> None:
+def _cut(state: dict[str, Any], key: str, *, label: str, started_at: float, now: float, cause: str) -> None:
     """Halve ``key``'s limit unless this attempt started before its last cut (same epoch)."""
     record = state["domains"].setdefault(key, {})
     cut_at = record.get("cut_at")
@@ -185,11 +201,11 @@ def _cut(state: dict[str, Any], key: str, *, started_at: float, now: float, caus
     record.update(limit=new, successes=0, cut_at=now, updated_at=now)
     logger.warning(
         "Background admission for %s cut to %d (%s; was %s, %d in flight)",
-        key, new, cause, "unlimited" if limit is None else int(limit), _in_flight(state, key),
+        label, new, cause, "unlimited" if limit is None else int(limit), _in_flight(state, key),
     )
 
 
-def _grow(state: dict[str, Any], key: str, *, in_flight: int, now: float) -> None:
+def _grow(state: dict[str, Any], key: str, *, label: str, in_flight: int, now: float) -> None:
     record = state["domains"].setdefault(key, {})
     record["updated_at"] = now
     limit = _limit(record)
@@ -199,7 +215,7 @@ def _grow(state: dict[str, Any], key: str, *, in_flight: int, now: float) -> Non
     successes = (int(prior) if _finite(prior) else 0) + 1
     if successes >= limit:
         record.update(limit=limit + 1, successes=0)
-        logger.info("Background admission for %s grew to %d", key, int(limit + 1))
+        logger.info("Background admission for %s grew to %d", label, int(limit + 1))
     else:
         record["successes"] = successes
 
@@ -212,8 +228,9 @@ def _latency_spiked(record: dict[str, Any], ttfb: float) -> bool:
     return bool(spiked)
 
 
-def try_acquire(agent: Any, keys: tuple[str, ...]) -> Optional[bool]:
-    """Take a permit when every domain in ``keys`` has room; ``None`` when state failed (fail open)."""
+def try_acquire(agent: Any, keys: tuple[str, ...], labels: Optional[tuple[str, ...]] = None) -> Optional[bool]:
+    """Take a permit when every domain in ``keys`` has room; ``None`` when state failed (fail open).
+    ``labels`` name the domains in this process's logs and never reach the shared state."""
     now = time.time()
     try:
         with _locked_state() as state:
@@ -226,7 +243,7 @@ def try_acquire(agent: Any, keys: tuple[str, ...]) -> Optional[bool]:
     except OSError as exc:
         logger.warning("Background admission state failed; admitting: %s", exc)
         return None
-    agent._background_permit = (permit_id, keys)
+    agent._background_permit = (permit_id, keys, labels or keys)
     return True
 
 
@@ -239,7 +256,7 @@ def release_background_attempt(agent: Any, *, succeeded: bool = False) -> None:
     if not held:
         return
     agent._background_permit = None
-    permit_id, keys = held
+    permit_id, keys, labels = held
     started = getattr(agent, "_current_api_request_started_at", None)
     first_chunk = getattr(agent, "_last_api_first_chunk_at", None)
     now = time.time()
@@ -255,9 +272,10 @@ def release_background_attempt(agent: Any, *, succeeded: bool = False) -> None:
             for index, key in enumerate(keys):
                 record = state["domains"].setdefault(key, {"updated_at": now})
                 if index == 0 and ttfb is not None and ttfb >= 0 and _latency_spiked(record, ttfb):
-                    _cut(state, key, started_at=started, now=now, cause=f"first byte after {ttfb:.0f}s")
+                    _cut(state, key, label=labels[index], started_at=started, now=now,
+                         cause=f"first byte after {ttfb:.0f}s")
                 else:
-                    _grow(state, key, in_flight=counts[key], now=now)
+                    _grow(state, key, label=labels[index], in_flight=counts[key], now=now)
     except OSError as exc:
         logger.warning("Background admission release failed: %s", exc)
 
@@ -267,16 +285,16 @@ def record_congestion(agent: Any, classified: Any) -> None:
     reason = getattr(classified, "reason", None)
     if reason not in BUDGET_REASONS:
         return
-    route, account = _route_domains(agent)
-    keys = (route, account) if reason in _ACCOUNT_REASONS else (route,)
+    domains = tuple(zip(_route_domains(agent), _route_labels(agent)))
+    domains = domains if reason in _ACCOUNT_REASONS else domains[:1]
     now = time.time()
     raw_started = getattr(agent, "_current_api_request_started_at", None)
     started = raw_started if _finite(raw_started) else now
     cause = f"{reason.value} {getattr(classified, 'status_code', None) or ''}".strip()
     try:
         with _locked_state() as state:
-            for key in keys:
-                _cut(state, key, started_at=started, now=now, cause=cause)
+            for key, label in domains:
+                _cut(state, key, label=label, started_at=started, now=now, cause=cause)
     except OSError as exc:
         logger.warning("Background admission cut failed: %s", exc)
 
@@ -307,15 +325,15 @@ def admit_background_attempt(
     release_background_attempt(agent)  # a permit an earlier attempt never reached the call with
     if not is_background_turn(agent):
         return None
-    keys = _route_domains(agent)
+    keys, labels = _route_domains(agent), _route_labels(agent)
     deadline = time.monotonic() + REQUEUE_AFTER_S if _fresh_kanban_turn(conversation_history, api_call_count) else None
     waited_since = last_touch = time.monotonic()
     announced = False
-    while is_background_turn(agent) and try_acquire(agent, keys) is False:
+    while is_background_turn(agent) and try_acquire(agent, keys, labels) is False:
         now = time.monotonic()
         if not announced:
             announced = True
-            logger.info("%sBackground admission: waiting for %s capacity", getattr(agent, "log_prefix", ""), keys[0])
+            logger.info("%sBackground admission: waiting for %s capacity", getattr(agent, "log_prefix", ""), labels[0])
         if deadline is not None and now >= deadline:
             logger.warning("%sBackground admission: requeueing fresh Kanban run after %.0fs throttled",
                            getattr(agent, "log_prefix", ""), now - waited_since)
