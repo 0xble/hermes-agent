@@ -1147,10 +1147,13 @@ class GatewayBusySessionMixin(GatewayBusyRestartMixin):
         if preempt:
             logger.info("Typed message preempts autonomous turn for session %s", session_key)
             effective_mode = "steer"
+        _waiting_agent = _busy_state.turn.agent if _busy_state else None
         if (
             event.message_type == MessageType.TEXT
             and self._effective_busy_text_mode(event.source) == "queue"
             and effective_mode != "steer"
+            # A turn only sleeping until a route reopens must not hold new text behind it (#7049).
+            and getattr(_waiting_agent, "_attended_waiting", False) is not True
         ):
             # A retained head cannot absorb a debounce buffer. Keep every arrival
             # in the existing FIFO, including the lock-release/backoff boundary.

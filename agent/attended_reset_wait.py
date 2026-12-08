@@ -85,7 +85,7 @@ def earliest_eligibility_seconds(agent: Any, api_error: Any, error_context: Any)
     each chain entry, and a local cooldown long enough to be a real window. None when none is known."""
     from agent.fallback_cooldown import _provider_reset_delay
     from agent.retry_utils import provider_retry_after_seconds
-    from agent.shared_primary_cooldown import earliest_available, route_from_agent, route_key, _route_fields
+    from agent.shared_primary_cooldown import earliest_available, route_from_agent
 
     delays: list[float] = []
     reset_at = error_context.get("reset_at") if isinstance(error_context, dict) else None
@@ -174,7 +174,8 @@ def _clock_text(epoch: float) -> str:
     from datetime import datetime
     import hermes_time
     stamp = datetime.fromtimestamp(epoch, tz=hermes_time.now().tzinfo)
-    return stamp.strftime("%-I:%M %p")
+    # No "%-I": that flag is a glibc/BSD extension and raises ValueError on Windows.
+    return hermes_time.safe_strftime(stamp, "%I:%M %p").lstrip("0")
 
 
 def _cancelled_result(agent: Any, messages: Any, conversation_history: Any, api_call_count: int) -> dict[str, Any]:
