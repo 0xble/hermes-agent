@@ -1318,9 +1318,13 @@ def camofox_click(ref: str, task_id: Optional[str] = None) -> str:
 @task_pinned
 def camofox_type(ref: str, text: str, task_id: Optional[str] = None) -> str:
     """Type text into an element by ref via Camofox."""
+    from tools.browser_tool import _last_session_key
     from tools.browser_tool_typing import register_typed_card_value, typed_result
     session = None
-    task, origin = task_id or "default", ""
+    origin = ""
+    # Pin the registry key the way every reader resolves it (_last_session_key). The bare task id
+    # would leave a remapped/hybrid-sidecar session's card mark invisible to the pixel guard.
+    task = _last_session_key(task_id or "default")
     try:
         session, blocked = _require_tab(task_id, "type")
         if blocked:

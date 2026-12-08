@@ -73,3 +73,31 @@ def test_camofox_vision_refuses_before_capture_after_card_fill():
             browser_camofox.camofox_vision("what is here?", task_id="checkout")
     assert json.loads(out)["success"] is False
     capture.assert_not_called()
+
+
+def test_camofox_typed_pan_marks_the_remapped_session_key():
+    """The Camofox transport must register under the key the pixel guard resolves.
+
+    A remapped/hybrid-sidecar session marked under the bare task id would leave the
+    screenshot/vision refusal unable to see the card that was just typed.
+    """
+    from agent.redact import clear_vault_redaction_values
+    from tools import browser_camofox
+
+    session = {"user_id": "u", "tab_id": "t"}
+    remap = {"bare": "remapped"}
+    try:
+        with patch.object(bt, "_last_session_key", side_effect=lambda t: remap.get(t, t)), \
+             patch.object(browser_camofox, "_require_tab", return_value=(session, None)), \
+             patch.object(browser_camofox, "_snapshot_data", return_value={"snapshot": ""}), \
+             patch.object(browser_camofox, "_post", return_value={"ok": True}), \
+             patch("tools.browser_vault_tool._current_page_origin", return_value=ORIGIN):
+            out = browser_camofox.camofox_type("e7", TEST_PAN, task_id="bare")
+            assert json.loads(out)["success"] is True
+            # Both the caller's id and the resolved session key must be refused now.
+            assert blocked_protected_date_pixels("bare") is not None
+            assert blocked_protected_date_pixels("remapped") is not None
+            assert blocked_protected_date_pixels("another-task") is None
+    finally:
+        clear_vault_date_components("remapped")
+        clear_vault_redaction_values()

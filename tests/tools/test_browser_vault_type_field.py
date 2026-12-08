@@ -61,7 +61,8 @@ def _reset():
     redact.clear_vault_date_components("default")
 
 
-def _run(field, ref, *, decision="accept", reply=None, error=None, tree=TREE, page=PAGE, calls=None):
+def _run(field, ref, *, decision="accept", reply=None, error=None, tree=TREE, page=PAGE, calls=None,
+         backend=None, pages=None):
     from tools import browser_camofox as camofox
     from tools import browser_vault_tool
     from tools.browser_vault_type_field import browser_vault_type_field
@@ -78,12 +79,19 @@ def _run(field, ref, *, decision="accept", reply=None, error=None, tree=TREE, pa
         response.json.return_value = reply if reply is not None else {"ok": True, "filled": True, "kind": "text"}
         return response
 
-    with patch("agent.vault_backends.backend_for_handle", return_value=_Manager()), \
+    origin_reads = list(pages) if pages else [page]
+
+    def fake_eval(*args):
+        # Repeat the final origin so probes past the scripted sequence stay consistent.
+        value = origin_reads.pop(0) if len(origin_reads) > 1 else origin_reads[0]
+        return {"success": True, "result": value}
+
+    with patch("agent.vault_backends.backend_for_handle", return_value=backend or _Manager()), \
          patch.object(camofox, "is_camofox_mode", return_value=True), \
          patch.object(camofox, "_require_tab", return_value=(session, None)), \
          patch.object(camofox, "_snapshot_data", return_value={"snapshot": tree}), \
          patch.object(camofox, "_request", side_effect=fake_request), \
-         patch.object(browser_vault_tool, "_eval_js", return_value={"success": True, "result": page}), \
+         patch.object(browser_vault_tool, "_eval_js", side_effect=fake_eval), \
          patch("tools.approval_prompt.request_elicitation_consent",
                side_effect=lambda message, *a, **k: prompts.append(message) or decision):
         raw = browser_vault_type_field("mg:card", field, ref)
@@ -178,3 +186,39 @@ def test_dispatcher_routes_type_field():
         out = browser_vault_tool._handle_vault({"action": "type_field", "handle": "mg:card", "field": "cvc", "ref": "f1e5"})
     assert json.loads(out)["success"] is True
     tf.assert_called_once_with(handle="mg:card", field="cvc", ref="f1e5", task_id=None)
+
+
+def test_origin_change_between_approval_and_write_is_refused():
+    """The approved origin is re-probed immediately before the write."""
+    calls = []
+    raw, _, _ = _run("card_number", "f1e2", pages=[PAGE, "https://other.test/billing"], calls=calls)
+    out = json.loads(raw)
+    assert out["error_type"] == "origin_changed"
+    assert calls == []  # nothing was written
+    _no_card_values(raw)
+
+
+def test_backend_exception_text_never_reaches_the_reply():
+    class _Exploding(_Manager):
+        def resolve_secret(self, handle):
+            raise RuntimeError("backend echoed 4111111111111111 and 9876")
+
+    raw, _, calls = _run("card_number", "f1e2", backend=_Exploding())
+    out = json.loads(raw)
+    assert out["success"] is False and out["error_type"] == "protected_type_failed"
+    assert "backend echoed" not in raw
+    _no_card_values(raw)
+    assert calls == []
+
+
+def test_fill_context_exception_is_a_fixed_refusal():
+    class _NoContext(_Manager):
+        def fill_context(self):
+            raise RuntimeError("context broke with 4111111111111111")
+
+    raw, _, calls = _run("cvc", "f1e5", backend=_NoContext())
+    out = json.loads(raw)
+    assert out["success"] is False and out["error_type"] == "protected_type_failed"
+    assert "context broke" not in raw
+    _no_card_values(raw)
+    assert calls == []

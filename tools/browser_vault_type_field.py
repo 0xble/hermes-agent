@@ -9,12 +9,15 @@ merchant origin, and the ref's document must be that origin or an allowed proces
 from __future__ import annotations
 
 import json
+import logging
 import threading
 import time
 from typing import Any, Optional
 
 from hermes_constants import hermes_home_key
 from tools.browser_vault_context import plugin_errors_as_refusal
+
+logger = logging.getLogger(__name__)
 
 # field → (accepted checkout tokens of the target ref, value builder)
 _FIELDS: dict[str, tuple[frozenset[str], Any]] = {
@@ -85,6 +88,13 @@ def _protected_post(browser_key: str, ref: str, text: str, origin: str,
             return _refuse("ref_not_card_field",
                            "That ref is not a card field of this kind in the current snapshot. "
                            "Snapshot again and pass the matching field's ref.")
+        # Re-probe in-repo immediately before the write: the approval and the ref check above were
+        # taken against `origin`, so a navigation between them and this POST must not carry the card.
+        from tools import browser_vault_tool as vault
+        if vault._current_page_origin(browser_key) != origin:
+            return _refuse("origin_changed",
+                           "The page origin changed before the card was written. Navigate back to the "
+                           "approved checkout, take a fresh snapshot, and confirm again.")
         body = {"userId": session["user_id"], "ref": ref, "text": text, "mode": "protected", "merchantOrigin": origin}
         try:
             response = camofox._request("post", camofox._tab_path(session, "type"), json=body)
@@ -228,17 +238,20 @@ def browser_vault_type_field(handle: str, field: str, ref: str, task_id: Optiona
 
     effective_task_id = task_id or "default"
     browser_key = vault._browser_key(effective_task_id)
+    backend = None
     try:
         backend, meta = _card_backend(handle, effective_task_id)
-    except _Refused as refused:
-        return refused.payload
-    try:
         page_origin, meta = _authorize(backend, handle, meta, browser_key, effective_task_id)
         result = _write(backend, handle, meta, field, ref, page_origin, browser_key, effective_task_id)
     except _Refused as refused:
-        if callable(getattr(backend, "discard_fill_metadata", None)):
+        if backend is not None and callable(getattr(backend, "discard_fill_metadata", None)):
             backend.discard_fill_metadata(handle)
         return refused.payload
+    except Exception as exc:  # health: allow BLE001 -- a backend error's text may carry the resolved card
+        # Never surface exception text on this path: unlike the sibling fill, this tool's whole
+        # purpose is keeping the value out of model context, so the refusal is fixed-text.
+        logger.warning("type_field failed before the write: %s", type(exc).__name__)
+        return _refuse("protected_type_failed", _FAILED)
     filled = result.get("filled") is True
     out = {"success": filled, "field": field, "ref": ref, "control": result.get("kind"), "origin": page_origin,
            "backend": backend.name}
