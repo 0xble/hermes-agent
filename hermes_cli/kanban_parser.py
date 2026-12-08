@@ -196,8 +196,12 @@ _SPECS = [
                   f"first failure (no retries), --max-retries 3 allows two retries. Omit to use "
                   f"the dispatcher's kanban.failure_limit config (default "
                   f"{kb.DEFAULT_FAILURE_LIMIT})."),
+        _arg("--mapping", metavar="ROLE",
+             help="Required: the delegation.backends.model_map.options role whose model, reasoning "
+                  "effort and fallback chain run this card (resolved at each dispatch)."),
         _arg("--model", dest="model_override",
-             help="Pin the worker to this model without changing the profile's configured "
+             help="Escape hatch: pin the worker to this model instead of the mapping's model "
+                  "(--mapping is still required). Without changing the profile's configured "
                   "model. A model alias (a model_aliases name, or @name) runs the alias's "
                   "model, provider and reasoning effort; an unknown @name is refused. Combine "
                   "a raw model id with --provider when it belongs to another backend."),
@@ -230,6 +234,8 @@ _SPECS = [
         _PRIORITY,
         _arg("--created-by", help="Creator/anchor profile"),
         _arg("--idempotency-key", help="Dedup key for the root card"),
+        _arg("--mapping", metavar="ROLE",
+             help="Required: the delegation.backends.model_map.options role every swarm card runs on"),
         _json_flag(help="Emit JSON output"),
     ], help="Create a Kanban Swarm v1 graph (parallel workers → verifier → synthesizer)"),
     _cmd("list", [
@@ -258,6 +264,10 @@ _SPECS = [
              help="Provider the model belongs to (worker is spawned with "
                   "--provider <name>). Cleared together with the model."),
     ], help="Set or clear a task's model/provider override (takes effect on the next dispatch)"),
+    _cmd("set-mapping", [
+        _TASK_ID,
+        _arg("mapping", help="delegation.backends.model_map.options role to run the card on"),
+    ], help="Retarget a task to another mapping (takes effect on the next dispatch)"),
     _cmd("reclaim", [_TASK_ID, _RECLAIM_REASON], help="Release an active worker claim on a running task"),
     _cmd("reassign", [
         _TASK_ID,

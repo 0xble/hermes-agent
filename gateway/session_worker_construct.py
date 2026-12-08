@@ -27,6 +27,10 @@ def _fallback_chain(authority, policy):
     takes its frozen explicit snapshot (never the profile); safe mode carries none."""
     if policy.safe_mode:
         return None
+    kanban = json.loads(policy.kanban_json or 'null') or {}
+    if 'fallback_chain' in kanban:
+        # A Kanban card's mapping owns its chain, resolved by the owner at claim time.
+        return kanban['fallback_chain'] or None
     if policy.ignore_user_config:
         from hermes_cli.fallback_config import get_fallback_chain
         return get_fallback_chain(policy.config(authority)) or None
@@ -198,6 +202,12 @@ def route_runtime(policy, frozen, model, key, *, fallback=True):
         return resolve_runtime_with_fallback(frozen, requested=provider,
             explicit_api_key=key, explicit_base_url=launch_url, target_model=model,
             **({'model_pinned': True} if policy_pins_model(policy, frozen) else {}))
+
+
+def chain_ownership(kanban):
+    """Child side: the ``AIAgent`` arguments a Kanban card's chain needs. The mapping's chain is
+    cross-model by design, so the mapping pin must not narrow it to the card's own model."""
+    return {'fallback_chain_owned': True} if 'fallback_chain' in (kanban or {}) else {}
 
 
 def worker_route(policy, construct):

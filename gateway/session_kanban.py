@@ -51,12 +51,31 @@ def build_kanban_policy(connection, params, config):
     except (ValueError, OSError, sqlite3.Error) as exc:
         raise RuntimeStoreError('invalid_kanban_claim') from exc
     cwd = task.workspace_path
+    from hermes_cli.kanban_mapping import MappingError, dispatch_mapping
+    try:
+        mapped, defaulted = dispatch_mapping(task.mapping, task.model_override, config)
+    except MappingError as exc:
+        _block_unresolved_alias(path, task, str(exc))
+        raise RuntimeStoreError('invalid_kanban_claim', field='mapping', detail=str(exc)) from exc
+    if defaulted:
+        _log_default_mapping(path, task, mapped.name)
+    # A raw model_override is the explicit escape hatch: it replaces the mapping's model (and drops its
+    # chain, as any pin does); the mapping still supplies the effort unless the card sets its own.
+    pin_model, pin_provider = task.model_override, task.provider_override
+    if mapped is not None and not pin_model:
+        pin_model, pin_provider = mapped.model, mapped.provider
+    effort = task.reasoning_effort or (mapped.reasoning_effort if mapped is not None else None)
     from hermes_cli.model_alias_runtime import ModelAliasError, card_launch_route
     try:
-        launch, alias = card_launch_route(task.model_override, task.provider_override, task.reasoning_effort, config)
+        launch, alias = card_launch_route(pin_model, pin_provider, effort, config)
     except ModelAliasError as exc:
         _block_unresolved_alias(path, task, str(exc))
         raise RuntimeStoreError('invalid_kanban_claim', field='model_override', detail=str(exc)) from exc
+    mapping_chain = None
+    if mapped is not None and not task.model_override and mapped.fallback_providers is not None:
+        from hermes_cli.fallback_config import get_fallback_chain
+        mapping_chain = get_fallback_chain({**config, 'fallback_providers': mapped.fallback_providers,
+                                            'fallback_model': None})
     params_policy = {'source': 'cli', 'cwd': cwd, **launch}
     private = {}
     policy = build_policy(params_policy, config, private_secrets=private)
@@ -75,13 +94,13 @@ def build_kanban_policy(connection, params, config):
     if checkpoint is not None and checkpoint.get('quota_admission') is not None:
         quota = checkpoint['quota_admission']  # same admission and execution id: never re-rolled
     else:
-        quota = _admit_kanban(connection, params, board, task, policy, config)
+        quota = _admit_kanban(connection, params, board, task, policy, config, mapped=mapped is not None)
     if quota is not None and quota['route'] is not None and (quota['route']['provider'], quota['route']['model']) != (policy.provider, policy.model):
         params_policy = {**params_policy, 'provider': quota['route']['provider'], 'model': quota['route']['model']}
         private = {}
         policy = build_policy(params_policy, config, private_secrets=private)
-    if alias is not None and task.model_override and (alias.base_url or alias.api_key):
-        policy = _pin_alias_credential(policy, private, task.model_override[1:], config)
+    if alias is not None and pin_model and (alias.base_url or alias.api_key):
+        policy = _pin_alias_credential(policy, private, pin_model[1:], config)
     kanban_config = config.get('kanban')
     background_request_class = (
         isinstance(kanban_config, dict) and kanban_config.get('background_request_class') is True
@@ -93,6 +112,8 @@ def build_kanban_policy(connection, params, config):
         max_runtime_seconds=task.max_runtime_seconds, accept_hooks=True,
         background_request_class=background_request_class,
         **({'quota_admission': quota} if quota is not None else {}),
+        **({'mapping': mapped.name} if mapped is not None else {}),
+        **({'fallback_chain': mapping_chain} if mapping_chain is not None else {}),
         **({'resume_session_id': checkpoint['session_id'], 'quota_first_defer_at': checkpoint.get('first_defer_at')}
            if checkpoint is not None else {}))
     context['db'] = str(path)
@@ -128,12 +149,12 @@ def _prior_checkpoint(conn, task):
     return json.loads(row[0]) if row else None
 
 
-def _admit_kanban(connection, params, board, task, policy, config):
+def _admit_kanban(connection, params, board, task, policy, config, *, mapped=False):
     """Session-start family pick for this claim (agent/quota_routing.py), keyed by
     ``(board, task_id, run_id)``: each dispatcher attempt is one logical execution and a retry of the
-    same attempt replays its record. A card model/provider override is an explicit pin."""
+    same attempt replays its record. A card mapping or model/provider override is an explicit pin."""
     from agent import quota_routing as qr
-    if not qr.enabled(config) or task.model_override or task.provider_override:
+    if not qr.enabled(config) or mapped or task.model_override or task.provider_override:
         return None
     from gateway.session_local_recovery import local_identity
     request_id = 'kanban:' + json.dumps([board, task.id, params['run_id']], separators=(',', ':'))
@@ -158,6 +179,20 @@ def _block_unresolved_alias(path, task, reason):
     with connect_closing(path) as conn:
         kb.block_task(conn, task.id, reason=f'model pin cannot run: {reason}', kind='needs_input',
                       expected_run_id=task.current_run_id)
+
+
+def _log_default_mapping(path, task, name):
+    """A card from before mappings were required runs on ``kanban.default_mapping``: record it on the
+    card, once per card rather than once per attempt, so legacy dispatches stay visible without
+    editing the card."""
+    import logging
+    from hermes_cli.kanban_db_connect import connect_closing, write_txn
+    from hermes_cli import kanban_db as kb
+    logging.getLogger(__name__).info('kanban %s has no mapping; dispatching on default mapping %s', task.id, name)
+    with connect_closing(path) as conn, write_txn(conn):
+        if conn.execute("SELECT 1 FROM task_events WHERE task_id = ? AND kind = 'mapping_defaulted' LIMIT 1",
+                        (task.id,)).fetchone() is None:
+            kb._append_event(conn, task.id, 'mapping_defaulted', {'mapping': name}, run_id=task.current_run_id)
 
 
 def _pin_alias_credential(policy, private, name, config):

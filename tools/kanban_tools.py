@@ -445,7 +445,7 @@ _COMMENT_FIELDS = ("author", "body", "created_at")
 _EVENT_FIELDS = ("kind", "payload", "created_at", "run_id")
 _ATTACHMENT_FIELDS = tuple(
     "id filename content_type size uploaded_by stored_path created_at".split())
-_CREATED_FIELDS = ("status", "workspace_kind", "workspace_path", "project_id")
+_CREATED_FIELDS = ("status", "workspace_kind", "workspace_path", "project_id", "mapping")
 
 
 def _fields(obj: Any, names: tuple[str, ...]) -> dict[str, Any]:
@@ -1213,6 +1213,7 @@ def _handle_create(args: dict, **kw) -> str:
             idempotency_key=args.get("idempotency_key"),
             max_runtime_seconds=_opt_int(args.get("max_runtime_seconds")), skills=skills,
             model_override=model_override, provider_override=provider_override,
+            mapping=args.get("mapping"),
             goal_mode=goal_mode, goal_max_turns=_opt_int(args.get("goal_max_turns")),
             completion_contract=args.get("completion_contract"),
             initial_status=str(args.get("initial_status") or "running"),
@@ -1400,9 +1401,32 @@ _TOOLS = (
     ("kanban_unblock", KANBAN_UNBLOCK_SCHEMA, _handle_unblock, "▶"),
     ("kanban_link", KANBAN_LINK_SCHEMA, _handle_link, "🔗"))
 
+def _create_schema_overrides() -> dict | None:
+    """``kanban_create``'s ``mapping`` lists the profile's live roles (enum + one "use when" line each),
+    re-read with the config on every schema build. It is required only while the profile configures
+    roles, so the static schema leaves it out and ``create_task`` enforces it either way."""
+    from hermes_cli.config import load_config_readonly
+    from hermes_cli.kanban_mapping import mapping_guide, mapping_names
+    config = load_config_readonly() or {}
+    names = mapping_names(config)
+    params = {**KANBAN_CREATE_SCHEMA["parameters"]}
+    props = {k: dict(v) for k, v in params["properties"].items()}
+    required = list(params["required"])
+    if not names:
+        props.pop("mapping")
+    else:
+        props["mapping"]["enum"] = names
+        props["mapping"]["description"] += " Roles (name: use when):\n" + mapping_guide(config)
+        required.append("mapping")
+    params["properties"] = props
+    params["required"] = required
+    return {"parameters": params}
+
+
 for _name, _sch, _handler, _emoji in _TOOLS:
     _gate = _check_kanban_orchestrator_mode if _name in _ORCHESTRATOR_TOOLS else _check_kanban_mode
     registry.register(name=_name, toolset="kanban", schema=_sch, handler=_handler, emoji=_emoji,
+                      dynamic_schema_overrides=_create_schema_overrides if _name == "kanban_create" else None,
                       check_fn=_gate, compat_args=_UNDECLARED_ARGS.get(_name, ()),
                       # _kanban_handler rejects unknown keys before anything else and each handler
                       # words its own missing-field errors, so required arguments stay with it.

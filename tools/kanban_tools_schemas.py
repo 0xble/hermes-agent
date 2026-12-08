@@ -522,11 +522,19 @@ KANBAN_CREATE_SCHEMA = _schema(
                 "is blocked for review. Ignored unless goal_mode is "
                 "true. Defaults to the goal-engine default (20)."
         )),
+        "mapping": _prop("string", (
+                "Required whenever this profile configures delegation.backends.model_map.options. "
+                "The role whose model, reasoning effort and fallback chain run "
+                "this card (the same roles delegate_task's option picks). Pick the "
+                "role that fits the work; the dispatcher resolves it at each attempt, "
+                "so a mapping edit retargets the card. The live role list is in this "
+                "field's description when the tool is served."
+        )),
         "model": _prop("string", (
-                "Pin the dispatched worker to this model instead of "
-                "the assignee profile's configured model. Use the "
-                "exact model name the target provider expects. Omit "
-                "to use the profile default."
+                "Escape hatch only: pin the dispatched worker to this exact model "
+                "instead of the mapping's model (the mapping is still required and "
+                "still supplies the effort). Use the exact model name the target "
+                "provider expects."
         )),
         "provider": _prop("string", (
                 "Provider the 'model' belongs to (e.g. 'openrouter', "
