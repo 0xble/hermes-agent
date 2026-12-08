@@ -1095,7 +1095,7 @@ def _navigate_tab(task_id: Optional[str], browser_url: str, account: Optional[st
 @task_pinned
 def camofox_handoff(account: str, task_id: Optional[str] = None, release: bool = False) -> str:
     """Open/focus a shared identity, or release it back to headless-by-default."""
-    from tools.browser_camofox_handoff import post_lifecycle
+    from tools.browser_camofox_handoff import http_failure_message, post_lifecycle, user_view
 
     try:
         session = _get_session(task_id, account)
@@ -1154,8 +1154,10 @@ def camofox_handoff(account: str, task_id: Optional[str] = None, release: bool =
                     _handoffs_in_flight[user_id] = remaining
                 else:
                     _handoffs_in_flight.pop(user_id, None)
-        result = {"success": True, "account": session["account"], "focused": bool(data.get("focused")),
+        focused = data.get("focused") is True
+        result = {"success": True, "account": session["account"], "focused": focused,
                   "tabId": tab_id}
+        result.update(user_view(data))
         if detached_from_other_task:
             result["modelDetached"] = True
             result["note"] = ("The visible window is showing another task's tab. Keep working in your "
@@ -1178,12 +1180,7 @@ def camofox_handoff(account: str, task_id: Optional[str] = None, release: bool =
         return json.dumps(result)
     except requests.HTTPError as exc:
         status = exc.response.status_code if exc.response is not None else None
-        if status == 404:
-            return tool_error("This account is not configured as a shared visible identity on the Camofox server. Configure it there before handoff or release.", success=False)
-        if status == 409:
-            action = "release" if release else "handoff"
-            return tool_error(f"Camofox account {action} is currently busy; no task tab binding was changed. Retry the {action} later.", success=False)
-        return tool_error("Camofox account handoff/release failed; check the server and its authentication", success=False)
+        return tool_error(http_failure_message(status, release=release), success=False)
     except requests.RequestException:
         return tool_error("Camofox account handoff/release failed; check the server connection", success=False)
     except ValueError as exc:
