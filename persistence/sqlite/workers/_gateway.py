@@ -45,13 +45,15 @@ def verify_claim(holder, params, claim):
 
 
 def reserve_admission_worker(holder, *, epoch, admission_id, principal_id, profile_id, pid, birth, secret, rule,
-                             worker_subject=None):
+                             worker_subject=None, detach_socket=None):
     """Return a private bootstrap scope; never accept caller-selected kind/target.
 
     Only the owner process may reserve its live direct exec child. The admission
     supplies physical session and generation; its durable principal must match
     the producer under the owner rule *rule*. Do not publish the returned secret on any client event stream.
     The adoption claim binds *worker_subject*, the identity the worker will authenticate as, when given.
+    A *detach_socket* records, in the same transaction, where the next owner finds the worker
+    (``gateway.detached_workers``).
     """
     def write(conn):
         _epoch(conn, epoch)
@@ -82,6 +84,9 @@ def reserve_admission_worker(holder, *, epoch, admission_id, principal_id, profi
         conn.execute("INSERT INTO worker_executions(execution_id,session_id,kind,owner_epoch,generation,status,adoption_digest) "
                      "VALUES(?,?,'compute',?,?,'registered',?)",
                      (execution_id, sid, epoch, generation, _secret_digest(claim)))
+        if detach_socket is not None:
+            from ._runtime_workers import write_detached_record
+            write_detached_record(conn, scope, admission_id, detach_socket)
         return scope | {'epoch': epoch}
 
     # An incognito admission's lineage never reaches SQL: its owners are resolved before the write

@@ -48,6 +48,25 @@ def discard_orphan_workers_on_reset(conn, session_ids):
 
 
 RETIRED_RECEIPT = {'retired': True}
+# A detachable managed worker's durable record (gateway/session_detached_workers.py), keyed by
+# execution id: it lives exactly as long as its execution is not terminal.
+DETACHED_RECORD_PREFIX = 'gateway.detached_worker.v1.'
+
+
+def write_detached_record(conn, scope, admission_id, path):
+    """Inside the reservation's transaction: what the next owner needs to find and verify the
+    worker (``gateway.detached_workers``)."""
+    record = {'pid': scope['pid'], 'birth': scope['birth'], 'execution_id': scope['execution_id'],
+              'generation': scope['generation'], 'session_id': scope['session_id'],
+              'admission_id': admission_id, 'socket': path}
+    conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?)',
+                 (DETACHED_RECORD_PREFIX + scope['execution_id'], json.dumps(record)))
+
+
+def drop_detached_record(conn, execution_id):
+    """Forget a detached record whose worker is gone (``compact_terminal_receipts`` drops it at
+    every terminal transition too)."""
+    conn.execute('DELETE FROM state_meta WHERE key=?', (DETACHED_RECORD_PREFIX + execution_id,))
 
 
 def retire_child_executions(conn, execution_id):
@@ -95,6 +114,7 @@ def compact_terminal_receipts(conn, execution_id):
     conflicts. Mutation acknowledgements (counts, row annotations, assignments) stay replayable."""
     retire_child_executions(conn, execution_id)
     _compact(conn, execution_id)
+    conn.execute('DELETE FROM state_meta WHERE key=?', (DETACHED_RECORD_PREFIX + execution_id,))
     if CHILD_SEPARATOR in execution_id:
         # A child that finished itself (an early close: failed constructor, refused sibling) never
         # reaches _retire_children, which only selects live children: its row ends here.

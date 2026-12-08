@@ -1630,7 +1630,6 @@ class SessionAuthority:
             return 'The admitted turn failed.', 'failed'
 
     async def _drain(self, ref):
-        from gateway.session_managed_worker import ManagedExecutionUnknown
         live = self.sessions[ref.session_id]
         while True:
             claimed = await self._claim_with_retry(ref, live)
@@ -1663,44 +1662,54 @@ class SessionAuthority:
                 if live.rescan:
                     continue  # a wake during retirement belongs to this still-running drain
                 return
-            admission_id = row['admission_id']
-            from gateway.run_plugin_injection import admission_turn_scope
-            try:
-                with admission_turn_scope(self, ref, live, row):
-                    response, outcome = await self._execute_claimed(ref, live, row)
-                if outcome in ('settled_unknown', 'deferred'):
-                    self.deferred_resets.pop(live.route, None)  # no settlement follows, as below
-                    continue
-                from gateway.session_settlement_recovery import requeue_shutdown_unstarted
-                if await requeue_shutdown_unstarted(self, ref, live, row):
-                    continue  # the next claim refuses (runtime_draining) and pauses this FIFO
-            except BaseException as exc:
-                # No settlement follows (a lost managed worker, a cancelled drain): the turn is never
-                # replayed, so its deferred reset is dropped (the next turn re-detects the overflow),
-                # never left to fire after a later settled turn with a stale entry.
-                self.deferred_resets.pop(live.route, None)
-                from gateway.session_ingress import fire_post_delivery
-                await fire_post_delivery(self, admission_id)  # cancelled mid-turn: as an adapter task's finally
-                if isinstance(exc, ManagedExecutionUnknown):
-                    return
-                raise
-            from gateway.session_runtime_workers import track_mutation
-            from gateway.session_settlement_recovery import settle_and_deliver
-            delivery = track_mutation(self, settle_and_deliver(self, live, ref, row, response, outcome))
-            try:
-                advance = await asyncio.shield(delivery)
-            except asyncio.CancelledError:
-                # Keep this FIFO's drain live until the committed reply has been handed off.
-                # Cleanup itself is separately tracked and must not delay the next turn.
-                try:
-                    await asyncio.shield(delivery)
-                except Exception:
-                    import logging
-                    logging.getLogger(__name__).exception(
-                        'Delivery of admission %s failed after its drain was cancelled', row['admission_id'])
-                raise
-            if not advance:
+            if not await self._run_claimed(ref, live, row):
                 return
+
+    async def _run_claimed(self, ref, live, row):
+        """Execute and settle one claimed admission; False when the drain must stop after it."""
+        from gateway.session_managed_worker import ManagedExecutionUnknown
+        admission_id = row['admission_id']
+        from gateway.run_plugin_injection import admission_turn_scope
+        try:
+            with admission_turn_scope(self, ref, live, row):
+                response, outcome = await self._execute_claimed(ref, live, row)
+            if outcome in ('settled_unknown', 'deferred'):
+                self.deferred_resets.pop(live.route, None)  # no settlement follows, as below
+                return True
+            from gateway.session_settlement_recovery import requeue_shutdown_unstarted
+            if await requeue_shutdown_unstarted(self, ref, live, row):
+                return True  # the next claim refuses (runtime_draining) and pauses this FIFO
+            if admission_id in getattr(self, 'detached_resumes', {}):
+                # This claim is about to settle without its spared worker (a route that never
+                # reached execute_managed): end the worker instead of orphaning it.
+                from gateway.session_detached_workers import drop_unresumed
+                await drop_unresumed(self, row)
+        except BaseException as exc:
+            # No settlement follows (a lost managed worker, a cancelled drain): the turn is never
+            # replayed, so its deferred reset is dropped (the next turn re-detects the overflow),
+            # never left to fire after a later settled turn with a stale entry.
+            self.deferred_resets.pop(live.route, None)
+            from gateway.session_ingress import fire_post_delivery
+            await fire_post_delivery(self, admission_id)  # cancelled mid-turn: as an adapter task's finally
+            if isinstance(exc, ManagedExecutionUnknown):
+                return False
+            raise
+        from gateway.session_runtime_workers import track_mutation
+        from gateway.session_settlement_recovery import settle_and_deliver
+        delivery = track_mutation(self, settle_and_deliver(self, live, ref, row, response, outcome))
+        try:
+            advance = await asyncio.shield(delivery)
+        except asyncio.CancelledError:
+            # Keep this FIFO's drain live until the committed reply has been handed off.
+            # Cleanup itself is separately tracked and must not delay the next turn.
+            try:
+                await asyncio.shield(delivery)
+            except Exception:
+                import logging
+                logging.getLogger(__name__).exception(
+                    'Delivery of admission %s failed after its drain was cancelled', row['admission_id'])
+            raise
+        return advance
 
     @staticmethod
     async def _run_deferred_reset(route, reset):
@@ -1807,6 +1816,7 @@ async def initialize_session_authority(runner, *, profile_id, instance_id, persi
     if claim:
         _publish_claimed_epoch(authority, register=register)
         authority.epoch_claimed = True
+        await _resume_spared_workers(authority)
     return authority
 
 
@@ -1832,6 +1842,7 @@ async def claim_session_authority(authority, *, successor=False):
     await _claim_epoch(authority, successor=successor)
     _publish_claimed_epoch(authority, register=authority.runner.session_authority is authority)
     authority.epoch_claimed = True
+    await _resume_spared_workers(authority)
 
 
 async def _claim_epoch(authority, *, successor=False):
@@ -1844,6 +1855,10 @@ async def _claim_epoch(authority, *, successor=False):
         epoch = await asyncio.to_thread(persistence.runtime.begin_epoch, instance_id=authority.instance_id,
                                         successor=successor)
         authority.begun_epoch = epoch
+    # A managed worker that outlived the previous owner (gateway.detached_workers) keeps its turn:
+    # its execution moves to this epoch before recovery would turn its admission unknown.
+    from gateway.session_detached_workers import spare_live_workers
+    authority.detached_spared = await asyncio.to_thread(spare_live_workers, authority, epoch)
     # Hot-serve builds a profile while the loop serves the others: both writes stay off it.
     await asyncio.to_thread(persistence.admissions.recover, epoch=epoch)
     # A lost automation turn has nobody to resolve it: it settles interrupted before any FIFO runs.
@@ -1859,6 +1874,15 @@ async def _claim_epoch(authority, *, successor=False):
     # Prepare while private; publish and register in one loop step, with no intervening await.
     from gateway.session_local_startup import recover_local_sessions_async
     await recover_local_sessions_async(authority, initial=True)
+
+
+async def _resume_spared_workers(authority):
+    """Run each spared detached worker's turn as its session's drain, once sessions are restored."""
+    spared = getattr(authority, 'detached_spared', None)
+    authority.detached_spared = None
+    if spared:
+        from gateway.session_detached_workers import resume_live_workers
+        await resume_live_workers(authority, spared)
 
 
 def _stored_epoch(authority):

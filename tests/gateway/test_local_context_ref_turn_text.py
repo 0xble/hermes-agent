@@ -145,6 +145,7 @@ def _managed(tmp_path, monkeypatch, text):
         def __init__(self, process):
             self.stop, self.secrets, self.worker = asyncio.Event(), [], None
             self.writer = SimpleNamespace(start=lambda: None)
+            self.handed_off, self.detach_socket = False, None
 
         async def next_frame(self, *_args, **_kwargs):
             if not sent:

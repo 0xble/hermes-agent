@@ -119,12 +119,13 @@ class SQLiteWorkerExecutionRepository:
         return _record(row)
 
     def reserve_for_admission(self, *, epoch: AuthorityEpoch, admission_id: AdmissionId, principal_id: str, profile_id: str, pid: int, birth: float, secret: str,
-                              owner: OwnerRule | None, worker_subject: str | None = None) -> AdmissionWorkerScope:
+                              owner: OwnerRule | None, worker_subject: str | None = None,
+                              detach_socket: str | None = None) -> AdmissionWorkerScope:
         with refused():
             scope = _gateway.reserve_admission_worker(self._store.holder(), epoch=epoch, admission_id=admission_id,
                                                       principal_id=principal_id, profile_id=profile_id, pid=pid,
                                                       birth=birth, secret=secret, rule=owner,
-                                                      worker_subject=worker_subject)
+                                                      worker_subject=worker_subject, detach_socket=detach_socket)
         return AdmissionWorkerScope(
             profile_id=scope['profile_id'], session_id=SessionId(scope['session_id']),
             execution_id=WorkerExecutionId(scope['execution_id']), generation=ExecutionGeneration(scope['generation']),
