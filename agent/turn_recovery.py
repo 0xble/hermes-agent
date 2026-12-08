@@ -1092,12 +1092,20 @@ def max_retries_exhausted_result(
     agent: Any, api_error: Exception, classified: Any, *, attempts: int, is_rate_limited: bool,
     error_msg: str, api_kwargs: Any, api_messages: Any, messages: list[dict[str, Any]],
     conversation_history: Any, api_call_count: int, approx_tokens: int, provider: Any,
-    base_url: Any, model: Any, delivered: str = "",
+    base_url: Any, model: Any, delivered: str = "", recovery_attempts: Optional[int] = None,
+    recovery_wall_s: Optional[float] = None,
 ) -> dict[str, Any]:
     """Terminal path once retries, transport recovery and fallback all failed: flush the
     trace, emit the billing / rate-limit / generic status, print stream-drop or thinking-timeout
     guidance (the latter wins), persist, build the result with ``failure_reason`` /
-    ``failure_retryable`` / ``billing_block``."""
+    ``failure_retryable`` / ``billing_block``.
+
+    ``recovery_attempts`` / ``recovery_wall_s`` are the turn-wide outage ledger's true totals
+    (every route, retry and recovery cycle); when given they replace the last cycle's count."""
+    _span = ""
+    if recovery_attempts:
+        attempts = int(recovery_attempts)
+        _span = f" over {float(recovery_wall_s or 0.0) / 60.0:.1f}m"
     # Result/guidance helpers stay in the loop module (tests import + patch them there).
     from agent.conversation_loop import (
         _billing_block_dict, _billing_or_entitlement_message, _billing_terminal_label,
@@ -1133,7 +1141,8 @@ def max_retries_exhausted_result(
             f"{f' (resets in {_reset})' if _reset else ''}"
         ))
     else:
-        agent._emit_diagnostic_status(TerminalFailureText(f"❌ API failed after {attempts} retries — {_final_summary}"))
+        _noun = "attempts" if _span else "retries"
+        agent._emit_diagnostic_status(TerminalFailureText(f"❌ API failed after {attempts} {_noun}{_span} — {_final_summary}"))
     _vlines(agent, f"   💀 Final error: {_final_summary}")
     _welcome_hint = _welcome_tier_guidance(classified, model=model, in_chat=False)
     if _welcome_hint:
@@ -1161,8 +1170,8 @@ def max_retries_exhausted_result(
         _vlines(agent, f"   💡 {build_thinking_timeout_guidance(provider=provider, model=model).strip()}")
 
     logger.error(
-        "%sAPI call failed after %s retries. %s | provider=%s model=%s msgs=%s tokens=~%s",
-        agent.log_prefix, attempts, _final_summary,
+        "%sAPI call failed after %s retries%s. %s | provider=%s model=%s msgs=%s tokens=~%s",
+        agent.log_prefix, attempts, _span, _final_summary,
         provider, model, len(api_messages), f"{approx_tokens:,}",
     )
     if api_kwargs is not None:
@@ -1223,6 +1232,9 @@ def max_retries_exhausted_result(
         # Present only for billing walls: (provider, billing_url, is_nous, message).
         "billing_block": _billing_block,
     })
+    if _span:
+        result["recovery_attempts"] = attempts
+        result["recovery_wall_s"] = round(float(recovery_wall_s or 0.0), 1)
     # Retry-exhaustion after partial delivery (#119001): the text was already
     # shown, so keep it as the reply (marked failed) instead of an error-only
     # turn — the gateway flags ``partial`` and surfaces retain the bubble.

@@ -42,8 +42,7 @@ from agent.fast_mode import effective_request_overrides
 from agent.turn_context import substitute_api_content
 from agent.gemini_native_adapter import is_native_gemini_base_url
 # Never fingerprint a remote endpoint: Ollama-compat routes misidentify and 401 without a key (#89863).
-from agent.model_metadata import is_local_endpoint
-from agent.process_transport import waits_like_local
+from agent.process_transport import is_local_inference_endpoint, waits_like_local
 from agent.message_content import flatten_message_text
 from agent.message_metadata import PERSISTENCE_ONLY_MESSAGE_FIELDS, append_message, data_use_requirement, stamp_message_timestamp
 from agent.message_sanitization import (
@@ -845,7 +844,7 @@ def _resolve_direct_stale_timeout(agent, api_kwargs: dict) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return float("inf")
     base_url = getattr(agent, "base_url", None)
-    if getattr(agent, "api_mode", None) == "codex_responses" and not (base_url and is_local_endpoint(base_url)):
+    if getattr(agent, "api_mode", None) == "codex_responses" and not is_local_inference_endpoint(base_url):
         return _bound_openai_codex_stale_timeout(float(value), estimate_request_context_tokens(api_kwargs))
     return float(value)
 
@@ -1191,8 +1190,10 @@ def _resolve_nonstream_watchdogs(agent, api_kwargs: dict) -> _NonStreamWatchdogs
     codex_floor = 0.0
     # Local Responses servers keep their configured local stale/TTFB grace: the hosted
     # large-context floor, hard ceiling and TTFB scale-up/cap below must not tighten it.
+    # A local proxy declaring concurrent_requests fronts hosted models, so it follows the
+    # hosted path instead of the local prefill grace (agent.process_transport).
     base_url = getattr(agent, "base_url", None)
-    local = bool(base_url) and is_local_endpoint(base_url)
+    local = is_local_inference_endpoint(base_url)
     if codex and not local:
         codex_floor = openai_codex_stale_timeout_floor(est_tokens)
         stale_timeout = _bound_openai_codex_stale_timeout(stale_timeout, est_tokens)
