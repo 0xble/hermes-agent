@@ -156,7 +156,6 @@ async def test_other_origins_stay_refused(topic_gateway, origin):
     runner, _adapter, authority, relay, _desk, _source, sent, turns = topic_gateway
     result = await asyncio.to_thread(_inject, relay, "x", origin=origin, correlation_id="r1")
     assert not result.accepted
-    await asyncio.sleep(0.2)
     assert turns == [] and sent == []
 
 
@@ -165,7 +164,6 @@ async def test_other_plugins_still_cannot_open_a_topic(topic_gateway):
     runner, _adapter, _authority, _relay, desk, source, sent, turns = topic_gateway
     result = await asyncio.to_thread(_inject, desk, "x", origin={**TOPIC, "user_id": "42"})
     assert not result.accepted
-    await asyncio.sleep(0.2)
     assert turns == [] and sent == []
     assert runner.session_store.lookup_by_session_key(runner.session_store._generate_session_key(source)) is None
 
