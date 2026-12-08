@@ -6,13 +6,13 @@ from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 
 
-def test_rebuilt_task_runs_keeps_worker_session_id(kanban_home):
+def test_rebuilt_task_runs_keeps_worker_session_id(tmp_path):
     """A legacy TEXT-id ``task_runs`` is rebuilt from the spec; the spec must carry
     ``worker_session_id`` (the optional-column migration adds it right before the
     rebuild), or the rebuilt table loses the column and owner admission's session
     bind fails with 'no such column' on every later tick (_INITIALIZED_PATHS is
     already cached by then, so connect never re-migrates)."""
-    db_path = kanban_home / "legacy.db"
+    db_path = tmp_path / "legacy.db"
     seed = sqlite3.connect(db_path)
     seed.execute(
         "CREATE TABLE tasks (id TEXT PRIMARY KEY, title TEXT NOT NULL,"
