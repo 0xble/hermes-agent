@@ -440,7 +440,7 @@ def automation_notification_metadata(metadata):
     blocker = metadata.get('background_completion_blocker')
     if blocker is not None:
         if not isinstance(blocker, str) or not blocker:
-            raise RuntimeStoreError('invalid_params')
+            raise AuthorityRefusal('invalid_params')
         stamp['background_completion_blocker'] = blocker
     return stamp
 
