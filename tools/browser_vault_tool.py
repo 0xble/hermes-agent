@@ -38,6 +38,7 @@ from typing import Any, Dict, Optional
 from agent.vault_login_classifier import build_form_probe_js
 from tools.registry import no_cache_check_fn
 from tools.browser_vault_context import plugin_errors_as_refusal, snapshot_refusal, write_backend_code
+from tools.browser_vault_type_field import browser_vault_type_field
 
 logger = logging.getLogger(__name__)
 
@@ -1409,8 +1410,6 @@ def _handle_vault(args: dict[str, Any], **kwargs) -> str:
                            "error": "target must be 'browser' or 'preview'."})
     return _fenced_page_op(tid, page_ops[action])
 
-
-from tools.browser_vault_type_field import browser_vault_type_field
 
 from tools.registry import registry
 

@@ -311,11 +311,11 @@ in your conversation context.
   it entering the conversation. Never read card values with `op`, `onepass`, or a
   terminal. An approved exact charge means the user explicitly
   approved the merchant, amount, and selected card in this session's conversation.
-  Prefer `browser_vault(action=fill)` first; direct entry may follow in two cases:
-  (1) a real fill or field failure: `no_payment_fields`, a partial fill, missed
-  fields, or a processor frame; or (2) `approval_unavailable` (no prompt surface),
-  only when the user explicitly approved this exact charge in this session's
-  conversation. Never fall back after `payment_declined`, `payment_prompt_unanswered`, or
+  Prefer `browser_vault(action=fill)` first; direct entry may follow a real fill or
+  field failure: `no_payment_fields`, a partial fill, missed fields, or a processor
+  frame. `type_field` asks for its own payment confirmation. `approval_unavailable`
+  means route to the active top-level turn for fresh approval, never treat conversation
+  text as a substitute for that prompt. Never fall back after `payment_declined`, `payment_prompt_unanswered`, or
   `payment_retry_refused`. Never repeat secrets in replies, files, commits, or shell
   arguments.
   Do not grant new OS permissions or accept unrelated consent without explicit

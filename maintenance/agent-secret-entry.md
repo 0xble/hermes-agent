@@ -28,14 +28,13 @@ Unchanged boundaries:
   given by the user in chat is never a source. Only a value deliberately fetched
   from an authorized store for that service counts. Never ask for or accept a
   secret in chat, or repeat one in a reply.
-- Cards: prefer `browser_vault_fill` first. Direct entry may follow in two
-  cases: (1) a real fill or field failure: `no_payment_fields`, a partial fill,
-  missed fields, or a processor frame; or (2) `approval_unavailable` (no prompt
-  surface), only when the user explicitly approved this exact charge in this
-  session's conversation. Enter each field with `browser_vault`
-  `action=type_field` (handle, field, snapshot ref) on the verified merchant origin.
-  Never read card values with `op`, `onepass`, or a terminal: a card number and CVC
-  read that way reached a session transcript on 2026-12-07.
+- Cards: prefer `browser_vault_fill` first. Direct entry may follow a real fill
+  or field failure: `no_payment_fields`, a partial fill, missed fields, or a
+  processor frame. `approval_unavailable` routes to the active top-level turn for
+  fresh approval, and conversation text never substitutes for that prompt. Enter
+  each field with `browser_vault` `action=type_field` (handle, field, snapshot
+  ref) on the verified merchant origin. Never read card values with `op`,
+  `onepass`, or a terminal, because the value then lands in the session transcript.
   An approved exact charge means the user explicitly approved the merchant,
   amount, and selected card in this session's conversation.
 - Never fall back after `payment_declined`, `payment_prompt_unanswered`, or
