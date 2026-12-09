@@ -601,6 +601,50 @@ async def test_steer_mode_preempts_a_pending_machine_turn(tmp_path, monkeypatch)
     assert len(sent) <= 1 and not any('Queued for the next turn' in str(x) for x in sent), sent
 
 
+class _RedirectableAgent(_RunningAgent):
+    _supports_active_turn_redirect = True
+
+    def __init__(self):
+        super().__init__()
+        self.redirects = []
+
+    def redirect(self, text, *, on_delivered=None, human=True):
+        self.redirects.append(text)
+        if on_delivered is not None:
+            on_delivered()
+        return True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('machine', [True, False], ids=['machine-turn', 'persons-turn'])
+async def test_steer_mode_redirects_a_live_machine_turn_at_once(tmp_path, monkeypatch, machine):
+    """A person's text reaches a live machine turn's model now, not at its next tool boundary (#6531).
+
+    Steer only lands when the running turn's current model call returns and a tool result is
+    written, often 30 to 120 s later. Redirect re-issues the in-flight request with the message.
+    A person's follow-up to their own turn keeps plain steer.
+    """
+    runner, authority, source, _agent, sent, turn = await _setup(tmp_path, monkeypatch, 'steer')
+    agent = _RedirectableAgent()
+    if machine:
+        _goal_turn(runner, source, turn, agent)
+    else:
+        turn.agent = agent
+        turn.event = MessageEvent(text='my own question', source=source, message_id='u0', reply_expected=True)
+    try:
+        event = MessageEvent(text='check now', source=source, message_id='h-live', reply_expected=True)
+        key = runner._session_key_for_source(source)
+        assert await runner._hm_busy_preempt(event, source, key) is True  # folded into the running turn
+        if machine:
+            assert len(agent.redirects) == 1 and agent.redirects[0].endswith('check now'), agent.redirects
+            assert agent.steers == [] and agent.interrupts == []
+        else:
+            assert agent.redirects == [] and len(agent.steers) == 1, (agent.redirects, agent.steers)
+        assert _admitted(authority) == []  # inside the run, never replayed as its own turn
+    finally:
+        authority.db.close()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize('successor', ['ended', 'successor-turn', 'generation-bump'])
 async def test_pending_wait_ending_or_successor_turn_is_never_interrupted(tmp_path, monkeypatch, successor):
