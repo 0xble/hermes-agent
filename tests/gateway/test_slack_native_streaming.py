@@ -220,11 +220,12 @@ class TestSendDraft:
         assert result.success
         assert result.message_id == "124.000"
         kwargs = client.chat_startStream.await_args.kwargs
-        assert kwargs["markdown_text"] == "rld!"  # sealed message already shows "Hello wo"
+        # the cut fell inside "world": the new message restarts at that word, not mid-word
+        assert kwargs["markdown_text"] == "world!"
         (reopened,) = _open_streams(adapter)  # same per-thread key, dead ts replaced
         assert reopened["ts"] == "124.000"
         assert reopened["sent"] == "Hello world!"  # full segment: deltas diff against it
-        assert reopened["base"] == len("Hello wo")
+        assert reopened["base"] == len("Hello ")
         assert kwargs["thread_ts"] == META["thread_id"]
         assert adapter._native_stream_unsupported is False  # not the feature-gate path
 
@@ -233,6 +234,20 @@ class TestSendDraft:
         result2 = await adapter.send_draft("D1", 7, "Hello world! More.", metadata=META)
         assert result2.success
         assert client.chat_appendStream.await_args.kwargs["markdown_text"] == " More."
+
+
+    @pytest.mark.asyncio
+    async def test_expired_stream_reopen_on_a_word_boundary_sends_only_the_tail(self):
+        adapter, client = _make_adapter()
+        await adapter.send_draft("D1", 7, "Hello ", metadata=META)
+        client.chat_appendStream = AsyncMock(
+            side_effect=_StreamExpiredError("expired", {"ok": False, "error": "message_not_in_streaming_state"})
+        )
+        client.chat_startStream = AsyncMock(return_value={"ok": True, "ts": "124.000"})
+        await adapter.send_draft("D1", 7, "Hello world!", metadata=META)
+        assert client.chat_startStream.await_args.kwargs["markdown_text"] == "world!"
+        (reopened,) = _open_streams(adapter)
+        assert reopened["base"] == len("Hello ")
 
 
 class TestFeatureGateFallback:
