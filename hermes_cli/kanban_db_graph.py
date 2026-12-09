@@ -23,17 +23,15 @@ def persisted_session_id(session_id: Optional[str]) -> Optional[str]:
         from hermes_constants import get_hermes_home
 
         state = SessionDB(db_path=get_hermes_home() / "state.db", read_only=True)
-    except (ImportError, RuntimeError, sqlite3.Error):
-        # The SessionDB imports fail outside a Hermes install; the live-system and
-        # loop-thread guards raise RuntimeError (LoopThreadBlockingError is a
-        # RuntimeError subclass); a missing or unopenable state.db (a CLI or
-        # dashboard invocation with no session store yet) raises sqlite3.Error.
-        # Provenance stays best-effort and must never block the creation path.
+    except Exception:
+        # Provenance is best-effort and must never abort kanban create. Any failure
+        # to open state.db (missing imports outside a Hermes install, loop-thread or
+        # live-system guards, OSError, an unexpected ValueError) yields no session id.
         _log.debug("Could not open state.db to verify Kanban provenance", exc_info=True)
         return None
     try:
         return session_id if state.get_session(session_id) else None
-    except sqlite3.Error:  # a busy or mid-migration state.db must not block creation
+    except Exception:  # a busy, mid-migration or unreadable state.db must not block creation
         _log.debug("Could not read state.db to verify Kanban provenance", exc_info=True)
         return None
     finally:

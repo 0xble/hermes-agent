@@ -703,17 +703,24 @@ class Run:
 
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> Run:
+        # Read columns tolerantly: a row from an older or narrower query may omit
+        # newer columns (e.g. worker_session_id), which must not raise IndexError.
+        keys = set(row.keys())
+
+        def col(name: str) -> Any:
+            return row[name] if name in keys else None
+
         return cls(
             **{
-                col: _lossy_text(row[col]) for col in (
+                name: _lossy_text(col(name)) for name in (
                     "task_id", "profile", "step_key", "status", "claim_lock",
                     "worker_pid", "max_runtime_seconds", "outcome", "summary", "error",
                 )
             },
-            **{col: _to_epoch(row[col]) for col in ("claim_expires", "last_heartbeat_at", "ended_at")},
-            id=int(row["id"]), started_at=_to_epoch(row["started_at"]) or 0,
-            worker_session_id=_lossy_text(row["worker_session_id"]),
-            metadata=_json_or(_lossy_text(row["metadata"])),
+            **{name: _to_epoch(col(name)) for name in ("claim_expires", "last_heartbeat_at", "ended_at")},
+            id=int(col("id")), started_at=_to_epoch(col("started_at")) or 0,
+            worker_session_id=_lossy_text(col("worker_session_id")),
+            metadata=_json_or(_lossy_text(col("metadata"))),
         )
 
 
