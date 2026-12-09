@@ -1077,8 +1077,10 @@ def _cmd_block(args: argparse.Namespace) -> int:
             where = landed.status if landed else "blocked"
             if where == "todo":
                 return f"{tid} → todo (dependency wait){suffix}"
-            if kind == "dependency" and where == "blocked":
-                return f"Blocked {tid} as needs_input (no open parent to wait on){suffix}"
+            if kind == "dependency" and where == "scheduled":
+                return f"{tid} → scheduled (timed wait, no open parent; wakes automatically){suffix}"
+            if kind == "dependency" and where in ("blocked", "triage") and landed and landed.block_kind == "needs_input":
+                return f"{tid} → {where} as needs_input (waited 24 h with no open parent){suffix}"
             if where == "triage":
                 # Only a typed owner-input block carries a question for a human.
                 verdict = ("needs a human decision" if (landed.block_kind if landed else kind) == "needs_input"

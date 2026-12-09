@@ -56,6 +56,37 @@ def resolve_deadline(reason: Optional[str], until: Optional[str]) -> Optional[in
     return parse_until_iso(match.group(1)) if match else None
 
 
+# Parentless ``dependency`` wait (``block_task``): a worker waiting on its own PR, CI, review
+# or merge queue has no parent card to gate on, so the block parks ``scheduled`` with a
+# doubling wake instead of becoming a human ``needs_input``. The first wait is 30 min, doubling
+# to a 2 h cap. A chain is one run of re-blocks with gaps under ``PARENTLESS_WAIT_CHAIN_GAP_SECONDS``;
+# after 24 h of continuous waiting the card goes to triage.
+PARENTLESS_WAIT_BASE_SECONDS = 30 * 60
+PARENTLESS_WAIT_CAP_SECONDS = 2 * 60 * 60
+PARENTLESS_WAIT_LIMIT_SECONDS = 24 * 60 * 60
+PARENTLESS_WAIT_CHAIN_GAP_SECONDS = 4 * 60 * 60
+PARENTLESS_WAIT_MARK = "no_open_parent"
+
+
+def plan_parentless_wait(conn: sqlite3.Connection, task_id: str, now: int) -> dict:
+    """The next parentless-dependency wait for *task_id*: ``{"escalate": bool,
+    "deadline", "streak", "started_at"}``. The chain state is the newest ``scheduled`` event
+    stamped ``wait == no_open_parent``; it continues only while the card re-blocked within
+    ``PARENTLESS_WAIT_CHAIN_GAP_SECONDS`` of that wait's wake, so real work in between resets it."""
+    prev = _park_payload(conn, task_id)
+    streak, started_at = 1, now
+    if prev.get("wait") == PARENTLESS_WAIT_MARK:
+        woke = int(prev.get("scheduled_until") or 0)
+        if now - woke <= PARENTLESS_WAIT_CHAIN_GAP_SECONDS:
+            streak = int(prev.get("wait_streak") or 0) + 1
+            started_at = int(prev.get("wait_started_at") or now)
+    wait = min(PARENTLESS_WAIT_BASE_SECONDS * 2 ** (streak - 1), PARENTLESS_WAIT_CAP_SECONDS)
+    return {
+        "escalate": now - started_at >= PARENTLESS_WAIT_LIMIT_SECONDS,
+        "deadline": now + wait, "streak": streak, "started_at": started_at,
+    }
+
+
 def _park_payload(conn: sqlite3.Connection, task_id: str) -> dict:
     """The newest ``scheduled`` event's payload (``{}`` when none). ``park_rate_limited`` stamps
     ``reason`` and ``retry_status`` here; a manual ``schedule_task`` park never leaves ``review``

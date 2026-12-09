@@ -681,15 +681,44 @@ def test_schedule_exposed_to_codex_runtime_workers():
     assert "kanban_schedule" in EXPOSED_TOOLS
 
 
-def test_block_dependency_without_open_parent_is_rekinded(worker_env):
-    """kind=dependency with no incomplete parent must not park in todo; the
-    tool reports the landed kind and tells the worker why."""
+def test_block_dependency_without_open_parent_is_a_timed_wait(worker_env):
+    """kind=dependency with no incomplete parent parks scheduled (not todo, not needs_input)
+    and the reply tells the worker the wake time."""
     from tools import kanban_tools as kt
 
-    d = json.loads(kt._handle_block({"reason": "upstream input is missing", "kind": "dependency"}))
-    assert (d["ok"], d["status"], d["block_kind"]) == (True, "blocked", "needs_input")
-    assert d["requested_kind"] == "dependency"
-    assert "no parent is open" in d["note"]
+    d = json.loads(kt._handle_block({"reason": "waiting on my PR's CI", "kind": "dependency"}))
+    assert (d["ok"], d["status"], d["block_kind"]) == (True, "scheduled", None)
+    assert d["requested_kind"] == "dependency" and d["scheduled_until"] > time.time()
+    assert "wakes it at" in d["note"] and "not a block on a human" in d["note"]
+
+
+def test_block_goal_mode_dependency_wait_wakes_and_keeps_judge(monkeypatch, tmp_path):
+    """A goal-mode card waiting on its own work parks timed, wakes at the deadline (not
+    before), and completion on the next run is still rejected by the judge."""
+    from tools import kanban_tools as kt
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+
+    tid = _make_goal_mode_worker_env(monkeypatch, tmp_path)
+    d = json.loads(kt._handle_block({"reason": "waiting on merge queue", "kind": "dependency"}))
+    assert (d["ok"], d["status"]) == (True, "scheduled")
+    with kbc.connect() as conn:
+        task = kb.get_task(conn, tid)
+        assert task.goal_mode and task.scheduled_until == d["scheduled_until"]
+        assert kb.wake_due_scheduled(conn, task.scheduled_until - 1) == 0
+        assert kb.get_task(conn, tid).status == "scheduled"
+        with kb.write_txn(conn):
+            assert kb.wake_due_scheduled(conn, task.scheduled_until) == 1
+        woken = kb.get_task(conn, tid)
+        assert (woken.status, woken.goal_mode) == ("ready", True)
+        run_id = kb.claim_task(conn, tid) and kb._current_run_id(conn, tid)
+    monkeypatch.setenv("HERMES_KANBAN_RUN_ID", str(run_id))
+    monkeypatch.setattr(
+        "tools.kanban_tools.judge_goal",
+        lambda goal, last_response, *, timeout=30.0, subgoals=None: ("continue", "not done", False, None, False))
+    monkeypatch.setattr("tools.kanban_tools._goal_judge_available", lambda: True)
+    out = json.loads(kt._handle_complete({"summary": "claimed done"}))
+    assert "Goal completion rejected by judge" in out["error"]
 
 
 def test_heartbeat_extends_claim_expires(worker_env):
