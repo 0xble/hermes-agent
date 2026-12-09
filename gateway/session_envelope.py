@@ -432,6 +432,9 @@ def restore_native_source(payload, runner=None):
     envelope = payload['native_text_v1']
     source = SessionSource.from_dict(envelope['source'])
     source.is_bot = envelope['source']['is_bot']
+    if envelope.get('automation', {}).get('relay_topic') is True and runner is not None:
+        from gateway.session_relay_topic import restore_source
+        return restore_source(runner, source, envelope['route'])
     # Private descriptor requests a fresh check, never supplies the verdict.
     source.role_authorized = envelope.get('reauthorize') == 'roles'
     if 'provenance' in envelope:

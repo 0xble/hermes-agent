@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- card mapping persistence and validation extend this established SQLite facade; the mapping module owns route resolution.
 """SQLite-backed Kanban board shared across profiles (the cross-profile coordination primitive).
 
 Lives under the shared Hermes root: ``default`` board DB at ``<root>/kanban.db`` (pre-boards
@@ -627,6 +628,8 @@ class Task:
     model_override: Optional[str] = None
     provider_override: Optional[str] = None  # provider ``model_override`` belongs to
     reasoning_effort: Optional[str] = None   # VALID_REASONING_EFFORTS | "none"; NULL = profile's
+    # delegation.backends.model_map.options role resolved at dispatch (hermes_cli/kanban_mapping.py).
+    mapping: Optional[str] = None
     # Breaker trip count; None -> ``kanban.failure_limit`` -> DEFAULT_FAILURE_LIMIT.
     max_retries: Optional[int] = None
     # ``/goal``-style loop: a judge re-checks each turn IN THE SAME SESSION until
@@ -674,7 +677,7 @@ _TASK_OPTIONAL_COLUMNS = (
 )
 # Text columns where "" is stored/read as "not set".
 _TASK_EMPTY_IS_NULL_COLUMNS = (
-    "model_override", "provider_override", "reasoning_effort", "goal_max_turns", "block_kind",
+    "model_override", "provider_override", "reasoning_effort", "goal_max_turns", "block_kind", "mapping",
 )
 
 
@@ -691,6 +694,7 @@ class Run:
     claim_lock: Optional[str]
     claim_expires: Optional[int]
     worker_pid: Optional[int]
+    worker_session_id: Optional[str]
     max_runtime_seconds: Optional[int]
     last_heartbeat_at: Optional[int]
     started_at: int
@@ -702,16 +706,24 @@ class Run:
 
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> Run:
+        # Read columns tolerantly: a row from an older or narrower query may omit
+        # newer columns (e.g. worker_session_id), which must not raise IndexError.
+        keys = set(row.keys())
+
+        def col(name: str) -> Any:
+            return row[name] if name in keys else None
+
         return cls(
             **{
-                col: _lossy_text(row[col]) for col in (
+                name: _lossy_text(col(name)) for name in (
                     "task_id", "profile", "step_key", "status", "claim_lock",
                     "worker_pid", "max_runtime_seconds", "outcome", "summary", "error",
                 )
             },
-            **{col: _to_epoch(row[col]) for col in ("claim_expires", "last_heartbeat_at", "ended_at")},
-            id=int(row["id"]), started_at=_to_epoch(row["started_at"]) or 0,
-            metadata=_json_or(_lossy_text(row["metadata"])),
+            **{name: _to_epoch(col(name)) for name in ("claim_expires", "last_heartbeat_at", "ended_at")},
+            id=int(col("id")), started_at=_to_epoch(col("started_at")) or 0,
+            worker_session_id=_lossy_text(col("worker_session_id")),
+            metadata=_json_or(_lossy_text(col("metadata"))),
         )
 
 
@@ -840,6 +852,9 @@ CREATE TABLE IF NOT EXISTS tasks (
     -- passes --reasoning <level> so the worker runs at that depth regardless
     -- of the profile's agent.reasoning_effort. NULL = profile setting.
     reasoning_effort     TEXT,
+    -- delegation.backends.model_map.options name: the role whose model,
+    -- effort and fallback chain the dispatcher resolves at each claim.
+    mapping              TEXT,
     -- Per-task override for the consecutive-failure circuit breaker.
     -- The value is the failure count at which the breaker trips — e.g.
     -- ``max_retries=1`` blocks on the first failure. NULL (the common
@@ -926,6 +941,8 @@ CREATE TABLE IF NOT EXISTS task_runs (
     -- worker_pid after the run ends so a worker that outlives its terminal transition can
     -- still be found and reaped; NULL = legacy row, never signalled.
     worker_started_at   INTEGER,
+    -- Admitted worker's session, written at owner admission; NULL = never admitted or legacy.
+    worker_session_id   TEXT,
     max_runtime_seconds INTEGER,
     last_heartbeat_at   INTEGER,
     started_at          INTEGER NOT NULL,
@@ -1022,6 +1039,23 @@ def _validate_model_override(model: Optional[str], provider: Optional[str]) -> t
         raise ValueError("provider_override requires a model_override")
     from hermes_cli.model_alias_runtime import card_model_alias
     return (card_model_alias(model) or model) if model and not provider else model, provider
+
+
+def _validate_mapping(mapping: Optional[str]) -> Optional[str]:
+    """The card's role, canonical (a renamed role's redirect followed). Required whenever the profile
+    configures mappings; a card on an install without them carries none (hermes_cli/kanban_mapping.py)."""
+    from hermes_cli.config import load_config_readonly
+    from hermes_cli.kanban_mapping import required_mapping
+    return required_mapping(mapping, load_config_readonly() or {})
+
+
+def set_mapping(conn: sqlite3.Connection, task_id: str, mapping: str) -> bool:
+    """Retarget a card to another configured mapping; applies on the NEXT dispatch."""
+    mapping = _validate_mapping(mapping)
+    return _set_task_override(
+        conn, task_id, "UPDATE tasks SET mapping = ? WHERE id = ?", (mapping,),
+        "mapping_set", {"mapping": mapping}, ("mapping",), archived_msg="cannot set mapping",
+    )
 
 
 def _canonical_assignee(assignee: Optional[str]) -> Optional[str]:
@@ -1172,7 +1206,7 @@ def create_task(
     session_id: Optional[str] = None, board: Optional[str] = None, project_id: Optional[str] = None,
     project_source_task_id: Optional[str] = None,
     creator_task_id: Optional[str] = None,
-    completion_contract: Optional[str] = None,
+    completion_contract: Optional[str] = None, mapping: Optional[str] = None,
 ) -> str:
     """Create a task (optionally under ``parents``); returns its id.
 
@@ -1189,11 +1223,14 @@ def create_task(
     ``workspace_kind=None`` (omitted) inherits a project-scoped board's project;
     an explicit ``"scratch"`` or ``project_id=""`` is a request for no project.
     """
-    from hermes_cli.kanban_db_graph import initial_task_state, inherit_creator_origin
+    from hermes_cli.kanban_db_graph import (
+        _inherit_notify_subs, inherit_creator_origin, initial_task_state,
+    )
     from hermes_cli.kanban_pr_acceptance import validate_contract
 
     completion_contract = validate_contract(completion_contract)
     model_override, provider_override = _validate_model_override(model_override, provider_override)
+    mapping = _validate_mapping(mapping)
     reasoning_effort = normalize_reasoning_effort(reasoning_effort)
     assignee = _canonical_assignee(assignee)
     if not title or not title.strip():
@@ -1268,8 +1305,8 @@ def create_task(
                         max_runtime_seconds,
                         skills, max_retries, model_override, provider_override,
                         reasoning_effort,
-                        goal_mode, goal_max_turns, session_id, completion_contract
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        goal_mode, goal_max_turns, session_id, completion_contract, mapping
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         task_id, title.strip(), body, assignee, task_status, priority,
@@ -1278,7 +1315,7 @@ def create_task(
                         _opt_int(max_runtime_seconds),
                         json.dumps(skills_list) if skills_list is not None else None,
                         _opt_int(max_retries), model_override, provider_override, reasoning_effort,
-                        1 if goal_mode else 0, _opt_int(goal_max_turns), session_id, completion_contract,
+                        1 if goal_mode else 0, _opt_int(goal_max_turns), session_id, completion_contract, mapping,
                     ),
                 )
                 for pid in parents:
@@ -1301,6 +1338,7 @@ def create_task(
                         "goal_mode": bool(goal_mode) or None,
                         "model_override": model_override,
                         "provider_override": provider_override,
+                        "mapping": mapping,
                     },
                 )
                 if task_status == "blocked":
@@ -1360,44 +1398,6 @@ def _missing_task_ids(conn: sqlite3.Connection, ids: Iterable[str]) -> list[str]
     rows = conn.execute(f"SELECT id FROM tasks WHERE id IN ({placeholders})", ids).fetchall()
     present = {r["id"] for r in rows}
     return [p for p in ids if p not in present]
-
-
-def _inherit_notify_subs(
-    conn: sqlite3.Connection, child_id: str, parents: Iterable[str], *,
-    created_at: Optional[int] = None,
-) -> None:
-    """Copy parents' notify subscriptions to a child, cursor caught up to the
-    child's current event so a late ``link_tasks`` never replays history.
-
-    Single owner of inheritance (create_task, link_tasks, decompose). It must
-    copy EVERY routing/delivery column: dropping ``chat_type`` made DM-originated
-    completions wake a fresh group session instead of the originating DM.
-
-    Omitting columns here silently degrades routing: a DM-originated child completion falls back to
-    chat_type='group' and wakes a fresh group-scoped session instead of the originating DM (issue #73030).
-    """
-    parent_ids = tuple(dict.fromkeys(p for p in parents if p))
-    if not parent_ids:
-        return
-    row = conn.execute(
-        "SELECT COALESCE(MAX(id), 0) AS cursor FROM task_events WHERE task_id = ?", (child_id,),
-    ).fetchone()
-    cursor = int(row["cursor"] if row is not None else 0)
-    placeholders = ",".join("?" * len(parent_ids))
-    conn.execute(
-        f"""
-        INSERT OR IGNORE INTO kanban_notify_subs
-            (task_id, platform, chat_id, thread_id, user_id, user_id_alt,
-             chat_type, notifier_profile, delivery_mode, delivery_metadata,
-             created_at, last_event_id)
-        SELECT ?, platform, chat_id, thread_id, user_id, user_id_alt,
-               COALESCE(chat_type, 'dm'), notifier_profile,
-               COALESCE(delivery_mode, 'notify'), delivery_metadata, ?, ?
-          FROM kanban_notify_subs
-         WHERE task_id IN ({placeholders})
-        """,
-        (child_id, int(created_at if created_at is not None else time.time()), cursor, *parent_ids),
-    )
 
 
 def get_task(conn: sqlite3.Connection, task_id: str) -> Optional[Task]:
@@ -1576,6 +1576,8 @@ def link_tasks(
             "linked",
             {"parent": parent_id, "child": child_id},
         )
+        from hermes_cli.kanban_db_graph import _inherit_notify_subs
+
         _inherit_notify_subs(conn, child_id, (parent_id,))
     return gated
 
@@ -3555,7 +3557,7 @@ def unblock_task(conn: sqlite3.Connection, task_id: str) -> bool:
         resume_status = (
             _resume_status_from_events(conn, task_id)
             if _task_status(conn, task_id) == "blocked"
-            else "ready"
+            else _park_resume_lane(conn, task_id)
         )
         _reclaim_dangling_run(
             conn, task_id, statuses=("blocked", "scheduled"), now=now,
@@ -4176,7 +4178,7 @@ from hermes_cli.kanban_db_workspace import (
     _managed_scratch_path_info,
     _scratch_workspace,
 )
-from hermes_cli.kanban_db_schedule import schedule_task, wake_due_scheduled
+from hermes_cli.kanban_db_schedule import park_resume_lane as _park_resume_lane, schedule_task, wake_due_scheduled
 from hermes_cli.kanban_db_dispatch import (
     DEFAULT_FAILURE_LIMIT,
     DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS,

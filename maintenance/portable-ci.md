@@ -6,6 +6,17 @@ or publisher service. `bin/ci setup` only installs dependencies. `bin/ci check`
 checks an existing setup. `bin/ci list` describes the seven default lanes.
 `bin/ci check --lane node` is explicitly partial evidence, never a full pass.
 
+After each setup's dependency publish, `collect_ci_dependency_generations`
+collects the gate's pm-home immediately (`min_generation_age_seconds=0`), not
+after the default one-day grace. Fork patch identity: `portable-ci`. Gate
+reruns are short and bursty, so the grace would retain one dependency
+generation per rerun and a burst can grow a worktree's cache past 100 GiB.
+The collectors still skip the selected generation, held leases,
+non-lease-managed trees, and in-flight installs; the default grace is unchanged
+for every other caller. Guards:
+`scripts/ci/tests/test_portable.py::PortableGateTests::test_ci_generation_collector_collects_immediately`
+and `tests/hermes_cli/test_venv_sync.py::test_collect_superseded_generations_threads_the_age_bound`.
+
 The desktop E2E workflow installs the same Python 3.14.7 it selects for sync.
 The Linux node lane, the gate's Linux job, and desktop core E2E also install
 `libx11-dev` and `libxi-dev` so `hud-modifier-monitor-x11.c` compiles. Without

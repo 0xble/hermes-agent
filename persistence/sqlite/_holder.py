@@ -912,6 +912,8 @@ class StoreHolder:
         self, fn: Callable[[sqlite3.Connection], T], patience_s: Optional[float] = None,
         *, session_id: Optional[str] = None, input_rows: Optional[int] = None,
         session_ids: Any = (), skip_result: Any = None,
+        write_deadline: Optional[float] = None, retry_callback: bool = True,
+        prepare_admission: Callable[[], Callable[[], None]] | None = None,
     ) -> T:
         """Run *fn(conn)* as one write; time queued or retrying here counts as turn activity.
 
@@ -931,7 +933,9 @@ class StoreHolder:
                 return run_prune_write(
                     lambda: self._execute_write_unmarked(fn, patience_s, session_id=session_id,
                                                          input_rows=input_rows, session_ids=session_ids,
-                                                         skip_result=skip_result),
+                                                         skip_result=skip_result, write_deadline=write_deadline,
+                                                         retry_callback=retry_callback,
+                                                         prepare_admission=prepare_admission),
                     label=getattr(fn, "__qualname__", "maintenance"), skip_result=skip_result)
         finally:
             current_observation.reset(token)
@@ -940,6 +944,8 @@ class StoreHolder:
         self, fn: Callable[[sqlite3.Connection], T], patience_s: Optional[float] = None,
         *, session_id: Optional[str] = None, input_rows: Optional[int] = None,
         session_ids: Any = (), skip_result: Any = None,
+        write_deadline: Optional[float] = None, retry_callback: bool = True,
+        prepare_admission: Callable[[], Callable[[], None]] | None = None,
     ) -> T:
         """Run *fn(conn)* inside BEGIN IMMEDIATE with jittered lock retry; commit
         is handled here (callers must not commit). Returns *fn*'s result.
@@ -949,7 +955,7 @@ class StoreHolder:
         self._log_reopen_notice("write")
         if patience_s is None:
             patience_s = self._WRITE_PATIENCE_S
-        deadline = time.monotonic() + patience_s
+        deadline = time.monotonic() + patience_s if write_deadline is None else write_deadline
         from persistence.sqlite.admin.prune_budget import current_budget, prune_sql, write_patience
         from persistence.sqlite.admin.publication import state_lock
         bounded = current_budget() is not None
@@ -993,8 +999,9 @@ class StoreHolder:
                 # instead of queueing behind a foreground writer, and a compaction's publication waits
                 # only its own patience for it; any other writer waits its write patience (``state_lock``).
                 mutex = state_lock(self._lock, db_path=self.db_path, deadline=deadline, db=self,
-                                   site=write_site(fn), patience_s=patience_s)
-                with mutex, stamped_admission(stamps, write_admission(session_ids), time) as admitted:
+                                   site=write_site(fn), patience_s=patience_s, strict=write_deadline is not None)
+                with mutex, stamped_admission(stamps, write_admission(session_ids), time,
+                                              prepare=prepare_admission) as admitted:
                     if not admitted:
                         return cast(T, skip_result)
                     if generation_clean:
@@ -1039,7 +1046,7 @@ class StoreHolder:
                 raise
             except (SessionCompressionInProgressError, CompressionInProgress) as exc:
                 from persistence.sqlite.admin.publication import raise_if_nonretryable_contention
-                raise_if_nonretryable_contention(exc)  # a lost compaction lease cannot come back by waiting
+                raise_if_nonretryable_contention(exc, replay_safe=retry_callback or not fn_started)  # a lost compaction lease cannot come back by waiting
                 # Transient (see _COMPRESSION_BUSY_WAIT_S): a steer landing mid-compression must not abort.
                 # A live foreign compression lock is transient: the compressor publishes in a couple of
                 # seconds. Without any wait, a steer that lands mid-compression aborts the user's turn as
@@ -1059,7 +1066,7 @@ class StoreHolder:
                 # A publication's expired mutex patience and a lost compaction lease are terminal, not a
                 # live foreign writer: never retried.
                 from persistence.sqlite.admin.publication import raise_if_nonretryable_contention
-                raise_if_nonretryable_contention(exc)
+                raise_if_nonretryable_contention(exc, replay_safe=retry_callback or not fn_started)
                 # 'no more rows' is a transient engine error on contended WAL appends (some builds
                 # raise it as InterfaceError, a sibling of DatabaseError): retry like locked/busy.
                 if _is_no_more_rows(exc) and self._sleep_before_write_retry(deadline, patience_s):

@@ -31,6 +31,7 @@ from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
 from hermes_cli._startup_fast import project_root_str
 from hermes_cli.config_defaults_runtime import DEFAULT_KANBAN_MAX_IN_PROGRESS as DEFAULT_MAX_IN_PROGRESS
 from hermes_cli.kanban_worker_log import open_task_worker_log as _open_worker_log
+from hermes_cli.kanban_db_schedule import park_rate_limited
 
 if TYPE_CHECKING:
     from hermes_cli.kanban_db import Task
@@ -964,7 +965,8 @@ def _error_fingerprint(error_text: str) -> str:
 # A worker that died because the host's state.db could not take its writes (the save-failure /
 # writer-lock family) says nothing about the card, and a retry after a cooldown usually works.
 _STORAGE_TRANSIENT_RE = re.compile(
-    r"couldn't save this conversation|holding the database|WriterMutexTimeout", re.IGNORECASE)
+    r"couldn't save this conversation|holding the database|WriterMutexTimeout"
+    r"|outbox_full", re.IGNORECASE)
 # An unavailable owner says nothing about the card only while the owner never admitted the attempt.
 # The text is a hint, not proof: a started turn the gateway lost reports the same words with "Do not
 # resend the turn", and its effects are unknown. Proof is the board, see ``_owner_never_admitted``.
@@ -1168,6 +1170,8 @@ def _classify_dead_worker_exit(
     if kind == "rate_limited":
         # Quota wall — NOT a task failure. Release to the source phase and do
         # NOT count a failure so a long quota window can't trip the breaker.
+        # ``detect_crashed_workers`` then parks the card ``scheduled`` until the
+        # chain's earliest cooldown reset (``kanban_db_schedule.park_rate_limited``).
         return _DeadWorker(
             kind, code,
             f"pid {pid} exited rate-limited (quota wall) — requeued without counting a failure",
@@ -1409,6 +1413,10 @@ def detect_crashed_workers(conn: sqlite3.Connection, board: Optional[str] = None
     ``_last_rate_limited`` attribute (the return stays crashed-only).
     """
     sweep = _reclaim_dead_workers(conn, board=board)
+    # Outside the reclaim txn (the chain's cooldown records are read under a cross-process
+    # lock with no timeout): park each rate-limited card until its chain's earliest cooldown
+    # reset instead of leaving it ``ready`` for the next free slot to relaunch into the wall.
+    park_rate_limited(conn, sweep.rate_limited)
     # Outside the main txn: account each crash and maybe trip the breaker.
     auto_blocked = _account_crashes(conn, sweep.crash_details) if sweep.crash_details else []
     # Side-channel attributes keep the public ``list[str]`` return stable;
@@ -1692,6 +1700,12 @@ def check_respawn_guard(
             # the stamped rate-limit text doesn't re-trap the task.
             return None
         ended_at = _kb._to_epoch(latest_run["ended_at"])
+        # A scheduled rate-limit park (``kanban_db_schedule.park_rate_limited``) already spaced
+        # this retry to the chain's cooldown reset: once that deadline has passed the card is
+        # due, not cooling — the guard's own window must not hold it a second time.
+        parked_until = _kb._json_dict(latest_run["metadata"]).get("scheduled_until")
+        if isinstance(parked_until, (int, float)) and now >= int(parked_until):
+            return None
         if ended_at is not None and (now - ended_at) < rl_cooldown:
             return "rate_limit_cooldown"
         # Cooldown elapsed — return early so blocker_auth doesn't catch the
@@ -2265,7 +2279,8 @@ def _run_reclaim_phase(
     result.stale = detect_stale_running(conn, stale_timeout_seconds=stale_timeout_seconds)
     result.crashed = detect_crashed_workers(conn, board=board)
     # Side-channel attributes (see detect_crashed_workers); rate-limited tasks
-    # went back to ``ready`` and the respawn guard defers them until quota clears.
+    # were parked ``scheduled`` at their chain's cooldown reset and wake by
+    # ``recompute_ready``; the respawn guard spaces any unparked requeue.
     result.auto_blocked.extend(getattr(detect_crashed_workers, "_last_auto_blocked", []))
     result.rate_limited.extend(getattr(detect_crashed_workers, "_last_rate_limited", []))
     result.timed_out = enforce_max_runtime(conn)

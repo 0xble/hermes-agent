@@ -238,7 +238,7 @@ class TestRunJobScript:
             "import json, os\n"
             "print(json.dumps({name: os.environ.get(name) for name in "
             "('HERMES_SESSION_ID', 'HERMES_SESSION_KEY', 'HERMES_SESSION_PROFILE', "
-            "'HERMES_CRON_SESSION')}))\n"
+            "'HERMES_CRON_SESSION', 'HERMES_CRON_JOB_ID')}))\n"
         )
 
         success, output = _run_job_script("sender_probe.py", cron_job_id="fleet-checker")
@@ -249,6 +249,7 @@ class TestRunJobScript:
             "HERMES_SESSION_KEY": None,
             "HERMES_SESSION_PROFILE": "default",
             "HERMES_CRON_SESSION": "1",
+            "HERMES_CRON_JOB_ID": "fleet-checker",
         }
 
     @pytest.mark.platforms("windows")

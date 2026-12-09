@@ -386,17 +386,25 @@ def _batch_progress_token(child_agents: list[Any]) -> tuple:
             parts.append(None)
     return tuple(parts), in_tool
 
+# A completion wake fires only when the work ends, so a user told "when it finishes" can wait an hour
+# in silence. The parent has to name a time and arm its own check.
+_WAITING_USER_NOTE = (
+    "Nothing wakes you before the work ends, and that can take over an hour. If a user is waiting on this result, "
+    "give a check-in time in that status and create a one-shot cron job for that time, in this turn, that delivers "
+    "to this chat and thread."
+)
+
 _BACKGROUND_NOTES = {
     "one": (
         "Subagent is running in the background; its full result re-enters the conversation as a new message when it "
         "finishes. Results are delivered only after you END YOUR TURN: do anything that does not depend on it, then "
-        "stop with a one-line status. Do not poll its transcript or artifacts to wait for it."
+        "stop with a one-line status. Do not poll its transcript or artifacts to wait for it. " + _WAITING_USER_NOTE
     ),
     "many": (
         "{n} subagents are running in parallel in the background as {k} completion unit(s); each unit's results "
         "re-enter the conversation as their own new message when THAT unit finishes. Results are delivered only "
         "after you END YOUR TURN: do anything that does not depend on them, then stop with a one-line status. Do not "
-        "poll transcripts or artifacts to wait for them."
+        "poll transcripts or artifacts to wait for them. " + _WAITING_USER_NOTE
     ),
     "control_hint": (
         "While a child runs you can orchestrate it live with this same tool: delegate_task(action='list') to see live "

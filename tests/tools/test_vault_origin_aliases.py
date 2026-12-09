@@ -392,7 +392,7 @@ def _run_config_command(command, *, cwd, env):
 
 
 def test_multi_account_handle_round_trips_and_unions_with_raw_item_id(tmp_path, monkeypatch):
-    handle = "op@hostandhome:zys56ajg4voda76332p3mfjwr4"
+    handle = "op@meridian:zys56ajg4voda76332p3mfjwr4"
     raw_id = "zys56ajg4voda76332p3mfjwr4"
     home = tmp_path / "hermes-home"
     env = os.environ.copy()

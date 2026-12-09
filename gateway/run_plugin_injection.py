@@ -219,13 +219,22 @@ class GatewayPluginInjectionMixin:
             target = f"session={resolved[1].route} (no key given)"
             coro = plugin_keyless_inject.admit(self, *resolved, content=content, plugin_id=plugin_id)
         elif origin is not None:
-            source = self._plugin_origin_source(origin, plugin_home=plugin_home, plugin_id=plugin_id)
+            from gateway import session_relay_topic
+            relay_topic = plugin_id == session_relay_topic.PRODUCER and session_relay_topic.origin_allowed(origin)
+            # Derive the DM principal server-side. The destination is not an inbound event.
+            fields = {**origin, "user_id": origin["chat_id"]} if relay_topic else origin
+            source = self._plugin_origin_source(fields, plugin_home=plugin_home, plugin_id=plugin_id)
             if source is None:
                 return refused("not_routed")
-            if not self._plugin_origin_admissible(source, plugin_home=plugin_home, plugin_id=plugin_id):
-                return refused("not_authorized")
             target = f"origin={source.platform.value}/{source.chat_id}"
-            coro = self._dispatch_plugin_origin_injection(source=source, content=content, plugin_id=plugin_id)
+            if relay_topic:
+                if not await_dispatch:
+                    return refused("not_routed")
+                coro = session_relay_topic.dispatch(self, source, content, plugin_home)
+            else:
+                if not self._plugin_origin_admissible(source, plugin_home=plugin_home, plugin_id=plugin_id):
+                    return refused("not_authorized")
+                coro = self._dispatch_plugin_origin_injection(source=source, content=content, plugin_id=plugin_id)
         else:
             if not self._plugin_session_key_admissible(session_key, plugin_home=plugin_home, plugin_id=plugin_id):
                 return refused("not_authorized")
@@ -403,6 +412,17 @@ class GatewayPluginInjectionMixin:
                        source.chat_id)
         return False
 
+    async def _relay_topic_lane(self, authority, source: SessionSource, session_key: str, plugin_id: str) -> bool:
+        """A session-relay note into a Telegram DM topic that a relay wake opened, before any human
+        turn there, stays on the relay topic lane instead of the pre-ledger bridge."""
+        from gateway import session_relay_topic
+        if plugin_id != session_relay_topic.PRODUCER or session_relay_topic._topic(source) is None:
+            return False
+        from gateway.session_automation import committed_route_envelope
+        from gateway.session_store_async import run_store_call
+        entry = await self.async_session_store.lookup_by_session_key(session_key)
+        return entry is not None and await run_store_call(committed_route_envelope, authority, entry) is None
+
     async def _admit_plugin_injection(
         self, adapter, source: SessionSource, *, session_key: str, session_id: str, content: str,
         plugin_id: str,
@@ -451,7 +471,8 @@ class GatewayPluginInjectionMixin:
 
         try:
             receipt = await authority.admit_automation(
-                adapter, event, identity, replay=replay, unique_request=reaction)
+                adapter, event, identity, replay=replay, unique_request=reaction,
+                relay_topic=await self._relay_topic_lane(authority, source, session_key, plugin_id))
             if reaction and not replay.created:
                 if delivery is not None:
                     delivery.finish(False, "duplicate")

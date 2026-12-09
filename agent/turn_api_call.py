@@ -158,6 +158,9 @@ def perform_api_call(
             api_call_count=api_call_count, middleware_trace=list(_llm_middleware_trace),
         )
     finally:
+        # The attempt is over however it ended; a returned response grows the domain.
+        from agent.background_admission import release_background_attempt
+        release_background_attempt(agent, succeeded=response is not None)
         with _bracket:
             if _model_request_active is not None:
                 _model_request_active.clear()
@@ -198,6 +201,8 @@ def handle_api_interrupt(
     from agent.conversation_loop import INTERRUPT_WAITING_FOR_MODEL_PREFIX
 
     thinking_spinner = stop_thinking_spinner(agent, thinking_spinner)
+    from agent.background_admission import release_background_attempt
+    release_background_attempt(agent)  # interrupted between admission and the call
     from agent.shared_primary_cooldown import _probe_token_value
     token = _probe_token_value(getattr(agent, "_shared_primary_probe_token", None))
     if token:
@@ -328,4 +333,12 @@ def nous_rate_limit_guard(
                 }, FailoverReason.rate_limit.value, True))
         except Exception:
             pass  # Never let rate guard break the agent loop
+
+    # Background work waits here while its quota domain is congested (agent/background_admission.py).
+    from agent.background_admission import admit_background_attempt
+    throttled = admit_background_attempt(
+        agent, messages=messages, conversation_history=conversation_history, api_call_count=api_call_count,
+    )
+    if throttled is not None:
+        return _verdict("return", throttled)
     return _verdict("fallthrough")

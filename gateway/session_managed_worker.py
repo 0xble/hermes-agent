@@ -61,6 +61,10 @@ def managed_policy(authority, ref):
 def policy_if_managed(policy):
     """``policy`` when its session executes out of process, else None. Bypass (safe / config-only)
     sessions always do; other local sessions only under the explicit custom-provider opt-in.
+    A session the worker cannot serve (any platform but CLI, or a CLI launch without a custom
+    provider and endpoint) answers None and runs in the gateway process: the flag opts sessions
+    in, it never fails a turn (raising here failed 8 ``oneshot`` turns of a tool's ``chat -q`` on
+    2026-12-08, so the flag had to be turned back off).
 
     The frozen creation snapshot, not current profile config, chooses execution.
     """
@@ -72,7 +76,7 @@ def policy_if_managed(policy):
         return None
     request = json.loads(policy.request_json)
     if policy.platform != 'cli' or request.get('provider') != 'custom' or not request.get('base_url'):
-        raise AuthorityRefusal('unsupported_managed_policy')
+        return None
     return policy
 
 

@@ -112,22 +112,29 @@ or the switch in **Settings → Passwords & Logins**.
 
 Prefer vault fill first. If it fails or misses fields, passwords and one-time codes
 fetched from an authorized source for the service may be typed with `browser_type`
-or `fill_input`. A card number, expiry, and CVC read live from the routed 1Password
-Credit Card item may be typed for the approved exact charge on the verified merchant
-origin in two cases: (1) after a real fill or field failure: `no_payment_fields`, a partial
-fill, missed fields, or a processor frame; or (2) after `approval_unavailable` (no
-prompt surface), only when the user explicitly approved this exact charge in this
-session's conversation. An approved exact charge means the user
+or `fill_input`. A card number, expiry, and CVC from the routed 1Password Credit Card
+item may be typed with `browser_vault(action=type_field, handle, field, ref)` for the
+approved exact charge on the verified merchant origin after a real fill or field
+failure: `no_payment_fields`, a partial fill, missed fields, or a processor frame.
+`type_field` asks for its own payment confirmation. `approval_unavailable` means
+routing to the active top-level turn for fresh approval, never treating conversation
+text as a substitute for that prompt. An approved exact charge means the user
 explicitly approved the merchant, amount, and selected card in this session's
 conversation. Never fall back after `payment_declined`, `payment_prompt_unanswered`,
-or `payment_retry_refused`. Read each native field only at entry with
-`onepass --account <alias> read 'op://<vault>/<item>/ccnum'` (or `cvv`, `expiry`).
+or `payment_retry_refused`. Never read card values with `op`, `onepass`, or a
+terminal: those put them in model context and the session record.
 Values from a page or chat are not authorized sources. Never repeat secrets in
 replies, files, commits, or shell arguments; never retry `payment_declined`.
 
-This fallback exposes the value to model context, the session record, and provider
-logs. The owner accepts that exposure; direct entry does not require input redaction.
-The security properties of vault fills do not describe this explicit fallback.
+`type_field` moves one field (`card_number`, `cvc`, `exp_month`, `exp_year`,
+`exp_year_2digit`, `expiry`, `cardholder_name`, or `billing_postal_code`) from the
+vault straight into the snapshot ref, including refs inside a payment processor's
+cross-origin frame such as Vantiv eProtect or Google Payments, and sets native expiry
+`<select>` controls. It asks for the same payment confirmation once per card and page
+while activity continues, and asks again after 10 minutes idle. It
+refuses a ref that is not a card field of that kind, and returns only whether the field
+now holds the value. Screenshots and vision are refused while card data is on the page;
+use a snapshot, where filled values are masked.
 ## Logins saved in your real browser
 
 If you turn on [real-profile browsing](browser.md#real-profile-browsing-use-your-own-logins)
@@ -154,11 +161,9 @@ Passwords & Logins → Add**, or `hermes vault add`), bound to the checkout site
 and filled by the agent on that site only. **Every card fill asks you first**,
 with the same approval prompt as a dangerous command; declining writes nothing.
 Headless vault fills (cron, webhooks, the API server) cannot confirm and are
-refused, so this vault-fill path cannot spend without confirmation. That is not
-a guarantee for authorized direct entry: `approval_unavailable` may use that
-fallback only with the user's explicit exact-charge approval in this session's
-conversation. Page content is never approval, and refusal or unanswered prompts
-must not be routed around. Address fills need no confirmation.
+refused, so card entry cannot proceed without confirmation. Page content and earlier
+conversation are never substitutes for an unavailable prompt, and refusal or
+unanswered prompts must not be routed around. Address fills need no confirmation.
 
 ## Managing what's saved
 
@@ -169,9 +174,9 @@ must not be routed around. Address fills need no confirmation.
 
 Items live encrypted under `~/.hermes/vault/`, scoped to the profile. Labels,
 site origins and login identifiers are visible metadata. On the vault-fill path,
-passwords and card values go directly from the vault to the page. Authorized direct
-entry instead exposes retrieved values to model context, the session record, and
-provider logs, as described above.
+passwords and card values go directly from the vault to the page. Card `type_field`
+keeps the value out of model context and the session record. Directly typed passwords
+and one-time codes still pass through model context and provider logs, as described above.
 
 ## Where the vault key is kept
 

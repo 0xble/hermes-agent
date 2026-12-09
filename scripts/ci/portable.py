@@ -956,13 +956,21 @@ def pm_setup_phase(phase: str, env: dict[str, str], *args: str) -> None:
 
 
 def collect_ci_dependency_generations(env: dict[str, str]) -> None:
-    """Best-effort GC for the PM home selected by this portable CI run."""
+    """Best-effort GC for the PM home selected by this portable CI run.
+
+    A local gate reruns in bursts: every setup stages a fresh dependency
+    generation (~0.7 GiB), and the collector's default one-day grace retains
+    each one the burst creates — one worktree's pm-home crossed 120 GiB that
+    way. The collectors' lease, selection and install-lock fences already
+    protect any live reader, so CI collects immediately instead.
+    """
     try:
         run([
             python(env), '-c',
             'import sys; from pathlib import Path; from hermes_cli.venv_sync import '
             'collect_superseded_generations; collect_superseded_generations('
-            'Path(sys.argv[1]), include_test_environment=True)',
+            'Path(sys.argv[1]), include_test_environment=True, '
+            'min_generation_age_seconds=0)',
             str(ROOT),
         ], env=env)
     except (OSError, subprocess.SubprocessError) as error:

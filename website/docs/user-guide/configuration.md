@@ -1433,7 +1433,9 @@ is limited to what fits inside that.
 
 With `gateway.managed_workers: true`, a CLI session on a custom OpenAI-compatible provider
 (`--provider custom --base-url ...`) runs each turn in its own worker process instead of inside the
-gateway. Safe-mode, config-only and Kanban sessions always run this way. By default a worker dies
+gateway. Safe-mode, config-only and Kanban sessions always run this way. Every other session
+(a bot platform, TUI, Desktop, ACP, or a CLI or `oneshot` session without that provider) keeps
+running inside the gateway. By default a worker dies
 with its gateway: a restart or crash in the middle of a turn ends the turn, and it is recorded as
 `unknown` (the session pauses until you Discard it).
 

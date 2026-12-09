@@ -4,7 +4,7 @@ import re
 from typing import Any, Callable
 
 from agent.display import redact_browser_typed_text_for_display, redact_tool_args_for_display
-from agent.redact import register_vault_card_component, register_vault_redaction_value
+from agent.redact import mark_vault_card_tab, register_vault_card_component, register_vault_redaction_value
 from tools import browser_tool_snapshot as snapshot
 
 def _typed_card_parts(token: str, text: str) -> list[tuple[str, str]]:
@@ -25,19 +25,51 @@ def _typed_card_parts(token: str, text: str) -> list[tuple[str, str]]:
     return []
 
 
+_SNAPSHOT_CONTROL = re.compile(r"^(\s*)-?\s*(textbox|spinbutton|combobox|select)\b")
+_SNAPSHOT_GROUP = re.compile(r'^(\s*)-?\s*group\s+"([^"\n]*)"')
+
+
+def _enclosing_group_label(lines: list[str], index: int, indent: int) -> str:
+    """Nearest ancestor `group` label, so split Month/Year selects keep their Expiry context."""
+    for line in reversed(lines[:index]):
+        stripped = len(line) - len(line.lstrip())
+        if stripped >= indent or not line.strip():
+            continue
+        indent = stripped
+        group = _SNAPSHOT_GROUP.match(line)
+        if group:
+            return group[2]
+    return ""
+
+
 def _typed_card_token(ref: str, tree: str) -> str:
     from agent.vault_login_classifier import LoginControl, classify_checkout_control
 
     target = re.compile(r"\[(?:ref=)?@?" + re.escape(ref.lstrip("@")) + r"\]")
-    for line in tree.splitlines():
-        if not target.search(line) or not re.search(r"^\s*-?\s*(?:textbox|spinbutton|combobox|select)\b", line):
+    lines = tree.splitlines()
+    for index, line in enumerate(lines):
+        control_match = _SNAPSHOT_CONTROL.match(line)
+        if not target.search(line) or not control_match:
             continue
         label = re.search(r'"([^"\n]*)"', line)
         if label:
-            control = LoginControl.from_dict({"label": label[1], "type": "text"})
+            role = control_match[2]
+            control = LoginControl.from_dict({
+                "label": label[1],
+                "type": role if role in ("combobox", "select") else "text",
+                "groupLabel": _enclosing_group_label(lines, index, len(control_match[1])),
+            })
             classified = classify_checkout_control(control)
             return classified.token if classified else ""
     return ""
+
+
+def _page_origin(task: str) -> str:
+    from tools.browser_vault_tool import _current_page_origin
+    try:
+        return _current_page_origin(task) or ""
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError):
+        return ""
 
 
 def register_typed_card_value(ref: str, text: str, task: str,
@@ -51,7 +83,10 @@ def register_typed_card_value(ref: str, text: str, task: str,
     digits = re.sub(r"[\s-]", "", text)
     if digits.isascii() and digits.isdigit() and 13 <= len(digits) <= 19:
         register_vault_redaction_value(digits)
-        return ""
+        # The PAN is masked in text everywhere, but pixels cannot be: refuse captures here.
+        origin = _page_origin(task)
+        mark_vault_card_tab(task, origin)
+        return origin
     if not (text.isascii() and re.fullmatch(r"[0-9 /]{1,12}", text)):
         return ""
     try:
@@ -64,11 +99,7 @@ def register_typed_card_value(ref: str, text: str, task: str,
     parts = _typed_card_parts(_typed_card_token(ref, tree), text)
     if not parts:
         return ""
-    from tools.browser_vault_tool import _current_page_origin
-    try:
-        origin = _current_page_origin(task) or ""
-    except (OSError, RuntimeError, ValueError, TypeError, KeyError):
-        origin = ""
+    origin = _page_origin(task)
     for field, value in parts:
         register_vault_card_component(field, value, tab=task, origin=origin)
         if field == "exp_month":

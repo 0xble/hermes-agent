@@ -55,18 +55,40 @@ status reports that the state is unreadable rather than claiming no cooldowns ar
 
 A 429 that arrives while the record is still active came from a request already in
 flight before the outage was recorded, not from a fresh probe. It keeps the current
-backoff level, so a burst of concurrent 429s costs one 60 s window rather than
-60 → 960 s. A re-arm without a provider reset never shortens an active window, so a
-header-less 429 cannot pull a known two-hour reset forward. A provider reset time
-still replaces the window, since it is the authoritative answer. Backoff escalates
+backoff level and the window exactly as recorded, so a burst of concurrent 429s costs
+one 60 s window rather than 60 → 960 s, and a busy host's in-flight failures never push
+the half-open probe back. A re-arm without a provider reset never shortens an active
+window, so a header-less 429 cannot pull a known two-hour reset forward. A provider reset
+time still replaces the window, since it is the authoritative answer. Backoff escalates
 only on a 429 after the window lapsed, which is a real re-probe.
 
+A failure with no provider reset is not quota evidence, so its shared window is
+bounded: the no-reset ladder is 60 → 120 → 240 → 300 s and stops there
+(`_NO_RESET_COOLDOWN_SECONDS`); the stored level stops at 4. Only real re-probes move
+the level, and only the record's own level counts: an agent's in-memory streak never
+seeds a fresh record, and every worker re-arms from the record, so a hundred workers
+sharing one route cannot compound it past the cap. Readers clamp a record an older
+release let escalate (level and, for a backoff-sourced record, window), so an inflated
+live record stops holding its route within five minutes of when it was written, with no
+operator reset. A provider-declared reset (a quota wall such as a 30 h limit) keeps the
+time the provider gave, whatever its length; only its level is clamped.
+
+An attended turn (gateway platforms and the CLI, i.e. a person waiting on the reply; not
+kanban workers, cron runs, subagents or delegated children) makes at least one real
+request before the fallback chain counts as exhausted. When every remaining route is
+held only by the breaker's own backoff, the walk binds the earliest-expiring one; a
+route the turn has already run a request on is not offered again that turn. At turn
+start, an agent cached on a fallback adopts the earliest-expiring route the same way,
+and stays on the primary when the primary's own backoff ends no later than the best
+fallback's. A provider-declared reset is never overridden. Machine-paced sessions keep
+honouring the shared record strictly.
+
 An expired record counts as the same outage only within a grace period: the larger of
-10 minutes and the record's own window, capped at the 4 h backoff ceiling. Busy
-profiles probe within seconds of expiry, so a record nobody re-armed within that grace
-belongs to an outage that already ended. A 429 after the grace starts a new outage,
-with a fresh outage id, an unclaimed notice, and backoff starting again at 60 s.
-Readers prune these stale records, along with malformed ones.
+10 minutes and the record's own window (up to the 4 h ceiling a provider reset can
+leave). Busy profiles probe within seconds of expiry, so a record nobody re-armed
+within that grace belongs to an outage that already ended. A 429 after the grace starts
+a new outage, with a fresh outage id, an unclaimed notice, and backoff starting again
+at 60 s. Readers prune these stale records, along with malformed ones.
 
 `hermes fallback status` and `hermes fallback cooldowns` list active records.
 `hermes fallback cooldowns clear --all` clears cooldown and probe records, but keeps
@@ -106,6 +128,8 @@ the cross-process state lock; alias merging cannot parse config while holding th
 
 - `agent/shared_primary_cooldown.py`: file-locked, atomic per-`HERMES_HOME` state.
 - `agent/fallback_cooldown.py`: writer and shared backoff escalation.
+- `agent/fallback_attended_route.py`: the attended-turn exception (earliest-expiring backoff-held
+  route binds so a person's turn makes a real request; provider resets never yield).
 - `agent/shared_primary_cooldown_runtime.py`: fresh-agent adoption, including unavailable-state fallback.
 - `agent/agent_runtime_helpers.py`: the turn-start shared-record refresh for
   agents already on a fallback, and turn-start gating.
@@ -119,6 +143,13 @@ the cross-process state lock; alias merging cannot parse config while holding th
   clearing that reaches a cached agent at its next turn. Overload cases cover 529 with
   Retry-After and 503 without it through `run_conversation`, in-flight versus lapsed
   overload backoff, non-arming 500 and timeout, and non-finite record pruning.
+- `tests/agent/test_overload_cooldown_attended.py`: the 2026-12-08 incident. An inflated
+  overload record gives a short cooldown and expires with no manual reset; worker streaks do
+  not compound; in-flight failures never push the window back; provider-declared resets keep
+  their time; an attended turn with every route shared-cooled makes one real request on the
+  earliest-expiring route (platform table, once-per-route, adoption, quota walls never
+  overridden, real `run_conversation` turns against the loopback stub) while kanban, cron,
+  subagent and delegated sessions touch no fallback.
 - `tests/agent/test_shared_primary_probe_review.py`: all shared arming reasons (rate-limit, upstream-rate-limit,
   and overload) re-arm and double probe backoff for enum/string inputs; billing stays lane-scoped. Server errors and timeouts escalate only
   an existing probe outage, never arm a fresh breaker. Also covers lost-lease rearming, operator clear,
@@ -144,4 +175,4 @@ fresh-agent adoption, atomic outage notices, recovery ownership, and the CLI
 inspection controls. Roll back by reverting the commits carrying
 `Fork-Patch: shared-primary-cooldown`.
 
-Contract tests: `tests/agent/test_shared_primary_cooldown.py`, `tests/agent/test_shared_primary_probe_review.py`, `tests/hermes_cli/test_fallback_cmd.py`.
+Contract tests: `tests/agent/test_shared_primary_cooldown.py`, `tests/agent/test_shared_primary_probe_review.py`, `tests/agent/test_overload_cooldown_attended.py`, `tests/hermes_cli/test_fallback_cmd.py`.

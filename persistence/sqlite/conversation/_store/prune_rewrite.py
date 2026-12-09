@@ -8,7 +8,8 @@ from persistence.sqlite.conversation._store.sql_common import _id_chunks, _place
 from persistence.sqlite._holder import StoreHolder
 from persistence.sqlite.conversation._store.coverage import _matching_active_ids
 from persistence.sqlite.conversation._store.messages import _check_transcript_write_guards, _decode_content, _display_dedupe_key, _display_identity, _ensure_display_order, _execute_transcript_write, _message_column_names, _message_row_params, _row_identity
-from persistence.sqlite.conversation._store.messages_sql import _INSERT_MESSAGE_SQL, _parse_tool_calls
+from persistence.sqlite.conversation._store.display_fold import _reconcile_display_orders
+from persistence.sqlite.conversation._store.messages_sql import _DISPLAY_INDEX_MISSING_SQL, _INSERT_MESSAGE_SQL, _parse_tool_calls
 from persistence.sqlite.conversation._store.rules import DB_ROW_SNAPSHOT
 from persistence.sqlite.conversation._store.sessions import _merge_model_config_json
 
@@ -157,6 +158,25 @@ def rewrite_pruned_rows(holder: StoreHolder, session_id: str, changes: list[tupl
     Returns the rows rewritten. Each rewritten dict is stamped with its row's new digest, so a second
     prune of the same transcript compares against what this commit wrote, not what it replaced.
     """
+    _ensure_display_order(holder, session_id)  # every row holds its stored slot before one is carried over
+    # _execute_transcript_write restores each dict's row state (id/digest/timestamp) on rollback, so a
+    # failed or retried commit never leaves the replacements stamped with an uncommitted digest.
+    return _execute_transcript_write(holder,
+        lambda conn: rewrite_pruned_rows_on_connection(holder, conn, session_id, changes,
+            model_config_patch=model_config_patch, turn_lease_holder=turn_lease_holder,
+            turn_lease_ttl_seconds=turn_lease_ttl_seconds),
+        [replacement for _, replacement in changes], session_id=session_id, skip_result=0)
+
+
+def rewrite_pruned_rows_on_connection(holder: StoreHolder, conn: Any, session_id: str,
+    changes: list[tuple[dict[str, Any], dict[str, Any]]], *, model_config_patch: Optional[dict[str, Any]] = None,
+    turn_lease_holder: Optional[str] = None, turn_lease_ttl_seconds: float = 300.0) -> int:
+    """:func:`rewrite_pruned_rows` inside a transaction the caller already holds (the worker receipt's).
+
+    Runs the legacy display-order backfill on *conn* first, so a carried-over slot is the stored one."""
+    if ({"display_order", "display_identity"} <= set(_message_column_names(holder, conn))
+            and conn.execute(_DISPLAY_INDEX_MISSING_SQL, (session_id,)).fetchone()):
+        _reconcile_display_orders(holder, conn, session_id)
     from persistence.sqlite.conversation._store.rules import ABSORBED_ROW_IDS
     from persistence.sqlite.conversation._store.rules import DB_ROW_SNAPSHOT
     from persistence.sqlite.conversation._store.transcript_repair import transcript_row_snapshot
@@ -263,8 +283,4 @@ def rewrite_pruned_rows(holder: StoreHolder, session_id: str, changes: list[tupl
         if patch:
             conn.execute("UPDATE sessions SET model_config = ? WHERE id = ?", (patched_model_config, session_id))
         return len(updates)
-    _ensure_display_order(holder, session_id)  # every row holds its stored slot before one is carried over
-    # _execute_transcript_write restores each dict's row state (id/digest/timestamp) on rollback, so a
-    # failed or retried commit never leaves the replacements stamped with an uncommitted digest.
-    return _execute_transcript_write(holder,
-        _do, [replacement for _, replacement in changes], session_id=session_id, skip_result=0)
+    return _do(conn)

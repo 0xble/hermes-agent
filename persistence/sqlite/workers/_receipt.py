@@ -247,7 +247,12 @@ def apply_worker_receipt(holder, *, epoch, execution_id, session_id, generation,
             from ._runtime_workers import compact_terminal_receipts
             compact_terminal_receipts(conn, execution_id)
         return result
-    from ..authority.runtime_privacy import execute_owned_write, resolve_worker_owners, worker_owners
-    owners = worker_owners(session_id, operation, payload)
-    return execute_owned_write(holder, write, owners, patience_s=holder._TRANSCRIPT_WRITE_PATIENCE_S,
-        resolve=lambda conn: resolve_worker_owners(conn, owners, operation, payload, execution_id))
+    from ..authority.runtime_privacy import prepare_owned_write, resolve_worker_owners, run_owned_write, worker_owners
+    from ._receipt_batch import submit
+    write._state_operation = operation
+    declared = worker_owners(session_id, operation, payload)
+    owners, guarded = prepare_owned_write(
+        holder, write, declared, resolve=lambda conn: resolve_worker_owners(conn, declared, operation, payload, execution_id))
+    # Concurrent receipts share one commit; any member that cannot is answered by this solo path.
+    return submit(holder, guarded, owners, operation, execution_id, patience_s=holder._TRANSCRIPT_WRITE_PATIENCE_S,
+                  solo=lambda **options: run_owned_write(holder, guarded, owners, **options))

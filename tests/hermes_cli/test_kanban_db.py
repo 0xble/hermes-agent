@@ -306,11 +306,10 @@ def test_stale_claim_extend_live_worker_does_not_count_failure(
 
 
 # ---------------------------------------------------------------------------
-# Rate-limit requeue: a worker that bails on a provider quota wall must be
-# released back to ``ready`` WITHOUT counting a failure, so a long (e.g.
-# 5-hour) quota window can't trip the circuit breaker and permanently block
-# the card. The respawn guard then defers it on a cooldown until quota
-# returns. Regression coverage for the kanban-rate-limit-failure report.
+# Rate-limit requeue: a worker that bails on a provider quota wall is parked
+# ``scheduled`` until its chain's earliest cooldown reset (else a bounded
+# backoff) WITHOUT counting a failure, and the tick wakes it back to its lane.
+# The full contract lives in kanban_db/test_rate_limit_park.py.
 # ---------------------------------------------------------------------------
 
 
@@ -319,69 +318,39 @@ def _exited_status(code: int) -> int:
     return code << 8
 
 
-
-
-def test_rate_limit_exit_requeues_without_counting_failure(
-    kanban_home, monkeypatch,
-):
-    """A rate-limit sentinel exit releases the task to ``ready`` and leaves
-    ``consecutive_failures`` untouched — the breaker must never trip on a
-    transient throttle, even across many quota-wall hits."""
+def test_rate_limit_exit_parks_scheduled_without_counting_failure(kanban_home, monkeypatch):
+    """Regression for the kanban-rate-limit-failure report: FAR more quota-wall hits than
+    DEFAULT_FAILURE_LIMIT never trip the breaker; each hit parks the card instead of leaving it
+    ``ready`` for the next slot, and the dispatcher tick wakes it once the deadline passes."""
     import hermes_cli.kanban_db as _kb
-    from hermes_cli import kanban_db_dispatch as _kbd
 
     monkeypatch.setattr(_kb, "_pid_alive", lambda _pid: False)
     monkeypatch.setenv("HERMES_KANBAN_CRASH_GRACE_SECONDS", "0")
-
+    monkeypatch.setenv("HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS", "300")
+    clock = {"t": 1_700_000_000}
+    monkeypatch.setattr(_kb.time, "time", lambda: clock["t"])
     with kbc.connect() as conn:
         host = _kb._claimer_id().split(":", 1)[0]
         tid = kb.create_task(conn, title="rl", assignee="a")
-
-        # Simulate FAR more quota-wall hits than DEFAULT_FAILURE_LIMIT (2).
-        # If any of these counted as a failure the task would be blocked.
-        for i in range(6):
-            pid = 70000 + i
-            # Claim to open a real run (so detect_crashed_workers can close
-            # it with a rate_limited outcome), then point the claim at this
-            # host + a dead pid so the crash path acts on it.
+        for i in range(4):
             kb.claim_task(conn, tid, claimer=f"{host}:w{i}")
-            conn.execute(
-                "UPDATE tasks SET worker_pid=?, consecutive_failures=? "
-                "WHERE id=?",
-                (pid, 0, tid),
-            )
+            conn.execute("UPDATE tasks SET worker_pid=? WHERE id=?", (70000 + i, tid))
             conn.commit()
-            _kbd._record_worker_exit(
-                pid, _exited_status(_kb.KANBAN_RATE_LIMIT_EXIT_CODE)
-            )
-
-            crashed = kbd.detect_crashed_workers(conn)
-            # Rate-limited requeues are NOT crashes.
-            assert tid not in crashed
-            rl = getattr(_kbd.detect_crashed_workers, "_last_rate_limited", [])
-            assert tid in rl
-
+            kbd._record_worker_exit(70000 + i, _exited_status(_kb.KANBAN_RATE_LIMIT_EXIT_CODE))
+            assert tid not in kbd.detect_crashed_workers(conn)  # a quota wall is not a crash
             task = kb.get_task(conn, tid)
-            assert task.status == "ready", (
-                f"hit {i}: should requeue ready, got {task.status}"
-            )
-            assert task.consecutive_failures == 0, (
-                f"hit {i}: rate-limit must not count a failure, "
-                f"got {task.consecutive_failures}"
-            )
-
-        # Last failure error stamped so the respawn guard recognizes the
-        # quota wall.
-        assert task.last_failure_error and "rate-limited" in task.last_failure_error
-
-        # A ``rate_limited`` run outcome was recorded (not ``crashed``).
-        outcomes = [
-            r["outcome"] for r in conn.execute(
-                "SELECT outcome FROM task_runs WHERE task_id=?", (tid,),
-            ).fetchall()
-        ]
-        assert "rate_limited" in outcomes
-        assert "crashed" not in outcomes
+            assert (task.status, task.consecutive_failures) == ("scheduled", 0)
+            assert task.scheduled_until == clock["t"] + 300 * 2 ** i  # 5 min, doubling
+            clock["t"] = task.scheduled_until - 1
+            kb.recompute_ready(conn)
+            assert kb.get_task(conn, tid).status == "scheduled"  # never a second early
+            clock["t"] += 1
+            kb.recompute_ready(conn)
+            assert kb.get_task(conn, tid).status == "ready"
+            assert kbd.check_respawn_guard(conn, tid) is None
+        outcomes = [r["outcome"] for r in conn.execute(
+            "SELECT outcome FROM task_runs WHERE task_id=?", (tid,))]
+        assert outcomes == ["rate_limited"] * 4
 
 
 @pytest.mark.parametrize("lane", ["ready", "review"])

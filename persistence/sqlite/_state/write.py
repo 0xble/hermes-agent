@@ -116,16 +116,19 @@ def describe_site(site) -> str:
 
 
 @contextmanager
-def writer_mutex_until(lock, deadline, *, db=None, site=None):
+def writer_mutex_until(lock, deadline, *, db=None, site=None, strict=False):
     """Do not let an observation or lease renewal queue forever behind another writer.
 
     With ``db``, the holder (thread name, write callback, acquire time) is recorded on
     ``db._writer_owner`` while held, so a refused waiter can name it. Only code locations are
     recorded: no SQL, parameters or frame locals."""
     waited_from = time.monotonic()
-    acquired = lock.acquire(timeout=max(0.0, deadline - time.monotonic()))
+    acquired = not (strict and deadline <= waited_from) and lock.acquire(timeout=max(0.0, deadline - waited_from))
     from agent.turn_timing import add_wait
     add_wait("state_mutex", time.monotonic() - waited_from)
+    if acquired and strict and time.monotonic() >= deadline:
+        lock.release()
+        acquired = False
     if not acquired:
         note_writer_pressure(time.monotonic() - waited_from)
         if db is not None:

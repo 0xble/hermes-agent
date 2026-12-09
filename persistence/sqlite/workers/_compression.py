@@ -458,6 +458,40 @@ def worker_compression_append(holder, conn, sid, payload):
     return {'count': count, 'annotations': row_annotations(payload['messages'])}
 
 
+def worker_prune_rewrite(holder, conn, sid, payload):
+    _fields(payload, ('changes', 'model_config_patch', 'turn_lease_holder', 'turn_lease_ttl_seconds'))
+    changes = payload['changes']
+    if not isinstance(changes, list) or len(changes) > 1000:
+        raise AuthorityRefusal('invalid_params')
+    normalized = []
+    for pair in changes:
+        if not isinstance(pair, list) or len(pair) != 2 or any(not isinstance(message, dict) for message in pair):
+            raise AuthorityRefusal('invalid_params')
+        _handoff_messages(conn, sid, pair)
+        normalized.append((pair[0], pair[1]))
+    lease_holder = payload['turn_lease_holder']
+    if lease_holder is not None:
+        _text(lease_holder)
+    if not 0.1 <= _number(payload['turn_lease_ttl_seconds']) <= 3600:
+        raise AuthorityRefusal('invalid_params')
+    patch = payload['model_config_patch']
+    if patch is not None and (not isinstance(patch, dict) or set(patch) - SIDECAR_KEYS):
+        raise AuthorityRefusal('invalid_params')
+    from persistence.sqlite._state.errors import PruneRowStaleError, PruneRowUnresolvedError
+    from ..conversation._store.prune_rewrite import rewrite_pruned_rows_on_connection
+    try:
+        value = rewrite_pruned_rows_on_connection(holder, conn, sid, normalized, model_config_patch=patch,
+            turn_lease_holder=lease_holder, turn_lease_ttl_seconds=payload['turn_lease_ttl_seconds'])
+    # Both are raised before anything is written. They are the caller's fallback/skip signals, so they
+    # settle as a stored receipt like worker_archive's stale_held_history: raised, they would reach the
+    # worker as an opaque internal error that sticks and replays the same refused entry forever.
+    except PruneRowStaleError as exc:
+        return {'prune_rewrite_refused': 'stale', 'detail': str(exc)}
+    except PruneRowUnresolvedError as exc:
+        return {'prune_rewrite_refused': 'unresolved', 'detail': str(exc)}
+    return {'value': value, 'annotations': row_annotations([pair[1] for pair in normalized])}
+
+
 def worker_turn_cleanup(holder, conn, sid, payload):
     from ..conversation._store.compression import _session_turn_lease_key_on_conn
     _fields(payload, ('target', 'holder'))
@@ -474,6 +508,7 @@ def worker_turn_cleanup(holder, conn, sid, payload):
 WORKER_COMPRESSION_HANDLERS = {
     'turn.cleanup': worker_turn_cleanup,
     'compression.append': worker_compression_append,
+    'compression.prune.rewrite': worker_prune_rewrite,
     'compression.reopen': worker_reopen,
     'compression.cleanup': worker_compression_cleanup,
     'compression.watermark': worker_watermark,

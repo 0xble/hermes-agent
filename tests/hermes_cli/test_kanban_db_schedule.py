@@ -177,3 +177,28 @@ def test_wake_reclaims_dangling_open_run(kanban_home):
         task = kb.get_task(conn, t)
         assert (task.status, task.current_run_id, task.scheduled_until) == ("ready", None, None)
         assert _woken_events(conn, t)
+
+
+def _park_with_resume_lane(conn, tid, deadline, payload_extra):
+    """A ``scheduled`` park as ``park_rate_limited`` leaves it (deadline, lane in the event)."""
+    with kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET status='scheduled', scheduled_until=? WHERE id=?", (deadline, tid))
+        kb._append_event(conn, tid, "scheduled", {"reason": "rate_limited", **payload_extra})
+
+
+def test_wake_returns_rate_limited_reviewer_to_review_lane(kanban_home):
+    """Only a park whose ``scheduled`` event names the review lane resumes there; a manual
+    ``schedule_task`` park keeps waking to ``ready``."""
+    with kbc.connect() as conn:
+        reviewer = kb.create_task(conn, title="reviewer", assignee="r")
+        _park_with_resume_lane(conn, reviewer, 1000, {"retry_status": "review"})
+        manual = kb.create_task(conn, title="manual", assignee="ops")
+        assert kb.schedule_task(conn, manual, until="2030-06-01T12:00:00+00:00")
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET scheduled_until=1000 WHERE id=?", (manual,))
+
+        with kb.write_txn(conn):
+            assert kbs.wake_due_scheduled(conn, 1000) == 2
+        assert kb.get_task(conn, reviewer).status == "review"
+        assert kb.get_task(conn, manual).status == "ready"
+        assert kb.claim_review_task(conn, reviewer) is not None

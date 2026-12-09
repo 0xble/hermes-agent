@@ -305,3 +305,15 @@ def test_release_preserves_consumed_child_and_stale_release_cannot_clear_new_cla
 def test_retry_notice_tells_fanout_parent_to_use_tasks_list():
     did = _scheduled_batch("deleg_notice_tasks")
     assert "delegate_task(tasks=<returned tasks list>)" in dr.build_retry_notice(dr.retry_status(did))
+
+
+def test_retry_notice_states_the_wait_since_first_dispatch_and_asks_for_a_new_time():
+    """The notice is often the first wake after a silent failure; without the elapsed time the parent
+    cannot tell a promise is overdue (the 2026-12-08 notice arrived 86 min in and drew NO_REPLY)."""
+    did = _scheduled_batch("deleg_notice_wait")
+    with ad._DB_LOCK, ad._transaction() as conn:
+        conn.execute("UPDATE async_delegations SET retry_root_started_at=? WHERE delegation_id=?",
+                     (time.time() - 86 * 60 - 5, did))
+    notice = dr.build_retry_notice(dr.retry_status(did))
+    assert "first dispatched 86 min ago" in notice
+    assert "give them a new check-in time in 1 line" in notice

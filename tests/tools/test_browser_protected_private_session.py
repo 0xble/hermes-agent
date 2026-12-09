@@ -221,7 +221,7 @@ def test_timeout_does_not_discard_protected_browser(monkeypatch, tmp_path):
         clear_vault_date_components(task)
 
 
-def test_timed_out_card_session_discards_stale_scope(monkeypatch, tmp_path):
+def test_timed_out_card_session_keeps_stale_scope(monkeypatch, tmp_path):
     from agent.redact import (
         clear_vault_date_components, has_vault_scoped_components,
         register_vault_card_component,
@@ -234,8 +234,9 @@ def test_timed_out_card_session_discards_stale_scope(monkeypatch, tmp_path):
     register_vault_card_component("exp_year", "2029", tab=task, origin="https://checkout.test")
     try:
         _discard_timed_out_browser_session(task, session, str(tmp_path))
-        assert task not in browser_tool._active_sessions
-        assert not has_vault_scoped_components(task)
+        assert browser_tool._active_sessions[task] is session
+        assert has_vault_scoped_components(task)
+        assert blocked_protected_date_pixels(task) is not None
     finally:
         clear_vault_date_components(task)
 

@@ -301,7 +301,27 @@ def test_a_burst_of_save_failure_crashes_leaves_every_card_ready_and_uncharged(b
         assert _gave_up(board, tid) is None
 
 
-@pytest.mark.parametrize("text", ["WriterMutexTimeout: waited 30s", "another Hermes process is holding the database"])
+def test_a_burst_of_outbox_full_crashes_leaves_every_card_ready_and_uncharged(board):
+    output = "agent.runtime_session_store.WorkerPersistenceError: outbox_full"
+    runs = {f"t_outbox{n}": _crash_with_output(board, f"t_outbox{n}", output) for n in range(4)}
+    result = board.tick()
+    assert result.auto_blocked == []
+    for tid, run_id in runs.items():
+        row, run = board.state(tid), board.run(run_id)
+        assert (row["status"], row["consecutive_failures"]) == ("ready", 0)
+        meta = json.loads(run["metadata"])
+        assert meta["infrastructure"] is True and meta["storage_transient"] is True
+        assert kbd.check_respawn_guard(board.conn, tid) == "infrastructure_cooldown"
+        assert _gave_up(board, tid) is None
+
+
+@pytest.mark.parametrize("text", [
+    "WriterMutexTimeout: waited 30s",
+    "another Hermes process is holding the database",
+    "Hermes couldn't save this conversation: WorkerPersistenceError: outbox_full",
+    # A managed-worker exception without the save-failure explanation (worker_lost managed_worker_exception).
+    "agent.runtime_session_store.WorkerPersistenceError: outbox_full",
+])
 def test_each_storage_marker_is_classified_transient(text):
     assert kbd._is_storage_transient(f"pid 1 exited with code 1 Worker's last output: {text!r}")
     assert not kbd._is_storage_transient("pid 1 exited with code 1")
