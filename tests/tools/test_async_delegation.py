@@ -1912,24 +1912,6 @@ def test_partial_multi_unit_payload_uses_accepted_unit_handle():
     assert payload["delegation_id"] == "call-id-2"
 
 
-@pytest.mark.parametrize("count", [1, 2])
-def test_background_payload_tells_parent_to_arm_a_check_in_for_a_waiting_user(count):
-    """A completion wake fires only when the work ends, so the dispatch note must not leave "one-line
-    status" as the whole instruction: a user told "when it finishes" waited 100 min on 2026-12-08."""
-    from tools.delegate_tool_dispatch import _Batch, _dispatched_payload
-
-    tasks = [{"goal": f"g{i}"} for i in range(count)]
-    batch = _Batch(
-        task_list=tasks, children=[(i, t, object()) for i, t in enumerate(tasks)], parent_agent=object(),
-        creds={"model": "m"}, context=None, top_role="leaf", max_children=2, live_deleg_id="call-id",
-        live_writers=[], live_paths=[], origin_wake_sid="", origin_ui_session_id="", origin_owner_transport=None,
-        origin_owner_session_record=None, origin_session_history_delivery=False, overall_start=time.monotonic(),
-    )
-    note = _dispatched_payload(batch, [(batch, "call-id")])["note"]
-    assert "Nothing wakes you before the work ends" in note
-    assert "give a check-in time" in note and "one-shot cron job" in note
-
-
 def test_units_of_one_call_share_a_single_capacity_slot():
     """Splitting a call into per-task completions must not consume more pool capacity than the call did."""
     gate = threading.Event()

@@ -55,7 +55,7 @@ substitutes a short blocker for an empty reply or silence marker. A real result
 is delivered as written, and successful completions may still be silent. This
 covers the silent failure in [upstream #161272](https://github.com/NousResearch/hermes-agent/issues/161272).
 
-`tests/tools/test_async_delegation.py::test_background_payload_tells_parent_to_arm_a_check_in_for_a_waiting_user`
+`tests/tools/test_delegate_dispatch_note.py`
 covers the dispatch note.
 
 Contract tests: `tests/agent/test_promise_stop.py`, `tests/gateway/test_promise_stream_retract.py`, `tests/gateway/test_background_process_notifications.py`.
