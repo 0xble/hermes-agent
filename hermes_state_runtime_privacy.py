@@ -154,6 +154,12 @@ def execute_owned_write(db, write, owners, *, resolve=None, **kwargs):
     writer's connection: a concurrent lineage edit cannot bypass the final check.
     No privacy admission is held while waiting for the DB lock.
     """
+    owners, guarded = prepare_owned_write(db, write, owners, resolve=resolve)
+    return run_owned_write(db, guarded, owners, **kwargs)
+
+
+def prepare_owned_write(db, write, owners, *, resolve=None):
+    """Preflight ownership and return ``(owners, guarded)`` for :func:`run_owned_write`."""
     owners = tuple(owners)
     require_public(owners)
     if resolve is not None:
@@ -168,6 +174,10 @@ def execute_owned_write(db, write, owners, *, resolve=None, **kwargs):
         return write(conn)
 
     guarded._state_operation = getattr(write, '_state_operation', 'runtime')
+    return owners, guarded
+
+
+def run_owned_write(db, guarded, owners, **kwargs):
     skipped = object()
     result = db._execute_write(guarded, session_ids=owners, skip_result=skipped, **kwargs)
     if result is skipped:

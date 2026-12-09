@@ -88,10 +88,13 @@ def finish_prune_maintenance(db: Any) -> None:
 
 
 @contextmanager
-def stamped_admission(stamps: dict[str, float], admission, clock=time):
-    """Record when the writer mutex was won (entry) and when privacy admission cleared."""
+def stamped_admission(stamps: dict[str, float], admission, clock=time, *, prepare=None):
+    """Record mutex acquisition and privacy admission; freeze any cohort before entering."""
     stamps["mutex"] = clock.monotonic()
+    admit_members = prepare() if prepare is not None else None
     with admission as admitted:
+        if admitted and admit_members is not None:
+            admit_members()
         stamps["admitted"] = clock.monotonic()
         yield admitted
 
