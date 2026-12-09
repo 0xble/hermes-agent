@@ -861,9 +861,10 @@ def _handle_block(args: dict, **kw) -> str:
         task = kb.get_task(conn, tid)
         _check(not (task and task.goal_mode and kind not in _GOAL_MODE_BLOCK_ALLOWED_KINDS),
                f"goal_mode tasks can only block with kind in "
-               f"{sorted(_GOAL_MODE_BLOCK_ALLOWED_KINDS)} (got {kind!r}). If the task is actually "
-               f"finished or cannot proceed for another reason, call kanban_complete instead — "
-               f"the completion judge will evaluate it.")
+               f"{sorted(_GOAL_MODE_BLOCK_ALLOWED_KINDS)} (got {kind!r}). To wait on something timed "
+               f"(a quota reset, CI, an external party), call kanban_schedule with a future `until` "
+               f"instead of ending your turn. If the task is actually finished or cannot proceed for "
+               f"another reason, call kanban_complete — the completion judge will evaluate it.")
         ok = kb.block_task(conn, tid, reason=reason, kind=kind, expected_run_id=_worker_run_id(tid))
         _check(ok, f"could not block {tid} (unknown id or not in running/ready)")
         landed_kind = kb.get_task(conn, tid).block_kind
