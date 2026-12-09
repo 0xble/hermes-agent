@@ -55,7 +55,7 @@ RESERVE_LEVELS = frozenset(name for name, _, reserve in LEVELS if reserve)
 PARK_REASON = "launch_check"
 DEFAULTS: dict[str, Any] = {
     "enabled": False,
-    # Weekly reserve held back from P2 to P4: reserve_percent until the final window before the
+    # Weekly reserve held back from P2 to P4 on reserve_pools: reserve_percent until the final window before the
     # weekly reset, then final_reserve_percent.
     "reserve_percent": 30,
     "final_reserve_percent": 5,
@@ -75,6 +75,9 @@ DEFAULTS: dict[str, Any] = {
     "cpa_key_command": "",
     # Route model glob -> CLIProxyAPI pool provider.
     "pools": {"claude*": "claude", "gpt-*": "codex", "*codex*": "codex"},
+    # Pools that hold back the weekly and 5-hour reserves above. Every other pool launches
+    # whenever it has usage left: Brian's chats fall back to GPT without a reserve.
+    "reserve_pools": ["claude"],
     "shifts": {"enabled": False, "night_start": "00:00", "night_end": "06:00",
                "timezone": "America/Los_Angeles"},
     # Brian is told once per park when a P0 or P1 card has no eligible pool.
@@ -268,7 +271,10 @@ def pool_for_model(cfg: Mapping[str, Any], model: str) -> Optional[str]:
 def judge_pool(files: Sequence[Mapping[str, Any]], pool: str, model: str, level: str,
                cfg: Mapping[str, Any], now: float, *, night: bool = False) -> PoolVerdict:
     """Whether 1 credential of ``pool`` has usage this level may spend on ``model``."""
-    reserve_ok = level in RESERVE_LEVELS
+    reserve_pools = cfg.get("reserve_pools") or ()
+    if isinstance(reserve_pools, str):
+        reserve_pools = (reserve_pools,)
+    reserve_ok = level in RESERVE_LEVELS or pool not in reserve_pools
     resets: list[float] = []
     seen = 0
     expiring_hours = float(cfg.get("expiring_hours") or 0) * 3600
