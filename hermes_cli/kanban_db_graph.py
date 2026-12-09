@@ -8,6 +8,11 @@ from typing import Any, Iterable, Optional
 
 _log = logging.getLogger(__name__)
 
+# What opening or reading state.db can raise: sqlite3.Error covers busy, missing and
+# corrupt databases; RuntimeError the loop-thread and replaced-db guards; OSError the
+# symlink and filesystem checks; ValueError a malformed path or row.
+_STATE_DB_ERRORS = (sqlite3.Error, RuntimeError, OSError, ValueError)
+
 
 def persisted_session_id(session_id: Optional[str]) -> Optional[str]:
     """Return a session id only when it is present in this profile's state.db.
@@ -23,15 +28,16 @@ def persisted_session_id(session_id: Optional[str]) -> Optional[str]:
         from hermes_constants import get_hermes_home
 
         state = SessionDB(db_path=get_hermes_home() / "state.db", read_only=True)
-    except Exception:
-        # Provenance is best-effort and must never abort kanban create. Any failure
-        # to open state.db (missing imports outside a Hermes install, loop-thread or
-        # live-system guards, OSError, an unexpected ValueError) yields no session id.
+    except (ImportError, *_STATE_DB_ERRORS):
+        # Provenance is best-effort and must never abort kanban create. A failure to
+        # open state.db (missing imports outside a Hermes install, the loop-thread,
+        # live-system and replaced-db guards, a missing, corrupt or unreadable file,
+        # a bad path value) yields no session id.
         _log.debug("Could not open state.db to verify Kanban provenance", exc_info=True)
         return None
     try:
         return session_id if state.get_session(session_id) else None
-    except Exception:  # a busy, mid-migration or unreadable state.db must not block creation
+    except _STATE_DB_ERRORS:  # a busy, mid-migration or unreadable state.db must not block creation
         _log.debug("Could not read state.db to verify Kanban provenance", exc_info=True)
         return None
     finally:
