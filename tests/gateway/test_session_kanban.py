@@ -276,9 +276,21 @@ def test_real_dispatcher_lifecycle(tmp_path, mode):
     from tests.gateway.fixtures.local_recovery_probe import child_env
     env = child_env()
     env.update(HOME=str(tmp_path / 'home'), USERPROFILE=str(tmp_path / 'home'), HERMES_HOME=str(tmp_path / 'state'), PYTHONPATH=str(repo), KANBAN_PROBE_MODE=mode)
-    result = subprocess.run([sys.executable, str(Path(__file__).parent / 'fixtures' / 'kanban_owner_probe.py')],
-        env=env, cwd=repo, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=150, check=False)
-    assert result.returncode == 0, result.stdout + result.stderr
+    probe = subprocess.Popen([sys.executable, str(Path(__file__).parent / 'fixtures' / 'kanban_owner_probe.py')],
+        env=env, cwd=repo, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        stdout, stderr = probe.communicate(timeout=150)
+    finally:
+        if probe.poll() is None:
+            # SIGTERM first: the probe's teardown kills the detached worker client it spawned,
+            # which SIGKILL would orphan to redial and auto-start a gateway nothing reaps.
+            probe.terminate()
+            try:
+                probe.communicate(timeout=30)
+            except subprocess.TimeoutExpired:
+                probe.kill()
+                probe.communicate()
+    assert probe.returncode == 0, stdout + stderr
     receipt = json.loads((tmp_path / 'state' / 'receipt.json').read_text())
     print(json.dumps(receipt))
     if mode != 'complete':

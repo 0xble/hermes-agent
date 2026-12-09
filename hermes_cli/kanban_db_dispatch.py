@@ -148,6 +148,9 @@ class DispatchResult:
     """``(task_id, reason)`` skipped by the respawn guard: ``"blocker_auth"``
     (quota/auth error — also auto-blocked), ``"recent_success"`` (completed run
     within guard window), or a rate-limit / infrastructure cooldown."""
+    launch_parked: list[tuple[str, int]] = field(default_factory=list)
+    """``(task_id, deadline)`` parked by the launch check: no model on the card's chain had
+    usage its priority may spend (``kanban_launch_check``)."""
     rate_limited: list[str] = field(default_factory=list)
     """Task ids whose workers bailed on a provider rate-limit / quota wall
     (EX_TEMPFAIL sentinel exit) and were released to ``ready`` WITHOUT counting
@@ -2135,6 +2138,65 @@ def _record_guard_entry(conn: sqlite3.Connection, task_id: str, reason: str, lan
             _kb._append_event(conn, task_id, "respawn_guarded", {"reason": reason})
 
 
+@contextlib.contextmanager
+def _assignee_scope(assignee: Optional[str]):
+    """Bind the assignee profile (a shared board serves many profiles) and yield its config, so
+    the launch check reads that profile's settings and its cooldown store, where its workers
+    record 429 resets. The ambient profile when the assignee has no profile directory."""
+    from hermes_cli.config import load_config_readonly
+    from hermes_cli.profiles import normalize_profile_name, resolve_profile_env
+    scope: Any = contextlib.nullcontext()
+    if assignee:
+        try:
+            scope = _worker_profile_scope(resolve_profile_env(normalize_profile_name(assignee)))
+        except FileNotFoundError:
+            pass
+    with scope:
+        yield load_config_readonly() or {}
+
+
+def _assignee_config(assignee: Optional[str]) -> dict:
+    with _assignee_scope(assignee) as config:
+        return dict(config)
+
+
+def _launch_check_parks(
+    conn: sqlite3.Connection, task_id: str, assignee: str, lane: str, result: DispatchResult,
+) -> bool:
+    """Run the launch check (``kanban_launch_check``) before a claim. True when the card was
+    parked until its chain's earliest reset instead of launching. Never raises: a check that
+    cannot run launches the card, as before the check existed."""
+    from hermes_cli import kanban_launch_check as klc
+    try:
+        with _assignee_scope(assignee) as config:
+            if not klc.enabled(config):
+                return False
+            task = _kb.get_task(conn, task_id)
+            if task is None:
+                return False
+            priority = klc.effective_priority(conn, task_id, task.priority)
+            verdict = klc.check(task, config, priority=priority)
+        if verdict.launch:
+            if verdict.release_pin:
+                _kb.set_model_override(conn, task_id, None)
+                with _kb.write_txn(conn):
+                    _kb._append_event(conn, task_id, "pin_released", {"reason": verdict.reason[:300]})
+            return False
+        cfg = klc.settings(config)
+        deadline = klc.park(conn, task_id, lane, verdict, cfg)
+        if deadline is None:
+            return False
+        result.launch_parked.append((task_id, deadline))
+        if not verdict.overload_only:
+            klc.notify_pool_empty(conn, task, verdict, cfg, deadline)
+        return True
+    except Exception:
+        import logging
+        logging.getLogger(__name__).warning(
+            "kanban launch check failed for %s; launching", task_id, exc_info=True)
+        return False
+
+
 def _dispatch_lane_task(
     conn: sqlite3.Connection,
     row: sqlite3.Row,
@@ -2188,6 +2250,8 @@ def _dispatch_lane_task(
         result.respawn_guarded.append((task_id, guard_reason))
         if not dry_run:
             _record_guard_entry(conn, task_id, guard_reason, lane)
+        return False
+    if not dry_run and _launch_check_parks(conn, task_id, assignee, lane, result):
         return False
 
     def _count_spawn(name: str) -> None:
@@ -2281,7 +2345,22 @@ def _run_reclaim_phase(
     result.auto_blocked.extend(getattr(detect_crashed_workers, "_last_auto_blocked", []))
     result.rate_limited.extend(getattr(detect_crashed_workers, "_last_rate_limited", []))
     result.timed_out = enforce_max_runtime(conn)
+    _recheck_quota_parks(conn)
     result.promoted = _kb.recompute_ready(conn, failure_limit=failure_limit)
+
+
+def _recheck_quota_parks(conn: sqlite3.Connection) -> None:
+    """Every ``kanban.launch_check.recheck_seconds``, wake quota parks whose pool came back
+    (account added, usage reset, cooldown cleared). Launches nothing itself."""
+    try:
+        from hermes_cli.config import load_config_readonly
+        from hermes_cli import kanban_launch_check as klc
+        config = load_config_readonly() or {}
+        if klc.enabled(config):
+            klc.recheck_parks(conn, config, scope=_assignee_scope)
+    except Exception:
+        import logging
+        logging.getLogger(__name__).warning("kanban park recheck failed", exc_info=True)
 
 
 def _tick_spawn_budget(
@@ -2361,11 +2440,18 @@ def _tick_spawn_budget(
 
 
 def _lane_rows(conn: sqlite3.Connection, status: str) -> list[sqlite3.Row]:
-    """Unclaimed rows of one lane in dispatch order."""
+    """Unclaimed rows of one lane in dispatch order: priority first, raised to that of any
+    unfinished card waiting on the row (it inherits the higher level while they wait)."""
     return conn.execute(
-        "SELECT id, assignee FROM tasks "
-        f"WHERE status = '{status}' AND claim_lock IS NULL "
-        "ORDER BY priority DESC, created_at ASC"
+        "SELECT t.id, t.assignee FROM tasks t "
+        f"WHERE t.status = '{status}' AND t.claim_lock IS NULL "
+        "ORDER BY MAX(t.priority, COALESCE(("
+        "  WITH RECURSIVE waiting(id) AS ("
+        "    SELECT child_id FROM task_links WHERE parent_id = t.id"
+        "    UNION SELECT l.child_id FROM task_links l JOIN waiting w ON l.parent_id = w.id)"
+        "  SELECT MAX(x.priority) FROM tasks x JOIN waiting w ON x.id = w.id"
+        "   WHERE x.status IN ('todo', 'ready', 'scheduled', 'blocked', 'triage')"
+        "), t.priority)) DESC, t.created_at ASC"
     ).fetchall()
 
 

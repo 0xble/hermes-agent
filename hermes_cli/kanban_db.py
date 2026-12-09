@@ -1474,17 +1474,32 @@ def assign_task(conn: sqlite3.Connection, task_id: str, profile: Optional[str]) 
     return True
 
 
+def _launch_check_on() -> bool:
+    try:
+        from hermes_cli.config import load_config_readonly
+        from hermes_cli.kanban_launch_check import enabled
+        return enabled(load_config_readonly() or {})
+    except Exception:  # health: allow BLE001 -- fail open, a bad config read must not block edits
+        _log.warning("launch check: config read failed; treating as off", exc_info=True)
+        return False
+
+
 def set_model_override(
     conn: sqlite3.Connection, task_id: str, model: Optional[str], provider: Optional[str] = None,
+    *, reason: Optional[str] = None,
 ) -> bool:
     """Set (empty ``model`` clears BOTH) the per-task model/provider override.
     Allowed while ``running``: it applies on the NEXT dispatch, which is the
-    rate-limit-recovery flow (set, then reclaim/retry)."""
+    rate-limit-recovery flow (set, then reclaim/retry). A pin is a preference: ``reason``
+    (1 line) is recorded on the card, and the pin clears when the card finishes."""
     model, provider = _validate_model_override(model, provider)
+    payload = {"model": model, "provider": provider}
+    if model and reason and reason.strip():
+        payload["reason"] = reason.strip().splitlines()[0][:300]
     return _set_task_override(
         conn, task_id,
         "UPDATE tasks SET model_override = ?, provider_override = ? WHERE id = ?", (model, provider),
-        "model_override_set", {"model": model, "provider": provider},
+        "model_override_set", payload,
         ("model_override", "provider_override"), archived_msg="cannot set model override",
     )
 
@@ -2695,7 +2710,9 @@ def complete_task(
                        claim_expires= NULL,
                        worker_pid   = NULL,
                        block_kind   = NULL,
-                       block_recurrences = 0
+                       block_recurrences = 0,
+                       model_override = NULL,
+                       provider_override = NULL
                  WHERE id = ?
                    AND status IN ('running', 'ready', 'blocked', 'review')
                 """
@@ -3073,6 +3090,17 @@ def edit_task(
         )
         if priority is not None:
             _append_event(conn, task_id, "reprioritized", {"priority": priority})
+            if status == "scheduled":
+                # A raised priority may spend pools the park's level could not: recheck it now.
+                from hermes_cli.kanban_launch_check import PARK_REASON, wake_now
+                park = conn.execute(
+                    "SELECT payload FROM task_events WHERE task_id = ? AND kind = 'scheduled' "
+                    "ORDER BY id DESC LIMIT 1", (task_id,)).fetchone()
+                reason = _json_dict(_row_get(park, "payload")).get("reason")
+                # A rate-limit park wakes early only when the launch check will catch the same wall;
+                # with the check off, its cooldown is the only thing keeping the card out of it.
+                if reason == PARK_REASON or (reason == "rate_limited" and _launch_check_on()):
+                    wake_now(conn, task_id, f"priority set to {priority}")
         if result is None:
             non_priority_fields = [field for field in changed_fields if field != "priority"]
             if non_priority_fields:
