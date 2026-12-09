@@ -58,7 +58,18 @@ class Model(BaseHTTPRequestHandler):
         self.wfile.write(payload)
 
 
+def _exit_on_signal(signum, _frame):
+    # The spawned worker client runs in its own session, so a signal to this probe's group misses
+    # it. Unwind through main()'s finally, which kills it; a surviving client would redial and
+    # auto-start a gateway that its still-running card keeps from ever idling out.
+    raise SystemExit(128 + signum)
+
+
 def main():
+    import signal
+    for name in ('SIGTERM', 'SIGHUP', 'SIGINT'):
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), _exit_on_signal)
     root = Path(__file__).resolve().parents[3]
     home = Path(os.environ['HERMES_HOME'])
     home.mkdir(parents=True, exist_ok=True)

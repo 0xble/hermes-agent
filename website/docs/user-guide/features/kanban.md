@@ -689,7 +689,7 @@ hermes kanban set-model t_abcd claude-opus-4.6 --provider anthropic --reason "ne
 hermes kanban set-model t_abcd none    # clear the override
 ```
 
-Setting a pin with `set-model` needs `--reason`, a 1-line note recorded on the card. A pin is a preference: it clears when the card completes, and with `kanban.launch_check.enabled` a pinned model that is walled for long falls back to the card's mapping chain. The dispatcher spawns the worker with the pinned model (`--provider <name>` is passed when set; `--provider` requires a model). The dashboard's per-task model dropdown drives the same `model_override` field. With no override, the worker uses its profile's configured model.
+Setting a pin with `set-model` needs `--reason`, a 1-line note recorded on the card. A pin is a preference: it clears when the card completes, and with `kanban.launch_check.enabled` a pinned model that is walled for long falls back to the card's mapping chain. The dispatcher spawns the worker with the pinned model (`--provider <name>` is passed when set; `--provider` requires a model). The dashboard's per-task model dropdown and create-time `--model` drive the same `model_override` field and record no reason. With no override, the worker uses its profile's configured model.
 
 ### Cost strategy: frontier orchestrator, inexpensive workers
 

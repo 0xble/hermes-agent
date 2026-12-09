@@ -1474,6 +1474,15 @@ def assign_task(conn: sqlite3.Connection, task_id: str, profile: Optional[str]) 
     return True
 
 
+def _launch_check_on() -> bool:
+    try:
+        from hermes_cli.config import load_config_readonly
+        from hermes_cli.kanban_launch_check import enabled
+        return enabled(load_config_readonly() or {})
+    except Exception:
+        return False
+
+
 def set_model_override(
     conn: sqlite3.Connection, task_id: str, model: Optional[str], provider: Optional[str] = None,
     *, reason: Optional[str] = None,
@@ -3086,7 +3095,10 @@ def edit_task(
                 park = conn.execute(
                     "SELECT payload FROM task_events WHERE task_id = ? AND kind = 'scheduled' "
                     "ORDER BY id DESC LIMIT 1", (task_id,)).fetchone()
-                if _json_dict(_row_get(park, "payload")).get("reason") in (PARK_REASON, "rate_limited"):
+                reason = _json_dict(_row_get(park, "payload")).get("reason")
+                # A rate-limit park wakes early only when the launch check will catch the same wall;
+                # with the check off, its cooldown is the only thing keeping the card out of it.
+                if reason == PARK_REASON or (reason == "rate_limited" and _launch_check_on()):
                     wake_now(conn, task_id, f"priority set to {priority}")
         if result is None:
             non_priority_fields = [field for field in changed_fields if field != "priority"]

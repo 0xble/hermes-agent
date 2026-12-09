@@ -570,20 +570,26 @@ def recheck_parks(conn: sqlite3.Connection, config: Mapping[str, Any], *,
     if rows:
         read_cpa_files(cfg, now=now, fresh=True)
     woken: list[str] = []
-    for row in rows:
-        task = _kb.get_task(conn, row["id"])
-        if task is None:
-            continue
-        with (scope(task.assignee) if scope else contextlib.nullcontext(config)) as card_config:
-            if not enabled(card_config):
-                continue
-            verdict = check(task, card_config, priority=effective_priority(conn, task.id, task.priority),
-                            now=now)
-        if verdict.launch:
-            with _kb.write_txn(conn):
-                if wake_now(conn, task.id, "pool available: " + verdict.reason[:200], now=now):
-                    woken.append(task.id)
-    _LAST_RECHECK[key] = now
+    try:
+        for row in rows:
+            # One card's bad assignee or check must not abort the rest, or re-run the read each tick.
+            try:
+                task = _kb.get_task(conn, row["id"])
+                if task is None:
+                    continue
+                with (scope(task.assignee) if scope else contextlib.nullcontext(config)) as card_config:
+                    if not enabled(card_config):
+                        continue
+                    verdict = check(task, card_config,
+                                    priority=effective_priority(conn, task.id, task.priority), now=now)
+                if verdict.launch:
+                    with _kb.write_txn(conn):
+                        if wake_now(conn, task.id, "pool available: " + verdict.reason[:200], now=now):
+                            woken.append(task.id)
+            except Exception:
+                logger.warning("kanban park recheck failed for %s", row["id"], exc_info=True)
+    finally:
+        _LAST_RECHECK[key] = now
     return woken
 
 

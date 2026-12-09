@@ -244,6 +244,43 @@ def test_raising_priority_clears_the_park(kanban_home, monkeypatch):
         assert _get(conn, tid).status == "ready"
 
 
+@pytest.mark.parametrize("check_on", [True, False])
+def test_raising_priority_wakes_a_rate_limit_park_only_with_the_check_on(kanban_home, monkeypatch, check_on):
+    monkeypatch.setattr(kb, "_launch_check_on", lambda: check_on)
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="cooling", assignee="default")
+        deadline = int(time.time()) + 3600
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET status='scheduled', scheduled_until=? WHERE id=?", (deadline, tid))
+            kb._append_event(conn, tid, "scheduled", {"reason": "rate_limited", "until": deadline})
+        assert kb.edit_task(conn, tid, priority=200)
+        woke = (_get(conn, tid).scheduled_until or 0) <= int(time.time())
+        assert woke is check_on  # with the check off, only the cooldown keeps it out of the wall
+
+
+def test_recheck_survives_a_bad_card_and_stamps_its_throttle(kanban_home, monkeypatch):
+    import contextlib
+    verdict = _walled(monkeypatch)
+    with kbc.connect() as conn:
+        bad = kb.create_task(conn, title="bad", assignee="default")
+        good = kb.create_task(conn, title="good", assignee="default")
+        kbd.dispatch_once(conn, spawn_fn=lambda *a, **k: None)
+        verdict.launch = True
+        klc._LAST_RECHECK.clear()
+        failed = []
+
+        @contextlib.contextmanager
+        def first_fails(_assignee, cfg=_config()):
+            if not failed:
+                failed.append(1)
+                raise ValueError("no such profile")
+            yield cfg
+
+        woken = klc.recheck_parks(conn, _config(), now=NOW, scope=first_fails)
+        assert len(woken) == 1 and woken[0] in {bad, good}  # the other card still woke
+        assert klc.recheck_parks(conn, _config(), now=NOW + 1, scope=first_fails) == []  # throttle stamped
+
+
 def test_blocker_inherits_the_waiting_cards_priority(kanban_home):
     with kbc.connect() as conn:
         blocker = kb.create_task(conn, title="blocker", assignee="a", priority=0)
