@@ -193,3 +193,27 @@ async def test_a_stop_accepted_before_exhaustion_settles_the_claim_interrupted_n
         assert seen == []
     finally:
         authority.db.close()
+
+
+@pytest.mark.asyncio
+async def test_post_turn_hook_reports_a_retry_only_while_the_fifo_holds_the_one_re_offer(tmp_path, monkeypatch):
+    from gateway.session_automation_retry import exhausted_re_offer
+    _runner, authority, ref, _clock, _seen = await _drive(tmp_path, monkeypatch, _receipt_226344())
+    try:
+        live = authority.sessions[ref.session_id]
+        row, _ = await authority._claim_next(ref, live)
+        event = SimpleNamespace(_outbox_admission_id=f"admission:{row['admission_id']}:{row['generation']}")
+        assert await exhausted_re_offer(authority, event, _receipt_226344()) is True
+        assert await authority._execute_claimed(ref, live, row) == (None, 'deferred')
+        # The re-offer is spent: the hook must not promise another one (it would skip the goal pause).
+        assert await exhausted_re_offer(authority, event, _receipt_226344()) is False
+        # A turn that ran tools, a non-FIFO event or a missing authority: the hook keeps its own handling.
+        ran_tools = _receipt_226344(messages=[_TOOL_CALL, _TOOL_ROW, dict(_BOUNDARY)])
+        assert await exhausted_re_offer(authority, event, ran_tools) is None
+        assert await exhausted_re_offer(authority, SimpleNamespace(_outbox_admission_id='resume:token'),
+                                        _receipt_226344()) is None
+        assert await exhausted_re_offer(authority, SimpleNamespace(_outbox_admission_id='admission:nope:1'),
+                                        _receipt_226344()) is None
+        assert await exhausted_re_offer(None, event, _receipt_226344()) is None
+    finally:
+        authority.db.close()
