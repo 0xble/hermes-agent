@@ -227,3 +227,35 @@ def test_clock_text_has_no_leading_zero():
     text = wait_mod._clock_text(epoch)
 
     assert text[0] != "0" and text.endswith(("AM", "PM")) and ":05 " in text
+
+
+def _planning_agent(**attrs):
+    base = {"_attended_reset_wait_s": 1200, "_fallback_chain": [], "provider": "zai", "model": "glm-5.1",
+            "base_url": _BASE, "_attended_wait_started": None, "_attended_wait_cycles": 0}
+    return SimpleNamespace(**{**base, **attrs})
+
+
+def test_local_cooldown_expiry_counts_when_it_is_a_real_window(monkeypatch):
+    monkeypatch.setattr(wait_mod.time, "monotonic", lambda: 500.0)
+    monkeypatch.setattr("agent.shared_primary_cooldown.earliest_available", lambda routes: (None, None))
+    agent = _planning_agent(_rate_limited_until=500.0 + 240.0)
+
+    assert wait_mod.earliest_eligibility_seconds(agent, None, None) == pytest.approx(240.0)
+
+    short = _planning_agent(_rate_limited_until=500.0 + 3.0)
+    assert wait_mod.earliest_eligibility_seconds(short, None, None) is None
+
+
+@pytest.mark.parametrize(("reset_in", "waits"), [(300, True), (3 * 3600, False)])
+def test_billing_wall_waits_only_when_its_reset_is_inside_the_budget(monkeypatch, reset_in, waits):
+    from agent.error_classifier import FailoverReason
+    import time as _time
+
+    monkeypatch.setattr("agent.shared_primary_cooldown.earliest_available", lambda routes: (None, None))
+    agent = _planning_agent()
+    classified = SimpleNamespace(reason=FailoverReason.billing)
+    plan = wait_mod.plan_wait(agent, None, classified, {"reset_at": _time.time() + reset_in})
+
+    assert (plan is not None) is waits
+    if waits:
+        assert plan.reason == "reset" and 290 <= plan.seconds <= 330

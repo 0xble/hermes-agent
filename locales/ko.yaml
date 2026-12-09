@@ -3655,6 +3655,9 @@ explainer:
     no_routes_requested: "기록 없음"
     attempted_routes: "요청한 경로: {routes}."
     chain_exhausted: "폴백 체인을 모두 사용했어요. 사용할 수 있는 경로가 남아 있지 않아요."
+    earliest_reset: "The earliest route comes back at {time}."
+    waiting_for_reset: "Models are busy, retrying at {time}."
+    wait_cancelled: "Stopped waiting for a model to come back. Your new message is next."
     the_model: "모델"
 tips:
   t001: "/bg <prompt>는 현재 세션을 그대로 두고 별도 세션에서 작업을 실행해요. /btw <question>은 대화를 끊지 않고 이 대화에 관한 부수적인 질문에 답해요."

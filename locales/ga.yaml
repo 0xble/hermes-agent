@@ -3655,6 +3655,9 @@ explainer:
     no_routes_requested: "dada taifeadta"
     attempted_routes: "Bealaí a iarradh: {routes}."
     chain_exhausted: "Tá an slabhra titime siar ídithe; níl aon bhealach incháilithe fágtha."
+    earliest_reset: "The earliest route comes back at {time}."
+    waiting_for_reset: "Models are busy, retrying at {time}."
+    wait_cancelled: "Stopped waiting for a model to come back. Your new message is next."
     the_model: "An tsamhail"
 tips:
   t001: "Ritheann /bg <leid> tasc i seisiún ar leith fad a fhanann do sheisiún reatha saor; freagraíonn /btw <ceist> ceist thaobhach faoin gcomhrá seo gan cur isteach air."

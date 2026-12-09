@@ -3672,6 +3672,9 @@ explainer:
     no_routes_requested: "nincs rögzítve"
     attempted_routes: "Lekért útvonalak: {routes}."
     chain_exhausted: "A tartaléklánc kimerült; nem maradt megfelelő útvonal."
+    earliest_reset: "The earliest route comes back at {time}."
+    waiting_for_reset: "Models are busy, retrying at {time}."
+    wait_cancelled: "Stopped waiting for a model to come back. Your new message is next."
     the_model: "A modell"
 tips:
   t001: "A /bg <prompt> külön munkamenetben futtat egy feladatot, miközben a jelenlegi szabad marad; a /btw <question> mellékes kérdésre válaszol erről a beszélgetésről, anélkül hogy megszakítaná."
