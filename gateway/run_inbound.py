@@ -1222,7 +1222,9 @@ class GatewayInboundMixin(
                         steered=False, redirected=False)
                     await self._busy_interrupt_and_ack(event, _quick_key, adapter, state, running_agent, queued)
             return False
-        outcome = await self._resolve_busy_steer_or_redirect(event, _quick_key, mode, running_agent)
+        # A person's text redirects a live machine turn: steer alone waits for its next tool result.
+        outcome = await self._resolve_busy_steer_or_redirect(
+            event, _quick_key, mode, running_agent, preempt=human_preempts)
         note_busy_outcome(event, outcome)
         if (human_preempts and mode == "steer" and preemptible_input
                 and not (outcome.steered or outcome.redirected)):
