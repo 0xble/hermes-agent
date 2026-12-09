@@ -13,7 +13,12 @@ import hermes_cli.maintenance_window
 import hermes_state_runtime as rt
 from gateway.session_results import admission_result, retain_result
 from hermes_state import SessionDB
-from hermes_state_mutation_retirement import RETRY_HORIZON_S, strip_expired_results
+from hermes_state_mutation_retirement import (
+    RESULT_STRIP_CURSOR,
+    RESULT_STRIP_READ_LIMIT,
+    RETRY_HORIZON_S,
+    strip_expired_results,
+)
 from hermes_state_terminal import (
     MESSAGE_CONTENT_CAP,
     RESULT_PREFIX,
@@ -55,7 +60,7 @@ def test_tool_content_is_capped_even_when_the_result_is_marked_a_turn_suffix():
 
 
 def test_the_row_cap_drops_transcript_but_keeps_the_reply_usage_and_persisted_turn():
-    value = stored_result(_result(_tool_messages(40, 100_000), _messages_are_turn_suffix=True,
+    value = stored_result(_result(_tool_messages(200, 100_000), _messages_are_turn_suffix=True,
                                   persisted_turn={'session_id': 's1', 'turn_id': 3}),
                           user_message='q', stored_at=100.0)
     assert _row_size(value) <= RESULT_ROW_CAP
@@ -64,6 +69,7 @@ def test_the_row_cap_drops_transcript_but_keeps_the_reply_usage_and_persisted_tu
     assert decoded['result']['persisted_turn'] == {'session_id': 's1', 'turn_id': 3}
     assert decoded['usage'] == {'tokens_in': 1, 'tokens_out': 2}
     assert decoded['result']['_messages_dropped'] > 0
+    _assert_every_tool_has_its_call(decoded['result']['messages'])
 
 
 def test_a_reply_that_alone_exceeds_the_cap_is_never_truncated():
@@ -74,6 +80,39 @@ def test_a_reply_that_alone_exceeds_the_cap_is_never_truncated():
         '_messages_are_turn_suffix': True}, 'usage': {}}, user_message='q', stored_at=100.0)
     assert load_result(json.dumps(value))['result']['final_response'] == big
     assert load_result(json.dumps(value))['result']['messages'] == []
+
+
+def _assert_every_tool_has_its_call(messages):
+    calls = {c['id'] for m in messages if m.get('role') == 'assistant' for c in m.get('tool_calls') or []}
+    assert all(m['tool_call_id'] in calls for m in messages if m.get('role') == 'tool')
+
+
+def test_a_row_over_the_cap_first_shrinks_tool_outputs_and_keeps_every_message():
+    value = stored_result(_result(_tool_messages(40, 100_000), _messages_are_turn_suffix=True),
+                          user_message='q', stored_at=100.0)
+    assert _row_size(value) <= RESULT_ROW_CAP
+    assert '_messages_dropped' not in value['result']
+    assert len(value['result']['messages']) == 82
+
+
+def test_a_compression_snapshot_is_shortened_never_cut_from_the_front():
+    snapshot = [{'role': 'user', 'content': 'SUMMARY-OF-REWRITTEN-PREFIX'}] + _tool_messages(200, 100_000)[1:]
+    value = stored_result(_result(snapshot, _compressed=True, _messages_are_turn_suffix=True),
+                          user_message='q', stored_at=100.0)
+    messages = load_result(json.dumps(value))['result']['messages']
+    assert messages[0]['content'] == 'SUMMARY-OF-REWRITTEN-PREFIX'
+    assert '_messages_dropped' not in value['result']
+    _assert_every_tool_has_its_call(messages)
+
+
+def test_the_chained_responses_history_stays_valid_after_the_cap():
+    from gateway.platforms.api_server import APIServerAdapter
+    value = stored_result(_result(_tool_messages(200, 100_000), _messages_are_turn_suffix=True),
+                          user_message='q', stored_at=100.0)
+    decoded = load_result(json.dumps(value))
+    history = APIServerAdapter._build_response_conversation_history([], 'q', decoded['result'], REPLY)
+    _assert_every_tool_has_its_call(history)
+    assert history[-1]['content'] == REPLY
 
 
 def _settle(db, epoch, sid, aid, messages):
@@ -165,3 +204,53 @@ def test_the_prune_pass_strips_live_results_only_inside_the_deletion_window(tmp_
         db.prune_sessions(older_than_days=None, within_deletion_window=window_open)
 
         assert (_raw(db, aid)['result']['messages'] == []) is window_open
+
+
+def test_a_new_row_over_the_cap_is_still_stripped(tmp_path):
+    with SessionDB(tmp_path / 'state.db') as db:
+        epoch = _begin_owned_runtime_epoch(db, instance_id='owner')
+        aid = _settle(db, epoch, 's-big', 'a-big', _tool_messages(1, 50))
+        value = _raw(db, aid)
+        value['result']['final_response'] = value['result']['messages'][-1]['content'] = 'r' * (RESULT_ROW_CAP + 1)
+        _put(db, aid, value)
+        _age(db, aid, RETRY_HORIZON_S + 60)
+        assert _strip(db) == (1, True)
+        assert _raw(db, aid)['result']['messages'] == []
+        assert len(_raw(db, aid)['result']['final_response']) == RESULT_ROW_CAP + 1
+
+
+def test_an_old_multi_megabyte_row_is_passed_over_unread(tmp_path):
+    with SessionDB(tmp_path / 'state.db') as db:
+        epoch = _begin_owned_runtime_epoch(db, instance_id='owner')
+        aid = _settle(db, epoch, 's-old', 'a-old', _tool_messages(1, 50))
+        value = _raw(db, aid)
+        value['stored_at'] = time.time() - RETRY_HORIZON_S - 60
+        value['result']['messages'][1]['content'] = 'x' * (RESULT_STRIP_READ_LIMIT + 1)
+        _put(db, aid, value)
+        assert _strip(db) == (0, True)
+        assert _raw(db, aid)['result']['messages']
+
+
+def test_a_late_settling_turn_is_not_skipped_by_the_cursor(tmp_path):
+    with SessionDB(tmp_path / 'state.db') as db:
+        epoch = _begin_owned_runtime_epoch(db, instance_id='owner')
+        db.create_session('s-slow', source='api_server')
+        rt.admit_session_input(db, epoch=epoch, principal_id='api', session_id='s-slow', request_id='slow',
+                               payload={'text': 'input'})
+        slow = rt.claim_session_input(db, epoch=epoch, session_id='s-slow')  # started, settles last
+        later = _settle(db, epoch, 's-later', 'later', _tool_messages(1, 50))
+        _age(db, later, RETRY_HORIZON_S + 60)
+        assert _strip(db) == (0, True)  # waits behind the unsettled turn
+        retain_result(db, epoch=epoch, row=slow, result=_result(_tool_messages(1, 50), _messages_are_turn_suffix=True))
+        _age(db, slow['admission_id'], RETRY_HORIZON_S + 60)
+        assert _strip(db) == (2, True)
+
+
+def test_a_corrupt_cursor_restarts_the_walk(tmp_path):
+    with SessionDB(tmp_path / 'state.db') as db:
+        epoch = _begin_owned_runtime_epoch(db, instance_id='owner')
+        aid = _settle(db, epoch, 's1', 'a1', _tool_messages(1, 50))
+        _age(db, aid, RETRY_HORIZON_S + 60)
+        db._execute_write(lambda conn: conn.execute(
+            'INSERT INTO state_meta(key,value) VALUES(?,?)', (RESULT_STRIP_CURSOR, 'not-a-number')))
+        assert _strip(db) == (1, True)

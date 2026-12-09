@@ -1,5 +1,6 @@
 """Durable deletion fences outside prunable transcript rows."""
 import json
+import sqlite3
 import time
 from hermes_state_common import ROUTING_ENTRY_SESSION_SQL
 from hermes_state_runtime import RuntimeStoreError, admission_fingerprint, mutation_receipt_key, _json, _text
@@ -107,31 +108,49 @@ def _compact_result(conn, admission_id):
 RESULT_STRIP_CURSOR = 'gateway.admission.result_strip_cursor.v1'
 
 
+# A row is read to check its ``stored_at`` only below this size. New rows sit far under it (the write
+# cap, plus a reply kept whole); the multi-MB rows are the old ones the held migration owns.
+RESULT_STRIP_READ_LIMIT = 2 * 1024 * 1024
+
+
+def _byte_length_sql():
+    """SQL for a value's byte length that reads no overflow pages (``octet_length`` needs SQLite 3.43)."""
+    return 'octet_length(m.value)' if sqlite3.sqlite_version_info >= (3, 43, 0) else 'length(CAST(m.value AS BLOB))'
+
+
 def strip_expired_results(conn, limit=50):
     """Strip the transcript of terminal results older than the retry horizon, live sessions included.
 
-    Walks ``session_admissions.seq`` (settlement order) from a persisted cursor, so each row is read
-    once per sweep and no row is rescanned nightly. ``(stripped, done)``: *done* is False only when
-    *limit* rows were examined and more may follow. The walk stops at the first row still inside
-    ``RETRY_HORIZON_S``, since later rows settled later, and that row is where the next pass resumes.
+    Walks ``session_admissions.seq`` from a persisted cursor, so each row is read once per sweep and
+    no row is rescanned nightly. ``(stripped, done)``: *done* is False only when *limit* rows were
+    examined and more may follow. The walk stops at the first row still inside ``RETRY_HORIZON_S``,
+    since later rows were written later, and that row is where the next pass resumes. It also stops
+    before the oldest ``started``/``unknown`` admission (found through its partial index), so a turn
+    that settles late is still visited once it is old enough.
 
-    A row without ``stored_at`` predates the stamp and is passed over unread, and so is a row larger
-    than the write cap (it can only be an old row): the held migration owns both. Stripping keeps
-    ``final_response``, usage and ``persisted_turn``, so an exact retry or recovery still reads them.
-    Nothing is deleted.
+    A row without ``stored_at`` predates the stamp and is passed over, and so is a row over
+    ``RESULT_STRIP_READ_LIMIT``: its size is read without loading it, and the held migration owns
+    both. A new row over ``RESULT_ROW_CAP`` (a reply kept whole) is stripped like any other.
+    Stripping keeps ``final_response``, usage and ``persisted_turn``, so an exact retry or recovery
+    still reads them. Nothing is deleted.
     """
-    from hermes_state_terminal import RESULT_PREFIX, RESULT_ROW_CAP, encode_result, load_result
+    from hermes_state_terminal import RESULT_PREFIX, encode_result, load_result
     saved = conn.execute('SELECT value FROM state_meta WHERE key=?', (RESULT_STRIP_CURSOR,)).fetchone()
-    cursor = int(saved[0]) if saved else 0
+    try:
+        cursor = int(saved[0]) if saved else 0
+    except (TypeError, ValueError):
+        cursor = 0
     cutoff = time.time() - RETRY_HORIZON_S
     rows = conn.execute(
-        "SELECT a.seq, m.key, length(CAST(m.value AS BLOB)) FROM session_admissions a "
-        "JOIN state_meta m ON m.key = ? || a.admission_id "
-        "WHERE a.seq > ? AND a.status = 'terminal' ORDER BY a.seq LIMIT ?",
+        'SELECT a.seq, m.key, ' + _byte_length_sql() + ' FROM session_admissions a '
+        'JOIN state_meta m ON m.key = ? || a.admission_id '
+        "WHERE a.seq > ? AND a.status = 'terminal' "
+        "AND a.seq < COALESCE((SELECT MIN(seq) FROM session_admissions WHERE status IN ('started', 'unknown')), 9223372036854775807) "
+        'ORDER BY a.seq LIMIT ?',
         (RESULT_PREFIX, cursor, limit)).fetchall()
     stripped, done = 0, len(rows) < limit
     for seq, key, size in rows:
-        if size <= RESULT_ROW_CAP:
+        if size <= RESULT_STRIP_READ_LIMIT:
             value = load_result(conn.execute('SELECT value FROM state_meta WHERE key=?', (key,)).fetchone()[0])
             stored_at = value.get('stored_at')
             if isinstance(stored_at, (int, float)) and not isinstance(stored_at, bool):
