@@ -108,7 +108,9 @@ def commit_local_session(db, *, epoch, receipt):
              _json(entry['origin']), started))
         conn.execute("INSERT INTO gateway_routing(scope,session_key,entry_json,updated_at) VALUES('',?,?,?)",
                      (route, _json(entry), started))
-        conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?)', (key, encoded))
+        # Shared form: the frozen config is stored once per distinct config and the row keeps a
+        # config_ref. decode_receipt restores the inline config for every reader.
+        conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?)', (key, encode_receipt(conn, receipt)))
         if on_create is not None:
             on_create.publish()  # before the row is visible, so no reader lazy-loads around it
         return receipt
