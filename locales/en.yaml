@@ -3767,6 +3767,9 @@ explainer:
     no_routes_requested: "none recorded"
     attempted_routes: "Requested routes: {routes}."
     chain_exhausted: "The fallback chain was exhausted; no eligible route remains."
+    earliest_reset: "The earliest route comes back at {time}."
+    waiting_for_reset: "Models are busy, retrying at {time}."
+    wait_cancelled: "Stopped waiting for a model to come back. Your new message is next."
     the_model: "The model"
 
 tips:

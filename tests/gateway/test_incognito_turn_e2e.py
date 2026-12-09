@@ -185,6 +185,8 @@ async def test_resolver_built_private_turns_compact_reuse_the_agent_and_classify
     # Real usage from the first reply (40,000 prompt tokens) anchors compaction on the next turn.
     config["compression"]["threshold_tokens"] = 20000
     config["streaming"] = {"enabled": False}
+    # The 429 below is a permanent fault by design, so the turn must end instead of waiting it out.
+    config["agent"] = {"attended_reset_wait_seconds": 0}
     config["display"] = {"tool_progress": "off", "interim_assistant_messages": False}
     import hermes_yaml
     (tmp_path / "config.yaml").write_text(hermes_yaml.safe_dump(config))

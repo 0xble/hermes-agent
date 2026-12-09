@@ -80,6 +80,8 @@ def chaos_config(
         "agent:\n"
         f"  api_max_retries: {api_max_retries}\n"
         "  auto_recovery_cycles: 0\n"
+        # Faults here are permanent by design: the attended reset wait (#7049) would hold the turn.
+        "  attended_reset_wait_seconds: 0\n"
         f"  max_turns: {max_turns}\n"
         "providers:\n"
         "  custom:\n"

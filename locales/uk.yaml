@@ -3655,6 +3655,9 @@ explainer:
     no_routes_requested: "нічого не записано"
     attempted_routes: "Запитані маршрути: {routes}."
     chain_exhausted: "Ланцюжок резервних вичерпано; придатних маршрутів не лишилося."
+    earliest_reset: "The earliest route comes back at {time}."
+    waiting_for_reset: "Models are busy, retrying at {time}."
+    wait_cancelled: "Stopped waiting for a model to come back. Your new message is next."
     the_model: "Модель"
 tips:
   t001: "/bg <prompt> запускає завдання в окремому сеансі, а поточний залишається вільним; /btw <question> відповідає на побіжне питання про цю розмову, не перериваючи її."
