@@ -3655,6 +3655,9 @@ explainer:
     no_routes_requested: "لا شيء مسجّل"
     attempted_routes: "المسارات المطلوبة: {routes}."
     chain_exhausted: "استُنفدت سلسلة الاحتياط، ولم يبقَ أي مسار مؤهّل."
+    earliest_reset: "The earliest route comes back at {time}."
+    waiting_for_reset: "Models are busy, retrying at {time}."
+    wait_cancelled: "Stopped waiting for a model to come back. Your new message is next."
     the_model: "النموذج"
 tips:
   t001: "/bg <prompt> يشغّل مهمة في جلسة منفصلة بينما تبقى جلستك الحالية حرّة؛ و/btw <question> يجيب عن سؤال جانبي حول هذه المحادثة دون مقاطعتها."

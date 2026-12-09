@@ -467,6 +467,12 @@ def apply_retry_restarts(
             _turn_exit_reason=_turn_exit_reason,
         )
 
+    if getattr(agent, "_attended_wait_reopened_chain", False) is True:
+        # An attended wait reopened the chain (#7049): restarts spent walking it before the wait
+        # do not count against the walk after it.
+        agent._attended_wait_reopened_chain = False
+        restart_count = 0
+
     if _retry.restart_with_redirected_messages:
         restart_count += 1
         if restart_count > max_retries:
