@@ -432,9 +432,10 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
         # stream, never the projected block). getattr: a partial test runner has no resolver → stream.
         _resolve_reasoning = getattr(self._runner, "_show_reasoning_for_source", None)
         _reasoning_leads = bool(_resolve_reasoning(ctx.source)) if callable(_resolve_reasoning) else False
-        want_stream_deltas = (not held and not ctx.scheduled_heartbeat and not _reasoning_leads
+        show_activity = not held and not (ctx.scheduled_heartbeat or getattr(ctx, "quiet_progress", False))
+        want_stream_deltas = (show_activity and not _reasoning_leads
                               and scfg.enabled_for(plat_streaming))
-        want_interim_messages = bool(ctx.interim_assistant_messages_enabled) and not ctx.scheduled_heartbeat and not held
+        want_interim_messages = show_activity and bool(ctx.interim_assistant_messages_enabled)
         if want_stream_deltas or want_interim_messages:
             try:
                 from gateway.stream_consumer import GatewayStreamConsumer
@@ -855,6 +856,9 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
             agent.tool_complete_callback = self.combined_tool_complete_callback
         agent.step_callback = ctx._step_callback_sync if (ctx._hooks_ref.loaded_hooks or self._approval_owner is not None) else None
         agent.stream_delta_callback = stream_delta_cb
+        _consumer = (getattr(ctx, "stream_consumer_holder", None) or (None,))[0]
+        agent.stream_retract_callback = (
+            _consumer.retract_segment if _consumer and getattr(_consumer, "stream_deltas_enabled", False) else None)
         agent.interim_assistant_callback = interim_assistant_cb if want_interim_messages else None
         agent._gateway_interim_messages_enabled = bool(want_interim_messages)
         agent._session_interim_assistant_messages_enabled = bool(getattr(ctx, "interim_assistant_messages_enabled", False))
@@ -935,7 +939,7 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
             agent.tool_start_callback = None
             agent.tool_complete_callback = None
             # Keep diagnostic observers installed; concrete sinks veto display.
-            agent.stream_delta_callback = None
+            agent.stream_delta_callback = agent.stream_retract_callback = None
             agent.interim_assistant_callback = None
             agent.clarify_context_callback = None
             agent.thinking_progress = False
@@ -1861,6 +1865,8 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
         from hermes_cli.goal_turn_outcome import model_final_response
         # Judge goals on the model's own text, before stream finish may add a recovery marker.
         model_response = model_final_response(result)
+        from gateway.response_filters import replace_completion_silence
+        result = replace_completion_silence(result, ctx.persist_user_display_metadata)
         # The hook returns the (possibly marked) result; hooks that only mutate in place return None.
         result = self._finish_stream_consumer(result, agent_history, stream_consumer) or result
         if _finite_viewer_turn() and getattr(agent, "_codex_session", None) is not None:
@@ -1884,6 +1890,8 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
             **{key: result.get(key) for key in _LEDGER_PASSTHROUGH_KEYS if key in result},
         }
         compacted_in_place, effective_session_id, history_offset = self._sync_session_after_run(agent_history)
+        from gateway.fast_mode_control import end_refused_window
+        end_refused_window(runner, ctx.session_key, agent)
         common = {
             "_model_final_response": model_response,
             "messages": result.get("messages", []), "api_calls": result.get("api_calls", 0),

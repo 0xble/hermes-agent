@@ -6,7 +6,7 @@ docs of config.yaml.
 
 from hermes_cli.config_defaults_auxiliary import _aux
 from hermes_cli.config_defaults_vault import DEFAULT_VAULT_CONFIG
-from hermes_cli.config_defaults_runtime import DEFAULT_CRON_MAX_PARALLEL_JOBS, KANBAN_DEFAULTS
+from hermes_cli.config_defaults_runtime import DEFAULT_CRON_MAX_PARALLEL_JOBS, BACKGROUND_WORK_DEFAULTS
 from hermes_cli.config_defaults_voice import VOICE_DEFAULTS
 from hermes_cli.config_defaults_sandbox import (
     DEFAULT_SANDBOX_IMAGE, DEFAULT_VERCEL_IMAGE, LEGACY_SANDBOX_IMAGE, LEGACY_SANDBOX_IMAGES, LEGACY_VERCEL_RUNTIME,
@@ -129,12 +129,11 @@ DEFAULT_CONFIG = {
         # whole call; the OpenAI SDK also retries transient errors (max_retries=2). Set 1 for fast
         # failover to fallback providers; raise to tolerate longer provider hiccups.
         "api_max_retries": 3,
-        # Once api_max_retries AND the fallback chain are spent on a transient outage (5xx,
-        # overloaded/529, connect/read timeouts) with nothing delivered yet, wait and retry this many
-        # more cycles (jittered 15/30/60/60/60s; a provider Retry-After wins up to 120s) with a
-        # visible "retrying automatically" countdown instead of ending the turn. Esc/interrupt stops
-        # the wait; auth/format/billing/policy errors never enter. 0 disables.
-        "auto_recovery_cycles": 5,
+        # Once api_max_retries AND the fallback chain are spent on a transient outage (5xx, 529,
+        # connect/read timeouts) with nothing delivered, retry this many more cycles (jittered
+        # 15/30/60/60/60s, Retry-After wins up to 120s) behind a visible countdown; Esc stops it.
+        "auto_recovery_cycles": 5,  # auth/format/billing/policy errors never enter; 0 disables
+        "auto_recovery_max_wall_seconds": 300,  # turn-wide bound on one outage (0 = unbounded)
         # Seconds the Codex/Responses stream may keep reading after its terminal frame so the relay
         # finalizer can run. Relays that never close the SSE socket after response.completed would
         # otherwise wedge the turn until the idle watchdog discards the already-billed response
@@ -149,13 +148,13 @@ DEFAULT_CONFIG = {
             # drops from 3 to 1. Unknown pricing / missing usage leaves it untouched.
             "cost_threshold_usd": 0.25,
         },
-        # Fast: ""/normal (off), fast (always), auto (first fast_auto_seconds each turn),
-        # cold (first turn only). Gateway sessions expire per tier: Fast 30m, Ultrafast 5m.
-        # Zero disables that tier's expiry. CLI/TUI sessions do not expire.
+        # Fast: ""/normal, fast, auto (first fast_auto_seconds/turn), cold (first turn). Gateway expiry: Fast 30m,
+        # Ultrafast 5m (0 = never); fast_mode tool max fast_max_seconds; providers.<n>[.models.<m>] override.
         "service_tier": "",
         "fast_auto_seconds": 60,
         "fast_expiry_seconds": 1800,
         "ultrafast_expiry_seconds": 300,
+        "fast_max_seconds": 7200,
         # Responses-only `text.verbosity` (never chat_completions): "" = not sent, or low | medium | high.
         "text_verbosity": "",
         "daybreak": False,  # opt-in; only catalog-listed Codex models (agent/codex_service_tiers.py)
@@ -615,7 +614,7 @@ DEFAULT_CONFIG = {
         # are floored at 0.75 (raise-only) so compaction doesn't fire with half the window free; set
         # above 0.75 to override the floor.
         "threshold": 0.50,
-        "threshold_tokens": None, "agent_request_floor_ratio": 0.30, "agent_request_cooldown_api_calls": 10,
+        "threshold_tokens": None, "agent_request_floor_ratio": 0.6, "agent_request_cooldown_api_calls": 10,
         # "progress_notices": False,    # opt-in (#52995): when True, routine compression
         "target_ratio": 0.20,         # fraction of threshold to preserve as recent tail
         # tail_mode: "lean" = clamped 2.5%-of-window tail (10K floor / 25K cap) plus chunked
@@ -1823,7 +1822,7 @@ DEFAULT_CONFIG = {
         # Answers inside these blocks are the proxy's sentinels, not internal hosts, so the guard
         # dials them instead of rejecting them as private. Empty = normal private-address verdict.
         "fake_ip_ranges": [],
-        "redact_secrets": True,
+        "redact_secrets": True, "protected_config_keys": [],  # agent-refused keys: hermes_cli/config_audit.py
         "redact_phone_numbers": True,  # false: E.164 numbers shown in replies/chat only, never other secrets
         # Ack for unattended model overrides on a vendor-trains-on-prompts tier (startup still warns).
         "allow_data_training_tiers_noninteractive": False,
@@ -1939,7 +1938,7 @@ DEFAULT_CONFIG = {
         # cron.scheduler.DEFAULT_FAILURE_REPEAT_ALERT_HOURS.
         "failure_repeat_alert_hours": 6,
     },
-    "kanban": KANBAN_DEFAULTS,
+    **BACKGROUND_WORK_DEFAULTS,
     # Bot Mode cross-connection relay (tools/bot_relay.py): envelopes queued by message_agent for
     # agents on other connections wait in an on-disk outbox until the Desktop drains them.
     "bot_mode": {
@@ -2285,10 +2284,10 @@ DEFAULT_CONFIG = {
         # Inactive days of ended-session history to keep (= `hermes sessions prune`).
         "retention_days": 90,
         "cron_retention_days": None,  # shorter, for finished cron fires nobody talked in; None = retention_days
+        "compacted_history_backup_receipt": None,  # gateway-only: absolute path to this store's verified backup receipt enables weekly deletion of inactive, compacted rows older than 14 days (no VACUUM)
         # Auto-archive (soft-hide, never delete) sessions idle auto_archive_days, once per min_interval_hours; pins exempt.
         "auto_archive": False,
-        # Idle days before auto-archive hides a session (only when auto_archive is true).
-        "auto_archive_days": 3,
+        "auto_archive_days": 3,  # idle days before auto-archive hides a session (only when auto_archive is true)
         # List delegate_task subagent runs in session lists (desktop sidebar, dashboard, session.list),
         # nested under their parent. Off by default: they are machinery, not conversations.
         "show_subagents": False,

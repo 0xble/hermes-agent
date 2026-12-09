@@ -57,6 +57,15 @@ def _bundle(description, extras=()):
     return _ts(description, _HERMES_CORE_TOOLS + list(extras))
 
 
+# Tools that act on the calling chat session itself, so they exist only in chat platform bundles.
+_CHAT_SESSION_TOOLS = ["fast_mode"]
+
+
+def _chat_bundle(description, extras=()):
+    """A messaging platform bundle: :func:`_bundle` plus the chat-session tools."""
+    return _bundle(description, [*extras, *_CHAT_SESSION_TOOLS])
+
+
 def _core_without(*excluded, kanban=True):
     """_HERMES_CORE_TOOLS minus *excluded* (and, unless kanban=True, every kanban_* tool); order preserved."""
     return [t for t in _HERMES_CORE_TOOLS if t not in excluded and (kanban or not t.startswith("kanban_"))]
@@ -176,6 +185,10 @@ TOOLSETS = {
         "Read-only typed inspection of Hermes topic, session, and delivery state",
         ["session_state"],
     ),
+    "fast_mode": _ts(
+        "Switch the current chat session to Fast or Ultrafast for a bounded number of minutes",
+        ["fast_mode"],
+    ),
     "feishu_doc": _ts("Read Feishu/Lark document content", ["feishu_doc_read"]),
     "feishu_drive": _ts("Feishu/Lark document comment operations (list, reply, add)", _FEISHU_TOOLS[1:]),
 
@@ -212,29 +225,29 @@ TOOLSETS = {
     # Mirrors hermes-cli; `hermes tools` platform config filters it down and
     # _get_platform_tools() drops _DEFAULT_OFF_TOOLSETS unless user-enabled.
     "hermes-cron": _bundle("Default cron toolset - same core tools as hermes-cli; gated by `hermes tools`"),
-    "hermes-telegram": _bundle(
+    "hermes-telegram": _chat_bundle(
         "Telegram bot toolset - full access for personal use (terminal has safety checks)",
         ["telegram_topic", "session_state"],
     ),
-    "hermes-discord": _bundle(
+    "hermes-discord": _chat_bundle(
         "Discord bot toolset - full access (terminal has safety checks via dangerous "
         "command approval)",
         ["discord", "discord_admin"],
     ),
-    "hermes-whatsapp": _bundle("WhatsApp bot toolset - similar to Telegram (personal messaging, more trusted)"),
-    "hermes-slack": _bundle("Slack bot toolset - full access for workspace use (terminal has safety checks)"),
-    "hermes-signal": _bundle("Signal bot toolset - encrypted messaging platform (full access)"),
-    "hermes-bluebubbles": _bundle("BlueBubbles iMessage bot toolset - Apple iMessage via local BlueBubbles server"),
-    "hermes-email": _bundle("Email bot toolset - interact with Hermes via email (IMAP/SMTP)"),
-    "hermes-mattermost": _bundle("Mattermost bot toolset - self-hosted team messaging (full access)"),
-    "hermes-matrix": _bundle("Matrix bot toolset - decentralized encrypted messaging (full access)"),
-    "hermes-dingtalk": _bundle("DingTalk bot toolset - enterprise messaging platform (full access)"),
-    "hermes-feishu": _bundle("Feishu/Lark bot toolset - enterprise messaging via Feishu/Lark (full access)", _FEISHU_TOOLS),
-    "hermes-weixin": _bundle("Weixin bot toolset - personal WeChat messaging via iLink (full access)"),
-    "hermes-qqbot": _bundle("QQBot toolset - QQ messaging via Official Bot API v2 (full access)"),
-    "hermes-wecom": _bundle("WeCom bot toolset - enterprise WeChat messaging (full access)"),
-    "hermes-wecom-callback": _bundle("WeCom callback toolset - enterprise self-built app messaging (full access)"),
-    "hermes-sms": _bundle("SMS bot toolset - interact with Hermes via SMS (Twilio)"),
+    "hermes-whatsapp": _chat_bundle("WhatsApp bot toolset - similar to Telegram (personal messaging, more trusted)"),
+    "hermes-slack": _chat_bundle("Slack bot toolset - full access for workspace use (terminal has safety checks)"),
+    "hermes-signal": _chat_bundle("Signal bot toolset - encrypted messaging platform (full access)"),
+    "hermes-bluebubbles": _chat_bundle("BlueBubbles iMessage bot toolset - Apple iMessage via local BlueBubbles server"),
+    "hermes-email": _chat_bundle("Email bot toolset - interact with Hermes via email (IMAP/SMTP)"),
+    "hermes-mattermost": _chat_bundle("Mattermost bot toolset - self-hosted team messaging (full access)"),
+    "hermes-matrix": _chat_bundle("Matrix bot toolset - decentralized encrypted messaging (full access)"),
+    "hermes-dingtalk": _chat_bundle("DingTalk bot toolset - enterprise messaging platform (full access)"),
+    "hermes-feishu": _chat_bundle("Feishu/Lark bot toolset - enterprise messaging via Feishu/Lark (full access)", _FEISHU_TOOLS),
+    "hermes-weixin": _chat_bundle("Weixin bot toolset - personal WeChat messaging via iLink (full access)"),
+    "hermes-qqbot": _chat_bundle("QQBot toolset - QQ messaging via Official Bot API v2 (full access)"),
+    "hermes-wecom": _chat_bundle("WeCom bot toolset - enterprise WeChat messaging (full access)"),
+    "hermes-wecom-callback": _chat_bundle("WeCom callback toolset - enterprise self-built app messaging (full access)"),
+    "hermes-sms": _chat_bundle("SMS bot toolset - interact with Hermes via SMS (Twilio)"),
     "hermes-webhook": _ts("Webhook toolset - receive and process external webhook events", _HERMES_WEBHOOK_SAFE_TOOLS),
     "hermes-gateway": _ts(
         "Gateway toolset - union of all messaging platform tools",
@@ -361,7 +374,7 @@ def _plugin_platform_bundle(name: str) -> list[str]:
             return []
     except Exception:
         return []
-    tools = set(_HERMES_CORE_TOOLS)
+    tools = set(_HERMES_CORE_TOOLS) | set(_CHAT_SESSION_TOOLS)
     try:
         tools.update(e.name for e in _registry_call("get_all_entries", ()) if e.toolset == platform_name)
     except Exception:

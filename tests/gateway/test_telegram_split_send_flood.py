@@ -102,6 +102,23 @@ async def test_over_cap_flood_returns_partial_overflow_and_arms_cooldown(monkeyp
 
 
 @pytest.mark.asyncio
+async def test_uncertain_split_send_keeps_the_confirmed_prefix_for_cleanup(monkeypatch):
+    from telegram.error import TimedOut
+
+    send_message = AsyncMock(side_effect=[MagicMock(message_id=1001), MagicMock(message_id=1002), TimedOut("Timed out")])
+    adapter = _adapter(send_message)
+    monkeypatch.setattr(adapter, "_telegram_chat_outbound_slot_secs", 0, raising=False)
+    text = " ".join(["chunk"] * 2500)
+    result = await adapter.send("4242", text)
+
+    assert result.success is False
+    assert send_message.await_count == 3
+    assert result.raw_response["delivery_uncertain"] is True
+    assert result.raw_response["delivered_message_ids"] == ("1001", "1002")
+    assert "undelivered_chunks" not in result.raw_response
+
+
+@pytest.mark.asyncio
 async def test_concurrent_split_sends_to_one_chat_do_not_interleave():
     """Two 3-chunk sends racing on one chat arrive as A A A B B B, not A B A B A B."""
     order: list = []

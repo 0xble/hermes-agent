@@ -2,11 +2,16 @@
 import asyncio
 from pathlib import Path
 
+import pytest
+
 from gateway.config import GatewayConfig, Platform
 from gateway.kanban_watchers_notifier import _KanbanNotification, _notifier_collect
 from gateway.profile_routing import parse_profile_routes
 from gateway.run import GatewayRunner
 from hermes_cli import kanban_db as kb, kanban_db_connect as kbc, kanban_db_notify as kbn
+
+
+pytestmark = pytest.mark.usefixtures("settled_kanban_wakes")
 
 
 class RecordingAdapter:
@@ -122,6 +127,8 @@ def test_user_routed_subscription_uses_only_its_authorized_profile(tmp_path, mon
 
 
 def test_route_denials_leave_events_retryable_at_claim_and_send(tmp_path, monkeypatch):
+    from gateway import kanban_watchers_notifier as notifier
+    monkeypatch.setattr(notifier, "WAKE_QUIET_SECONDS", 0)  # denied cards share the topic; no burst hold
     runner = setup_runner(tmp_path, monkeypatch)
     primary = runner.adapters[Platform.DISCORD]
     # Unknown owners, wrong/default owners, incomplete anchors, and partial credentials

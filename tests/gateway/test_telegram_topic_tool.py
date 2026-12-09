@@ -274,9 +274,6 @@ async def test_create_validates_everything_before_touching_telegram(home):
     adapter = FakeTelegram()
     runner = _runner(home, adapter)
 
-    with pytest.raises(TopicRequestError, match="Unsupported topic icon.*Available icons:") as error:
-        await create_topic_session(runner, _source(), TopicSpec(name="Room", icon="🚀"))
-    assert str(error.value).endswith("Available icons: " + " ".join(item["emoji"] for item in ICONS))
     with pytest.raises(TopicRequestError, match="reasoning"):
         await create_topic_session(runner, _source(), TopicSpec(name="Room", icon="💡", reasoning="extreme"))
     runner._perform_model_switch = AsyncMock(return_value=(None, "Unknown model nope"))
@@ -288,17 +285,45 @@ async def test_create_validates_everything_before_touching_telegram(home):
 
 
 @pytest.mark.asyncio
+async def test_unsupported_icon_creates_the_topic_once_with_a_warning(home):
+    """Regression for #6710: an icon outside Telegram's set never refuses the create, so the caller
+    does not retry and re-send its whole brief."""
+    adapter = FakeTelegram()
+    runner = _runner(home, adapter)
+
+    result = await create_topic_session(runner, _source(), TopicSpec(name="Room", icon="🔑", message="start here"))
+
+    assert adapter.created == [{"chat_id": int(CHAT), "name": "Room", "icon": None}]
+    assert result["thread_id"] == "4242" and result["brief_delivered"] and result["icon"] is None
+    assert any("'🔑'" in warning and "no icon" in warning for warning in result["warnings"])
+    assert home.db.get_telegram_topic_binding(chat_id=CHAT, thread_id="4242")["session_id"] == result["session_id"]
+    assert len(adapter.admitted) == 1
+
+
+@pytest.mark.asyncio
+async def test_unsupported_icon_falls_back_to_a_fitting_catalog_icon(home):
+    adapter = FakeTelegram()
+    runner = _runner(home, adapter)
+
+    result = await create_topic_session(runner, _source(), TopicSpec(name="Brainstorm launch ideas", icon="🔑"))
+
+    assert adapter.created == [{"chat_id": int(CHAT), "name": "Brainstorm launch ideas", "icon": "icon-idea"}]
+    assert result["icon"] == "💡"
+    assert any("'🔑'" in warning and "💡" in warning for warning in result["warnings"])
+    # A fallback is not the caller's pick, so automatic icon selection may still replace it.
+    assert home.db.get_telegram_topic_icon_state(CHAT, "4242")["owner"] == "auto"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("auto_icons", [False, True])
-async def test_create_requires_an_icon_before_creating_a_topic(home, auto_icons):
+async def test_create_without_an_icon_still_creates_the_topic(home, auto_icons):
     adapter = FakeTelegram()
     runner = _runner(home, adapter, auto_icons=auto_icons)
 
-    with pytest.raises(TopicRequestError, match="icon is required.*Available icons:") as error:
-        await create_topic_session(runner, _source(), TopicSpec(name="Toolkit"))
+    result = await create_topic_session(runner, _source(), TopicSpec(name="Toolkit"))
 
-    assert str(error.value).endswith("Available icons: " + " ".join(item["emoji"] for item in ICONS))
-    assert adapter.created == []
-    assert home.db.list_telegram_topic_bindings_for_chat(chat_id=CHAT) == []
+    assert adapter.created == [{"chat_id": int(CHAT), "name": "Toolkit", "icon": None}]
+    assert any("No topic icon was given" in warning for warning in result["warnings"])
 
 
 @pytest.mark.asyncio
@@ -644,6 +669,96 @@ async def test_a_model_edit_applies_when_idle_and_reports_effective_route(home):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("clear_value", ["reset", "default"])
+async def test_a_model_edit_clear_resets_pick_and_held_role(home, clear_value):
+    adapter = FakeTelegram()
+    runner = _runner(home, adapter)
+    await create_topic_session(runner, _source(), TopicSpec(name="Room", icon="💡"))
+    key = runner._session_key_for_source(_source(thread_id="4242"))
+    override = {"model": "pinned-model", "provider": "openai-codex"}
+    runner.session_store.set_model_override(key, override)
+    runner._session_model_overrides[key] = dict(override)
+    runner.session_store.set_model_role(key, "fable")
+    runner._pending_model_notes[key] = "[Note: model was just switched from a to pinned-model.]"
+
+    result = await edit_topic_session(runner, _source(), "4242", TopicSpec(model=clear_value))
+
+    assert result["model_status"] == "applied"
+    assert result["effective_model"] == "gpt-test"
+    assert runner._session_model_override(key) is None
+    assert runner.session_store.get_model_override(key) is None
+    assert runner.session_store.get_model_role(key) is None
+    assert key not in runner._pending_model_notes  # the note named the pick just cleared
+
+
+@pytest.mark.asyncio
+async def test_a_role_edit_drops_a_pending_note_for_the_pick_it_replaces(home, monkeypatch):
+    import gateway.telegram_topic_sessions as topic_sessions
+
+    adapter = FakeTelegram()
+    runner = _runner(home, adapter)
+    await create_topic_session(runner, _source(), TopicSpec(name="Room", icon="💡"))
+    key = runner._session_key_for_source(_source(thread_id="4242"))
+    runner._is_session_running = lambda session_key: False
+    await edit_topic_session(runner, _source(), "4242", TopicSpec(model="gpt-test"))
+    assert "model was just switched" in runner._pending_model_notes[key]
+    monkeypatch.setattr(topic_sessions, "_resolve_topic_model_ref", lambda *_a, **_k: SimpleNamespace(
+        name="fable", model="claude-fable", provider="anthropic"))
+
+    await edit_topic_session(runner, _source(), "4242", TopicSpec(model="fable"))
+
+    assert runner.session_store.get_model_role(key) == "fable"
+    assert key not in runner._pending_model_notes
+
+
+@pytest.mark.asyncio
+async def test_a_model_edit_clear_queues_for_a_busy_session(home):
+    adapter = FakeTelegram()
+    runner = _runner(home, adapter)
+    await create_topic_session(runner, _source(), TopicSpec(name="Room", icon="💡"))
+    key = runner._session_key_for_source(_source(thread_id="4242"))
+    runner.session_store.set_model_override(key, {"model": "pinned-model", "provider": "openai-codex"})
+    runner._session_model_overrides[key] = {"model": "pinned-model", "provider": "openai-codex"}
+    runner.session_store.set_model_role(key, "fable")
+    runner._is_session_running = lambda session_key: session_key == key
+
+    result = await edit_topic_session(runner, _source(), "4242", TopicSpec(model="reset"))
+
+    assert result["model_status"] == "queued"
+    assert result["model_effective_when"] == "next_turn"
+    assert result["effective_model"] == "gpt-test"
+    assert runner.session_store.get_model_override(key) is None
+    assert runner.session_store.get_model_role(key) is None
+
+
+@pytest.mark.asyncio
+async def test_a_model_edit_rejects_an_unlisted_unaliased_model_without_mutating_state(home):
+    adapter = FakeTelegram()
+    runner = _runner(home, adapter)
+    await create_topic_session(runner, _source(), TopicSpec(name="Room", icon="💡"))
+    key = runner._session_key_for_source(_source(thread_id="4242"))
+    prior = {"model": "pinned-model", "provider": "openai-codex"}
+    runner.session_store.set_model_override(key, prior)
+    runner._session_model_overrides[key] = dict(prior)
+    runner._perform_model_switch = AsyncMock(return_value=(SimpleNamespace(
+        success=True, new_model="not-listed", target_provider="openai-codex",
+        warning_message="Note: `not-listed` was not found in this custom endpoint's model listing",
+        resolved_via_alias="", listing_miss=True,
+    ), None))
+
+    runner.session_store.set_model_role(key, "fable")
+    runner._session_db.update_session_model = AsyncMock(side_effect=AssertionError("session row rewritten"))
+
+    with pytest.raises(TopicRequestError, match="not in openai-codex's model listing"):
+        await edit_topic_session(runner, _source(), "4242", TopicSpec(model="not-listed"))
+    assert runner.session_store.get_model_override(key) == prior
+    assert runner._session_model_override(key) == prior
+    assert runner.session_store.get_model_role(key) == "fable"
+    runner._session_db.update_session_model.assert_not_called()
+    assert key not in runner._pending_model_notes
+
+
+@pytest.mark.asyncio
 async def test_a_model_edit_on_a_running_self_target_queues(home):
     adapter = FakeTelegram()
     runner = _runner(home, adapter)
@@ -806,7 +921,7 @@ async def test_a_call_fails_closed_when_the_profile_has_no_telegram_adapter(home
 
 
 @pytest.mark.asyncio
-async def test_tool_returns_icon_choices_then_accepts_a_corrected_create(home, monkeypatch):
+async def test_tool_creates_once_with_an_unsupported_icon(home, monkeypatch):
     from tools import telegram_topic_tool as tool
 
     adapter = FakeTelegram()
@@ -814,14 +929,10 @@ async def test_tool_returns_icon_choices_then_accepts_a_corrected_create(home, m
     monkeypatch.setattr(tool, "_live_runner", lambda: runner)
     monkeypatch.setattr(tool, "_calling_source", lambda _runner: _source())
 
-    error = json.loads(await tool.telegram_topic_tool({"action": "create", "name": "Build toolkit"}))
-    assert "icon is required" in error["error"]
-    assert error["error"].endswith("Available icons: " + " ".join(item["emoji"] for item in ICONS))
-    assert adapter.created == []
-
-    result = json.loads(await tool.telegram_topic_tool({"action": "create", "name": "Build toolkit", "icon": "💡"}))
-    assert result["icon"] == "💡"
-    assert adapter.created == [{"chat_id": int(CHAT), "name": "Build toolkit", "icon": "icon-idea"}]
+    result = json.loads(await tool.telegram_topic_tool({"action": "create", "name": "Build toolkit", "icon": "🔑"}))
+    assert "error" not in result and result["thread_id"] == "4242"
+    assert any("'🔑'" in warning for warning in result["warnings"])
+    assert len(adapter.created) == 1
 
 
 def test_tool_reaches_only_telegram_sessions():
@@ -833,7 +944,6 @@ def test_tool_reaches_only_telegram_sessions():
     assert "telegram_topic" not in resolve_toolset("hermes-discord")
     assert TELEGRAM_TOPIC_SCHEMA["parameters"]["additionalProperties"] is False
     assert TELEGRAM_TOPIC_SCHEMA["parameters"]["required"] == ["action"]
-    assert "Required on create" in TELEGRAM_TOPIC_SCHEMA["parameters"]["properties"]["icon"]["description"]
 
 
 def test_saved_telegram_tool_list_gains_the_tool_without_a_config_edit():

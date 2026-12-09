@@ -500,7 +500,11 @@ class GatewayTurnProgressMixin:
         )
 
     async def _edit_progress_message(self, st, message_id: str, content: str):
-        return await edit_progress_message(st, self._ctx, message_id, content)
+        from gateway.status_delivery import track_progress_card
+        result = await edit_progress_message(st, self._ctx, message_id, content)
+        # An overflow edit can also create new messages via the adapter.
+        track_progress_card(self._ctx, result, "tool_progress_overflow", adapter=st.adapter, edited_id=str(message_id))
+        return result
 
     @staticmethod
     def _progress_text(lines: list) -> str:
@@ -531,8 +535,11 @@ class GatewayTurnProgressMixin:
         return groups + ([current] if current else [])
 
     async def _send_progress_text(self, st, text: str):
-        result = await send_progress_text(st, self._ctx, text)
-        self._track_progress_result(result)
+        from gateway.status_delivery import observe_card_send, track_progress_card
+        ctx = self._ctx
+        with observe_card_send(ctx, "tool_progress"):
+            result = await send_progress_text(st, ctx, text)
+        track_progress_card(ctx, result, "tool_progress", adapter=st.adapter)
         return result
 
     @staticmethod
@@ -563,11 +570,14 @@ class GatewayTurnProgressMixin:
             return False
         resume = getattr(st.adapter, "_resume_partial_send", None)
         ctx = self._ctx
-        result = resume and await resume(
-            ctx.source.chat_id, st.owed_tail, reply_to=ctx._progress_reply_to, metadata=ctx._progress_metadata)
+        from gateway.status_delivery import observe_card_send, track_progress_card
+        result = None
+        if resume is not None:
+            with observe_card_send(ctx, "tool_progress_resume"):
+                result = await resume(
+                    ctx.source.chat_id, st.owed_tail, reply_to=ctx._progress_reply_to, metadata=ctx._progress_metadata)
+            track_progress_card(ctx, result, "tool_progress_resume", adapter=st.adapter)
         if result is None or result.success:
-            if result is not None:
-                self._track_progress_result(result)
             st.owed_tail, st.owed_tail_failures = None, 0  # landed, or the adapter cannot resume: never replay the head
             return False
         raw = result.raw_response if isinstance(result.raw_response, dict) else {}

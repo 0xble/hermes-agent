@@ -291,6 +291,29 @@ class TestRemoveCommand:
             {"provider": "anthropic", "model": "claude-sonnet-4-6"},
         ]
 
+    def test_remove_keeps_alias_entries_as_written(self, isolated_home, monkeypatch):
+        monkeypatch.setenv("T76_ALIAS_KEY", "sk-resolved-secret")
+        aliased = [
+            {"provider": "custom:claude-proxy", "model": "sonnet", "reasoning_effort": "low"},
+            {"model": "keyed"},
+        ]
+        _write_config(isolated_home, {
+            "model_aliases": {
+                "sonnet": {"model": "claude-sonnet-5-5", "provider": "custom:claude-proxy", "reasoning_effort": "medium"},
+                "keyed": {"model": "m-1", "provider": "custom", "base_url": "https://keyed.example/v1",
+                          "key_env": "T76_ALIAS_KEY"},
+            },
+            "fallback_providers": [{"provider": "nous", "model": "Hermes-4"}, *aliased],
+        })
+
+        with patch("hermes_cli.setup._curses_prompt_choice", return_value=0):
+            from hermes_cli.fallback_cmd import cmd_fallback_remove
+            cmd_fallback_remove(types.SimpleNamespace())
+
+        cfg = _read_config(isolated_home)
+        assert cfg["fallback_providers"] == aliased
+        assert "sk-resolved-secret" not in (isolated_home / ".hermes" / "config.yaml").read_text()
+
 # ---------------------------------------------------------------------------
 # cmd_fallback_clear
 # ---------------------------------------------------------------------------

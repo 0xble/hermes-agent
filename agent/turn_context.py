@@ -706,7 +706,7 @@ _PER_TURN_RESET_STATE: tuple[tuple[str, Any], ...] = (
     ("_harness_metrics_turn", None),
     ("_iteration_budget_warning_injected", False),
     ("_run_budget_wrapup_injected", False), ("_verification_stop_nudges", 0),
-    ("_pre_verify_nudges", 0), ("_lsp_turn_end_notes", 0),
+    ("_pre_verify_nudges", 0), ("_lsp_turn_end_notes", 0), ("_promise_stop_nudges", 0),
 )
 
 
@@ -1013,10 +1013,13 @@ def _merge_gateway_notes(
     tool result carried, then the surface-switch correction. Multimodal (list) content can't take the
     string sidecar — append a durable text part instead."""
     forward_lsp_verdicts(agent)  # late LSP verdicts on last turn's edits ride the plugin-notice queue
+    from agent.compact_context import context_usage_note
+
     _turn_notes = "\n\n".join(
         part for part in (consume_gateway_turn_context_notes(agent), pop_plugin_notices(agent),
                           consume_surface_switch_note(agent),
-                          consume_skills_index_note(agent)) if part
+                          consume_skills_index_note(agent),
+                          context_usage_note(agent, messages)) if part
     )
     if not _turn_notes:
         return plugin_user_context

@@ -117,6 +117,93 @@ def wait_plan(
         reason = "The completion notice is not available to this session."
     return (max_timeout, f" {reason} Before finishing, wait again with a bounded timeout or kill it.")
 
+def pattern_error(until_pattern) -> dict | None:
+    """Error result for an ``until_pattern`` that is set but not a non-empty string."""
+    if until_pattern is None or (isinstance(until_pattern, str) and until_pattern):
+        return None
+    return {"status": "error", "error": "until_pattern must be a non-empty string"}
+
+
+# Output appends do not signal the completion event, so a pattern wait re-checks this often.
+PATTERN_POLL_SECONDS = 0.1
+
+# Private result key: ``output`` already went through the public transform and redaction.
+OUTPUT_FINAL = "_output_final"
+
+
+def caller_view(session, buffer: str) -> str:
+    """The public result pipeline over the whole retained buffer, in its order: ANSI strip, the
+    owner's output hook, redaction. Callers cut their tail from this, never before it."""
+    from agent.redact import redact_terminal_output
+    from tools.ansi_strip import strip_ansi
+    from tools.process_registry import transform_process_output
+
+    return redact_terminal_output(transform_process_output(
+        strip_ansi(buffer), command=session.command, returncode=None,
+        task_id=str(getattr(session, "task_id", "") or "")), session.command)
+
+
+def visible_tail(session) -> dict:
+    """``command`` and the caller-view 1000-char ``output`` of a still-running wait result. The cut
+    comes after redaction: a raw cut can drop a credential's label and leave its bare value."""
+    with session._lock:
+        buffer = session.output_buffer
+    return {"command": session.command, "output": caller_view(session, buffer)[-1000:], OUTPUT_FINAL: True}
+
+
+class PatternWatch:
+    """Matches ``until_pattern`` against what the caller is allowed to see: the retained output
+    through the owner's output-transform hook, ANSI-stripped and redacted the way the wait result
+    is, so a match never confirms hidden text. Only a running session matches: an exit, even one
+    whose reader is still draining, belongs to the exit result."""
+
+    def __init__(self, pattern: str):
+        self.pattern = pattern
+        self._scanned = None
+
+    def match(self, session) -> dict | None:
+        """The ``matched`` result, its output tail taken from the same snapshot as the match."""
+        with session._lock:  # exit state and output from one snapshot
+            if session.exited:
+                return None
+            buffer = session.output_buffer
+        if buffer is self._scanned:
+            return None
+        self._scanned = buffer
+        visible = caller_view(session, buffer)
+        start = visible.rfind(self.pattern)
+        if start < 0:
+            return None
+        # The output is already the caller's view; OUTPUT_FINAL keeps the dispatcher from
+        # running the hook over it a second time.
+        result = {"status": "matched", "command": session.command, "output": visible[-1000:],
+                  "process_running": True, "matched_pattern": self.pattern, OUTPUT_FINAL: True}
+        if start < len(visible) - 1000:
+            # The match scrolled out of the tail; show it so the caller sees what matched.
+            result["match_context"] = visible[max(0, start - 200):start + len(self.pattern) + 200]
+        return result
+
+
+def pattern_watch(until_pattern: str | None) -> PatternWatch | None:
+    return PatternWatch(until_pattern) if until_pattern else None
+
+
+def timeout_result(session, task_id: str, effective_timeout: float, guidance: str, timeout_note: str | None) -> dict:
+    """Result for a wait whose window elapsed while the process kept running.
+
+    ``output`` is the caller's view (the owner's hook, then redaction) and ``task_id`` is the
+    process owner's, so the dispatcher applies the same hook a poll result would."""
+    # Not a failure: models re-issued identical waits after misreading this as an error.
+    result = {"status": "timeout", **visible_tail(session),
+              "task_id": str(getattr(session, "task_id", "") or task_id), "process_running": True}
+    note = f"Wait window of {effective_timeout}s elapsed — the process is still running. This is not an error."
+    if session.started_at:
+        note += f" Uptime: {int(time.time() - session.started_at)}s."
+    note += guidance
+    result["timeout_note"] = f"{timeout_note}. {note}" if timeout_note else note
+    return result
+
+
 def max_wait_timeout() -> int:
     """``TERMINAL_TIMEOUT`` (capped at 60 s for a Kanban worker): the default wait, and the cap on a requested one."""
     try:
@@ -140,3 +227,11 @@ def process_deadline_floor(args: dict) -> float | None:
     except (TypeError, ValueError):
         return max_timeout
     return min(requested, max_timeout) if requested > 0 else None
+
+
+def consume_settled_exit(registry, session_id: str, session) -> dict | None:
+    """Consume a settled exit from collected state without another backend probe."""
+    if not session.exited or registry._reader_finalizing(session):
+        return None
+    registry._completion_consumed.update((session_id, session.id))
+    return registry._exit_snapshot(session, "exited")

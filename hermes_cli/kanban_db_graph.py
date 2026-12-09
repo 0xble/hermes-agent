@@ -115,7 +115,7 @@ def decompose_triage_task(
     now = int(time.time())
     with write_txn(conn):
         root_row = conn.execute(
-            "SELECT id, status, tenant, workspace_kind, workspace_path "
+            "SELECT id, status, tenant, workspace_kind, workspace_path, mapping "
             "FROM tasks WHERE id = ?", (task_id,),
         ).fetchone()
         if root_row is None or root_row["status"] != "triage":
@@ -183,6 +183,9 @@ def _insert_decomposed_child(
     from hermes_cli.kanban_db import (
         _new_task_id, _canonical_assignee, _append_event,
     )
+    from hermes_cli.kanban_db_workspace import anchor_workspace_path
+    from hermes_cli.config import load_config_readonly
+    from hermes_cli.kanban_mapping import decomposed_mapping
 
     root_ws_kind = root_row["workspace_kind"] or "scratch"
     child_ws_kind = child.get("workspace_kind") or root_ws_kind
@@ -190,25 +193,35 @@ def _insert_decomposed_child(
         child_ws_path = child.get("workspace_path")
     elif child_ws_kind == "worktree":
         child_ws_path = None
+        # Same refusal as create_task: a pathless worktree child needs the board
+        # anchor, or it is written undispatchable. Raising aborts the whole fan-out.
+        anchor_workspace_path(child_ws_kind, None, inherit_default=False)
     elif child_ws_kind == root_ws_kind:
         child_ws_path = root_row["workspace_path"]
     else:
         child_ws_path = None
+    # A child names its own role or inherits the root's; a root from before mappings were required
+    # leaves its children on the configured default, recorded on the child. A name the config no
+    # longer defines aborts the fan-out here rather than inserting an undispatchable card.
+    child_mapping, defaulted = decomposed_mapping(child.get("mapping"), root_row["mapping"],
+                                                  load_config_readonly() or {})
     new_id = _new_task_id()
     body = child.get("body")
     conn.execute(
         "INSERT INTO tasks "
         "(id, title, body, assignee, status, workspace_kind, "
-        " workspace_path, tenant, created_at, created_by) "
-        "VALUES (?, ?, ?, ?, 'todo', ?, ?, ?, ?, ?)",
+        " workspace_path, tenant, created_at, created_by, mapping) "
+        "VALUES (?, ?, ?, ?, 'todo', ?, ?, ?, ?, ?, ?)",
         (
             new_id, child["title"].strip(), body if isinstance(body, str) else None,
             _canonical_assignee(child.get("assignee")), child_ws_kind, child_ws_path,
-            root_row["tenant"], now, (author or "decomposer"),
+            root_row["tenant"], now, (author or "decomposer"), child_mapping,
         ),
     )
     _append_event(
         conn, new_id, "created", {"by": author or "decomposer", "from_decompose_of": root_id},
     )
+    if defaulted:
+        _append_event(conn, new_id, "mapping_defaulted", {"mapping": child_mapping})
     inherit_creator_origin(conn, new_id, root_id, created_at=now)
     return new_id

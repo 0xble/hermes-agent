@@ -93,7 +93,7 @@ async def test_non_streaming_gateway_delivery_strips_trailing_marker(monkeypatch
 
 
 @pytest.mark.asyncio
-async def test_internal_preemption_shape_suppresses_partial_and_retry_copy(monkeypatch):
+async def test_machine_preemption_shape_suppresses_partial_and_retry_copy(monkeypatch):
     _stub_gateway_run(monkeypatch)
     runner = _ShapeRunner()
     source = SimpleNamespace(chat_id="chat-1", platform=SimpleNamespace(value="telegram"))
@@ -104,10 +104,12 @@ async def test_internal_preemption_shape_suppresses_partial_and_retry_copy(monke
             "api_calls": 0,
             "interrupted": True,
             "interrupt_source": "gateway_user_turn_preemption",
+            # The outer event expects an answer, but this terminal follow-up is a machine turn.
+            "queued_terminal_inbound_id": "in-band-continuation",
         },
         source, history=[], session_entry=SimpleNamespace(session_id="session-1", incognito=False),
         session_key=None, _quick_key=None, run_generation=0, _run_start_session_id="session-1",
-        _platform_name="telegram", _msg_start_time=0.0, internal=True,
+        _platform_name="telegram", _msg_start_time=0.0, reply_expected=True,
     )
     assert response == ""
     assert intentional is True

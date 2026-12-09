@@ -110,3 +110,15 @@ def test_upstream_capacity_429_is_not_a_credential_to_bench(monkeypatch, body, b
     if benches_pool:
         assert pool.rotate_calls[0]["status_code"] == 429
         assert pool.rotate_calls[0]["api_key_hint"] == "sk-failed"
+
+
+def test_single_timeout_quarantines_a_fallback_candidate_briefly():
+    """One timeout benched custom:claude-proxy for 600 s on 2026-12-03: "request timed out" had no
+    TTL entry, so it took the long payment/credential hold."""
+    from agent.auxiliary_health import _TRANSIENT_CANDIDATE_QUARANTINE_SECONDS, fallback_candidate_quarantine_ttl
+
+    exc = TimeoutError("Request timed out.")
+    failure = aux_errors.Failure(exc, aux_errors.classify_attempt(exc, "custom:claude-proxy"))
+    reason = aux_errors.fallback_label(failure)
+    assert reason == "request timed out"
+    assert fallback_candidate_quarantine_ttl(reason) == _TRANSIENT_CANDIDATE_QUARANTINE_SECONDS

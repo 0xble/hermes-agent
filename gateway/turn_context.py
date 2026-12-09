@@ -77,6 +77,7 @@ class TurnContext:
     # Scheduled heartbeats are proactive work, not replies to the source message that
     # registered the watch.  Their routine delivery surfaces stay quiet.
     scheduled_heartbeat: bool = False
+    quiet_progress: bool = False
     # Gateway-only continuation budget/provenance; never enters model history or compression flags.
     silence_retry: bool = False
     _run_still_current: Callable[[], bool] = None  # type: ignore[assignment]

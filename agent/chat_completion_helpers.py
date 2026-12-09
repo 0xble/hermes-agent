@@ -42,8 +42,7 @@ from agent.fast_mode import effective_request_overrides
 from agent.turn_context import substitute_api_content
 from agent.gemini_native_adapter import is_native_gemini_base_url
 # Never fingerprint a remote endpoint: Ollama-compat routes misidentify and 401 without a key (#89863).
-from agent.model_metadata import is_local_endpoint
-from agent.process_transport import waits_like_local
+from agent.process_transport import is_local_inference_endpoint, waits_like_local
 from agent.message_content import flatten_message_text
 from agent.message_metadata import PERSISTENCE_ONLY_MESSAGE_FIELDS, append_message, data_use_requirement, stamp_message_timestamp
 from agent.message_sanitization import (
@@ -845,7 +844,7 @@ def _resolve_direct_stale_timeout(agent, api_kwargs: dict) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return float("inf")
     base_url = getattr(agent, "base_url", None)
-    if getattr(agent, "api_mode", None) == "codex_responses" and not (base_url and is_local_endpoint(base_url)):
+    if getattr(agent, "api_mode", None) == "codex_responses" and not is_local_inference_endpoint(base_url):
         return _bound_openai_codex_stale_timeout(float(value), estimate_request_context_tokens(api_kwargs))
     return float(value)
 
@@ -1191,8 +1190,10 @@ def _resolve_nonstream_watchdogs(agent, api_kwargs: dict) -> _NonStreamWatchdogs
     codex_floor = 0.0
     # Local Responses servers keep their configured local stale/TTFB grace: the hosted
     # large-context floor, hard ceiling and TTFB scale-up/cap below must not tighten it.
+    # A local proxy declaring concurrent_requests fronts hosted models, so it follows the
+    # hosted path instead of the local prefill grace (agent.process_transport).
     base_url = getattr(agent, "base_url", None)
-    local = bool(base_url) and is_local_endpoint(base_url)
+    local = is_local_inference_endpoint(base_url)
     if codex and not local:
         codex_floor = openai_codex_stale_timeout_floor(est_tokens)
         stale_timeout = _bound_openai_codex_stale_timeout(stale_timeout, est_tokens)
@@ -1462,9 +1463,11 @@ def _anthropic_fast_route_supported(agent) -> bool:
     and URL rather than the shared URL alone. Fallback activation, primary restore and model switch
     each assign ``requested_provider`` together with ``provider``/``base_url``, so it names the live
     route; a bare ``custom`` identity falls back to the all-entries-at-this-URL rule."""
+    from agent.fast_mode import fast_mode_provider_identity
     from hermes_cli.models import _fast_mode_route_supported
 
-    provider = getattr(agent, "requested_provider", None) or getattr(agent, "provider", None)
+    provider = fast_mode_provider_identity(
+        getattr(agent, "provider", None), getattr(agent, "requested_provider", None))
     base_url = getattr(agent, "_anthropic_base_url", None) or getattr(agent, "base_url", None)
     return _fast_mode_route_supported(getattr(agent, "model", None), provider, base_url)
 
@@ -2034,9 +2037,18 @@ def _candidate_pool_exhausted(agent, fb_provider: str, fb_model: str) -> bool:
     return until is None or until - time.time() > 600
 
 
-def _should_skip_fallback_candidate(agent, fb: dict, fb_key: tuple, fb_provider: str, fb_model: str, unavailable: set) -> bool:
-    """True when the entry is already unavailable, malformed, locally unusable, or resolves
-    to the backend that just failed (falling back to it would loop the failure)."""
+def _should_skip_fallback_candidate(
+    agent, fb: dict, fb_key: tuple, fb_provider: str, fb_model: str, unavailable: set,
+    *, force_shared_retry_key: tuple | None = None,
+) -> bool:
+    """True when the entry is already unavailable, malformed, locally unusable, held by a shared
+    cooldown, or resolves to the backend that just failed (falling back to it would loop the
+    failure).
+
+    ``force_shared_retry_key`` lifts the shared-cooldown skip for the one route an attended turn
+    still tries (``fallback_attended_route``); every other reason to skip still
+    applies to it.
+    """
     if fb_key in unavailable:
         logger.debug("Fallback skip: %s previously marked unavailable", fb_key)
         return True
@@ -2054,10 +2066,11 @@ def _should_skip_fallback_candidate(agent, fb: dict, fb_key: tuple, fb_provider:
     if _candidate_pool_exhausted(agent, fb_provider, fb_model):
         logger.warning("Fallback skip: %s/%s credential pool is exhausted (every entry in cooldown)", fb_provider, fb_model)
         return True
-    from agent.shared_primary_probe_runtime import fallback_route_is_active
-    if fallback_route_is_active(fb_provider, fb.get("base_url"), fb_model):
-        logger.info("Fallback skip: %s/%s has an active shared cooldown", fb_provider, fb_model)
-        return True
+    if fb_key != force_shared_retry_key:
+        from agent.shared_primary_probe_runtime import fallback_route_is_active
+        if fallback_route_is_active(fb_provider, fb.get("base_url"), fb_model):
+            logger.info("Fallback skip: %s/%s has an active shared cooldown", fb_provider, fb_model)
+            return True
     local_skip_reason = _fallback_entry_unavailable_without_network(agent, fb)
     if local_skip_reason:
         unavailable.add(fb_key)
@@ -2240,8 +2253,7 @@ def try_activate_fallback(
     """
     if getattr(agent, "_turn_independent_attempt_active", False) is True:
         return False
-    from agent.fallback_cooldown import _arm_rate_limit_cooldown, mark_fallback_route, switch_deferred_by_reset
-    from agent.fallback_notice import buffer_fallback_route_notice, resolved_route
+    from agent.fallback_cooldown import _arm_rate_limit_cooldown, switch_deferred_by_reset
     shared_adoption = isinstance(_shared_cooldown_record, dict)
     new_fallback_episode = not getattr(agent, "_provider_fallback_active", False)
     if new_fallback_episode and not shared_adoption:
@@ -2261,6 +2273,16 @@ def try_activate_fallback(
         cooldown_seconds = _arm_rate_limit_cooldown(agent, reason, reset_at=reset_at)
     while True:
         if agent._fallback_index >= len(agent._fallback_chain):
+            # An attended turn gets one real request on a route the shared breaker still
+            # holds before the chain counts as exhausted (fallback_attended_route).
+            if getattr(agent, "_unavailable_fallback_keys", None) is None:
+                agent._unavailable_fallback_keys = set()
+            from agent.fallback_attended_route import try_attended_shared_cooldown_route
+            if try_attended_shared_cooldown_route(
+                agent, agent._unavailable_fallback_keys, reason=reason, reset_at=reset_at,
+                shared_adoption=shared_adoption, cooldown_seconds=cooldown_seconds,
+            ):
+                return True
             if getattr(agent, "_shared_primary_probe_token", None):
                 from agent.shared_primary_cooldown import settle_primary_probe_on_exit
                 settle_primary_probe_on_exit(agent, reason=reason, reset_at=reset_at)
@@ -2275,63 +2297,77 @@ def try_activate_fallback(
         fb_model = (fb.get("model") or "").strip()
         if _should_skip_fallback_candidate(agent, fb, fb_key, fb_provider, fb_model, unavailable):
             continue
-        reservation = None
-        try:
-            from agent.spare_guards import reserve_fallback_route
-            reservation = reserve_fallback_route(agent, fb)
-            if not reservation:
-                continue
-        except Exception:
-            logger.debug("Spare fallback admission check failed; keeping the route available", exc_info=True)
-
-        reservation_committed = False
-        try:
-            from agent.route_binding import bind_route_entry
-            old_route = resolved_route(agent)
-            agent._billing_fallback_attempt = reason == FailoverReason.billing
-            bound = bind_route_entry(agent, fb, fb_provider, fb_model)
-            agent._billing_fallback_attempt = False
-            if bound is None:
-                logger.warning("Fallback to %s failed: provider not configured", fb_provider)
-                from hermes_cli.fallback_config import same_fallback_model
-                pinned = getattr(agent, "_pinned_fallback_model", None)
-                pin_rejection = (
-                    isinstance(pinned, str)
-                    and pinned
-                    and not same_fallback_model(pinned, fb_model)
-                )
-                if not pin_rejection:
-                    unavailable.add(fb_key)
-                _release_spare_lease(agent, reservation)
-                continue
-            old_model, old_provider = bound
-            fb_model = agent.model  # normalized by the binder
-            if getattr(agent, "_shared_primary_probe_token", None):
-                from agent.shared_primary_cooldown import settle_primary_probe_on_exit
-                settle_primary_probe_on_exit(agent, reason=reason, reset_at=reset_at)
-            from agent.spare_guards import commit_fallback_route
-            commit_fallback_route(agent, reservation)
-            reservation_committed = True
-            buffer_fallback_route_notice(
-                agent, reason, shared_adoption, old_model, old_provider, old_route, cooldown_seconds)
-            # Provenance apart from ``_fallback_activated`` (`/model --once`): recovery notice + turn-scoped row (#152333).
-            agent._provider_fallback_active = True
-            _finalize_fallback_route(agent, fb_provider)
-            mark_fallback_route(agent, fb_model)
-            from agent.fallback_attribution import note_fallback
-            note_fallback(agent, old_model, fb_model, fb_provider, reason)
-            _log_fallback_activated(agent, reason, old_model, old_provider, fb_model, fb_provider)
-            from hermes_cli.observability.shared_metrics_events import record_fallback
-            record_fallback(from_provider=old_provider, to_provider=fb_provider, reason=reason)
+        if _bind_fallback_candidate(agent, fb, fb_key, fb_provider, fb_model, unavailable, reason=reason,
+                                    reset_at=reset_at, shared_adoption=shared_adoption,
+                                    cooldown_seconds=cooldown_seconds):
             return True
-        except Exception as e:
-            agent._billing_fallback_attempt = False
-            if fb_provider == "nous":
+
+
+def _bind_fallback_candidate(
+    agent, fb: dict, fb_key: tuple, fb_provider: str, fb_model: str, unavailable: set, *, reason,
+    reset_at, shared_adoption: bool, cooldown_seconds,
+) -> bool:
+    """Bind one chain entry in place; True when the agent now runs on it, False when the walk
+    goes on. The next real request of the turn is what proves or disproves the route."""
+    reservation = None
+    try:
+        from agent.spare_guards import reserve_fallback_route
+        reservation = reserve_fallback_route(agent, fb)
+        if not reservation:
+            return False
+    except Exception:
+        logger.debug("Spare fallback admission check failed; keeping the route available", exc_info=True)
+
+    reservation_committed = False
+    try:
+        from agent.route_binding import bind_route_entry
+        from agent.fallback_cooldown import mark_fallback_route
+        from agent.fallback_notice import buffer_fallback_route_notice, resolved_route
+        old_route = resolved_route(agent)
+        agent._billing_fallback_attempt = reason == FailoverReason.billing
+        bound = bind_route_entry(agent, fb, fb_provider, fb_model)
+        agent._billing_fallback_attempt = False
+        if bound is None:
+            logger.warning("Fallback to %s failed: provider not configured", fb_provider)
+            from hermes_cli.fallback_config import same_fallback_model
+            pinned = getattr(agent, "_pinned_fallback_model", None)
+            pin_rejection = (
+                isinstance(pinned, str)
+                and pinned
+                and not same_fallback_model(pinned, fb_model)
+            )
+            if not pin_rejection:
                 unavailable.add(fb_key)
-            if not reservation_committed:
-                _release_spare_lease(agent, reservation)
-            logger.error("Failed to activate fallback %s: %s", fb_model, e)
-            continue  # try next in chain
+            _release_spare_lease(agent, reservation)
+            return False
+        old_model, old_provider = bound
+        fb_model = agent.model  # normalized by the binder
+        if getattr(agent, "_shared_primary_probe_token", None):
+            from agent.shared_primary_cooldown import settle_primary_probe_on_exit
+            settle_primary_probe_on_exit(agent, reason=reason, reset_at=reset_at)
+        from agent.spare_guards import commit_fallback_route
+        commit_fallback_route(agent, reservation)
+        reservation_committed = True
+        buffer_fallback_route_notice(
+            agent, reason, shared_adoption, old_model, old_provider, old_route, cooldown_seconds)
+        # Provenance apart from ``_fallback_activated`` (`/model --once`): recovery notice + turn-scoped row (#152333).
+        agent._provider_fallback_active = True
+        _finalize_fallback_route(agent, fb_provider)
+        mark_fallback_route(agent, fb_model)
+        from agent.fallback_attribution import note_fallback
+        note_fallback(agent, old_model, fb_model, fb_provider, reason)
+        _log_fallback_activated(agent, reason, old_model, old_provider, fb_model, fb_provider)
+        from hermes_cli.observability.shared_metrics_events import record_fallback
+        record_fallback(from_provider=old_provider, to_provider=fb_provider, reason=reason)
+        return True
+    except Exception:  # health: allow BLE001 -- one chain entry's failure must fall through to the next, never the turn
+        agent._billing_fallback_attempt = False
+        if fb_provider == "nous":
+            unavailable.add(fb_key)
+        if not reservation_committed:
+            _release_spare_lease(agent, reservation)
+        logger.exception("Failed to activate fallback %s", fb_model)
+        return False  # try next in chain
 
 
 def _release_spare_lease(agent, reservation=None) -> None:

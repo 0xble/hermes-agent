@@ -176,7 +176,9 @@ def _thread_metadata_for_event(event) -> dict | None:
     return _thread_metadata_for_source(event.source, _reply_anchor_for_event(event))
 
 
-def _schedule_outbound_platform_stamp(store, session_key: str, platform_message_id: str, message_uid: str | None) -> None:
+def _schedule_outbound_platform_stamp(
+    store, session_key: str, platform_message_id: str, message_uid: str | None, anchor: dict | None = None,
+) -> None:
     """Stamp a delivered platform id after ledger settlement, without awaiting the DB write.
 
     The exact assistant row is selected by ``message_uid``. For split sends ``message_id`` is the
@@ -189,7 +191,10 @@ def _schedule_outbound_platform_stamp(store, session_key: str, platform_message_
 
     async def _run() -> None:
         try:
-            await asyncio.to_thread(record, session_key, str(platform_message_id), "", str(message_uid))
+            if anchor:
+                await asyncio.to_thread(record, session_key, str(platform_message_id), "", str(message_uid), anchor)
+            else:
+                await asyncio.to_thread(record, session_key, str(platform_message_id), "", str(message_uid))
         except Exception:
             logger.debug("outbound platform message id persistence failed", exc_info=True)
 
@@ -208,6 +213,15 @@ def _schedule_outbound_platform_stamp(store, session_key: str, platform_message_
     if tasks is not None:
         tasks.add(task)
         task.add_done_callback(tasks.discard)
+
+
+def _delivered_reply_anchor(result) -> dict | None:
+    """The anchor an adapter stamped on the exact message ``result.message_id`` names, else None."""
+    raw = getattr(result, "raw_response", None)
+    anchor = raw.get("reply_anchor") if isinstance(raw, dict) else None
+    if isinstance(anchor, dict) and str(anchor.get("message_id")) == str(result.message_id):
+        return anchor
+    return None
 
 
 def _mark_notify_metadata(metadata: dict | None) -> dict:
@@ -5031,7 +5045,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
             # Read the exact row UID from the private gateway event, never adapter metadata.
             reply_uid = reply_uid_for_final(event, metadata)
             if result.success and result.message_id and reply_uid:
-                outbound_stamp = (session_key, str(result.message_id), str(reply_uid))
+                outbound_stamp = (session_key, str(result.message_id), str(reply_uid), _delivered_reply_anchor(result))
         finally:
             _PENDING_LEDGER_SETTLEMENT.reset(settlement)
         # Let records_delivery count the captured result before cancellation propagates,

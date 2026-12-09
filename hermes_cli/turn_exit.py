@@ -6,6 +6,7 @@ Worker identity is supplied by the caller, not inferred from a daemon's environm
 # Provider walls do not spend a Kanban task's retry budget.
 TRANSIENT_PROVIDER_REASONS = frozenset({
     "rate_limit", "upstream_rate_limit", "billing", "overloaded", "server_error", "timeout",
+    "quota_deferred",  # CPA's typed pre-send defer to a Kanban retry owner (agent/kanban_defer.py)
 })
 # These failures need an operator change; the dispatcher parks the task immediately.
 TERMINAL_PROVIDER_REASONS = frozenset({

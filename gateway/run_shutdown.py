@@ -895,7 +895,7 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
             with _log_suppressed(logging.DEBUG, "%s failed for %s: %s", log_prefix, _sk):
                 _state = getattr(self, "_peek_session_state", lambda _key: None)(_sk)
                 _event = getattr(getattr(_state, "turn", None), "event", None)
-                _human = bool(_event is not None and getattr(self, "_is_user_turn_event", lambda _event: not _event.internal)(_event))
+                _human = bool(_event is not None and getattr(self, "_is_attended_turn_event", lambda _event: not _event.internal)(_event))
                 _entry = getattr(self.session_store, "_entries", {}).get(_sk)
                 _turn_id = getattr(_entry, "active_turn_token", None)
                 markers.append((_sk, _turn_id, _human))
@@ -2379,7 +2379,7 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
             try:
                 _state = getattr(self, "_peek_session_state", lambda _key: None)(_session_key)
                 _event = getattr(getattr(_state, "turn", None), "event", None)
-                if _event is not None and getattr(self, "_is_user_turn_event", lambda event: not event.internal)(_event):
+                if _event is not None and getattr(self, "_is_attended_turn_event", lambda event: not event.internal)(_event):
                     self._s2_note_session_keys.add(_session_key)
             except Exception:
                 continue

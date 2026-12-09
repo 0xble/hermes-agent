@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- card mapping persistence and validation extend this established SQLite facade; the mapping module owns route resolution.
 """SQLite-backed Kanban board shared across profiles (the cross-profile coordination primitive).
 
 Lives under the shared Hermes root: ``default`` board DB at ``<root>/kanban.db`` (pre-boards
@@ -627,6 +628,8 @@ class Task:
     model_override: Optional[str] = None
     provider_override: Optional[str] = None  # provider ``model_override`` belongs to
     reasoning_effort: Optional[str] = None   # VALID_REASONING_EFFORTS | "none"; NULL = profile's
+    # delegation.backends.model_map.options role resolved at dispatch (hermes_cli/kanban_mapping.py).
+    mapping: Optional[str] = None
     # Breaker trip count; None -> ``kanban.failure_limit`` -> DEFAULT_FAILURE_LIMIT.
     max_retries: Optional[int] = None
     # ``/goal``-style loop: a judge re-checks each turn IN THE SAME SESSION until
@@ -674,7 +677,7 @@ _TASK_OPTIONAL_COLUMNS = (
 )
 # Text columns where "" is stored/read as "not set".
 _TASK_EMPTY_IS_NULL_COLUMNS = (
-    "model_override", "provider_override", "reasoning_effort", "goal_max_turns", "block_kind",
+    "model_override", "provider_override", "reasoning_effort", "goal_max_turns", "block_kind", "mapping",
 )
 
 
@@ -840,6 +843,9 @@ CREATE TABLE IF NOT EXISTS tasks (
     -- passes --reasoning <level> so the worker runs at that depth regardless
     -- of the profile's agent.reasoning_effort. NULL = profile setting.
     reasoning_effort     TEXT,
+    -- delegation.backends.model_map.options name: the role whose model,
+    -- effort and fallback chain the dispatcher resolves at each claim.
+    mapping              TEXT,
     -- Per-task override for the consecutive-failure circuit breaker.
     -- The value is the failure count at which the breaker trips — e.g.
     -- ``max_retries=1`` blocks on the first failure. NULL (the common
@@ -1024,6 +1030,23 @@ def _validate_model_override(model: Optional[str], provider: Optional[str]) -> t
     return (card_model_alias(model) or model) if model and not provider else model, provider
 
 
+def _validate_mapping(mapping: Optional[str]) -> Optional[str]:
+    """The card's role, canonical (a renamed role's redirect followed). Required whenever the profile
+    configures mappings; a card on an install without them carries none (hermes_cli/kanban_mapping.py)."""
+    from hermes_cli.config import load_config_readonly
+    from hermes_cli.kanban_mapping import required_mapping
+    return required_mapping(mapping, load_config_readonly() or {})
+
+
+def set_mapping(conn: sqlite3.Connection, task_id: str, mapping: str) -> bool:
+    """Retarget a card to another configured mapping; applies on the NEXT dispatch."""
+    mapping = _validate_mapping(mapping)
+    return _set_task_override(
+        conn, task_id, "UPDATE tasks SET mapping = ? WHERE id = ?", (mapping,),
+        "mapping_set", {"mapping": mapping}, ("mapping",), archived_msg="cannot set mapping",
+    )
+
+
 def _canonical_assignee(assignee: Optional[str]) -> Optional[str]:
     """Lowercase-assignee normalization for Kanban rows (dashboard/CLI parity)."""
     if assignee is None:
@@ -1172,7 +1195,7 @@ def create_task(
     session_id: Optional[str] = None, board: Optional[str] = None, project_id: Optional[str] = None,
     project_source_task_id: Optional[str] = None,
     creator_task_id: Optional[str] = None,
-    completion_contract: Optional[str] = None,
+    completion_contract: Optional[str] = None, mapping: Optional[str] = None,
 ) -> str:
     """Create a task (optionally under ``parents``); returns its id.
 
@@ -1194,6 +1217,7 @@ def create_task(
 
     completion_contract = validate_contract(completion_contract)
     model_override, provider_override = _validate_model_override(model_override, provider_override)
+    mapping = _validate_mapping(mapping)
     reasoning_effort = normalize_reasoning_effort(reasoning_effort)
     assignee = _canonical_assignee(assignee)
     if not title or not title.strip():
@@ -1240,12 +1264,8 @@ def create_task(
 
     now = int(time.time())
 
-    # Only persistent kinds inherit the board ``default_workdir``: a scratch
-    # task inheriting it would point cleanup at the user's source tree.
-    if workspace_path is None and project_repo is None and workspace_kind in {"dir", "worktree"}:
-        board_default = _board_meta_for(board).get("default_workdir")
-        if board_default:
-            workspace_path = str(board_default)
+    workspace_path = anchor_workspace_path(
+        workspace_kind, workspace_path, project_repo=project_repo, board=board)
 
     # Retry once on the extremely unlikely id collision.
     for attempt in range(2):
@@ -1272,8 +1292,8 @@ def create_task(
                         max_runtime_seconds,
                         skills, max_retries, model_override, provider_override,
                         reasoning_effort,
-                        goal_mode, goal_max_turns, session_id, completion_contract
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        goal_mode, goal_max_turns, session_id, completion_contract, mapping
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         task_id, title.strip(), body, assignee, task_status, priority,
@@ -1282,7 +1302,7 @@ def create_task(
                         _opt_int(max_runtime_seconds),
                         json.dumps(skills_list) if skills_list is not None else None,
                         _opt_int(max_retries), model_override, provider_override, reasoning_effort,
-                        1 if goal_mode else 0, _opt_int(goal_max_turns), session_id, completion_contract,
+                        1 if goal_mode else 0, _opt_int(goal_max_turns), session_id, completion_contract, mapping,
                     ),
                 )
                 for pid in parents:
@@ -1305,6 +1325,7 @@ def create_task(
                         "goal_mode": bool(goal_mode) or None,
                         "model_override": model_override,
                         "provider_override": provider_override,
+                        "mapping": mapping,
                     },
                 )
                 if task_status == "blocked":
@@ -4174,6 +4195,7 @@ from hermes_cli.kanban_db_connect import (
     write_txn,
 )
 from hermes_cli.kanban_db_workspace import (
+    anchor_workspace_path,
     _cleanup_workspace,
     _is_managed_scratch_path,
     _managed_scratch_path_info,

@@ -53,9 +53,9 @@ from tools.process_registry_results import (
     save_cut_pending_result,
 )
 from tools.process_registry_env_log import fallback_exit_code, log_delta_command, parse_log_delta_reply
-from tools.process_registry_wait import monotonic as _monotonic, plan_for as _wait_plan
+from tools import process_registry_wait as _wait
+_monotonic = _wait.monotonic  # tests patch this module's clock
 from tools.process_registry_wsl import _is_wsl_launcher_command
-from tools.process_registry_wait import max_wait_timeout, process_deadline_floor
 
 logger = logging.getLogger(__name__)
 
@@ -2034,79 +2034,68 @@ class ProcessRegistry(ProcessReadersMixin, ProcessTerminationMixin, ProcessCheck
             self._completion_consumed.add(session.id)
         return result
 
-    def wait(self, session_id: str, timeout: int | None = None) -> dict:
-        """Block until the process exits, the timeout elapses, the user interrupts, or a
-        mid-turn user message (steer/redirect → ``request_yield``) releases the wait.
-        ``timeout`` defaults per ``process_registry_wait.wait_plan`` and is clamped by
-        TERMINAL_TIMEOUT. Returns a dict
-        with status exited|timeout|interrupted|not_found|error and an output snapshot."""
+    def wait(self, session_id: str, timeout: int | None = None, until_pattern: str | None = None) -> dict:
+        """Block until the process exits, ``until_pattern`` (plain substring, already-printed output
+        counts) appears, the timeout elapses, the user interrupts, or a mid-turn user message
+        (steer/redirect → ``request_yield``) releases the wait. See ``process_registry_wait`` for timeouts."""
         from tools.interrupt import consume_yield as _consume_yield, is_interrupted as _is_interrupted
 
-        max_timeout = max_wait_timeout()
+        max_timeout = _wait.max_wait_timeout()
         # The schema says minimum=1 but not every caller enforces it; timeout=0 is
         # falsy and would silently fall through to the default wait.
         if timeout is not None and timeout <= 0:
             return {"status": "error", "error": f"timeout must be positive (got {timeout})"}
+        if (pattern_error := _wait.pattern_error(until_pattern)) is not None:
+            return pattern_error
         session = self.get(session_id)
         if session is None:
             return _not_found(session_id)
         timeout_note = None
-        default_timeout, guidance = _wait_plan(session, max_timeout)
+        default_timeout, guidance = _wait.plan_for(session, max_timeout)
         effective_timeout = default_timeout if timeout is None else timeout
         if timeout and timeout > max_timeout:
             effective_timeout = max_timeout
             timeout_note = f"Requested wait of {timeout}s was clamped to configured limit of {max_timeout}s"
-        deadline = _monotonic() + effective_timeout
-        while _monotonic() < deadline:
-            session = self._refresh_detached_session(session)
+        deadline, watch = _monotonic() + effective_timeout, _wait.pattern_watch(until_pattern)
+        while True:  # checks run once more after the final idle tick, so exit and match win at the deadline
+            # An SSH refresh starts a synchronous transport request. Skip it once the deadline has
+            # passed; exit and match are judged from state already collected.
+            if _monotonic() < deadline or getattr(session, "pid_scope", None) != "ssh":
+                session = self._refresh_detached_session(session)
             if session is None:
                 return _not_found(session_id)
             self._reconcile_local_exit(session)  # orphaned-pipe reader guard
-            result = None
-            if session.exited and not self._reader_finalizing(session):
-                self._completion_consumed.add(session_id)
-                self._completion_consumed.add(session.id)
-                result = self._exit_snapshot(session, "exited")
-            elif _is_interrupted():
-                result = {
-                    "status": "interrupted", "command": session.command, "output": _output_tail(session, 1000),
-                    "note": "User sent a new message -- wait interrupted"}
-            elif _consume_yield(threading.current_thread().ident):
+            result = _wait.consume_settled_exit(self, session_id, session)
+            if result is None and watch is not None:
+                result = watch.match(session)
+            if result is None and _is_interrupted():
+                result = {"status": "interrupted", **_wait.visible_tail(session),
+                          "note": "User sent a new message -- wait interrupted"}
+            elif result is None and _consume_yield(threading.current_thread().ident):
                 # A steer/redirect landed mid-turn: redirect() asks tool workers to YIELD so
                 # the user's message is delivered instead of parked behind this wait. The
                 # process is untouched and still notify-tracked; the model should read the
                 # steer text and respond, not re-issue the wait (kimi-code#3697 class).
                 result = {
-                    "status": "interrupted", "command": session.command, "output": _output_tail(session, 1000),
-                    "process_running": True,
+                    "status": "interrupted", **_wait.visible_tail(session), "process_running": True,
                     "note": ("User sent a new message -- wait released; the process is still running."
                              f"{guidance} Respond to the user now.")}
             if result is not None:
+                result["task_id"] = session.task_id
                 if timeout_note:
                     result["timeout_note"] = timeout_note
                 return result
             remaining = deadline - _monotonic()
             if remaining <= 0:
                 break
-            session._completion_event.wait(timeout=min(1.0, remaining))
-        result = {
-            "status": "timeout", "command": session.command, "output": _output_tail(session, 1000),
-            # Not a failure — models re-issued identical waits after misreading this as an error.
-            "process_running": True}
-        base_note = (
-            f"Wait window of {effective_timeout}s elapsed — the process is still running. This is not an error.")
-        if session.started_at:
-            base_note += f" Uptime: {int(time.time() - session.started_at)}s."
-        base_note += guidance
-        result["timeout_note"] = f"{timeout_note}. {base_note}" if timeout_note else base_note
-        return result
+            session._completion_event.wait(timeout=min(_wait.PATTERN_POLL_SECONDS if watch else 1.0, remaining))
+        return _wait.timeout_result(session, str(session.task_id or ""), effective_timeout, guidance, timeout_note)
 
     @staticmethod
     def _exit_snapshot(session: ProcessSession, status: str) -> dict:
         """Result dict for an exited session: exit metadata + the completion-sized output tail."""
-        return {
-            "status": status, "command": session.command,
-            **ProcessRegistry._exit_fields(session), **_completion_output(session), **process_provenance(session)}
+        return {"status": status, "command": session.command, "task_id": session.task_id,
+                **ProcessRegistry._exit_fields(session), **_completion_output(session), **process_provenance(session)}
 
     def _uncollected_gone(self, session: Optional[ProcessSession]) -> bool:
         """True when a detached entry was closed without a collected exit status and the PID is no
@@ -3085,7 +3074,7 @@ PROCESS_SCHEMA = {
         "Completed results remain retrievable by session_id when resuming their owning conversation "
         "(up to 7 days, newest 64 results per profile; rolling output tail). "
         "poll: status + new output. log: full output, paged. wait: block "
-        "until exit or timeout (partial output on timeout). write vs "
+        "until exit, timeout, or until_pattern appearing in output (partial output on timeout). write vs "
         "submit: submit appends Enter — use it to answer prompts; write "
         "sends raw bytes, no newline. close: EOF stdin. kill: terminate. "
         "handoff (subagents only): transfer a running process you started to your parent agent, which then "
@@ -3120,6 +3109,7 @@ PROCESS_SCHEMA = {
                 "type": "integer",
                 "description": "Log line offset (default: last 200)."
             },
+            "until_pattern": {"type": "string", "description": "'wait' only: return status 'matched' as soon as this plain substring is in the process output (already-printed output counts), instead of waiting for exit or the timeout."},
             "acknowledge": {"type": "boolean", "description": "'poll' on an exited process: you handled its result, so skip its notify_on_complete turn."},
             "limit": {
                 "type": "integer",
@@ -3154,14 +3144,14 @@ def _redact_process_result(result: dict) -> dict:
     if not isinstance(result, dict):
         return result
     from agent.redact import redact_sensitive_text, redact_terminal_output
-
+    final = result.pop(_wait.OUTPUT_FINAL, False)
     command = result.get("command") or ""
-    # The hook's task_id is the process OWNER's (poll/log/wait results carry only session_id).
+    # The hook uses the process owner's task, not that of the caller.
     task_id = str(result.get("task_id") or "")
-    if not task_id and (session := process_registry.get(str(result.get("session_id") or ""))) is not None:
+    if not final and not task_id and (session := process_registry._lookup_session(str(result.get("session_id") or ""))) is not None:
         task_id = str(getattr(session, "task_id", "") or "")
     for key in ("output", "output_preview"):
-        if isinstance(value := result.get(key), str) and value:
+        if not final and isinstance(value := result.get(key), str) and value:
             value = transform_process_output(value, command=command, returncode=result.get("exit_code"), task_id=task_id)
             result[key] = redact_terminal_output(value, command)
     if isinstance(command, str) and command:
@@ -3186,7 +3176,7 @@ def _list_processes(task_id, node=None) -> dict:
 _SESSION_ACTIONS = {
     "poll": (lambda sid, a: process_registry.poll(sid, acknowledge=a.get("acknowledge") is True), True),
     "log": (lambda sid, a: process_registry.read_log(sid, offset=a.get("offset"), limit=a.get("limit", 200)), True),
-    "wait": (lambda sid, a: process_registry.wait(sid, timeout=a.get("timeout")), True),
+    "wait": (lambda sid, a: process_registry.wait(sid, timeout=a.get("timeout"), until_pattern=a.get("until_pattern")), True),
     "kill": (lambda sid, a: process_registry.kill_process(sid), True),
     "write": (lambda sid, a: process_registry.write_stdin(sid, str(a.get("data", ""))), False),
     "submit": (lambda sid, a: process_registry.submit_stdin(sid, str(a.get("data", ""))), False),
@@ -3215,5 +3205,5 @@ registry.register(
     schema=PROCESS_SCHEMA,
     handler=_handle_process,
     emoji="⚙️",
-    deadline_floor=process_deadline_floor,
+    deadline_floor=_wait.process_deadline_floor,
 )

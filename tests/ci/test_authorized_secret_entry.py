@@ -52,6 +52,10 @@ def test_live_browser_schemas_and_bundled_guidance_allow_authorized_secret_entry
         for value in ("1Password", "card number", "expiry", "CVC", "password", "code"):
             assert value.lower() in text.lower(), (name, value)
         assert "approved exact charge" in text and "merchant origin" in text, name
+        # The card route keeps values out of model context: no description may send an
+        # agent to read card fields itself.
+        assert "action=type_field" in text, name
+        assert "read live" not in text and "live 1Password fields" not in text, name
     for folder in ("skills", "optional-skills"):
         for guidance in (ROOT / folder).rglob("*.md"):
             assert not BANNED.search(guidance.read_text(encoding="utf-8")), guidance
@@ -60,6 +64,11 @@ def test_live_browser_schemas_and_bundled_guidance_allow_authorized_secret_entry
     assert not BANNED.search(text), "bundled computer-use forbids authorized secret entry"
     for value in ("may be typed", "1Password", "card number", "expiry", "CVC", "password", "code"):
         assert value in text, value
+    for path in (guidance, ROOT / "website/docs/user-guide/features/credential-vault.md",
+                 ROOT / "maintenance/agent-secret-entry.md", ROOT / "MAINTENANCE.md"):
+        doc = path.read_text(encoding="utf-8")
+        assert "type_field" in doc, path
+        assert not re.search(r"onepass[^\n]*\bread\b[^\n]*op://|op item get|read live from", doc), path
     paths = [
         *ROOT.glob("tools/browser*.py"),
         ROOT / "evals/prefix_rediet/worker.py",
@@ -116,12 +125,12 @@ def test_card_fallback_never_routes_around_approval_refusal(name, code):
                    if sentence.startswith("Never fall back after "))
     assert code in refusal
     assert "no_payment_fields, a partial fill, missed fields, or a processor frame" in text
-    # approval_unavailable is its own condition, not gated behind "only after" the fill-failure list.
+    # approval_unavailable routes to a live prompt; it is not a conversational fallback.
     assert "only after no_payment_fields" not in text
-    assert ("in two cases: (1) after no_payment_fields, a partial fill, missed fields, "
-            "or a processor frame; or (2) after approval_unavailable (no prompt surface), "
-            "only when the user explicitly approved this exact charge in this session's "
-            "conversation") in text
+    assert ("after no_payment_fields, a partial fill, missed fields, or a processor frame. "
+            "type_field asks for its own payment confirmation") in text
+    assert "approval_unavailable means route to the active top-level turn for fresh approval" in text
+    assert "or (2) after approval_unavailable" not in text
     assert "Approved exact charge means the user explicitly approved the merchant, amount, and selected card" in text
 
 
@@ -155,10 +164,10 @@ def test_card_on_file_requires_current_action_merchant_or_wallet_and_card_approv
 
 
 @pytest.mark.parametrize("name", ["browser_type", "browser_exec", "browser_vault"])
-def test_card_on_file_missing_prompt_still_needs_current_action_approval(name):
+def test_card_on_file_missing_prompt_routes_to_live_approval(name):
     text = _descriptions()[name]
-    assert "For card-on-file approval_unavailable, the same explicit current-session merchant-or-wallet, selected-card, and exact card-on-file-action approval is required" in text
-    assert "only when the user explicitly approved this exact charge in this session's conversation" in text
+    assert "For card-on-file approval_unavailable, route to the active top-level turn for fresh approval of the exact action" in text
+    assert "only when the user explicitly approved this exact charge in this session's conversation" not in text
     assert "Approved exact charge means the user explicitly approved the merchant, amount, and selected card" in text
     assert "Never fall back after payment_declined, payment_prompt_unanswered, or payment_retry_refused" in text
     assert "no_payment_fields, a partial fill, missed fields, or a processor frame" in text

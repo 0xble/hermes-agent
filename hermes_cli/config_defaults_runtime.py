@@ -21,9 +21,11 @@ KANBAN_DEFAULTS = {
     "dispatch_in_gateway": True,
     # Opt in only after verifying the proxy's background pacing and defer handling.
     "background_request_class": False,
-    # Auto-claim tasks in the review column and spawn the assigned profile with the bundled
-    # sdlc-review skill. Disable where every review is done manually from the dashboard.
+    # Auto-claim tasks in the review column and spawn the assigned profile with review_skill.
+    # Disable where every review is done manually from the dashboard.
     "review_dispatch": True,
+    # Skill every review-lane worker force-loads; name your own skill to replace the bundled one.
+    "review_skill": "sdlc-review",
     # Seconds between dispatcher ticks. Lower = snappier pickup; higher = less SQL pressure.
     "dispatch_interval_seconds": 60,
     # Auto-block after this many consecutive non-success attempts (spawn_failed, timed_out,
@@ -77,3 +79,22 @@ KANBAN_DEFAULTS = {
     # activity for this many days so stale rows aren't scanned forever. 0 = off.
     "done_sub_retention_days": 30,
 }
+
+# ``quota_routing``: the session-start family picker for cron, Kanban and delegated workers
+# (website/docs/user-guide/features/quota-routing.md). Off by default.
+DEFAULT_QUOTA_ROUTING = {
+    "enabled": False,
+    # One row per route: provider, model glob, family (sol|claude|grok) and billing lane
+    # (included|paid|unknown). Admission and every automatic recovery read this table.
+    "routes": [],
+    # The concrete Grok route admitted in its final 48 hours, and the burn job's state directory
+    # ("" = <HERMES_HOME>/state/quota-burn) with its sample interval.
+    "grok": {"provider": "", "model": "", "state_dir": "", "poll_interval_seconds": 300},
+    # The .env variable holding the CLIProxyAPI client key with the ``retry-owner`` attribute. Only a
+    # Kanban worker's own turn requests send it; "" keeps every request on the ordinary key.
+    "retry_owner_key_env": "",
+    # After the first typed defer, the worker drops the retry-owner key once this many seconds pass.
+    "retry_owner_deadline_seconds": 1800,
+}
+
+BACKGROUND_WORK_DEFAULTS = {"quota_routing": DEFAULT_QUOTA_ROUTING, "kanban": KANBAN_DEFAULTS}

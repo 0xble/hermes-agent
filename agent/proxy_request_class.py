@@ -116,7 +116,9 @@ def apply_turn_request_class(agent: Any, kwargs: dict) -> dict:
             if provider == "custom":
                 provider = getattr(agent, "requested_provider", "") or ""
             if _enabled_for_route(provider, str(agent.base_url or "")):
-                return _with_class(kwargs, turn_request_class(agent))
+                from agent.kanban_defer import apply_retry_owner
+                from agent.quota_routing import with_execution_id
+                return apply_retry_owner(agent, with_execution_id(agent, _with_class(kwargs, turn_request_class(agent))))
     except Exception:
         logger.debug("Skipping primary request class", exc_info=True)
     return kwargs

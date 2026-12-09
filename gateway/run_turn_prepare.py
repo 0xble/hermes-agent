@@ -420,7 +420,7 @@ class GatewayTurnPrepareMixin:
         """Effective model/runtime config for one turn. With `/fast` priority on, fast-mode
         ``request_overrides`` are deep-merged OVER the per-provider ones so both reach the model."""
         from gateway.run import _deep_merge_request_overrides
-        from agent.fast_mode import STATIC_TIERS
+        from agent.fast_mode import STATIC_TIERS, fast_mode_provider_identity
         from hermes_cli.models import resolve_fast_mode_overrides
         # Tests bind this method onto bare namespaces, so no class-level tables here.
         runtime = {
@@ -452,7 +452,8 @@ class GatewayTurnPrepareMixin:
             return route
         try:
             overrides = resolve_fast_mode_overrides(
-                route["model"], provider=runtime["provider"], base_url=runtime["base_url"], tier=tier,
+                route["model"], provider=fast_mode_provider_identity(runtime["provider"], runtime.get("requested_provider")),
+                base_url=runtime["base_url"], tier=tier,
             )
         except Exception:
             overrides = None

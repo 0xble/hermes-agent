@@ -1549,7 +1549,7 @@ def _post_delivery_turn_runner(store, source, entry):
     runner._reply_anchor_for_event = lambda _event: None
     runner._run_agent = AsyncMock(return_value={"final_response": "done"})
     runner._hmwa_stop_typing_for_turn = AsyncMock()
-    runner._is_user_turn_event = lambda _event: False
+    runner._is_user_turn_event = runner._quiet_turn_progress = lambda _event: False
     runner._is_session_run_current = lambda *_args: True
     runner._hmwa_shape_agent_response = AsyncMock(return_value=("done", False, []))
     runner._hmwa_prepend_reasoning = lambda _result, response, *_args: response

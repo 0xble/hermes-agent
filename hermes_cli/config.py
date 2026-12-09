@@ -46,6 +46,7 @@ from hermes_constants import LAUNCH_ONLY_ENV_KEYS, get_hermes_home, is_launch_on
 from utils import atomic_replace, fast_safe_load, file_cache_version, file_signature, mkstemp_beside
 from hermes_cli.config_set_scalars import _SCALAR_WORDS, _coerce_float, _coerce_int, _quoted_bool
 from hermes_cli.config_issues import ConfigIssue, _issue
+from hermes_cli.config_audit import audited_seed, write_span
 from hermes_cli.config_credential_values import (
     _check_non_ascii_credential, refuse_redacted_config_credentials, refuse_redacted_env_value)
 from hermes_cli.config_backend import (
@@ -516,22 +517,20 @@ def _secure_file(path):
 
 
 def seed_config_file(config_path: Path, template: Optional[Path] = None) -> bool:
-    """Create a missing config.yaml the way the installers do: copy cli-config.yaml.example (the display keys
-    there are commented out), else write stripped DEFAULT_CONFIG. Never DEFAULT_CONFIG verbatim -- the gateway
-    merges no defaults, so every written display key becomes a global that beats each platform's own default
-    (#121230). Shared by ``hermes config edit`` and ``hermes doctor --fix`` so the seeders cannot drift.
-    Returns True when the template was copied (the fallback, like save_config, writes get_config_path())."""
-    from hermes_cli.release_config_owner import ensure_release_owns_config_write
+    """Create a missing config.yaml from the template or stripped defaults, shared by seeders."""
+    def seed() -> bool:
+        from hermes_cli.release_config_owner import ensure_release_owns_config_write
+        ensure_release_owns_config_write(config_path)
+        selected_template = template or get_project_root() / "cli-config.yaml.example"
+        config_path.parent.mkdir(parents=True, exist_ok=True)
+        if selected_template.exists():
+            shutil.copy2(selected_template, config_path)
+            _secure_file(config_path)
+            return True
+        save_config(DEFAULT_CONFIG)
+        return False
 
-    ensure_release_owns_config_write(config_path)
-    template = template or get_project_root() / "cli-config.yaml.example"
-    config_path.parent.mkdir(parents=True, exist_ok=True)
-    if template.exists():
-        shutil.copy2(template, config_path)
-        _secure_file(config_path)
-        return True
-    save_config(DEFAULT_CONFIG)
-    return False
+    return audited_seed(config_path, seed)
 
 
 def _ensure_default_soul_md(home: Path) -> None:
@@ -1838,29 +1837,30 @@ def _write_config_state(
     extra_content_on_create: Optional[str] = None,
 ) -> None:
     """Shared comment-preserving config writer; omission policy is selected by the public wrapper."""
-    from hermes_cli.release_config_owner import ensure_release_owns_config_write
-    ensure_release_owns_config_write(config_path)  # refuse before the read-back checks, not only at the write
-    _refuse_failed_read(config_path, data)
-    from hermes_cli.config_backend import keeping_read_base
-    refuse_redacted_config_credentials(data, lambda: keeping_read_base(lambda: read_user_config_raw(config_path)))
-    if not allow_omissions:
-        # A guard read, not the caller's read: *data* came from the caller's own earlier read, so a
-        # Remote Config save must still be diffed against THAT read, not a poll that landed since.
-        existing = keeping_read_base(lambda: require_readable_config_before_write(config_path))
-        omitted = _omitted_config_paths(existing, data)
-        if omitted:
-            shown = ", ".join(omitted[:12])
-            if len(omitted) > 12:
-                shown += f", +{len(omitted) - 12} more"
-            exc = ValueError(f"omitted config paths: {shown}")
-            raise _refuse_overwrite(
-                config_path,
-                "would lose settings omitted by this write",
-                exc,
-                "Pass the complete current config, or use atomic_config_replace() only when "
-                "deletion by omission is deliberate.",
-            ) from exc
-    write_config_document(config_path, data, extra_content_on_create=extra_content_on_create)
+    with write_span(config_path):  # what is validated here is what the audited write replaces
+        from hermes_cli.release_config_owner import ensure_release_owns_config_write
+        ensure_release_owns_config_write(config_path)  # refuse before the read-back checks, not only at the write
+        _refuse_failed_read(config_path, data)
+        from hermes_cli.config_backend import keeping_read_base
+        refuse_redacted_config_credentials(data, lambda: keeping_read_base(lambda: read_user_config_raw(config_path)))
+        if not allow_omissions:
+            # A guard read, not the caller's read: *data* came from the caller's own earlier read, so a
+            # Remote Config save must still be diffed against THAT read, not a poll that landed since.
+            existing = keeping_read_base(lambda: require_readable_config_before_write(config_path))
+            omitted = _omitted_config_paths(existing, data)
+            if omitted:
+                shown = ", ".join(omitted[:12])
+                if len(omitted) > 12:
+                    shown += f", +{len(omitted) - 12} more"
+                exc = ValueError(f"omitted config paths: {shown}")
+                raise _refuse_overwrite(
+                    config_path,
+                    "would lose settings omitted by this write",
+                    exc,
+                    "Pass the complete current config, or use atomic_config_replace() only when "
+                    "deletion by omission is deliberate.",
+                ) from exc
+        write_config_document(config_path, data, extra_content_on_create=extra_content_on_create)
 
 
 def atomic_config_write(
@@ -2300,7 +2300,7 @@ def save_config(
     raw config before normalisation), so config.yaml is never contaminated with defaults that
     would hide future default changes. ``merge_existing`` deep-merges the on-disk raw config
     under *config* so partial callers cannot drop sections they omitted."""
-    with _CONFIG_LOCK:
+    with _CONFIG_LOCK, write_span(get_config_path()):  # the base read below is the one replaced
         if is_managed():
             managed_error("save configuration")
             return
@@ -2806,9 +2806,9 @@ def edit_config():
         print("No editor found. Config file is at:")
         print(f"  {config_path}")
         return
-
     print(f"Opening {config_path} in {editor}...")
-    subprocess.run([editor, str(config_path)], check=False)
+    from hermes_cli.config_audit import edit_with_audit
+    edit_with_audit(config_path, editor)
 
 
 def _default_value_for_key(dotted_key: str):
@@ -3264,7 +3264,7 @@ def set_config_value(key: str, value: str, force: bool = False):
     # must not survive it (#113719, #40862 for ``model``; #141832 for ``auxiliary.<task>``, where
     # base_url even overrides the provider). Before _set_nested, so the outgoing provider is
     # still readable.
-    from hermes_cli.config_route_guard import stale_route_notice
+    from hermes_cli.config_route_guard import stale_route_notice, verified_config_set
     _route_notice = stale_route_notice(user_config, key, value)
     try:
         _set_nested(user_config, key, value)
@@ -3281,8 +3281,7 @@ def set_config_value(key: str, value: str, force: bool = False):
         user_config = _normalize_root_model_keys(user_config)
         key = "model.base_url"
         print("  (note: 'api_base' is an alias — saved as model.base_url)")
-    from hermes_cli.config_backend import pinning_keys
-    with pinning_keys(key):  # an explicit set is stored even when it equals the inherited value
+    with verified_config_set(key, value):
         _write_user_config(config_path, user_config)
 
     # Keep .env in sync: terminal_tool reads TERMINAL_ENV etc. directly from env vars.
@@ -3438,7 +3437,7 @@ def _run_write_command(fn, *args) -> None:
 _USAGE_GET = ("Usage: hermes config get <key> [--json] [--raw]", [
     "hermes config get model", "hermes config get terminal.backend",
     "hermes config get skills.config --json"], None)
-_USAGE_SET = ("Usage: hermes config set [--force] <key> <value>", [
+_USAGE_SET = ("Usage: hermes config set [--force] [--user-intent] <key> <value>", [
     "hermes config set model anthropic/claude-sonnet-4", "hermes config set terminal.backend docker",
     "hermes config set OPENROUTER_API_KEY sk-or-..."], [
     "", "  --force: skip the unknown-key notice for unrecognized keys,",

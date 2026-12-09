@@ -62,21 +62,31 @@ def test_another_chats_resolution_on_another_thread_keeps_this_turns_primary_fai
     # The other chat has a /model override: its resolution takes the fast path, which clears any stash.
     other_state = SessionState()
     other_state.conversation.model_override = override
-    runner._peek_session_state.side_effect = lambda *a, **k: (
-        other_state if threading.current_thread().name == "other-chat" else None)
+
+    def on_other_chat(value):
+        return lambda *a, **k: value if threading.current_thread().name == "other-chat" else None
+
+    # The resolver reads the override through both accessors; each must see the other chat's state,
+    # or that chat misses its fast path and re-enters this hook on yet another thread.
+    runner._peek_session_state.side_effect = on_other_chat(other_state)
+    runner._session_model_override.side_effect = on_other_chat(override)
     from gateway import run_turn_prepare
 
     real_channel = run_turn_prepare._resolve_channel_runtime
+    other_routes = []
 
     def other_chat_resolves_meanwhile(*args, **kwargs):
-        other = threading.Thread(target=runner._resolve_session_agent_runtime, name="other-chat",
-                                 kwargs={"session_key": "other-key"})
+        assert threading.current_thread().name != "other-chat", "the other chat must take its fast path"
+        other = threading.Thread(
+            target=lambda: other_routes.append(runner._resolve_session_agent_runtime(session_key="other-key")),
+            name="other-chat")
         other.start()
         other.join(10)
         return real_channel(*args, **kwargs)
 
     agent = _run(runner, _ctx(), patch.object(run_turn_prepare, "_resolve_channel_runtime",
                                               side_effect=other_chat_resolves_meanwhile))
+    assert [(model, runtime["provider"]) for model, runtime in other_routes] == [("gpt-5", "openrouter")]
     failure = agent._primary_auth_failure
     assert failure is not None and failure.provider == "nous"
 

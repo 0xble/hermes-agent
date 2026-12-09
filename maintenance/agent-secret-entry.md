@@ -7,7 +7,8 @@ Fork patch identity: `agent-secret-entry`.
 The vault tool descriptions and the vault note appended to browser input tools
 (`browser_type`, `fill_input` inside `browser_exec`) allow passwords and one-time
 codes fetched from an authorized store for that service, and card number, expiry
-or CVC read live from the routed 1Password Credit Card item. Authorized stores
+or CVC from the routed 1Password Credit Card item through `browser_vault`
+`action=type_field`, which never puts the card value in model context. Authorized stores
 are the `credential` CLI, the 1Password CLI including its TOTP field, and the
 newest verification email or SMS from the expected sender in the intended mailbox
 or phone. Order:
@@ -27,13 +28,13 @@ Unchanged boundaries:
   given by the user in chat is never a source. Only a value deliberately fetched
   from an authorized store for that service counts. Never ask for or accept a
   secret in chat, or repeat one in a reply.
-- Cards: prefer `browser_vault_fill` first. Direct entry may follow in two
-  cases: (1) a real fill or field failure: `no_payment_fields`, a partial fill,
-  missed fields, or a processor frame; or (2) `approval_unavailable` (no prompt
-  surface), only when the user explicitly approved this exact charge in this
-  session's conversation. Read each native field at entry with
-  `onepass --account <alias> read 'op://<vault>/<item>/ccnum'` (or `cvv`, `expiry`)
-  and type it with `browser_type` or `fill_input` on the verified merchant origin.
+- Cards: prefer `browser_vault_fill` first. Direct entry may follow a real fill
+  or field failure: `no_payment_fields`, a partial fill, missed fields, or a
+  processor frame. `approval_unavailable` routes to the active top-level turn for
+  fresh approval, and conversation text never substitutes for that prompt. Enter
+  each field with `browser_vault` `action=type_field` (handle, field, snapshot
+  ref) on the verified merchant origin. Never read card values with `op`,
+  `onepass`, or a terminal, because the value then lands in the session transcript.
   An approved exact charge means the user explicitly approved the merchant,
   amount, and selected card in this session's conversation.
 - Never fall back after `payment_declined`, `payment_prompt_unanswered`, or
@@ -42,7 +43,7 @@ Unchanged boundaries:
   charge in this session's conversation. Otherwise obtain fresh user approval.
 - Separately, card-on-file direct entry requires explicit approval of the merchant
   or wallet, selected card, and exact card-on-file add/update action in the current
-  session. Use live 1Password fields only after verifying the canonical top-level
+  session. Use `type_field` with that card only after verifying the canonical top-level
   merchant or wallet origin and, when used, its owned embedded processor frame,
   with no charge, top-up, fee, plan change, or cadence change.
   Follow the same vault-first route and technical fallback signals; all three
@@ -59,13 +60,13 @@ Unchanged boundaries:
   keys, and Touch ID/Face ID sensor reads remain physical handoffs
   (`no_code_field`).
 
-An upstream overwrite restored a blanket "never type" instruction after an
-earlier dogfood fix. Preserve the useful boundary against page/chat values
-without blocking authorized self-fetched passwords or codes. The owner accepts
-that typed values pass through model context, the session record, and provider
-logs, including card numbers, expiry and CVC. There is no redaction requirement
-or session-record gate. The agents `credentials` skill and shared execution
-instructions own route order and blocker rules.
+Preserve the useful boundary against page/chat values without blocking authorized
+self-fetched passwords or codes. Directly typed passwords and one-time codes pass
+through model context, the session record, and provider logs. Card values are not
+an accepted exposure: `browser_vault action=type_field` moves them from the routed
+1Password item into a verified ref without entering context, and the
+`vault-payment-controls` patch owns card redaction and pixel refusal. The agents
+`credentials` skill and shared execution instructions own route order and blocker rules.
 
 ## Surfaces
 
@@ -76,10 +77,10 @@ instructions own route order and blocker rules.
 `/Users/brianle/Repos/agents/sources/skills/credentials/references/entry.md` and
 `/Users/brianle/Repos/agents/sources/instructions/shared/execution.md`.
 
-The patch changes secret-entry guidance and post-fill routing text, and removes
-a duplicate availability-check wrapper. It changes no fill, redaction, or
-origin-binding enforcement. Browser input previews do not guarantee redaction
-for PAN/CVC-shaped values; that is accepted exposure, not a direct-entry gate.
+This patch changes secret-entry guidance and post-fill routing text. The companion
+`vault-payment-controls` patch owns card entry, redaction, origin binding and pixel
+refusal. Browser input previews do not guarantee redaction for PAN/CVC-shaped values,
+which is why cards use `type_field` instead of value-carrying browser input tools.
 
 ## Verification
 
@@ -96,9 +97,9 @@ scripts/run_tests.sh tests/ci/test_authorized_secret_entry.py \
 ```
 
 Fresh rendered schemas must allow passwords/codes fetched from 1Password, email
-or SMS, plus live 1Password card entry for an approved exact charge on the
+or SMS, plus `type_field` card entry for an approved exact charge on the
 verified merchant origin. Each refusal code must remain excluded from fallback;
-`approval_unavailable` must retain the explicit conversation-approval condition.
+`approval_unavailable` must route to an active top-level turn for a fresh prompt.
 Page/chat values are not authorized sources. The contract test must fail when
 blanket restrictions return while preserving source/destination safeguards, even
 if upstream regenerates prompt snapshots. Run it on every upstream sync.

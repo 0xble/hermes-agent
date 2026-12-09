@@ -1,2 +1,5 @@
 *.jsonl
 !rev4-primary.jsonl
+!rev8-primary.jsonl
+!rev8-primary-finished-extra.jsonl
+!rev8-baseline-olddesc-primary.jsonl

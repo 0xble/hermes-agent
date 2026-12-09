@@ -235,3 +235,24 @@ def test_a_sibling_migration_that_stopped_stays_owed_after_update(tmp_path, monk
     assert snapshots == ['snap']
     monkeypatch.setenv('HERMES_HOME', str(sibling))
     assert config.check_config_version()[0] == 20, 'the steps before v21 are kept, v21 stays owed'
+
+
+def test_update_preserves_model_edits_made_after_snapshot(tmp_path, monkeypatch, capsys):
+    from hermes_cli import backup, update_cmd_config
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text("model: {provider: anthropic, default: claude-opus}\n")
+    snapshot = backup.create_quick_snapshot(label="pre-update", hermes_home=tmp_path)
+    assert snapshot
+    config.set_config_value("model.default", "gpt-sol")
+    config.set_config_value("model.provider", "custom:openai")
+    capsys.readouterr()
+
+    update_cmd_config._restore_snapshot_safety_nets(snapshot)
+
+    assert config.load_config()["model"]["default"] == "gpt-sol"
+    assert config.load_config()["model"]["provider"] == "custom:openai"
+    output = capsys.readouterr().out
+    assert snapshot in output
+    assert "left unchanged" in output

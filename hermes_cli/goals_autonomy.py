@@ -258,7 +258,8 @@ def acted_tool_names(evidence) -> set[str]:
         called = item.get("called")
         for raw in called if isinstance(called, list) else [tool]:
             name = str(raw).strip().casefold()
-            if name and name not in _BRIDGE_TOOLS and name not in _READ_ONLY_STATUS_TOOLS:
+            if (name and name not in _BRIDGE_TOOLS and name not in _READ_ONLY_STATUS_TOOLS
+                    and not _mcp_tool_is_read_only(name)):
                 names.add(name)
     return names
 
@@ -283,9 +284,25 @@ def breach_action_tool(wait_directive, evidence) -> str:
         return ""
     from hermes_cli.goal_evidence import _READ_ONLY_STATUS_TOOLS
 
-    if named in _READ_ONLY_STATUS_TOOLS:
+    if named in _READ_ONLY_STATUS_TOOLS or _mcp_tool_is_read_only(named):
         return ""
     return named if named in acted_tool_names(evidence) else ""
+
+
+def _mcp_tool_is_read_only(name: str) -> bool:
+    """Return the discovery-time readOnlyHint for a generated MCP registry name.
+
+    MCP annotations are keyed by each server's raw tool name, while goal evidence contains
+    Hermes' generated ``mcp__server__tool`` name. Keep this lookup lazy so the goal module does
+    not import MCP registration during startup, and fail closed when metadata is unavailable.
+    """
+    if not name.startswith("mcp__"):
+        return False
+    try:
+        from tools.mcp_tool_discovery import is_mcp_tool_read_only
+        return is_mcp_tool_read_only(name)
+    except (ImportError, AttributeError, KeyError, TypeError):
+        return False
 
 
 def autonomous_verdict(state, verdict, reason, wait_directive, evidence=None):

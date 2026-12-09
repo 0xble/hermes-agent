@@ -465,29 +465,71 @@ def _string_list_arg(args: dict[str, Any], key: str, *, dedupe: bool, max_items:
     return out, None
 
 
-# The hosted-connector leg is a network call (client timeout 30 s). Local results must not wait
-# on it: past this deadline the search returns local hits plus the connectors-unavailable hint.
-HOSTED_LEG_DEADLINE_SECONDS = 2.5
+# The hosted-connector leg is a network call (client timeout 30 s; healthy round trip measured at
+# 0.6-1.3 s). Local results must not wait on it: past this deadline, counted from the start of the
+# search, the search returns local hits plus the connectors-unavailable hint.
+HOSTED_LEG_DEADLINE_SECONDS = 1.5
 
 
-def _hosted_leg_with_deadline(queries: list[str], *, connector_search: Optional[Any],
-                              call: Optional[Any]) -> tuple[list[list[CatalogEntry]], Optional[str]]:
-    from tools.connectors.gateway.bridge import UNREACHABLE
+def _gated_hosted_leg(queries: list[str], *, call: Optional[Any],
+                      search_token: tuple[int, int]) -> tuple[list[list[CatalogEntry]], Optional[str]]:
+    """The real gateway leg behind the search gate: no search when no hosted app is connected.
+    Runs on the worker, so a stale count is refreshed beside the hosted search and never holds up
+    local results. If the count finishes first and says zero, discard the hosted response."""
+    from tools.connectors import search_gate
 
+    if search_gate.needs_count():
+        from tools.daemon_pool import DaemonThreadPoolExecutor
+
+        count_pool = DaemonThreadPoolExecutor(max_workers=1, thread_name_prefix="tool-search-count")
+        try:
+            count_pool.submit(search_gate.read_connected_count, call=call)
+        finally:
+            count_pool.shutdown(wait=False)
+    if search_gate.skip_reason() == search_gate.NONE_CONNECTED:
+        return [[] for _ in queries], None
+    entries, failure = connector_entries_by_group(queries, call=call)
+    # Another concurrent search may have completed the shared count refresh.
+    # Recheck the gate so a late zero cannot leak hosted entries into results.
+    if search_gate.skip_reason() == search_gate.NONE_CONNECTED:
+        entries, failure = [[] for _ in queries], None
+    search_gate.record_search_outcome(failure, search_token)
+    return entries, failure
+
+
+def _start_hosted_leg(queries: list[str], *, connector_search: Optional[Any],
+                      call: Optional[Any], search_token: Optional[tuple[int, int]] = None) -> Optional[concurrent.futures.Future]:
     from tools.daemon_pool import DaemonThreadPoolExecutor
 
     # Daemon workers keep a wedged hosted call from blocking interpreter exit, and submit()
     # carries the caller's ContextVars (profile scope, session) onto the worker.
     pool = DaemonThreadPoolExecutor(max_workers=1, thread_name_prefix="tool-search-hosted")
-    future = pool.submit(connector_entries_by_group, queries, connector_search=connector_search, call=call)
     try:
-        return future.result(timeout=HOSTED_LEG_DEADLINE_SECONDS)
+        if connector_search is None:
+            assert search_token is not None
+            return pool.submit(_gated_hosted_leg, queries, call=call, search_token=search_token)
+        return pool.submit(connector_entries_by_group, queries, connector_search=connector_search, call=call)
+    finally:
+        pool.shutdown(wait=False)
+
+
+def _await_hosted_leg(future: concurrent.futures.Future, queries: list[str],
+                      started: float, *, record_failure: bool,
+                      search_token: Optional[tuple[int, int]] = None) -> tuple[list[list[CatalogEntry]], Optional[str]]:
+    from tools.connectors.gateway.bridge import UNREACHABLE
+
+    remaining = max(0.0, HOSTED_LEG_DEADLINE_SECONDS - (time.monotonic() - started))
+    try:
+        return future.result(timeout=remaining)
     except concurrent.futures.TimeoutError:
         logger.warning("tool_search hosted connector leg exceeded %.1fs; returning local results",
                        HOSTED_LEG_DEADLINE_SECONDS)
+        if record_failure:
+            from tools.connectors import search_gate
+
+            assert search_token is not None
+            search_gate.record_search_timeout(search_token)
         return [[] for _ in queries], UNREACHABLE
-    finally:
-        pool.shutdown(wait=False)
 
 
 def dispatch_tool_search(args: dict[str, Any], *, current_tool_defs: list[dict[str, Any]],
@@ -499,17 +541,37 @@ def dispatch_tool_search(args: dict[str, Any], *, current_tool_defs: list[dict[s
     if err:
         _record_search_metric(current_tool_defs, hits=0, outcome="error")
         return err
+    assert queries is not None
     raw_limit = args.get("limit")
     limit = (config.search_default_limit if raw_limit is None
              else _clamped_int(raw_limit, config.search_default_limit, 1, config.max_search_limit))
     t0 = time.monotonic()
-    catalog = build_catalog(_deferrable_in(current_tool_defs))
-    t_catalog = time.monotonic()
     remote_entries: list[list[CatalogEntry]] = [[] for _ in queries]
     hosted_failure: Optional[str] = None
+    hosted_skip = "-"
+    hosted: Optional[concurrent.futures.Future] = None
+    search_token: Optional[tuple[int, int]] = None
     if connections_in_scope(current_tool_defs):
-        remote_entries, hosted_failure = _hosted_leg_with_deadline(
-            queries, connector_search=connector_search, call=call)
+        from tools.connectors import search_gate
+
+        # The gate guards the real gateway leg; an injected connector_search owns its own leg.
+        hosted_skip = (search_gate.skip_reason() if connector_search is None else None) or "-"
+        if hosted_skip == search_gate.BREAKER_OPEN:
+            from tools.connectors.gateway.bridge import UNREACHABLE
+
+            hosted_failure = UNREACHABLE
+        elif hosted_skip == "-":
+            if connector_search is None:
+                search_token = search_gate.begin_search()
+            hosted = _start_hosted_leg(
+                queries, connector_search=connector_search, call=call, search_token=search_token)
+    # The local catalog builds while the hosted leg is in flight.
+    catalog = build_catalog(_deferrable_in(current_tool_defs))
+    t_catalog = time.monotonic()
+    if hosted is not None:
+        remote_entries, hosted_failure = _await_hosted_leg(
+            hosted, queries, t0, record_failure=connector_search is None,
+            search_token=search_token)
     t_hosted = time.monotonic()
     results: list[dict[str, Any]] = []
     tools_map: dict[str, dict[str, Any]] = {}
@@ -530,9 +592,10 @@ def dispatch_tool_search(args: dict[str, Any], *, current_tool_defs: list[dict[s
                 "object before concluding the capability is unavailable.")
         results.append(group)
     remote_count = sum(1 for name in tools_map if is_connector_name(name))
-    logger.info("tool_search stages_ms: catalog=%d hosted=%d rank=%d total_ms=%d queries=%d hosted_failure=%s",
+    logger.info("tool_search stages_ms: catalog=%d hosted=%d rank=%d total_ms=%d queries=%d hosted_failure=%s "
+                "hosted_skip=%s",
                 (t_catalog - t0) * 1000, (t_hosted - t_catalog) * 1000, (time.monotonic() - t_hosted) * 1000,
-                (time.monotonic() - t0) * 1000, len(queries), hosted_failure or "-")
+                (time.monotonic() - t0) * 1000, len(queries), hosted_failure or "-", hosted_skip)
     payload: dict[str, Any] = {"queries": queries, "total_available": len(catalog) + remote_count,
                                "results": results, "tools": tools_map}
     if hosted_failure:

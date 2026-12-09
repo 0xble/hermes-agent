@@ -548,6 +548,24 @@ async def _handle_compression_deferred_admission(authority, ref, row, event, cap
             await asyncio.sleep(0.1)
 
 
+async def _resume_or_note(authority, ref, row):
+    """``(True, answer)`` when the claim is answered before the source routes, else ``(False, None)``.
+
+    A spared detached worker already started this turn under the previous owner, so it resumes
+    before any route (a completion note, cron) can settle the admission under the running worker.
+    """
+    from gateway.session_detached_workers import has_resume
+    if not has_resume(authority, row):
+        from gateway.session_completion_notes import note_if_unviewed
+        noted = await note_if_unviewed(authority, ref, row)  # #134889 LC-7: no viewer, no turn
+        return noted is not None, noted
+    from gateway.session_managed_worker import managed_policy, admit_managed
+    policy = managed_policy(authority, ref)
+    if policy is None:
+        return False, None
+    return True, await admit_managed(authority, ref, row, policy)
+
+
 async def execute_admission(authority, ref, row):
     # An admission explicitly claimed by the restore executor owns the corresponding queued
     # inbound event. Remove it before dispatch so replay cannot run it a second time.
@@ -560,10 +578,9 @@ async def execute_admission(authority, ref, row):
             and getattr(event, '_outbox_admission_id', None) != admission_id
         ]
     busy_turn_started(row['admission_id'])
-    from gateway.session_completion_notes import note_if_unviewed
-    noted = await note_if_unviewed(authority, ref, row)  # #134889 LC-7: no viewer, no turn
-    if noted is not None:
-        return noted
+    answered, answer = await _resume_or_note(authority, ref, row)
+    if answered:
+        return answer
     from gateway.session_policy import policy_for_source
     policy = policy_for_source(authority.runner, authority.sessions[ref.session_id].source)
     if policy is not None and policy.source == 'cron':
@@ -735,9 +752,16 @@ async def _admission_scope(authority, ref, home, row, event, captured):
     """The execution scope, inside the adapter lifecycle the executor owns for a producer-admitted
     turn (``session_producer_lifecycle``; a no-op for every other admission)."""
     from agent.runtime_scope import bind_turn, claim_fence
+    from gateway.run_plugin_injection import reaction_admission
+    from tools.hosted_tool_policy import reaction_origin_turn
+    if reaction_admission(row):
+        # A reaction never runs gateway commands, including a row queued before the flag was
+        # committed and one a restore rebuilt without it.
+        event.allow_gateway_control = False
     async with producer_turn(authority, row, event, captured):
         with await _execution_scope(authority, home), bind_turn(ref.session_id, row['admission_id'], claim_fence(row)):
-            yield
+            with reaction_origin_turn() if reaction_admission(row) else nullcontext():
+                yield
 
 
 async def _execution_scope(authority, home):

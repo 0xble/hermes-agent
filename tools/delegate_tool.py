@@ -240,6 +240,7 @@ def _build_child_agent(
     subagent_id: Optional[str] = None,
     session_id: Optional[str] = None,
     expect_endpoint: Optional[tuple] = None,  # endpoint_identity it first ran on; a different one refuses
+    quota_admission: Any = None,  # agent.quota_routing.AgentPin from the child's own admission
 ):
     """Build (don't run) a child AIAgent on the main thread. override_* (from delegation config) replace parent
     inheritance so children can run on a different provider:model pair. ``profile_home`` builds (and later runs,
@@ -333,6 +334,7 @@ def _build_child_agent(
                     ),
                     session_db=child_session_db, parent_session_id=parent_sid, request_overrides=request_overrides or {},
                     session_id=session_id or getattr(child_session_db, "reserved_session_id", None),
+                    quota_admission=quota_admission,
                     tool_progress_callback=child_progress_cb,
                     iteration_budget=None,  # fresh budget per subagent
                     # A profile route carries that profile's identity (its SOUL.md under the bound home).
@@ -402,8 +404,10 @@ def _build_child_agent(
         child._session_init_model_config["_delegate_from"] = parent_sid
         child._session_init_model_config[SUBAGENT_ID_KEY] = subagent_id
     child._delegate_profile_home = profile_home  # _ChildRun.await_child runs the conversation in this scope
+    from agent.quota_routing import pin_payload
     child._delegate_resume = {  # for action='continue'
         "goal": goal, "context": context, "toolsets": list(child_toolsets),
+        "quota_admission": pin_payload(quota_admission),
         "endpoint": endpoint_identity(rt["provider"], rt["base_url"]),  # a digest: the URL may carry a key
     }
     if child_pool is not None:
@@ -559,12 +563,14 @@ def _build_children(
         if _task_schema is not None:
             _child_context = append_output_contract(_child_context, _task_schema)
         try:
+            from tools.delegate_tool_quota import admit_child
+            route, _quota_kwargs = admit_child(parent_agent, t, i, route, live_deleg_id) if rebuild is None else (route, {})
             child = _build_child_preserving_parent_tools(
                 task_index=i, goal=t["goal"], context=_child_context, max_iterations=max_iterations,
                 task_count=len(task_list), parent_agent=parent_agent, role=_normalize_role(t.get("role") or top_role),
                 **_route_overrides(route),
                 # A spawn always inherits the parent's toolsets; a continued child keeps its own.
-                **{"toolsets": None, "model": route.creds["model"], **(rebuild[i] if rebuild else {})},
+                **{"toolsets": None, "model": route.creds["model"], **_quota_kwargs, **(rebuild[i] if rebuild else {})},
             )
         except ValueError as exc:
             # An owner refusal can land mid-batch: the siblings built so far hold reservations.

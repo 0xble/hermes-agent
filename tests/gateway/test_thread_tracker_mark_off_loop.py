@@ -32,20 +32,19 @@ import asyncio
 import contextlib
 import json
 import threading
-import time
 
 import pytest
 
 from gateway.platforms import helpers
 from gateway.platforms.helpers import ThreadParticipationTracker
 
-# One constant drives both sides of the stall check below: the barrier timeout
-# (how long a worker parked inside the rename stalls the loop under the
-# pre-fix lock shape) and the threshold the loop must beat.  Deriving the
-# threshold as ``BARRIER / 2`` keeps the red/green margin at half the stall
-# whatever the value, so a loaded runner overshooting ``sleep(0.05)`` cannot
-# flip the assertion.
+# How long the first worker waits for the second to reach the write: with the
+# io lock in place it never does, so this timeout is the green path's cost.
 BARRIER = 1.0
+# How long a worker parked inside the rename waits for the loop's membership
+# check.  Ordering, not wall time, decides the stall: a loop blocked on the
+# tracker lock cannot answer until the worker gives up, however fast it is.
+PATIENCE = 15.0
 
 
 @pytest.fixture()
@@ -74,8 +73,15 @@ def test_two_concurrent_marks_do_not_lose_an_entry(tracker, monkeypatch):
     # timeout is the green path's cost, so keep it small.
     entered = threading.Barrier(2, timeout=BARRIER)
     real_write = helpers.atomic_json_write
+    in_rename, checked, stalled = threading.Event(), threading.Event(), []
 
     def _synchronised_write(path, payload, *a, **kw):
+        # The first worker inside the rename holds it until the loop has
+        # checked membership; a loop stuck on the tracker lock never does.
+        if not in_rename.is_set():
+            in_rename.set()
+            if not checked.wait(PATIENCE):
+                stalled.append(path)
         # Force maximum overlap: neither write proceeds until both have begun.
         try:
             entered.wait()
@@ -94,15 +100,14 @@ def test_two_concurrent_marks_do_not_lose_an_entry(tracker, monkeypatch):
         # in-memory insert nor a membership check may wait for it: both take
         # the set lock ON THE LOOP THREAD, so holding that lock across
         # ``os.replace`` stalls the loop for the whole rename.
-        started = time.monotonic()
-        await asyncio.sleep(0.05)
+        assert await asyncio.to_thread(in_rename.wait, 10), "no mark reached the rename"
         assert "!a:example.org" in tracker
-        elapsed = time.monotonic() - started
-        assert elapsed < BARRIER / 2, (
+        checked.set()
+        await marks
+        assert not stalled, (
             "the loop stalled on the tracker lock while a worker held it "
             "across os.replace"
         )
-        await marks
 
     asyncio.run(scenario())
 

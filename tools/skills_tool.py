@@ -27,7 +27,8 @@ from tools.skills_tool_plugin import (
     MAX_DESCRIPTION_LENGTH, MAX_NAME_LENGTH, _INJECTION_PATTERNS, _fail, _json,
     _mark_background_review_read, _preprocess_skill, _read_skill_text, _safe_frontmatter,
     _serve_plugin_skill, _serve_skill_file, _truncate_description)
-from tools.skills_tool_dedup import dedup_skill_view, reset_skill_view_dedup
+from tools.skills_tool_dedup import (
+    dedup_skill_view, fast_skill_view_stub, record_fast_skill_view, reset_skill_view_dedup)
 from tools.skill_provenance import is_background_review
 
 logger = logging.getLogger(__name__)
@@ -43,13 +44,20 @@ _SKILLS_CACHE_TTL_SECONDS = 30.0
 _SIGNATURE_MAX_DEPTH = 6
 # Lookup candidates are indexed per root. The directory signature is cheap compared with repeated
 # recursive globs, and invalidates the index when a skill is installed or removed.
+_SKILL_LOCATION_LOCK = threading.Lock()
+# Bumped by clear_skills_cache so a background rebuild that started before the clear cannot
+# repopulate the cache with an index of the pre-clear tree.
+_SKILL_LOCATION_GEN = 0
 _SKILL_LOCATION_CACHE: dict[Path, tuple[tuple, dict[str, list[tuple[Optional[Path], Path]]], float]] = {}
 
 
 def clear_skills_cache() -> None:
     """Drop the scanned catalog and location indexes so explicit reloads re-scan immediately."""
+    global _SKILL_LOCATION_GEN
     _SKILLS_CACHE.clear()
+    _SKILL_LOCATION_GEN += 1
     _SKILL_LOCATION_CACHE.clear()
+    _FRONTMATTER_NAME_CACHE.clear()
     _SCAN_POLL.clear()
 
 
@@ -490,15 +498,65 @@ def _collect_skill_candidates(name, local_category_name, all_dirs):
     return candidates
 
 
+# Declared frontmatter name per SKILL.md keyed by (mtime_ns, size): an index rebuild (every TTL,
+# and on any install) re-parses only files that changed instead of every SKILL.md, which took
+# seconds under load.
+_FRONTMATTER_NAME_CACHE: dict[Path, tuple[tuple[int, ...], Any]] = {}
+
+
+def _frontmatter_name(skill_md: Path) -> Any:
+    try:
+        st = skill_md.stat()
+    except OSError:
+        return _safe_frontmatter(skill_md).get("name")
+    stamp = (st.st_mtime_ns, st.st_ctime_ns, st.st_ino, st.st_size)  # ctime cannot be reset by utime
+    hit = _FRONTMATTER_NAME_CACHE.get(skill_md)
+    if hit is not None and hit[0] == stamp:
+        return hit[1]
+    declared = _safe_frontmatter(skill_md).get("name")
+    _FRONTMATTER_NAME_CACHE[skill_md] = (stamp, declared)
+    return declared
+
+
 def _skill_location_index(search_root: Path) -> dict[str, list[tuple[Optional[Path], Path]]]:
     """Return all recursive lookup candidates under *search_root*, cached by directory signature."""
     signature = _skills_scan_signature([search_root], set())
     now = time.monotonic()
     cached = _SKILL_LOCATION_CACHE.get(search_root)
     # The TTL bounds staleness from in-place SKILL.md frontmatter edits, which no directory
-    # signature can see (same contract as _SKILLS_CACHE).
-    if cached is not None and cached[0] == signature and now - cached[2] < _SKILLS_CACHE_TTL_SECONDS:
+    # signature can see (same contract as _SKILLS_CACHE). An unchanged tree past its TTL is
+    # served stale while one background thread refreshes it: a synchronous rebuild walks every
+    # SKILL.md plus an rglob of the tree and took 2-11 s under load, on every skill_view.
+    if cached is not None and cached[0] == signature:
+        if now - cached[2] >= _SKILLS_CACHE_TTL_SECONDS:
+            _refresh_location_index_async(search_root)
         return cached[1]
+    with _SKILL_LOCATION_LOCK:  # single flight: concurrent views share one rebuild
+        cached = _SKILL_LOCATION_CACHE.get(search_root)
+        if cached is not None and cached[0] == signature:
+            return cached[1]
+        return _build_location_index(search_root, signature)
+
+
+def _refresh_location_index_async(search_root: Path) -> None:
+    if not _SKILL_LOCATION_LOCK.acquire(blocking=False):
+        return  # a rebuild is already running
+    def run() -> None:
+        try:
+            with suppress(Exception):
+                _build_location_index(search_root, _skills_scan_signature([search_root], set()))
+        finally:
+            _SKILL_LOCATION_LOCK.release()
+    try:
+        from agent.memory_provider import spawn_context_thread
+        spawn_context_thread(run, name="skill-index-refresh").start()
+    except RuntimeError:  # cannot start a thread: release so a later view can retry
+        _SKILL_LOCATION_LOCK.release()
+
+
+def _build_location_index(search_root: Path, signature: tuple) -> dict[str, list[tuple[Optional[Path], Path]]]:
+    now = time.monotonic()
+    gen = _SKILL_LOCATION_GEN
     from agent.skill_utils import iter_skill_index_files
     index: dict[str, list[tuple[Optional[Path], Path]]] = {}
 
@@ -507,16 +565,16 @@ def _skill_location_index(search_root: Path) -> dict[str, list[tuple[Optional[Pa
 
     for skill_md in iter_skill_index_files(search_root, "SKILL.md"):
         add(skill_md.parent.name, skill_md.parent, skill_md)
-        frontmatter = _safe_frontmatter(skill_md)
-        if isinstance(frontmatter.get("name"), str):
-            add(frontmatter["name"], skill_md.parent, skill_md)
+        if isinstance(declared := _frontmatter_name(skill_md), str):
+            add(declared, skill_md.parent, skill_md)
     # Flat legacy skills are also recursive; index by stem so locate_skill never has to rglob.
     for skill_md in search_root.rglob("*.md"):
         if (skill_md.name == "SKILL.md" or _is_skill_support_path(skill_md)
                 or _is_package_owned_markdown(skill_md, search_root)):
             continue
         add(skill_md.stem, None, skill_md)
-    _SKILL_LOCATION_CACHE[search_root] = (signature, index, now)
+    if gen == _SKILL_LOCATION_GEN:
+        _SKILL_LOCATION_CACHE[search_root] = (signature, index, now)
     return index
 
 
@@ -702,6 +760,49 @@ def _mark_stage(stage: str, since: float) -> float:
     return now
 
 
+def _note_fast_ctx(skill_md, skill_dir, file_path, all_dirs) -> None:
+    """Remember what a repeat view must re-stat to prove this one unchanged, fingerprinted BEFORE
+    the files are read so a write landing mid-serve can never be recorded as already served."""
+    if getattr(_stage_timings, "ms", None) is None:
+        return
+    ctx = (skill_md, skill_dir, file_path, tuple(all_dirs))
+    with suppress(Exception):
+        _stage_timings.fast_ctx = (ctx, _fast_fingerprint(ctx))
+
+
+def _drop_fast_ctx_for_shell(content: str) -> None:
+    """Skills with inline shell (``!`cmd```) render differently per call: never fast-path them."""
+    if "!`" in content:
+        _stage_timings.fast_ctx = None
+
+
+def _fast_fingerprint(ctx) -> tuple:
+    """Cheap on-disk fingerprint of everything a skill_view of *ctx* reads: the disabled set, SKILL.md, the requested linked file, and the skill
+    dir + support dirs (a new linked file moves their mtimes)."""
+    skill_md, skill_dir, file_path, _all_dirs = ctx
+    from agent.skill_utils import SKILL_SUPPORT_DIRS
+    def _st(path):
+        try:
+            st = os.stat(path)
+            return (st.st_mtime_ns, st.st_ctime_ns, st.st_ino, st.st_size)  # ctime cannot be reset by utime
+        except OSError:
+            return None
+    paths = [skill_md]
+    if skill_dir is not None:
+        paths += [skill_dir]
+        for d in sorted(SKILL_SUPPORT_DIRS):  # every nested dir: a linked file added deep moves only its parent
+            paths.append(skill_dir / d)
+            paths += [Path(r) / sub for r, subs, _ in os.walk(skill_dir / d) for sub in subs]
+        if file_path:
+            paths.append(skill_dir / file_path)
+    # Not the tree signature: every usage bump rewrites .usage.json in the skills root, which moves
+    # the root mtime and would void the record on each view. An install elsewhere that shadows this
+    # skill is picked up within the cache TTL (same contract as the location index).
+    return (
+        int(time.monotonic() // _SKILLS_CACHE_TTL_SECONDS), frozenset(_get_disabled_skill_names()),
+        tuple(_st(p) for p in paths))
+
+
 @_host_skills
 def skill_view(
     name: str, file_path: str | None = None, task_id: str | None = None, preprocess: bool = True) -> str:
@@ -730,6 +831,7 @@ def skill_view(
         _t = _mark_stage("resolve", _t)
         if error is not None:
             return error
+        _note_fast_ctx(skill_md, skill_dir, file_path, all_dirs)
         try:  # read once — reused for platform check and main content
             content = _read_skill_text(skill_md)
         except Exception as e:
@@ -746,6 +848,7 @@ def skill_view(
         if _is_skill_disabled(resolved_name, rel) and (_is_skill_disabled(resolved_name) or any(
                 e["path"] == skill_md and e["load_name"] == rel for e in _skill_catalog(skip_disabled=True, include_hidden=True))):
             return _fail(f"Skill '{resolved_name}' is disabled. Enable it with `hermes skills` or inspect the files directly on disk.")
+        _drop_fast_ctx_for_shell(content)
         if file_path and skill_dir:
             return _serve_skill_file(
                 skill_dir, file_path, name, list_available=True, mark_read=True,
@@ -865,7 +968,12 @@ def _skill_view_with_bump(args, **kw):
     # possibly-pruned transcript copy (#95976). No dedup in the fork; None also keeps its views
     # out of the parent's bucket.
     dedup_task_id = None if is_background_review() else task_id
+    # Same-session repeat of an unchanged skill: answer from the recorded fingerprint without
+    # re-resolving, reading, rendering or bumping (the first view already counted).
+    if (stub := fast_skill_view_stub(dedup_task_id, name, args.get("file_path"), _fast_fingerprint)) is not None:
+        return stub
     _stage_timings.ms = {}
+    _stage_timings.fast_ctx = None
     _started = time.monotonic()
     try:
         result = skill_view(name, file_path=args.get("file_path"), task_id=task_id)
@@ -899,7 +1007,12 @@ def _bump_and_dedup_inner(result, name, args, kw, dedup_task_id):
     with suppress(Exception):
         parsed = json.loads(result)
         if isinstance(parsed, dict) and parsed.get("success"):
-            if (stub := dedup_skill_view(dedup_task_id, name, args.get("file_path"), parsed, result)) is not None:
+            stub = dedup_skill_view(dedup_task_id, name, args.get("file_path"), parsed, result)
+            if (fast := getattr(_stage_timings, "fast_ctx", None)) is not None:
+                with suppress(Exception):
+                    record_fast_skill_view(
+                        dedup_task_id, name, args.get("file_path"), fast[0], fast[1], parsed, result)
+            if stub is not None:
                 return stub
             if resolved := parsed.get("name") or name:  # qualified forms return the canonical name
                 from tools.skill_usage import record_view_async

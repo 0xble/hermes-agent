@@ -162,10 +162,10 @@ class TestMissedWindowCatchUp:
         assert slot_env["fires"]() == 1
         assert "pending_slot" not in J.get_job(job_id)
 
-    @pytest.mark.parametrize("outbox_available", [True, False], ids=["available", "unavailable"])
-    def test_expired_restored_slot_records_one_skip(self, slot_env, monkeypatch, caplog, outbox_available):
+    @pytest.mark.parametrize("lane", ["local", "local-override", "explicit-remote", "unavailable"])
+    def test_expired_restored_slot_records_one_skip(self, slot_env, monkeypatch, caplog, lane):
         from datetime import UTC, datetime
-        from cron import delivery_queue, owner_alerts
+        from cron import delivery_queue, incidents, owner_alerts
         from hermes_cli.cron import _cron_doctor_issues_for_job
 
         J, E = slot_env["J"], slot_env["E"]
@@ -178,13 +178,17 @@ class TestMissedWindowCatchUp:
         job.update(catch_up=False, pending_slot={
             "scheduled_at": slot, "at": slot, "by": "expired-owner",
         })
+        if lane == "explicit-remote":
+            job["failure_deliver"] = "telegram:123:456"
+        elif lane == "local-override":
+            job.update(deliver="origin", failure_deliver="local")
         J.save_jobs(stored)
         key = f"missed-recurring:{job_id}:{slot}"
 
         def unavailable(*args):
             raise OSError("outbox unavailable")
 
-        if not outbox_available:
+        if lane == "unavailable":
             monkeypatch.setattr(owner_alerts, "queue_owner_failure", unavailable)
 
         assert J.get_due_jobs() == []
@@ -195,13 +199,17 @@ class TestMissedWindowCatchUp:
         assert next_run > now
         assert saved["last_run_at"] is None and saved["last_status"] == "skipped"
         receipt = delivery_queue.get_status(key)
-        if outbox_available:
+        if lane == "explicit-remote":
             assert receipt is not None
             assert receipt["for_failure"] and receipt["status"] == "pending"
             assert slot in receipt["content"] and "catch-up is off" in receipt["content"]
-        else:
+        elif lane == "unavailable":
             assert receipt is None
             assert "could not queue owner alert for skipped occurrence" in caplog.text
+        else:
+            assert receipt is None
+            incident, = [r for r in incidents.list_incidents(state="detected") if r["job_id"] == job_id]
+            assert slot in incident["error"] and "catch-up is off" in incident["error"]
         assert any(slot in issue for issue in _cron_doctor_issues_for_job(saved))
         assert caplog.text.count("cron.occurrence_dropped") == 1
         row, = E.list_executions(job_id=job_id)

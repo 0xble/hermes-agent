@@ -375,7 +375,15 @@ Registered on the `hermes-telegram` platform toolset (gateway only). Topic creat
 
 | Tool | Description | Requires environment |
 |------|-------------|----------------------|
-| `telegram_topic` | `create` opens a topic in the user's Telegram DM as its own Hermes session, with a name, a required native icon when Telegram provides its icon set, model, provider and reasoning effort, and an optional opening brief the session receives as its first message. A missing or unsupported icon is rejected with the available choices before creation. If the icon set is unavailable, creation proceeds without an icon and returns a warning. Returns the `thread_id`, `session_id`, relay address and icon actually applied. `edit` changes a topic's name or icon and its session's model or reasoning. Settings persist across gateway restarts. | Telegram adapter |
+| `telegram_topic` | `create` opens a topic in the user's Telegram DM as its own Hermes session, with a name, a native icon, model, provider and reasoning effort, and an optional opening brief the session receives as its first message. A missing or unsupported icon never blocks creation: the topic gets the closest fitting icon from Telegram's set, or none, and the result carries a warning naming the dropped icon. Returns the `thread_id`, `session_id`, relay address and icon actually applied. `edit` changes a topic's name or icon and its session's model or reasoning. Settings persist across gateway restarts. | Telegram adapter |
+
+## `fast_mode` toolset
+
+Registered on every messaging platform toolset (gateway only), not on CLI, cron or API-server sessions.
+
+| Tool | Description | Requires environment |
+|------|-------------|----------------------|
+| `fast_mode` | Switches the current chat session to Fast or Ultrafast for a set number of minutes when the user asks for speed, then back to normal with the same expiry notice as `/fast`. `tier` is `fastest` (Ultrafast where the route offers it, else Fast), `fast`, `ultrafast` or `normal`, and `minutes` is required except for `normal`. Requests longer than the route's `fast_max_seconds` are capped and the result says so. A route without Ultrafast refuses `ultrafast` and offers Fast, and a route that never sends fast parameters reports that nothing would change. | Messaging gateway |
 
 ## `hermes-yuanbao` toolset
 

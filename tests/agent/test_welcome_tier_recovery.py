@@ -324,13 +324,14 @@ class TestFreeTierCooldownCutoff:
         assert "Resets in ~" in agent.buffered[0]
 
     def test_a_paid_long_wait_stays_buffered_with_mains_attempt_numbers(self):
-        """A paid 300 s Retry-After: the status line is buffered (replayed only if every retry
+        """A paid 300 s Retry-After on a rate limit is a ceiling, not a forecast: the retry comes
+        within the 30 s capacity window, the status line is buffered (replayed only if every retry
         fails) and the live wait line names the attempt that just failed, as on main."""
         from agent.turn_recovery import compute_error_backoff
         agent = _backoff_agent(provider="openrouter", api_key="sk-or-test", platform="desktop")
         err = _plain_429(300)
         wait = compute_error_backoff(agent, err, retry_count=1, max_retries=3, is_rate_limited=True,
                                      is_zai_coding_overload=False, base_url="https://openrouter.ai/api/v1", model="m")
-        assert wait == 300
+        assert wait <= 30
         assert agent.emitted == [] and len(agent.buffered) == 1
         assert "(attempt 1/3)" in agent.waits[0]

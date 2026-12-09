@@ -24,6 +24,9 @@ function here answers "allowed".
 
 from __future__ import annotations
 
+import re
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Optional
 
 # Tools whose every effect goes through the agent's ScopedEnvironment and nothing on this host:
@@ -80,9 +83,121 @@ def _message(what: str, why: str) -> str:
             f"{', '.join(sorted(HOSTED_TOOL_ALLOWLIST))}, all run in its own sandbox.")
 
 
+# A turn whose committed producer identity is a reaction injection (gateway.run_plugin_injection.
+# reaction_admission) may read, plan and edit, but never act on anyone else: a reaction is not
+# approval. Deny-by-default: a tool not listed here, including every MCP, connector and plugin
+# tool, is refused before its handler. tests/gateway/test_reaction_effect_policy.py fails when a
+# registered tool is in neither set, so a new tool must be classified on purpose.
+#   terminal / process_manage / execute_code run local code; a command that itself sends
+#   (curl, a mail CLI) is outside what a name-level policy can see.
+#   cronjob_manage only creates or lists a job delivering to this chat (reaction_cron_refusal).
+#   memory only adds; removing or rewriting a saved entry is refused (reaction_memory_refusal).
+# ToolRegistry.dispatch also refuses an allowlisted name not registered by the shipped tool module
+# (an operator-approved plugin override was never classified here), and the agent loop refuses a
+# name a memory provider or context engine serves instead of the registry.
+REACTION_TURN_ALLOWLIST = frozenset({
+    "read_file", "search_files", "write_file", "patch", "terminal", "process_manage", "execute_code",
+    "todo_list", "goal_set", "loop_set", "cronjob_manage", "session_state", "session_search", "memory",
+    "skill_view", "skills_list", "clarify", "compact_context",
+    "web_search", "web_extract", "vision_analyze", "video_analyze",
+    "kanban_attach", "kanban_attach_url", "kanban_attachments", "kanban_block", "kanban_comment",
+    "kanban_complete", "kanban_heartbeat", "kanban_link", "kanban_list",
+    "kanban_request_changes", "kanban_request_review", "kanban_show", "kanban_unblock",
+})
+# Registered tools that send to others, spend, book, drive a logged-in browser or delegate.
+REACTION_TURN_DENYLIST = frozenset({
+    "kanban_create", "kanban_schedule", "react", "skill_manage", "telegram_topic", "message_agent", "discord", "discord_admin", "send_message",
+    "feishu_doc_read", "feishu_drive_add_comment", "feishu_drive_list_comment_replies",
+    "feishu_drive_list_comments", "feishu_drive_reply_comment",
+    "browser_back", "browser_click", "browser_close", "browser_console", "browser_downloads",
+    "browser_get_images", "browser_handoff", "browser_navigate", "browser_press", "browser_scroll",
+    "browser_snapshot", "browser_tabs", "browser_type", "browser_upload", "browser_vault",
+    "browser_vault_list", "browser_vision", "browser_cdp", "browser_dialog", "browser_exec",
+    "computer_use", "manage_catalog", "manage_connections", "setup_mcp", "delegate_task", "fast_mode",
+    "a2a_call", "a2a_discover", "a2a_history", "a2a_list", "a2a_orchestrate",
+    "image_generate", "text_to_speech", "video_generate", "xai_video_edit", "xai_video_extend", "x_search",
+    "annotate_preview", "close_terminal", "desktop_preview", "drive_preview", "focus_pane", "gui_tour",
+    "read_terminal", "read_window_below", "set_theme", "show_tip", "setup_beat", "desktop_project",
+})
+
+_reaction_turn = ContextVar("reaction_origin_turn", default=False)
+
+
+@contextmanager
+def reaction_origin_turn():
+    """Mark the current turn as reaction-origin for the tool dispatch policy."""
+    token = _reaction_turn.set(True)
+    try:
+        yield
+    finally:
+        _reaction_turn.reset(token)
+
+
+def reaction_turn_active() -> bool:
+    return _reaction_turn.get()
+
+
+def reaction_turn_refusal(what: str) -> str:
+    return (f"{what} cannot run in a turn started by an emoji reaction: a reaction is not approval "
+            "to send, spend, book or delete. Draft or stage it and wait for explicit human approval.")
+
+
+_REACTION_CRON_ACTIONS = frozenset({"create", "list"})
+_REACTION_CRON_TARGETS = frozenset({"", "origin", "local"})
+
+
+def reaction_cron_refusal(args: dict) -> Optional[str]:
+    """A reaction may set a reminder for this chat, not run, change or remove a job, or address
+    its output anywhere else."""
+    if not _reaction_turn.get():
+        return None
+    action = str(args.get("action") or "").strip().lower()
+    if action not in _REACTION_CRON_ACTIONS:
+        return reaction_turn_refusal(f"cronjob_manage action={action or '(none)'}")
+    # A script or monitor runs host code on every fire, outside any later agent turn's policy.
+    for field in ("script", "no_agent", "monitor", "monitor_script", "monitor_url"):
+        if args.get(field):
+            return reaction_turn_refusal(f"cronjob_manage {field}")
+    for field in ("deliver", "failure_deliver"):
+        value = args.get(field)
+        targets = value if isinstance(value, (list, tuple)) else str(value or "").split(",")
+        if any(str(target).strip().lower() not in _REACTION_CRON_TARGETS for target in targets):
+            return reaction_turn_refusal(f"cronjob_manage {field}={value!r}")
+    return None
+
+
+def reaction_patch_refusal(mode, patch) -> Optional[str]:
+    """A reaction may edit a file, never delete or move one. V4A mode carries ``*** Delete File:``
+    and ``*** Move File:`` operations that unlink; refuse the whole patch before any part applies."""
+    if not _reaction_turn.get() or str(mode or "").strip().lower() != "patch":
+        return None
+    if re.search(r"^\*\*\*\s*(Delete|Move)\s+File:", patch or "", re.MULTILINE):
+        return reaction_turn_refusal("patch delete/move")
+    return None
+
+
+def reaction_memory_refusal(action, operations) -> Optional[str]:
+    """A reaction may add to memory, never remove or rewrite a saved entry (single op or batch)."""
+    if not _reaction_turn.get():
+        return None
+    actions = [op.get("action") if isinstance(op, dict) else None for op in operations] \
+        if isinstance(operations, list) and operations else [action]
+    if all(str(a or "").strip().lower() == "add" for a in actions):
+        return None
+    return reaction_turn_refusal("memory remove/patch")
+
+
 def hosted_tool_refusal(tool_name: str) -> Optional[str]:
-    """Why a hosted scope may not run *tool_name*, or ``None``. Always ``None`` outside a hosted scope,
-    where the allowlist is not consulted."""
+    """Why the current scope may not run *tool_name*, or ``None``."""
+    if _reaction_turn.get() and tool_name not in REACTION_TURN_ALLOWLIST:
+        return reaction_turn_refusal(tool_name)
+    return hosted_scope_refusal(tool_name)
+
+
+def hosted_scope_refusal(tool_name: str) -> Optional[str]:
+    """The hosted-scope half of :func:`hosted_tool_refusal`: what the tool list may advertise. A
+    reaction turn is refused at dispatch only, so cached definitions and cached agents built
+    during one never lose tools for the next human turn."""
     if not _hosted() or tool_name in HOSTED_TOOL_ALLOWLIST:
         return None
     return _message(tool_name, "only tools that act solely through the agent's sandbox are enabled")

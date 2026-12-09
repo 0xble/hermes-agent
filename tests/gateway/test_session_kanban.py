@@ -34,6 +34,24 @@ def _claimed_card(tmp_path, monkeypatch, **task_fields):
     return task, workspace, connection, params
 
 
+def test_enabled_claim_without_grok_state_fences_the_actual_profile_default(tmp_path, monkeypatch):
+    from agent.quota_routing import pin_from_payload
+    from gateway.session_kanban import build_kanban_policy
+    from hermes_state import SessionDB
+
+    _, _, connection, params = _claimed_card(tmp_path, monkeypatch)
+    connection.authority.db = SessionDB(db_path=tmp_path / 'state.db')
+    config = {'model': {'default': 'sol-model', 'provider': 'custom'}, 'quota_routing': {
+        'enabled': True, 'routes': [{'provider': 'custom', 'model': 'sol-model', 'family': 'sol', 'lane': 'included'}]}}
+    try:
+        policy, _ = build_kanban_policy(connection, params, config)
+        pin = pin_from_payload(json.loads(policy.kanban_json)['quota_admission'], policy.config())
+        assert pin is not None and pin.route is not None
+        assert pin.execution_id and pin.route.model == policy.model == 'sol-model'
+    finally:
+        connection.authority.db.close()
+
+
 def test_claim_freezes_task_policy_and_rejects_forgery(tmp_path, monkeypatch):
     from hermes_state_runtime import RuntimeStoreError
     task, workspace, connection, params = _claimed_card(
@@ -117,6 +135,106 @@ def test_an_alias_owns_its_credential_and_never_carries_the_profile_key(tmp_path
         assert frozen['model']['key_env'] == 'ALIAS_KEY' and 'api_key_from' not in frozen['model']
     else:
         assert not {'api_key', 'api_key_from', 'key_env', 'api_key_env'} & {k for k, v in frozen['model'].items() if v}
+
+
+_MAPPED = {
+    'model_aliases': {'astra': {'model': 'gpt-6.2-astra', 'provider': 'custom:openai-proxy'},
+                      'opus': {'model': 'claude-opus-5-5', 'provider': 'custom:claude-proxy'}},
+    'delegation': {'backends': {'model_map': {'options': [
+        {'name': 'coding', 'description': 'Code.', 'model': 'astra', 'reasoning_effort': 'high',
+         'fallback_providers': [{'model': 'opus', 'reasoning_effort': 'medium'}]},
+        {'name': 'capacity', 'description': 'Routine.', 'model': 'opus', 'reasoning_effort': 'low'}]}}},
+    'kanban': {'default_mapping': 'capacity'},
+}
+
+
+def test_a_mapped_card_runs_its_mappings_model_effort_and_chain(tmp_path, monkeypatch):
+    """#6917: dispatch resolves the card's mapping from the owner's config: model, effort and the
+    mapping's own fallback chain, which the worker receives through the claim context."""
+    monkeypatch.setattr('hermes_cli.config.load_config_readonly', lambda *a, **k: _MAPPED)
+    from gateway.session_kanban import build_kanban_policy
+    _task, _ws, connection, params = _claimed_card(tmp_path, monkeypatch, mapping='coding')
+    policy, _secrets = build_kanban_policy(connection, params, {**_PROFILE, **_MAPPED})
+    assert (policy.model, policy.provider) == ('gpt-6.2-astra', 'custom:openai-proxy')
+    assert policy.config()['agent']['reasoning_effort'] == 'high'
+    context = json.loads(policy.kanban_json)
+    assert context['mapping'] == 'coding'
+    assert [(e['model'], e.get('reasoning_effort')) for e in context['fallback_chain']] == [('claude-opus-5-5', 'medium')]
+    # The worker's construct inputs take that chain, never the profile's.
+    from gateway.session_worker_construct import _fallback_chain, chain_ownership
+    assert _fallback_chain(None, policy) == context['fallback_chain']
+    # Child side: a mapping's chain is cross-model, so the worker owns it rather than the mapping pin.
+    assert chain_ownership(context) == {'fallback_chain_owned': True}
+    assert chain_ownership({}) == {}
+
+
+def _legacy_card(tmp_path, monkeypatch):
+    """A card from before mappings were required: created while no roles were configured, then
+    dispatched under ``_MAPPED``."""
+    monkeypatch.setattr('hermes_cli.config.load_config_readonly', lambda *a, **k: {})
+    task, workspace, connection, params = _claimed_card(tmp_path, monkeypatch)
+    assert task is not None
+    monkeypatch.setattr('hermes_cli.config.load_config_readonly', lambda *a, **k: _MAPPED)
+    return task, workspace, connection, params
+
+
+def test_a_legacy_card_logs_its_default_once_per_card(tmp_path, monkeypatch):
+    """Retried and reclaimed attempts must not accumulate one ``mapping_defaulted`` event each."""
+    from hermes_cli.kanban_db_connect import connect_closing
+    from gateway.session_kanban import build_kanban_policy
+    task, _ws, connection, params = _legacy_card(tmp_path, monkeypatch)
+    for _attempt in range(2):
+        policy, _secrets = build_kanban_policy(connection, params, {**_PROFILE, **_MAPPED})
+        assert json.loads(policy.kanban_json)['mapping'] == 'capacity'
+    with connect_closing(board='owned') as conn:
+        events = [r[0] for r in conn.execute(
+            "SELECT kind FROM task_events WHERE task_id = ? AND kind = 'mapping_defaulted'", (task.id,))]
+    assert events == ['mapping_defaulted']
+
+
+def test_a_card_without_a_mapping_and_no_default_blocks_instead_of_running_the_profile_model(
+        tmp_path, monkeypatch):
+    """A card created by a process that could not read the roles still cannot land on main: with
+    roles configured and no default, dispatch blocks it loudly."""
+    from hermes_state_runtime import RuntimeStoreError
+    from gateway.session_kanban import build_kanban_policy
+    task, _ws, connection, params = _legacy_card(tmp_path, monkeypatch)
+    no_default = {**_MAPPED, 'kanban': {}}
+    with pytest.raises(RuntimeStoreError, match='invalid_kanban_claim'):
+        build_kanban_policy(connection, params, {**_PROFILE, **no_default})
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_connect import connect_closing
+    with connect_closing(board='owned') as conn:
+        blocked = kb.get_task(conn, task.id)
+    assert blocked is not None and blocked.status == 'blocked' and blocked.block_kind == 'needs_input'
+
+
+def test_a_card_whose_mapping_was_removed_blocks_and_a_legacy_card_runs_the_default(tmp_path, monkeypatch):
+    from hermes_state_runtime import RuntimeStoreError
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_connect import connect_closing
+    from gateway.session_kanban import build_kanban_policy
+    monkeypatch.setattr('hermes_cli.config.load_config_readonly', lambda *a, **k: _MAPPED)
+    task, workspace, connection, params = _claimed_card(tmp_path, monkeypatch, mapping='coding')
+    trimmed = {**_MAPPED, 'delegation': {'backends': {'model_map': {'options': [
+        _MAPPED['delegation']['backends']['model_map']['options'][1]]}}}}
+    with pytest.raises(RuntimeStoreError, match='invalid_kanban_claim'):
+        build_kanban_policy(connection, params, {**_PROFILE, **trimmed})
+    with connect_closing(board='owned') as conn:
+        blocked = kb.get_task(conn, task.id)
+        assert blocked is not None and blocked.status == 'blocked' and blocked.block_kind == 'needs_input'
+        # A card from before mappings were required (no mapping, no pin) runs on the default and says so.
+        conn.execute("INSERT INTO tasks (id, title, assignee, status, workspace_kind, workspace_path, created_at) "
+                     "VALUES ('t_legacy', 'legacy', 'default', 'ready', 'dir', ?, 0)", (str(workspace),))
+        conn.commit()
+        legacy = kb.claim_task(conn, 't_legacy')
+    assert legacy is not None
+    legacy_params = dict(board='owned', task_id=legacy.id, run_id=legacy.current_run_id, claim_lock=legacy.claim_lock)
+    policy, _secrets = build_kanban_policy(connection, legacy_params, {**_PROFILE, **_MAPPED})
+    assert policy.model == 'claude-opus-5-5' and policy.config()['agent']['reasoning_effort'] == 'low'
+    with connect_closing(board='owned') as conn:
+        kinds = [r[0] for r in conn.execute("SELECT kind FROM task_events WHERE task_id='t_legacy'")]
+    assert 'mapping_defaulted' in kinds
 
 
 def test_an_alias_pin_that_no_longer_resolves_blocks_the_card(tmp_path, monkeypatch):

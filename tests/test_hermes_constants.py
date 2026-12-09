@@ -352,6 +352,24 @@ class TestResolveReasoningConfig:
         assert resolve_reasoning_config({"agent": None, "model": None}) is None
         assert resolve_reasoning_config({"agent": {"reasoning_overrides": "bad"}}) is None
 
+    def test_alias_default_effort_wins_on_the_default_route(self, monkeypatch):
+        """model.default naming an alias carries that alias's declared effort, ahead of the
+        per-model override and the global effort, and only while the caller is on that route."""
+        from hermes_constants import resolve_reasoning_config
+        cfg = {
+            "model": {"default": "opus", "provider": "custom:claude-proxy"},
+            "model_aliases": {
+                "opus": {"model": "claude-opus-5-5", "provider": "custom:claude-proxy",
+                         "reasoning_effort": "xhigh"},
+            },
+            "agent": {"reasoning_effort": "low",
+                      "reasoning_overrides": {"claude-opus-5-5": "high"}},
+        }
+        assert resolve_reasoning_config(cfg) == {"enabled": True, "effort": "xhigh"}
+        assert resolve_reasoning_config(cfg, "claude-opus-5-5") == {"enabled": True, "effort": "xhigh"}
+        # A switched or fallback model keeps the per-model override, then the global effort.
+        assert resolve_reasoning_config(cfg, "gpt-6.2-sol") == {"enabled": True, "effort": "low"}
+
     def test_invalid_override_value_falls_back_to_global(self):
         """A junk override value for the matching model falls through to global."""
         from hermes_constants import resolve_reasoning_config

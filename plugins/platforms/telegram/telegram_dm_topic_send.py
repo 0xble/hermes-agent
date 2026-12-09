@@ -32,7 +32,10 @@ def topic_gone(chat_id: Any, error: Exception) -> bool:
 def dead_topic_may_reroute(chat_id: Any, metadata: Any) -> bool:
     """A dead private topic may be rerouted to the chat root, unless the send targets a named topic
     (``telegram_dm_topic_created_for_send``): that fails closed for text and media alike so DeliveryRouter recreates it."""
-    return private_chat(chat_id) and not (metadata or {}).get("telegram_dm_topic_created_for_send")
+    options = metadata or {}
+    return private_chat(chat_id) and not (
+        options.get("telegram_dm_topic_created_for_send") or options.get("telegram_require_original_topic")
+    )
 
 
 def text_topic_must_refuse(chat_id: Any, metadata: Any, *, retried: bool, thread_id: Any) -> bool:
@@ -40,6 +43,7 @@ def text_topic_must_refuse(chat_id: Any, metadata: Any, *, retried: bool, thread
     fall back to the root chat."""
     options = metadata or {}
     return bool(options.get("telegram_dm_topic_created_for_send") or options.get("telegram_topic_retire_closing") or (
+        (retried or thread_id is None) and options.get("telegram_require_original_topic")) or (
         (retried or thread_id is None) and private_chat(chat_id)
         and options.get("telegram_dm_topic_reply_fallback")
         and (options.get("notify") or options.get("_interim_send"))))

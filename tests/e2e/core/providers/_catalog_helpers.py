@@ -42,6 +42,9 @@ REPO_ROOT = Path(__file__).resolve().parents[4]
 # (deepinfra's catalog fetch) and then do seconds of CPU-bound init before the first inference,
 # which a loaded CI runner stretches past any fixed grace (it killed a healthy deepinfra turn).
 TURN_TIMEOUT = 75.0
+# Each turn may cold-start both a CLI and its own gateway. Bound fan-out so
+# concurrent cold starts do not burn the turn deadline in scheduler contention.
+CATALOG_TURN_WORKERS = 4
 SHARDS = 3
 FINAL = "CATALOG-TURN-COMPLETE"
 
@@ -369,7 +372,7 @@ def drive_shard(shard: int, tmp_path_factory: pytest.TempPathFactory) -> dict[st
     catalog = discover_catalog()
     runnable = [r for r in shard_rows(shard) if r.skip_reason() is None and r.dialect]
     roots = {r.name: Path(tmp_path_factory.mktemp(f"cat-{r.name}")) for r in runnable}
-    with ThreadPoolExecutor(max_workers=8, thread_name_prefix="catalog") as pool:
+    with ThreadPoolExecutor(max_workers=CATALOG_TURN_WORKERS, thread_name_prefix="catalog") as pool:
         futs = {r.name: pool.submit(drive_turn, r, roots[r.name], catalog) for r in runnable}
         return {name: f.result() for name, f in futs.items()}
 

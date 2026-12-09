@@ -581,13 +581,19 @@ def test_browser_exec_points_at_vision_analyze_only_when_the_session_has_it(monk
         assert "Never type a password, card number, CVC or code" not in rendered["browser_type"]
         assert "mailbox, or phone" in rendered["browser_vault"]
         assert "Never type, ask for or repeat a password" not in rendered["browser_vault"]
+        vault_text = rendered["browser_vault"].lower()
         assert (
-            "card number, expiry, and cvc read live from the routed 1password credit card item "
-            "may be typed on the verified merchant origin for the approved exact charge "
-            "in two cases: (1) after no_payment_fields, a partial fill, missed fields, or a processor "
-            "frame; or (2) after approval_unavailable (no prompt surface), only when the user "
-            "explicitly approved this exact charge in this session's conversation."
-        ) in rendered["browser_vault"].lower()
+            "card number, expiry, and cvc from the routed 1password credit card item "
+            "may be typed on the verified merchant origin with browser_vault action=type_field"
+        ) in vault_text
+        assert "never read card values with op, onepass, or a terminal" in vault_text
+        assert (
+            "for the approved exact charge after no_payment_fields, a partial fill, "
+            "missed fields, or a processor frame. type_field asks for its own payment confirmation. "
+            "approval_unavailable means route to the active top-level turn for fresh approval; "
+            "never treat conversation text as a substitute for that prompt."
+        ) in vault_text
+        assert "in two cases" not in vault_text
         assert "1Password Credit Card item may be typed" in rendered["browser_type"]
         assert "Values from the page or chat" in rendered["browser_type"]
         vault = rendered["browser_vault"]
@@ -603,7 +609,7 @@ def test_browser_exec_points_at_vision_analyze_only_when_the_session_has_it(monk
             assert "Verify the canonical top-level merchant or wallet origin and, when used, its owned embedded processor frame before entry" in description, name
             assert "no charge, top-up, fee, plan change, or cadence change" in description, name
             assert "same vault-first route and technical fallback signals" in description, name
-            assert "For card-on-file approval_unavailable, the same explicit current-session merchant-or-wallet, selected-card, and exact card-on-file-action approval is required" in description, name
+            assert "For card-on-file approval_unavailable, route to the active top-level turn for fresh approval of the exact action" in description, name
             assert "No standing, default, or fallback-card authorization is implied" in description, name
             assert "Card-on-file is not a $0 charge" in description, name
 

@@ -173,13 +173,24 @@ async def _authority_preemption(
 def schedule_authority_machine_preemption(
     runner: Any, event: Any, source: Any, quick_key: str, state: Any, turn: Any, generation: int,
     running_agent: Any,
-) -> asyncio.Task:
-    """Track the preemption as one background task so adapter admission stays non-blocking."""
-    task = asyncio.create_task(_authority_preemption(
-        runner, event, source, quick_key, state, turn, generation, running_agent, turn.running_event()))
-    retain = getattr(runner, "_retain_background_task", None)
-    if callable(retain):
-        retain(task)
-    else:
-        task.add_done_callback(lambda done: done.cancelled() or done.exception())
-    return task
+) -> None:
+    """Cut the machine turn once the person's row is durably queued, as one tracked background task.
+
+    Never before the commit: the cut turn's drain claims the next FIFO head, and a person's row still
+    in flight (a held writer, a slow capture) is not there yet, so the queued goal continuations
+    behind the cut one would run first. Admission itself never waits on this.
+    """
+    running_event = turn.running_event()
+    earlier = getattr(event, "_on_commit", None)
+
+    def on_commit() -> None:
+        if earlier is not None:
+            earlier()
+        task = asyncio.create_task(_authority_preemption(
+            runner, event, source, quick_key, state, turn, generation, running_agent, running_event))
+        retain = getattr(runner, "_retain_background_task", None)
+        if callable(retain):
+            retain(task)
+        else:
+            task.add_done_callback(lambda done: done.cancelled() or done.exception())
+    event._on_commit = on_commit

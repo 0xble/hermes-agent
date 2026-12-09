@@ -30,6 +30,9 @@ from hermes_cli import kanban_db_notify as kbn
 from hermes_constants import get_hermes_home
 from hermes_state import SessionDB
 
+pytestmark = pytest.mark.usefixtures("settled_kanban_wakes")
+
+
 SESSION = "20260918_033413_0665eb"      # the originating (Relay/web-UI) session id
 WORKER_SESSION = "20260918_034333_945a5a"  # the dispatcher-spawned worker's own session
 

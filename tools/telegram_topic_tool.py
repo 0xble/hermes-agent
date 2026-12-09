@@ -20,11 +20,12 @@ TELEGRAM_TOPIC_SCHEMA = {
     "name": "telegram_topic",
     "description": (
         "Create or edit a topic in the user's Telegram DM with Hermes. Each topic is its own Hermes "
-        "session. action=create opens a topic with a name, a required native icon when available, model, provider "
+        "session. action=create opens a topic with a name, a native icon, model, provider "
         "and reasoning effort, and an optional opening brief that the new session receives as its "
         "first message and starts working on. It returns the topic's thread_id, session_id and relay "
         "address. action=edit changes an existing topic's name or icon and its session's model or "
-        "reasoning; it defaults to the current topic, so an agent can change its own session or another "
+        "reasoning; use model=default (or reset) to clear the session model pick and held role. It defaults "
+        "to the current topic, so an agent can change its own session or another "
         "topic's session. A busy target's model pick is queued for its next turn (the current turn is never "
         "swapped); reasoning changes apply to the next model request. Use reasoning=default (or reset) "
         "to clear a session override. Results report applied, queued or unchanged status plus effective "
@@ -60,8 +61,8 @@ TELEGRAM_TOPIC_SCHEMA = {
             "verbatim": {"type": "boolean",
                          "description": "Skip the name rule only for a name the user dictated word for word."},
             "icon": {"type": "string",
-                     "description": "Required on create: one emoji from Telegram's topic icon set that fits the subject. Optional on edit."},
-            "model": {"type": "string", "description": "Model for the topic's session, as accepted by /model."},
+                     "description": "One emoji from Telegram's topic icon set that fits the subject. On create, an unsupported or missing icon falls back to the closest fitting icon or none, with a warning. Validated on edit."},
+            "model": {"type": "string", "description": "Model for the topic's session, as accepted by /model; use default or reset to clear the model pick and held role."},
             "provider": {"type": "string", "description": "Provider for that model, as accepted by /model --provider."},
             "reasoning": {"type": "string",
                           "description": "Reasoning effort for the topic's session: none, minimal, low, medium, high or xhigh; use default (or reset) to clear the session override."},

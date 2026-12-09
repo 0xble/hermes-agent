@@ -640,7 +640,27 @@ def persisted_user_metadata_for_event(event: Any) -> dict:
     """The user row's display metadata: ``display_metadata_for_event`` plus the canonical admission's
     ``submission_id``, which lets a client match a send whose ack it never received to its stored row."""
     from gateway.session_display import admission_submission
-    return {**display_metadata_for_event(event), **admission_submission(event)}
+    return {**display_metadata_for_event(event), **admission_submission(event), **completion_blocker_metadata(event)}
+
+
+def completion_blocker_metadata(event: Any) -> dict:
+    """Carry the producer's failure fallback, not a marker from user-authored prose."""
+    if getattr(event, "internal", False):
+        blocker = (getattr(event, "metadata", None) or {}).get("background_completion_blocker")
+        if isinstance(blocker, str) and blocker:
+            return {"background_completion_blocker": blocker}
+    return {}
+
+
+def replace_completion_silence(result: dict, display_metadata: dict | None) -> dict:
+    """An admitted failed completion owes either a real reply or a plain blocker."""
+    blocker = (display_metadata or {}).get("background_completion_blocker")
+    if not blocker or result.get("interrupted"):
+        return result
+    text = result.get("final_response")
+    if not isinstance(text, str) or text.strip() in ("", "(empty)") or is_intentional_silence_response(text):
+        return {**result, "final_response": blocker, "response_previewed": False}
+    return result
 
 
 def is_machinery_display_kind(display_kind: Any) -> bool:
@@ -673,6 +693,13 @@ def reply_expected_metadata(reply_expected: Optional[bool]) -> dict:
     """The persisted user row's ``reply_expected`` key, only when the adapter knew; crash recovery
     reads it back to judge a silence marker as the live turn did."""
     return {} if reply_expected is None else {"reply_expected": reply_expected}
+
+
+def failed_turn_reply_owed(display_kind: Any, reply_expected: Optional[bool]) -> bool:
+    """Failed-turn boundaries are local evidence unless this turn owes the user a reply."""
+    if reply_expected is not None:
+        return reply_expected
+    return not is_machinery_display_kind(display_kind)
 
 
 def is_partial_silence_marker(text: Any) -> bool:

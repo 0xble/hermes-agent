@@ -1,7 +1,7 @@
 # Cron local delivery hint
 
-Load when changing the cron run preamble (`cron/scheduler_prompt.py::_CRON_HINT`) or
-how `deliver` is resolved.
+Load when changing the cron run preamble (`cron/scheduler_prompt.py::_CRON_HINT`),
+how `deliver` is resolved, or script-only delivery defaults and validation.
 
 Fork patch identity: `cron-local-delivery-hint`.
 
@@ -38,6 +38,21 @@ failure markers stay unmodified in either mode.
 These behaviors moved here from the retired [reviewed cron delivery](reviewed-cron-delivery.md)
 unit on 2026-11-27.
 
+## Script-only delivery
+
+CLI and `cronjob` creates default `no_agent` jobs to `local`, even inside a cron
+turn with a chat destination. An omitted failure route follows the ordinary route.
+Creating or editing delivery to a chat on either lane, including converting an
+agent job with an existing chat route, requires a nonblank `user_delivery_reason`
+(`--user-delivery-reason` in the CLI). Local output and the job's own Bot Chat
+do not require a reason. Another profile's Bot Chat does, because the output lands
+in that transcript before any agent reads it. The reason is an explicit override on
+the operation, not a stored job field. Tool updates recheck the merged record under
+the store lock. Existing definitions are not migrated. Retired one-shot notices keep
+their origin backstop. Missed recurring runs on a local failure lane record a
+`detected` incident for the cron failure router instead (see
+[cron admission](cron-admission.md)).
+
 ## Upstream
 
 Upstream `main` still prepends the unconditional "automatically delivered" hint.
@@ -54,8 +69,11 @@ repeated-local and padded-local `deliver` values. The system-level `PLATFORM_HIN
 sentence in `agent/prompt_builder.py` defers to the run's DELIVERY note, so both surfaces agree.
 Failure notices still follow `failure_deliver`; the local sentence covers successful output.
 
-Retire when a released upstream cron hint distinguishes local-only delivery and allows
-instruction-required self-relay. Rollback: revert the commit carrying
-`Fork-Patch: cron-local-delivery-hint`. No state or config migration is involved.
+Retire when released upstream preserves the local hint and self-relay behavior,
+authored lane fields, raw fallback output and the script-only delivery guard.
+Rollback: revert the affected commit carrying `Fork-Patch: cron-local-delivery-hint`.
+No state or config migration is involved.
 
 Contract tests: `tests/cron/test_cron_local_delivery_hint.py`, `tests/hermes_cli/test_cron_pinned_lane.py`, `tests/cron/test_cron_pre_agent_fallback_notice.py`.
+Script-only guard tests: `tests/tools/test_cronjob_tools.py::TestNoAgentOwnerDelivery`,
+`tests/hermes_cli/test_cron.py::test_cli_no_agent_requires_reason_for_chat`.

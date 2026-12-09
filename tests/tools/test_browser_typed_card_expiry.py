@@ -55,6 +55,20 @@ def test_expiry_typed_public_entrypoint_is_scoped_and_cleans_up(monkeypatch, bac
         bt._last_active_session_key.pop(task, None)
 
 
+@pytest.mark.parametrize("role,group,label,token", [
+    ("combobox", "Expiration date", "Month", "cc-exp-month"),
+    ("select", "Expiry", "Year", "cc-exp-year"),
+    ("combobox", "Card details", "MM", "cc-exp-month"),
+    ("combobox", "Shipping", "Month", ""),
+    ("textbox", "Expiration date", "Month", ""),
+])
+def test_split_expiry_selects_classify_from_snapshot_role_and_group(role, group, label, token):
+    from tools.browser_tool_typing import _typed_card_token
+    tree = (f'- group "{group}":\n  - generic:\n    - {role} "{label}" [f2e7]\n'
+            f'- group "Expiration date":\n  - textbox "Search" [e3]')
+    assert _typed_card_token("f2e7", tree) == token
+
+
 @pytest.mark.parametrize("role", ["textbox", "spinbutton", "combobox", "select"])
 @pytest.mark.parametrize("label,value", [("Search", "731"), ("One-time code", "731"),
                                          ("Issue date MM/YY", "09/31"), ("Valid from", "09/31")])

@@ -1,8 +1,10 @@
 # Two-step queue for main: admission on the reviewed PR head and full
 # qualification on the exact batch SHA that Mergify fast-forwards to main.
 # Up to 5 queued PRs share one batch and one full gate run on the batch head.
-# Fast-forward checks one batch at a time. Mergify's batch commit has 2 parents
-# and is accepted. A failed batch is split to find the culprit, not retried.
+# Batches grow from 1 toward 5 only as the queue backs up, and 2 batches are
+# checked speculatively at once, the second on top of the first. Mergify's
+# batch commit has 2 parents and is accepted. A failed batch is split to find
+# the culprit, not retried.
 # Urgency reorders eligible work without interrupting running checks.
 priority_rules:
   - name: incident
@@ -18,7 +20,9 @@ priority_rules:
 
 queue_rules:
   - name: default
-    batch_size: 5
+    batch_size:
+      min: 1
+      max: 5
     batch_max_wait_time: 1 min
     max_checks_retries: 0
     merge_method: fast-forward
@@ -34,8 +38,9 @@ queue_rules:
 
 merge_queue:
   mode: serial
-  # Fast-forward requires serial checking of one batch at a time.
-  max_parallel_checks: 1
+  # Fast-forward allows speculative checks in serial mode while
+  # max_checks_retries stays 0. Main still moves only to a qualified batch head.
+  max_parallel_checks: 2
 
 merge_protections_settings:
   auto_merge_conditions:

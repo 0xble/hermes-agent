@@ -958,3 +958,17 @@ def test_picker_payload_omits_ids_the_validator_rejects_for_whitespace():
     assert "claude-opus-4.6" in by_slug["anthropic"]
     assert "Go reasoning" in by_slug["omniroute"]
     assert "Meta Llama 3.1 8B" in by_slug["lmstudio"]
+
+
+# -- listing_miss: a read listing that lacks the name, vs an unreachable listing --
+
+def test_custom_endpoint_listing_miss_is_flagged_but_unreachable_listing_is_not():
+    miss = _validate("reset", "custom:openai-proxy", api_models=["gpt-5.4"], base_url="http://127.0.0.1:1/v1")
+    assert miss["accepted"] and not miss["recognized"]
+    assert miss["listing_miss"] is True
+
+    unreachable = _validate("reset", "custom:openai-proxy", api_models=None, base_url="http://127.0.0.1:1/v1")
+    assert not unreachable.get("listing_miss")
+
+    listed = _validate("gpt-5.4", "custom:openai-proxy", api_models=["gpt-5.4"], base_url="http://127.0.0.1:1/v1")
+    assert not listed.get("listing_miss")

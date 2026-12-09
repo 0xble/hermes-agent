@@ -123,6 +123,53 @@ def _scrub_child_env(source_env, is_passthrough=None, is_windows=None, toolchain
     return delegated_child_subprocess_env(scrubbed)
 
 
+#: Session identity a cell's processes carry, so attribution tools (trail whoami) name the
+#: session that ran the cell. Routing ids only, no credentials; bound per cell, not at spawn.
+CELL_IDENTITY_ENV = ("HERMES_SESSION_ID", "HERMES_SESSION_KEY", "HERMES_SESSION_PROFILE")
+#: A Kanban worker's workspace location, which names its card for attribution tools as it does
+#: for ``terminal()`` children. Carried only with a session id; it grants nothing, unlike
+#: ``HERMES_KANBAN_TASK``, which the spawn scrub keeps stripping.
+CELL_LOCATION_ENV = ("HERMES_KANBAN_WORKSPACE", "HERMES_KANBAN_WORKSPACES_ROOT")
+
+
+def session_identity_env(session_id: str | None = None) -> dict[str, str | None]:
+    """The calling turn's session identity for one execute_code cell: name -> value, ``None``
+    meaning unset. The kernel outlives turns and serves one conversation whose session id rotates
+    on compaction, so identity is bound per cell, never baked in at spawn.
+
+    A bound session ContextVar wins, so a delegated child's cells carry its own id, never its
+    parent's. With no bound id, *session_id* (the id the agent passed to this tool call) names the
+    caller. Only an unengaged process (plain CLI) falls back to its ``os.environ``; once the session
+    context is engaged that mirror holds whichever concurrent turn wrote last, so an unbound name is
+    unset, the same rule a ``terminal()`` child follows
+    (``tools.environments.local._inject_session_context_env``). With no session id at all, every
+    name is unset so a reused kernel carries no partial identity and attribution fails closed."""
+    try:
+        from gateway.session_context import _UNSET, _bound_session_value, session_context_engaged
+    except ImportError:
+        return dict.fromkeys(CELL_IDENTITY_ENV + CELL_LOCATION_ENV)
+    engaged = session_context_engaged()
+
+    def resolve(name: str, explicit: str | None = None) -> str | None:
+        value = _bound_session_value(name)
+        if value is not _UNSET and value:
+            return str(value)
+        if explicit:
+            return explicit
+        if value is _UNSET and not engaged:
+            return os.environ.get(name) or None
+        return None
+
+    overlay: dict[str, str | None] = {"HERMES_SESSION_ID": resolve("HERMES_SESSION_ID", session_id)}
+    if not overlay["HERMES_SESSION_ID"]:
+        return dict.fromkeys(CELL_IDENTITY_ENV + CELL_LOCATION_ENV)
+    for name in CELL_IDENTITY_ENV[1:]:
+        overlay[name] = resolve(name)
+    for name in CELL_LOCATION_ENV:
+        overlay[name] = os.environ.get(name) or None
+    return overlay
+
+
 def _build_child_env(*, rpc_endpoint: str, rpc_token: str, tmpdir: str,
                      child_python: str) -> dict[str, str]:
     """Build the scrubbed child environment both execution paths share."""

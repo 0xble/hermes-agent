@@ -3,9 +3,24 @@ import json
 import threading
 import time
 
+import pytest
+
 from tools import tool_search as ts
+from tools.connectors import search_gate
 
 MANAGE = {"type": "function", "function": {"name": "manage_connections", "description": "x", "parameters": {"type": "object", "properties": {}}}}
+
+
+@pytest.fixture(autouse=True)
+def _fresh_gate(monkeypatch):
+    search_gate.reset()
+    monkeypatch.setattr(
+        search_gate,
+        "read_connected_count",
+        lambda call=None: search_gate.note_connector_rows([{"connected": True}], invalidate=False),
+    )
+    yield
+    search_gate.reset()
 
 
 def test_stalled_hosted_leg_returns_local_results_fast(monkeypatch):

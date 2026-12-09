@@ -50,10 +50,17 @@ def retire_spillover(conn, session_ids, *, message_ids=None):
     from hermes_state_common import _id_chunks, _placeholders
     from tools.tool_result_storage import SPILLOVER_SQL_FILTER, spillover_names_in_text
     for chunk in _id_chunks(list(session_ids)):
-        page = f" AND id IN ({_placeholders(message_ids)})" if message_ids is not None else ""
-        for content, api_content in conn.execute(
-                f"SELECT content, api_content FROM messages WHERE session_id IN ({_placeholders(chunk)})"
-                f" AND {SPILLOVER_SQL_FILTER}{page}", [*chunk, *(message_ids or ())]).fetchall():
+        if message_ids is not None:
+            # A bounded id page: unary + keeps the plan on the rowids, never a walk of a large
+            # session's index range under the writer.
+            sql = (f"SELECT content, api_content FROM messages WHERE id IN ({_placeholders(message_ids)})"
+                   f" AND +session_id IN ({_placeholders(chunk)}) AND {SPILLOVER_SQL_FILTER}")
+            params = [*message_ids, *chunk]
+        else:
+            sql = (f"SELECT content, api_content FROM messages WHERE session_id IN ({_placeholders(chunk)})"
+                   f" AND {SPILLOVER_SQL_FILTER}")
+            params = list(chunk)
+        for content, api_content in conn.execute(sql, params).fetchall():
             conn.executemany('INSERT OR IGNORE INTO state_meta(key,value) VALUES(?,?)',
                              [(SPILLOVER_PREFIX + n, json.dumps(n)) for n in spillover_names_in_text(content, api_content)])
 

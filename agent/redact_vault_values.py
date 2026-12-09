@@ -107,6 +107,15 @@ def mark_vault_protected_tab(tab: str, origin: str) -> None:
         _REDACTION_GENERATION += 1
 
 
+def mark_vault_card_tab(tab: str, origin: str) -> None:
+    """Record that card data was written on a tab/origin, even a PAN that lives only in the
+    profile-global secret set: pixels cannot be redacted, so captures are refused there."""
+    global _REDACTION_GENERATION
+    with _VAULT_REDACTION_LOCK:
+        _VAULT_CARD_PARTS.setdefault(_date_scope(tab, origin), {})
+        _REDACTION_GENERATION += 1
+
+
 def vault_read_has_protected_field_context(expression: str) -> bool:
     """Legacy API retained for third-party callers; no redaction path consults it."""
     return False

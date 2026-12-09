@@ -1,0 +1,12 @@
+# Reaction turn acceptance test
+
+Run from the candidate's linked worktree with its existing `.venv`. This test needs neither model credentials nor a live gateway. It uses a Telegram adapter with a local, in-memory transport and never sends to Telegram or Slack.
+
+```sh
+scratch=$(mktemp -d "${TMPDIR:-/var/tmp}/hermes-reaction-test.XXXXXX") || exit
+trap 'rmdir "$scratch" 2>/dev/null || :' EXIT
+HERMES_HOME="$scratch" env -u __HERMES_ACTIVATED HERMES_PYTHON="$PWD/.venv/bin/python" \
+  scripts/run_tests.sh -v tests/gateway/test_reaction_effect_policy.py tests/gateway/test_headless_completion_io.py
+```
+
+`test_queued_reaction_does_not_confirm_exact_draft` starts a new gateway epoch before draining the stored reaction. Its attempts to dispatch send, purchase, booking and hard-delete tools must be refused, and the exact draft must stay in the pending list. The following human approval runs the real send handler and moves the unchanged draft to the fixture outbox exactly once. The test also checks duplicates, a stale target and withdrawal on reset. The remaining cases check the allowlist, local goal and loop registration, and creation of a reminder through the real cron tool.

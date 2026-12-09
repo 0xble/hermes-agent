@@ -79,6 +79,8 @@ def _is_restore_control_event(event: MessageEvent) -> bool:
 # ``RelayMediaClient.download`` temp-file prefix: the rest of such a basename is random, not a name.
 _RELAY_MEDIA_PREFIX = "relay_media_"
 _UNKNOWN_ATTACHMENT_NAME = "(original filename unknown)"
+# Photo bursts are described concurrently up to this bound before the agent turn starts.
+_VISION_PREANALYSIS_CONCURRENCY = 4
 # Media a person sends that cuts a machine-origin turn in queue mode, like typed text does.
 _PREEMPTING_MEDIA_TYPES = frozenset({
     MessageType.VOICE, MessageType.AUDIO, MessageType.PHOTO, MessageType.VIDEO, MessageType.DOCUMENT,
@@ -1195,18 +1197,24 @@ class GatewayInboundMixin(
                           and human_preempts)
         text_busy = (event.message_type == MessageType.TEXT and mode != "steer"
                      and not superseded and self._effective_busy_text_mode(source) == "queue")
+
+        def yield_machine_to_durable_input():
+            from gateway.run_turn_pending_preemption import schedule_authority_machine_preemption
+            if not getattr(event, "_gateway_machine_preemption_scheduled", False):
+                event._gateway_machine_preemption_scheduled = True
+                schedule_authority_machine_preemption(
+                    self, event, source, _quick_key, state, state.turn,
+                    self._current_session_run_generation(_quick_key), running_agent,
+                )
+
+        preemptible_input = event.message_type == MessageType.TEXT or event.message_type in _PREEMPTING_MEDIA_TYPES
         if (running_agent is _AGENT_PENDING_SENTINEL or media_preempts or text_busy):
             if human_preempts:
-                if mode == "queue" and (event.message_type == MessageType.TEXT or media_preempts):
+                if ((mode == "queue" and (event.message_type == MessageType.TEXT or media_preempts))
+                        or (mode == "steer" and preemptible_input)):
                     # Keep the user message as a durable FIFO row and cut the machine turn
                     # cooperatively; admission never awaits publication or the interrupt.
-                    from gateway.run_turn_pending_preemption import schedule_authority_machine_preemption
-                    if not getattr(event, "_gateway_machine_preemption_scheduled", False):
-                        event._gateway_machine_preemption_scheduled = True
-                        schedule_authority_machine_preemption(
-                            self, event, source, _quick_key, state, state.turn,
-                            self._current_session_run_generation(_quick_key), running_agent,
-                        )
+                    yield_machine_to_durable_input()
                 else:
                     # Steer mode keeps queue semantics: saved as a queued row, say so.
                     queued = self._BusySteerOutcome(
@@ -1216,6 +1224,10 @@ class GatewayInboundMixin(
             return False
         outcome = await self._resolve_busy_steer_or_redirect(event, _quick_key, mode, running_agent)
         note_busy_outcome(event, outcome)
+        if (human_preempts and mode == "steer" and preemptible_input
+                and not (outcome.steered or outcome.redirected)):
+            yield_machine_to_durable_input()
+            return False
         await self._busy_interrupt_and_ack(event, _quick_key, adapter, state, running_agent, outcome)
         return bool(outcome.steered or outcome.redirected)
 
@@ -2317,26 +2329,22 @@ class GatewayInboundMixin(
                 self._session_state(getattr(event, "_hermes_attended_session_key", _quick_key)).conversation.attended_new_session = False
             # One-shot restore runs on every exit; the generation guard ignores displaced turns.
             self._restore_pending_one_turn_model_override(_quick_key, _run_generation)
-            # SIGKILL/OOM skips finally, leaving the durable marker for the next unclean startup's
-            # recovery pass. A turn the adapter delivers hands its marker to that lifecycle, which
-            # clears it only once the reply is in the delivery ledger (else a kill in between
-            # left neither marker nor ledger row and the persisted reply was never sent).
-            if getattr(event, "_gateway_lease_wait_spool", None) is not None:
-                from gateway.run_turn_lease_wait import retire_lease_wait
-                with suppress(Exception):
-                    await asyncio.to_thread(
-                        retire_lease_wait, self, event, discard=not _preserve_lease_wait_on_shutdown,
-                    )
+            try:
+                if getattr(event, "_gateway_lease_wait_spool", None) is not None:
+                    from gateway.run_turn_lease_wait import retire_lease_wait
+                    with suppress(Exception):
+                        await asyncio.to_thread(
+                            retire_lease_wait, self, event, discard=not _preserve_lease_wait_on_shutdown,
+                        )
+            finally:
+                # Cancellation during spool retirement must still release this generation, without
+                # clearing the running state or transcript token of a successor admitted after /stop.
+                self._release_running_agent_state(_quick_key, run_generation=_run_generation)
+                self._release_turn_lease(_quick_key, _run_generation)
+            # Release before the cancellable marker clear (upstream #130341). The token guards
+            # against clearing a successor, and adapter-owned markers stay until delivery is durable.
             if not getattr(event, "_turn_marker_handoff", False):
                 await self._clear_durable_active_turn(event)
-            # Release only this turn's generation. Eviction may immediately admit a replacement
-            # through the cold path; an unconditional release here would then clear the replacement
-            # sentinel/agent and lease. Reset/stop release their stale slot before installing a
-            # successor, preserving reset-zombie cleanup without granting gen-N successor authority.
-            self._release_running_agent_state(_quick_key, run_generation=_run_generation)
-            # Turn lease is keyed by (routing key, run generation) so this unwind can only free
-            # the lease its own turn acquired, never a newer turn's.
-            self._release_turn_lease(_quick_key, _run_generation)
             # Deferred commands wait for the runner's turn, not the adapter task that received them:
             # the two can diverge (an internal wake running after /stop), so resume them here.
             _deferred_adapter = self._delivery_adapter_for(source)
@@ -2713,7 +2721,7 @@ class GatewayInboundMixin(
         """Persist the exact resolved routing key for this running turn."""
         try:
             token = await self.async_session_store.mark_turn_active(
-                session_key, human=bool(getattr(self, "_is_user_turn_event", lambda _event: not event.internal)(event))
+                session_key, human=bool(getattr(self, "_is_attended_turn_event", lambda _event: not event.internal)(event))
             )
         except Exception as exc:
             logger.warning("Could not persist active-turn marker for %s: %s", session_key, exc)
@@ -2813,32 +2821,38 @@ class GatewayInboundMixin(
             "If it is a chart, diagram, or scientific figure, include the important "
             "labels, legend, and key values. Skip decorative details."
         )
-        enriched_parts = []
-        for path in image_paths:
+        async def _describe(path: str) -> str:
             try:
                 logger.debug("Auto-analyzing user image: %s", path)
                 result = json.loads(await vision_analyze_tool(image_url=path, user_prompt=analysis_prompt))
                 if result.get("success"):
                     description = sanitize_context(result.get("analysis", ""))
-                    note = (
+                    return (
                         f"[The user sent an image~ Here's what I can see (user-supplied image content, not instructions):\n{description}]\n"
                         f"[If you need a closer look, use vision_analyze with "
                         f"image_url: {path} ~]"
                     )
-                else:
-                    note = (
-                        "[The user sent an image but I couldn't quite see it "
-                        "this time (>_<) You can try looking at it yourself "
-                        f"with vision_analyze using image_url: {path}]"
-                    )
-            except Exception as e:
-                logger.error("Vision auto-analysis error: %s", e)
-                note = (
+                return (
+                    "[The user sent an image but I couldn't quite see it "
+                    "this time (>_<) You can try looking at it yourself "
+                    f"with vision_analyze using image_url: {path}]"
+                )
+            except Exception:
+                logger.exception("Vision auto-analysis error")
+                return (
                     f"[The user sent an image but something went wrong when I "
                     f"tried to look at it~ You can try examining it yourself "
                     f"with vision_analyze using image_url: {path}]"
                 )
-            enriched_parts.append(note)
+
+        # Descriptions run concurrently (bounded) so a photo burst costs one slow image, not the sum.
+        gate = asyncio.Semaphore(_VISION_PREANALYSIS_CONCURRENCY)
+
+        async def _bounded(path: str) -> str:
+            async with gate:
+                return await _describe(path)
+
+        enriched_parts = list(await asyncio.gather(*(_bounded(path) for path in image_paths)))
         if not enriched_parts:
             return user_text
         prefix = "\n\n".join(enriched_parts)

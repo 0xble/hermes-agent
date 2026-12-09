@@ -1,8 +1,16 @@
 """Hermes CLI - Unified command-line interface for Hermes Agent."""
 
+import os
 import sys
 
 __release_date__ = "2026.9.24"
+
+# Agent-session markers this process was LAUNCHED with, snapshotted before any host binds its own
+# sessions into os.environ: a terminal-tool `hermes config set` inherits them, a gateway/TUI/CLI
+# host started by the user or a service manager does not (hermes_cli.config_audit).
+_LAUNCH_SESSION_ENV = {k: os.environ[k] for k in (
+    "HERMES_SESSION_ID", "HERMES_KANBAN_TASK", "HERMES_GATEWAY_SESSION", "HERMES_CRON_SESSION",
+    "HERMES_DELEGATED_CHILD_CONTEXT") if os.environ.get(k)}
 # Declared for type checkers and the old-updater surface audit; served lazily by __getattr__.
 __version__: str
 

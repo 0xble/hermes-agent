@@ -533,6 +533,42 @@ class TestGatewayRedeliverySweep:
         assert _row("ob-2")["attempts"] == 0 and _row("ob-3")["attempts"] == 0
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("dead_part", [None, "first", "copy"])
+    @pytest.mark.parametrize("chat_id", ["123", "-1001"], ids=["dm", "forum"])
+    async def test_telegram_replays_only_in_the_original_topic(self, dead_part, chat_id):
+        from types import SimpleNamespace
+        from telegram.error import BadRequest
+        from gateway.config import PlatformConfig
+        from gateway.copy_blocks import wrap_copy_block
+        from plugins.platforms.telegram.adapter import TelegramAdapter
+
+        adapter = TelegramAdapter(PlatformConfig(enabled=True, token="test-token"))
+        calls = []
+
+        async def send_message(**kwargs):
+            calls.append(kwargs)
+            if ((dead_part == "first" or (dead_part == "copy" and kwargs["text"] == "exact"))
+                    and kwargs.get("message_thread_id") == 456):
+                raise BadRequest("Message thread not found")
+            return SimpleNamespace(message_id=len(calls))
+
+        adapter._bot = SimpleNamespace(send_message=send_message)
+        runner = self._runner()
+        runner._obligation_adapter = AsyncMock(return_value=adapter)
+        runner._redelivery_restart_note_event = AsyncMock(return_value=None)
+        runner._arm_flood_timers_for_waiting_rows = AsyncMock()
+        _record(platform="telegram", chat_id=chat_id, thread_id="456",
+                content="The answer\n" + wrap_copy_block("exact"))
+        _orphan("ob-1")
+        rows = dl.sweep_recoverable(deliverable_platforms={"telegram"})
+
+        assert await runner._redeliver_claimed_obligations(rows) == int(dead_part is None)
+        assert _row("ob-1")["state"] == ("delivered" if dead_part is None else "failed")
+        assert calls and all(c.get("message_thread_id") == 456 for c in calls)
+        if dead_part != "first":
+            assert calls[-1]["text"] == "exact"
+
+    @pytest.mark.asyncio
     async def test_recovery_renders_copy_blocks_inline_where_unsupported(self):
         _record(content="Explanation\n[[copy]]\nexact\n[[/copy]]\n")
         _orphan("ob-1")

@@ -29,8 +29,8 @@ from agent.turn_context_compaction import (
     _reanchor, _reset_retry_state_after_compaction,
 )
 from agent.compact_context import (
-    commit_compaction, mark_compaction_refused,
-    release_pending_compaction, mark_compaction_failure, take_pending_compaction,
+    agent_request_floor, commit_compaction, mark_compaction_refused,
+    release_pending_compaction, mark_compaction_failure, satisfy_with_prune, take_pending_compaction,
 )
 
 logger = logging.getLogger("agent.conversation_loop")
@@ -340,48 +340,13 @@ def compress_after_tool_results(
     # boundary, under the same attempt budget and transient/lock refund rules.
     _agent_pending = take_pending_compaction(agent)
     if _agent_pending is not None:
-        if not agent.compression_enabled or compression_attempts >= max_compression_attempts:
+        if not _requested_compaction_runnable(agent, compression_attempts, max_compression_attempts):
             mark_compaction_refused(agent)
         else:
-            ensure_compression_feasibility_checked(agent, _real_tokens)
-            compression_attempts += 1
-            _clear_overflow_warn(agent)
-            _post_tool_input = messages
-            _safe_print = getattr(agent, "_safe_print", lambda _message: None)
-            _safe_print("  ⟳ compacting context…")
-            try:
-                messages, active_system_prompt = agent._compress_context(
-                    messages, system_message, approx_tokens=_real_tokens, task_id=effective_task_id,
-                    focus_topic=_agent_pending.get("focus") or None, trigger="agent_requested",
-                )
-            except Exception:
-                mark_compaction_failure(agent)
-                raise
-            if messages is _post_tool_input and (
-                compression_skipped_due_to_lock(agent) or compression_blocked_transiently(agent)
-            ):
-                # Keep the request pending for the next safe boundary in this turn.
-                compression_attempts -= 1
-                release_pending_compaction(agent)
-                return _verdict(False)
-            if messages is _post_tool_input:
-                # A hard failure/no-op consumes the request; do not retry repeatedly.
-                mark_compaction_failure(agent)
-                return _verdict(False)
-            commit_compaction(agent)
-            conversation_history = conversation_history_after_compression(
-                agent, messages, conversation_history
+            return _run_agent_requested_compaction(
+                agent, _agent_pending, _verdict(False), system_message=system_message,
+                user_message=user_message, current_tokens=_real_tokens, task_id=effective_task_id,
             )
-            if _should_skip_model_call_for_reference_handoff(messages, user_message):
-                logger.info("Skipping agent-requested compaction model call: reference-only handoff (#80622)")
-                if not final_response:
-                    final_response = _HANDOFF_SKIP_FINAL_RESPONSE
-                turn_exit_reason = "compaction_handoff_not_actionable"
-                return _verdict(True)
-            current_turn_user_idx = _reanchor(agent, messages, user_message)
-            # One requested pass is the boundary for this invocation; do not also run
-            # automatic compaction on the same post-tool result.
-            return _verdict(False)
 
     if agent.compression_enabled and compression_attempts < max_compression_attempts:
         ensure_compression_feasibility_checked(agent, _real_tokens)
@@ -469,6 +434,95 @@ def compress_after_tool_results(
             # stop answering "unchanged" for them or the reload the marker asks for is refused.
             mark_context_loss_boundary(agent, effective_task_id)
     return _verdict(False)
+
+
+def _run_agent_requested_compaction(
+    agent: Any, pending: dict, state: PostToolCompressionVerdict, *, system_message: Any,
+    user_message: Any, current_tokens: int, task_id: Any,
+) -> PostToolCompressionVerdict:
+    """One accepted ``compact_context`` request at a post-tool boundary. Unlike automatic
+    compaction it is allowed below the threshold, under the same attempt budget and
+    transient/lock refund rules. Old re-fetchable tool results are pruned first; when that alone
+    brings context under the agent-request floor the LLM summary is skipped."""
+    from agent.conversation_loop import (
+        _HANDOFF_SKIP_FINAL_RESPONSE, _should_skip_model_call_for_reference_handoff,
+    )
+
+    messages, current_tokens, satisfied = _prune_before_requested_summary(
+        agent, agent.context_compressor, state.messages, current_tokens, task_id,
+    )
+    state.messages = messages
+    if satisfied:
+        return state
+    ensure_compression_feasibility_checked(agent, current_tokens)
+    state.compression_attempts += 1
+    _clear_overflow_warn(agent)
+    getattr(agent, "_safe_print", lambda _message: None)("  ⟳ compacting context…")
+    try:
+        compacted, prompt = agent._compress_context(
+            messages, system_message, approx_tokens=current_tokens, task_id=task_id,
+            focus_topic=pending.get("focus") or None, trigger="agent_requested",
+        )
+    except Exception:
+        mark_compaction_failure(agent)
+        raise
+    state.active_system_prompt = prompt
+    if compacted is messages:
+        if compression_skipped_due_to_lock(agent) or compression_blocked_transiently(agent):
+            # Keep the request pending for the next safe boundary in this turn.
+            state.compression_attempts -= 1
+            release_pending_compaction(agent)
+        else:
+            # A hard failure/no-op consumes the request; do not retry repeatedly.
+            mark_compaction_failure(agent)
+        return state
+    state.messages = compacted
+    commit_compaction(agent)
+    state.conversation_history = conversation_history_after_compression(
+        agent, compacted, state.conversation_history
+    )
+    if _should_skip_model_call_for_reference_handoff(compacted, user_message):
+        logger.info("Skipping agent-requested compaction model call: reference-only handoff (#80622)")
+        state.final_response = state.final_response or _HANDOFF_SKIP_FINAL_RESPONSE
+        state.turn_exit_reason = "compaction_handoff_not_actionable"
+        state.end_turn = True
+        return state
+    # One requested pass is the boundary for this invocation; automatic compaction does not
+    # also run on the same post-tool result.
+    state.current_turn_user_idx = _reanchor(agent, compacted, user_message)
+    return state
+
+
+def _requested_compaction_runnable(agent: Any, attempts: int, max_attempts: int) -> bool:
+    return bool(agent.compression_enabled) and attempts < max_attempts
+
+
+def _prune_before_requested_summary(
+    agent: Any, compressor: Any, messages: list, current_tokens: int, task_id: Any,
+) -> tuple[list, int, bool]:
+    """Clear old re-fetchable tool results before an agent-requested summary, through the regular
+    prune path and its commit gates. Returns ``(messages, tokens, satisfied)``: ``satisfied`` when
+    the prune alone brought context under the agent-request floor, so the request is consumed
+    without an LLM summary; otherwise the summary runs on the returned (possibly pruned) list."""
+    pruned = _proactive_tool_result_prune(agent, compressor, messages, current_tokens)
+    if pruned is messages:
+        return messages, current_tokens, False
+    mark_context_loss_boundary(agent, task_id)
+    from agent.model_metadata import estimate_messages_tokens_rough
+
+    after = max(0, current_tokens - (
+        estimate_messages_tokens_rough(messages) - estimate_messages_tokens_rough(pruned)
+    ))
+    threshold = int(getattr(compressor, "threshold_tokens", 0) or 0)
+    _ratio, floor = agent_request_floor(agent, threshold)
+    satisfied = floor > 0 and after < floor
+    if satisfied:
+        satisfy_with_prune(agent)
+        logger.info(
+            "agent-requested compaction satisfied by tool-result prune: %d -> %d tokens (floor %d); "
+            "LLM summary skipped", current_tokens, after, floor,
+        )
+    return pruned, after, satisfied
 
 
 def _proactive_tool_result_prune(agent: Any, compressor: Any, messages: list, current_tokens: int) -> list:

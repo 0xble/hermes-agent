@@ -448,8 +448,8 @@ def _close_unpublished_session(task_id: str, session_info: dict[str, Any]) -> No
 
 def _discard_timed_out_browser_session(task_id: str, session_info: dict[str, Any], task_socket_dir: str) -> None:
     """Drop a stuck client generation without losing cloud cleanup state."""
-    from agent.redact import clear_vault_date_components, has_vault_date_components
-    if has_vault_date_components(task_id):
+    from agent.redact import clear_vault_date_components, has_vault_scoped_components
+    if has_vault_scoped_components(task_id):
         # A timeout cannot prove the browser died; keep its ownership and
         # protections until an acknowledged close can be retried.
         _bt.logger.warning("Keeping protected browser %s after command timeout", task_id)

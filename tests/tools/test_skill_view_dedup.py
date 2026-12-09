@@ -260,3 +260,23 @@ class TestSkillViewDedupRaces:
 
         again = _view("demo-dedup-skill")
         assert again.get("dedup") is True
+
+
+class TestFastRepeatPath:
+    def test_repeat_skips_resolve_and_edit_forces_full_path(self, skills_home, monkeypatch):
+        import tools.skills_tool as st
+        assert _view("demo-dedup-skill")["success"]
+        monkeypatch.setattr(st, "skill_view", lambda *a, **k: pytest.fail("heavy path taken"))
+        again = _view("demo-dedup-skill")
+        assert again["status"] == "unchanged" and again["dedup"] is True
+        monkeypatch.undo()
+        md = skills_home / "skills" / "demo-dedup-skill" / "SKILL.md"
+        md.write_text(md.read_text() + "\nchanged\n", encoding="utf-8")
+        st._SCAN_POLL.clear()
+        assert "status" not in _view("demo-dedup-skill") or _view("demo-dedup-skill").get("status") != "unchanged"
+
+    def test_context_loss_boundary_drops_fast_record(self, skills_home):
+        assert _view("demo-dedup-skill")["success"]
+        from tools.skills_tool_dedup import advance_skill_view_dedup_generation
+        advance_skill_view_dedup_generation("t-svd")
+        assert _view("demo-dedup-skill").get("status") != "unchanged"

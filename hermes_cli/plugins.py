@@ -244,6 +244,7 @@ class LoadedPlugin:
     error: Optional[str] = None
     # Bundled platform recorded as a not-yet-imported loader (see _register_deferred_platform).
     deferred: bool = False
+    context: PluginContext | None = field(default=None, repr=False, compare=False)
 
 
 def _resolve_hook_callback_timeout() -> float:

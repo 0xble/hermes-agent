@@ -1067,6 +1067,9 @@ def patch_tool(mode: str = "replace", path: str | None = None, old_string: str |
     ``cross_profile``: same semantics as ``write_file``'s flag (mirror-guard
     bypass only; unadvertised).
     """
+    from tools.hosted_tool_policy import reaction_patch_refusal
+    if refusal := reaction_patch_refusal(mode, patch):
+        return tool_error(refusal)
     if mode == "replace" and not path:
         return tool_error(
             "Missing required parameter 'path': supply the file path to patch.",

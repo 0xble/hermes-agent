@@ -159,6 +159,7 @@ async def test_stop_during_environment_preparation_prevents_bootstrap(tmp_path, 
         def __init__(self, process):
             self.stop = asyncio.Event()
             self.stop_cause = None
+            self.handed_off, self.detach_socket = False, None
         def interrupt(self):
             self.stop.set()
         async def next_frame(self, *args, **kwargs):

@@ -320,6 +320,18 @@ def reap_worker_zombies() -> list[int]:
     return reaped
 
 
+def _psutil_available() -> bool:
+    """psutil is a declared dependency on every non-Android platform; the ``ps`` probe is its fallback.
+
+    Same test ``gateway.status._pid_exists`` uses, so the two agree on whether zombies were checked.
+    """
+    try:
+        import psutil
+    except ImportError:
+        return False
+    return True
+
+
 def _pid_alive(pid: Optional[int]) -> bool:
     """Return True if ``pid`` is still running on this host.
 
@@ -328,10 +340,10 @@ def _pid_alive(pid: Optional[int]) -> bool:
     ``sig=0`` is ``CTRL_C_EVENT`` broadcast to the console group, potentially
     killing unrelated processes.
 
-    Zombies (exited, not yet reaped) still pass the existence check, so a
-    worker would look "alive" forever between exit and reap. Linux: peek at
-    ``/proc/<pid>/status`` and treat ``State: Z`` as dead; macOS: ask ``ps``
-    for the BSD ``stat`` field and treat ``Z`` as dead.
+    Zombies (exited, not yet reaped) still pass a bare existence check, so a
+    worker would look "alive" forever between exit and reap. ``_pid_exists``
+    reports psutil zombies dead; without psutil, Linux peeks at
+    ``/proc/<pid>/status`` (``State: Z``) and macOS asks ``ps`` for ``stat``.
     """
     if not pid or pid <= 0:
         return False
@@ -350,7 +362,9 @@ def _pid_alive(pid: Optional[int]) -> bool:
         except (FileNotFoundError, PermissionError, OSError):
             # proc entry gone → already reaped; treat as dead.
             pass
-    elif sys.platform == "darwin":
+    elif sys.platform == "darwin" and not _psutil_available():
+        # With psutil, ``_pid_exists`` already reports zombies dead. The ``ps`` fork costs ~20 ms
+        # per running worker per tick and dominated reclaim time with many workers live.
         try:
             proc = subprocess.run(
                 ["ps", "-o", "stat=", "-p", str(int(pid))],
@@ -947,13 +961,15 @@ def _error_fingerprint(error_text: str) -> str:
 
 
 # A worker that died because the host's state.db could not take its writes (the save-failure /
-# writer-lock family) or because the gateway that owns its session stalled or restarted says
-# nothing about the card, and a retry after a cooldown usually works. Only these texts qualify:
-# a plain ``Kanban execution unknown`` may have repeated a non-idempotent effect and stays charged.
+# writer-lock family) says nothing about the card, and a retry after a cooldown usually works.
 _STORAGE_TRANSIENT_RE = re.compile(
     r"couldn't save this conversation|holding the database|WriterMutexTimeout"
-    r"|gateway restarted or became unavailable"
-    r"|Kanban owner refused: storage_unavailable", re.IGNORECASE)
+    r"|outbox_full", re.IGNORECASE)
+# An unavailable owner says nothing about the card only while the owner never admitted the attempt.
+# The text is a hint, not proof: a started turn the gateway lost reports the same words with "Do not
+# resend the turn", and its effects are unknown. Proof is the board, see ``_owner_never_admitted``.
+_OWNER_UNAVAILABLE_RE = re.compile(
+    r"gateway restarted or became unavailable|Kanban owner refused: storage_unavailable", re.IGNORECASE)
 # Consecutive uncharged storage retries per card before the next one is charged like any crash,
 # so a permanently broken database ends in a block instead of an endless loop.
 STORAGE_TRANSIENT_RETRY_LIMIT = 5
@@ -962,6 +978,16 @@ _STORAGE_TRANSIENT_SCAN_LIMIT = STORAGE_TRANSIENT_RETRY_LIMIT + 1
 
 def _is_storage_transient(error_text: str) -> bool:
     return bool(_STORAGE_TRANSIENT_RE.search(error_text or ""))
+
+
+def _owner_never_admitted(conn: sqlite3.Connection, task_id: str) -> bool:
+    """The current run carries no owner execution event. The owner writes ``owner_admitted`` in
+    the same board write transaction as its claim check, before it submits anything, and this
+    sweep holds the board write lock while it releases the claim: an admission either committed
+    first (and is seen here) or is refused as a stale claim afterwards."""
+    from hermes_cli.kanban_owner_recovery import _has_execution_event
+    return not _has_execution_event(
+        conn, task_id, ("owner_admitted", "worker_bound", "worker_result", "worker_lost"))
 
 
 def _storage_transient_streak(conn: sqlite3.Connection, task_id: str) -> int:
@@ -978,11 +1004,14 @@ def _storage_transient_streak(conn: sqlite3.Connection, task_id: str) -> int:
 
 
 def _mark_storage_transient(conn: sqlite3.Connection, task_id: str, dead: "_DeadWorker") -> None:
-    """Book a crash whose output shows a transient state.db failure as infrastructure while the
-    card's streak is under :data:`STORAGE_TRANSIENT_RETRY_LIMIT`; past it the crash is charged."""
+    """Book a crash whose output shows a transient state.db failure, or an owner that was unavailable
+    before it admitted the attempt, as infrastructure while the card's streak is under
+    :data:`STORAGE_TRANSIENT_RETRY_LIMIT`; past it the crash is charged. An admitted attempt the owner
+    lost stays an ordinary crash whatever its output says: its effects are unknown."""
     if dead.event_kind != "crashed" or dead.rate_limited or dead.terminal_provider or dead.owner_restart:
         return
-    if not _is_storage_transient(dead.error_text):
+    if not (_is_storage_transient(dead.error_text) or (
+            _OWNER_UNAVAILABLE_RE.search(dead.error_text or "") and _owner_never_admitted(conn, task_id))):
         return
     dead.storage_transient = True
     dead.event_payload["storage_transient"] = True
@@ -990,7 +1019,7 @@ def _mark_storage_transient(conn: sqlite3.Connection, task_id: str, dead: "_Dead
         dead.infrastructure = True
         dead.event_payload["infrastructure"] = True
     else:
-        dead.error_text = (f"state.db save failed {STORAGE_TRANSIENT_RETRY_LIMIT + 1} times in a row; "
+        dead.error_text = (f"host storage or owner loss repeated {STORAGE_TRANSIENT_RETRY_LIMIT + 1} times in a row; "
                            f"charged as a failure. {dead.error_text}")
 
 
@@ -1614,18 +1643,10 @@ def check_respawn_guard(
 ) -> Optional[str]:
     """Return a guard reason if ``task_id`` should NOT be re-spawned, else None.
 
-    Called per ready/review row before any claim attempt. Priority order:
-    ``"infrastructure_cooldown"`` (latest run is a ``spawn_failed`` the host
-    refused — no restart-safe scope — or a ``crashed`` managed worker lost to
-    its channel, within the cooldown; never counted),
-    ``"rate_limit_cooldown"`` (latest run ``rate_limited`` within the cooldown;
-    checked BEFORE ``blocker_auth`` because the requeue stamps a quota-flavored
-    ``last_failure_error`` that would otherwise park the task forever — that
-    path never increments ``consecutive_failures``), ``"blocker_auth"``
-    (quota/auth pattern; the breaker still trips eventually), then for the
-    ready lane only ``"recent_success"`` (completed run within the window,
-    unless an explicit re-queue followed it). PR URLs in comments are not
-    admission evidence. Workers reconcile delivery at their work boundary.
+    Both lanes check infrastructure cooldown, provider cooldown, and then
+    authentication evidence before claiming. A recent success holds only the
+    ready lane until the success window expires or an operator requeues it.
+    Workers reconcile previous delivery. A PR URL in a comment cannot block admission.
     """
     row = conn.execute(
         "SELECT last_failure_error FROM tasks WHERE id = ?",
@@ -1643,7 +1664,7 @@ def check_respawn_guard(
     #    reaches the breaker.
     rl_cooldown = _kb._resolve_rate_limit_cooldown_seconds()
     latest_run = conn.execute(
-        "SELECT outcome, ended_at, metadata FROM task_runs "
+        "SELECT outcome, ended_at, metadata, error FROM task_runs "
         "WHERE task_id = ? AND ended_at IS NOT NULL "
         "ORDER BY ended_at DESC, id DESC LIMIT 1",
         (task_id,),
@@ -1667,14 +1688,19 @@ def check_respawn_guard(
         # (spaced by the cooldown) until quota returns or a real run supersedes it.
         return None
 
-    # 2. Quota / auth blocker: retrying immediately will not help.  A plain
-    # crash is different: its persisted error includes the worker's last
-    # captured output, which is context rather than a diagnosis and may contain
-    # benign commands such as ``claude auth status`` (#117097).
-    err = _kb._lossy_text(row["last_failure_error"])
+    # The task stamp is an operator-reset latch. A later run owns the evidence:
+    # a stale quota error cannot turn a successful handoff into an auth hold.
+    # Crash and reclaim errors can contain worker prose rather than a diagnosis.
+    stamp = row["last_failure_error"]
     latest_outcome = latest_run["outcome"] if latest_run is not None else None
-    if err and latest_outcome != "crashed" and _RESPAWN_BLOCKER_RE.search(err):
-        return "blocker_auth"
+    if stamp is not None and latest_outcome not in {"crashed", "reclaimed"}:
+        error = latest_run["error"] if latest_run is not None else stamp
+        if error is None and latest_outcome in {"spawn_failed", "timed_out", "gave_up"}:
+            # Legacy records can lack a run error for failures that set the stamp.
+            error = stamp
+        decoded_error = _kb._lossy_text(error)
+        if decoded_error and _RESPAWN_BLOCKER_RE.search(decoded_error):
+            return "blocker_auth"
 
     # A recent successful run is an input to review, not a reason to defer it.
     if lane == "review":
@@ -1840,6 +1866,38 @@ def review_dispatch_enabled() -> bool:
         return bool((load_config() or {}).get("kanban", {}).get("review_dispatch", True))
     except Exception:
         return True
+
+
+DEFAULT_REVIEW_SKILL = "sdlc-review"
+
+
+def review_skill(config: Optional[Mapping[str, Any]] = None) -> str:
+    """The skill every review-lane worker force-loads: ``kanban.review_skill``.
+
+    Both force-load sites (this dispatcher and the gateway's Kanban policy) read it here, so a
+    profile that replaces the bundled reviewer with its own skill gets it on every review run.
+    ``config`` is the caller's already-loaded config; an absent, blank or non-string value is
+    the bundled ``sdlc-review``.
+    """
+    if config is None:
+        from hermes_cli.config import load_config
+        config = load_config() or {}
+    kanban = config.get("kanban") if isinstance(config, Mapping) else None
+    name = kanban.get("review_skill") if isinstance(kanban, Mapping) else None
+    return name.strip() if isinstance(name, str) and name.strip() else DEFAULT_REVIEW_SKILL
+
+
+def _assignee_review_skill(assignee: str) -> str:
+    """:func:`review_skill` from the ASSIGNEE profile's config, the one its gateway's Kanban policy
+    reads, never the dispatcher's launch profile (a shared board serves many profiles)."""
+    from hermes_cli.profiles import normalize_profile_name, resolve_profile_env
+    try:
+        profile_home = resolve_profile_env(normalize_profile_name(assignee))
+    except FileNotFoundError:
+        # No profile dir (isolated fixtures): the same fallback _default_spawn takes.
+        return review_skill()
+    with _worker_profile_scope(profile_home):
+        return review_skill()
 
 
 # Host concurrency: ``kanban.max_in_progress`` caps running cards on this host
@@ -2139,11 +2197,12 @@ def _dispatch_lane_task(
     if claimed.workspace_kind == "worktree":
         _kbw.set_branch_name(conn, claimed.id, resolved_branch_name or (claimed.branch_name or "").strip() or f"wt/{claimed.id}")
     _kbw._maybe_emit_scratch_tip(conn, claimed.id, claimed.workspace_kind)
-    if lane == "review":
-        # Force-load sdlc-review; the kanban lifecycle is already in every
-        # worker's system prompt via KANBAN_GUIDANCE.
-        claimed.skills = list(dict.fromkeys([*(claimed.skills or []), "sdlc-review"]))
     try:
+        if lane == "review":
+            # Force-load the configured review skill; the kanban lifecycle is already in every
+            # worker's system prompt via KANBAN_GUIDANCE. Inside the guard: reading the assignee's
+            # config can raise, and that must release the claim like any other spawn failure.
+            claimed.skills = list(dict.fromkeys([*(claimed.skills or []), _assignee_review_skill(assignee)]))
         pid = _call_spawn_fn(spawn_fn if spawn_fn is not None else _default_spawn, claimed, str(workspace), board)
         if pid:
             _set_worker_pid(conn, claimed.id, int(pid), run_id=claimed.current_run_id, claim_lock=claimed.claim_lock)
@@ -2418,7 +2477,7 @@ def _dispatch_once_locked(
         if _dispatch_lane_task(conn, row, row_assignee, result, lane="ready", **lane_kwargs):
             spawned += 1
 
-    # A review agent (sdlc-review) approves (→ done) or requests changes
+    # A review agent (kanban.review_skill) approves (→ done) or requests changes
     # (→ ready/todo). Review spawns share max_spawn with ready tasks. The loop
     # checks the FULL shared ``spawn_budget`` — the reservation above caps the
     # ready lane, it grants no extra capacity here.

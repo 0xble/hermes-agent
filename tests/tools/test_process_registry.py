@@ -1,6 +1,7 @@
 """Tests for tools/process_registry.py — ProcessRegistry query methods, pruning, checkpoint."""
 
 import contextlib
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import shlex
@@ -1007,34 +1008,24 @@ def test_bounded_kill_all_keeps_systemd_session_tracked_until_teardown_finishes(
 
     def blocked_stop(_unit, *, timeout=None):
         entered.set()
-        release.wait(timeout=2)
+        assert release.wait(timeout=10), "test did not release the scope stop"
         return True
 
     monkeypatch.setattr("tools.process_registry._stop_systemd_unit", blocked_stop)
 
-    try:
-        deadline = time.monotonic() + 1.0
-        result_holder = {}
-        finished = threading.Event()
-
-        def run_kill_all():
-            result_holder["value"] = registry.kill_all(deadline=deadline)
-            finished.set()
-
-        worker = threading.Thread(target=run_kill_all)
-        worker.start()
-        assert entered.wait(timeout=0.2)
-        assert not finished.wait(timeout=0.05)
-        assert session.id in registry._running
-
-        release.set()
-        assert finished.wait(timeout=0.5)
-        worker.join(timeout=0.5)
-        assert result_holder["value"] == 1
-        assert session.id not in registry._running
-        assert session.exited
-    finally:
-        release.set()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        # Exercise the bounded path without turning scheduling latency into
+        # part of this test. Expired budgets are covered separately.
+        sweep = pool.submit(lambda: registry.kill_all(deadline=time.monotonic() + 15))
+        try:
+            assert entered.wait(timeout=10), "scope stop did not start"
+            assert not sweep.done()
+            assert session.id in registry._running
+        finally:
+            release.set()
+        assert sweep.result(timeout=10) == 1
+    assert session.id not in registry._running
+    assert session.exited
 
 
 def test_stop_event_kill_all_waits_for_quick_systemd_teardown(registry, monkeypatch):
@@ -1066,12 +1057,12 @@ def test_stop_event_kill_all_waits_for_quick_systemd_teardown(registry, monkeypa
     worker = threading.Thread(target=run_kill_all)
     worker.start()
     try:
-        assert entered.wait(timeout=0.2)
+        assert entered.wait(timeout=2.0)
         assert not finished.wait(timeout=0.05)
         assert session.id in registry._running
 
         release.set()
-        assert finished.wait(timeout=0.5)
+        assert finished.wait(timeout=2.0)
         assert result_holder["value"] == 1
         assert session.id not in registry._running
         assert session.exited
