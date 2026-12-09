@@ -200,3 +200,37 @@ async def test_suppressed_ping_has_no_sent_receipt_but_wake_executes(tmp_path, m
             conn.close()
     finally:
         await adapter.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_archived_notify_only_subscription_is_unsubscribed_without_wake_parts(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "board.db"))
+    from gateway import kanban_watchers_notifier as notifier
+    monkeypatch.setattr(notifier, "WAKE_QUIET_SECONDS", 0)
+    runner, adapter, _source, key = setup_route()
+    conn = kbc.connect()
+    try:
+        tid = kb.create_task(conn, title="notify only", assignee="worker", session_id=key)
+        kbn.add_notify_sub(conn, task_id=tid, platform="telegram", chat_id="42",
+                           user_id="42", chat_type="dm", delivery_mode="notify")
+        kb.complete_task(conn, tid, summary="handoff")
+        assert kb.archive_task(conn, tid)
+    finally:
+        conn.close()
+
+    await adapter.connect()
+    try:
+        deliveries = await asyncio.to_thread(_notifier_collect, runner, kb,
+            notifier_profile=None, gc_due=False, gc_retention_days=30)
+        notifications = [_KanbanNotification(runner, d, platform_cls=Platform, sub_fail_counts={})
+                         for d in deliveries]
+        await notifier.deliver_notifications(notifications)
+        assert notifications and all(not n.wake_parts for n in notifications)
+        conn = kbc.connect()
+        try:
+            rows = conn.execute("SELECT 1 FROM kanban_notify_subs WHERE task_id=?", (tid,)).fetchall()
+        finally:
+            conn.close()
+        assert rows == []
+    finally:
+        await adapter.disconnect()
