@@ -222,6 +222,19 @@ def _pin_alias_credential(policy, private, name, config):
     return replace(policy, config_json=json.dumps(frozen))
 
 
+def bind_run_worker_session(conn, run_id, session_id):
+    """Record the admitted worker session on its run row, first writer wins.
+
+    ``task_runs`` rows are created at claim time, before the owner has a session, so
+    this is the only point the run can name the session that executed it. A retry of the
+    same attempt re-enters with the same session id (the ``owner_admitted`` marker pins
+    it), so an already-recorded session is left untouched.
+    """
+    conn.execute("UPDATE task_runs SET worker_session_id=? WHERE id=? "
+                 "AND (worker_session_id IS NULL OR worker_session_id='')",
+                 (session_id, run_id))
+
+
 async def run_task(connection, params):
     if not connection.native_owner or 'session:create' not in connection.actor.capabilities:
         raise RuntimeStoreError('permission_denied')
@@ -285,6 +298,9 @@ async def run_task(connection, params):
                     {'db': owner_db, 'session_id': ref.session_id,
                      'request_id': request_id, 'pid': os.getpid(), 'birth': worker_birth(psutil.Process())},
                     run_id=task.current_run_id)
+            # The run row exists from claim time, before any session does; the admitted
+            # session is the one the worker executes under, so the run names it from here.
+            bind_run_worker_session(conn, params['run_id'], ref.session_id)
     from gateway.session_runtime_workers import tracked_write
     await tracked_write(authority, admit_claim)
     await connection.resume(ref, {})

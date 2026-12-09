@@ -1121,20 +1121,9 @@ def _handle_attachments(args: dict, **kw) -> str:
 
 def _persisted_session_id(session_id: Optional[str]) -> Optional[str]:
     """Return a session id only when it is present in this profile's state.db."""
-    if not session_id:
-        return None
-    try:
-        from hermes_state import SessionDB
-        from hermes_constants import get_hermes_home
+    from hermes_cli.kanban_db_graph import persisted_session_id
 
-        state = SessionDB(db_path=get_hermes_home() / "state.db", read_only=True)
-    except Exception:  # state.db may not exist for a CLI/dashboard invocation
-        logger.debug("Could not open state.db to verify Kanban provenance", exc_info=True)
-        return None
-    try:
-        return session_id if state.get_session(session_id) else None
-    finally:
-        state.close()
+    return persisted_session_id(session_id)
 
 
 def _assignee_spawnable(name: str) -> bool:

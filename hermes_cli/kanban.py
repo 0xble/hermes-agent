@@ -336,6 +336,14 @@ def _cmd_assignees(args: argparse.Namespace) -> int:
 
 def _cmd_create(args: argparse.Namespace) -> int:
     from agent.delegation_context import is_dispatcher_owned_worker_context
+    from gateway.session_context import get_session_env
+    from hermes_cli.kanban_db_graph import persisted_session_id
+
+    # A dispatcher-owned worker creating a card inherits the creator task's durable origin
+    # via inherit_creator_origin; passing the worker's own transient session here would
+    # override that origin and detach the card from the originating chat.
+    creator_task_id = (os.environ.get("HERMES_KANBAN_TASK")
+                       if is_dispatcher_owned_worker_context() else None)
 
     body = args.body
     body_file = getattr(args, "body_file", None)
@@ -384,8 +392,16 @@ def _cmd_create(args: argparse.Namespace) -> int:
             goal_max_turns=getattr(args, "goal_max_turns", None),
             completion_contract=getattr(args, "completion_contract", None),
             initial_status=getattr(args, "initial_status", "running"),
-            creator_task_id=(os.environ.get("HERMES_KANBAN_TASK")
-                             if is_dispatcher_owned_worker_context() else None),
+            # A CLI add launched from a session (terminal tool, cron script, worker) carries
+            # that session's id; record it so the card's origin topic stays resolvable.
+            # get_session_env prefers the request-scoped ContextVar over the process-global
+            # env mirror, which a multi-session gateway last-writer-wins; a plain terminal
+            # subprocess has no binding and falls back to its bridged env. An
+            # unpersisted/synthetic id is dropped, and a worker-created card passes None so
+            # the creator task's durable origin wins.
+            session_id=(None if creator_task_id
+                        else persisted_session_id(get_session_env("HERMES_SESSION_ID", ""))),
+            creator_task_id=creator_task_id,
         )
         task = kb.get_task(conn, task_id)
     if getattr(args, "json", False):
