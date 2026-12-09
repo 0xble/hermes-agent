@@ -72,7 +72,7 @@ here; move a section into a behavior-specific unit when that unit starts owning 
   failed-turn boundary. The input is archived so the replay writes it once, a Stop still settles
   the claim `interrupted`, and the retry ends after 24h with a recovery note. A turn that ran a
   tool is never replayed and settles with a recovery note naming the automation.
-  Contract tests: `tests/gateway/test_provider_exhausted_automation.py::test_the_226344_receipt_is_requeued_with_backoff_then_delivered_once`, `tests/gateway/test_provider_exhausted_automation.py::test_a_failed_turn_that_ran_tools_is_not_requeued_and_leaves_a_recovery_note`.
+- **Contract tests:** `tests/gateway/test_provider_exhausted_automation.py::test_the_226344_receipt_is_requeued_with_backoff_then_delivered_once`, `tests/gateway/test_provider_exhausted_automation.py::test_a_failed_turn_that_ran_tools_is_not_requeued_and_leaves_a_recovery_note`.
 - Source: `gateway/session_automation_retry.py`, `gateway/session_authority.py`,
   `gateway/session_ingress.py`, `gateway/session_automation.py`, `gateway/run_turn.py`,
   `gateway/run_turn_runner.py`.
