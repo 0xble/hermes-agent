@@ -1159,16 +1159,21 @@ class SessionDB(
         self, fn: Callable[[sqlite3.Connection], T], patience_s: Optional[float] = None,
         *, session_id: Optional[str] = None, input_rows: Optional[int] = None,
         session_ids: Any = (), skip_result: Any = None,
+        write_deadline: Optional[float] = None, retry_callback: bool = True,
+        prepare_admission: Callable[[], Callable[[], None]] | None = None,
     ) -> T:
         """Run *fn(conn)* in a write transaction; see :meth:`_execute_write_marked`."""
         with observe_write(self.db_path, fn), _storage_write_in_progress(), measure_write():
-            return execute_prune_write(self, fn, patience_s,
-                session_ids=session_ids, skip_result=skip_result, session_id=session_id, input_rows=input_rows)
+            return cast(T, execute_prune_write(self, fn, patience_s, session_ids=session_ids,
+                skip_result=skip_result, session_id=session_id, input_rows=input_rows,
+                write_deadline=write_deadline, retry_callback=retry_callback, prepare_admission=prepare_admission))
 
     def _execute_write_marked(
         self, fn: Callable[[sqlite3.Connection], T], patience_s: Optional[float] = None,
         *, session_id: Optional[str] = None, input_rows: Optional[int] = None,
         session_ids: Any = (), skip_result: Any = None,
+        write_deadline: Optional[float] = None, retry_callback: bool = True,
+        prepare_admission: Callable[[], Callable[[], None]] | None = None,
     ) -> T:
         """Run *fn(conn)* inside BEGIN IMMEDIATE with jittered lock retry; commit
         is handled here (callers must not commit). Returns *fn*'s result.
@@ -1180,40 +1185,30 @@ class SessionDB(
         session_ids = (session_ids, session_id)
         if patience_s is None:
             patience_s = self._WRITE_PATIENCE_S
-        deadline = time.monotonic() + patience_s
+        deadline = time.monotonic() + patience_s if write_deadline is None else write_deadline
         from hermes_state_prune_budget import current_budget, prune_sql, write_patience
         budget = current_budget()
         patience_s, deadline = write_patience(patience_s, deadline)
         compression_deadline: Optional[float] = None  # set on the first compression-busy collision
         # One retry for SQLITE_IOERR raised by BEGIN IMMEDIATE itself (callback not run: nothing
         # replayed). Once fn has started, an IOERR leaves settlement unknown and must propagate.
-        # The callback has not run at that point, so there is no durable effect to replay and the retry is
-        # exactly-once safe (#99502's contract). Once the callback starts, an IOERR leaves the write's
-        # settlement unknown and must propagate — this helper owns non-idempotent transcript/counter
-        # mutations, not just idempotent UPSERTs.
         ioerr_begin_retried = False
         from hermes_state_incognito import private_write, write_admission
         while True:
             if private_write(session_ids):
                 return cast(T, skip_result)
             self._raise_if_db_corrupt(storage=True)
-            # NOTE: the AUTHORITATIVE replaced/generation probe runs INSIDE the lock below.
-            # close() mutates _conn and _db_sidecar_identity under that same lock, ending the
-            # WAL generation (SQLite unlinks the -wal/-shm sidecars on a clean close). A
-            # lock-free probe that races close() can observe the mid-teardown state — sidecars
-            # already unlinked while _db_sidecar_identity is not yet cleared — and misclassify
-            # this process's OWN clean close as an externally deleted generation, raising a
-            # sticky DeletedWalGenerationError that permanently refuses later writes (#105567).
-            # The lock-free pre-probe below can therefore only CLEAR the healthy path: any doubt
-            # (a mismatch, nothing recorded, an error) defers to the in-lock probe, which only
-            # ever sees the stable post-close state. Its stat()/pread syscalls stall in the
-            # kernel on a saturated disk, and under the lock that stalled every queued writer.
+            # stat()/pread can stall on a saturated disk; outside the mutex this probe can
+            # only clear the healthy path. Any doubt goes to the authoritative locked check:
+            # sidecars transiently disappear while close() ends its OWN WAL generation (#105567).
             generation_clean = self._db_generation_probe_clean()
             fn_started = False
             try:
                 acquisition_started = time.monotonic()
                 stamps: dict[str, float] = {}
-                with write_attempt(), state_lock(self._lock, db_path=self.db_path, deadline=deadline, db=self, site=write_site(fn), patience_s=patience_s), stamped_admission(stamps, write_admission(session_ids), time) as admitted:
+                with write_attempt(), state_lock(self._lock, db_path=self.db_path, deadline=deadline, db=self,
+                        site=write_site(fn), patience_s=patience_s, strict=write_deadline is not None), \
+                        stamped_admission(stamps, write_admission(session_ids), time, prepare=prepare_admission) as admitted:
                     if not admitted:
                         return cast(T, skip_result)
                     if generation_clean:
@@ -1242,7 +1237,7 @@ class SessionDB(
                 finish_write_maintenance(self, bounded=budget is not None)
                 return result
             except SessionCompressionInProgressError as exc:
-                raise_if_nonretryable_contention(exc)
+                raise_if_nonretryable_contention(exc, replay_safe=retry_callback or not fn_started)
                 # Transient (see _COMPRESSION_BUSY_WAIT_S): a steer landing mid-compression must not abort.
                 # A live foreign compression lock is transient: the compressor publishes in a couple of
                 # seconds. Without any wait, a steer that lands mid-compression aborts the user's turn as
@@ -1263,7 +1258,7 @@ class SessionDB(
                 # type so deferred writers (notably token accounting) can requeue safely.
                 raise
             except sqlite3.Error as exc:
-                raise_if_nonretryable_contention(exc)
+                raise_if_nonretryable_contention(exc, replay_safe=retry_callback or not fn_started)
                 # 'no more rows' is a transient engine error on contended WAL appends (some builds
                 # raise it as InterfaceError, a sibling of DatabaseError): retry like locked/busy.
                 if _is_no_more_rows(exc) and self._sleep_before_write_retry(deadline, patience_s):
