@@ -979,8 +979,7 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin):
         if agent_result.get("failure_retryable") is False:
             return False
         from gateway.session_automation_retry import exhausted_re_offer
-        from gateway.session_authorities import active_authority
-        offer = await exhausted_re_offer(active_authority(self), event, agent_result)
+        offer = exhausted_re_offer(event, agent_result)
         if offer is not None:
             return offer  # the durable FIFO owns the one re-offer (session_automation_retry)
         try:

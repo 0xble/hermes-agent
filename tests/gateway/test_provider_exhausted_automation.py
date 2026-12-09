@@ -196,24 +196,52 @@ async def test_a_stop_accepted_before_exhaustion_settles_the_claim_interrupted_n
 
 
 @pytest.mark.asyncio
-async def test_post_turn_hook_reports_a_retry_only_while_the_fifo_holds_the_one_re_offer(tmp_path, monkeypatch):
+async def test_post_turn_hook_never_copies_an_exhausted_automation_event(tmp_path, monkeypatch):
+    """The hook answers from the claim-time snapshot, so the defer step's rewrite or clear of the
+    retry clock cannot flip it, and a turn that ran tools never falls through to the legacy copy."""
     from gateway.session_automation_retry import exhausted_re_offer
-    _runner, authority, ref, _clock, _seen = await _drive(tmp_path, monkeypatch, _receipt_226344())
+    seen_events = []
+    runner, authority, ref, clock, _seen = await _drive(tmp_path, monkeypatch, _receipt_226344())
+    inner = runner._handle_message
+
+    async def capture(event):
+        seen_events.append(event)
+        await inner(event)
+
+    runner._handle_message = capture
     try:
         live = authority.sessions[ref.session_id]
         row, _ = await authority._claim_next(ref, live)
-        event = SimpleNamespace(_outbox_admission_id=f"admission:{row['admission_id']}:{row['generation']}")
-        assert await exhausted_re_offer(authority, event, _receipt_226344()) is True
         assert await authority._execute_claimed(ref, live, row) == (None, 'deferred')
-        # The re-offer is spent: the hook must not promise another one (it would skip the goal pause).
-        assert await exhausted_re_offer(authority, event, _receipt_226344()) is False
-        # A turn that ran tools, a non-FIFO event or a missing authority: the hook keeps its own handling.
+        first = seen_events[-1]
+        assert exhausted_re_offer(first, _receipt_226344()) is True
         ran_tools = _receipt_226344(messages=[_TOOL_CALL, _TOOL_ROW, dict(_BOUNDARY)])
-        assert await exhausted_re_offer(authority, event, ran_tools) is None
-        assert await exhausted_re_offer(authority, SimpleNamespace(_outbox_admission_id='resume:token'),
-                                        _receipt_226344()) is None
-        assert await exhausted_re_offer(authority, SimpleNamespace(_outbox_admission_id='admission:nope:1'),
-                                        _receipt_226344()) is None
-        assert await exhausted_re_offer(None, event, _receipt_226344()) is None
+        assert exhausted_re_offer(first, ran_tools) is False
+        assert exhausted_re_offer(first, _receipt_226344(failure_reason='auth')) is None
+        assert exhausted_re_offer(first, {'failed': False}) is None
+        assert exhausted_re_offer(SimpleNamespace(), _receipt_226344()) is None
+
+        # The re-offer's own claim: spent, so the hook reports no retry even after the clock clears.
+        clock.now = retry_state(authority.db, row['admission_id'])['due_at']
+        runner._handle_message = capture
+        row, _ = await authority._claim_next(ref, live)
+        await authority._execute_claimed(ref, live, row)
+        second = seen_events[-1]
+        assert second is not first
+        assert exhausted_re_offer(second, _receipt_226344()) is False
+    finally:
+        authority.db.close()
+
+
+@pytest.mark.asyncio
+async def test_a_human_turn_that_hits_a_rate_limit_is_never_re_offered(tmp_path, monkeypatch):
+    from gateway.session_automation_retry import defer_claimed_refusal
+    _runner, authority, ref, _clock, _seen = await _drive(tmp_path, monkeypatch, _receipt_226344())
+    try:
+        row, _ = await authority._claim_next(ref, authority.sessions[ref.session_id])
+        human = {**row, 'payload': {'text': 'hi'}, 'source': 'human'}
+        assert not retry.is_automation(human)
+        await defer_claimed_refusal(authority, ref, human, _receipt_226344())  # settles, never raises Deferred
+        assert retry_state(authority.db, row['admission_id']) == {}
     finally:
         authority.db.close()
