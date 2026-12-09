@@ -88,9 +88,23 @@ Contract tests: `tests/hermes_cli/test_kanban_host_cap.py`, `tests/hermes_cli/ka
   with `kanban_skills_unavailable`. Brian chose on 2026-12-05 to load his own `review` skill
   instead of turning bundled skills back on (Kanban card `t_d48c7e60`). Offered upstream; retire
   when upstream ships an equivalent key.
+- With `kanban.launch_check.enabled`, a ready or review card launches only when 1 model on its
+  chain has usage its level may spend (`hermes_cli/kanban_launch_check.py`). Levels sit on the
+  numeric priority: P0 200, P1 150, P2 50, P3 0, P4 -50. P0 and P1 may spend the reserve, and their
+  turns send the `interactive` request class so CLIProxyAPI's floor admits them. P2 to P4 launch
+  only above the weekly reserve and the 5-hour share held back for chats. P4 launches only on
+  usage about to expire or at night. Usage comes from the shared cooldown store (429 resets,
+  overload pauses) and CLIProxyAPI's management auth-files. A card with no usable model parks
+  `scheduled` until the earliest reset with reason `launch_check`. It wakes when the 5-minute
+  recheck sees its pool back, when its priority is raised, or at the reset. A card waiting on
+  another lends it its higher priority in dispatch order and in the check. A walled pin waits for a
+  reset within 15 minutes, else it is released for the mapping chain. A pin needs a 1-line reason and
+  clears at completion. Brian asked for this on 2026-12-08 after 15,158 of 20,333 launches in 7
+  days ended rate-limited (Kanban card `t_eec61a5e`). Regression:
+  `tests/hermes_cli/kanban_db/test_launch_check.py`.
 
 ## Scope and retirement
 
 The source delta extends the existing `kanban.*` dispatch settings and dispatcher accounting. It
-adds 1 configuration key (`kanban.review_skill`) and no schema or services. Retire a bullet when upstream ships the same
+adds 2 configuration keys (`kanban.review_skill`, `kanban.launch_check`) and no schema or services. Retire a bullet when upstream ships the same
 behavior. Rollback is a source revert.

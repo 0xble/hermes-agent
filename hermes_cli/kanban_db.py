@@ -1474,17 +1474,32 @@ def assign_task(conn: sqlite3.Connection, task_id: str, profile: Optional[str]) 
     return True
 
 
+def _launch_check_on() -> bool:
+    try:
+        from hermes_cli.config import load_config_readonly
+        from hermes_cli.kanban_launch_check import enabled
+        return enabled(load_config_readonly() or {})
+    except Exception:  # health: allow BLE001 -- fail open, a bad config read must not block edits
+        _log.warning("launch check: config read failed; treating as off", exc_info=True)
+        return False
+
+
 def set_model_override(
     conn: sqlite3.Connection, task_id: str, model: Optional[str], provider: Optional[str] = None,
+    *, reason: Optional[str] = None,
 ) -> bool:
     """Set (empty ``model`` clears BOTH) the per-task model/provider override.
     Allowed while ``running``: it applies on the NEXT dispatch, which is the
-    rate-limit-recovery flow (set, then reclaim/retry)."""
+    rate-limit-recovery flow (set, then reclaim/retry). A pin is a preference: ``reason``
+    (1 line) is recorded on the card, and the pin clears when the card finishes."""
     model, provider = _validate_model_override(model, provider)
+    payload = {"model": model, "provider": provider}
+    if model and reason and reason.strip():
+        payload["reason"] = reason.strip().splitlines()[0][:300]
     return _set_task_override(
         conn, task_id,
         "UPDATE tasks SET model_override = ?, provider_override = ? WHERE id = ?", (model, provider),
-        "model_override_set", {"model": model, "provider": provider},
+        "model_override_set", payload,
         ("model_override", "provider_override"), archived_msg="cannot set model override",
     )
 
@@ -2695,7 +2710,9 @@ def complete_task(
                        claim_expires= NULL,
                        worker_pid   = NULL,
                        block_kind   = NULL,
-                       block_recurrences = 0
+                       block_recurrences = 0,
+                       model_override = NULL,
+                       provider_override = NULL
                  WHERE id = ?
                    AND status IN ('running', 'ready', 'blocked', 'review')
                 """
@@ -3073,6 +3090,17 @@ def edit_task(
         )
         if priority is not None:
             _append_event(conn, task_id, "reprioritized", {"priority": priority})
+            if status == "scheduled":
+                # A raised priority may spend pools the park's level could not: recheck it now.
+                from hermes_cli.kanban_launch_check import PARK_REASON, wake_now
+                park = conn.execute(
+                    "SELECT payload FROM task_events WHERE task_id = ? AND kind = 'scheduled' "
+                    "ORDER BY id DESC LIMIT 1", (task_id,)).fetchone()
+                reason = _json_dict(_row_get(park, "payload")).get("reason")
+                # A rate-limit park wakes early only when the launch check will catch the same wall;
+                # with the check off, its cooldown is the only thing keeping the card out of it.
+                if reason == PARK_REASON or (reason == "rate_limited" and _launch_check_on()):
+                    wake_now(conn, task_id, f"priority set to {priority}")
         if result is None:
             non_priority_fields = [field for field in changed_fields if field != "priority"]
             if non_priority_fields:
@@ -3122,9 +3150,11 @@ def block_task(
     kind: Optional[str] = None, expected_run_id: Optional[int] = None,
 ) -> bool:
     """``running``/``ready`` -> ``blocked`` (or ``todo`` / ``triage``, see
-    :func:`_route_block`). ``kind='dependency'`` with no incomplete parent is
-    re-kinded to ``needs_input`` (sticky) so ``recompute_ready`` cannot
-    promote it into a context-free respawn. ``transient`` still counts
+    :func:`_route_block`). ``kind='dependency'`` with no incomplete parent parks
+    ``scheduled`` with a doubling wake (30 min, cap 2 h; see
+    :func:`kanban_db_schedule.plan_parentless_wait`) so ``recompute_ready`` cannot
+    promote it into a context-free respawn and it never reads as waiting on a
+    human; after 24 h of continuous waiting it routes to ``triage`` as ``needs_input``. ``transient`` still counts
     toward the loop breaker so a forever-flaky task escalates. True on any
     transition.
 
@@ -3168,17 +3198,45 @@ def block_task(
         source_status = _retry_status_for_run(conn, task_id) if cur_row["status"] == "running" else "ready"
         requested_kind = kind
         rekind_reason = None
-        # ``dependency`` only waits on incomplete parents. A worker filing that
-        # kind with none open would park in ``todo`` and ``recompute_ready``
-        # would promote+respawn it context-free on the next tick. Re-kind to
-        # ``needs_input`` so it is sticky until a human unblocks.
+        # ``dependency`` only gates on incomplete parents. With none open (a worker waiting on
+        # its own PR, CI, review or merge queue) parking in ``todo`` would let ``recompute_ready``
+        # respawn it context-free on the next tick, and ``needs_input`` would read as waiting on
+        # a human. Park ``scheduled`` with a doubling wake instead (a goal_mode card re-runs then
+        # and still needs the completion judge to finish); after 24 h of continuous waiting it
+        # goes to triage as ``needs_input``.
+        parked_wait = None
         if kind == "dependency" and _parents_satisfied(conn, task_id):
-            kind = "needs_input"
-            rekind_reason = "no_open_parent"
-        new_status, event_kind, set_sql, params, payload = _route_block(
-            kind, reason, source_status, prev_kind=_row_get(cur_row, "block_kind"),
-            prev_recurrences=int(_row_get(cur_row, "block_recurrences") or 0),
-        )
+            from hermes_cli import kanban_db_schedule as _kbs
+
+            parked_wait = _kbs.plan_parentless_wait(conn, task_id, int(time.time()))
+            if parked_wait["escalate"]:
+                kind = "needs_input"
+                rekind_reason = "no_open_parent_wait_exceeded"
+        prev_kind = _row_get(cur_row, "block_kind")
+        prev_recurrences = int(_row_get(cur_row, "block_recurrences") or 0)
+        if parked_wait and not parked_wait["escalate"]:
+            new_status, event_kind = "scheduled", "scheduled"
+            set_sql, params = "scheduled_until = ?", (parked_wait["deadline"],)
+            payload = {
+                "reason": reason, "scheduled_until": parked_wait["deadline"],
+                "wait": _kbs.PARENTLESS_WAIT_MARK, "wait_streak": parked_wait["streak"],
+                "wait_started_at": parked_wait["started_at"], "source_status": source_status,
+                "requested_kind": requested_kind,
+            }
+        elif parked_wait:
+            recurrences = prev_recurrences + 1 if prev_kind == kind else 1
+            new_status, event_kind = "triage", "block_loop_detected"
+            set_sql = "block_kind    = ?,\n                       block_recurrences = ?"
+            params = (kind, recurrences)
+            payload = {
+                "reason": reason, "kind": kind, "recurrences": recurrences,
+                "source_status": source_status, "limit": "parentless_wait_24h",
+                "wait_started_at": parked_wait["started_at"],
+            }
+        else:
+            new_status, event_kind, set_sql, params, payload = _route_block(
+                kind, reason, source_status, prev_kind=prev_kind, prev_recurrences=prev_recurrences,
+            )
         if rekind_reason:
             payload["requested_kind"] = requested_kind
             payload["rekind_reason"] = rekind_reason
@@ -3198,11 +3256,15 @@ def block_task(
             params = (*params, int(expected_run_id))
         if conn.execute(sql, params).rowcount != 1:
             return False
+        parked = new_status == "scheduled"
         run_id = _end_or_synthesize_run(
-            conn, task_id, outcome="blocked", status="blocked", summary=reason, synthesize=bool(reason),
+            conn, task_id, outcome="scheduled" if parked else "blocked",
+            status="scheduled" if parked else "blocked", summary=reason, synthesize=bool(reason),
         )
         _append_event(conn, task_id, event_kind, payload, run_id=run_id)
         blocked_task = get_task(conn, task_id)
+    if parked:
+        return True  # a timed wait is not a block: no blocked-task notification
     _fire_task_hook("kanban_task_blocked", blocked_task, task_id, run_id, reason=reason)
     return True
 

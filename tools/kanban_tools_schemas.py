@@ -171,7 +171,9 @@ KANBAN_BLOCK_SCHEMA = _schema(
         "Stop work on this task and route it according to WHY you're stuck. "
         "Set ``kind`` to say which: 'dependency' (waiting on another task — "
         "goes to todo and auto-resumes when that task finishes, no human "
-        "needed), 'needs_input' (you need a human decision/answer), "
+        "needed; with no open parent it is a timed wait that wakes by "
+        "itself, for your own PR, CI, review or merge queue), "
+        "'needs_input' (you need a human decision/answer), "
         "'capability' (a hard wall: no access, missing credentials, an action "
         "no agent can do), or 'transient' (a flaky failure that may clear). "
         "``reason`` is shown to the human on the board. If a task keeps "
@@ -192,7 +194,8 @@ KANBAN_BLOCK_SCHEMA = _schema(
             "description": (
                 "Why you're blocked. 'dependency' waits in todo and "
                 "resumes automatically when an incomplete parent finishes; "
-                "if no parent is open it is recorded as needs_input instead. "
+                "if no parent is open it parks scheduled and wakes by itself "
+                "(30 min, doubling to a 2 h cap; triage after 24 h). "
                 "The others surface to a human. Omit only if none apply."
             ),
         },
@@ -439,8 +442,9 @@ KANBAN_CREATE_SCHEMA = _schema(
                 "Defaults to HERMES_TENANT env if set."
         )),
         "priority": _prop("integer", (
-                "Dispatcher tiebreaker. Higher = picked sooner "
-                "when multiple ready tasks share an assignee."
+                "Priority level; higher runs sooner. P0 Critical 200, P1 Urgent 150, "
+                "P2 High 50, P3 Normal 0 (default), P4 Low -50. Only P0 and P1 may "
+                "spend the reserved model usage."
         )),
         "workspace_kind": {
             "type": "string",

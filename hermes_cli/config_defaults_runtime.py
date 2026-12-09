@@ -55,6 +55,10 @@ KANBAN_DEFAULTS = {
     # fan-out workflows that would otherwise saturate one profile's local model / API quota / browser
     # pool while leaving other profiles idle. See #21582.
     "max_in_progress_per_profile": None,
+    # Launch check (hermes_cli/kanban_launch_check.py): before a claim, a card launches only
+    # when 1 model on its chain has usage its priority may spend, else it parks until the
+    # earliest reset. Off by default; the other keys default in kanban_launch_check.DEFAULTS.
+    "launch_check": {"enabled": False},
     # Per-home claim allowlist for boards shared across Hermes homes (#110995): profile names
     # this home's dispatcher may claim (list or comma-separated string). None = any existing
     # profile is claimable. Set = fail-closed (an empty list claims nothing). Every home has a
