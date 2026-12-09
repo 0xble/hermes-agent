@@ -24,7 +24,7 @@ IDEMPOTENT_TOOL_NAMES = frozenset({
 })
 
 # Pollers: legitimately re-invoked with identical args; the identical-call NOTICE never fires.
-STALL_GUARD_REPEATABLE_TOOLS = frozenset({"process_manage"})
+STALL_GUARD_REPEATABLE_TOOLS = frozenset({"process_manage", "kanban_heartbeat"})
 _STALL_GUARD_REPEATABLE_SUFFIXES = ("_get_result", "_poll")  # generated / MCP poller conventions
 # Nth consecutive identical (tool, args, result) call that fires the notice; 3 tolerates one double-check.
 STALL_GUARD_IDENTICAL_CALL_THRESHOLD = 3

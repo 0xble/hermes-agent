@@ -285,6 +285,14 @@ def test_identical_call_streak_never_halts_when_hard_stop_disabled_or_for_poller
         hard.observe_call("process_manage", {"action": "poll", "session_id": "p1"}, "running", failed=False)
     assert hard.halt_decision is None  # an unchanged poll is legitimate progress
 
+    # A long-running worker re-sends the same liveness beat; halting it ends the turn without a handoff.
+    beat = ToolCallGuardrailController(
+        ToolCallGuardrailConfig(hard_stop_enabled=True, no_progress_block_after=2)
+    )
+    for _ in range(8):
+        beat.observe_call("kanban_heartbeat", {"note": "still running"}, '{"ok": true}', failed=False)
+    assert beat.halt_decision is None
+
     # A changed result resets the streak.
     for i in range(6):
         hard.observe_call("terminal", {"command": "date"}, f"t{i}", failed=False)
