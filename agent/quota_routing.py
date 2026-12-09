@@ -1,14 +1,11 @@
-"""Session-start family picker, durable Grok admission, and the family/lane fence.
+"""Session-start provider pacing, the durable admission record, and the billing-lane fence.
 
-Hermes picks a session's model family (Sol, Claude, Grok) once, when a logical execution starts:
-a Kanban claim, a cron fire, or a delegated child. Grok is admitted only through
-``decide_grok_admission`` on a fresh quota reading. Every other outcome installs the surface's
-non-Grok default as the automatic pin, so no fallback can reach Grok afterwards.
-
-The admission is durable: one ``quota_admissions`` row per logical execution in the profile's
-``state.db``. A restart or a compressed continuation of the same owner reuses it; a different owner
-presenting the same session id is refused. When the store cannot be read or written, Grok is
-refused (fail closed).
+Hermes picks a background session's route once, when a logical execution starts: a Kanban claim, a
+cron fire, a delegated child or a goal loop. ``pace_pick`` (agent/quota_pacing.py) chooses among the
+first ``pace_band`` entries of the role's mapping chain, and the pick is stored in one
+``quota_admissions`` row per logical execution in the profile's ``state.db``. A restart or a
+compressed continuation of the same owner reuses it, and 2 racing starts both get the stored row.
+When the store cannot be read or written the session takes the chain's first entry unpaced.
 
 Everything is off unless ``quota_routing.enabled`` is true.
 """
@@ -19,27 +16,24 @@ import json
 import logging
 import time
 import uuid
-from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone, UTC
+from datetime import datetime, timedelta, UTC
 from enum import Enum
 from fnmatch import fnmatchcase
 from pathlib import Path
-from typing import Any, Iterator, Mapping, Optional, Sequence
+from typing import Any, Callable, Mapping, Optional, Sequence
 
-from agent.quota_admission import Admission, GrokDecision, QuotaReading, decide_grok_admission
+from agent import quota_pacing
 
 logger = logging.getLogger(__name__)
 
 EXECUTION_HEADER = "X-Hermes-Execution-Id"
 ABANDON_AFTER = timedelta(hours=24)
-ELIGIBLE_ROLES = frozenset({"kanban_worker", "cron", "worker", "explorer", "coder"})
+PACE_REASON = "pace:"
+# Reasons that leave the session exactly as it would have started with quota routing off.
+UNMANAGED = frozenset({"unmanaged", "protected_role", "explicit_pin", "unclassified"})
 
-
-class Family(str, Enum):
-    SOL = "sol"
-    CLAUDE = "claude"
-    GROK = "grok"
+Family = str  # the pool name from ``quota_routing.routes``
 
 
 class Lane(str, Enum):
@@ -52,17 +46,19 @@ class Surface(str, Enum):
     KANBAN = "kanban"
     CRON = "cron"
     DELEGATION = "delegation"
+    GOAL = "goal"
 
 
 @dataclass(frozen=True, slots=True)
 class Route:
-    """An automatic pin: the concrete route plus the family and billing lane it was admitted on."""
+    """One chain entry: the concrete route plus the pool and billing lane it was classified into."""
 
     family: Family
     provider: str
     model: str
     lane: Lane
     reasoning_effort: Optional[str] = None
+    expensive: bool = False
 
     def entry(self) -> dict[str, Any]:
         out = {"provider": self.provider, "model": self.model}
@@ -73,43 +69,31 @@ class Route:
 
 @dataclass(frozen=True, slots=True)
 class Work:
-    """One logical execution asking for a route. ``key`` is the owner tuple (Definitions):
-    Kanban ``(board, task_id, execution_seq)``, cron ``(job_id, scheduled_instant)``, delegation
-    ``(*parent_key, deleg_id, child_index)``."""
+    """One logical execution asking for a route. ``key`` is the owner tuple: Kanban
+    ``(board, task_id, execution_seq)``, cron ``(job_id, scheduled_instant)``, delegation
+    ``(*parent_key, deleg_id, child_index)``, goal ``(*owner_key, "goal", goal_created_at)``.
+    ``role`` is the mapping name. ``chain`` is the mapping's resolved chain, first choice first."""
 
     surface: Surface
     key: tuple[str, ...]
     role: str
     session_id: Optional[str]
     explicit_pin: bool
-    default: Optional[Route]
-    inherited_family: Optional[Family] = None
+    chain: tuple[Route, ...] = ()
+    band: int = 1
 
-
-@dataclass(frozen=True, slots=True)
-class QuotaState:
-    """Everything the pure picker needs, read by the caller just before the decision."""
-
-    now: datetime
-    readings: Sequence[QuotaReading] = ()
-    interval: timedelta = timedelta(minutes=5)
-    account: str = ""
-    lane_included: bool = False
-    cooldown: bool = True
-    short_headroom: Optional[float] = None
-    fence_ok: bool = False
-    store_ok: bool = False
-    grok: Optional[Route] = None
+    @property
+    def default(self) -> Optional[Route]:
+        return self.chain[0] if self.chain else None
 
 
 @dataclass(frozen=True, slots=True)
 class Pick:
     route: Optional[Route]
     reason: str
-    decision: Optional[GrokDecision] = None
 
 
-# ── family / lane table ──────────────────────────────────────────────────────────────────────────
+# ── pool / lane table ────────────────────────────────────────────────────────────────────────────
 
 def _settings(config: Mapping[str, Any]) -> Mapping[str, Any]:
     section = config.get("quota_routing") if isinstance(config, Mapping) else None
@@ -120,9 +104,9 @@ def enabled(config: Mapping[str, Any]) -> bool:
     return _settings(config).get("enabled") is True
 
 
-def classify(provider: str, model: str, config: Mapping[str, Any]) -> tuple[Optional[Family], Lane]:
-    """Family and billing lane of ``provider``/``model`` from ``quota_routing.routes``, the one table
-    admission and every later bind read. An unmatched route has no family and an unknown lane."""
+def classify(provider: str, model: str, config: Mapping[str, Any]) -> tuple[Optional[Family], Lane, bool]:
+    """Pool, billing lane and expensive flag of ``provider``/``model`` from ``quota_routing.routes``,
+    the one table admission and every later bind read. An unmatched route has no pool and an unknown lane."""
     provider = str(provider or "").strip().lower()
     model = str(model or "").strip()
     routes = _settings(config).get("routes")
@@ -133,77 +117,101 @@ def classify(provider: str, model: str, config: Mapping[str, Any]) -> tuple[Opti
             continue
         if not fnmatchcase(model.lower(), str(row.get("model") or "*").strip().lower()):
             continue
-        try:
-            family = Family(str(row.get("family") or ""))
-        except ValueError:
-            return None, Lane.UNKNOWN
+        pool = str(row.get("family") or "").strip()
         try:
             lane = Lane(str(row.get("lane") or "unknown"))
         except ValueError:
             lane = Lane.UNKNOWN
-        return family, lane
-    return None, Lane.UNKNOWN
+        return (pool or None), lane, row.get("expensive") is True
+    return None, Lane.UNKNOWN, False
 
 
 def route_for(provider: str, model: str, config: Mapping[str, Any], reasoning_effort: Optional[str] = None,
               ) -> Optional[Route]:
-    family, lane = classify(provider, model, config)
-    if family is None or not provider or not model:
+    pool, lane, expensive = classify(provider, model, config)
+    if pool is None or not provider or not model:
         return None
-    return Route(family, str(provider), str(model), lane, reasoning_effort)
+    return Route(pool, str(provider), str(model), lane, reasoning_effort, expensive)
 
 
-def grok_route(config: Mapping[str, Any]) -> Optional[Route]:
-    """The concrete Grok route read from config at admission (never hard-coded)."""
-    grok = _settings(config).get("grok")
-    if not isinstance(grok, Mapping):
-        return None
-    route = route_for(str(grok.get("provider") or ""), str(grok.get("model") or ""), config)
-    return route if route is not None and route.family is Family.GROK else None
+# ── a mapping's chain ────────────────────────────────────────────────────────────────────────────
+
+@dataclass(frozen=True, slots=True)
+class MappingChain:
+    """A mapping's entries, first choice first. ``routes[i]`` has an empty pool when entry ``i`` is not in
+    ``quota_routing.routes`` (never a pacing candidate). ``entries`` are the wire-form fallback dicts."""
+
+    name: str
+    routes: tuple[Route, ...]
+    entries: tuple[dict[str, Any], ...]
+    band: int = 1
+
+    def index_of(self, route: Route) -> int:
+        from hermes_cli.fallback_config import same_fallback_model
+        for index, candidate in enumerate(self.routes):
+            if candidate.provider == route.provider and same_fallback_model(candidate.model, route.model):
+                return index
+        return 0
+
+    def fallbacks(self, route: Route) -> list[dict[str, Any]]:
+        """Every other entry in chain order: what the session falls back along after starting on ``route``."""
+        skip = self.index_of(route)
+        return [dict(entry) for index, entry in enumerate(self.entries) if index != skip]
 
 
-# ── the pure picker ──────────────────────────────────────────────────────────────────────────────
-
-def pick_route(surface: Surface, work: Work, config: Mapping[str, Any], quota_state: QuotaState) -> Optional[Route]:
-    """The Grok route when this execution is admitted to Grok, else None. Pure: reads only its
-    arguments. None is never permission to use Grok; the caller installs the fenced default."""
-    return _pick(surface, work, config, quota_state).route
-
-
-def _pick(surface: Surface, work: Work, config: Mapping[str, Any], state: QuotaState) -> Pick:
-    if not enabled(config):
-        return Pick(None, "disabled")
-    if work.surface is not surface:
-        return Pick(None, "surface_mismatch")
-    if work.explicit_pin:
-        return Pick(None, "explicit_pin")
-    if work.role not in ELIGIBLE_ROLES:
-        return Pick(None, "ineligible_role")
-    if not work.key or not work.session_id:
-        return Pick(None, "no_execution_identity")
-    if not state.store_ok:
-        return Pick(None, "store_down")
-    if not state.fence_ok:
-        return Pick(None, "fence_absent")
-    grok = state.grok
-    if grok is None or grok.family is not Family.GROK or grok.lane is not Lane.INCLUDED:
-        return Pick(None, "grok_unconfigured")
-    decision = decide_grok_admission(
-        Admission(fresh=True, eligible_background=True, has_explicit_pin=False), state.readings,
-        now=state.now, interval=state.interval, account=state.account, included=state.lane_included,
-        cooldown=state.cooldown, short_headroom=state.short_headroom)
-    if not decision.allow:
-        return Pick(None, decision.reason, decision)
-    return Pick(grok, decision.reason, decision)
+def _entry_route(entry: Mapping[str, Any], config: Mapping[str, Any], *, first: bool) -> Route:
+    provider, model = str(entry.get("provider") or ""), str(entry.get("model") or "")
+    effort = entry.get("reasoning_effort")
+    route = route_for(provider, model, config, effort if isinstance(effort, str) else None)
+    # An entry that brings its own endpoint or key is run only as written, as the first entry.
+    if route is None or (not first and (entry.get("base_url") or entry.get("api_key"))):
+        return Route("", provider, model, Lane.UNKNOWN)
+    return route
 
 
-def fenced_default(work: Work) -> Optional[Route]:
-    """The non-Grok automatic pin a refusal installs. A Grok or family-unknown default is never
-    installed: the managed caller must refuse to start rather than run an unfenced route."""
-    default = work.default
-    if default is None or default.family is Family.GROK:
-        return None
-    return default
+def single_chain(provider: str, model: str, config: Mapping[str, Any], name: str = "") -> MappingChain:
+    entry = {"provider": provider, "model": model}
+    return MappingChain(name, (_entry_route(entry, config, first=True),), (entry,), 1)
+
+
+def chain_for_mapping(name: str, config: Mapping[str, Any], default_provider: str = "") -> MappingChain:
+    """The named mapping's chain. Resolving the mapping runs the mapping lint, so a mapping that fails it
+    raises ``MappingError`` here exactly as an unknown mapping does."""
+    from hermes_cli.fallback_config import get_fallback_chain
+    from hermes_cli.kanban_mapping import mapping_options, mapping_route
+    from hermes_cli.model_alias_runtime import card_launch_route, expand_alias_entry
+    mapped = mapping_route(name, config)
+    fields, _ = card_launch_route(mapped.model, mapped.provider, mapped.reasoning_effort, config)
+    first: dict[str, Any] = {"provider": fields.get("provider") or default_provider, "model": fields.get("model", "")}
+    if fields.get("reasoning"):
+        first["reasoning_effort"] = fields["reasoning"]
+    if fields.get("base_url"):
+        first["base_url"] = fields["base_url"]
+    rest = []
+    if mapped.fallback_providers is not None:
+        rest = [expand_alias_entry(e, config) for e in
+                get_fallback_chain({**config, "fallback_providers": mapped.fallback_providers, "fallback_model": None})]
+    entries = (first, *rest)
+    routes = tuple(_entry_route(entry, config, first=index == 0) for index, entry in enumerate(entries))
+    raw = mapping_options(config)[mapped.name].get("pace_band")
+    band = raw if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 1 else 1
+    return MappingChain(mapped.name, routes, entries, min(band, len(routes)))
+
+
+# ── the pick ─────────────────────────────────────────────────────────────────────────────────────
+
+def _pick(work: Work, config: Mapping[str, Any], readings: Mapping[str, quota_pacing.PoolReading]) -> Pick:
+    first = work.default
+    if first is None or not first.family:
+        return Pick(None, "unclassified")
+    if work.role in quota_pacing.PROTECTED_ROLES:
+        return Pick(None, "protected_role")
+    if work.band <= 1 or len(work.chain) < 2:
+        return Pick(first, "band_1")
+    candidates = [quota_pacing.Candidate(r.family, r.lane is Lane.INCLUDED, r.expensive) for r in work.chain]
+    pace = quota_pacing.pace_pick(candidates, work.band, readings, work.role)
+    gaps = ",".join(f"{pool}={gap:.1f}" for pool, gap in sorted(pace.gaps.items()))
+    return Pick(work.chain[pace.index], f"{PACE_REASON}{pace.reason}" + (f" {gaps}" if gaps else ""))
 
 
 # ── durable admission record ─────────────────────────────────────────────────────────────────────
@@ -222,9 +230,17 @@ CREATE TABLE IF NOT EXISTS quota_admissions (
     reading_observed_at TEXT,
     reset_at TEXT,
     execution_id TEXT NOT NULL,
-    outcome TEXT NOT NULL DEFAULT 'active'
+    outcome TEXT NOT NULL DEFAULT 'active',
+    reasoning_effort TEXT
 )"""
 _INDEX = "CREATE INDEX IF NOT EXISTS idx_quota_admissions_session ON quota_admissions(session_id)"
+
+
+def _ensure_schema(conn: Any) -> None:
+    conn.execute(_DDL)
+    conn.execute(_INDEX)
+    if "reasoning_effort" not in {row[1] for row in conn.execute("PRAGMA table_info(quota_admissions)")}:
+        conn.execute("ALTER TABLE quota_admissions ADD COLUMN reasoning_effort TEXT")
 
 
 class StoreDown(RuntimeError):
@@ -233,12 +249,6 @@ class StoreDown(RuntimeError):
 
 class RouteRefused(ValueError):
     """Managed work cannot resolve a route that preserves its admission."""
-
-
-def require_route(admitted: Admitted) -> Route:
-    if admitted.route is None:
-        raise RouteRefused(f"Quota routing refused ({admitted.reason}): no classified non-Grok default")
-    return admitted.route
 
 
 class ForeignOwner(RuntimeError):
@@ -253,6 +263,22 @@ class Admitted:
     reused: bool = False
 
 
+@dataclass(frozen=True, slots=True)
+class Stored:
+    """What ``record`` returns: the row that won, which every racing start adopts."""
+
+    route: Route
+    execution_id: str
+
+
+def require_route(admitted: Admitted) -> Optional[Route]:
+    """The admitted route, or None for work quota routing leaves as it found it. A managed execution that
+    resolved no route is refused."""
+    if admitted.route is None and admitted.reason not in UNMANAGED:
+        raise RouteRefused(f"Quota routing refused ({admitted.reason}): no route to start on")
+    return admitted.route
+
+
 def admission_key(surface: Surface, key: Sequence[str], home: Optional[Path] = None) -> str:
     from hermes_constants import get_hermes_home
     owner = [str((home or get_hermes_home()).resolve()), surface.value, *[str(part) for part in key]]
@@ -260,7 +286,7 @@ def admission_key(surface: Surface, key: Sequence[str], home: Optional[Path] = N
 
 
 def _row_route(row: Mapping[str, Any]) -> Route:
-    return Route(Family(row["family"]), row["provider"], row["model"], Lane(row["lane"]))
+    return Route(row["family"], row["provider"], row["model"], Lane(row["lane"]), row["reasoning_effort"])
 
 
 def _lineage_ids(db: Any, session_id: str) -> list[str]:
@@ -280,8 +306,7 @@ def lookup(db: Any, key: str, session_id: Optional[str], *, now: Optional[float]
     now = time.time() if now is None else now
 
     def _read(conn):
-        conn.execute(_DDL)
-        conn.execute(_INDEX)
+        _ensure_schema(conn)
         conn.execute("UPDATE quota_admissions SET outcome='abandoned' WHERE outcome='active' AND decided_at < ?",
                      (now - ABANDON_AFTER.total_seconds(),))
         row = conn.execute("SELECT * FROM quota_admissions WHERE admission_key=?", (key,)).fetchone()
@@ -305,34 +330,29 @@ def lookup(db: Any, key: str, session_id: Optional[str], *, now: Optional[float]
     return row
 
 
-def record(db: Any, key: str, surface: Surface, session_id: str, route: Route, reason: str,
-           decision: Optional[GrokDecision] = None, reading: Optional[QuotaReading] = None, *,
-           route_write: Any = None) -> str:
-    """Create-if-absent the active record, together with ``route_write(conn)`` in one transaction:
-    a failed route write leaves no active record. Returns the execution id the row carries."""
+def record(db: Any, key: str, surface: Surface, session_id: str, route: Route, reason: str, *,
+           route_write: Any = None) -> Stored:
+    """Create-if-absent the active record, together with ``route_write(conn)`` in one transaction: a failed
+    route write leaves no active record. Returns the route and execution id the stored row carries, which
+    is the existing row's when another start of the same execution won the race (it alone writes the route)."""
     if db is None:
         raise StoreDown("no state store")
     execution_id = "hx_" + uuid.uuid4().hex
 
     def _write(conn):
-        conn.execute(_DDL)
-        conn.execute(_INDEX)
-        existing = conn.execute("SELECT execution_id, outcome FROM quota_admissions WHERE admission_key=?",
-                                (key,)).fetchone()
-        if existing is not None and existing[1] == "active":
-            if route_write is not None:
-                route_write(conn)
-            return existing[0]
+        _ensure_schema(conn)
+        existing = conn.execute("SELECT * FROM quota_admissions WHERE admission_key=?", (key,)).fetchone()
+        if existing is not None and existing["outcome"] == "active":
+            return Stored(_row_route(existing), existing["execution_id"])
         conn.execute(
             "INSERT OR REPLACE INTO quota_admissions (admission_key, surface, session_id, family, provider, model, "
-            "lane, reason, decided_at, reading_observed_at, reset_at, execution_id, outcome) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'active')",
-            (key, surface.value, session_id, route.family.value, route.provider, route.model, route.lane.value,
-             reason, time.time(), reading.observed.isoformat() if reading else None,
-             reading.reset.isoformat() if reading else None, execution_id))
+            "lane, reason, decided_at, reading_observed_at, reset_at, execution_id, outcome, reasoning_effort) "
+            "VALUES (?,?,?,?,?,?,?,?,?,NULL,NULL,?,'active',?)",
+            (key, surface.value, session_id, route.family, route.provider, route.model, route.lane.value,
+             reason, time.time(), execution_id, route.reasoning_effort))
         if route_write is not None:
             route_write(conn)
-        return execution_id
+        return Stored(route, execution_id)
 
     try:
         return db._execute_write(_write)
@@ -350,172 +370,102 @@ def end(db: Any, key: str, outcome: str = "ended") -> None:
         logger.warning("quota admission %s could not be marked %s", key, outcome, exc_info=True)
 
 
-def admit(work: Work, config: Mapping[str, Any], db: Any, read_state: Any) -> Admitted:
-    """Resolve one logical execution's automatic pin. Replays reuse the durable record (no re-roll);
-    otherwise ``pick_route`` decides on a fresh ``read_state(store_ok)`` and a refusal installs the
-    fenced default. Never raises for quota or store reasons: those refuse Grok."""
-    if not enabled(config) or work.explicit_pin or work.role not in ELIGIBLE_ROLES:
-        return Admitted(None, "unmanaged", None)
+def _paced_admissions(db: Any, since: float) -> list[tuple[str, float]]:
+    """``(pool, decided_at)`` of every paced admission this profile recorded since ``since``."""
+    try:
+        rows = db._read_all("SELECT family, decided_at FROM quota_admissions WHERE reason LIKE ? "
+                            "AND outcome<>'abandoned' AND decided_at>=?", (PACE_REASON + "%", since))
+    except Exception as exc:
+        raise StoreDown(str(exc)) from exc
+    return [(row[0], float(row[1])) for row in rows]
+
+
+def _readings(work: Work, config: Mapping[str, Any], db: Any, now: datetime,
+              read_pools: Optional[Callable[[], Mapping[str, quota_pacing.PoolReading]]]) -> dict[str, quota_pacing.PoolReading]:
+    if work.band <= 1 or len(work.chain) < 2:
+        return {}
+    readings = dict(read_pools() if read_pools is not None else quota_pacing.read_pools(config, now))
+    observed = [w.observed_at.timestamp() for r in readings.values() for w in r.windows if w.observed_at is not None]
+    if not observed:
+        return readings
+    try:
+        return quota_pacing.apply_burst(readings, _paced_admissions(db, min(observed)))
+    except StoreDown:
+        return {}  # burst control unavailable: chain order rather than a pick on a stale count
+
+
+def admit(work: Work, config: Mapping[str, Any], db: Any, read_pools: Optional[Callable[[], Any]] = None,
+          *, now: Optional[datetime] = None) -> Admitted:
+    """Resolve one logical execution's route. A replay reuses the durable record (no re-roll). Otherwise
+    ``pace_pick`` chooses among the mapping's band and the pick is stored; the route that comes back from
+    the store is the answer, so racing starts agree. Store or quota trouble leaves the first entry."""
+    if not enabled(config) or work.explicit_pin or work.default is None:
+        return Admitted(None, "explicit_pin" if work.explicit_pin else "unmanaged", None)
+    if work.role in quota_pacing.PROTECTED_ROLES or not work.default.family:
+        return Admitted(None, "protected_role" if work.role in quota_pacing.PROTECTED_ROLES else "unclassified", None)
     if not work.key or not work.session_id:
-        return Admitted(fenced_default(work), "no_execution_identity", None)
+        return Admitted(work.default, "no_execution_identity", None)
     key = admission_key(work.surface, work.key)
     store_ok = True
     try:
         row = lookup(db, key, work.session_id)
     except ForeignOwner as exc:
         logger.warning("quota admission collision for %s: %s", key, exc)
-        return Admitted(fenced_default(work), "foreign_owner", None)
+        return Admitted(work.default, "foreign_owner", None)
     except StoreDown as exc:
         logger.warning("quota admission store unavailable for %s: %s", key, exc)
         row, store_ok = None, False
     if row is not None:
         return Admitted(_row_route(row), "replayed", row["execution_id"], reused=True)
-    state = read_state(store_ok)
-    pick = _pick(work.surface, work, config, state)
-    route = pick.route or fenced_default(work)
-    logger.info("quota admission %s surface=%s role=%s reason=%s family=%s", key, work.surface.value, work.role,
-                pick.reason, route.family.value if route else None)
-    if route is None:
-        return Admitted(None, pick.reason, None)
     if not store_ok:
-        # A non-Grok default needs no record to be safe; Grok never runs without one.
-        return Admitted(route, pick.reason, None)
-    reading = state.readings[-1] if state.readings else None
+        return Admitted(work.default, "store_down", None)
+    pick = _pick(work, config, _readings(work, config, db, now or quota_pacing.now_utc(), read_pools))
+    if pick.route is None:
+        return Admitted(None, pick.reason, None)
     try:
-        execution_id = record(db, key, work.surface, work.session_id, route, pick.reason, pick.decision, reading)
+        stored = record(db, key, work.surface, work.session_id, pick.route, pick.reason)
     except StoreDown as exc:
-        logger.warning("quota admission %s not recorded (%s); refusing Grok", key, exc)
-        return Admitted(fenced_default(work), "store_down", None)
-    return Admitted(route, pick.reason, execution_id)
+        logger.warning("quota admission %s not recorded (%s); starting on the first entry", key, exc)
+        return Admitted(work.default, "store_down", None)
+    logger.info("quota admission %s surface=%s role=%s reason=%s pool=%s", key, work.surface.value, work.role,
+                pick.reason, stored.route.family)
+    return Admitted(stored.route, pick.reason, stored.execution_id)
 
 
-# ── quota observation (burn state + shared run.lock) ─────────────────────────────────────────────
+@dataclass(frozen=True, slots=True)
+class GoalOwner:
+    """The session or card that owns a goal loop: its admission key and mapping, and whether it is background."""
 
-@contextmanager
-def _shared_lock(path: Path) -> Iterator[bool]:
-    try:
-        import fcntl  # POSIX only: without it the burn lock cannot be shared, so Grok stays refused
-    except ImportError:
-        yield False
-        return
-    try:
-        handle = open(path, "a+", encoding="utf-8")
-    except OSError:
-        yield False
-        return
-    try:
-        fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
-    except OSError:
-        handle.close()
-        yield False
-        return
-    try:
-        yield True
-    finally:
-        fcntl.flock(handle, fcntl.LOCK_UN)
-        handle.close()
+    surface: Surface
+    key: tuple[str, ...]
+    session_id: Optional[str]
+    role: str
+    background: bool
 
 
-def _burn_dir(config: Mapping[str, Any]) -> Path:
-    from hermes_constants import get_hermes_home
-    grok = _settings(config).get("grok")
-    configured = str(grok.get("state_dir") or "").strip() if isinstance(grok, Mapping) else ""
-    return Path(configured).expanduser() if configured else get_hermes_home() / "state" / "quota-burn"
+def admit_goal_loop(owner: GoalOwner, chain: MappingChain, config: Mapping[str, Any], db: Any,
+                    read_pools: Optional[Callable[[], Any]] = None) -> Admitted:
+    """Goal-loop start. A goal is paced only when its owner is a background role, using the owner's
+    mapping, and the loop continues the owner's own stored admission: the same route and execution id,
+    never a second pick for a session that is already running."""
+    if not owner.background:
+        return Admitted(None, "attended_goal", None)
+    work = Work(owner.surface, owner.key, owner.role or chain.name, owner.session_id, False, chain.routes, chain.band)
+    return admit(work, config, db, read_pools)
 
 
-def _parse_time(value: Any) -> Optional[datetime]:
-    try:
-        parsed = datetime.fromisoformat(str(value))
-    except (TypeError, ValueError):
-        return None
-    return parsed if parsed.utcoffset() is not None else None
-
-
-def read_quota_state(config: Mapping[str, Any], *, store_ok: bool, now: Optional[datetime] = None,
-                     credentials: Any = None) -> QuotaState:
-    """Read the Grok pool under the burn job's ``run.lock`` (shared). The fence holds only when the
-    state file says ``writes_fenced`` and no burn record is active or pending (D6)."""
-    now = now or datetime.now(UTC)
-    grok = grok_route(config)
-    raw = _settings(config).get("grok")
-    settings: Mapping[str, Any] = raw if isinstance(raw, Mapping) else {}
-    base = QuotaState(now=now, store_ok=store_ok, grok=grok)
-    try:
-        interval = timedelta(seconds=float(settings.get("poll_interval_seconds", 300)))
-    except (TypeError, ValueError, OverflowError):
-        return base
-    if interval <= timedelta(0):
-        return base
-    directory = _burn_dir(config)
-    with _shared_lock(directory / "run.lock") as locked:
-        if not locked:
-            return base
-        try:
-            state = json.loads((directory / "state.json").read_text(encoding="utf-8-sig"))
-        except (OSError, ValueError):
-            return base
-    pools = state.get("pools") if isinstance(state, dict) else None
-    if not isinstance(pools, dict) or not isinstance(pools.get("grok"), dict):
-        return base
-    pool = pools["grok"]
-    records = []
-    for entry in pools.values():
-        if not isinstance(entry, dict) or not isinstance(entries := entry.get("records", {}), dict):
-            return base
-        if not all(isinstance(record, dict) for record in entries.values()):
-            return base
-        records.extend(entries.values())
-    fence_ok = state.get("writes_fenced") is True and not any(r.get("active") or r.get("pending") for r in records)
-    reset = _parse_time(pool.get("samples_reset"))
-    readings: list[QuotaReading] = []
-    samples = pool.get("samples")
-    if reset is None or not isinstance(samples, list):
-        return base
-    for sample in samples[-2:]:
-        if not isinstance(sample, list) or len(sample) != 2 or any(type(v) not in (int, float) for v in sample):
-            return base
-        try:
-            observed = datetime.fromtimestamp(sample[0], UTC)
-        except (ValueError, OverflowError, OSError):
-            return base
-        readings.append(QuotaReading("grok", reset, observed, sample[1]))
-    included, cooldown = _credential_state(grok, credentials)
-    return QuotaState(now=now, readings=tuple(readings), interval=interval, account="grok",
-                      lane_included=included, cooldown=cooldown, short_headroom=None,
-                      fence_ok=fence_ok, store_ok=store_ok, grok=grok)
-
-
-def _credential_state(grok: Optional[Route], credentials: Any) -> tuple[bool, bool]:
-    """(included lane verified, cooldown active) for the Grok credential; unknown fails closed."""
-    if grok is None or grok.lane is not Lane.INCLUDED:
-        return False, True
-    if credentials is not None:
-        return bool(credentials[0]), bool(credentials[1])
-    try:
-        from agent.credential_pool import load_pool
-        pool = load_pool(grok.provider)
-        if not pool.has_credentials():
-            return False, True
-        return True, not pool.has_available(model=grok.model)
-    except Exception:
-        logger.debug("grok credential state unreadable", exc_info=True)
-        return False, True
-
-
-# ── family / lane guard ──────────────────────────────────────────────────────────────────────────
+# ── billing-lane guard ──────────────────────────────────────────────────────────────────────────
 
 @dataclass(slots=True)
 class Fence:
-    """The admitted family, model and lane an agent's automatic recovery must preserve."""
+    """Automatic recovery stays on included-lane entries: a paced session falls back along its chain, never to a paid one."""
 
     route: Route
     config: Mapping[str, Any] = field(default_factory=dict)
 
     def allows(self, provider: str, model: str) -> bool:
-        from hermes_cli.fallback_config import same_fallback_model
-        family, lane = classify(provider, model, self.config)
-        return (family is self.route.family and lane is Lane.INCLUDED
-                and same_fallback_model(self.route.model, str(model or "")))
+        _, lane, _ = classify(provider, model, self.config)
+        return lane is Lane.INCLUDED
 
     def filter(self, chain: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
         return [dict(e) for e in chain if isinstance(e, Mapping)
@@ -543,8 +493,9 @@ def pin_payload(pin: Optional[AgentPin]) -> Optional[dict[str, Any]]:
     if pin is None:
         return None
     route = pin.route
-    return {"route": None if route is None else {"family": route.family.value, "provider": route.provider,
-                                                 "model": route.model, "lane": route.lane.value},
+    return {"route": None if route is None else {"family": route.family, "provider": route.provider,
+                                                 "model": route.model, "lane": route.lane.value,
+                                                 "reasoning_effort": route.reasoning_effort},
             "execution_id": pin.execution_id, "owner_key": list(pin.owner_key)}
 
 
@@ -554,7 +505,7 @@ def pin_from_payload(payload: Any, config: Mapping[str, Any]) -> Optional[AgentP
     raw = payload.get("route")
     route = None
     if isinstance(raw, Mapping):
-        route = Route(Family(raw["family"]), raw["provider"], raw["model"], Lane(raw["lane"]))
+        route = Route(raw["family"], raw["provider"], raw["model"], Lane(raw["lane"]), raw.get("reasoning_effort"))
     return AgentPin(route, payload.get("execution_id"), dict(config), tuple(payload.get("owner_key") or ()))
 
 
@@ -573,7 +524,7 @@ def recovery_allowed(agent: Any, provider: str, model: str) -> bool:
         return True
     allowed = fence.allows(provider, model)
     if not allowed:
-        logger.warning("quota fence refused %s/%s for a %s session", provider, model, fence.route.family.value)
+        logger.warning("quota fence refused %s/%s for a %s session", provider, model, fence.route.family)
     return allowed
 
 

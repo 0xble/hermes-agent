@@ -2450,12 +2450,16 @@ class _CronAgentSetup:
     credential_pool: Any = None
     fallback_notice: Optional[str] = None
     quota_pin: Any = None
+    quota_chain: Any = None
+
+
+CRON_MAPPING = "automation"
 
 
 def _admit_cron_route(job: dict, job_id: str, jc: _CronJobConfig, setup: _CronAgentSetup,
                       session_db: Any = None) -> _CronJobConfig:
-    """Session-start family pick for one fire, before resolution walks any fallback chain. A
-    refusal installs the fenced non-Grok default as the automatic pin (plan Definitions, R3-01)."""
+    """Session-start pace pick for one fire, before resolution walks any fallback chain. An unpinned job
+    runs the ``automation`` mapping when one is configured, and is paced among that mapping's band."""
     from agent import quota_routing as qr
     if not qr.enabled(jc.cfg) or _job_route_pinned(job):
         return jc
@@ -2464,13 +2468,20 @@ def _admit_cron_route(job: dict, job_id: str, jc: _CronJobConfig, setup: _CronAg
     owns_execution = execution is not None and execution[2] == job_id and bool(execution[3])
     model_cfg = jc.model_cfg if isinstance(jc.model_cfg, dict) else {}
     provider = jc.cron_default_provider or str(model_cfg.get("provider") or "")
-    default = qr.route_for(provider, jc.model, jc.cfg)
+    from hermes_cli.kanban_mapping import mapping_names
+    chain = (qr.chain_for_mapping(CRON_MAPPING, jc.cfg, provider) if CRON_MAPPING in mapping_names(jc.cfg)
+             else qr.single_chain(provider, jc.model, jc.cfg))
     key = (job_id, str(execution[3])) if owns_execution else ()
-    work = qr.Work(qr.Surface.CRON, key, "cron", execution[1] if owns_execution else None, False, default)
-    # The run's canonical owner store; without one the admission refuses Grok (store_down).
-    admitted = qr.admit(work, jc.cfg, session_db, lambda ok: qr.read_quota_state(jc.cfg, store_ok=ok))
+    work = qr.Work(qr.Surface.CRON, key, chain.name or "cron", execution[1] if owns_execution else None, False,
+                   chain.routes, chain.band)
+    # The run's canonical owner store; without one the session starts on the chain's first entry.
+    admitted = qr.admit(work, jc.cfg, session_db)
     setup.quota_pin = qr.agent_pin(admitted, jc.cfg, work.key)
     route = qr.require_route(admitted)
+    if route is None:
+        return jc
+    if chain.name:
+        setup.quota_chain = chain.fallbacks(route)
     return replace(jc, model=route.model, cron_default_provider=route.provider, route=None)
 
 
@@ -2508,7 +2519,7 @@ def _resolve_cron_agent_setup(job: dict, job_id: str, job_name: str, jc, session
     )
     # Mid-run provider ladder: same rule as resolution above. A pinned job cannot
     # borrow the global chain, but may use the explicitly declared cron chain.
-    setup.fallback_model = _job_fallback_chain(job, _cfg)
+    setup.fallback_model = setup.quota_chain if setup.quota_chain is not None else _job_fallback_chain(job, _cfg)
     if setup.quota_pin is not None and setup.quota_pin.route is not None:
         from agent.quota_routing import Fence
         setup.fallback_model = Fence(setup.quota_pin.route, _cfg).filter(setup.fallback_model or [])
