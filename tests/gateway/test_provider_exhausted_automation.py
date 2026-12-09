@@ -90,7 +90,7 @@ async def _drive(tmp_path, monkeypatch, result_for_first_run):
 
 @pytest.mark.asyncio
 async def test_the_226344_receipt_is_requeued_with_backoff_then_delivered_once(tmp_path, monkeypatch):
-    runner, authority, ref, clock, seen = await _drive(
+    _runner, authority, ref, clock, seen = await _drive(
         tmp_path, monkeypatch, _receipt_226344(failure_resets_at=1000.0 + 120))
     try:
         live = authority.sessions[ref.session_id]
@@ -123,7 +123,7 @@ async def _always_exhausted(_event):
 @pytest.mark.asyncio
 async def test_a_failed_turn_that_ran_tools_is_not_requeued_and_leaves_a_recovery_note(tmp_path, monkeypatch):
     ran_tools = _receipt_226344(messages=[_TOOL_CALL, _TOOL_ROW, dict(_BOUNDARY)])
-    runner, authority, ref, _clock, seen = await _drive(tmp_path, monkeypatch, ran_tools)
+    _runner, authority, ref, _clock, seen = await _drive(tmp_path, monkeypatch, ran_tools)
     try:
         live = authority.sessions[ref.session_id]
         row, _ = await authority._claim_next(ref, live)
