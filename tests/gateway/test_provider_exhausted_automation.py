@@ -99,7 +99,7 @@ async def test_the_226344_receipt_is_requeued_with_backoff_then_delivered_once(t
         queued, = list_session_admissions(authority.db, session_id=ref.session_id)
         assert queued['admission_id'] == row['admission_id'] and queued['status'] == 'queued'
         # Floored at the provider's own reset, not retried inside the outage.
-        assert retry_state(authority.db, row['admission_id']) == {'attempt': 1, 'since': 1000.0, 'due_at': 1120.0}
+        assert retry_state(authority.db, row['admission_id']) == {'attempt': 1, 'exhausted': True, 'due_at': 1120.0}
         assert seen == []
 
         clock.now = 1119.0
@@ -111,25 +111,6 @@ async def test_the_226344_receipt_is_requeued_with_backoff_then_delivered_once(t
         settled = get_session_admission(authority.db, admission_id=row['admission_id'])
         assert (settled['status'], settled['outcome']) == ('terminal', 'completed')
         assert retry_state(authority.db, row['admission_id']) == {}
-    finally:
-        authority.db.close()
-
-
-@pytest.mark.asyncio
-async def test_repeated_exhaustion_backs_off_longer_on_the_same_admission(tmp_path, monkeypatch):
-    runner, authority, ref, clock, _seen = await _drive(tmp_path, monkeypatch, _receipt_226344())
-    try:
-        live = authority.sessions[ref.session_id]
-        delays = []
-        for _ in range(3):
-            row, _ = await authority._claim_next(ref, live)
-            from gateway.session_results import execution_result  # noqa: F401
-            runner._handle_message = _always_exhausted
-            assert await authority._execute_claimed(ref, live, row) == (None, 'deferred')
-            state = retry_state(authority.db, row['admission_id'])
-            delays.append(state['due_at'] - clock.now)
-            clock.now = state['due_at']
-        assert delays == [60.0, 120.0, 240.0]
     finally:
         authority.db.close()
 
@@ -165,13 +146,13 @@ async def test_a_failed_turn_that_ran_tools_is_not_requeued_and_leaves_a_recover
 
 
 @pytest.mark.asyncio
-async def test_an_outage_past_the_window_stops_re_offering_and_leaves_a_recovery_note(tmp_path, monkeypatch):
+async def test_a_second_exhaustion_is_not_re_offered_and_leaves_a_recovery_note(tmp_path, monkeypatch):
     runner, authority, ref, clock, seen = await _drive(tmp_path, monkeypatch, _receipt_226344())
     try:
         live = authority.sessions[ref.session_id]
         row, _ = await authority._claim_next(ref, live)
         assert await authority._execute_claimed(ref, live, row) == (None, 'deferred')
-        clock.now += retry._EXHAUSTION_WINDOW_S + 1
+        clock.now = retry_state(authority.db, row['admission_id'])['due_at']
         runner._handle_message = _always_exhausted
         row, _ = await authority._claim_next(ref, live)
         response, outcome = await authority._execute_claimed(ref, live, row)

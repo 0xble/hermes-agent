@@ -17,12 +17,10 @@ from hermes_state_runtime import RuntimeStoreError, _admission, _epoch
 
 _PREFIX = 'automation_refusal:'
 _WRITE_RETRY_MIN_S, _WRITE_RETRY_MAX_S = 0.25, 5.0
-# A turn that ended on provider exhaustion before any tool ran is re-offered with a longer clock than a
-# local refusal: the provider's own reset (capped) sets the floor, and the same admission stops being
-# re-offered once the outage outlives a day, so a permanently dead route cannot cycle forever.
+# A turn that ended on provider exhaustion before any tool ran is re-offered ONCE, after a cooldown
+# floored at the provider's own reset (capped). A second exhaustion settles it with a recovery note.
 _EXHAUSTION_REASONS = frozenset({'rate_limit', 'upstream_rate_limit', 'billing', 'overloaded'})
-_EXHAUSTION_BASE_S, _EXHAUSTION_MAX_S, _EXHAUSTION_RESET_CAP_S = 60.0, 900.0, 1800.0
-_EXHAUSTION_WINDOW_S = 24 * 3600.0
+_EXHAUSTION_COOLDOWN_S, _EXHAUSTION_RESET_CAP_S = 60.0, 1800.0
 
 
 def held_runtime_refusal(event, result):
@@ -41,7 +39,7 @@ async def defer_claimed_refusal(authority, ref, row, result):
     from gateway.session_runtime_workers import tracked_write
     runtime_refusal = isinstance(result, dict) and result.get('pre_execution_runtime_refusal')
     unseen = _unseen_delegation_result(row, result)
-    exhausted = await _exhausted_and_in_window(authority, row, result)
+    exhausted = await _exhausted_not_yet_re_offered(authority, row, result)
     if not (runtime_refusal or unseen or exhausted):
         # A claim does not prove execution. Keep the attempt count until the executor
         # succeeds, so repeated refusals grow the same admission's backoff.
@@ -73,11 +71,11 @@ async def defer_claimed_refusal(authority, ref, row, result):
     raise AutomationRuntimeDeferred()
 
 
-async def _exhausted_and_in_window(authority, row, result):
+async def _exhausted_not_yet_re_offered(authority, row, result):
     if not provider_exhausted_unexecuted(result):
         return False
     state = await asyncio.to_thread(retry_state, authority.db, row['admission_id'])
-    return time.time() - state.get('since', time.time()) <= _EXHAUSTION_WINDOW_S
+    return not state.get('exhausted')
 
 
 def provider_exhausted_unexecuted(result: object) -> bool:
@@ -121,7 +119,7 @@ def _only_input_and_failure_boundary(result: dict) -> bool:
 
 def exhausted_automation_notice(result: object, row) -> str | None:
     """The transcript notice for an unattended turn settled ``failed`` on provider exhaustion that
-    will not be re-offered (it ran tools, or the outage outlived the retry window), else None."""
+    will not be re-offered (it ran tools, or its one re-offer also hit the limit), else None."""
     if not (isinstance(result, dict) and result.get('failed')
             and result.get('failure_reason') in _EXHAUSTION_REASONS and is_automation(row)):
         return None
@@ -253,11 +251,12 @@ def _record_refusal(authority, ref, row, *, retried=False, exhausted=None):
         if exhausted is None:
             attempt = min(4, int(prior.get('attempt', 0)) + 1) if old else 1
             state = {'attempt': attempt, 'due_at': now + min(60.0, 10.0 * 2 ** (attempt - 1))}
+            if prior.get('exhausted'):
+                state['exhausted'] = True
         else:
             from hermes_state_runtime import _archive_unstarted_turn
-            attempt = min(10, int(prior.get('attempt', 0)) + 1)
-            state = {'attempt': attempt, 'since': prior.get('since', now),
-                     'due_at': now + _exhaustion_delay(attempt, exhausted.get('failure_resets_at'), now)}
+            state = {'attempt': int(prior.get('attempt', 0)) + 1, 'exhausted': True,
+                     'due_at': now + _exhaustion_cooldown(exhausted.get('failure_resets_at'), now)}
             if type(row.get('transcript_mark')) is int:
                 _archive_unstarted_turn(authority.db, conn, row['target_session_id'], row['transcript_mark'])
         conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?) '
@@ -267,9 +266,9 @@ def _record_refusal(authority, ref, row, *, retried=False, exhausted=None):
     return authority.db._execute_write(write)
 
 
-def _exhaustion_delay(attempt, resets_at, now):
-    """Exponential backoff, floored at the provider's reported reset (capped, never exceeding it)."""
-    delay = min(_EXHAUSTION_MAX_S, _EXHAUSTION_BASE_S * 2 ** (attempt - 1))
+def _exhaustion_cooldown(resets_at, now):
+    """The fixed cooldown, floored at the provider's reported reset (capped)."""
+    delay = _EXHAUSTION_COOLDOWN_S
     if isinstance(resets_at, (int, float)) and not isinstance(resets_at, bool):
         delay = max(delay, min(resets_at - now, _EXHAUSTION_RESET_CAP_S))
     return delay
