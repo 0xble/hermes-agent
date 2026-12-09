@@ -43,8 +43,10 @@ def build_kanban_policy(connection, params, config):
             if bound and json.loads(bound[0])['request_id'] != 'kanban:' + json.dumps([board, task.id, task.current_run_id], separators=(',', ':')):
                 raise RuntimeStoreError('stale_kanban_claim')
             context = kb.build_worker_context(conn, task.id)
-            from hermes_cli.kanban_launch_check import effective_priority, level_for
-            card_level = level_for(effective_priority(conn, task.id, task.priority))
+            from hermes_cli import kanban_launch_check as klc
+            # Only with the launch check on does a P0 or P1 card spend the proxy's reserve.
+            card_level = (klc.level_for(klc.effective_priority(conn, task.id, task.priority))
+                          if klc.enabled(config) else None)
             checkpoint = _prior_checkpoint(conn, task)
             skills = list(task.skills or ())
             if kb._retry_status_for_run(conn, task.id, task.current_run_id) == 'review':

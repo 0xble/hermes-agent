@@ -90,7 +90,7 @@ Contract tests: `tests/hermes_cli/test_kanban_host_cap.py`, `tests/hermes_cli/ka
   when upstream ships an equivalent key.
 - With `kanban.launch_check.enabled`, a ready or review card launches only when 1 model on its
   chain has usage its level may spend (`hermes_cli/kanban_launch_check.py`). Levels sit on the
-  numeric priority: P0 100, P1 75, P2 50, P3 0, P4 -50. P0 and P1 may spend the reserve, and their
+  numeric priority: P0 200, P1 150, P2 50, P3 0, P4 -50. P0 and P1 may spend the reserve, and their
   turns send the `interactive` request class so CLIProxyAPI's floor admits them. P2 to P4 launch
   only above the weekly reserve and the 5-hour share held back for chats. P4 launches only on
   usage about to expire or at night. Usage comes from the shared cooldown store (429 resets,

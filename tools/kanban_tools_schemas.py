@@ -439,7 +439,7 @@ KANBAN_CREATE_SCHEMA = _schema(
                 "Defaults to HERMES_TENANT env if set."
         )),
         "priority": _prop("integer", (
-                "Priority level; higher runs sooner. P0 Critical 100, P1 Urgent 75, "
+                "Priority level; higher runs sooner. P0 Critical 200, P1 Urgent 150, "
                 "P2 High 50, P3 Normal 0 (default), P4 Low -50. Only P0 and P1 may "
                 "spend the reserved model usage."
         )),

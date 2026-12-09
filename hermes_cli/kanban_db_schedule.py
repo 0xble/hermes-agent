@@ -93,8 +93,9 @@ def wake_due_scheduled(conn: sqlite3.Connection, now: int) -> int:
         if landing == "ready" and payload.get("retry_status") == "review":
             # A rate-limited reviewer wakes back into its own lane, never the implementation's.
             landing = "review"
-        # A quota-wall park never counted a failure, so its wake must not forgive earlier ones.
-        reset = "" if payload.get("reason") == "rate_limited" else (
+        # A quota-wall or launch-check park never counted a failure, so its wake must not
+        # forgive earlier ones.
+        reset = "" if payload.get("reason") in ("rate_limited", "launch_check") else (
             ", consecutive_failures = 0, last_failure_error = NULL")
         conn.execute(
             "UPDATE tasks SET status = ?, scheduled_until = NULL, current_run_id = NULL"

@@ -66,11 +66,11 @@ def cpa(monkeypatch):
 # ── levels and the reserve ──────────────────────────────────────────────────────────────────────
 
 def test_levels_map_existing_priority_numbers():
-    assert [klc.level_for(p) for p in (100, 80, 75, 50, 10, 0, -1, -50)] == [
-        "P0", "P1", "P1", "P2", "P3", "P3", "P4", "P4"]
+    assert [klc.level_for(p) for p in (200, 160, 150, 100, 50, 10, 0, -1, -50)] == [
+        "P0", "P1", "P1", "P2", "P2", "P3", "P3", "P4", "P4"]
 
 
-@pytest.mark.parametrize("priority,launch", [(100, True), (75, True), (50, False), (0, False)])
+@pytest.mark.parametrize("priority,launch", [(200, True), (150, True), (50, False), (0, False)])
 def test_only_p0_and_p1_spend_the_weekly_reserve(kanban_home, cpa, priority, launch):
     cpa["files"] = [_claude("a", week=0.8)]  # 20% left, under the 30% reserve
     verdict = klc.check(_task(priority), _config(), now=NOW)
@@ -93,13 +93,13 @@ def test_five_hour_share_is_held_back_for_chats(kanban_home, cpa):
     cpa["files"] = [_claude("a", week=0.1, five=0.75)]
     verdict = klc.check(_task(0), _config(), now=NOW)
     assert (verdict.launch, verdict.reset_at) == (False, pytest.approx(NOW + 3600))
-    assert klc.check(_task(100), _config(), now=NOW).launch is True
+    assert klc.check(_task(200), _config(), now=NOW).launch is True
 
 
 def test_unavailable_credential_parks_until_next_retry(kanban_home, cpa):
     retry = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(NOW + 900))
     cpa["files"] = [_claude("a", week=0.1, unavailable=True, next_retry_after=retry)]
-    verdict = klc.check(_task(100), _config(), now=NOW)
+    verdict = klc.check(_task(200), _config(), now=NOW)
     assert (verdict.launch, verdict.reset_at) == (False, pytest.approx(NOW + 900))
 
 
@@ -126,7 +126,7 @@ def test_other_provider_parks_until_its_429_reset(kanban_home, cpa):
     config["model"] = {"default": "glm-5", "provider": "custom", "base_url": "http://127.0.0.1:9/v1"}
     arm_cooldown(("custom", "http://127.0.0.1:9/v1", "glm-5"), reason="rate_limit",
                  reset_at=NOW + 1800)
-    verdict = klc.check(_task(100), config, now=NOW)
+    verdict = klc.check(_task(200), config, now=NOW)
     assert (verdict.launch, verdict.reset_at) == (False, pytest.approx(NOW + 1800))
     assert verdict.overload_only is False
 
@@ -190,10 +190,19 @@ def test_pin_records_reason_and_clears_on_completion(kanban_home):
 
 # ── park and wake ───────────────────────────────────────────────────────────────────────────────
 
+def _scope(config):
+    import contextlib
+
+    @contextlib.contextmanager
+    def scope(_assignee):
+        yield config
+    return scope
+
+
 def _walled(monkeypatch, *, reset=NOW + 7200, launch=False):
     verdict = klc.Verdict(launch, "P3", reset_at=reset, reason="claude: walled")
     monkeypatch.setattr(klc, "check", lambda *_a, **_k: verdict)
-    monkeypatch.setattr(kbd, "_assignee_config", lambda _a: _config())
+    monkeypatch.setattr(kbd, "_assignee_scope", _scope(_config()))
     return verdict
 
 
@@ -229,7 +238,7 @@ def test_raising_priority_clears_the_park(kanban_home, monkeypatch):
     with kbc.connect() as conn:
         tid = kb.create_task(conn, title="walled", assignee="default")
         kbd.dispatch_once(conn, spawn_fn=lambda *a, **k: None)
-        assert kb.edit_task(conn, tid, priority=100)
+        assert kb.edit_task(conn, tid, priority=200)
         assert (_get(conn, tid).scheduled_until or 0) <= int(time.time())
         kb.recompute_ready(conn)
         assert _get(conn, tid).status == "ready"
@@ -238,26 +247,121 @@ def test_raising_priority_clears_the_park(kanban_home, monkeypatch):
 def test_blocker_inherits_the_waiting_cards_priority(kanban_home):
     with kbc.connect() as conn:
         blocker = kb.create_task(conn, title="blocker", assignee="a", priority=0)
-        waiting = kb.create_task(conn, title="waiting", assignee="a", priority=100,
+        waiting = kb.create_task(conn, title="waiting", assignee="a", priority=200,
                                  parents=[blocker])
         assert _get(conn, waiting).status == "todo"
-        assert klc.effective_priority(conn, blocker, 0) == 100
+        assert klc.effective_priority(conn, blocker, 0) == 200
 
 
-def test_urgent_card_with_every_pool_empty_messages_once(kanban_home, monkeypatch):
+def test_urgent_card_with_every_pool_empty_messages_once_per_wall(kanban_home, monkeypatch):
+    calls, code = [], {"rc": 1}
+    monkeypatch.setattr(klc.subprocess, "run",
+                        lambda argv, **_k: calls.append(argv) or SimpleNamespace(returncode=code["rc"]))
+    cfg = klc.settings(_config(notify_command="notify push"))
+    routes = [{"model": "claude-opus-5-5", "usable": False}]
+    verdict = klc.Verdict(False, "P0", reset_at=NOW + 7200, reason="walled", routes=routes)
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="incident", assignee="a", priority=200)
+        task = kb.get_task(conn, tid)
+        # A failed send is not recorded, so the next park tries again.
+        assert klc.notify_pool_empty(conn, task, verdict, cfg, int(NOW + 7201)) is False
+        code["rc"] = 0
+        assert klc.notify_pool_empty(conn, task, verdict, cfg, int(NOW + 7201)) is True
+        assert "earliest reset" in calls[-1][calls[-1].index("--message") + 1]
+        # The same wall re-parked an hour later (unknown reset) does not message again.
+        unknown = klc.Verdict(False, "P0", reset_at=None, reason="walled", routes=routes)
+        assert klc.notify_pool_empty(conn, task, unknown, cfg, int(NOW + 10800)) is False
+        assert len(calls) == 2
+        p3 = klc.Verdict(False, "P3", reset_at=NOW + 7200, reason="walled", routes=routes)
+        assert klc.notify_pool_empty(conn, task, p3, cfg, int(NOW + 9000)) is False
+
+
+def test_unknown_reset_says_so(kanban_home, monkeypatch):
     calls = []
     monkeypatch.setattr(klc.subprocess, "run",
                         lambda argv, **_k: calls.append(argv) or SimpleNamespace(returncode=0))
     cfg = klc.settings(_config(notify_command="notify push"))
-    verdict = klc.Verdict(False, "P0", reset_at=NOW + 7200, reason="walled")
+    verdict = klc.Verdict(False, "P1", reset_at=None, reason="walled", routes=[{"model": "m"}])
     with kbc.connect() as conn:
-        tid = kb.create_task(conn, title="incident", assignee="a", priority=100)
-        task = kb.get_task(conn, tid)
-        assert klc.notify_pool_empty(conn, task, verdict, cfg, int(NOW + 7201)) is True
-        assert klc.notify_pool_empty(conn, task, verdict, cfg, int(NOW + 7201)) is False
-        assert len(calls) == 1 and "earliest reset" in calls[0][calls[0].index("--message") + 1]
-        p3 = klc.Verdict(False, "P3", reset_at=NOW + 7200, reason="walled")
-        assert klc.notify_pool_empty(conn, task, p3, cfg, int(NOW + 9000)) is False
+        tid = kb.create_task(conn, title="waiting", assignee="a", priority=150)
+        assert klc.notify_pool_empty(conn, kb.get_task(conn, tid), verdict, cfg, int(NOW + 3600))
+    message = calls[0][calls[0].index("--message") + 1]
+    assert "No reset time is known" in message and "earliest reset" not in message
+
+
+def test_launch_check_wake_keeps_failure_history(kanban_home, monkeypatch):
+    _walled(monkeypatch, reset=NOW - 10)
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="walled", assignee="default")
+        conn.execute("UPDATE tasks SET consecutive_failures = 2, last_failure_error = 'boom' "
+                     "WHERE id = ?", (tid,))
+        kbd.dispatch_once(conn, spawn_fn=lambda *a, **k: None)
+        conn.execute("UPDATE tasks SET scheduled_until = ? WHERE id = ?", (int(NOW) - 1, tid))
+        kb.recompute_ready(conn)
+        task = _get(conn, tid)
+        assert task.status == "ready" and task.consecutive_failures == 2
+
+
+def test_check_error_launches_the_card(kanban_home, monkeypatch):
+    def boom(*_a, **_k):
+        raise RuntimeError("check broke")
+    monkeypatch.setattr(klc, "check", boom)
+    monkeypatch.setattr(kbd, "_assignee_scope", _scope(_config()))
+    spawned = []
+    with kbc.connect() as conn:
+        kb.create_task(conn, title="card", assignee="default")
+        kbd.dispatch_once(conn, spawn_fn=lambda *a, **k: spawned.append(a))
+    assert len(spawned) == 1
+
+
+def test_walled_pin_released_at_dispatch_then_launches(kanban_home, monkeypatch):
+    verdict = klc.Verdict(True, "P3", reason="pinned walled", release_pin=True)
+    monkeypatch.setattr(klc, "check", lambda *_a, **_k: verdict)
+    monkeypatch.setattr(kbd, "_assignee_scope", _scope(_config()))
+    spawned = []
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="pinned", assignee="default")
+        kb.set_model_override(conn, tid, "minimax-m4", reason="long context")
+        kbd.dispatch_once(conn, spawn_fn=lambda *a, **k: spawned.append(a))
+        assert _get(conn, tid).model_override is None
+        assert conn.execute("SELECT 1 FROM task_events WHERE task_id=? AND kind='pin_released'",
+                            (tid,)).fetchone()
+    assert len(spawned) == 1
+
+
+def test_backoff_rate_limit_park_is_left_to_its_deadline(kanban_home, monkeypatch):
+    monkeypatch.setattr(klc, "check", lambda *_a, **_k: klc.Verdict(True, "P3", reason="ok"))
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="backoff", assignee="default")
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET status='scheduled', scheduled_until=? WHERE id=?",
+                         (int(NOW) + 600, tid))
+            kb._append_event(conn, tid, "scheduled", {"reason": "rate_limited", "source": "backoff",
+                                                      "retry_status": "ready"})
+        assert klc.recheck_parks(conn, _config(), now=NOW, force=True) == []
+
+
+def test_recheck_throttle_is_per_board(kanban_home, monkeypatch, tmp_path):
+    import sqlite3
+    monkeypatch.setattr(klc, "_LAST_RECHECK", {})
+    monkeypatch.setattr(klc, "parked_cards", lambda _c: [])
+    a, b = sqlite3.connect(tmp_path / "a.db"), sqlite3.connect(tmp_path / "b.db")
+    klc.recheck_parks(a, _config(), now=NOW)
+    assert set(klc._LAST_RECHECK) == {klc._db_key(a)}
+    klc.recheck_parks(b, _config(), now=NOW + 1)
+    assert set(klc._LAST_RECHECK) == {klc._db_key(a), klc._db_key(b)}
+
+
+def test_failed_proxy_read_is_cached_briefly(monkeypatch):
+    calls = []
+    monkeypatch.setattr(klc, "_CPA_CACHE", {"at": 0.0, "files": None, "url": "", "failed_at": 0.0})
+    monkeypatch.setattr(klc, "_fetch_cpa_files", lambda *_a: calls.append(1) or None)
+    cfg = {"cpa_url": "http://127.0.0.1:9"}
+    assert klc.read_cpa_files(cfg, now=NOW) is None
+    assert klc.read_cpa_files(cfg, now=NOW + 5) is None
+    assert len(calls) == 1
+    assert klc.read_cpa_files(cfg, now=NOW + klc._CPA_FAIL_TTL + 1) is None
+    assert len(calls) == 2
 
 
 # ── request class ───────────────────────────────────────────────────────────────────────────────
@@ -275,5 +379,5 @@ def test_dispatch_runs_a_blocker_at_its_waiting_cards_priority(kanban_home):
     with kbc.connect() as conn:
         older = kb.create_task(conn, title="older p2", assignee="default", priority=50)
         blocker = kb.create_task(conn, title="blocker", assignee="default", priority=0)
-        kb.create_task(conn, title="waiting", assignee="default", priority=100, parents=[blocker])
+        kb.create_task(conn, title="waiting", assignee="default", priority=200, parents=[blocker])
         assert [row["id"] for row in kbd._lane_rows(conn, "ready")] == [blocker, older]

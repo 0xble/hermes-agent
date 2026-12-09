@@ -21,6 +21,7 @@ launch only above it. P4 runs only on usage about to expire, or at night when sh
 
 from __future__ import annotations
 
+import contextlib
 import fnmatch
 import json
 import logging
@@ -34,20 +35,20 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Mapping, Optional, Sequence
+from typing import Any, Callable, ContextManager, Mapping, Optional, Sequence
 
 logger = logging.getLogger(__name__)
 
 # ── priority levels ─────────────────────────────────────────────────────────────────────────────
 # (level, lowest priority number at that level, may spend the reserve). Checked top-down.
 LEVELS: tuple[tuple[str, int, bool], ...] = (
-    ("P0", 100, True),
-    ("P1", 75, True),
+    ("P0", 200, True),
+    ("P1", 150, True),
     ("P2", 50, False),
     ("P3", 0, False),
     ("P4", -(2 ** 31), False),
 )
-LEVEL_PRIORITY = {"P0": 100, "P1": 75, "P2": 50, "P3": 0, "P4": -50}
+LEVEL_PRIORITY = {"P0": 200, "P1": 150, "P2": 50, "P3": 0, "P4": -50}
 LEVEL_NAMES = {"P0": "Critical", "P1": "Urgent", "P2": "High", "P3": "Normal", "P4": "Low"}
 RESERVE_LEVELS = frozenset(name for name, _, reserve in LEVELS if reserve)
 
@@ -141,9 +142,12 @@ class PoolVerdict:
     expiring: bool = False
 
 
-_CPA_CACHE: dict[str, Any] = {"at": 0.0, "files": None, "url": ""}
+_CPA_CACHE: dict[str, Any] = {"at": 0.0, "files": None, "url": "", "failed_at": 0.0}
 _CPA_LOCK = threading.Lock()
 _CPA_TTL = 60.0
+# A failed read (proxy down, no key) is remembered this long, so a tick over many ready cards
+# pays the timeout once instead of once per card.
+_CPA_FAIL_TTL = 30.0
 
 
 def _cpa_key(cfg: Mapping[str, Any]) -> str:
@@ -170,9 +174,21 @@ def read_cpa_files(cfg: Mapping[str, Any], *, now: Optional[float] = None,
     if not url:
         return None
     with _CPA_LOCK:
-        if (not fresh and _CPA_CACHE["files"] is not None and _CPA_CACHE["url"] == url
-                and now - _CPA_CACHE["at"] < _CPA_TTL):
-            return _CPA_CACHE["files"]
+        if _CPA_CACHE["url"] == url and not fresh:
+            if _CPA_CACHE["files"] is not None and now - _CPA_CACHE["at"] < _CPA_TTL:
+                return _CPA_CACHE["files"]
+            if now - _CPA_CACHE["failed_at"] < _CPA_FAIL_TTL:
+                return None
+    files = _fetch_cpa_files(cfg, url)
+    with _CPA_LOCK:
+        if files is None:
+            _CPA_CACHE.update(failed_at=now, url=url, files=None)
+        else:
+            _CPA_CACHE.update(at=now, files=files, url=url, failed_at=0.0)
+    return files
+
+
+def _fetch_cpa_files(cfg: Mapping[str, Any], url: str) -> Optional[list[dict[str, Any]]]:
     key = _cpa_key(cfg)
     if not key:
         return None
@@ -185,11 +201,7 @@ def read_cpa_files(cfg: Mapping[str, Any], *, now: Optional[float] = None,
         logger.debug("kanban launch check: CLIProxyAPI auth-files unreadable", exc_info=True)
         return None
     files = body.get("files") if isinstance(body, dict) else None
-    if not isinstance(files, list):
-        return None
-    with _CPA_LOCK:
-        _CPA_CACHE.update(at=now, files=files, url=url)
-    return files
+    return files if isinstance(files, list) else None
 
 
 def _epoch(value: Any) -> Optional[float]:
@@ -492,7 +504,9 @@ def park(conn: sqlite3.Connection, task_id: str, lane: str, verdict: Verdict, cf
 
 
 def parked_cards(conn: sqlite3.Connection) -> list[sqlite3.Row]:
-    """Scheduled cards whose newest park is a launch-check or rate-limit park."""
+    """Scheduled cards whose newest park is a launch-check or rate-limit park. A rate-limit park
+    on backoff (no known reset) is left to its deadline: with no record, the check would see
+    nothing wrong and end the backoff the park exists to enforce."""
     rows = conn.execute(
         """
         SELECT t.id, t.priority, t.scheduled_until, e.payload FROM tasks t
@@ -504,10 +518,11 @@ def parked_cards(conn: sqlite3.Connection) -> list[sqlite3.Row]:
     out = []
     for row in rows:
         try:
-            reason = (json.loads(row["payload"] or "{}") or {}).get("reason")
+            payload = json.loads(row["payload"] or "{}") or {}
         except ValueError:
             continue
-        if reason in (PARK_REASON, "rate_limited"):
+        reason = payload.get("reason")
+        if reason == PARK_REASON or (reason == "rate_limited" and payload.get("source") != "backoff"):
             out.append(row)
     return out
 
@@ -526,33 +541,49 @@ def wake_now(conn: sqlite3.Connection, task_id: str, why: str, *, now: Optional[
     return False
 
 
-_LAST_RECHECK = {"at": 0.0}
+# Last recheck per board database: every board's tick runs its own 5-minute read.
+_LAST_RECHECK: dict[str, float] = {}
+
+
+def _db_key(conn: sqlite3.Connection) -> str:
+    try:
+        row = conn.execute("PRAGMA database_list").fetchone()
+        return str(row[2] or "") if row else ""
+    except sqlite3.Error:
+        return ""
 
 
 def recheck_parks(conn: sqlite3.Connection, config: Mapping[str, Any], *,
-                  now: Optional[float] = None, force: bool = False) -> list[str]:
+                  now: Optional[float] = None, force: bool = False,
+                  scope: Optional[Callable[[Optional[str]], ContextManager[Mapping[str, Any]]]] = None,
+                  ) -> list[str]:
     """Every ``recheck_seconds``, wake the quota parks whose pool came back. Launches nothing:
-    a woken card goes through the dispatcher's normal order and the launch check again."""
+    a woken card goes through the dispatcher's normal order and the launch check again.
+    ``scope(assignee)`` binds the assignee profile (its config and cooldown store) per card."""
     from hermes_cli import kanban_db as _kb
     cfg = settings(config)
     now = time.time() if now is None else now
-    if not force and now - _LAST_RECHECK["at"] < float(cfg.get("recheck_seconds") or 300):
+    key = _db_key(conn)
+    if not force and now - _LAST_RECHECK.get(key, 0.0) < float(cfg.get("recheck_seconds") or 300):
         return []
-    _LAST_RECHECK["at"] = now
     rows = parked_cards(conn)
-    if not rows:
-        return []
-    read_cpa_files(cfg, now=now, fresh=True)
+    if rows:
+        read_cpa_files(cfg, now=now, fresh=True)
     woken: list[str] = []
     for row in rows:
         task = _kb.get_task(conn, row["id"])
         if task is None:
             continue
-        verdict = check(task, config, priority=effective_priority(conn, task.id, task.priority), now=now)
+        with (scope(task.assignee) if scope else contextlib.nullcontext(config)) as card_config:
+            if not enabled(card_config):
+                continue
+            verdict = check(task, card_config, priority=effective_priority(conn, task.id, task.priority),
+                            now=now)
         if verdict.launch:
             with _kb.write_txn(conn):
                 if wake_now(conn, task.id, "pool available: " + verdict.reason[:200], now=now):
                     woken.append(task.id)
+    _LAST_RECHECK[key] = now
     return woken
 
 
@@ -564,30 +595,40 @@ def notify_pool_empty(conn: sqlite3.Connection, task: Any, verdict: Verdict,
     if verdict.level not in RESERVE_LEVELS:
         return False
     command = str(cfg.get("notify_command") or "").strip()
+    if not command:
+        return False
+    # Once per wall: the same level against the same routes is the same wall, however often the
+    # card re-parks on it (an unknown reset re-parks hourly).
+    wall = verdict.level + ":" + ",".join(sorted(str(r.get("model")) for r in verdict.routes))
     prior = conn.execute(
         "SELECT payload FROM task_events WHERE task_id = ? AND kind = 'pool_empty_notified' "
         "ORDER BY id DESC LIMIT 1", (task.id,)).fetchone()
     if prior is not None:
         try:
-            if (json.loads(prior["payload"] or "{}") or {}).get("until", 0) >= deadline - 60:
+            if (json.loads(prior["payload"] or "{}") or {}).get("wall") == wall:
                 return False
         except ValueError:
             pass
-    at = datetime.fromtimestamp(deadline).astimezone().strftime("%-I:%M %p %Z on %b %-d")
+    if verdict.reset_at is not None:
+        at = datetime.fromtimestamp(verdict.reset_at).astimezone().strftime("%-I:%M %p %Z on %b %-d")
+        when = f"The earliest reset is {at}."
+    else:
+        when = "No reset time is known; it checks again every hour."
     title = f"{verdict.level} card waiting on usage"
-    message = (f"{task.title[:120]} has no model with usage left. The earliest reset is {at}. "
+    message = (f"{task.title[:120]} has no model with usage left. {when} "
                f"Option: pin it to a model with usage left (hermes kanban set-model {task.id} <model> --reason ...), "
-               "or it starts on its own at the reset.")
-    sent = False
-    if command:
-        try:
-            argv = [os.path.expanduser(p) for p in shlex.split(command)] + [
-                "--title", title, "--message", message, "--key", f"kanban-pool-empty-{task.id}",
-                "--kind", "decision", "--no-url"]
-            sent = subprocess.run(argv, capture_output=True, timeout=20, check=False).returncode == 0
-        except (OSError, ValueError, subprocess.SubprocessError):
-            logger.warning("kanban launch check: pool-empty notice for %s failed", task.id, exc_info=True)
+               "or it starts on its own when usage comes back.")
+    try:
+        argv = [os.path.expanduser(p) for p in shlex.split(command)] + [
+            "--title", title, "--message", message, "--key", f"kanban-pool-empty-{task.id}",
+            "--kind", "decision", "--no-url"]
+        sent = subprocess.run(argv, capture_output=True, timeout=10, check=False).returncode == 0
+    except (OSError, ValueError, subprocess.SubprocessError):
+        logger.warning("kanban launch check: pool-empty notice for %s failed", task.id, exc_info=True)
+        sent = False
+    if not sent:
+        return False  # not recorded: the next park of this wall tries again
     with _kb.write_txn(conn):
         _kb._append_event(conn, task.id, "pool_empty_notified",
-                          {"until": deadline, "sent": sent, "level": verdict.level})
-    return sent
+                          {"until": deadline, "wall": wall, "level": verdict.level})
+    return True

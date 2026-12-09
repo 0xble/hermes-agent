@@ -89,7 +89,7 @@ def _priority(value: str) -> int:
     return LEVEL_PRIORITY[label] if label in LEVEL_PRIORITY else int(value)
 
 
-_PRIORITY_HELP = "Priority level: P0 (100) to P4 (-50), or a number; higher runs sooner"
+_PRIORITY_HELP = "Priority level: P0 (200), P1 (150), P2 (50), P3 (0), P4 (-50), or a number; higher runs sooner"
 _PRIORITY = _arg("--priority", type=_priority, default=0, help=_PRIORITY_HELP)
 _RECLAIM_REASON = _reason("Human-readable reason (recorded on the reclaimed event)")
 _NOTIFY_TARGET = (

@@ -2138,9 +2138,11 @@ def _record_guard_entry(conn: sqlite3.Connection, task_id: str, reason: str, lan
             _kb._append_event(conn, task_id, "respawn_guarded", {"reason": reason})
 
 
-def _assignee_config(assignee: Optional[str]) -> dict:
-    """The assignee profile's config (a shared board serves many profiles); the ambient one when
-    the assignee has no profile directory."""
+@contextlib.contextmanager
+def _assignee_scope(assignee: Optional[str]):
+    """Bind the assignee profile (a shared board serves many profiles) and yield its config, so
+    the launch check reads that profile's settings and its cooldown store, where its workers
+    record 429 resets. The ambient profile when the assignee has no profile directory."""
     from hermes_cli.config import load_config_readonly
     from hermes_cli.profiles import normalize_profile_name, resolve_profile_env
     scope: Any = contextlib.nullcontext()
@@ -2150,7 +2152,12 @@ def _assignee_config(assignee: Optional[str]) -> dict:
         except FileNotFoundError:
             pass
     with scope:
-        return load_config_readonly() or {}
+        yield load_config_readonly() or {}
+
+
+def _assignee_config(assignee: Optional[str]) -> dict:
+    with _assignee_scope(assignee) as config:
+        return dict(config)
 
 
 def _launch_check_parks(
@@ -2161,14 +2168,14 @@ def _launch_check_parks(
     cannot run launches the card, as before the check existed."""
     from hermes_cli import kanban_launch_check as klc
     try:
-        config = _assignee_config(assignee)
-        if not klc.enabled(config):
-            return False
-        task = _kb.get_task(conn, task_id)
-        if task is None:
-            return False
-        priority = klc.effective_priority(conn, task_id, task.priority)
-        verdict = klc.check(task, config, priority=priority)
+        with _assignee_scope(assignee) as config:
+            if not klc.enabled(config):
+                return False
+            task = _kb.get_task(conn, task_id)
+            if task is None:
+                return False
+            priority = klc.effective_priority(conn, task_id, task.priority)
+            verdict = klc.check(task, config, priority=priority)
         if verdict.launch:
             if verdict.release_pin:
                 _kb.set_model_override(conn, task_id, None)
@@ -2350,7 +2357,7 @@ def _recheck_quota_parks(conn: sqlite3.Connection) -> None:
         from hermes_cli import kanban_launch_check as klc
         config = load_config_readonly() or {}
         if klc.enabled(config):
-            klc.recheck_parks(conn, config)
+            klc.recheck_parks(conn, config, scope=_assignee_scope)
     except Exception:
         import logging
         logging.getLogger(__name__).warning("kanban park recheck failed", exc_info=True)
