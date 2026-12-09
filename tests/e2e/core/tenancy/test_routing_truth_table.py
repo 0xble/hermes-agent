@@ -77,7 +77,7 @@ def base_config(f: Fleet) -> tuple[dict[str, Any], dict[str, str]]:
             "alias-env": {"model": "model-alias-env", "provider": "custom", "base_url": f.url("alias"),
                           "key_env": "C11_ALIAS_KEY"},
         },
-        "agent": {"api_max_retries": 1},
+        "agent": {"api_max_retries": 1, "attended_reset_wait_seconds": 0},
     }
     env = {
         "C11_MAIN_KEY": f.key("main"),
