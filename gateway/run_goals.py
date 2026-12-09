@@ -978,10 +978,11 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin):
             return False
         if agent_result.get("failure_retryable") is False:
             return False
-        from gateway.session_automation_retry import provider_exhausted_unexecuted
-        if (provider_exhausted_unexecuted(agent_result)
-                and str(getattr(event, "_outbox_admission_id", "")).startswith("admission:")):
-            return True  # the durable FIFO re-offers this admission with backoff (session_automation_retry)
+        from gateway.session_automation_retry import exhausted_re_offer
+        from gateway.session_authorities import active_authority
+        offer = await exhausted_re_offer(active_authority(self), event, agent_result)
+        if offer is not None:
+            return offer  # the durable FIFO owns the one re-offer (session_automation_retry)
         try:
             key = self._session_key_for_source(source)
             if invalidation_epoch is not None:

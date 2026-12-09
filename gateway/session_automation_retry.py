@@ -13,7 +13,7 @@ import logging
 import sqlite3
 import time
 
-from hermes_state_runtime import RuntimeStoreError, _admission, _epoch
+from hermes_state_runtime import RuntimeStoreError, _admission, _epoch, get_session_admission
 
 _PREFIX = 'automation_refusal:'
 _WRITE_RETRY_MIN_S, _WRITE_RETRY_MAX_S = 0.25, 5.0
@@ -76,6 +76,20 @@ async def _exhausted_not_yet_re_offered(authority, row, result):
         return False
     state = await asyncio.to_thread(retry_state, authority.db, row['admission_id'])
     return not state.get('exhausted')
+
+
+async def exhausted_re_offer(authority, event, result) -> bool | None:
+    """The post-turn hook's answer for a provider-exhausted, toolless turn: True while the durable
+    FIFO still holds the claim's one re-offer, False once it is spent (settle, never copy the event
+    again, so a goal continuation pauses instead of waiting on nothing), None when this is not an
+    automation admission and the hook keeps its own handling."""
+    parts = str(getattr(event, '_outbox_admission_id', '') or '').split(':')
+    if authority is None or len(parts) != 3 or parts[0] != 'admission' or not provider_exhausted_unexecuted(result):
+        return None
+    row = await asyncio.to_thread(get_session_admission, authority.db, admission_id=parts[1])
+    if not row or not is_automation(row):
+        return None
+    return not (await asyncio.to_thread(retry_state, authority.db, parts[1])).get('exhausted')
 
 
 def provider_exhausted_unexecuted(result: object) -> bool:
