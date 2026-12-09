@@ -220,6 +220,20 @@ def test_complete_happy_path(worker_env):
         conn.close()
 
 
+@pytest.mark.parametrize("field", ["summary", "result"])
+def test_complete_refuses_leading_scheduled_until_marker(worker_env, field):
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    from tools.registry import registry
+
+    entry = registry.get_entry("kanban_complete")
+    out = json.loads(entry.handler({field: "  SCHEDULED_UNTIL=2026-12-09T03:20:00-08:00. Not done."}))
+
+    assert "kanban_schedule" in out["error"]
+    with kbc.connect() as conn:
+        assert kb.get_task(conn, worker_env).status == "running"
+
+
 def test_complete_retry_with_empty_created_cards_succeeds(worker_env):
     """After a phantom rejection, retrying kanban_complete with
     created_cards=[] (the documented escape hatch) must complete the
@@ -641,7 +655,7 @@ def test_schedule_goal_mode_with_future_deadline_wakes_and_keeps_judge(monkeypat
 
     tid = _make_goal_mode_worker_env(monkeypatch, tmp_path)
     wake = int(time.time()) + 3600
-    stamp = datetime.datetime.fromtimestamp(wake, datetime.timezone.utc).isoformat()
+    stamp = datetime.datetime.fromtimestamp(wake, datetime.UTC).isoformat()
     d = json.loads(kt._handle_schedule({"reason": "morning report", "until": stamp}))
     assert d["ok"] is True and d["status"] == "scheduled"
 

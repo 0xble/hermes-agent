@@ -463,6 +463,7 @@ def _task_summary_dict(kb, conn, task) -> dict[str, Any]:
 
 # --- Goal-mode judge gate ---
 
+_SCHEDULED_UNTIL_PREFIX = "SCHEDULED_UNTIL="
 _GOAL_MODE_BLOCK_ALLOWED_KINDS = frozenset({"dependency", "needs_input"})
 
 
@@ -768,6 +769,15 @@ def _handle_complete(args: dict, **kw) -> str:
     if artifacts:
         metadata = _merge_artifacts(metadata, artifacts)
     _check(summary or result, "provide at least one of: summary (preferred), result")
+    # A leading ``SCHEDULED_UNTIL=`` marker is a wait request, not a handoff. Completing
+    # with it marks unfinished work done (#7140); a park goes through kanban_schedule.
+    for text in (summary, result):
+        if text and text.lstrip().startswith(_SCHEDULED_UNTIL_PREFIX):
+            raise _Reject(
+                "kanban_complete refused: the summary starts with SCHEDULED_UNTIL=, which "
+                "would mark unfinished work done. Your task is still in-flight. To wait, "
+                "call kanban_schedule(until=<ISO8601 wake time>, reason=<what to check on "
+                "wake>). Call kanban_complete only when Done when is met.")
     _require_dict_metadata(metadata)
     metadata = _stamp_worker_session_metadata(tid, metadata)
     with _board(args.get("board")) as (kb, conn):
