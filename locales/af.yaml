@@ -3655,6 +3655,9 @@ explainer:
     no_routes_requested: "niks aangeteken nie"
     attempted_routes: "Versoekte roetes: {routes}."
     chain_exhausted: "Die terugvalketting is uitgeput; geen geskikte roete bly oor nie."
+    earliest_reset: "The earliest route comes back at {time}."
+    waiting_for_reset: "Models are busy, retrying at {time}."
+    wait_cancelled: "Stopped waiting for a model to come back. Your new message is next."
     the_model: "Die model"
 tips:
   t001: "/bg <prompt> voer 'n taak in 'n aparte sessie uit terwyl jou huidige een vry bly; /btw <question> beantwoord 'n newevraag oor hierdie gesprek sonder om dit te onderbreek."
