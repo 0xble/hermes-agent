@@ -2578,8 +2578,15 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackReactionsMixin, SlackThreadSt
                 logger.info(
                     "[Slack] Native draft stream %s expired (message_not_in_streaming_state); "
                     "reopening a fresh stream for chat %s", stream["ts"], chat_id)
+                # A throttle tick can seal inside a word. Back the new message up to that word,
+                # as the edit-fallback continuation does, so neither message starts mid-word.
+                base = len(sent)
+                if base < len(text) and not text[base].isspace() and not text[base - 1].isspace():
+                    boundary = max(text.rfind(" ", 0, base), text.rfind("\n", 0, base))
+                    if boundary >= 0:
+                        base = boundary + 1
                 return await self._start_stream(
-                    client, stream_key, draft_id, text, metadata, base=len(sent))
+                    client, stream_key, draft_id, text, metadata, base=base)
             stream["sent"] = text
             return SendResult(success=True, message_id=stream["ts"])
         except Exception as e:  # pragma: no cover - network/API errors
