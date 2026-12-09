@@ -601,6 +601,8 @@ def test_block_goal_mode_rejects_disallowed_kind(monkeypatch, tmp_path):
         out = kt._handle_block({"reason": "blocked", "kind": kind})
         d = json.loads(out)
         assert "error" in d, f"kind={kind} should be rejected for goal_mode"
+        # The refusal names the way to wait, so the worker schedules instead of ending its turn.
+        assert "kanban_schedule" in d["error"] and "until" in d["error"]
 
     conn = kbc.connect()
     try:
@@ -641,7 +643,7 @@ def test_schedule_goal_mode_with_future_deadline_wakes_and_keeps_judge(monkeypat
 
     tid = _make_goal_mode_worker_env(monkeypatch, tmp_path)
     wake = int(time.time()) + 3600
-    stamp = datetime.datetime.fromtimestamp(wake, datetime.timezone.utc).isoformat()
+    stamp = datetime.datetime.fromtimestamp(wake, datetime.UTC).isoformat()
     d = json.loads(kt._handle_schedule({"reason": "morning report", "until": stamp}))
     assert d["ok"] is True and d["status"] == "scheduled"
 

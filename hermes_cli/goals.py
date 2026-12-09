@@ -3742,8 +3742,9 @@ KANBAN_GOAL_CONTINUATION_TEMPLATE = (
     "is genuinely finished, call kanban_complete with a summary. If it is a "
     "code change that needs same-card review before counting as done, call "
     "kanban_request_review with a summary instead. If you are blocked and "
-    "need human input, call kanban_block with a reason. Do not stop without "
-    "calling one of them."
+    "need human input, call kanban_block with a reason. To wait on a timed "
+    "event (a quota reset, CI), call kanban_schedule with a future `until`. "
+    "Do not stop without calling one of them."
 )
 
 # Judge says done but the worker never made a terminal board call
