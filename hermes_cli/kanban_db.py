@@ -3580,7 +3580,7 @@ def unblock_task(conn: sqlite3.Connection, task_id: str) -> bool:
         resume_status = (
             _resume_status_from_events(conn, task_id)
             if _task_status(conn, task_id) == "blocked"
-            else "ready"
+            else _park_resume_lane(conn, task_id)
         )
         _reclaim_dangling_run(
             conn, task_id, statuses=("blocked", "scheduled"), now=now,
@@ -4201,7 +4201,7 @@ from hermes_cli.kanban_db_workspace import (
     _managed_scratch_path_info,
     _scratch_workspace,
 )
-from hermes_cli.kanban_db_schedule import schedule_task, wake_due_scheduled
+from hermes_cli.kanban_db_schedule import park_resume_lane as _park_resume_lane, schedule_task, wake_due_scheduled
 from hermes_cli.kanban_db_dispatch import (
     DEFAULT_FAILURE_LIMIT,
     DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS,

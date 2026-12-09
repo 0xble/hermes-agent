@@ -1044,7 +1044,7 @@ hermes kanban create "nightly backup audit" \
 
 ### Respawn guard
 
-The dispatcher refuses to re-spawn a ready task when it hit a quota/auth/429 error on the previous run (`blocker_auth`), or completed a run successfully within the guard window (`recent_success`). Two cooldowns hold a card without ever counting against it: `rate_limit_cooldown` after a quota-wall requeue and `infrastructure_cooldown` after the host refused to place the worker (no restart-safe systemd scope — see [Workers and systemd cgroups](#workers-and-systemd-cgroups)); both share the `HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS` window (default 300 s). This prevents repeat worker storms on the same bug or task while a human catches up. See the `respawn_guarded` row in the [event reference](#event-reference).
+The dispatcher refuses to re-spawn a ready task when it hit a quota/auth/429 error on the previous run (`blocker_auth`), or completed a run successfully within the guard window (`recent_success`). A quota-wall worker exit is parked as `scheduled` until the earliest reset recorded for its effective route chain (or a bounded exponential backoff when no record exists); it wakes back to its source lane without counting a failure. The `respawn_guarded` row remains for legacy immediate requeues and infrastructure cooldowns. See the `respawn_guarded` row in the [event reference](#event-reference).
 
 Run `hermes kanban dispatch --dry-run` to see why work did not start. The output names cooldowns, unassigned work, reserved review capacity and limits such as `host_cap=12/12`. These are reasons to wait, not worker failures. The gateway and daemon warn about a stuck dispatcher only when admitted work repeatedly fails to start.
 
