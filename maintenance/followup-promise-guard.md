@@ -33,6 +33,14 @@ gets one recovery iteration. If it is still unbacked, the reply keeps its real
 content, drops the promise sentences and says the follow-up was not arranged.
 The held candidate and nudge are excluded from durable history.
 
+A background delegation is a wake handle, but it wakes the parent only when the
+work ends, which can be over an hour later. The guard does not time a promise.
+The background dispatch note in `tools/delegate_tool_dispatch.py` therefore tells
+the parent to give a waiting user a check-in time and create a one-shot cron job
+for it in the same turn. On 2026-12-08 a reply promised a list "when it
+finishes" behind an accepted delegation and the user heard nothing for 100
+minutes.
+
 Posting and sending count as promises only in the first person singular. "We'll
 send Joe the link once…" describes a workflow, and "I'll share the list here:"
 delivers content now.
@@ -46,5 +54,8 @@ On a failed background completion routed into a messaging thread, the gateway
 substitutes a short blocker for an empty reply or silence marker. A real result
 is delivered as written, and successful completions may still be silent. This
 covers the silent failure in [upstream #161272](https://github.com/NousResearch/hermes-agent/issues/161272).
+
+`tests/tools/test_async_delegation.py::test_background_payload_tells_parent_to_arm_a_check_in_for_a_waiting_user`
+covers the dispatch note.
 
 Contract tests: `tests/agent/test_promise_stop.py`, `tests/gateway/test_promise_stream_retract.py`, `tests/gateway/test_background_process_notifications.py`.
