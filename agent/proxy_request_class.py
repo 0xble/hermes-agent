@@ -15,6 +15,7 @@ _HTTP_MODES = {"chat_completions", "codex_responses", "anthropic_messages"}
 logger = logging.getLogger(__name__)
 _BACKGROUND_ORIGINS = ("cron", "relay", "process", "goal_loop", "kanban")
 _BACKGROUND_TASKS = ("compression", "goal_judge", "review")
+_RESERVE_CARD_LEVELS = ("P0", "P1")
 _AUX_REQUEST_CLASS: ContextVar[str | Callable[[], str] | None] = ContextVar("aux_request_class", default=None)
 
 
@@ -50,7 +51,11 @@ def turn_request_class(agent: Any) -> str:
         return "interactive"
     if fork == "background_review" or getattr(agent, "is_subagent", False) or getattr(agent, "_delegate_depth", 0):
         return "background"
-    return _class_for_origin(getattr(agent, "_turn_provenance", None))
+    origin = getattr(agent, "_turn_provenance", None)
+    if origin == "kanban" and getattr(agent, "_kanban_card_level", None) in _RESERVE_CARD_LEVELS:
+        # A P0 or P1 card may spend the reserve; the proxy floors only background traffic.
+        return "interactive"
+    return _class_for_origin(origin)
 
 
 def _strip_on_redirect(request: httpx.Request) -> None:

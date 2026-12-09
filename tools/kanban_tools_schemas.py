@@ -439,8 +439,9 @@ KANBAN_CREATE_SCHEMA = _schema(
                 "Defaults to HERMES_TENANT env if set."
         )),
         "priority": _prop("integer", (
-                "Dispatcher tiebreaker. Higher = picked sooner "
-                "when multiple ready tasks share an assignee."
+                "Priority level; higher runs sooner. P0 Critical 100, P1 Urgent 75, "
+                "P2 High 50, P3 Normal 0 (default), P4 Low -50. Only P0 and P1 may "
+                "spend the reserved model usage."
         )),
         "workspace_kind": {
             "type": "string",

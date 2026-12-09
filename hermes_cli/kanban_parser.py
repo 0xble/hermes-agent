@@ -82,7 +82,15 @@ _TASK_ID = _arg("task_id")
 _TASK_IDS = _arg("task_ids", nargs="+")
 _SLUG = _arg("slug")
 _TENANT = _arg("--tenant", help="Tenant namespace")
-_PRIORITY = _arg("--priority", type=int, default=0, help="Priority tiebreaker")
+def _priority(value: str) -> int:
+    """A level label (P0..P4) or its number; see kanban_launch_check.LEVEL_PRIORITY."""
+    from hermes_cli.kanban_launch_check import LEVEL_PRIORITY
+    label = value.strip().upper()
+    return LEVEL_PRIORITY[label] if label in LEVEL_PRIORITY else int(value)
+
+
+_PRIORITY_HELP = "Priority level: P0 (100) to P4 (-50), or a number; higher runs sooner"
+_PRIORITY = _arg("--priority", type=_priority, default=0, help=_PRIORITY_HELP)
 _RECLAIM_REASON = _reason("Human-readable reason (recorded on the reclaimed event)")
 _NOTIFY_TARGET = (
     _arg("--platform", required=True),
@@ -263,6 +271,7 @@ _SPECS = [
         _arg("--provider",
              help="Provider the model belongs to (worker is spawned with "
                   "--provider <name>). Cleared together with the model."),
+        _arg("--reason", help="1-line reason for the pin, recorded on the card (required to set one)"),
     ], help="Set or clear a task's model/provider override (takes effect on the next dispatch)"),
     _cmd("set-mapping", [
         _TASK_ID,
@@ -319,7 +328,7 @@ _SPECS = [
         _TASK_ID,
         _arg("--title", help="Replace the task title"),
         _arg("--body", help="Replace the task body"),
-        _arg("--priority", type=int, help="Replace the task priority"),
+        _arg("--priority", type=_priority, help=_PRIORITY_HELP),
         _arg("--result", help="Backfilled task result text for a done task"),
         *_STEP_HANDOFF,
     ], help="Edit task fields or recovery fields on an already-completed task"),

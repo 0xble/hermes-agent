@@ -614,9 +614,13 @@ def _cmd_set_model(args: argparse.Namespace) -> int:
     if model is not None and model.lower() in {"none", "-", "null", ""}:
         model = None
     provider = getattr(args, "provider", None)
+    reason = (getattr(args, "reason", None) or "").strip()
+    if model and not reason:
+        return _err("kanban: a pin needs --reason (1 line): it is a preference the launch check "
+                    "may set aside when the model is walled", 2)
     try:
         with kbc.connect_closing() as conn:
-            ok = kb.set_model_override(conn, args.task_id, model, provider=provider)
+            ok = kb.set_model_override(conn, args.task_id, model, provider=provider, reason=reason)
     except (ValueError, RuntimeError) as exc:
         return _err(f"kanban: {exc}", 2)
     if not ok:
@@ -702,7 +706,7 @@ def _cmd_diagnostics(args: argparse.Namespace) -> int:
             ):
                 ready_since[r["task_id"]] = int(r["ts"] or 0)
         oldest_eligible = kba.oldest_eligible(admission, ready_since)
-        diag_config_for = lambda tid: ({**diag_config, "_admission": admission[tid]}  # noqa: E731
+        diag_config_for = lambda tid: ({**diag_config, "_admission": admission[tid]}
                                        if tid in admission else diag_config)
         # Either one-task mode or fleet mode.
         if getattr(args, "task", None):

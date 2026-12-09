@@ -43,6 +43,8 @@ def build_kanban_policy(connection, params, config):
             if bound and json.loads(bound[0])['request_id'] != 'kanban:' + json.dumps([board, task.id, task.current_run_id], separators=(',', ':')):
                 raise RuntimeStoreError('stale_kanban_claim')
             context = kb.build_worker_context(conn, task.id)
+            from hermes_cli.kanban_launch_check import effective_priority, level_for
+            card_level = level_for(effective_priority(conn, task.id, task.priority))
             checkpoint = _prior_checkpoint(conn, task)
             skills = list(task.skills or ())
             if kb._retry_status_for_run(conn, task.id, task.current_run_id) == 'review':
@@ -110,7 +112,7 @@ def build_kanban_policy(connection, params, config):
         skills=skills, goal_mode=task.goal_mode, goal_max_turns=task.goal_max_turns,
         goal_text='\n\n'.join(p for p in (task.title, task.body) if p), context=context,
         max_runtime_seconds=task.max_runtime_seconds, accept_hooks=True,
-        background_request_class=background_request_class,
+        background_request_class=background_request_class, card_level=card_level,
         **({'quota_admission': quota} if quota is not None else {}),
         **({'mapping': mapped.name} if mapped is not None else {}),
         **({'fallback_chain': mapping_chain} if mapping_chain is not None else {}),
@@ -457,6 +459,8 @@ def _run_worker_turns(agent, frame, history, owner_stopped=lambda: False):
         # the card's work; it supplies the origin for the whole run, including continuations.
         request = json.loads(frame['policy'].get('request_json') or '{}')
         enabled = context.get('background_request_class') is True and request.get('kanban_card_v1') is True
+        # P0 and P1 cards may spend the proxy's reserve: their requests go out interactive.
+        agent._kanban_card_level = context.get('card_level')
         with turn_origin_scope('kanban') if enabled else contextlib.nullcontext():
             result = _run_task_turns(agent, frame, history, context)
         code = turn_exit_code(result, kanban_worker=True)
