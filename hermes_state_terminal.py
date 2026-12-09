@@ -17,49 +17,78 @@ WORKER_PREFIX = 'gateway.terminal_worker.v1.'
 
 # Stored-row budget. The transcript is replay context, not the reply: exact retry, recovery and the
 # API read final_response, usage and persisted_turn, so a runaway tool payload is shed, not stored.
+# The API chain path also replays the stored transcript, so the cap only shortens payloads and never
+# splits a tool call from its result.
 MESSAGE_CONTENT_CAP = 32 * 1024
+TOOL_CONTENT_FLOOR = 4 * 1024
 RESULT_ROW_CAP = 256 * 1024
 _TRUNCATED = '...[truncated]'
 
 
-def cap_result(result):
-    """Bound every message payload of a ``{'result': ..., 'usage': ...}`` row, including results
-    already marked as a turn suffix.
+def _cut(text, keep):
+    return text[:keep] + _TRUNCATED
+
+
+def cap_result(result, *, content_cap=MESSAGE_CONTENT_CAP, roles=None, reasoning_cap=MESSAGE_CONTENT_CAP):
+    """Shorten every over-long message ``content`` (only roles in *roles* when given) and the
+    ``last_reasoning`` string of a ``{'result': ..., 'usage': ...}`` row, including results already
+    marked as a turn suffix. No message is removed, so every tool call keeps its result.
 
     compact_result skips its suffix trim whenever ``_messages_are_turn_suffix`` is set, and it sets
     that flag itself, so a cap behind that check would never run. This one always runs.
     """
     value = result.get('result')
-    messages = value.get('messages') if isinstance(value, dict) else None
-    if not isinstance(messages, list):
+    if not isinstance(value, dict):
         return result
-    capped, changed = [], False
-    for message in messages:
-        content = message.get('content') if isinstance(message, dict) else None
-        if isinstance(content, str) and len(content) > MESSAGE_CONTENT_CAP:
-            message = dict(message, content=content[:MESSAGE_CONTENT_CAP] + _TRUNCATED)
-            changed = True
-        capped.append(message)
-    return dict(result, result=dict(value, messages=capped)) if changed else result
+    changes = {}
+    reasoning = value.get('last_reasoning')
+    if isinstance(reasoning, str) and len(reasoning) > reasoning_cap:
+        changes['last_reasoning'] = _cut(reasoning, reasoning_cap)
+    messages = value.get('messages')
+    if isinstance(messages, list):
+        capped, changed = [], False
+        for message in messages:
+            content = message.get('content') if isinstance(message, dict) else None
+            if (isinstance(content, str) and len(content) > content_cap
+                    and (roles is None or message.get('role') in roles)):
+                message = dict(message, content=_cut(content, content_cap))
+                changed = True
+            capped.append(message)
+        if changed:
+            changes['messages'] = capped
+    return dict(result, result=dict(value, **changes)) if changes else result
+
+
+def _row_bytes(value, stored_at):
+    return len(_json({**value, 'stored_at': stored_at}).encode('utf-8'))
 
 
 def stored_result(result, *, user_message, stored_at):
     """The row a terminal admission stores: compacted, capped and stamped with its write time.
 
-    The oldest transcript messages are dropped until the serialized row fits RESULT_ROW_CAP.
+    Over-long payloads are shortened first. If the row still exceeds RESULT_ROW_CAP, tool outputs
+    shrink to TOOL_CONTENT_FLOOR, then (never for a compression snapshot, whose first messages are
+    its only record of the rewritten prefix) the oldest messages are dropped in whole tool-call
+    groups: the cut moves past leading tool results so none is left without its call.
     ``final_response``, ``usage`` and ``persisted_turn`` are never dropped, and a reply that alone
     exceeds the cap is kept whole: exact retry serves it byte-exactly inside the retry horizon.
     """
     compact = cap_result(compact_result(result, user_message=user_message))
     value = encode_result(compact)
+    if _row_bytes(value, stored_at) > RESULT_ROW_CAP:
+        compact = cap_result(compact, content_cap=TOOL_CONTENT_FLOOR, roles={'tool'})
+        value = encode_result(compact)
     inner = compact.get('result')
     if not isinstance(inner, dict):
         return {**value, 'stored_at': stored_at}
     messages, dropped = inner.get('messages'), 0
-    while isinstance(messages, list) and messages and len(_json({**value, 'stored_at': stored_at}).encode('utf-8')) > RESULT_ROW_CAP:
+    droppable = not inner.get('_compressed')
+    while droppable and isinstance(messages, list) and messages and _row_bytes(value, stored_at) > RESULT_ROW_CAP:
         # Halving keeps a pathological transcript to O(log n) serializations.
-        drop = max(1, len(messages) // 2)
-        messages, dropped = messages[drop:], dropped + drop
+        cut = max(1, len(messages) // 2)
+        while cut < len(messages) and isinstance(messages[cut], dict) and messages[cut].get('role') == 'tool':
+            cut += 1
+        messages, dropped = messages[cut:], dropped + cut
         inner = dict(inner, messages=messages, _messages_dropped=dropped)
         value = encode_result(dict(compact, result=inner))
     return {**value, 'stored_at': stored_at}
