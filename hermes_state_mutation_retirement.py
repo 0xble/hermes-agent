@@ -83,6 +83,14 @@ def has_mutation_receipt(db, principal_id, session_id, request_id):
 _TRANSCRIPT_FIELDS = frozenset({'messages', 'last_reasoning', 'tools', '_turn_user_row'})
 
 
+def _transcript_stripped(value):
+    """*value* (a decoded result row) without the transcript copies a turn result carries."""
+    result = value.get('result')
+    if isinstance(result, dict):
+        value['result'] = {**{k: v for k, v in result.items() if k not in _TRANSCRIPT_FIELDS}, 'messages': []}
+    return value
+
+
 def _compact_result(conn, admission_id):
     """A retired result keeps the exact-retry outcome (final response, flags, usage/accounting)
     but not the transcript copies a turn result carries (cumulative ``messages``, reasoning, the
@@ -91,11 +99,88 @@ def _compact_result(conn, admission_id):
     saved = conn.execute('SELECT value FROM state_meta WHERE key=?', (RESULT_PREFIX + admission_id,)).fetchone()
     if saved is None:
         return
-    value = load_result(saved[0])
-    result = value.get('result')
-    if isinstance(result, dict):
-        value['result'] = {**{k: v for k, v in result.items() if k not in _TRANSCRIPT_FIELDS}, 'messages': []}
+    value = _transcript_stripped(load_result(saved[0]))
+    value.pop('stored_at', None)  # a tombstone ages by its own retired_at
     conn.execute('UPDATE state_meta SET value=? WHERE key=?', (_json(encode_result(value)), RESULT_PREFIX + admission_id))
+
+
+RESULT_STRIP_CURSOR = 'gateway.admission.result_strip_cursor.v1'
+
+
+def strip_expired_results(conn, limit=50):
+    """Strip the transcript of terminal results older than the retry horizon, live sessions included.
+
+    Walks ``session_admissions.seq`` (settlement order) from a persisted cursor, so each row is read
+    once per sweep and no row is rescanned nightly. ``(stripped, done)``: *done* is False only when
+    *limit* rows were examined and more may follow. The walk stops at the first row still inside
+    ``RETRY_HORIZON_S``, since later rows settled later, and that row is where the next pass resumes.
+
+    A row without ``stored_at`` predates the stamp and is passed over unread, and so is a row larger
+    than the write cap (it can only be an old row): the held migration owns both. Stripping keeps
+    ``final_response``, usage and ``persisted_turn``, so an exact retry or recovery still reads them.
+    Nothing is deleted.
+    """
+    from hermes_state_terminal import RESULT_PREFIX, RESULT_ROW_CAP, encode_result, load_result
+    saved = conn.execute('SELECT value FROM state_meta WHERE key=?', (RESULT_STRIP_CURSOR,)).fetchone()
+    cursor = int(saved[0]) if saved else 0
+    cutoff = time.time() - RETRY_HORIZON_S
+    rows = conn.execute(
+        "SELECT a.seq, m.key, length(CAST(m.value AS BLOB)) FROM session_admissions a "
+        "JOIN state_meta m ON m.key = ? || a.admission_id "
+        "WHERE a.seq > ? AND a.status = 'terminal' ORDER BY a.seq LIMIT ?",
+        (RESULT_PREFIX, cursor, limit)).fetchall()
+    stripped, done = 0, len(rows) < limit
+    for seq, key, size in rows:
+        if size <= RESULT_ROW_CAP:
+            value = load_result(conn.execute('SELECT value FROM state_meta WHERE key=?', (key,)).fetchone()[0])
+            stored_at = value.get('stored_at')
+            if isinstance(stored_at, (int, float)) and not isinstance(stored_at, bool):
+                if stored_at >= cutoff:
+                    done = True
+                    break
+                result = value.get('result')
+                if isinstance(result, dict) and (result.get('messages') or any(k in result for k in _TRANSCRIPT_FIELDS)):
+                    conn.execute('UPDATE state_meta SET value=? WHERE key=?',
+                                 (_json(encode_result(_transcript_stripped(value))), key))
+                    stripped += 1
+        cursor = seq
+    conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
+                 (RESULT_STRIP_CURSOR, str(cursor)))
+    return stripped, done
+
+
+def strip_expired_results_paced(db, *, window_open):
+    """Run :func:`strip_expired_results` to completion through the prune budget.
+
+    Only a pass inside ``maintenance.deletion_window`` calls this. Each batch is its own short
+    transaction sized by ``PrunePacer`` (held time sets the next size and a fairness pause), run
+    through ``run_prune_write`` so a foreground writer wins, and the loop ends as soon as
+    *window_open()* is False, leaving the cursor for the next night.
+    """
+    from hermes_state_prune_budget import run_prune_write
+    from hermes_state_prune_pacing import PrunePacer
+    pacer, total = PrunePacer(max_size=50), 0
+    while window_open():
+        limit = [pacer.size]
+        started = time.monotonic()
+
+        def attempt():
+            return db._execute_write(lambda conn: strip_expired_results(conn, limit=limit[0]), skip_result=None)
+
+        def shrink():
+            changed = pacer.shrink()
+            limit[0] = pacer.size
+            return changed
+
+        outcome = run_prune_write(attempt, shrink=shrink, label='expired result transcripts', skip_result=None)
+        if outcome is None:
+            break
+        stripped, done = outcome
+        total += stripped
+        if done:
+            break
+        pacer.pause(time.monotonic() - started)
+    return total
 
 
 def retire_terminal_receipts(conn, session_ids):

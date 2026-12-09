@@ -15,6 +15,56 @@ IDENTITY_PREFIX = 'gateway.terminal_identity.v1.'
 WORKER_PREFIX = 'gateway.terminal_worker.v1.'
 
 
+# Stored-row budget. The transcript is replay context, not the reply: exact retry, recovery and the
+# API read final_response, usage and persisted_turn, so a runaway tool payload is shed, not stored.
+MESSAGE_CONTENT_CAP = 32 * 1024
+RESULT_ROW_CAP = 256 * 1024
+_TRUNCATED = '...[truncated]'
+
+
+def cap_result(result):
+    """Bound every message payload of a ``{'result': ..., 'usage': ...}`` row, including results
+    already marked as a turn suffix.
+
+    compact_result skips its suffix trim whenever ``_messages_are_turn_suffix`` is set, and it sets
+    that flag itself, so a cap behind that check would never run. This one always runs.
+    """
+    value = result.get('result')
+    messages = value.get('messages') if isinstance(value, dict) else None
+    if not isinstance(messages, list):
+        return result
+    capped, changed = [], False
+    for message in messages:
+        content = message.get('content') if isinstance(message, dict) else None
+        if isinstance(content, str) and len(content) > MESSAGE_CONTENT_CAP:
+            message = dict(message, content=content[:MESSAGE_CONTENT_CAP] + _TRUNCATED)
+            changed = True
+        capped.append(message)
+    return dict(result, result=dict(value, messages=capped)) if changed else result
+
+
+def stored_result(result, *, user_message, stored_at):
+    """The row a terminal admission stores: compacted, capped and stamped with its write time.
+
+    The oldest transcript messages are dropped until the serialized row fits RESULT_ROW_CAP.
+    ``final_response``, ``usage`` and ``persisted_turn`` are never dropped, and a reply that alone
+    exceeds the cap is kept whole: exact retry serves it byte-exactly inside the retry horizon.
+    """
+    compact = cap_result(compact_result(result, user_message=user_message))
+    value = encode_result(compact)
+    inner = compact.get('result')
+    if not isinstance(inner, dict):
+        return {**value, 'stored_at': stored_at}
+    messages, dropped = inner.get('messages'), 0
+    while isinstance(messages, list) and messages and len(_json({**value, 'stored_at': stored_at}).encode('utf-8')) > RESULT_ROW_CAP:
+        # Halving keeps a pathological transcript to O(log n) serializations.
+        drop = max(1, len(messages) // 2)
+        messages, dropped = messages[drop:], dropped + drop
+        inner = dict(inner, messages=messages, _messages_dropped=dropped)
+        value = encode_result(dict(compact, result=inner))
+    return {**value, 'stored_at': stored_at}
+
+
 def compact_result(result, *, user_message=None):
     """Retain replay/accounting and current-turn API output, never cumulative history."""
     result = dict(result)

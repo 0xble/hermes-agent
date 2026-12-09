@@ -141,7 +141,11 @@ def admission_result(db, admission_id):
             return None
         saved = conn.execute('SELECT value FROM state_meta WHERE key=?',
                              (_RESULT_PREFIX + admission_id,)).fetchone()
-        return load_result(saved[0]) if saved else None
+        if not saved:
+            return None
+        value = load_result(saved[0])
+        value.pop('stored_at', None)  # store-internal: the retention clock is not part of the result
+        return value
 
 
 def close_discarded_turn(db, conn, row, notice=None, *, replace_after=None, display_metadata=None):
