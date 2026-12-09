@@ -702,7 +702,7 @@ def _cmd_diagnostics(args: argparse.Namespace) -> int:
             ):
                 ready_since[r["task_id"]] = int(r["ts"] or 0)
         oldest_eligible = kba.oldest_eligible(admission, ready_since)
-        diag_config_for = lambda tid: ({**diag_config, "_admission": admission[tid]}  # noqa: E731
+        diag_config_for = lambda tid: ({**diag_config, "_admission": admission[tid]}
                                        if tid in admission else diag_config)
         # Either one-task mode or fleet mode.
         if getattr(args, "task", None):
@@ -1073,8 +1073,10 @@ def _cmd_block(args: argparse.Namespace) -> int:
             where = landed.status if landed else "blocked"
             if where == "todo":
                 return f"{tid} → todo (dependency wait){suffix}"
-            if kind == "dependency" and where == "blocked":
-                return f"Blocked {tid} as needs_input (no open parent to wait on){suffix}"
+            if kind == "dependency" and where == "scheduled":
+                return f"{tid} → scheduled (timed wait, no open parent; wakes automatically){suffix}"
+            if kind == "dependency" and where in ("blocked", "triage") and landed and landed.block_kind == "needs_input":
+                return f"{tid} → {where} as needs_input (waited 24 h with no open parent){suffix}"
             if where == "triage":
                 # Only a typed owner-input block carries a question for a human.
                 verdict = ("needs a human decision" if (landed.block_kind if landed else kind) == "needs_input"

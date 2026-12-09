@@ -11,6 +11,7 @@ import functools
 import json
 import logging
 import os
+import datetime
 import time
 from contextlib import contextmanager
 from typing import Any, Callable, Optional
@@ -866,15 +867,27 @@ def _handle_block(args: dict, **kw) -> str:
                f"the completion judge will evaluate it.")
         ok = kb.block_task(conn, tid, reason=reason, kind=kind, expected_run_id=_worker_run_id(tid))
         _check(ok, f"could not block {tid} (unknown id or not in running/ready)")
-        landed_kind = kb.get_task(conn, tid).block_kind
-        extra: dict = {"block_kind": landed_kind}
-        if kind == "dependency" and landed_kind != kind:
-            # block_task re-kinds a dependency wait that no open parent can satisfy.
+        landed = kb.get_task(conn, tid)
+        extra: dict = {"block_kind": landed.block_kind}
+        if kind == "dependency" and landed.status == "scheduled":
+            # No open parent: a wait on the worker's own PR, CI, review or merge queue.
+            extra["requested_kind"] = kind
+            extra["scheduled_until"] = landed.scheduled_until
+            wake = datetime.datetime.fromtimestamp(
+                landed.scheduled_until, datetime.UTC).astimezone().isoformat(timespec="minutes")
+            extra["note"] = (
+                f"kind='dependency' has no open parent, so this is a timed wait, not a block on a "
+                f"human: the card is scheduled and the dispatcher wakes it at {wake}. Re-checks "
+                f"back off from 30 min to a 2 h cap, and after 24 h of continuous waiting the card "
+                f"goes to triage. Use kanban_schedule with until to pick the wake time yourself, and "
+                f"needs_input only for a question for a human."
+            )
+        elif kind == "dependency" and landed.block_kind != kind:
+            # 24 h of continuous waiting: block_task routed the card to triage as needs_input.
             extra["requested_kind"] = kind
             extra["note"] = (
-                "kind='dependency' only waits on an incomplete parent; no parent is open, "
-                "so this was recorded as needs_input (sticky until a human unblocks) "
-                "instead of parking in todo where the dispatcher would respawn it."
+                "kind='dependency' has waited 24 h with no open parent, so the card was sent to "
+                "triage as needs_input for a human to look at."
             )
         return _ok_landed(kb, conn, tid, "blocked", **extra)
 
