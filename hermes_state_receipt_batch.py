@@ -19,11 +19,13 @@ _queues_lock = threading.Lock()
 
 
 class _Member:
-    def __init__(self, guarded: Callable, owners: tuple, patience_s: float, execution_id: str, solo: Callable) -> None:
+    def __init__(self, guarded: Callable, owners: tuple, patience_s: float, execution_id: str, solo: Callable,
+                 operation: str = 'worker.receipt_batch') -> None:
         self.guarded = guarded
         self.owners = owners
         self.execution_id = execution_id
         self.solo = solo
+        self.operation = operation
         self.context = contextvars.copy_context()
         self.started = time.monotonic()
         self.deadline = self.started + patience_s
@@ -56,7 +58,7 @@ def submit(db, guarded: Callable, owners: tuple, operation: str, execution_id: s
     """Answer only after commit, a definitive refusal, or a non-ACK that preserves the journal."""
     if operation in SOLO_OPERATIONS:
         return solo(patience_s=patience_s)
-    member = _Member(guarded, owners, patience_s, execution_id, solo)
+    member = _Member(guarded, owners, patience_s, execution_id, solo, operation)
     queue = _queue(db)
     with queue.lock:
         queue.pending.append(member)
@@ -204,7 +206,11 @@ def _lead(db, queue: _Queue, leader: _Member) -> None:
         _execute_members(conn, batch)
         callback_finished = True
 
+    # Keep the batch identity for retry/injection hooks, while preserving the
+    # caller's logical operation in diagnostics. A batch can contain different
+    # receipt operations, so the leader's operation names the observed commit.
     write.__dict__['_state_operation'] = 'worker.receipt_batch'
+    write.__dict__['_state_operation_detail'] = leader.operation
     try:
         try:
             result = db._execute_write(write, session_ids=leader.owners, skip_result=skipped,
