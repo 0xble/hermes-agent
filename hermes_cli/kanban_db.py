@@ -1479,7 +1479,8 @@ def _launch_check_on() -> bool:
         from hermes_cli.config import load_config_readonly
         from hermes_cli.kanban_launch_check import enabled
         return enabled(load_config_readonly() or {})
-    except Exception:
+    except Exception:  # health: allow BLE001 -- fail open, a bad config read must not block edits
+        _log.warning("launch check: config read failed; treating as off", exc_info=True)
         return False
 
 
