@@ -26,12 +26,68 @@ _REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 _PR = re.compile(r"https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/([1-9][0-9]*)")
 
 
+_PLACEHOLDER_OWNERS = frozenset({
+    "owner", "org", "organization", "user", "username", "your-org", "your-owner",
+    "your-user", "your-username", "yourorg", "yourowner", "your_org", "your_owner",
+    "your_user", "your_username", "example", "xxx", "foo",
+})
+_PLACEHOLDER_REPOS = frozenset({
+    "repo", "repository", "reponame", "repo-name", "repo_name", "your-repo",
+    "yourrepo", "your_repo", "your-repository", "example", "xxx", "bar",
+})
+
+
+def _is_placeholder(repo: str) -> bool:
+    owner, _, name = repo.partition("/")
+    return owner.lower() in _PLACEHOLDER_OWNERS and name.lower() in _PLACEHOLDER_REPOS
+
+
 def validate_contract(value: str | None) -> str:
     if value is None or value == "local-only":
         return "local-only"
-    if not isinstance(value, str) or not (_REPO.fullmatch(value) or _PR.fullmatch(value)):
-        raise ValueError("completion_contract must be local-only, OWNER/REPO, or an exact GitHub PR URL")
+    if not isinstance(value, str):
+        raise ValueError("completion_contract must be local-only, an org/repo, or an exact GitHub PR URL")
+    pr = _PR.fullmatch(value)
+    if not (_REPO.fullmatch(value) or pr):
+        raise ValueError("completion_contract must be local-only, an org/repo, or an exact GitHub PR URL")
+    if _is_placeholder(pr[1] if pr else value):
+        raise ValueError(
+            f"completion_contract {value!r} is a template placeholder, not a real repository; "
+            "use local-only, the actual org/repo, or an exact GitHub PR URL"
+        )
     return value
+
+
+def correct_contract(conn, task_id: str, value: str) -> bool:
+    """Replace a card's completion contract and record a ``contract_changed`` event.
+
+    Validated like creation. Returns False for an unknown id or a ``done`` or
+    ``archived`` card, whose contract is settled.
+    """
+    from hermes_cli.kanban_db import _append_event
+    from hermes_cli.kanban_db_connect import write_txn
+
+    contract = validate_contract(value)
+    with write_txn(conn):
+        row = conn.execute(
+            "SELECT status, completion_contract FROM tasks WHERE id = ?", (task_id,)
+        ).fetchone()
+        if row is None or row["status"] in ("done", "archived"):
+            return False
+        old_contract = row["completion_contract"] or "local-only"
+        if old_contract == contract:
+            return True
+        # The old contract's acceptance failure no longer applies, and an
+        # auth-shaped one would otherwise hold the card in the respawn guard.
+        # Other failure stamps are not the contract's and stay latched.
+        conn.execute(
+            "UPDATE tasks SET completion_contract = ?, last_failure_error = CASE "
+            "WHEN last_failure_error LIKE 'PR acceptance %' THEN NULL "
+            "ELSE last_failure_error END WHERE id = ?",
+            (contract, task_id),
+        )
+        _append_event(conn, task_id, "contract_changed", {"from": old_contract, "to": contract})
+    return True
 
 
 def _api(endpoint: str, *, query: str | None = None, paginate: bool = False,

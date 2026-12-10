@@ -47,13 +47,16 @@ The eight canonical collaboration patterns are catalogued in [Collaboration patt
 
 ## PR completion contracts
 
-Declare PR work at creation with `--completion-contract OWNER/REPO` (or an exact
-`https://github.com/OWNER/REPO/pull/123` URL for existing work). `kanban_create`
-accepts the same `completion_contract`. Use `local-only` for intentionally local
-work; existing and undeclared cards retain that default. Prose URLs are not policy.
+Declare PR work at creation with `--completion-contract` and the actual GitHub
+repository slug or exact PR URL. `kanban_create` accepts the same
+`completion_contract`. Literal placeholders such as `OWNER/REPO` are rejected.
+Use `local-only` for intentionally local work. Prose URLs are not policy.
 
 After publishing, pass `metadata.published_pr` to completion. The first matching
-URL binds the card permanently; retries cannot substitute a green sibling PR.
+URL binds the card to that PR. Retries cannot substitute a sibling PR.
+If the contract is wrong, run `hermes kanban edit <card-id> --completion-contract <contract>`
+on a card that is not done or archived. Pass the contract flag on its own.
+The edit records the previous and new values in a `contract_changed` event.
 CLI `show --json` and `kanban_show` expose the persisted contract.
 
 The shared `complete_task` boundary covers worker tools, CLI, review approval and

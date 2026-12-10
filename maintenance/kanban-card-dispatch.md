@@ -102,6 +102,12 @@ Contract tests: `tests/hermes_cli/test_kanban_host_cap.py`, `tests/hermes_cli/ka
   clears at completion. Brian asked for this on 2026-12-08 after 15,158 of 20,333 launches in 7
   days ended rate-limited (Kanban card `t_eec61a5e`). Regression:
   `tests/hermes_cli/kanban_db/test_launch_check.py`.
+- Reject literal template contracts on creation. An explicit CLI correction of a
+  non-terminal card records both values, and a concurrent completion must recheck
+  the contract before writing `done`. Upstream [placeholder fix](https://github.com/NousResearch/hermes-agent/pull/143909)
+  and [edit request](https://github.com/NousResearch/hermes-agent/issues/121391) are
+  separate efforts. Keep the fork behavior until both are covered upstream.
+  Regression: `tests/hermes_cli/test_kanban_completion_contract_fix.py`.
 
 ## Scope and retirement
 
