@@ -12,11 +12,15 @@ and `persisted_turn`, not the transcript.
 
 - Both settlement writers call `write_result` on the settlement transaction. The stored copy
   caps text payloads at 32 KiB of UTF-8 and targets 256 KiB for the serialized row. A closing
-  assistant message matching the final reply can reference the exact reply instead of repeating it.
-  When needed, the writer reduces tool output to 4 KiB, drops the decorated user-row copy, then
-  drops older tool-call groups together. Chained Responses can see a shorter transcript. For
-  compressed turns the leading user/system summary is retained, in bounded text form if necessary.
-  Exact reply, usage and persisted turn IDs take precedence if they alone exceed the budget.
+  assistant message matching the final reply references the exact reply instead of repeating it,
+  and is never shortened. When needed, the writer reduces tool output to 4 KiB, drops the
+  decorated user-row copy, then drops older tool-call groups together. Chained Responses can see
+  a shorter transcript. For compressed turns the leading user/system run and every compaction
+  summary row (wherever the compressor placed it, with its call group) are retained, in bounded
+  text form if necessary.
+- When the transcript alone cannot fit, only `messages` is shed. Every other result field stays
+  whole, including `final_response`, `cron_result`, `cron_job_flags` and `interrupt_message`,
+  which cron delivery, detached recovery and owner-stop matching read.
 - The writer records `stored_at` and inserts a small, time-ordered expiry key in `state_meta`.
   The existing primary-key index finds due entries. A late or abandoned admission cannot stall
   other sessions, and legacy results have no expiry entry to find or rewrite. No backfill runs.
