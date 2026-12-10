@@ -24,6 +24,7 @@ _store = get_runtime_store()
 
 _CACHE_FILENAME = "mcp_schema_cache.json"
 _cache_lock = threading.Lock()
+_write_lock_holder = threading.local()
 _VIEW_POLICY_KEYS = frozenset({
     "tools",
     "trust",
@@ -434,17 +435,33 @@ def _save_all(data: dict[str, Any]) -> None:
 
 
 def get_cached_entry(server_name: str, fingerprint: str) -> Optional[dict]:
-    with _cache_lock:
-        entry = _load_all().get(server_name)
+    """Return a fresh matching entry, if any."""
+    return get_cached_entries({server_name: fingerprint}).get(server_name)
+
+
+def get_cached_entries(fingerprints: dict[str, str], *, allow_expired: bool = False) -> dict[str, dict]:
+    """Read one atomic disk snapshot; never wait on a writer during worker startup.
+
+    Workers may use expired entries as a catalog to advertise tools, not as live server state.
+    First use must still connect and refresh schemas. Other callers honor the server's TTL.
+    """
+    if not fingerprints:
+        return {}
+    entries = _load_all()
+    now = time.time()
+    return {name: entry for name, fingerprint in fingerprints.items()
+            if (entry := _matching_entry(entries.get(name), fingerprint, now, allow_expired)) is not None}
+
+
+def _matching_entry(entry, fingerprint: str, now: float, allow_expired: bool) -> Optional[dict]:
     if not isinstance(entry, dict) or entry.get("fingerprint") != fingerprint:
         return None
+    if allow_expired:
+        return entry
     ttl_ms = entry.get("ttl_ms")
     written_at = entry.get("written_at")
-    expired = (
-        isinstance(ttl_ms, (int, float))
-        and isinstance(written_at, (int, float))
-        and (time.time() - written_at) * 1000.0 >= float(ttl_ms)
-    )
+    expired = (isinstance(ttl_ms, (int, float)) and isinstance(written_at, (int, float))
+               and (now - written_at) * 1000.0 >= float(ttl_ms))
     return None if expired else entry
 
 
@@ -457,13 +474,21 @@ def write_cache_entry(
     ttl_ms: Optional[float] = None,
     cache_scope: Optional[str] = None,
 ) -> None:
+    """Persist tool schemas after a successful live connect. ``ttl_ms`` / ``cache_scope`` are
+    the server's ``tools/list`` SEP-2549 hints, not SDK defaults. ``None`` means no expiry;
+    an explicit zero means immediately stale. ``written_at`` anchors TTL expiry."""
     entry: dict[str, Any] = {"fingerprint": fingerprint, "tools": tools, "utility_tools": utility_tools or []}
     if isinstance(ttl_ms, (int, float)):
         entry["ttl_ms"] = ttl_ms
         entry["written_at"] = time.time()
     if cache_scope:
         entry["cache_scope"] = cache_scope
-    with _cache_lock:
+    # Discovery can run in several workers at once. Serialize the short cache
+    # read-modify-write, not discovery, so other servers' manifests aren't lost.
+    from hermes_cli.auth import _file_lock
+    path = _cache_path()
+    with _cache_lock, _file_lock(path.with_suffix(".lock"), _write_lock_holder, 1.0,
+                                 "Timed out waiting for the MCP schema cache write lock"):
         data = _load_all()
         if "written_at" not in entry and data.get(server_name) == entry:
             return

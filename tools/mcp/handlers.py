@@ -28,6 +28,7 @@ from tools.registry import invalidate_check_fn_cache, tool_error
 from utils.text import strip_unicode_tags, strip_unicode_tags_deep
 from tools.context import capture_thread_callbacks, current_tool_progress
 from tools.mcp.models import _exc_str, _sanitize_error, exact_mcp_identifier, mcp_field
+from tools import mcp_tool_caller as _caller
 from tools.mcp import runtime as _loop
 from tools.mcp.models import (
     _AdmissionLapsed, _call_admission, _check_call_admission, _foreign_admission, _resolve_server_key, _server_key)
@@ -458,12 +459,14 @@ async def _track_inflight_rpc(server: Any, server_name: str, op: str, *, retry_s
             reasons.pop(task, None)
 
 
-async def _call_tool_racing_stdio_death(server, server_name: str, tool_name: str, args: dict, progress_callback=None):
+async def _call_tool_racing_stdio_death(server, server_name: str, tool_name: str, args: dict,
+                                        meta: Optional[dict] = None, progress_callback=None):
     """``session.call_tool`` that fails fast when the stdio child is/gets dead: pre-call (a dead
     child must not hold the slot for the full timeout) and mid-call (race against
     ``_watch_stdio_children``). Both raise :class:`_StdioChildExited` for the respawn path, which
     owns the reconnect signal; only pre-call failure is safe to replay. callable()/``is True``
-    because MagicMock attributes are truthy."""
+    because MagicMock attributes are truthy. ``meta`` is request ``_meta``; without it the request
+    is exactly the plain call."""
     _stdio_dead = getattr(server, "_stdio_children_dead", None)
     if callable(_stdio_dead) and _stdio_dead() is True:
         raise _StdioChildExited(
@@ -473,7 +476,8 @@ async def _call_tool_racing_stdio_death(server, server_name: str, tool_name: str
     # A progress callback makes the SDK send ``_meta.progressToken``, the spec's opt-in for
     # ``notifications/progress``; without one the server must stay silent.
     extra = {"progress_callback": progress_callback} if progress_callback is not None else {}
-    _call_coro = server.session.call_tool(tool_name, arguments=args, **extra)
+    _call_coro = (server.session.call_tool(tool_name, arguments=args, **extra) if meta is None
+                  else server.session.call_tool(tool_name, arguments=args, meta=meta, **extra))
     _watch_children = getattr(server, "_watch_stdio_children", None)
     if not (inspect.iscoroutinefunction(_watch_children) and asyncio.iscoroutine(_call_coro)):
         return await _call_coro if asyncio.iscoroutine(_call_coro) else _call_coro
@@ -684,6 +688,9 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *,
 
     def _handler(args: dict, **kwargs) -> Any:
         booked: list = []
+        from agent.relay_guard import mcp_child_parent_relay_error
+        if relay_error := mcp_child_parent_relay_error(server_name, tool_name, args):
+            return tool_error(relay_error)
         error = _trust_gate_check(server_name, tool_name, booked, args)
         if error is not None:
             return error
@@ -705,6 +712,9 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *,
                 report(progress, total, message)
 
         turn_callbacks = capture_thread_callbacks()
+        # Captured in the calling turn's thread, before scheduling onto the MCP loop.
+        from tools.mcp import manager as _manager  # health: allow PLC0415 -- avoid handlers<->manager cycle
+        meta = _caller.caller_identity_meta() if _manager.mcp_server_wants_caller_identity(server_name) else None
 
         statuses: dict = {}
         reached_server = False
@@ -720,7 +730,8 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *,
                 reached_server = True
                 try:
                     result = await _call_tool_racing_stdio_death(
-                        server, server_name, tool_name, args, _on_progress if report is not None else None)
+                        server, server_name, tool_name, args, meta=meta,
+                        progress_callback=_on_progress if report is not None else None)
                 except Exception as exc:
                     if _never_reached_server(exc) or 401 in statuses.values():
                         reached_server = prev_reached

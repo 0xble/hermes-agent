@@ -271,6 +271,22 @@ class MCPServerTask:
             if registry.get_toolset_for_tool(tool_name) == f"mcp-{self.name}":
                 _registration._deregister_mcp_tool_all_scopes(self, tool_name)
 
+    def _publish_discovered_tools(self, new_mcp_tools) -> None:
+        """Reconcile an already-fetched manifest without removing retained handlers first."""
+        if getattr(self, "_editor_frozen_manifest", None) is not None:
+            return  # reconnects must preserve the canonical editor session's selected schemas too
+        old_tool_names = set(self._registered_tool_names)
+        old_tools = self._tools
+        self._tools = new_mcp_tools
+        try:
+            registered_names = _registration._register_server_tools(self.name, self, self._config)
+        except Exception:
+            self._tools = old_tools
+            raise
+        # Prune only after registration succeeds, including names made ambiguous by normalization.
+        self._deregister_owned(old_tool_names - set(registered_names))
+        self._registered_tool_names = registered_names
+
     async def _refresh_tools(self):
         if getattr(self, "_editor_frozen_manifest", None) is not None:
             return
@@ -288,14 +304,8 @@ class MCPServerTask:
             if self.session is not session or getattr(self, "_generation", 0) != gen:
                 logger.debug("MCP server '%s': dropping stale tool refresh after session change", self.name)
                 return
-            self._deregister_owned(
-                old_tool_names - {mcp_prefixed_tool_name(self.name, tool.name) for tool in new_mcp_tools}
-            )
-            self._tools = new_mcp_tools
-            registered_names = _registration._register_server_tools(self.name, self, self._config)
-            self._deregister_owned(old_tool_names - set(registered_names))
-            self._registered_tool_names = registered_names
-            new_tool_names = set(registered_names)
+            self._publish_discovered_tools(new_mcp_tools)
+            new_tool_names = set(self._registered_tool_names)
             changes = [
                 f"{label}: {', '.join(sorted(names))}"
                 for label, names in (
@@ -1247,9 +1257,15 @@ class MCPServerTask:
                 if new_pids:
                     _track_spawned_children(self.name, new_pids)
                 self._stdio_child_pids = set(new_pids)
-                async with ClientSession(read_stream, write_stream, **self._session_kwargs()) as session:
-                    connect_timeout = float(config.get("connect_timeout", _DEFAULT_CONNECT_TIMEOUT))
-                    return await self._serve_session(session, connect_timeout, mark_lifecycle=True)
+                try:
+                    async with ClientSession(read_stream, write_stream, **self._session_kwargs()) as session:
+                        connect_timeout = float(config.get("connect_timeout", _DEFAULT_CONNECT_TIMEOUT))
+                        return await self._serve_session(session, connect_timeout, mark_lifecycle=True)
+                finally:
+                    # Capture late npx/mcp-remote helpers BEFORE stdio_client's __aexit__ closes stdin and
+                    # waits for the wrapper to exit. Synchronous, so it also runs under cancellation.
+                    if new_pids:
+                        _lifecycle._remember_mcp_processes(new_pids, refresh=True)
         except Exception as exc:
             abi_error = node_abi_error(self.name, await asyncio.to_thread(stderr.close))
             if abi_error is not None:
@@ -1328,13 +1344,19 @@ class MCPServerTask:
         self._register_discovered_tools_if_needed()
 
     def _register_discovered_tools_if_needed(self) -> None:
-        with _store.lock:
-            owned = [key for key, live in _store.servers.items() if live is self]
+        """Publish reconnect manifests, or restore registrations after an outage. Ownership via
+        ``_servers`` authorizes publishing before readiness is restored so a revival never comes back
+        with zero tools."""
         if self._registered_tool_names:
+            self._publish_discovered_tools(self._tools)
             self._parked_tool_names.clear()
+            with _store.lock:
+                owned = [key for key, live in _store.servers.items() if live is self]
             for key in owned:
                 _registration._record_tool_trust_metadata(self.name, self._config, self._tools, key)
             return
+        with _store.lock:
+            owned = [key for key, live in _store.servers.items() if live is self]
         if not owned and not self._ready.is_set():
             return
         self._registered_tool_names = _registration._register_server_tools(self.name, self, self._config)

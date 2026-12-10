@@ -41,6 +41,8 @@ from tools.mcp.runtime import (
     _orphan_stdio_pids,
     _stdio_pgids,
     _stdio_pids,
+    _stdio_processes,
+    _stdio_sessions,
     _stdio_starttimes,
     _leader_start_time,
 )
@@ -155,17 +157,6 @@ def _build_mcp_http_client(
     return build_client(**kwargs)
 
 
-def _pgroup_alive(pgid: Optional[int]) -> bool:
-    """Signal 0 to the group succeeds iff any member is alive (POSIX only)."""
-    if pgid is None:
-        return False
-    try:
-        os.killpg(pgid, 0)  # windows-footgun: ok — guarded by AttributeError below
-        return True
-    except (AttributeError, TypeError, OSError):
-        return False
-
-
 class LiveEndpointUnavailable(ConnectionError):
     """A declared runtime file did not provide a usable live endpoint."""
 
@@ -226,10 +217,15 @@ def _connect_inputs(server_name: str, config: dict) -> tuple[list, set]:
 def _track_spawned_children(server_name: str, new_pids: set[int]) -> None:
     """Ledger freshly spawned stdio children (pids, pgids, spawn ledger)."""
     new_pgids: dict[int, int] = {}
+    new_sessions: dict[int, int] = {}
     new_starts: dict[int, int] = {}
+    from tools.mcp import runtime as _lifecycle  # health: allow PLC0415 -- avoid transport<->runtime cycle
+    _lifecycle._remember_mcp_processes(new_pids)
     for pid in new_pids:
         try:
             new_pgids[pid] = os.getpgid(pid)
+            if hasattr(os, "getsid"):
+                new_sessions[pid] = os.getsid(pid)
         except ProcessLookupError:
             new_pgids[pid] = pid
         except (AttributeError, OSError):
@@ -240,6 +236,7 @@ def _track_spawned_children(server_name: str, new_pids: set[int]) -> None:
     with _store.lock:
         _stdio_pids.update(dict.fromkeys(new_pids, server_name))
         _stdio_pgids.update(new_pgids)
+        _stdio_sessions.update(new_sessions)
         _stdio_starttimes.update(new_starts)
     for pid in new_pids:
         try:
@@ -251,19 +248,35 @@ def _track_spawned_children(server_name: str, new_pids: set[int]) -> None:
 
 def _release_spawned_children(server_name: str, new_pids: set[int]) -> None:
     """Drop child ledger entries; still-alive children/pgroups are marked orphaned for sweep."""
-    from gateway.status import _pid_exists  # health: allow PLC0415 -- avoid gateway import on CLI startup
+    from tools.mcp import runtime as _lifecycle  # health: allow PLC0415 -- avoid transport<->runtime cycle
     released_pgids: list = []
     with _store.lock:
         for pid in new_pids:
             _stdio_pids.pop(pid, None)
-            if _pid_exists(pid) or _pgroup_alive(_stdio_pgids.get(pid)):
+            pgid = _stdio_pgids.get(pid)
+            session_id = _stdio_sessions.get(pid)
+            original = _stdio_processes.get(pid, {})
+            members = _lifecycle._owned_mcp_processes(
+                original, pgid, os.getpgrp() if hasattr(os, "getpgrp") else None, session_id=session_id)
+            # Keep the original leader handle and any late-discovered members so a later sweep
+            # refreshes only through live witnesses.
+            retained = dict(original)
+            retained.update(members)
+            _stdio_processes[pid] = retained
+            group_scan = _lifecycle._enumerate_mcp_group(pgid, session_id) if pgid is not None else None
+            group_empty = pgid is not None and (group_scan == {} or getattr(group_scan, "foreign", False))
+            if members or (pgid is not None and not group_empty):
                 _orphan_stdio_pids.add(pid)
                 _orphan_stdio_pid_servers[pid] = server_name
-            else:
+            else:  # no group and no verified process left to reap
+                _stdio_processes.pop(pid, None)
                 dropped = _stdio_pgids.pop(pid, None)
+                _stdio_sessions.pop(pid, None)
+                _stdio_starttimes.pop(pid, None)
                 if dropped is not None:
                     released_pgids.append(dropped)
-                _stdio_starttimes.pop(pid, None)
+    # A recorded group whose members were merely unverifiable stays registered: the death supervisor
+    # remains the safety net for it.
     release_process_groups(released_pgids)
 
 

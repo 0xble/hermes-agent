@@ -19,7 +19,7 @@ import threading
 import time
 from typing import Any, Optional, Union
 from pathlib import Path
-from agent.redact import redact_cdp_url
+from agent.redaction.cdp_path import redact_cdp_url
 from hermes_constants import get_hermes_home, hermes_home_key
 from utils import env_int
 from hermes_cli.config import DEFAULT_CONFIG, cfg_get

@@ -11,7 +11,7 @@ import threading
 from contextlib import contextmanager
 from typing import Any, Dict, List, Optional
 
-from tools import delegate_tool_registry as _registry
+from agent.subagents import registry as _registry
 from agent.subagents.registry import _active_subagents, _active_subagents_lock
 from terminal_backends.process_registry_wait import can_receive_later
 

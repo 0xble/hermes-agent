@@ -41,6 +41,12 @@ _orphan_stdio_pids: set[int] = set()
 _orphan_stdio_pid_servers: dict[int, str] = {}
 _stdio_pgids: dict[int, int] = {}
 _stdio_starttimes: dict[int, int] = {}
+# POSIX session IDs captured with the PGID reject positively foreign groups.
+# Matching numeric SID/PGID values are not process-incarnation evidence.
+_stdio_sessions: dict[int, int] = {}
+# psutil handles cache (PID, create-time) at spawn; retain descendant witnesses
+# after the direct child exits. A numeric PID/PGID alone is never signal authority.
+_stdio_processes: dict[int, dict] = {}
 
 _NON_MCP_CHILD_CMDLINE_MARKERS: tuple[str, ...] = (
     "tui_gateway.slash_worker",
@@ -607,7 +613,8 @@ def shutdown_mcp_servers(*, scope: Optional[str] = None, names: Optional[set] = 
         _close_mcp_stderr_logs(scope=scope)
 
 
-def _take_reapable_pids(include_active: bool, server_name: Optional[str]) -> tuple[dict[int, str], dict[int, int], dict[int, int]]:
+def _take_reapable_pids(include_active: bool, server_name: Optional[str]) -> tuple[dict, dict, dict, dict, dict]:
+    """Atomically pop owners, groups, session IDs, witnesses and leader fingerprints."""
     def _owned(entries: dict[int, str]) -> dict[int, str]:
         return {pid: owner for pid, owner in entries.items() if server_name is None or owner == server_name}
 
@@ -622,99 +629,284 @@ def _take_reapable_pids(include_active: bool, server_name: Optional[str]) -> tup
             for pid in active:
                 _stdio_pids.pop(pid, None)
         pgids = {pid: _stdio_pgids.pop(pid) for pid in pids if pid in _stdio_pgids}
+        sessions = {pid: _stdio_sessions.pop(pid) for pid in pids if pid in _stdio_sessions}
+        processes = {pid: _stdio_processes.pop(pid, {}) for pid in pids}
         starts = {pid: _stdio_starttimes.pop(pid) for pid in pids if pid in _stdio_starttimes}
-    return pids, pgids, starts
+    return pids, pgids, sessions, processes, starts
 
 
-def _signal_mcp_process(
-    pid: int, sig: int, server_name: str, pgid: Optional[int], my_pgid: Optional[int], expected_start: Optional[int] = None
-) -> None:
-    if expected_start is not None:
-        current = _leader_start_time(pid)
-        if current is not None:
-            try:
-                from gateway.status import start_time_fingerprints_match  # health: allow PLC0415 -- avoid runtime<->gateway cycle
+def _mcp_process_state(proc):
+    """Return True/False/None for alive/dead/unverifiable incarnation state."""
+    import psutil
+    if proc is None:
+        return False
+    try:
+        return proc.is_running() and proc.status() != psutil.STATUS_ZOMBIE
+    except (psutil.NoSuchProcess, ProcessLookupError):
+        return False
+    except (psutil.AccessDenied, PermissionError, OSError):
+        return None
 
-                if not start_time_fingerprints_match(expected_start, current):
-                    logger.debug(
-                        "Skip signalling MCP pid %d (%s): start-time mismatch — PID was recycled",
-                        pid,
-                        server_name,
-                    )
-                    return
-            except (TypeError, ValueError):
-                pass
-    killpg = getattr(os, "killpg", None)
-    if pgid is not None and killpg is not None:
-        if my_pgid is not None and pgid == my_pgid:
-            logger.warning(
-                "MCP server '%s' pgid %d matches gateway pgid; skipping killpg and using per-pid kill",
-                server_name,
-                pgid,
-            )
+
+
+def _mcp_process_alive(proc) -> bool:
+    return _mcp_process_state(proc) is True
+
+
+
+def _mcp_process_in_group(proc, pgid: int) -> bool:
+    try:
+        return _mcp_process_alive(proc) and os.getpgid(proc.pid) == pgid
+    except (AttributeError, OSError):
+        return False
+
+
+
+def _remember_mcp_processes(pids: set, *, refresh: bool = False) -> None:
+    """Capture at spawn; refresh only through the original verified incarnations.
+
+    Pre-teardown refresh must never construct a new handle for a recorded PID:
+    a wrapper may already have exited and that numeric PID may have been reused.
+    Retain earlier descendant witnesses even if their wrapper is now gone.
+    """
+    import psutil
+    for pid in pids:
+        if refresh:
+            with _store.lock:
+                members = dict(_stdio_processes.get(pid, {}))
+            witnesses = list(members.values())
         else:
             try:
-                killpg(pgid, sig)
-                return
-            except (ProcessLookupError, PermissionError, OSError) as exc:
-                logger.debug("killpg(%d, %d) failed for MCP server '%s': %s; falling back to kill(pid)", pgid, sig, server_name, exc)
-    try:
-        os.kill(pid, sig)
-    except (ProcessLookupError, PermissionError, OSError):
-        pass
-    if os.name == "nt":
-        _kill_windows_process_tree(pid, sig)
+                proc = psutil.Process(pid)
+                proc.create_time()  # readable birth identity, not a PID-only handle
+            except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+                continue
+            members = {proc.pid: proc}
+            witnesses = [proc]
+        for proc in witnesses:
+            if not _mcp_process_alive(proc):
+                continue
+            try:
+                descendants = {}
+                for child in proc.children(recursive=True):
+                    try:
+                        child.create_time()
+                        descendants[child.pid] = child
+                    except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+                        continue
+                # Enumeration is not authority if the witness died/recycled
+                # during it; this is the same fail-closed rule as group adoption.
+                if _mcp_process_alive(proc):
+                    members.update(descendants)
+            except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+                continue
+        with _store.lock:
+            _stdio_processes[pid] = members
 
 
-def _kill_windows_process_tree(pid: int, sig: int) -> None:
+
+class _McpGroupScan(dict):
+    """Live group members plus a distinction for a positively foreign group."""
+
+    def __init__(self, members=None, *, foreign: bool = False):
+        super().__init__(members or {})
+        self.foreign = foreign
+
+
+
+def _enumerate_mcp_group(pgid: int, session_id: Optional[int]) -> Optional[dict]:
+    """Return live members, or ``None`` when group identity is unverifiable.
+
+    Session mismatches positively identify foreign groups, but a matching numeric
+    SID/PGID can be recycled and does not authorize adoption or signals. Callers
+    must separately require a live, recorded incarnation witness. The empty result
+    for a positively foreign group carries ``foreign=True`` so its supervisor
+    registration can be released without confusing it with an unreadable group.
+    """
+    import psutil
+    discovered = {}
+    for proc in psutil.process_iter():
+        try:
+            if os.getpgid(proc.pid) != pgid:
+                continue
+            if not proc.is_running() or proc.status() == psutil.STATUS_ZOMBIE:
+                continue
+            if session_id is not None and os.getsid(proc.pid) != session_id:
+                return _McpGroupScan(foreign=True)
+            proc.create_time()
+            discovered[proc.pid] = proc
+        except psutil.NoSuchProcess:
+            continue
+        except psutil.AccessDenied:
+            # An inaccessible member could be the recycled process we must not
+            # signal.  Fail closed only after it has matched the target group.
+            try:
+                if os.getpgid(proc.pid) == pgid:
+                    return None
+            except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+                continue
+        except PermissionError:
+            return None
+        except OSError:
+            continue
+    return discovered
+
+
+
+def _owned_mcp_processes(members: dict, pgid: Optional[int], my_pgid: Optional[int],
+                         *, session_id: Optional[int] = None) -> dict:
+    """Refresh descendants/groups only through recorded, live incarnations.
+
+    Release and reaping require the same witness: numeric SID/PGID equality cannot
+    distinguish an original group from a recycled setsid group whose leader exited.
+    An empty spawn ledger never authorizes adoption, including at final shutdown.
+    """
+    import psutil
+    alive = {pid: proc for pid, proc in members.items() if _mcp_process_alive(proc)}
+    if pgid is not None and pgid != my_pgid:
+        witnesses = [proc for proc in alive.values() if _mcp_process_in_group(proc, pgid)]
+        if witnesses:
+            discovered = _enumerate_mcp_group(pgid, session_id)
+            if discovered is None or getattr(discovered, "foreign", False):
+                return {}
+            # Revalidate the recorded witness after enumeration; discovery alone
+            # must not turn a recycled group's members into owned incarnations.
+            if not any(_mcp_process_in_group(proc, pgid) for proc in witnesses):
+                return {}
+            alive.update(discovered)
+    elif alive:
+        for proc in list(alive.values()):
+            try:
+                for child in proc.children(recursive=True):
+                    child.create_time()
+                    if _mcp_process_alive(child):
+                        alive[child.pid] = child
+            except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+                continue
+    return alive
+
+
+
+def _signal_mcp_processes(members: dict, sig: int, pgid: Optional[int], my_pgid: Optional[int],
+                          *, leader_pid: int, expected_start: Optional[int] = None) -> None:
+    """Signal only live incarnation witnesses, also rejecting a recycled leader fingerprint."""
+    import psutil
+    alive = {pid: proc for pid, proc in members.items() if _mcp_process_alive(proc)}
+    if not alive:
+        return
+    if expected_start is not None:
+        current = _leader_start_time(leader_pid)
+        if current is not None:
+            try:
+                from gateway.status import start_time_fingerprints_match
+                if not start_time_fingerprints_match(expected_start, current):
+                    logger.debug("Skip signalling MCP pid %d: leader start-time mismatch", leader_pid)
+                    return
+            except (TypeError, ValueError):
+                pass  # fingerprint unavailable; the incarnation witnesses are still required
+    killpg = getattr(os, "killpg", None)
+    if pgid is not None and pgid != my_pgid and killpg is not None:
+        for proc in alive.values():
+            try:
+                if os.getpgid(proc.pid) == pgid and _mcp_process_alive(proc):
+                    killpg(pgid, sig)
+                    return
+            except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+                continue
+    for proc in alive.values():
+        try:
+            if os.name == "nt":
+                _kill_windows_process_tree(proc.pid, sig, parent=proc)
+            proc.send_signal(sig)  # psutil checks cached PID/create-time before signalling
+        except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+            pass
+
+
+def _kill_windows_process_tree(pid: int, sig: int, *, parent=None) -> None:
+    """Windows counterpart of the POSIX killpg path (#61059): after the direct child is signalled,
+    terminate every still-alive descendant (npx.cmd → node.exe) so graceful teardown cannot leave
+    orphans reparented with ParentId=null. Best-effort, per-descendant; never raises."""
     try:
         import psutil
     except ImportError:
         return
     try:
-        descendants = psutil.Process(pid).children(recursive=True)
+        if parent is None:  # standalone helper calls; production passes its spawn-time handle
+            parent = psutil.Process(pid)
+        elif not _mcp_process_alive(parent):
+            return
+        descendants = parent.children(recursive=True)
     except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
         return
     for child in descendants:
-        with contextlib.suppress(Exception):
+        try:
             child.terminate()
-    if sig == getattr(_signal, "SIGKILL", _signal.SIGTERM):
+        except Exception:
+            pass
+    if sig == getattr(_signal, "SIGKILL", _signal.SIGTERM):  # force pass: don't wait for graceful exit
         _, alive = psutil.wait_procs(descendants, timeout=0)
         for child in alive:
-            with contextlib.suppress(Exception):
+            try:
                 child.kill()
+            except Exception:
+                pass
 
 
-def _group_alive(pgid: Optional[int], my_pgid: Optional[int]) -> bool:
-    if pgid is None or pgid == my_pgid or not hasattr(os, "killpg"):
-        return False
-    try:
-        os.killpg(pgid, 0)  # windows-footgun: ok — POSIX-only, guarded by hasattr
-        return True
-    except OSError:
-        return False
 
 
 def _kill_orphaned_mcp_children(include_active: bool = False, server_name: Optional[str] = None) -> None:
-    pids, pgids, starts = _take_reapable_pids(include_active, server_name)
+    """Best-effort reap of stdio MCP subprocesses: SIGTERM, wait 2s, SIGKILL survivors. By
+    default only ``_orphan_stdio_pids`` are reaped so concurrent cron jobs / live sessions are
+    untouched; ``include_active=True`` also kills every ``_stdio_pids`` entry and is only for
+    final shutdown after the MCP loop has stopped. ``server_name`` limits the sweep to one
+    server (stdio reconnects cleaning up their old transport)."""
+    import psutil
+    pids, pgids, sessions, processes, starts = _take_reapable_pids(include_active, server_name)
     if not pids:
         return
-    try:
+
+    try:  # our own pgid, so we never killpg() the gateway itself
         my_pgid = os.getpgrp()
     except (AttributeError, OSError):
-        my_pgid = None
-    for pid, owner in pids.items():
-        _signal_mcp_process(pid, _signal.SIGTERM, owner, pgids.get(pid), my_pgid, starts.get(pid))
-        logger.debug("Sent SIGTERM to orphaned MCP process %d (%s)", pid, owner)
-    time.sleep(2)
-    sigkill = getattr(_signal, "SIGKILL", _signal.SIGTERM)
-    from gateway.status import _pid_exists
+        my_pgid = None  # Windows or restricted environment
 
-    for pid, owner in pids.items():
-        if _pid_exists(pid) or _group_alive(pgids.get(pid), my_pgid):
-            _signal_mcp_process(pid, sigkill, owner, pgids.get(pid), my_pgid, starts.get(pid))
-            logger.warning("Force-killed MCP process %d (%s) after SIGTERM timeout", pid, owner)
-    release_process_groups(pgids.values())
+    try:
+        owned = {
+            pid: _owned_mcp_processes(
+                processes[pid], pgids.get(pid), my_pgid,
+                session_id=sessions.get(pid),
+            )
+            for pid in pids
+        }
+        survivors = {member_pid: proc for members in owned.values() for member_pid, proc in members.items()}
+        if not survivors:  # empty, dead, reused or unverified ledgers pay no grace
+            return
+        for pid, members in owned.items():
+            _signal_mcp_processes(members, _signal.SIGTERM, pgids.get(pid), my_pgid,
+                                  leader_pid=pid, expected_start=starts.get(pid))
+        # One shared grace, not one per child. psutil waits on cached incarnation
+        # handles and returns as soon as all owned processes exit.
+        deadline = time.monotonic() + 2.0
+        psutil.wait_procs(list(survivors.values()), timeout=max(0.0, deadline - time.monotonic()))
+        sigkill = getattr(_signal, "SIGKILL", _signal.SIGTERM)
+        for pid, members in owned.items():
+            alive = {member_pid: proc for member_pid, proc in members.items() if _mcp_process_alive(proc)}
+            if alive:
+                # A dead leader does not suppress escalation for its verified
+                # SIGTERM-ignoring descendants (upstream #23799).
+                _signal_mcp_processes(alive, sigkill, pgids.get(pid), my_pgid,
+                                      leader_pid=pid, expected_start=starts.get(pid))
+                logger.warning("Force-killed MCP process group for %d (%s) after SIGTERM timeout", pid, pids[pid])
+    finally:
+        # Release groups whose current membership is verified empty or positively
+        # identified as foreign. An unreadable/live group stays registered with
+        # the death supervisor.
+        empty = []
+        for pid, pgid in pgids.items():
+            scan = _enumerate_mcp_group(pgid, sessions.get(pid))
+            if scan == {} or getattr(scan, "foreign", False):
+                empty.append(pgid)
+        release_process_groups(empty)
 
 
 def _commit_view_policy_update(name: str, key: Any, srv: Any, new_cfg: dict[str, Any], scope: Any) -> bool:
