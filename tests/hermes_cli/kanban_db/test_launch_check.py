@@ -264,13 +264,13 @@ def test_probe_lease_moves_the_worker_like_a_cooldown(kanban_home, cpa):
     config["model"] = {"default": "gpt-6.2-sol", "provider": "custom", "base_url": "http://127.0.0.1:9/v1"}
     config["fallback_providers"] = [{"provider": "custom", "model": "glm-5", "base_url": "http://127.0.0.1:8/v1"}]
     route = ("custom", "http://127.0.0.1:9/v1", "gpt-6.2-sol")
-    spc.arm_cooldown(route, reason=FailoverReason.overloaded, reset_at=time.time() + 1)
-    record = spc.read_cooldown(route)
-    assert record is not None
-    time.sleep(1.1)
-    assert spc.claim_probe(route, record["outage_id"], lease_seconds=300).kind == spc.ProbeClaimKind.CLAIMED
+    spc.arm_cooldown(route, reason=FailoverReason.overloaded, reset_at=NOW + 60)
+    with spc._locked_state() as (path, state):  # the reset passed while another worker probes
+        entry = state["routes"][spc.route_key(provider=route[0], base_url=route[1], model=route[2])]
+        entry.update(reset_at=NOW - 5, recorded_at=NOW - 65, probe_owner="other", probe_until=NOW + 300)
+        spc._write_state(path, state)
     _admission_limit("glm-5", 1, held=1, base_url="http://127.0.0.1:8/v1")
-    verdict = klc.check(_task(0), config, now=time.time())
+    verdict = klc.check(_task(0), config, now=NOW)
     assert verdict.routes[0]["cooled"] is True
     assert (verdict.launch, verdict.overload_only) == (False, True)
 

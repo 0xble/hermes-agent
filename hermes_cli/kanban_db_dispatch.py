@@ -2290,11 +2290,9 @@ def _dispatch_lane_task(
         if not dry_run:
             _record_guard_entry(conn, task_id, guard_reason, lane)
         return False
-    calls: Optional[dict] = None
-    if not dry_run:
-        parked, calls = _launch_check_parks(conn, task_id, assignee, lane, result)
-        if parked:
-            return False
+    parked, calls = (False, None) if dry_run else _launch_check_parks(conn, task_id, assignee, lane, result)
+    if parked:
+        return False
 
     def _count_spawn(name: str) -> None:
         # Later rows in this tick respect the per-profile cap; subsequent
