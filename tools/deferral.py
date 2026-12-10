@@ -22,7 +22,9 @@ import functools
 import json
 import logging
 import math
+import concurrent.futures
 import re
+import time
 from collections import Counter
 from dataclasses import dataclass
 from typing import Any, Dict, Iterable, List, Optional, Tuple
@@ -38,6 +40,26 @@ from tools.tool_search_catalog import (
 from tools.connectors import CONNECTOR_BATCH_SENTINEL, is_connector_name
 from tools.connectors.search import (
     connections_in_scope, connector_entries_by_group, connectors_unavailable, remote_schemas_for)
+
+LOCAL_BATCH_SENTINEL = "local__execute"
+
+
+def local_batch_cap_error(count: int) -> Optional[str]:
+    """Cap error for a multi-entry local batch, or None when within the dispatch bound."""
+    from tools.connectors.gateway.config import batch_cap_error
+
+    return batch_cap_error(count)
+
+
+def mixed_batch_error(entries: list[dict[str, Any]]) -> Optional[str]:
+    """Error for a batch mixing local and connectors__ entries, else None. The two kinds
+    run through different dispatchers, so name the fix instead of a misleading scope error."""
+    connectors = [e["name"] for e in entries if is_connector_name(e["name"])]
+    if not connectors or len(connectors) == len(entries):
+        return None
+    return ("tool_call cannot mix local and connector tools in one batch; split local and "
+            "connector tools into separate tool_call batches (connector entries: "
+            + ", ".join(connectors) + ").")
 
 logger = logging.getLogger("tools.deferral")
 
@@ -265,19 +287,23 @@ _ECHO_ARGS_MAX_CHARS = 1500
 
 
 def local_batch_error(entries: list[dict[str, Any]]) -> str:
-    """Rejection for a multi-entry batch that names a local tool. Restates the valid
-    shape with the caller's OWN first entry: small models re-send an identical batch
-    when told only the constraint, and the echoed payload is what gets them unstuck."""
+    """Rejection when local entries reach the connector-only dispatcher. Local and
+    connectors__ entries batch separately (see ``tool_search.mixed_batch_error``), so
+    restate a valid shape with the caller's OWN first entry: small models re-send an
+    identical batch when told only the constraint, and the echoed payload unsticks them.
+
+    Defensive only: ``model_tools`` rejects mixed batches with ``mixed_batch_error`` before
+    they reach the connector dispatcher, so this fires only if that guard is bypassed."""
     first = entries[0]
     args = json.dumps(first.get("arguments", {}), ensure_ascii=False, separators=(",", ":"))
     if len(args) > _ECHO_ARGS_MAX_CHARS:
         args = "{...}"  # keep the correction readable; the model still has its own arguments
     retry = '{{"calls":[{{"name":{},"arguments":{}}}]}}'.format(json.dumps(first["name"], ensure_ascii=False), args)
-    remaining = (f" then issue the remaining {len(entries) - 1} call(s) as separate tool_call invocations"
+    remaining = (f" then issue the remaining {len(entries) - 1} call(s) in a separate tool_call batch"
                  if len(entries) > 1 else "")
     return (
-        f"tool_call takes exactly one entry for local tools; you sent {len(entries)}. "
-        f"Retry with only: {retry}{remaining}. Only connectors__ names may be batched together."
+        "tool_call cannot mix local and connector tools in one batch; split local and "
+        f"connector tools into separate tool_call batches. Retry with only: {retry}{remaining}."
     )
 
 
@@ -335,7 +361,6 @@ def not_deferrable_error(name: str, session_tool_names: Optional[Iterable[str]] 
 
 
 # --- Deferral, the listing and the bridge tools ----------------------------------------------
-
 # Bound the work one bridge call requests. Search is capped at the gateway's
 # own limit: the connector search route answers 7 use_cases per request and
 # returns HTTP 502 for 8 or more (measured 2026-09-09), and one local call
@@ -461,8 +486,12 @@ def is_deferrable_tool_name(name: str, defer_tools: Optional[frozenset] = None) 
         return True
     if name in _core_tool_names():
         return False
-    toolset = _registry_toolset(name)  # None (unregistered/malformed) never defers
-    return toolset is not None and (
+    entry = _registry_entry(name)
+    if getattr(entry, "eager", False):
+        return False
+    toolset = getattr(entry, "toolset", None)
+    # Unregistered or malformed (non-string toolset) entries never defer.
+    return isinstance(toolset, str) and (
         toolset.startswith("mcp-") or toolset not in _DIRECT_SURFACE_TOOLSETS)
 
 
@@ -738,6 +767,73 @@ def _string_list_arg(args: dict[str, Any], key: str, *, dedupe: bool, max_items:
     return out, None
 
 
+# The hosted-connector leg is a network call (client timeout 30 s; healthy round trip measured at
+# 0.6-1.3 s). Local results must not wait on it: past this deadline, counted from the start of the
+# search, the search returns local hits plus the connectors-unavailable hint.
+HOSTED_LEG_DEADLINE_SECONDS = 1.5
+
+
+def _gated_hosted_leg(queries: list[str], *, call: Optional[Any],
+                      search_token: tuple[int, int]) -> tuple[list[list[CatalogEntry]], Optional[str]]:
+    """The real gateway leg behind the search gate: no search when no hosted app is connected.
+    Runs on the worker, so a stale count is refreshed beside the hosted search and never holds up
+    local results. If the count finishes first and says zero, discard the hosted response."""
+    from tools.connectors import search_gate
+
+    if search_gate.needs_count():
+        from tools.daemon_pool import DaemonThreadPoolExecutor
+
+        count_pool = DaemonThreadPoolExecutor(max_workers=1, thread_name_prefix="tool-search-count")
+        try:
+            count_pool.submit(search_gate.read_connected_count, call=call)
+        finally:
+            count_pool.shutdown(wait=False)
+    if search_gate.skip_reason() == search_gate.NONE_CONNECTED:
+        return [[] for _ in queries], None
+    entries, failure = connector_entries_by_group(queries, call=call)
+    # Another concurrent search may have completed the shared count refresh.
+    # Recheck the gate so a late zero cannot leak hosted entries into results.
+    if search_gate.skip_reason() == search_gate.NONE_CONNECTED:
+        entries, failure = [[] for _ in queries], None
+    search_gate.record_search_outcome(failure, search_token)
+    return entries, failure
+
+
+def _start_hosted_leg(queries: list[str], *, connector_search: Optional[Any],
+                      call: Optional[Any], search_token: Optional[tuple[int, int]] = None) -> Optional[concurrent.futures.Future]:
+    from tools.daemon_pool import DaemonThreadPoolExecutor
+
+    # Daemon workers keep a wedged hosted call from blocking interpreter exit, and submit()
+    # carries the caller's ContextVars (profile scope, session) onto the worker.
+    pool = DaemonThreadPoolExecutor(max_workers=1, thread_name_prefix="tool-search-hosted")
+    try:
+        if connector_search is None:
+            assert search_token is not None
+            return pool.submit(_gated_hosted_leg, queries, call=call, search_token=search_token)
+        return pool.submit(connector_entries_by_group, queries, connector_search=connector_search, call=call)
+    finally:
+        pool.shutdown(wait=False)
+
+
+def _await_hosted_leg(future: concurrent.futures.Future, queries: list[str],
+                      started: float, *, record_failure: bool,
+                      search_token: Optional[tuple[int, int]] = None) -> tuple[list[list[CatalogEntry]], Optional[str]]:
+    from tools.connectors.gateway.bridge import UNREACHABLE
+
+    remaining = max(0.0, HOSTED_LEG_DEADLINE_SECONDS - (time.monotonic() - started))
+    try:
+        return future.result(timeout=remaining)
+    except concurrent.futures.TimeoutError:
+        logger.warning("tool_search hosted connector leg exceeded %.1fs; returning local results",
+                       HOSTED_LEG_DEADLINE_SECONDS)
+        if record_failure:
+            from tools.connectors import search_gate
+
+            assert search_token is not None
+            search_gate.record_search_timeout(search_token)
+        return [[] for _ in queries], UNREACHABLE
+
+
 def dispatch_tool_search(args: dict[str, Any], *, current_tool_defs: list[dict[str, Any]],
                          config: Optional[ToolSearchConfig] = None,
                          connector_search: Optional[Any] = None, call: Optional[Any] = None) -> str:
@@ -750,12 +846,34 @@ def dispatch_tool_search(args: dict[str, Any], *, current_tool_defs: list[dict[s
     raw_limit = args.get("limit")
     limit = (config.search_default_limit if raw_limit is None
              else _clamped_int(raw_limit, config.search_default_limit, 1, config.max_search_limit))
-    catalog = build_catalog(_deferrable_in(current_tool_defs))
+    t0 = time.monotonic()
     remote_entries: list[list[CatalogEntry]] = [[] for _ in queries]
     hosted_failure: Optional[str] = None
+    hosted_skip = "-"
+    hosted: Optional[concurrent.futures.Future] = None
+    search_token: Optional[tuple[int, int]] = None
     if connections_in_scope(current_tool_defs):
-        remote_entries, hosted_failure = connector_entries_by_group(
-            queries, connector_search=connector_search, call=call)
+        from tools.connectors import search_gate
+
+        # The gate guards the real gateway leg; an injected connector_search owns its own leg.
+        hosted_skip = (search_gate.skip_reason() if connector_search is None else None) or "-"
+        if hosted_skip == search_gate.BREAKER_OPEN:
+            from tools.connectors.gateway.bridge import UNREACHABLE
+
+            hosted_failure = UNREACHABLE
+        elif hosted_skip == "-":
+            if connector_search is None:
+                search_token = search_gate.begin_search()
+            hosted = _start_hosted_leg(
+                queries, connector_search=connector_search, call=call, search_token=search_token)
+    # The local catalog builds while the hosted leg is in flight.
+    catalog = build_catalog(_deferrable_in(current_tool_defs))
+    t_catalog = time.monotonic()
+    if hosted is not None:
+        remote_entries, hosted_failure = _await_hosted_leg(
+            hosted, queries, t0, record_failure=connector_search is None,
+            search_token=search_token)
+    t_hosted = time.monotonic()
     results: list[dict[str, Any]] = []
     tools_map: dict[str, dict[str, Any]] = {}
     available_sources = _available_source_summary(catalog)
@@ -775,6 +893,10 @@ def dispatch_tool_search(args: dict[str, Any], *, current_tool_defs: list[dict[s
                 "object before concluding the capability is unavailable.")
         results.append(group)
     remote_count = sum(1 for name in tools_map if is_connector_name(name))
+    logger.info("tool_search stages_ms: catalog=%d hosted=%d rank=%d total_ms=%d queries=%d hosted_failure=%s "
+                "hosted_skip=%s",
+                (t_catalog - t0) * 1000, (t_hosted - t_catalog) * 1000, (time.monotonic() - t_hosted) * 1000,
+                (time.monotonic() - t0) * 1000, len(queries), hosted_failure or "-", hosted_skip)
     payload: dict[str, Any] = {"queries": queries, "total_available": len(catalog) + remote_count,
                                "results": results, "tools": tools_map}
     if hosted_failure:
@@ -904,7 +1026,11 @@ def resolve_underlying_call(args: dict[str, Any], session_tool_names: Optional[I
         return None, {}, err
 
     if len(entries) > 1 and any(not is_connector_name(e["name"]) for e in entries):
-        return None, {}, local_batch_error(entries)
+        # The agent loop normally expands this batch before persistence so each local
+        # entry gets its own admission, hook, and result slot. Keep direct bridge callers
+        # lossless too: model_tools dispatches this sentinel entry-by-entry instead of
+        # dropping every entry after the first or returning a schema-contradicting error.
+        return LOCAL_BATCH_SENTINEL, {"calls": entries}, None
     if is_connector_name(entries[0]["name"]):
         return CONNECTOR_BATCH_SENTINEL, {"calls": entries}, None
 
@@ -921,6 +1047,7 @@ def resolve_underlying_call(args: dict[str, Any], session_tool_names: Optional[I
 __all__ = [
     "BRIDGE_TOOL_NAMES",
     "CONNECTOR_BATCH_SENTINEL",
+    "LOCAL_BATCH_SENTINEL",
     "TOOL_CALL_NAME",
     "TOOL_DESCRIBE_NAME",
     "TOOL_SEARCH_NAME",
@@ -940,7 +1067,10 @@ __all__ = [
     "is_deferrable_tool_name",
     "listing_token_budget",
     "load_config",
+    "local_batch_cap_error",
+    "mixed_batch_error",
     "normalize_tool_call_entries",
+    "not_deferrable_error",
     "out_of_scope_reason",
     "resolve_underlying_call",
     "scope_block_reason",

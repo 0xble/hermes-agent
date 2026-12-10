@@ -83,6 +83,9 @@ if _DEBUG_INTERRUPT:
     # force ours back to INFO so the trace is visible in agent.log.
     _interrupt_trace.setLevel(logging.INFO)
 
+# Shared with gateway shutdown: tools cannot import the gateway runner.
+INTERRUPT_REASON_GATEWAY_SHUTDOWN = "gateway shutdown"
+
 # Interrupted thread idents + optional user-safe cause (never the user's message text).
 _interrupted_threads: set[int] = set()
 _interrupt_reasons: dict[int, str] = {}
@@ -173,9 +176,12 @@ def run_if_not_interrupted(callback: Callable[[], None]) -> bool:
 
 
 def get_interrupt_reason() -> str | None:
-    """User-safe interrupt cause for the current thread, if known."""
+    """User-safe cause for this thread or the tool thread its deadline worker acts for."""
     with _lock:
-        return _interrupt_reasons.get(threading.current_thread().ident)
+        for tid in (threading.get_ident(), acting_for_tid.get()):
+            if tid is not None and (reason := _interrupt_reasons.get(tid)):
+                return reason
+    return None
 
 
 def clear_current_thread_interrupt() -> None:

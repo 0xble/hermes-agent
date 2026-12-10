@@ -47,6 +47,7 @@ class MCPRuntimeStore:
     tool_read_only_hints: dict[ServerKey, dict[str, bool]] = field(default_factory=dict)
     cost_policies: dict[ServerKey, CostPolicy] = field(default_factory=dict)
     parallel_safe: set[ServerKey] = field(default_factory=set)
+    caller_identity: set[ServerKey] = field(default_factory=set)
     tool_server_names: dict[str, str] = field(default_factory=dict)
     lock: threading.Lock = field(default_factory=threading.Lock)
     loop: Optional[asyncio.AbstractEventLoop] = None

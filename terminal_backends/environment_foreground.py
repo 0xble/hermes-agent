@@ -66,6 +66,15 @@ def _unregister_foreground_spawn(spawned) -> None:
         _live_foreground.pop(id(spawned), None)
 
 
+def foreground_cleanup_in_progress() -> bool:
+    """Non-blocking teardown hint for local kill paths, including late spawn callbacks.
+
+    The admission fence is already owned by cleanup; do not acquire a lock the exiting
+    thread might hold just to decide whether to avoid a host-wide descendant scan.
+    """
+    return _exit_fenced or _cleanup_waiters > 0
+
+
 def _quiet_kill(kill: Callable, proc) -> None:
     try:
         kill(proc)

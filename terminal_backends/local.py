@@ -16,6 +16,7 @@ import threading
 import time
 import uuid
 from collections.abc import Mapping
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -47,6 +48,22 @@ from hermes_cli._startup_fast import project_root_str
 
 
 _IS_WINDOWS = platform.system() == "Windows"
+_PROCESS_EXIT_CLEANUP = ContextVar("terminal_process_exit_cleanup", default=False)
+
+
+@contextlib.contextmanager
+def process_exit_cleanup():
+    """Skip shared-directory scans only in the process-stop task and its workers.
+
+    Orphan atomic snapshots remain eligible for normal temp-cache housekeeping;
+    ordinary session cleanup still removes them immediately.
+    """
+    token = _PROCESS_EXIT_CLEANUP.set(True)
+    try:
+        yield
+    finally:
+        _PROCESS_EXIT_CLEANUP.reset(token)
+
 
 logger = logging.getLogger(__name__)
 
@@ -313,6 +330,33 @@ def _inject_session_context_env(env: dict) -> None:
                 env[name] = value
 
 
+def strip_session_context_env(env: dict[str, str]) -> None:
+    """Remove per-session routing metadata before spawning a sessionless child.
+
+    A cron worker is not itself a conversation, so its process environment may contain
+    the gateway's last-writer-wins session mirror without a bound ContextVar to correct it.
+    Removing the canonical session names prevents a no-agent script from attributing an
+    outbound relay to an unrelated live session.
+    """
+    try:
+        from gateway.session_context import _VAR_MAP
+        names = _VAR_MAP
+    except Exception:
+        names = {
+            "HERMES_SESSION_PLATFORM", "HERMES_SESSION_SOURCE", "HERMES_SESSION_CHAT_ID",
+            "HERMES_SESSION_CHAT_TYPE", "HERMES_SESSION_CHAT_NAME", "HERMES_SESSION_THREAD_ID",
+            "HERMES_SESSION_USER_ID", "HERMES_SESSION_USER_ID_ALT", "HERMES_SESSION_USER_NAME",
+            "HERMES_SESSION_SCOPE_ID", "HERMES_SESSION_KEY", "HERMES_SESSION_ID",
+            "HERMES_UI_SESSION_ID", "HERMES_SESSION_MESSAGE_ID", "HERMES_SESSION_PROFILE",
+            "HERMES_BROWSER_CONTROL_PRINCIPAL", "HERMES_BROWSER_CONTROL_TRANSPORT_FAMILY",
+            "HERMES_CRON_SESSION", "HERMES_CRON_JOB_ID", "HERMES_SESSION_PARENT_CHAT_ID", "HERMES_TURN_ORIGIN",
+            "HERMES_CRON_AUTO_DELIVER_PLATFORM", "HERMES_CRON_AUTO_DELIVER_CHAT_ID",
+            "HERMES_CRON_AUTO_DELIVER_THREAD_ID",
+        }
+    for name in names:
+        env.pop(name, None)
+
+
 def _filter_secret_env(
     items: Mapping[str, str], out: dict, *, unwrap_force: bool,
     plugin_strip: frozenset = frozenset()) -> None:
@@ -362,8 +406,8 @@ def _finalize_child_env(env: dict) -> dict:
 
 def _scrubbed_env(parts, plugin_strip: frozenset, fix_path) -> dict:
     """Filter each ``(items, unwrap_force)`` in *parts* into one env, rewrite PATH via
-    *fix_path* (always prepending the hermes install dir so bare ``hermes`` resolves
-    for children of a systemd/cron-launched gateway), then apply the shared guards."""
+    *fix_path* (keeping the Hermes install dir available without masking a client
+    session's selected toolchain), then apply the shared guards."""
     out: dict[str, str] = {}
     for items, unwrap_force in parts:
         _filter_secret_env(drop_bridge_markers(dict(items)), out, unwrap_force=unwrap_force,
@@ -806,13 +850,21 @@ def _resolve_hermes_bin_dir() -> str | None:
 
 
 def _prepend_hermes_bin_dir(existing_path: str) -> str:
-    """Prepend the hermes install dir to ``existing_path`` if missing. A sealed payload's
-    launcher dir moves to the front even when already listed: a login PATH can list
-    another install's ``hermes`` ahead of it."""
+    """Keep Hermes available without masking the toolchain selected for a client.
+
+    A sealed payload's launcher still moves first: another install's redirector
+    may not run. Bound client sessions keep their selected PATH, including its
+    gateway fallback. Unbound service jobs keep the install-dir-first behavior.
+    """
     bin_dir = _resolve_hermes_bin_dir()
     if bin_dir and _HERMES_BIN_DIR_IS_PAYLOAD:
         rest = [entry for entry in existing_path.split(os.pathsep) if entry and entry != bin_dir]
         return os.pathsep.join([bin_dir, *rest])
+    if bin_dir:
+        from agent.session_client_env import bound_client_env
+        if bound_client_env() is not None:
+            entries = [entry for entry in existing_path.split(os.pathsep) if entry]
+            return os.pathsep.join(dict.fromkeys([*entries, bin_dir]))
     return _prepend_missing_path_entries(existing_path, [bin_dir] if bin_dir else [])
 
 
@@ -950,6 +1002,10 @@ def _make_run_env(env: dict) -> dict:
         run_env.pop("WAYLAND_DISPLAY", None)  # X11 desktop; a leaked Wayland socket flips GTK/Chromium backends
     # A `hermes chat -q` this command runs is this turn's request, not a person's (agent.turn_lineage).
     mark_turn_child_env(run_env)
+    from agent.incognito_private_dir import private_path_for_current_session
+    if private_path_for_current_session() is not None:
+        from hermes_constants import apply_scratch_tmp_env
+        apply_scratch_tmp_env(run_env)
     return run_env
 
 
@@ -1100,7 +1156,7 @@ def _snapshot_descendants(pid: int) -> list:
         return []
 
 
-def _start_posix_group_term(proc) -> _PendingPosixGroupKill | None:
+def _start_posix_group_term(proc, *, snapshot_descendants: bool = True) -> _PendingPosixGroupKill | None:
     """Phase 1 of POSIX group teardown: snapshot descendants and send SIGTERM without waiting.
     Returns a pending token when the group needs a TERM grace wait + SIGKILL escalation, or
     None when teardown already completed."""
@@ -1110,7 +1166,7 @@ def _start_posix_group_term(proc) -> _PendingPosixGroupKill | None:
     except ProcessLookupError:
         if (pgid := getattr(proc, "_hermes_pgid", None)) is None:
             raise
-    descendants = _snapshot_descendants(proc.pid)
+    descendants = _snapshot_descendants(proc.pid) if snapshot_descendants else []
     if not _leader_is_ours(pgid, expected_start):
         _sweep_escaped_descendants(descendants, pgid)
         return None
@@ -1261,14 +1317,16 @@ def _leader_is_ours(pgid, expected_start) -> bool:
         return True
 
 
-def _kill_process_group_posix(proc) -> None:
+def _kill_process_group_posix(proc, *, snapshot_descendants: bool = True) -> None:
     """TERM the group, wait, KILL, then sweep setsid escapees. Descendants are
     snapshotted BEFORE the first signal — once the wrapper dies they reparent to
     init — and we wait on the group, not the wrapper, which can exit before
     grandchildren under load. POSIX-only (_IS_WINDOWS handled by the caller).
     PID-reuse guard (#43044): the group is only signalled while its leader's start
-    time still matches the spawn-time baseline — a recycled PGID is never killed."""
-    pending = _start_posix_group_term(proc)
+    time still matches the spawn-time baseline — a recycled PGID is never killed.
+    ``snapshot_descendants=False`` is the shutdown path: no host-wide psutil scan,
+    but the same group guards, bounded TERM→KILL waits and wrapper reaping remain."""
+    pending = _start_posix_group_term(proc, snapshot_descendants=snapshot_descendants)
     if pending is not None:
         _finish_posix_group_kills([pending])
 
@@ -1563,11 +1621,18 @@ class LocalEnvironment(BaseEnvironment):
             generation = handoff.new_generation()
             secret_fd, secret_reader = handoff.start_reader(self._snapshot_write_path(login), generation)
             cmd_string = cmd_string.replace(token, str(secret_fd)).replace(_secret_gen_token(session_id), generation)
-        # Login invocations (init_session's env snapshot) source the user's rc /
-        # custom init files so nvm/asdf/pyenv land on PATH in the snapshot; then the
-        # spawn env's dirs a resetting profile dropped are re-appended (#56634).
+        # Login invocations still load shell functions and custom init files. A login
+        # profile may reset PATH, so carry the selected toolchain separately through it.
         if login:
-            cmd_string = _append_dropped_path_entries(cmd_string, run_env.get("PATH", ""))
+            if not _IS_WINDOWS:
+                from agent.session_client_env import bound_client_env
+                if bound_client_env() is not None or 'PATH' in self.env:
+                    run_env['_HERMES_LOCAL_LAUNCH_PATH'] = run_env.get('PATH', '')
+                    cmd_string = ('export PATH="$_HERMES_LOCAL_LAUNCH_PATH"\n'
+                                  'unset _HERMES_LOCAL_LAUNCH_PATH\n' + cmd_string)
+                else:
+                    # Unbound shells keep login-selected precedence and regain dropped tools.
+                    cmd_string = _append_dropped_path_entries(cmd_string, run_env.get("PATH", ""))
             cmd_string = _prepend_shell_init(cmd_string, _resolve_shell_init_files())
         command_file = None
         try:
@@ -1682,9 +1747,21 @@ class LocalEnvironment(BaseEnvironment):
         cgroup when the wrapper's group no longer covers it. The scope is stopped only
         after the parent was signalled (tools/AGENTS.md teardown order), and still when the
         group kill raised something that is not an ``OSError`` — a leaked transient unit
-        outlives the command. See #70716."""
+        outlives the command. See #70716. Ordinary cancellation also sweeps setsid escapees."""
+        from terminal_backends.environment_foreground import foreground_cleanup_in_progress
+        from tools.context import INTERRUPT_REASON_GATEWAY_SHUTDOWN, get_interrupt_reason
+
+        shutdown = not _IS_WINDOWS and (foreground_cleanup_in_progress()
+                                         or get_interrupt_reason() == INTERRUPT_REASON_GATEWAY_SHUTDOWN)
         try:
-            (_kill_process_windows if _IS_WINDOWS else _kill_process_group_posix)(proc)
+            if shutdown:
+                # macOS children(recursive=True) scans every host PID's ppid. Repeating
+                # it on concurrent interrupted tool workers can consume the watchdog
+                # before ANY signal is sent. Keep bounded group teardown and all PGID
+                # guards, but omit the best-effort escapee snapshot during shutdown.
+                _kill_process_group_posix(proc, snapshot_descendants=False)
+            else:
+                (_kill_process_windows if _IS_WINDOWS else _kill_process_group_posix)(proc)
         except Exception as exc:
             with contextlib.suppress(Exception):
                 proc.kill()
@@ -1741,7 +1818,10 @@ class LocalEnvironment(BaseEnvironment):
         import glob
         try:
             # Delegated children's per-task snapshots (``_task_snapshot_path``) and their temps.
-            stale = glob.glob(f"{self._snapshot_path}.tmp.*") + glob.glob(f"{self._snapshot_path[:-3]}-*.sh*")
+            stale = [] if _PROCESS_EXIT_CLEANUP.get() else (
+                glob.glob(f"{self._snapshot_path}.tmp.*")
+                + glob.glob(f"{self._snapshot_path[:-3]}-*.sh*")
+            )
         except Exception:
             stale = []
         for f in (self._snapshot_path, self._cwd_file, *stale):
@@ -1749,3 +1829,5 @@ class LocalEnvironment(BaseEnvironment):
                 os.unlink(f)
         if (handoff := getattr(self, "_secret_handoff", None)) is not None:
             handoff.forget()
+        from tools.environments.base import _forget_task_snapshots
+        _forget_task_snapshots(self._snapshot_path[:-3])

@@ -142,7 +142,7 @@ def test_execute_explains_host_exit_and_does_not_retry(monkeypatch):
     env._snapshot_ready = True
     run_bash = MagicMock()
     monkeypatch.setattr(env, "_run_bash", run_bash)
-    monkeypatch.setattr(base_environment, "_enter_foreground_spawn", lambda: False)
+    monkeypatch.setattr(base_environment, "_enter_foreground_spawn", lambda: None)
 
     result = env.execute("printf 'must not run'")
 

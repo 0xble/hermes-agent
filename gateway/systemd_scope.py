@@ -308,13 +308,15 @@ class GatewayChildDispatch(NamedTuple):
 
     ``in_process``: not a managed systemd gateway, ``argv is command``, the caller
     keeps its in-process path.  ``scoped``: ``argv`` is the systemd-run wrapper.
+    ``detached``: a launchd-managed macOS gateway; the cron caller launches
+    ``argv`` with ``start_new_session=True`` outside the gateway process group.
     ``degraded``: no user scope could be created; ``argv`` is the direct command but
     the caller MUST still launch it as an external subprocess — the distinct mode
     exists so this case can never collapse into ``in_process`` and recreate the
     restart interruption #101940 closed.
     """
 
-    mode: Literal["in_process", "scoped", "degraded"]
+    mode: Literal["in_process", "scoped", "detached", "degraded"]
     argv: list[str]
 
 
@@ -363,6 +365,16 @@ def restart_safe_gateway_child_argv(
     ``Type=simple`` sequencer without linger keeps working. A cron job blocks its
     caller until it finishes and never needs this.
     """
+    if platform.system() == "Darwin":
+        # launchd bootout kills the gateway's process group. The cron caller
+        # already uses start_new_session=True when spawning this direct argv;
+        # only the verified launchd gateway needs an external handoff.
+        from gateway.restart import launchd_service_label
+
+        if (not outlives_parent and launchd_service_label()
+                and _is_supervised_gateway_process()):
+            return GatewayChildDispatch("detached", command)
+        return GatewayChildDispatch("in_process", command)
     if not _IS_LINUX:
         return GatewayChildDispatch("in_process", command)
     if not os.environ.get("INVOCATION_ID"):
@@ -393,6 +405,16 @@ def restart_safe_gateway_child_argv(
     if scoped == command:
         return _degrade("systemd-run disappeared after the availability probe")
     return GatewayChildDispatch("scoped", scoped)
+
+
+def _stop_systemd_unit_bounded(unit_name: str, deadline: Optional[float]) -> bool:
+    """Stop a systemd scope without exceeding a caller's shutdown deadline."""
+    if deadline is None:
+        return _stop_systemd_unit(unit_name)
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return False
+    return _stop_systemd_unit(unit_name, timeout=remaining)
 
 
 def list_systemd_user_scope_units(pattern: str) -> list[str]:
@@ -438,7 +460,7 @@ def list_systemd_user_scope_units(pattern: str) -> list[str]:
     return units
 
 
-def _stop_systemd_unit(unit_name: str, *, no_block: bool = False) -> bool:
+def _stop_systemd_unit(unit_name: str, *, no_block: bool = False, timeout: Optional[float] = 15.0) -> bool:
     """Stop a transient systemd user scope by unit name.
     Reaps the *entire* cgroup — catching double-forked descendants reparented to init
     inside the scope that survive a plain PID signal (SIGTERM all, SIGKILL after
@@ -460,7 +482,7 @@ def _stop_systemd_unit(unit_name: str, *, no_block: bool = False) -> bool:
         result = subprocess.run(
             [binary, "--user", *(("--no-block",) if no_block else ()), "stop", unit_name],
             capture_output=True,
-            timeout=15,
+            timeout=timeout,
             stdin=subprocess.DEVNULL,
             env=systemd_user_bus_env(),
             check=False,

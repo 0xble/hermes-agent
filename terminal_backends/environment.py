@@ -12,7 +12,6 @@ import hashlib
 import logging
 import os
 import shlex
-import subprocess
 import sys
 import threading
 import time
@@ -24,9 +23,10 @@ from typing import Callable, Iterable
 
 from hermes_constants import get_hermes_home
 from terminal_backends.teardown_scope import finalizer_must_hand_off, owner_scope, start_finalizer_worker
-from tools.context import consume_yield, is_interrupted, is_thread_interrupted
+from tools.context import acting_for_tid, consume_yield, is_interrupted, is_thread_interrupted
 from terminal_backends.environment_foreground import (
     _enter_foreground_spawn, _leave_foreground_spawn, _quiet_kill, _unregister_foreground_spawn,
+
 )
 from terminal_backends.environment_output import (
     ProcessHandle, RawTextWatch, _finalize_wait_result, _new_output_collector, _start_drain_thread,
@@ -42,6 +42,12 @@ from terminal_backends.sudo_askpass import fill_timeout_token, sudo_askpass_supp
 from utils import atomic_json_write, env_var_enabled, file_signature, read_json_or_empty
 
 logger = logging.getLogger(__name__)
+
+_HOST_EXITING_OUTPUT = (
+    "[host is exiting: command not started]\n"
+    "Hermes is restarting or shutting down; the command was NOT run. "
+    "This turn's work will resume after restart. Do not retry this command in this turn."
+)
 
 # sudo's own diagnostics, read from the raw stream before the capture masks a password (sudo.py).
 _SUDO_WATCH = RawTextWatch(SUDO_DIAGNOSTIC_RE, SUDO_DIAGNOSTIC_CUES)
@@ -72,15 +78,43 @@ _activity_callback_local = threading.local()
 # became the parent's shell state (#84536).
 _shell_state_chain: contextvars.ContextVar[tuple[str, ...]] = contextvars.ContextVar(
     "terminal_shell_state_chain", default=())
+_shell_state_paths: contextvars.ContextVar[tuple[str, ...]] = contextvars.ContextVar(
+    "terminal_shell_state_paths", default=())
+
+# A local delegated child may use its own environment object while inheriting its parent's shell
+# snapshot. Keep that fallback handoff in-process and environment-scoped; terminal_tool passes
+# explicit paths, and task ids alone are never used to derive a cross-process path.
+_task_snapshot_paths: dict[str, str] = {}
+_task_snapshot_paths_lock = threading.Lock()
+
+
+def _remember_task_snapshot(task_id: str, path: str) -> None:
+    if task_id:
+        with _task_snapshot_paths_lock:
+            _task_snapshot_paths[task_id] = path
+
+
+def _ancestor_task_snapshot(task_id: str) -> str | None:
+    with _task_snapshot_paths_lock:
+        return _task_snapshot_paths.get(task_id)
+
+
+def _forget_task_snapshots(snapshot_prefix: str) -> None:
+    with _task_snapshot_paths_lock:
+        for task_id, path in tuple(_task_snapshot_paths.items()):
+            if path.startswith(snapshot_prefix):
+                _task_snapshot_paths.pop(task_id, None)
 
 
 @contextmanager
-def shell_state_scope(chain: tuple[str, ...]):
+def shell_state_scope(chain: tuple[str, ...], snapshot_paths: tuple[str, ...] = ()):
     """Run commands against the per-task snapshot of ``chain[0]`` (seeded from its ancestors)."""
     token = _shell_state_chain.set(tuple(chain))
+    paths_token = _shell_state_paths.set(tuple(snapshot_paths))
     try:
         yield
     finally:
+        _shell_state_paths.reset(paths_token)
         _shell_state_chain.reset(token)
 
 
@@ -377,9 +411,25 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
         return self._snapshot_path if login else self._shell_state_paths()[0]
 
     def _task_snapshot_path(self, task_id: str) -> str:
-        """Per-task snapshot beside the environment's own (``cleanup`` globs the prefix)."""
+        """Return a task snapshot scoped to this environment so task-id reuse cannot reuse old state."""
         digest = hashlib.sha256(task_id.encode()).hexdigest()[:16]
         return f"{self._snapshot_path[:-len('.sh')]}-{digest}.sh"
+
+    def _shell_state_snapshot_paths(self) -> list[str]:
+        """Resolve the current task locally and delegated ancestors from their owning environments."""
+        explicit = _shell_state_paths.get()
+        if explicit:
+            return list(explicit)
+        task_ids = _shell_state_chain.get()
+        paths: list[str] = []
+        for index, task_id in enumerate(task_ids):
+            path = self._task_snapshot_path(task_id) if index == 0 else _ancestor_task_snapshot(task_id)
+            if path is None:
+                path = self._task_snapshot_path(task_id)
+            if index == 0:
+                _remember_task_snapshot(task_id, path)
+            paths.append(path)
+        return paths
 
     def _snapshot_script_kwargs(self, cwd: str, snap: str | None = None) -> dict:
         """Quoting inputs shared by the bootstrap and per-command wrapper scripts.
@@ -396,6 +446,9 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
         On success ``_snapshot_ready`` is set so commands source the snapshot instead of running
         under ``bash -l``. On failure, fall back to ``bash -l`` per command — unless a non-login
         probe shows login bash itself is dead, in which case prefer ``bash -c``."""
+        from agent.incognito import is_incognito
+        if is_incognito():
+            return
         bootstrap = _snapshot_bootstrap_script(
             excluded_names=self._snapshot_excluded_passthrough_names(), **self._secret_dump_args(),
             **self._snapshot_script_kwargs(self.cwd))
@@ -453,25 +506,35 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
 
     def _shell_state_paths(self) -> list[str]:
         """Snapshot files this command reads, in source order; the first is the one it writes: the
-        task's own (``_task_snapshot_path``), then its delegation ancestors', then the env's own."""
-        chain = [self._task_snapshot_path(t) for t in _shell_state_chain.get()]
+        task's own (``_task_snapshot_path``), then its delegation ancestors' (each from the environment
+        that owns it, ``_shell_state_snapshot_paths``), then the env's own: the wrapper's order."""
+        chain = self._shell_state_snapshot_paths()
         return [*chain, self._snapshot_path] if chain else [self._snapshot_path]
 
     def _wrap_command(self, command: str, cwd: str, *, cwd_fallback: bool = False) -> str:
         """Full bash script: source snapshot, cd, run, re-dump env, emit CWD markers.
         ``cwd_fallback`` lets the ``cd`` walk up from a missing *cwd* (see ``execute``)."""
-        own, *seed_paths = self._shell_state_paths()
-        seeds = [self._quote_shell_path(p) for p in seed_paths]
+        from agent.delegation_context import in_process_child_relay_parent_address
+        from agent.incognito import is_incognito
+        chain = self._shell_state_snapshot_paths()
+        seeds = [self._quote_shell_path(p) for p in (*chain[1:], self._snapshot_path)] if chain else []
+        private_scratch = ""
+        if self.uses_host_filesystem:
+            from agent.incognito_private_dir import private_path_for_current_session
+            if (private := private_path_for_current_session()) is not None:
+                private_scratch = self._quote_shell_path(str(private / "cache" / "scratch"))
         return _wrap_command_script(
             command,
             passthrough_names=self._snapshot_excluded_passthrough_names(),
             snapshot_ready=self._snapshot_ready,
-            persist_env=self._persist_env,
+            persist_env=self._persist_env and not is_incognito(),
+            relay_parent_address=in_process_child_relay_parent_address(),
             pipe_marker=self._pipe_marker,
             seed_snaps=seeds,
+            private_scratch=private_scratch,
             cwd_fallback_marker=self._cwd_fallback_marker if cwd_fallback else "",
             **self._secret_dump_args(),
-            **self._snapshot_script_kwargs(cwd, own))
+            **self._snapshot_script_kwargs(cwd, chain[0] if chain else None))
 
     @staticmethod
     def _embed_stdin_heredoc(command: str, stdin_data: str) -> str:
@@ -501,13 +564,18 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
     def _wait_for_process(
         self, proc: ProcessHandle, timeout: int = 120, *,
         bounded_capture: bool = False, watch_interrupt_tid: int | None = None,
-        output=None, yield_handler: Callable[[ProcessHandle, str, str], dict] | None = None) -> dict:
+        output=None, yield_handler: Callable[[ProcessHandle, str, str], dict] | None = None,
+        yield_after_seconds: float | None = None,
+        yield_when: Callable[[], bool] | None = None) -> dict:
         """Poll-based wait with interrupt checking and stdout draining (shared, not overridden).
         ``yield_handler(proc, output_so_far, held_back)``: when the tool thread is asked to yield
         (``tools.context.request_yield`` — a user message arrived mid-command), the drain
         thread is stopped, the still-running process is handed to the handler and its dict
         is returned as the result; the process is NOT killed. ``held_back`` is a secret's partial
         prefix the snapshot left out: it seeds the next reader, never a result.
+        ``yield_after_seconds`` hands off at a foreground budget only when
+        ``yield_when`` confirms that admission is still pending. Running work
+        retains its normal foreground deadline.
         ``bounded_capture=True`` (foreground terminal-tool path only) retains at most
         ``tool_output.max_bytes`` in a head/tail window so a verbose subprocess cannot OOM the
         process; the default keeps full fidelity for internal consumers. Fires the activity
@@ -528,6 +596,7 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
         drain_thread = _start_drain_thread(proc, output, drain_stop)
         _now = time.monotonic()
         deadline = _now + timeout
+        yield_deadline = _now + min(yield_after_seconds, timeout) if yield_after_seconds is not None else None
         _activity_state = {"last_touch": _now, "start": _now}
         trace = _WaitTrace(proc, timeout, enabled=_DEBUG_INTERRUPT, logger=logger)
         trace.enter()
@@ -549,7 +618,12 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
                     _kill_and_join()
                     return {**self._finalize_wait_result(output, output.render(suffix="\n[Command interrupted]"), 130),
                             "hermes_interrupted": True}
-                if yield_handler is not None and consume_yield(watch_interrupt_tid):
+                user_yield = yield_handler is not None and consume_yield(watch_interrupt_tid)
+                admission_yield = (yield_handler is not None and not user_yield
+                                   and yield_deadline is not None and time.monotonic() >= yield_deadline
+                                   and yield_when is not None and yield_when())
+                if yield_handler is not None and (user_yield or admission_yield):
+                    yield_deadline = None
                     drain_stop.set()
                     drain_thread.join(timeout=1)
                     try:
@@ -558,6 +632,8 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
                         logger.warning("yield-to-background handoff failed; continuing to wait", exc_info=True)
                         handed = None
                     if handed is not None:
+                        if admission_yield:
+                            handed["yield_reason"] = "semaphore_wait"
                         output.close_spill()
                         return handed
                     drain_stop.clear()
@@ -633,7 +709,8 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
         ``result["output"]``. ``result["cwd_observed"]``/``["cwd"]`` are set only when THIS
         command emitted a marker: a killed/timed-out command emits none. Concurrent callers
         must read ``result["cwd"]`` rather than ``self.cwd``."""
-        pipe_split = self._control_line(result, self._pipe_marker) if self._pipe_marker else None
+        pipe_split = (self._control_line(result, self._pipe_marker, validate_cwd=False)
+                      if self._pipe_marker else None)
         if pipe_split is not None:
             statuses, cleaned = pipe_split
             result["output"] = cleaned
@@ -651,13 +728,13 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
         result["output"] = cleaned
 
     @staticmethod
-    def _control_line(result: dict, marker: str) -> tuple[str | None, str] | None:
+    def _control_line(result: dict, marker: str, *, validate_cwd: bool = True) -> tuple[str | None, str] | None:
         """``(value, output without its line)`` for *marker*: as the bounded capture cut it out of
         the raw stream (its masked output could no longer show the line), else split from the output."""
         taken = result.get("control_lines", {})
         if marker in taken:
             return taken[marker], result.get("output", "")
-        return _split_cwd_marker(result.get("output", ""), marker)
+        return _split_cwd_marker(result.get("output", ""), marker, validate_cwd=validate_cwd)
 
     # --- Hooks ---
     def _before_execute(self) -> None:
@@ -687,11 +764,13 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
         command: str,
         cwd: str = "",
         *,
-        timeout: int | None = None,
+        timeout: float | None = None,
         stdin_data: str | None = None,
         rewrite_compound_background: bool = True,
         bounded_capture: bool = False,
         yield_handler: Callable[[ProcessHandle, str, str], dict] | None = None,
+        yield_after_seconds: float | None = None,
+        yield_when: Callable[[], bool] | None = None,
         allow_cwd_fallback: bool = False) -> dict:
         """Execute a command, return {"output": str, "returncode": int}. ``bounded_capture=True``
         caps retention at ``tool_output.max_bytes`` WHILE draining; only the foreground terminal
@@ -718,7 +797,11 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
         if rewrite_compound_background:
             from terminal_backends.sudo import _rewrite_compound_background
             exec_command = _rewrite_compound_background(exec_command)
-        effective_timeout = timeout or self.timeout
+        # SDKs such as Modal (protobuf int64) and Daytona require whole seconds.
+        # Floor a fractional budget rather than extending its deadline; one second
+        # is the smallest portable backend timeout. Strict-deadline callers must
+        # skip dispatch themselves when less than one second remains.
+        effective_timeout = max(1, int(timeout or self.timeout))
         exec_command = fill_timeout_token(exec_command, effective_timeout)
         # An explicit ``cwd`` (the session's recorded cd state) can be just as dead as
         # ``self.cwd``; resolving only the latter left every call exiting 126 at ``cd``.
@@ -750,7 +833,7 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
                 set_activity_callback(parent_activity_cb)
             entered_epoch = _enter_foreground_spawn()
             if entered_epoch is None:
-                return {"output": "[host is exiting: command not started]", "returncode": 130}
+                return {"output": _HOST_EXITING_OUTPUT, "returncode": 130}
             spawned = None
             kill_mode = ""
             try:
@@ -758,6 +841,10 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
             finally:
                 kill_mode = _leave_foreground_spawn(self, spawned, entered_epoch)
             proc_holder.append(spawned)
+            # The wait watches parent_tid, and its kill path must resolve that same
+            # thread's shutdown cause rather than treating it as ordinary /stop. Keep an
+            # outer binding: a pre-exec guard's nested execute acts for the tool thread.
+            interrupt_token = acting_for_tid.set(acting_for_tid.get() or parent_tid)
             try:
                 if kill_mode == "force":  # the hard-exit kill may have stopped waiting for us before we registered
                     _quiet_kill(self._force_kill_process, spawned)
@@ -771,8 +858,11 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
                 return self._wait_for_process(
                     spawned, timeout=effective_timeout, bounded_capture=bounded_capture,
                     watch_interrupt_tid=parent_tid, output=output,
-                    **({"yield_handler": yield_handler} if yield_handler is not None else {}))
+                    **({"yield_handler": yield_handler, "yield_after_seconds": yield_after_seconds,
+                        "yield_when": yield_when}
+                       if yield_handler is not None else {}))
             finally:
+                acting_for_tid.reset(interrupt_token)
                 _unregister_foreground_spawn(spawned)
 
         def _on_timeout() -> None:
