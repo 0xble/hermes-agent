@@ -6,6 +6,7 @@ Worker receipt reads additionally require the original private adoption proof.
 """
 import hmac
 import json
+import time
 
 from hermes_state_runtime import ADMITTED_REQUEST_CONFLICT, RuntimeStoreError, _epoch, _json, _row, _secret_digest, _text, admission_fingerprint
 
@@ -26,7 +27,11 @@ _TRUNCATED = '...[truncated]'
 
 
 def _cut(text, keep):
-    return text[:keep] + _TRUNCATED
+    # Read at most keep + 1 code points even for a multi-MB payload.
+    prefix = text[:keep + 1].encode('utf-8')
+    if len(prefix) <= keep:
+        return text
+    return prefix[:keep - len(_TRUNCATED)].decode('utf-8', errors='ignore') + _TRUNCATED
 
 
 def cap_result(result, *, content_cap=MESSAGE_CONTENT_CAP, roles=None, reasoning_cap=MESSAGE_CONTENT_CAP):
@@ -42,16 +47,16 @@ def cap_result(result, *, content_cap=MESSAGE_CONTENT_CAP, roles=None, reasoning
         return result
     changes = {}
     reasoning = value.get('last_reasoning')
-    if isinstance(reasoning, str) and len(reasoning) > reasoning_cap:
+    if isinstance(reasoning, str):
         changes['last_reasoning'] = _cut(reasoning, reasoning_cap)
     messages = value.get('messages')
     if isinstance(messages, list):
         capped, changed = [], False
         for message in messages:
             content = message.get('content') if isinstance(message, dict) else None
-            if (isinstance(content, str) and len(content) > content_cap
-                    and (roles is None or message.get('role') in roles)):
-                message = dict(message, content=_cut(content, content_cap))
+            if (isinstance(content, str) and (roles is None or message.get('role') in roles)
+                    and (short := _cut(content, content_cap)) != content):
+                message = dict(message, content=short)
                 changed = True
             capped.append(message)
         if changed:
@@ -66,32 +71,79 @@ def _row_bytes(value, stored_at):
 def stored_result(result, *, user_message, stored_at):
     """The row a terminal admission stores: compacted, capped and stamped with its write time.
 
-    Over-long payloads are shortened first. If the row still exceeds RESULT_ROW_CAP, tool outputs
-    shrink to TOOL_CONTENT_FLOOR, then (never for a compression snapshot, whose first messages are
-    its only record of the rewritten prefix) the oldest messages are dropped in whole tool-call
-    groups: the cut moves past leading tool results so none is left without its call.
-    ``final_response``, ``usage`` and ``persisted_turn`` are never dropped, and a reply that alone
-    exceeds the cap is kept whole: exact retry serves it byte-exactly inside the retry horizon.
+    Keep the exact final reply in its canonical field. Shed oversized transcript payloads,
+    then whole call groups, retaining the leading summary of a compressed transcript.
     """
-    compact = cap_result(compact_result(result, user_message=user_message))
-    value = encode_result(compact)
-    if _row_bytes(value, stored_at) > RESULT_ROW_CAP:
-        compact = cap_result(compact, content_cap=TOOL_CONTENT_FLOOR, roles={'tool'})
-        value = encode_result(compact)
-    inner = compact.get('result')
-    if not isinstance(inner, dict):
+    compact = compact_result(result, user_message=user_message)
+    # Encode the reply reference before shortening message strings so a long final answer
+    # doesn't turn into a separate truncated message in chained Responses history.
+    value = cap_result(encode_result(compact))
+    if _row_bytes(value, stored_at) <= RESULT_ROW_CAP:
         return {**value, 'stored_at': stored_at}
-    messages, dropped = inner.get('messages'), 0
-    droppable = not inner.get('_compressed')
-    while droppable and isinstance(messages, list) and messages and _row_bytes(value, stored_at) > RESULT_ROW_CAP:
-        # Halving keeps a pathological transcript to O(log n) serializations.
+    compact = cap_result(compact, content_cap=TOOL_CONTENT_FLOOR, roles={'tool'})
+    value = encode_result(compact)
+    if _row_bytes(value, stored_at) <= RESULT_ROW_CAP or not isinstance(compact.get('result'), dict):
+        return {**value, 'stored_at': stored_at}
+    return _bound_transcript(compact, stored_at)
+
+
+def _bound_transcript(compact, stored_at):
+    inner = compact['result']
+    # The Responses chain can rebuild the user message from the request. Shed its optional
+    # decorated copy before dropping tool-call groups. Keep the summary for compressed turns.
+    inner = dict(inner)
+    inner.pop('_turn_user_row', None)
+    messages = list(inner.get('messages') or [])
+    prefix = []
+    if inner.get('_compressed'):
+        for msg in messages:
+            if not isinstance(msg, dict) or msg.get('role') not in ('system', 'user'):
+                break
+            prefix.append(msg)
+        messages = messages[len(prefix):]
+    value = encode_result(dict(compact, result=inner))
+    dropped = 0
+    while messages and _row_bytes(value, stored_at) > RESULT_ROW_CAP:
         cut = max(1, len(messages) // 2)
         while cut < len(messages) and isinstance(messages[cut], dict) and messages[cut].get('role') == 'tool':
             cut += 1
         messages, dropped = messages[cut:], dropped + cut
-        inner = dict(inner, messages=messages, _messages_dropped=dropped)
+        inner = dict(inner, messages=prefix + messages, _messages_dropped=dropped)
         value = encode_result(dict(compact, result=inner))
+    if _row_bytes(value, stored_at) > RESULT_ROW_CAP:
+        value = _retry_outcome(compact, inner, prefix)
     return {**value, 'stored_at': stored_at}
+
+
+def _retry_outcome(compact, inner, prefix):
+    # Last resort: only the exact reply, status, accounting and a small compressed summary.
+    summary = [{'role': m['role'], 'content': _cut(m['content'], TOOL_CONTENT_FLOOR)}
+               for m in prefix[:2] if isinstance(m.get('content'), str)]
+    minimal = {k: v for k, v in inner.items() if k in ('final_response', 'persisted_turn')
+               or isinstance(v, (bool, int, float)) or v is None}
+    for k in ('error', 'error_code', 'failure_reason', 'failure_kind'):
+        if isinstance(inner.get(k), str):
+            minimal[k] = _cut(inner[k], TOOL_CONTENT_FLOOR)
+    minimal['messages'] = summary
+    return {'result': minimal, 'usage': compact.get('usage', {})}
+
+
+# Secondary expiry entries use the existing state_meta key index. Only new writes enqueue;
+# neither a schema migration nor a scan of historical result values is necessary.
+RESULT_AGE_PREFIX = 'gateway.admission.result_age.v1.'
+
+
+def result_age_key(stored_at, admission_id):
+    return f'{RESULT_AGE_PREFIX}{int(stored_at):016d}:{admission_id}'
+
+
+def write_result(conn, admission_id, result, *, user_message):
+    stamp = time.time()
+    value = stored_result(result, user_message=user_message, stored_at=stamp)
+    conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
+                 (RESULT_PREFIX + admission_id, _json(value)))
+    conn.execute("INSERT OR IGNORE INTO state_meta(key,value) VALUES(?, 'null')",
+                 (result_age_key(stamp, admission_id),))
 
 
 def compact_result(result, *, user_message=None):
