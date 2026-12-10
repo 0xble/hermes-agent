@@ -299,6 +299,31 @@ def record_congestion(agent: Any, classified: Any) -> None:
         logger.warning("Background admission cut failed: %s", exc)
 
 
+def route_full(provider: str, base_url: str, model: str, *, pending: int = 0) -> bool:
+    """Whether a background attempt on this route would wait at admission now: its route or
+    account domain has as many live permits, plus ``pending`` attempts the caller started that
+    have not taken one yet, as its limit. Read-only and lock-free (a torn read is unlimited),
+    for callers deciding whether to start work on the route at all."""
+    from types import SimpleNamespace
+    keys = _route_domains(SimpleNamespace(provider=provider, base_url=base_url, model=model))
+    try:
+        raw = json.loads(_state_path().read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(raw, dict):
+        return False
+    state: dict[str, Any] = {}
+    for name in ("domains", "permits"):
+        section = raw.get(name)
+        state[name] = dict(section) if isinstance(section, dict) else {}
+    try:
+        _prune(state, time.time())
+        return any((limit := _limit(state["domains"].get(key))) is not None
+                   and _in_flight(state, key) + max(0, pending) >= int(limit) for key in keys)
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return False
+
+
 def _fresh_kanban_turn(conversation_history: Any, api_call_count: int) -> bool:
     """A worker's first attempt: requeueing it loses no work."""
     from agent.delegation_context import owned_kanban_task

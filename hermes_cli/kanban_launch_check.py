@@ -66,6 +66,8 @@ DEFAULTS: dict[str, Any] = {
     "expiring_hours": 12,
     # A pinned model cooling down for longer than this falls back to the card's mapping chain.
     "pin_wait_seconds": 900,
+    # A route whose background admission is full parks its cards this long, then re-checks.
+    "congestion_pause_seconds": 120,
     # Read of proxy state that wakes parks whose pool came back. Launches nothing.
     "recheck_seconds": 300,
     # A park with no known reset re-checks after this long at the latest.
@@ -392,9 +394,11 @@ class Verdict:
 
 
 def _route_verdict(route: ChainRoute, level: str, cfg: Mapping[str, Any], now: float,
-                   files: Optional[list[dict[str, Any]]], night: bool) -> dict[str, Any]:
+                   files: Optional[list[dict[str, Any]]], night: bool,
+                   pending: Optional[Mapping[tuple[str, str, str], int]] = None) -> dict[str, Any]:
     from agent.shared_primary_cooldown import read_cooldown
-    out: dict[str, Any] = {"provider": route.provider, "model": route.model, "usable": True}
+    out: dict[str, Any] = {"provider": route.provider, "base_url": route.base_url, "model": route.model,
+                           "usable": True}
     try:
         record = read_cooldown((route.provider, route.base_url, route.model))
     except OSError:
@@ -408,17 +412,27 @@ def _route_verdict(route: ChainRoute, level: str, cfg: Mapping[str, Any], now: f
         verdict = judge_pool(files, pool, route.model, level, cfg, now, night=night)
         if not verdict.usable:
             out.update(usable=False, reset_at=verdict.reset_at, why=verdict.detail)
-        return out
-    if level == "P4" and not night:
+            return out
+    elif level == "P4" and not night:
         # No usage reading for this pool: nothing shows its usage is about to expire.
         out.update(usable=False, reset_at=None, why="P4 runs only on expiring usage or at night")
+        return out
+    # Usage is there, but a new worker would wait at background admission and be requeued after
+    # a minute. Like an overload this is a short pause on that model, not quota.
+    from agent.background_admission import route_full
+    key = (route.provider, route.base_url, route.model)
+    if route_full(*key, pending=int((pending or {}).get(key, 0))):
+        out.update(usable=False, why="congested",
+                   reset_at=now + float(cfg.get("congestion_pause_seconds") or 120))
     return out
 
 
 def check(task: Any, config: Mapping[str, Any], *, priority: Optional[int] = None,
-          now: Optional[float] = None) -> Verdict:
+          now: Optional[float] = None,
+          pending: Optional[Mapping[tuple[str, str, str], int]] = None) -> Verdict:
     """The launch decision for ``task`` at its (effective) ``priority``. Never raises: an
-    unreadable chain launches, as before the check existed."""
+    unreadable chain launches, as before the check existed. ``pending`` counts workers this
+    dispatcher tick already launched per route, which hold no admission permit yet."""
     now = time.time() if now is None else now
     cfg = settings(config)
     level = level_for(getattr(task, "priority", 0) if priority is None else priority)
@@ -432,7 +446,7 @@ def check(task: Any, config: Mapping[str, Any], *, priority: Optional[int] = Non
     night = is_night(cfg, now)
     needs_cpa = any(pool_for_model(cfg, r.model) for r in routes)
     files = read_cpa_files(cfg, now=now) if needs_cpa else None
-    judged = [_route_verdict(r, level, cfg, now, files, night) for r in routes]
+    judged = [_route_verdict(r, level, cfg, now, files, night, pending) for r in routes]
     if routes[0].pinned and not judged[0]["usable"]:
         reset = judged[0].get("reset_at")
         wait = float(cfg.get("pin_wait_seconds") or 0)
@@ -446,7 +460,7 @@ def check(task: Any, config: Mapping[str, Any], *, priority: Optional[int] = Non
             logger.warning("kanban launch check: mapping chain unreadable for %s",
                            getattr(task, "id", "?"), exc_info=True)
             fallback = []
-        fallback_judged = [_route_verdict(r, level, cfg, now, files, night) for r in fallback]
+        fallback_judged = [_route_verdict(r, level, cfg, now, files, night, pending) for r in fallback]
         if any(item["usable"] for item in fallback_judged):
             return Verdict(True, level, reason=f"pinned {routes[0].model} walled; "
                            "falling back to the mapping chain", routes=judged, release_pin=True)
@@ -459,7 +473,8 @@ def check(task: Any, config: Mapping[str, Any], *, priority: Optional[int] = Non
         return Verdict(True, level, reason=f"{first['model']} has usage", routes=judged)
     resets = [item["reset_at"] for item in judged if item.get("reset_at")]
     reset_at = min(resets) if resets else None
-    overload_only = all(item.get("why") == "overloaded" for item in judged)
+    # Overload and admission congestion pause a model briefly; neither is a quota wall.
+    overload_only = all(item.get("why") in ("overloaded", "congested") for item in judged)
     reason = "; ".join(f"{item['model']}: {item.get('why')}" for item in judged)
     return Verdict(False, level, reset_at, reason, judged, overload_only=overload_only)
 

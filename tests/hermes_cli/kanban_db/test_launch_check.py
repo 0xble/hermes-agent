@@ -187,6 +187,69 @@ def test_overload_pauses_only_that_model_and_is_not_quota(kanban_home, cpa):
     assert (alone.launch, alone.overload_only) == (False, True)
 
 
+def _admission_limit(model, limit, *, held=0, base_url="http://127.0.0.1:9/v1"):
+    """Set ``model``'s background-admission limit and hold ``held`` permits on it."""
+    from agent import background_admission as ba
+    agent = SimpleNamespace(platform="cron", provider="custom", base_url=base_url, model=model)
+    route, _account = ba._route_domains(agent)
+    with ba._locked_state() as state:
+        state["domains"][route] = {"limit": float(limit), "successes": 0, "cut_at": NOW,
+                                   "updated_at": time.time()}
+    for _ in range(held):
+        assert ba.try_acquire(SimpleNamespace(**vars(agent)), (route,)) is True
+
+
+def test_full_admission_pauses_only_that_model_and_is_not_quota(kanban_home, cpa):
+    """A worker launched into a full background-admission domain waits a minute and is requeued
+    as rate-limited (agent/background_admission.py). The check skips that model instead."""
+    config = _config(congestion_pause_seconds=90)
+    config["model"] = {"default": "gpt-6.2-sol", "provider": "custom", "base_url": "http://127.0.0.1:9/v1"}
+    config["fallback_providers"] = [{"provider": "custom", "model": "glm-5",
+                                     "base_url": "http://127.0.0.1:9/v1"}]
+    _admission_limit("gpt-6.2-sol", 2, held=2)
+    verdict = klc.check(_task(0), config, now=NOW)
+    assert verdict.launch is True
+    assert (verdict.routes[0]["usable"], verdict.routes[0]["why"]) == (False, "congested")
+    assert verdict.routes[1]["usable"] is True
+    config["fallback_providers"] = []
+    alone = klc.check(_task(0), config, now=NOW)
+    assert (alone.launch, alone.overload_only, alone.reset_at) == (False, True, pytest.approx(NOW + 90))
+
+
+def test_admission_with_room_launches(kanban_home, cpa):
+    config = _config()
+    config["model"] = {"default": "gpt-6.2-sol", "provider": "custom", "base_url": "http://127.0.0.1:9/v1"}
+    _admission_limit("gpt-6.2-sol", 3, held=2)
+    assert klc.check(_task(0), config, now=NOW).launch is True
+
+
+def test_one_tick_counts_its_own_launches_against_admission(kanban_home, monkeypatch, cpa):
+    """Workers launched this tick hold no permit yet, so the tick counts them itself."""
+    config = _config()
+    config["model"] = {"default": "gpt-6.2-sol", "provider": "custom", "base_url": "http://127.0.0.1:9/v1"}
+    monkeypatch.setattr(kbd, "_assignee_scope", _scope(config))
+    _admission_limit("gpt-6.2-sol", 2)
+    spawned = []
+    with kbc.connect() as conn:
+        ids = [kb.create_task(conn, title=f"c{i}", assignee="default") for i in range(4)]
+        result = kbd.dispatch_once(conn, spawn_fn=lambda task, *a, **k: spawned.append(task.id))
+        assert len(spawned) == 2
+        assert sorted(tid for tid, _ in result.launch_parked) == sorted(set(ids) - set(spawned))
+        payloads = [json.loads(r["payload"]) for r in conn.execute(
+            "SELECT payload FROM task_events WHERE kind='scheduled'")]
+        assert payloads and all(p.get("kind") == "overloaded" for p in payloads)
+
+
+def test_unreadable_admission_state_launches(kanban_home, cpa):
+    from agent import background_admission as ba
+    path = ba._state_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("{not json", encoding="utf-8")
+    config = _config()
+    config["model"] = {"default": "gpt-6.2-sol", "provider": "custom", "base_url": "http://127.0.0.1:9/v1"}
+    assert klc.check(_task(0), config, now=NOW).launch is True
+
+
 # ── pins ────────────────────────────────────────────────────────────────────────────────────────
 
 def _pinned_config():
