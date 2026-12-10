@@ -156,7 +156,9 @@ class MappingChain:
     def fallbacks(self, route: Route) -> list[dict[str, Any]]:
         """Every other entry in chain order: what the session falls back along after starting on ``route``."""
         skip = self.index_of(route)
-        return [dict(entry) for index, entry in enumerate(self.entries) if index != skip]
+        return [dict(entry) for index, entry in enumerate(self.entries) if index != skip
+                and self.routes[index].lane is Lane.INCLUDED
+                and not (entry.get("base_url") or entry.get("api_key"))]
 
 
 def _entry_route(entry: Mapping[str, Any], config: Mapping[str, Any], *, first: bool) -> Route:
@@ -181,12 +183,14 @@ def chain_for_mapping(name: str, config: Mapping[str, Any], default_provider: st
     from hermes_cli.kanban_mapping import mapping_options, mapping_route
     from hermes_cli.model_alias_runtime import card_launch_route, expand_alias_entry
     mapped = mapping_route(name, config)
-    fields, _ = card_launch_route(mapped.model, mapped.provider, mapped.reasoning_effort, config)
+    fields, alias = card_launch_route(mapped.model, mapped.provider, mapped.reasoning_effort, config)
     first: dict[str, Any] = {"provider": fields.get("provider") or default_provider, "model": fields.get("model", "")}
     if fields.get("reasoning"):
         first["reasoning_effort"] = fields["reasoning"]
     if fields.get("base_url"):
         first["base_url"] = fields["base_url"]
+    if alias is not None and alias.api_key:
+        first["api_key"] = alias.api_key
     rest = []
     if mapped.fallback_providers is not None:
         rest = [expand_alias_entry(e, config) for e in
@@ -195,7 +199,9 @@ def chain_for_mapping(name: str, config: Mapping[str, Any], default_provider: st
     routes = tuple(_entry_route(entry, config, first=index == 0) for index, entry in enumerate(entries))
     raw = mapping_options(config)[mapped.name].get("pace_band")
     band = raw if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 1 else 1
-    return MappingChain(mapped.name, routes, entries, min(band, len(routes)))
+    # A primary carrying its own binding cannot be recreated from a stored provider/model pair.
+    pinned = bool(first.get("base_url") or first.get("api_key"))
+    return MappingChain(mapped.name, routes, entries, 1 if pinned else min(band, len(routes)))
 
 
 # ── the pick ─────────────────────────────────────────────────────────────────────────────────────
@@ -269,6 +275,7 @@ class Stored:
 
     route: Route
     execution_id: str
+    reason: str
 
 
 def require_route(admitted: Admitted) -> Optional[Route]:
@@ -331,7 +338,7 @@ def lookup(db: Any, key: str, session_id: Optional[str], *, now: Optional[float]
 
 
 def record(db: Any, key: str, surface: Surface, session_id: str, route: Route, reason: str, *,
-           route_write: Any = None) -> Stored:
+           route_write: Any = None, select: Optional[Callable[[Any], Pick]] = None) -> Stored:
     """Create-if-absent the active record, together with ``route_write(conn)`` in one transaction: a failed
     route write leaves no active record. Returns the route and execution id the stored row carries, which
     is the existing row's when another start of the same execution won the race (it alone writes the route)."""
@@ -343,16 +350,20 @@ def record(db: Any, key: str, surface: Surface, session_id: str, route: Route, r
         _ensure_schema(conn)
         existing = conn.execute("SELECT * FROM quota_admissions WHERE admission_key=?", (key,)).fetchone()
         if existing is not None and existing["outcome"] == "active":
-            return Stored(_row_route(existing), existing["execution_id"])
+            return Stored(_row_route(existing), existing["execution_id"], existing["reason"])
+        decision = select(conn) if select is not None else Pick(route, reason)
+        chosen = decision.route
+        if chosen is None:
+            raise ValueError("cannot record an empty route")
         conn.execute(
             "INSERT OR REPLACE INTO quota_admissions (admission_key, surface, session_id, family, provider, model, "
             "lane, reason, decided_at, reading_observed_at, reset_at, execution_id, outcome, reasoning_effort) "
             "VALUES (?,?,?,?,?,?,?,?,?,NULL,NULL,?,'active',?)",
-            (key, surface.value, session_id, route.family, route.provider, route.model, route.lane.value,
-             reason, time.time(), execution_id, route.reasoning_effort))
+            (key, surface.value, session_id, chosen.family, chosen.provider, chosen.model, chosen.lane.value,
+             decision.reason, time.time(), execution_id, chosen.reasoning_effort))
         if route_write is not None:
             route_write(conn)
-        return Stored(route, execution_id)
+        return Stored(chosen, execution_id, decision.reason)
 
     try:
         return db._execute_write(_write)
@@ -370,28 +381,14 @@ def end(db: Any, key: str, outcome: str = "ended") -> None:
         logger.warning("quota admission %s could not be marked %s", key, outcome, exc_info=True)
 
 
-def _paced_admissions(db: Any, since: float) -> list[tuple[str, float]]:
-    """``(pool, decided_at)`` of every paced admission this profile recorded since ``since``."""
-    try:
-        rows = db._read_all("SELECT family, decided_at FROM quota_admissions WHERE reason LIKE ? "
-                            "AND outcome<>'abandoned' AND decided_at>=?", (PACE_REASON + "%", since))
-    except Exception as exc:
-        raise StoreDown(str(exc)) from exc
-    return [(row[0], float(row[1])) for row in rows]
-
-
-def _readings(work: Work, config: Mapping[str, Any], db: Any, now: datetime,
-              read_pools: Optional[Callable[[], Mapping[str, quota_pacing.PoolReading]]]) -> dict[str, quota_pacing.PoolReading]:
-    if work.band <= 1 or len(work.chain) < 2:
-        return {}
-    readings = dict(read_pools() if read_pools is not None else quota_pacing.read_pools(config, now))
-    observed = [w.observed_at.timestamp() for r in readings.values() for w in r.windows if w.observed_at is not None]
+def _with_recent_admissions(conn: Any, readings: Mapping[str, quota_pacing.PoolReading]):
+    observed = [w.observed_at.timestamp() for r in readings.values() for w in r.windows
+                if not w.stale and w.observed_at is not None]
     if not observed:
         return readings
-    try:
-        return quota_pacing.apply_burst(readings, _paced_admissions(db, min(observed)))
-    except StoreDown:
-        return {}  # burst control unavailable: chain order rather than a pick on a stale count
+    rows = conn.execute("SELECT family, decided_at FROM quota_admissions WHERE reason LIKE ? "
+                        "AND outcome<>'abandoned' AND decided_at>=?", (PACE_REASON + "%", min(observed)))
+    return quota_pacing.apply_burst(readings, [(r[0], r[1]) for r in rows])
 
 
 def admit(work: Work, config: Mapping[str, Any], db: Any, read_pools: Optional[Callable[[], Any]] = None,
@@ -419,17 +416,21 @@ def admit(work: Work, config: Mapping[str, Any], db: Any, read_pools: Optional[C
         return Admitted(_row_route(row), "replayed", row["execution_id"], reused=True)
     if not store_ok:
         return Admitted(work.default, "store_down", None)
-    pick = _pick(work, config, _readings(work, config, db, now or quota_pacing.now_utc(), read_pools))
-    if pick.route is None:
-        return Admitted(None, pick.reason, None)
+    # Fetch CPA before taking the write lock. Charge intervening admissions under the same
+    # transaction as this decision, including concurrent starts with a different execution key.
+    readings = {}
+    if work.band > 1 and len(work.chain) > 1:
+        readings = read_pools() if read_pools else quota_pacing.read_pools(config, now or quota_pacing.now_utc())
+    def select(conn):
+        return _pick(work, config, _with_recent_admissions(conn, readings))
     try:
-        stored = record(db, key, work.surface, work.session_id, pick.route, pick.reason)
+        stored = record(db, key, work.surface, work.session_id, work.default, "chain_order", select=select)
     except StoreDown as exc:
         logger.warning("quota admission %s not recorded (%s); starting on the first entry", key, exc)
         return Admitted(work.default, "store_down", None)
     logger.info("quota admission %s surface=%s role=%s reason=%s pool=%s", key, work.surface.value, work.role,
-                pick.reason, stored.route.family)
-    return Admitted(stored.route, pick.reason, stored.execution_id)
+                stored.reason, stored.route.family)
+    return Admitted(stored.route, stored.reason, stored.execution_id)
 
 
 @dataclass(frozen=True, slots=True)
@@ -480,6 +481,7 @@ class AgentPin:
     execution_id: Optional[str]
     config: Mapping[str, Any]
     owner_key: tuple[str, ...] = ()
+    skipped: tuple[tuple[str, str, str], ...] = ()
 
 
 def agent_pin(admitted: Admitted, config: Mapping[str, Any], owner_key: Sequence[str] = ()) -> Optional[AgentPin]:
@@ -514,6 +516,8 @@ def install(agent: Any, pin: Optional[AgentPin]) -> None:
     agent._quota_fence = Fence(pin.route, pin.config) if pin is not None and pin.route is not None else None
     agent._quota_execution_id = pin.execution_id if pin is not None else None
     agent._quota_owner_key = pin.owner_key if pin is not None else ()
+    if pin is not None:
+        agent._quota_skipped_routes = pin.skipped
 
 
 def recovery_allowed(agent: Any, provider: str, model: str) -> bool:

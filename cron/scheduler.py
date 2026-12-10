@@ -1886,7 +1886,8 @@ def _blocked_config_result(job_id: str, job_name: str, _pf_reason: str) -> tuple
     return False, blocked_doc, "", f"{marker} {_pf_reason}"
 
 
-def _resolve_job_runtime(job: dict, job_id: str, jc: _CronJobConfig, pin_fence: Any = None) -> tuple[dict, str]:
+def _resolve_job_runtime(job: dict, job_id: str, jc: _CronJobConfig, pin_fence: Any = None,
+                         mapping_chain: Optional[list] = None) -> tuple[dict, str]:
     """Resolve the runtime, walking the fallback chain on auth/transient-network errors. Returns
     ``(runtime, model)``; provider+model swap atomically (never swap only the provider while keeping
     a paid primary model). Provider precedence: per-job pin > cron.model_provider > persisted
@@ -1916,6 +1917,8 @@ def _resolve_job_runtime(job: dict, job_id: str, jc: _CronJobConfig, pin_fence: 
         chain = _job_fallback_chain(job, jc.cfg) or [] if (
             not _job_route_pinned(job) or owns_chain
         ) else []
+        if mapping_chain is not None:
+            chain = mapping_chain
         logger.warning(
             "Job '%s': primary provider resolve failed (%s: %s), %s",
             job_id, "auth" if is_auth else "transient network", resolve_exc,
@@ -2482,7 +2485,11 @@ def _admit_cron_route(job: dict, job_id: str, jc: _CronJobConfig, setup: _CronAg
         return jc
     if chain.name:
         setup.quota_chain = chain.fallbacks(route)
-    return replace(jc, model=route.model, cron_default_provider=route.provider, route=None)
+    from hermes_cli.model_alias_runtime import AliasRoute
+    entry = chain.entries[chain.index_of(route)]
+    selected = AliasRoute("", route.provider, route.model, route.reasoning_effort or "",
+                          str(entry.get("base_url") or ""), str(entry.get("api_key") or "")) if chain.name else jc.route
+    return replace(jc, model=route.model, cron_default_provider=route.provider, route=selected)
 
 
 def _resolve_cron_agent_setup(job: dict, job_id: str, job_name: str, jc, session_db: Any = None) -> _CronAgentSetup:
@@ -2511,7 +2518,7 @@ def _resolve_cron_agent_setup(job: dict, job_id: str, job_name: str, jc, session
     from agent.quota_routing import Fence
     pin = setup.quota_pin
     fence = Fence(pin.route, jc.cfg) if pin is not None and pin.route is not None else None
-    setup.runtime, setup.model = _resolve_job_runtime(job, job_id, jc, fence)
+    setup.runtime, setup.model = _resolve_job_runtime(job, job_id, jc, fence, setup.quota_chain)
     setup.fallback_notice = setup.runtime.pop("_fallback_notice", None)
     setup.reasoning_config = _resolve_job_reasoning_config(
         job, _cfg if isinstance(_cfg, dict) else {}, str(setup.model),

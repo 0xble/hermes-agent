@@ -84,10 +84,11 @@ def pace_pick(chain: Sequence[Candidate], band: int, readings: Mapping[str, Pool
     best, best_gap = 0, 0.0
     for index, entry in enumerate(chain[:band]):
         reading = readings.get(entry.pool)
-        if index and not (entry.included and not entry.expensive and reading is not None
-                          and reading.pace_boost and reading.cost_pct is not None):
+        if reading is None or reading.cost_pct is None:
+            continue  # index 0 is still the default, but cannot compete on an uncosted gap
+        if index and not (entry.included and not entry.expensive and reading.pace_boost):
             continue
-        gap = reading.gap() if reading is not None else 0.0
+        gap = reading.gap()
         gap = gap if gap >= GAP_THRESHOLD else 0.0
         gaps.setdefault(entry.pool, gap)
         if gap > best_gap:
@@ -194,7 +195,7 @@ def read_costs(config: Mapping[str, Any], now: datetime) -> dict[str, float]:
             continue
         if not isinstance(median, (int, float)) or isinstance(median, bool) or median <= 0:
             continue
-        if not isinstance(sessions, int) or sessions < _number(settings.get("min_sessions"), MIN_SESSIONS):
+        if not isinstance(sessions, int) or sessions < max(MIN_SESSIONS, _number(settings.get("min_sessions"), MIN_SESSIONS)):
             continue
         costs[str(row.get("pool") or "")] = float(median)
     return costs

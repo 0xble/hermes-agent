@@ -49,7 +49,7 @@ def resolve_pin(route: Any, target: qr.Route, parent_agent: Any) -> Any:
         raise qr.RouteRefused(f"Delegation resolver did not preserve the admitted route {target.provider}/{target.model}")
     if route is None:
         return resolved
-    return replace(route, creds=resolved.creds, routing_cfg=resolved.routing_cfg)
+    return replace(route, creds=resolved.creds, routing_cfg=resolved.routing_cfg, reasoning_effort=target.reasoning_effort)
 
 
 def admit_child(parent_agent: Any, task: Mapping[str, Any], index: int, route: Any,
@@ -78,6 +78,11 @@ def admit_child(parent_agent: Any, task: Mapping[str, Any], index: int, route: A
         return route, {}
     pin = qr.agent_pin(admitted, config, key)
     route = resolve_pin(route, target, parent_agent)
+    if pin is not None and len(chain.entries) > 1:
+        earlier = chain.routes[:chain.index_of(target)]
+        pin = replace(pin, skipped=tuple((r.provider, r.model, "provider pacing" if r.lane is qr.Lane.INCLUDED
+                                         else "not included") for r in earlier))
+        route = replace(route, routing_cfg={**route.routing_cfg, "fallback_providers": chain.fallbacks(target)})
     kwargs: dict[str, Any] = {"quota_admission": pin}
     if session_id:
         kwargs["session_id"] = session_id
@@ -90,7 +95,13 @@ def resume_pin(spec: Mapping[str, Any], parent_agent: Any, route: Any = None) ->
     pin = qr.pin_from_payload(spec.get("quota_admission"), _full_config())
     if pin is None or pin.route is None or not qr.Fence(pin.route, pin.config).allows(pin.route.provider, pin.route.model):
         raise qr.RouteRefused("The delegated session's admitted route is no longer available")
-    return pin, resolve_pin(route, pin.route, parent_agent)
+    resolved = resolve_pin(route, pin.route, parent_agent)
+    request = spec.get("route_request") or resolved.request or {}
+    if name := request.get("option"):
+        chain = qr.chain_for_mapping(name, pin.config, pin.route.provider)
+        resolved = replace(resolved, request=request, routing_cfg={**resolved.routing_cfg,
+                           "fallback_providers": chain.fallbacks(pin.route)})
+    return pin, resolved
 
 
 def _new_session_id() -> str:

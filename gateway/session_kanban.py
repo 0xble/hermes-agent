@@ -101,8 +101,10 @@ def build_kanban_policy(connection, params, config):
         quota = _admit_kanban(connection, params, board, task, policy, config, mapped=mapped)
     paced = quota['route'] if quota is not None else None
     if paced is not None and (paced['provider'], paced['model']) != (policy.provider, policy.model):
-        params_policy = {**params_policy, 'provider': paced['provider'], 'model': paced['model'],
-                         **({'reasoning': paced['reasoning_effort']} if paced.get('reasoning_effort') else {})}
+        # A replay can outlive config edits. Do not carry the old alias's endpoint, key or effort
+        # onto the admitted provider when adopting the stored route.
+        alias = None
+        params_policy = _paced_launch_fields(cwd, paced, task.reasoning_effort)
         private = {}
         policy = build_policy(params_policy, config, private_secrets=private)
         if mapped is not None and not task.model_override:
@@ -205,6 +207,13 @@ def _log_default_mapping(path, task, name):
         if conn.execute("SELECT 1 FROM task_events WHERE task_id = ? AND kind = 'mapping_defaulted' LIMIT 1",
                         (task.id,)).fetchone() is None:
             kb._append_event(conn, task.id, 'mapping_defaulted', {'mapping': name}, run_id=task.current_run_id)
+
+
+def _paced_launch_fields(cwd, route, card_effort):
+    fields = {'source': 'cli', 'cwd': cwd, 'provider': route['provider'], 'model': route['model']}
+    if effort := card_effort or route.get('reasoning_effort'):
+        fields['reasoning'] = effort
+    return fields
 
 
 def _pin_alias_credential(policy, private, name, config):

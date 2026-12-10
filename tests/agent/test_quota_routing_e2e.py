@@ -282,6 +282,23 @@ def _burst(db, mapping, count):
     return tally
 
 
+def test_simultaneous_starts_charge_each_previous_commit(db, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    barrier = threading.Barrier(4, timeout=10)
+    record = qr.record
+    def together(*args, **kwargs):
+        barrier.wait()
+        return record(*args, **kwargs)
+    monkeypatch.setattr(qr, "record", together)
+    readings = {p: reading(p, 30, 10) for p in ("sol", "claude")}
+    def start(i):
+        admitted = qr.admit(chain_work(key=(str(i),), session_id=str(i)), CONFIG, db, lambda: readings)
+        assert admitted.route is not None
+        return admitted.route.family
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        assert sorted(executor.map(start, range(4))) == ["claude", "claude", "sol", "sol"]
+
+
 def test_a_90_start_burst_spreads_in_proportion_to_the_gaps(db, serve):
     # Gaps 65 and 35 points, 1 point per session, 5 point threshold: each start takes the larger remaining gap.
     costs(sol=(1.0, 40), claude=(1.0, 40))
@@ -297,6 +314,54 @@ def test_a_burst_against_a_pool_with_no_cost_estimate_makes_no_paced_picks(db, s
     serve(pool("sol", 0), pool("glm", 60))
     assert _burst(db, "newpool", 90) == {"sol": 90}
     assert db._read_one("SELECT COUNT(*) FROM quota_admissions WHERE reason LIKE 'pace:paced%'")[0] == 0
+
+
+def test_missing_cost_removes_first_pool_from_competition(db, serve):
+    costs(claude=(1.0, 20))
+    serve(pool("sol", 90), pool("claude", 10))
+    assert qr.admit(chain_work(), CONFIG, db).route == CLAUDE
+
+
+def test_child_can_bind_an_included_fallback_after_pacing(db, serve, monkeypatch):
+    from agent.agent_init_fallback import _bind_init_fallback, _pin_init_fallbacks
+    admit_child, _ = _delegation(monkeypatch)
+    costs(claude=(1.0, 40))
+    serve(pool("sol", 0), pool("claude", 30))
+    route, kwargs = admit_child(_parent(db), {"option": "paidmid"}, 0, _task_route(), "deleg_a")
+    child = SimpleNamespace(model=route.creds["model"], provider=route.creds["provider"])
+    fallbacks = _pin_init_fallbacks(child, route.routing_cfg.get("fallback_providers"), True,
+                                    quota_admission=kwargs["quota_admission"])
+    assert fallbacks == [SOL.entry()]
+    assert _bind_init_fallback(child, SOL.provider, SOL.model, SimpleNamespace(base_url=""))[0]
+
+
+def test_parent_can_see_pacing_skips_cooldown_and_wait_on_the_active_model(db, serve, monkeypatch):
+    from agent import background_admission as ba
+    from agent.chat_completion_helpers import _should_skip_fallback_candidate
+    from tools import delegate_tool_registry as registry
+    from agent import turn_recovery
+    parent = _parent(db)
+    admit_child, _ = _delegation(monkeypatch)
+    costs(claude=(1.0, 40))
+    serve(pool("sol", 0), pool("claude", 30))
+    _, kwargs = admit_child(parent, {"option": "paidmid"}, 0, _task_route(), "d_live")
+    child = SimpleNamespace(provider=CLAUDE.provider, model=CLAUDE.model, platform="subagent",
+                            _touch_activity=lambda label: None)
+    qr.install(child, kwargs["quota_admission"])
+    monkeypatch.setattr(registry, "_active_subagents", {"s": {"subagent_id": "s", "owner_agent_session_id": "parent",
+                                                            "agent": child, "model": SOL.model}})
+    monkeypatch.setattr("agent.chat_completion_helpers._candidate_pool_exhausted", lambda *a: True)
+    assert _should_skip_fallback_candidate(child, {"model": "glm-5", "provider": GLM_P}, (), GLM_P, "glm-5", set())
+    ticks = iter([0, 121])
+    monkeypatch.setattr(ba, "time", SimpleNamespace(monotonic=lambda: next(ticks)))
+    monkeypatch.setattr(ba, "try_acquire", lambda *args: False)
+    monkeypatch.setattr(turn_recovery, "interruptible_backoff_sleep", lambda *a, **kw: {"interrupted": True})
+    ba.admit_background_attempt(child, messages=[], conversation_history=[{}], api_call_count=2)
+    payload = registry._list_payload(parent)["subagents"][0]
+    assert payload["model"] == CLAUDE.model and payload["admission_wait_seconds"] == 121
+    assert [(r["provider"], r["model"], r["reason"]) for r in payload["skipped_routes"]] == [
+        (SOL_P, SOL.model, "provider pacing"), ("custom:paid", SOL.model, "not included"),
+        (GLM_P, "glm-5", "credential pool exhausted")]
 
 
 def test_a_stale_cost_report_is_no_estimate(db, serve):
