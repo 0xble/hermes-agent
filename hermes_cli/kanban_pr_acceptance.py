@@ -198,7 +198,7 @@ def _assignee_profile_home(assignee: str | None) -> str | None:
 
 
 def collect_acceptance(contract: str, published_pr: str | None,
-                       assignee: str | None = None) -> dict:
+                       assignee: str | None = None, *, _superseding: bool = False) -> dict:
     receipt = {"ok": False, "classification": "missing", "head_sha": None,
                "pr_url": published_pr, "checks": [],
                "recovery": "Fix required failures, rerun infrastructure checks or wait, then retry completion. "
@@ -226,8 +226,16 @@ def collect_acceptance(contract: str, published_pr: str | None,
         pr = repository["pullRequest"]
         sha, branch = pr["headRefOid"], pr["baseRefName"]
         receipt["head_sha"] = sha
-        if not re.fullmatch(r"[0-9a-f]{40}", sha) or pr["state"] not in {"OPEN", "MERGED"}:
+        if not re.fullmatch(r"[0-9a-f]{40}", sha) or pr["state"] not in {"OPEN", "MERGED", "CLOSED"}:
             raise ValueError("PR is closed or current head is unavailable")
+        if pr["state"] == "CLOSED":
+            # Closing alone is not delivery: only a merged same-repo PR that references this
+            # one, and that itself passes acceptance, proves the work landed (squash/rebase
+            # supersession). Never chained: the superseder must be accepted on its own.
+            if _superseding:
+                receipt.update(classification="stale", detail="A superseding PR cannot itself be a closed PR.")
+                return receipt
+            return _superseded_proof(receipt, repo, number, branch, assignee, profile_home)
         protection = (pr.get("baseRef") or {}).get("branchProtectionRule") or {}
         required = {(r["context"], (r.get("app") or {}).get("databaseId")) for r in protection.get("requiredStatusChecks", [])}
         rules = _api(f"repos/{repo}/rules/branches/{quote(branch, safe='')}?per_page=100",
@@ -267,6 +275,69 @@ def collect_acceptance(contract: str, published_pr: str | None,
         # Never persist gh stderr (credentials/host details); the failed phase is actionable.
         receipt.update(classification="infra", detail="GitHub acceptance evidence unavailable or incomplete; check gh authentication/API access and retry.")
         return receipt
+
+
+def _superseded_proof(receipt: dict, repo: str, number: int, branch: str, assignee: str | None,
+                      profile_home: str | None) -> dict:
+    """Accept a CLOSED PR only when a trusted, explicit landing comment names a merged
+    same-repo replacement that passes ordinary acceptance. A mere cross-reference is not proof."""
+    pages = _api(f"repos/{repo}/issues/{number}/timeline?per_page=100", paginate=True, profile_home=profile_home)
+    reference = re.compile(
+        rf"\b(?:landed\s+in|superseded\s+by|squashed\s+into|replaced\s+by)\s+"
+        rf"(?:https://github\.com/{re.escape(repo)}/pull/(\d+)|#(\d+))(?!\d)",
+        re.IGNORECASE,
+    )
+    candidates = set()
+    for page in pages:
+        for event in page:
+            if (event.get("event") != "commented"
+                    or event.get("author_association") not in {"OWNER", "MEMBER", "COLLABORATOR"}):
+                continue
+            body = event.get("body")
+            if not isinstance(body, str):
+                continue
+            for match in reference.finditer(body):
+                candidates.add(int(match.group(1) or match.group(2)))
+    receipt.update(classification="missing", superseded_by=None,
+                   detail=f"PR is closed without being merged and no trusted landing comment names a replacement in {repo}.")
+    closed_files = None
+    for other in sorted(candidates):
+        try:
+            pull = _api(f"repos/{repo}/pulls/{other}", profile_home=profile_home)
+        except _GateAuthError as exc:
+            # The repository is already readable here, so a 404 means the number is an issue,
+            # not a pull request: skip it rather than mask a later valid landing comment.
+            if not str(exc).startswith("HTTP 404"):
+                raise
+            continue
+        merge_sha = pull.get("merge_commit_sha")
+        if (pull.get("merged") is not True or not isinstance(merge_sha, str)
+                or not re.fullmatch(r"[0-9a-f]{40}", merge_sha)
+                or (pull.get("base") or {}).get("ref") != branch):
+            continue
+        # Tie the replacement to this PR's work: it must change every file the closed PR
+        # changed, so an unrelated green merged PR named in a comment proves nothing.
+        if closed_files is None:
+            closed_files = _pull_files(repo, number, profile_home)
+        if not closed_files or not closed_files <= _pull_files(repo, other, profile_home):
+            receipt.update(superseded_by=f"https://github.com/{repo}/pull/{other}",
+                           detail=f"PR closed unmerged; #{other} does not change every file this PR changed, "
+                                  "so it is not proof this work landed.")
+            continue
+        url = f"https://github.com/{repo}/pull/{other}"
+        sup = collect_acceptance(url, None, assignee, _superseding=True)
+        if sup.get("ok"):
+            return {**receipt, "ok": True, "classification": "success", "proof": "superseded",
+                    "superseded_by": url, "superseding_merge_commit": merge_sha, "superseding": sup,
+                    "detail": f"PR closed unmerged; superseded by merged {url} (merge commit {merge_sha}), which passed acceptance."}
+        receipt.update(classification=sup.get("classification", "missing"), superseded_by=url,
+                       detail=f"PR closed unmerged; superseding {url} did not pass acceptance: {sup.get('detail') or sup.get('classification')}")
+    return receipt
+
+
+def _pull_files(repo: str, number: int, profile_home: str | None) -> set[str]:
+    pages = _api(f"repos/{repo}/pulls/{number}/files?per_page=100", paginate=True, profile_home=profile_home)
+    return {entry["filename"] for page in pages for entry in page}
 
 
 def _verdict(outcomes: list) -> str:
