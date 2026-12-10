@@ -270,3 +270,64 @@ def test_window_closing_at_writer_acquisition_leaves_work_for_tomorrow(tmp_path,
         assert strip_expired_results_paced(db, window_open=lambda: next(checks)) == 0
         assert _raw(db, aid)['result']['messages']
         assert _strip(db) == (1, True)
+
+
+def test_a_long_cron_answer_keeps_every_recovery_field_when_the_transcript_is_shed():
+    # A cron settlement stores the answer twice (final_response and cron_result[2]); an answer
+    # past half the row cap forces the last-resort outcome, which must keep what recovery reads.
+    answer = 'a' * (RESULT_ROW_CAP // 2 + 1024)
+    cron_result = [True, 'out', answer, None]
+    value = stored_result({'result': {
+        'final_response': answer, 'messages': _tool_messages(20, 100_000)[:-1] + [{'role': 'assistant', 'content': answer}],
+        'cron_result': cron_result, 'cron_job_flags': {'quota_hold': True}, 'completed': True, 'failed': False,
+        'interrupted': True, 'interrupt_message': 'Gateway restarting', '_messages_are_turn_suffix': True,
+    }, 'usage': {}}, user_message='q', stored_at=100.0)
+    decoded = load_result(json.dumps(value))['result']
+    assert decoded['final_response'] == answer
+    assert decoded['cron_result'] == cron_result
+    assert decoded['cron_job_flags'] == {'quota_hold': True}
+    assert decoded['interrupt_message'] == 'Gateway restarting'
+
+
+def test_the_compressor_assistant_summary_after_a_protected_head_survives_the_row_cap():
+    # protect_first_n leaves a head ending in an assistant row, so _summary_placement writes the
+    # summary as an assistant row behind it, not as a leading user row.
+    head = [{'role': 'system', 'content': 'sys'}, {'role': 'user', 'content': 'first ask'},
+            {'role': 'assistant', 'content': 'first answer'}]
+    summary = {'role': 'assistant', 'content': 'SUMMARY-OF-REWRITTEN-PREFIX', '_compressed_summary': True}
+    snapshot = head + [summary] + _tool_messages(200, 100_000)
+    value = stored_result(_result(snapshot, _compressed=True, _messages_are_turn_suffix=True),
+                          user_message='q', stored_at=100.0)
+    messages = load_result(json.dumps(value))['result']['messages']
+    assert _row_size(value) <= RESULT_ROW_CAP
+    assert any(m.get('content') == 'SUMMARY-OF-REWRITTEN-PREFIX' for m in messages)
+    assert value['result']['_messages_dropped'] > 0
+    _assert_every_tool_has_its_call(messages)
+
+
+def test_a_summary_merged_into_a_tool_calling_row_keeps_its_call_group():
+    merged = {'role': 'assistant', 'content': 'prior\n\nSUMMARY', '_compressed_summary': True,
+              'tool_calls': [{'id': 'm0', 'type': 'function'}]}
+    snapshot = [{'role': 'user', 'content': 'q'}, merged, {'role': 'tool', 'tool_call_id': 'm0', 'content': 'r'}] \
+        + _tool_messages(200, 100_000)[1:]
+    value = stored_result(_result(snapshot, _compressed=True, _messages_are_turn_suffix=True),
+                          user_message='q', stored_at=100.0)
+    messages = load_result(json.dumps(value))['result']['messages']
+    assert _row_size(value) <= RESULT_ROW_CAP
+    assert messages[1]['content'] == 'prior\n\nSUMMARY'
+    assert messages[2] == {'role': 'tool', 'tool_call_id': 'm0', 'content': 'r'}
+    _assert_every_tool_has_its_call(messages)
+
+
+def test_the_tool_pass_keeps_the_general_cap_on_assistant_and_user_rows():
+    # The first pass is over the row cap, so tool output is tightened. Non-tool rows must stay
+    # within MESSAGE_CONTENT_CAP, except the closing reply, which is kept by reference.
+    messages = [{'role': 'user', 'content': 'u' * 100_000},
+                {'role': 'assistant', 'content': 'n' * 100_000}] + _tool_messages(30, 100_000)[1:]
+    value = stored_result(_result(messages, _messages_are_turn_suffix=True), user_message='q', stored_at=100.0)
+    assert _row_size(value) <= RESULT_ROW_CAP
+    assert '_messages_dropped' not in value['result']
+    for message in value['result']['messages']:
+        if isinstance(message.get('content'), str):
+            assert len(message['content'].encode('utf-8')) <= MESSAGE_CONTENT_CAP
+    assert load_result(json.dumps(value))['result']['messages'][-1]['content'] == REPLY
