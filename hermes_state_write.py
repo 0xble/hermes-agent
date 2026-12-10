@@ -77,6 +77,30 @@ def write_site(fn):
     return caller, getattr(fn, "__code__", None)
 
 
+_READ_WRAPPER_NAMES = frozenset({
+    "_read_ctx", "__enter__", "_read_one", "_read_all", "_read_retrying_ioerr", "_read_conversation_all",
+    "_read_rows",
+})
+
+
+def read_site():
+    """Where a read served on the writer connection comes from, shaped like ``write_site`` so a
+    refused writer names it instead of an untracked holder. Code objects only, no frames retained."""
+    caller = None
+    frame = None
+    try:
+        frame = sys._getframe(1)
+        while frame is not None and frame.f_code.co_name in _READ_WRAPPER_NAMES:
+            frame = frame.f_back
+        if frame is not None:
+            caller = frame.f_code
+    except ValueError:
+        caller = None
+    finally:
+        frame = None
+    return caller, None
+
+
 def _describe_code(code) -> str:
     module = (getattr(code, "co_filename", "") or "?").rsplit("/", 1)[-1].removesuffix(".py")
     return f"{module}:{getattr(code, 'co_qualname', None) or getattr(code, 'co_name', '?')}"
