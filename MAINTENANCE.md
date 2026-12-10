@@ -356,6 +356,15 @@ as `0xble/hermes-agent-archived`; its history is not the replacement's baseline.
 | User preempts machine turns | A user message arriving while a machine-origin turn owns the session preempts it instead of waiting in queue | `_hm_admit_to_fifo`, `_hm_busy_preempt`, cold-turn lease contention, or internal-turn attribution changes | [User preempts machine turns](maintenance/user-preempts-machine-turns.md) |
 | Worker outbox capacity | The worker outbox bound admits legitimate large compression archive snapshots and classifies corrupt journals | Worker store outbox limits, compression archive payloads, or journal classification changes | [Worker outbox capacity](maintenance/worker-outbox-capacity.md) |
 
+## Active Patch Record: Compacted-history retention
+
+- **Patch identity:** `compacted-history-retention`.
+- **Contract:** `hermes sessions compact-history` archives inactive (`active = 0`) message rows older than the requested age as gzip JSONL and deletes them in bounded transactions through the normal FTS DELETE triggers. The archive destination is an explicit `--archive` CLI option or the built-in `/Volumes/Hermes Archive/compacted-history.jsonl.gz` default; no environment variable controls this behavior. Dry runs report rows and estimated content bytes without writing.
+- **Source surfaces:** `hermes_state_maintenance.py`, `hermes_cli/sessions_cmd.py`, `hermes_cli/subcommands/sessions.py`; regressions in `tests/hermes_state/test_compacted_history_retention.py` and `tests/hermes_cli/test_sessions_compact_history.py`.
+- **Verification:** `scripts/run_tests.sh tests/hermes_state/test_compacted_history_retention.py tests/hermes_cli/test_sessions_compact_history.py`; the exact-head gate must report `GATE: PASS`.
+- **Rollback:** Revert the commits carrying `Fork-Patch: compacted-history-retention`. No schema migration; existing archives are preserved.
+- **Retirement:** Remove when an upstream release provides equivalent bounded compacted-history archiving, deletion, FTS consistency, and explicit archive-destination behavior.
+
 ## Active Patch Record: Release-bound launcher recovery
 
 - **Patch identity:** `release-launcher-stability`.
