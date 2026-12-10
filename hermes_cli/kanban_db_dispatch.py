@@ -152,7 +152,7 @@ class DispatchResult:
     """``(task_id, deadline)`` parked by the launch check: no model on the card's chain had
     usage its priority may spend (``kanban_launch_check``)."""
     launch_routes: dict[str, int] = field(default_factory=dict)
-    """Workers this tick launched per background-admission key (route and account) of the route
+    """Workers this tick spawned per background-admission key (route and account) of the route
     each will call first. They hold no permit until that call, so the launch check counts them
     against the limits."""
     rate_limited: list[str] = field(default_factory=list)
@@ -2166,44 +2166,56 @@ def _assignee_config(assignee: Optional[str]) -> dict:
 
 def _launch_check_parks(
     conn: sqlite3.Connection, task_id: str, assignee: str, lane: str, result: DispatchResult,
-) -> bool:
-    """Run the launch check (``kanban_launch_check``) before a claim. True when the card was
-    parked until its chain's earliest reset instead of launching. Never raises: a check that
+) -> tuple[bool, Optional[dict]]:
+    """Run the launch check (``kanban_launch_check``) before a claim. ``(True, None)`` when the
+    card was parked until its chain's earliest reset instead of launching, else ``(False,
+    calls)`` with the route its worker will call first (``Verdict.calls``), which the caller
+    counts in ``result.launch_routes`` once the worker is spawned. Never raises: a check that
     cannot run launches the card, as before the check existed."""
     from hermes_cli import kanban_launch_check as klc
     try:
         with _assignee_scope(assignee) as config:
             if not klc.enabled(config):
-                return False
+                return False, None
             task = _kb.get_task(conn, task_id)
             if task is None:
-                return False
+                return False, None
             priority = klc.effective_priority(conn, task_id, task.priority)
             verdict = klc.check(task, config, priority=priority, pending=result.launch_routes)
         if verdict.launch:
-            if verdict.calls is not None:
-                from agent.background_admission import route_keys
-                called = verdict.calls
-                for key in route_keys(called["provider"], called["base_url"], called["model"]):
-                    result.launch_routes[key] = result.launch_routes.get(key, 0) + 1
             if verdict.release_pin:
                 _kb.set_model_override(conn, task_id, None)
                 with _kb.write_txn(conn):
                     _kb._append_event(conn, task_id, "pin_released", {"reason": verdict.reason[:300]})
-            return False
+            return False, verdict.calls
         cfg = klc.settings(config)
         deadline = klc.park(conn, task_id, lane, verdict, cfg)
         if deadline is None:
-            return False
+            return False, None
         result.launch_parked.append((task_id, deadline))
         if not verdict.overload_only:
             klc.notify_pool_empty(conn, task, verdict, cfg, deadline)
-        return True
+        return True, None
     except Exception:
         import logging
         logging.getLogger(__name__).warning(
             "kanban launch check failed for %s; launching", task_id, exc_info=True)
-        return False
+        return False, None
+
+
+def _count_launch_route(result: DispatchResult, calls: Optional[dict]) -> None:
+    """Count a spawned worker against the admission keys of the route it calls first."""
+    if not calls:
+        return
+    try:
+        from agent.background_admission import route_keys
+        keys = route_keys(calls["provider"], calls["base_url"], calls["model"])
+    except Exception:  # health: allow BLE001 -- an unbuildable key only drops this tick's count; logged
+        import logging
+        logging.getLogger(__name__).warning("kanban launch check: no admission keys", exc_info=True)
+        return
+    for key in keys:
+        result.launch_routes[key] = result.launch_routes.get(key, 0) + 1
 
 
 def _dispatch_lane_task(
@@ -2260,8 +2272,11 @@ def _dispatch_lane_task(
         if not dry_run:
             _record_guard_entry(conn, task_id, guard_reason, lane)
         return False
-    if not dry_run and _launch_check_parks(conn, task_id, assignee, lane, result):
-        return False
+    calls: Optional[dict] = None
+    if not dry_run:
+        parked, calls = _launch_check_parks(conn, task_id, assignee, lane, result)
+        if parked:
+            return False
 
     def _count_spawn(name: str) -> None:
         # Later rows in this tick respect the per-profile cap; subsequent
@@ -2311,6 +2326,7 @@ def _dispatch_lane_task(
         # only on successful completion (complete_task).
         result.spawned.append((claimed.id, claimed.assignee or "", str(workspace)))
         _count_spawn(claimed.assignee)
+        _count_launch_route(result, calls)
         return True
     except Exception as exc:
         from tools.process_registry import RestartSafeScopeUnavailable

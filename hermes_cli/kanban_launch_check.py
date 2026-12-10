@@ -398,7 +398,8 @@ class Verdict:
 
 def _first_called(judged: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
     """The route a fresh worker calls first. A worker leaves a route before its first call only
-    when a shared cooldown is armed on it; a full admission domain or a held reserve is not seen
+    when a shared cooldown is armed on it (``is_active``: a future reset or a live probe lease)
+    or the cooldown state is unreadable; a full admission domain or a held reserve is not seen
     until that call, so the worker waits there instead."""
     return next((item for item in judged if not item.get("cooled")), None)
 
@@ -406,17 +407,30 @@ def _first_called(judged: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
 def _route_verdict(route: ChainRoute, level: str, cfg: Mapping[str, Any], now: float,
                    files: Optional[list[dict[str, Any]]], night: bool,
                    pending: Optional[Mapping[str, int]] = None) -> dict[str, Any]:
-    from agent.shared_primary_cooldown import read_cooldown
+    from agent.background_admission import route_full
+    from agent.shared_primary_cooldown import is_active, read_cooldown
     out: dict[str, Any] = {"provider": route.provider, "base_url": route.base_url, "model": route.model,
                            "usable": True}
     try:
         record = read_cooldown((route.provider, route.base_url, route.model))
     except OSError:
-        record = None
-    reset = _epoch((record or {}).get("reset_at"))
-    if record and reset is not None and reset > now:
-        out.update(usable=False, reset_at=reset, why=str(record.get("reason") or "cooldown"), cooled=True)
+        # A worker that cannot read cooldown state starts on its fallback, so this route is not
+        # the one it calls first; its usage is unknown, so it still counts as usable.
+        out.update(cooled=True, why="cooldown state unreadable")
         return out
+    if record and is_active(record):
+        # The worker adopts the same predicate at start: a future reset or a live probe lease.
+        held = [t for t in (_epoch(record.get("reset_at")), _epoch(record.get("probe_until")))
+                if t is not None and t > now]
+        out.update(usable=False, reset_at=max(held) if held else None,
+                   why=str(record.get("reason") or "cooldown"), cooled=True)
+        return out
+    # A worker calling this route first waits at background admission when it is full and is
+    # requeued after a minute, whatever its usage. Like an overload this is a short pause on
+    # that model, not quota.
+    if route_full(route.provider, route.base_url, route.model, pending=pending):
+        out["full"] = True
+        out["full_until"] = now + float(cfg.get("congestion_pause_seconds") or 120)
     pool = pool_for_model(cfg, route.model)
     if pool and files is not None:
         verdict = judge_pool(files, pool, route.model, level, cfg, now, night=night)
@@ -427,13 +441,18 @@ def _route_verdict(route: ChainRoute, level: str, cfg: Mapping[str, Any], now: f
         # No usage reading for this pool: nothing shows its usage is about to expire.
         out.update(usable=False, reset_at=None, why="P4 runs only on expiring usage or at night")
         return out
-    # Usage is there, but a new worker would wait at background admission and be requeued after
-    # a minute. Like an overload this is a short pause on that model, not quota.
-    from agent.background_admission import route_full
-    if route_full(route.provider, route.base_url, route.model, pending=pending):
-        out.update(usable=False, why="congested",
-                   reset_at=now + float(cfg.get("congestion_pause_seconds") or 120))
+    if out.get("full"):
+        out.update(usable=False, why="congested", reset_at=out["full_until"])
     return out
+
+
+def _congested(called: Optional[dict[str, Any]], level: str, judged: list[dict[str, Any]],
+               reason: str) -> Optional[Verdict]:
+    """A short overload-style pause when the route the worker calls first is at its admission
+    limit: a free later route does not help, since nothing moves the worker off a full domain."""
+    if called is None or not called.get("full"):
+        return None
+    return Verdict(False, level, called["full_until"], reason, judged, overload_only=True)
 
 
 def check(task: Any, config: Mapping[str, Any], *, priority: Optional[int] = None,
@@ -461,8 +480,10 @@ def check(task: Any, config: Mapping[str, Any], *, priority: Optional[int] = Non
         reset = judged[0].get("reset_at")
         wait = float(cfg.get("pin_wait_seconds") or 0)
         if reset is not None and reset - now <= wait:
+            # A pin that is only overloaded or at its admission limit is a short pause, not a wall.
             return Verdict(False, level, reset, f"pinned {routes[0].model} resets in "
-                           f"{int(reset - now)}s; waiting for it", judged)
+                           f"{int(reset - now)}s; waiting for it", judged,
+                           overload_only=judged[0].get("why") in ("overloaded", "congested"))
         # The pin is a preference, not a lock: a long wall falls back to the mapping chain.
         try:
             fallback = card_chain(task, config, use_pin=False)
@@ -472,11 +493,11 @@ def check(task: Any, config: Mapping[str, Any], *, priority: Optional[int] = Non
             fallback = []
         fallback_judged = [_route_verdict(r, level, cfg, now, files, night, pending) for r in fallback]
         called = _first_called(fallback_judged)
-        if called is not None and called.get("why") == "congested":
-            return Verdict(False, level, called["reset_at"],
-                           f"pinned {routes[0].model} walled; {called['model']}: congested",
-                           judged, overload_only=True)
         if any(item["usable"] for item in fallback_judged):
+            paused = _congested(called, level, judged,
+                                f"pinned {routes[0].model} walled; {(called or {}).get('model')}: congested")
+            if paused is not None:
+                return paused
             return Verdict(True, level, reason=f"pinned {routes[0].model} walled; "
                            "falling back to the mapping chain", routes=judged, release_pin=True,
                            calls=called)
@@ -485,12 +506,10 @@ def check(task: Any, config: Mapping[str, Any], *, priority: Optional[int] = Non
                        f"pinned {routes[0].model} walled and the mapping chain has no usable model",
                        judged)
     called = _first_called(judged)
-    if called is not None and called.get("why") == "congested":
-        # The worker would call this route first and wait at its admission, then be requeued;
-        # a free later route does not help, since nothing moves the worker off a full domain.
-        return Verdict(False, level, called["reset_at"], f"{called['model']}: congested", judged,
-                       overload_only=True)
     if any(item["usable"] for item in judged):
+        paused = _congested(called, level, judged, f"{(called or {}).get('model')}: congested")
+        if paused is not None:
+            return paused
         first = next(item for item in judged if item["usable"])
         return Verdict(True, level, reason=f"{first['model']} has usage", routes=judged, calls=called)
     resets = [item["reset_at"] for item in judged if item.get("reset_at")]

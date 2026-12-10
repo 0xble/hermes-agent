@@ -244,6 +244,50 @@ def test_cooled_first_route_moves_the_worker_to_a_full_fallback(kanban_home, cpa
     assert verdict.launch is True and (verdict.calls or {}).get("model") == "glm-5"
 
 
+def test_full_head_under_the_reserve_still_pauses(kanban_home, cpa):
+    """A head held by the reserve and at its admission limit is still the route the worker calls
+    first, so a usable later route must not launch it there."""
+    config = _config()
+    config["fallback_providers"] = [{"provider": "custom", "model": "glm-5", "base_url": "http://127.0.0.1:8/v1"}]
+    cpa["files"] = [_claude("a", week=0.8)]  # P3 is held by the reserve
+    _admission_limit("claude-sonnet-5-5", 1, held=1, base_url=CPA)
+    verdict = klc.check(_task(0), config, now=NOW)
+    assert verdict.routes[1]["usable"] is True
+    assert (verdict.launch, verdict.overload_only) == (False, True)
+
+
+def test_probe_lease_moves_the_worker_like_a_cooldown(kanban_home, cpa):
+    """A half-open probe lease past the reset still sends a fresh worker to its fallback."""
+    from agent import shared_primary_cooldown as spc
+    from agent.error_classifier import FailoverReason
+    config = _config()
+    config["model"] = {"default": "gpt-6.2-sol", "provider": "custom", "base_url": "http://127.0.0.1:9/v1"}
+    config["fallback_providers"] = [{"provider": "custom", "model": "glm-5", "base_url": "http://127.0.0.1:8/v1"}]
+    route = ("custom", "http://127.0.0.1:9/v1", "gpt-6.2-sol")
+    spc.arm_cooldown(route, reason=FailoverReason.overloaded, reset_at=time.time() + 1)
+    record = spc.read_cooldown(route)
+    assert record is not None
+    time.sleep(1.1)
+    assert spc.claim_probe(route, record["outage_id"], lease_seconds=300).kind == spc.ProbeClaimKind.CLAIMED
+    _admission_limit("glm-5", 1, held=1, base_url="http://127.0.0.1:8/v1")
+    verdict = klc.check(_task(0), config, now=time.time())
+    assert verdict.routes[0]["cooled"] is True
+    assert (verdict.launch, verdict.overload_only) == (False, True)
+
+
+def test_unreadable_cooldown_state_moves_the_worker_to_its_fallback(kanban_home, monkeypatch, cpa):
+    from agent import shared_primary_cooldown as spc
+
+    def unreadable(_route):
+        raise OSError("locked")
+    monkeypatch.setattr(spc, "read_cooldown", unreadable)
+    config = _config()
+    config["model"] = {"default": "gpt-6.2-sol", "provider": "custom", "base_url": "http://127.0.0.1:9/v1"}
+    config["fallback_providers"] = [{"provider": "custom", "model": "glm-5", "base_url": "http://127.0.0.1:8/v1"}]
+    verdict = klc.check(_task(0), config, now=NOW)
+    assert verdict.launch is True and verdict.calls is None  # no route known to be called first
+
+
 def test_admission_with_room_launches(kanban_home, cpa):
     config = _config()
     config["model"] = {"default": "gpt-6.2-sol", "provider": "custom", "base_url": "http://127.0.0.1:9/v1"}
@@ -266,6 +310,29 @@ def test_one_tick_counts_its_own_launches_against_admission(kanban_home, monkeyp
         payloads = [json.loads(r["payload"]) for r in conn.execute(
             "SELECT payload FROM task_events WHERE kind='scheduled'")]
         assert payloads and all(p.get("kind") == "overloaded" for p in payloads)
+
+
+def test_a_lost_claim_does_not_count_against_admission(kanban_home, monkeypatch, cpa):
+    """Only spawned workers count: a launch that never started must not park the next card."""
+    config = _config()
+    config["model"] = {"default": "gpt-6.2-sol", "provider": "custom", "base_url": "http://127.0.0.1:9/v1"}
+    monkeypatch.setattr(kbd, "_assignee_scope", _scope(config))
+    _admission_limit("gpt-6.2-sol", 1)
+    real_claim = kb.claim_task
+    lost = []
+
+    def claim(conn, task_id, **kw):
+        if not lost:
+            lost.append(task_id)
+            return None
+        return real_claim(conn, task_id, **kw)
+    monkeypatch.setattr(kb, "claim_task", claim)
+    spawned = []
+    with kbc.connect() as conn:
+        for i in range(2):
+            kb.create_task(conn, title=f"c{i}", assignee="default")
+        result = kbd.dispatch_once(conn, spawn_fn=lambda task, *a, **k: spawned.append(task.id))
+    assert len(lost) == 1 and len(spawned) == 1 and result.launch_parked == []
 
 
 def test_this_ticks_launches_count_against_the_shared_account(kanban_home, cpa):
@@ -307,6 +374,12 @@ def test_walled_pin_waits_for_a_short_reset(kanban_home, cpa):
     verdict = klc.check(_task(0, model_override="@mm"), _pinned_config(), now=NOW)
     assert (verdict.launch, verdict.release_pin) == (False, False)
     assert verdict.reset_at == pytest.approx(NOW + 300)
+
+
+def test_pin_at_its_admission_limit_is_a_pause_not_a_wall(kanban_home, cpa):
+    _admission_limit("minimax-m4", 1, held=1, base_url="http://127.0.0.1:7/v1")
+    verdict = klc.check(_task(200, model_override="@mm"), _pinned_config(), now=NOW)
+    assert (verdict.launch, verdict.release_pin, verdict.overload_only) == (False, False, True)
 
 
 def test_long_walled_pin_falls_back_to_the_mapping_chain(kanban_home, cpa):
