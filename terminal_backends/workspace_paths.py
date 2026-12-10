@@ -9,6 +9,7 @@ edits to the agent process cwd, e.g. the main repo during a worktree session).
 import logging
 import os
 import posixpath
+from tools.node_execution import current_execution
 import sys
 import time
 from pathlib import Path, PurePosixPath
@@ -39,6 +40,9 @@ def _expand_tilde(path: str, task_id: str = "default") -> str:
     """
     if not path or "~" not in path:
         return path
+    if current_execution():
+        from tools.file_backend_state import remote_path
+        return remote_path(path)
     from terminal_backends.hosted_scope import hosted_scope
     if hosted_scope() is not None:
         return _expand_sandbox_tilde(path, task_id)
@@ -90,6 +94,8 @@ def _bound_env_type(task_id: str) -> str | None:
 
 def _terminal_env_type_for_task(task_id: str = "default") -> str:
     """Best-effort terminal backend type for path-resolution decisions."""
+    if current_execution():
+        return "ssh"
     if bound := _bound_env_type(task_id):
         return bound  # another machine's backend (``device``), whatever this host's config says
     try:
@@ -242,6 +248,8 @@ def _ssh_remote_anchor(task_id: str) -> str:
     """
     from agent.runtime_cwd import scope_terminal_cwd
     from tools.terminal_tool import resolve_task_overrides, tool_session_cwd  # health: allow PLC0415 -- lazy like every tools.* import here
+    if current_execution():
+        return tool_session_cwd(task_id) or "~"
     from terminal_backends.config import coerce_ssh_remote_cwd
 
     for raw in (tool_session_cwd(task_id), resolve_task_overrides(task_id).get("cwd"), scope_terminal_cwd()):
@@ -378,6 +386,9 @@ def _container_default_cwd(task_id: str = "default") -> str | None:
 def _resolve_path_for_task(filepath: str, task_id: str = "default") -> Path | PurePosixPath:
     """Resolve *filepath* against the task's absolute base directory
     (absolute inputs are returned resolved-but-unanchored)."""
+    if current_execution():
+        from tools.file_backend_state import remote_path
+        return PurePosixPath(remote_path(str(_resolve_ssh_path(filepath, task_id))))
     if _terminal_env_type_for_task(task_id) == "ssh":
         return _resolve_ssh_path(filepath, task_id)
     if (route := _device_route(task_id)) is not None:

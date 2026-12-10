@@ -36,11 +36,15 @@ _HERMES_CORE_TOOLS = [
     "read_file", "write_file", "patch", "search_files",
     "vision_analyze", "image_generate",
     "skills_list", "skill_view", "skill_manage",
-    "browser_exec",  # THE browser: Python over CDP (browser-harness)
-    "browser_cdp", "browser_dialog",
+    "browser_handoff", "browser_navigate", "browser_snapshot", "browser_click",
+    "browser_type", "browser_scroll", "browser_back", "browser_upload", "browser_downloads", "browser_tabs", "browser_close",
+    "browser_press", "browser_get_images",
+    "browser_vision", "browser_console", "browser_cdp", "browser_dialog",
     "browser_vault",  # rides with the browser; deferred by default (tools.tool_search.defer)
-    "text_to_speech",
-    "todo_list", "memory",
+    "browser_vault_list",  # explicit list surface retained for browser toolset discovery
+    "browser_exec",  # replaces the other browser tools when browser.backend is "browser-use"
+    "text_to_speech", "react",
+    "todo_list", "memory", "compact_context",
     "session_search",
     "clarify",
     "execute_code", "delegate_task",
@@ -72,6 +76,15 @@ def _ts(description, tools=(), includes=(), **extra):
 def _bundle(description, extras=()):
     """A `hermes-*` platform bundle: the shared core tools plus optional platform extras."""
     return _ts(description, _HERMES_CORE_TOOLS + list(extras))
+
+
+# Tools that act on the calling chat session itself, so they exist only in chat platform bundles.
+_CHAT_SESSION_TOOLS = ["fast_mode"]
+
+
+def _chat_bundle(description, extras=()):
+    """A messaging platform bundle: :func:`_bundle` plus the chat-session tools."""
+    return _bundle(description, [*extras, *_CHAT_SESSION_TOOLS])
 
 
 def _core_without(*excluded, kanban=True):
@@ -145,6 +158,7 @@ TOOLSETS = {
     "todo": _ts("Task planning and tracking for multi-step work", ["todo_list"]),
     "memory": _ts("Persistent memory across sessions (personal notes + user profile)", ["memory"]),
     "context_engine": _ts("Runtime tools exposed by the active context engine"),
+    "compression": _ts("Agent-controlled context compaction", ["compact_context"]),
     "session_search": _ts("Search and recall past conversations with summarization", ["session_search"]),
     "connections": _ts("Remote connector discovery, execution, and account authorization", ["manage_connections"]),
     "project": _ts("Desktop Projects — create/switch named workspaces (GUI sessions only)", ["desktop_project"]),
@@ -153,11 +167,12 @@ TOOLSETS = {
     # GUI-renderer affordances, enabled per desktop-sourced SESSION by the GUI
     # gateway (tui_gateway/server.py::_load_enabled_toolsets) — never by a
     # process env var, which is blind to a desktop client on a remote backend.
+    "reactions": _ts("React to the triggering messaging-platform message or a desktop message", ["react"]),
     "desktop_ui": _ts(
         "Desktop GUI affordances — in-app terminal/browser panes, pane focus, "
         "reactions, appearance (GUI sessions only)",
         ["read_terminal", "close_terminal", "desktop_preview", "drive_preview",
-         "annotate_preview", "read_window_below", "focus_pane", "react_to_message",
+         "annotate_preview", "read_window_below", "focus_pane", "react",
          "gui_tour", "show_tip", "set_theme"],
     ),
     "onboarding": _ts("First-run onboarding cards; folded in only for the onboarding chat (tui_gateway/methods_onboarding.py)",
@@ -183,6 +198,18 @@ TOOLSETS = {
     ),
     "discord": _ts("Discord read and participate tools (fetch messages, search members, create threads)", ["discord"]),
     "discord_admin": _ts("Discord server management (list channels/roles, pin messages, assign roles)", ["discord_admin"]),
+    "telegram_topic": _ts(
+        "Create and edit Telegram DM topics as Hermes sessions (name, icon, model, reasoning, opening brief)",
+        ["telegram_topic"],
+    ),
+    "session_state": _ts(
+        "Read-only typed inspection of Hermes topic, session, and delivery state",
+        ["session_state"],
+    ),
+    "fast_mode": _ts(
+        "Switch the current chat session to Fast or Ultrafast for a bounded number of minutes",
+        ["fast_mode"],
+    ),
 
     # Scenario-specific toolsets
     "debugging": _ts("Debugging and troubleshooting toolkit", ["terminal", "process_manage"], includes=["web", "file"]),
@@ -217,20 +244,23 @@ TOOLSETS = {
     # Mirrors hermes-cli; `hermes tools` platform config filters it down and
     # _get_platform_tools() drops _DEFAULT_OFF_TOOLSETS unless user-enabled.
     "hermes-cron": _bundle("Default cron toolset - same core tools as hermes-cli; gated by `hermes tools`"),
-    "hermes-telegram": _bundle("Telegram bot toolset - full access for personal use (terminal has safety checks)"),
-    "hermes-discord": _bundle(
+    "hermes-telegram": _chat_bundle(
+        "Telegram bot toolset - full access for personal use (terminal has safety checks)",
+        ["telegram_topic", "session_state"],
+    ),
+    "hermes-discord": _chat_bundle(
         "Discord bot toolset - full access (terminal has safety checks via dangerous "
         "command approval)",
         ["discord", "discord_admin"],
     ),
-    "hermes-whatsapp": _bundle("WhatsApp bot toolset - similar to Telegram (personal messaging, more trusted)"),
-    "hermes-slack": _bundle("Slack bot toolset - full access for workspace use (terminal has safety checks)"),
-    "hermes-signal": _bundle("Signal bot toolset - encrypted messaging platform (full access)"),
-    "hermes-bluebubbles": _bundle("BlueBubbles iMessage bot toolset - Apple iMessage via local BlueBubbles server"),
-    "hermes-email": _bundle("Email bot toolset - interact with Hermes via email (IMAP/SMTP)"),
-    "hermes-mattermost": _bundle("Mattermost bot toolset - self-hosted team messaging (full access)"),
-    "hermes-matrix": _bundle("Matrix bot toolset - decentralized encrypted messaging (full access)"),
-    "hermes-sms": _bundle("SMS bot toolset - interact with Hermes via SMS (Twilio)"),
+    "hermes-whatsapp": _chat_bundle("WhatsApp bot toolset - similar to Telegram (personal messaging, more trusted)"),
+    "hermes-slack": _chat_bundle("Slack bot toolset - full access for workspace use (terminal has safety checks)"),
+    "hermes-signal": _chat_bundle("Signal bot toolset - encrypted messaging platform (full access)"),
+    "hermes-bluebubbles": _chat_bundle("BlueBubbles iMessage bot toolset - Apple iMessage via local BlueBubbles server"),
+    "hermes-email": _chat_bundle("Email bot toolset - interact with Hermes via email (IMAP/SMTP)"),
+    "hermes-mattermost": _chat_bundle("Mattermost bot toolset - self-hosted team messaging (full access)"),
+    "hermes-matrix": _chat_bundle("Matrix bot toolset - decentralized encrypted messaging (full access)"),
+    "hermes-sms": _chat_bundle("SMS bot toolset - interact with Hermes via SMS (Twilio)"),
     "hermes-webhook": _ts("Webhook toolset - receive and process external webhook events", _HERMES_WEBHOOK_SAFE_TOOLS),
     "hermes-gateway": _ts(
         "Gateway toolset - union of all messaging platform tools",
@@ -393,7 +423,7 @@ def _plugin_platform_bundle(name: str) -> list[str]:
                 return []
     except Exception:
         return []
-    tools = set(_HERMES_CORE_TOOLS)
+    tools = set(_HERMES_CORE_TOOLS) | set(_CHAT_SESSION_TOOLS)
     try:
         tools.update(e.name for e in _registry_call("get_all_entries", ()) if e.toolset == platform_name)
     except Exception:
@@ -516,6 +546,25 @@ def session_disabled_toolsets(
     stores this as its ``disabled_toolsets``, so the tool list, the tool_search listing and bridge, MCP refreshes
     and delegate children (which inherit it) all subtract the gated tools in ``_select_tool_names``."""
     from agent.oneshot_footprint import ONESHOT_DISABLED_TOOLSETS
+    from gateway.config import Platform
+    from gateway.platform_registry import platform_registry
+
+    # Tool selection must not discover manifests (notably in safe mode). Gateway
+    # sources already have a resolved enum identity or a registered adapter.
+    name = str(getattr(platform, "value", platform) or "").strip().lower()
+    is_gateway = name != Platform.LOCAL.value and (
+        name in {member.value for member in Platform.__members__.values()}
+        or platform_registry.is_registered(name)
+    )
+    if not is_gateway:
+        from tools.react_tool import check_react_requirements
+        if not check_react_requirements():
+            disabled = [*(disabled or ()), "reactions"]
+    elif platform_registry.reactions_supported(name) is False and "reactions" not in (disabled or ()):
+        # A known adapter that inherits BasePlatformAdapter.add_reaction cannot deliver this tool. A session
+        # whose tools[] were pinned earlier keeps its pinned react (tools.mcp_tool_agent). Unknown/deferred
+        # adapter classes fail open, preserving the old behavior without importing manifests during selection.
+        disabled = [*(disabled or ()), "reactions"]
     gated = [name for name, platforms in TOOLSET_SESSION_PLATFORMS.items() if platform not in platforms]
     gated += ONESHOT_DISABLED_TOOLSETS if oneshot else ()
     gated = [name for name in gated if name not in (disabled or ())]
