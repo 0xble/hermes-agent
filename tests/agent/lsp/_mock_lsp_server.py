@@ -142,11 +142,10 @@ def main():
                 "-c",
                 "import os, pathlib, signal, time; "
                 "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
-                # Existence is the readiness signal: publish only a closed, complete PID file.
+                # tmp + os.replace: the test polls exists(); a plain write_text creates the file
+                # empty first and a torn read gives int('') (CI run 35857532727).
                 "p = pathlib.Path(os.environ['MOCK_LSP_CHILD_PID']); "
-                "pending = p.with_suffix('.tmp'); "
-                "pending.write_text(str(os.getpid()), encoding='utf-8'); "
-                "pending.replace(p); "
+                "t = p.with_suffix('.tmp'); t.write_text(str(os.getpid())); os.replace(t, p); "
                 "time.sleep(60)",
             ],
             env=os.environ,

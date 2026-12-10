@@ -106,7 +106,7 @@ async def test_private_model_helper_joins_without_durable_state(
     from agent import incognito_private_dir as private_dirs
     from agent.incognito import is_incognito, register_session
     from gateway.incognito import event_scope
-    from tools.delegate_tool import delegate_task
+    from agent.subagents.spawn import delegate_task
     from tools.registry import registry
 
     runner, _store, entry, config, event, db = request.getfixturevalue("private_route")
@@ -191,7 +191,7 @@ def test_model_routing_preserves_privacy_background_and_orchestrator_join(
         calls.append(kwargs)
         return "{}"
 
-    monkeypatch.setattr("tools.delegate_tool.delegate_task", capture)
+    monkeypatch.setattr("agent.subagents.spawn.delegate_task", capture)
     parent = SimpleNamespace(_delegate_depth=depth, incognito=privacy == "parent", session_id="model-routing")
     args: dict = {"goal": "helper"}
     if privacy is None:

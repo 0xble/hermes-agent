@@ -13,7 +13,7 @@ import pytest
 
 from tools import process_registry as pr
 from tools.nodes import Node
-from tools.process_registry_notifications import format_process_notification
+from agent.completion_notices.rendering import format_process_notification
 from tools.process_registry_ssh import binding_record
 from tests.waiting import wait_until
 

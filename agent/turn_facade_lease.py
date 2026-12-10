@@ -11,6 +11,7 @@ bodies run on per-handle workers), not per-turn threads.
 from agent.notice_style import ContextNotice
 import logging
 import os
+import sqlite3
 import threading
 import time
 from contextlib import nullcontext
@@ -18,6 +19,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
 from agent.agent_init_session import agent_interface
+from persistence.core.errors import STORE_FAILURES
 from process_identity import holder_namespace_token
 
 # Same logger name as the origin module so log records / caplog filters are unchanged.
@@ -33,8 +35,9 @@ _REFRESH_WRITE_PATIENCE_S = 20.0
 # Headroom before expiry for one BEGIN IMMEDIATE blocked in the writer's 1s busy handler, plus jitter.
 _REFRESH_EXPIRY_MARGIN_S = 2.0
 
-
-_RELEASE_RETRY_INTERVAL_S = 2.0
+# The pace of a release the store refused (a full disk, a held writer): until it lands, the next turn
+# on this session waits on a lease no turn holds.
+_RELEASE_RETRY_INTERVAL_S = 1.0
 
 
 def _is_busy_store_error(exc: BaseException) -> bool:
@@ -44,6 +47,11 @@ def _is_busy_store_error(exc: BaseException) -> bool:
     from persistence.core.errors import StoreContention
 
     return isinstance(exc, StoreContention) or is_sqlite_lock_error(exc)
+
+
+def _is_refused_release(exc: BaseException) -> bool:
+    """A release the store refused (busy writer, full disk, store failure): worth retrying."""
+    return _is_busy_store_error(exc) or isinstance(exc, (OSError, sqlite3.Error, *STORE_FAILURES))
 
 
 def retry_release_until_expiry(db, session_id: str, holder: str, persistence=None) -> None:
@@ -67,27 +75,32 @@ def retry_release_until_expiry(db, session_id: str, holder: str, persistence=Non
             return persistence.coordination.turn_lease_expires_at(session_id=session_id, holder=holder)
         return db.session_turn_lease_expires_at(session_id, holder)
 
-    logger.warning("Session turn lease release deferred (state.db busy); retrying: %s", session_id)
+    logger.warning("Session turn lease release refused; retrying: %s", session_id)
 
     def _attempt():
         try:
             _release()
         except Exception as exc:
-            if not _is_busy_store_error(exc):
+            if not _is_refused_release(exc):
                 logger.error("Failed to release session turn lease: %s", session_id, exc_info=True)
                 return False
             # A still-matching row is retried regardless of its expiry: the DELETE may have timed
             # out while a late flush's renewal was uncommitted, so the expiry read can still see
-            # the old value. Only the holder being gone ends the retry.
-            still_held = True
+            # the old value. Only the holder being gone ends the retry (a refusal that is not a
+            # busy writer, e.g. a full disk, also ends once the row is past its expiry: any
+            # acquirer reclaims it, and a late flush cannot be what is holding it).
+            expires_at = None
             try:
-                still_held = _expires_at() is not None
+                expires_at = _expires_at()
             except Exception:
                 logger.debug("session turn lease expiry read failed: %s", session_id, exc_info=True)
-            if still_held:
-                return None
-            logger.warning("Session turn lease was reclaimed before its release landed: %s", session_id)
-            return False
+                expires_at = float("inf")
+            if expires_at is None:
+                logger.warning("Session turn lease was reclaimed before its release landed: %s", session_id)
+                return False
+            if not _is_busy_store_error(exc) and time.time() >= expires_at:
+                return False
+            return None
         logger.info("Session turn lease released after retry: %s", session_id)
         return False
 
@@ -206,17 +219,21 @@ class DurableTurnLease:
         # The watchdog holds this lease's bound methods: drop it so the finished turn frees by refcount.
         self.timer_handles, self.watchdog = [], None
 
+    def _release_row(self) -> None:
+        if self.persistence is not None:
+            self.persistence.coordination.release_turn_lease(session_id=self.session_id, holder=self.holder)
+        else:
+            self.db.release_session_turn_lease(self.session_id, self.holder)
+
     def release(self) -> None:
         """Release the row and drop the agent's holder attrs (only if they still name this lease).
-        A busy state.db hands the release to background retries instead of stranding the row."""
+        A refused release (busy writer, full disk) hands off to background retries instead of
+        stranding the row."""
         agent = self.agent
         try:
-            if self.persistence is not None:
-                self.persistence.coordination.release_turn_lease(session_id=self.session_id, holder=self.holder)
-            else:
-                self.db.release_session_turn_lease(self.session_id, self.holder)
+            self._release_row()
         except Exception as exc:
-            if _is_busy_store_error(exc):
+            if _is_refused_release(exc):
                 retry_release_until_expiry(self.db, self.session_id, self.holder, self.persistence)
             else:
                 logger.error("Failed to release session turn lease: %s", self.session_id, exc_info=True)
@@ -281,7 +298,7 @@ class DurableTurnLease:
         if not message:
             return
         agent = self.agent
-        from tools.interrupt import set_interrupt as _set_interrupt
+        from tools.context import set_interrupt as _set_interrupt
 
         with getattr(agent, "_pending_redirect_lock", None) or nullcontext():
             if getattr(agent, "_interrupt_message", None) != message:
@@ -400,10 +417,12 @@ def _committed_lease_expiry(db, store, session_id: str, holder: str, floor: floa
     reader = None if store is not None else getattr(db, "session_turn_lease_expires_at", None)
     if store is not None or callable(reader):
         try:
-            committed = (
-                store.coordination.turn_lease_expires_at(session_id=session_id, holder=holder)
-                if store is not None else reader(session_id, holder)
-            )
+            if store is not None:
+                committed = store.coordination.turn_lease_expires_at(session_id=session_id, holder=holder)
+            elif callable(reader):
+                committed = reader(session_id, holder)
+            else:
+                committed = None
             if isinstance(committed, (int, float)):
                 return float(committed)
         except Exception:

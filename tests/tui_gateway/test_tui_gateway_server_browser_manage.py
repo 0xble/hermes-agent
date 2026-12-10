@@ -1,7 +1,7 @@
 """``browser.manage`` RPCs: connect/disconnect/status (split from ``test_tui_gateway_server.py``).
 
 Since CLI-9 (#134889) the live ``/browser connect`` endpoint is the requesting profile's (a per-home
-map in ``tools.browser_session_cdp``), and only that profile's browsers are reaped.
+map in ``tools.browser_tool_cdp``), and only that profile's browsers are reaped.
 """
 import json
 import os

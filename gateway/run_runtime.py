@@ -15,6 +15,7 @@ import asyncio
 from contextlib import suppress
 import logging
 from pathlib import Path
+import sys
 import threading
 import uuid
 
@@ -363,6 +364,7 @@ def _withdraw_profile_home(runner, home):
 def _authority_tasks(authority):
     """Snapshot every async task family owned directly by one session authority."""
     tasks = [live.task for live in authority.sessions.values() if live.task is not None]
+    tasks.extend(getattr(authority, '_pending_retry_tasks', ()))
     tasks.extend(getattr(authority, '_bot_receipt_tasks', ()))
     from gateway.session_runtime_workers import mutation_tasks
     tasks.extend(mutation_tasks(authority))
@@ -391,31 +393,18 @@ def stop_authority_turns(authority, *, in_process=False, reason=None):
     ``reason`` (a gateway restart/shutdown) is recorded on each worker it signals, so the turn settles
     with that cause; a worker already stopped (the user's Stop came first) keeps none. A worker
     still being spawned gets the same Stop and cause through latches (``_stop_spawning_managed``)."""
-    from persistence.core.errors import AuthorityRefusal
     signalled = 0
     workers = getattr(authority, '_managed_workers', {})
     for worker in list(workers.values()):
-        if worker.closed.is_set() or (getattr(worker, 'stop', None) is not None and worker.stop.is_set()):
-            continue
-        if getattr(worker, 'detachable', False):
-            # gateway.detached_workers: the turn keeps running and the next owner re-adopts it.
-            if not worker.handed_off:
-                worker.hand_off()
-            signalled += 1
-            continue
-        worker.stop_cause = reason
-        try:
-            worker.control({'type': 'stop', 'source': 'system'})
-        except AuthorityRefusal as exc:
-            # A full control queue: control() latched worker.stop first, and the owner's read
-            # loop escalates on that latch alone (terminate after STOP_ACK_SECONDS).
-            logger.debug('managed Stop not queued (%s); the latch escalates it', exc.reason)
-        signalled += 1
+        signalled += _stop_managed_worker(worker, reason)
     signalled += _stop_spawning_managed(authority, workers, reason)
     if not in_process:
         return signalled
-    from agent.interrupt_compat import request_hard_interrupt
     from gateway.run import _AGENT_PENDING_SENTINEL
+    from gateway.session_runtime_workers import interrupt_for_stop
+    # Not imported here: a stop must load no module boot did not (STOP_PATH_MODULES), and a
+    # ManagedWorker is only ever constructed after this module was imported.
+    managed = sys.modules.get('gateway.session_managed_worker')
     running = getattr(authority.runner, '_running_agents', {})
     for sid, live in list(authority.sessions.items()):
         generation = live.event_stream.execution.get('execution_generation')
@@ -426,18 +415,41 @@ def stop_authority_turns(authority, *, in_process=False, reason=None):
             agent = running.get(live.route)
         if agent is None or agent is _AGENT_PENDING_SENTINEL:
             authority.pending_stops[sid] = generation
+        elif managed is not None and isinstance(agent, managed.ManagedWorker):
+            # Still adopted after execute_managed dropped it from _managed_workers (settlement pending).
+            _stop_managed_worker(agent, reason)
         else:
-            try:
-                request_hard_interrupt(agent, 'Profile stopping', tool_reason='gateway shutdown', interrupt_source="system")
-            except AuthorityRefusal as exc:
-                if exc.reason != 'managed_worker_lost':
-                    raise
-                # An adopted managed worker whose process already exited has no turn left to stop;
-                # its own supervision settles the admission.
+            closed = getattr(agent, 'closed', None)
+            if isinstance(closed, threading.Event) and closed.is_set():
+                # An adopted worker whose process already exited has no turn left to stop; its own
+                # supervision settles the admission.
                 logger.debug('adopted managed worker already closed; nothing to interrupt')
                 continue
+            interrupt_for_stop(authority, agent, 'Profile stopping', tool_reason='gateway shutdown')
         signalled += 1
     return signalled
+
+
+def _stop_managed_worker(worker, reason):
+    """One shutdown Stop for a managed worker; a closed or already-stopped one is skipped (the stop
+    join re-polls). Returns 0 or 1."""
+    from persistence.core.errors import AuthorityRefusal
+    if worker.closed.is_set() or (getattr(worker, 'stop', None) is not None and worker.stop.is_set()):
+        return 0
+    if getattr(worker, 'detachable', False):
+        # gateway.detached_workers: the turn keeps running and the next owner re-adopts it.
+        if not worker.handed_off:
+            worker.hand_off()
+        return 1
+    worker.stop_cause = reason
+    try:
+        worker.control({'type': 'stop', 'source': 'system'})
+    except AuthorityRefusal as exc:
+        # A full queue: control() latched worker.stop first (a registered worker's read loop
+        # escalates on it; an adopted one's turn already ended). Or control() refused because the
+        # worker is closed (lost): no Stop latches.
+        logger.debug('managed Stop not queued (%s)', exc.reason)
+    return 1
 
 
 def _stop_spawning_managed(authority, workers, reason):
@@ -641,7 +653,7 @@ async def recover_bot_mailbox(authority):
     client keeps working instead of the whole gateway refusing to start. Any other failure still
     aborts startup."""
     from gateway.session_bot import recover_bot_deliveries
-    from tools.bot_live_delivery import MailboxUnusable
+    from bots.live_delivery import MailboxUnusable
     try:
         await recover_bot_deliveries(authority)
     except MailboxUnusable as exc:

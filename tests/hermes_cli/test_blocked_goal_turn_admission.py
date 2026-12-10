@@ -91,7 +91,7 @@ def test_repair_is_active_during_cli_run_even_when_it_fails(blocked_cli, outcome
     "goal", "heartbeat", "loop", "notification", "batch", "watch", "multimodal",
 ])
 def test_cli_non_user_or_rejected_input_cannot_revive(blocked_cli, case):
-    from tools.process_registry_notifications import (
+    from agent.completion_notices.rendering import (
         ProcessNotificationBatch, format_process_notification,
     )
 

@@ -107,6 +107,15 @@ class InMemoryStateMetaRepository:
 
         return fn(_ReadCursor())
 
+    def replace(self, key: str, expected: str, value: str) -> bool:
+        scope = self._backend.scope
+        require_key(key)
+        table = state_meta_table(self._backend, scope)
+        if table.get(key) != expected:
+            return False
+        table[key] = value
+        return True
+
     def list_prefix(self, prefix: str) -> tuple[StateMetaEntry, ...]:
         scope = self._backend.scope
         require_key(prefix)

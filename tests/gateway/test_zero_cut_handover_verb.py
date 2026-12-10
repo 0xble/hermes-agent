@@ -278,7 +278,7 @@ async def test_handover_waits_for_detached_delegation_before_stopping(monkeypatc
         observed.set()
         return live[0]
 
-    monkeypatch.setattr("tools.async_delegation.active_count", active_count)
+    monkeypatch.setattr("agent.subagents.background.active_count", active_count)
     stop = AsyncMock()
     runner.stop = stop
     assert runner._active_work_count() == 1

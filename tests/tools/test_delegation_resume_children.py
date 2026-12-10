@@ -9,7 +9,7 @@ import pytest
 
 from tools import async_delegation as ad
 from tools import delegation_resume as dr
-from tools.delegate_tool_registry import _handle_control_action
+from agent.subagents.registry import _handle_control_action
 
 
 class _Parent:

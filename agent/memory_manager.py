@@ -23,13 +23,14 @@ from agent.memory_caller_scope import bound_scope, caller_scope, claim_instance,
 # Moved to agent.memory_context / agent.memory_manager_tools / session_rules.turns; still importable here because agent.memory_manager is a public
 # module for plugins (hermes_cli/data/plugin_api.json).
 from agent.memory_context import StreamingContextScrubber, build_memory_context_block
+from agent.memory_cron_retention import CronRunRetention
 from session_rules.turns import sanitize_context
 from agent.memory_manager_tools import (inject_memory_provider_tools, memory_provider_tools_enabled,
                                         memory_provider_tools_exposed, normalize_tool_schema)
 from agent.memory_provider import MemoryProvider, PRE_COMPRESS_CHECKPOINT_API_VERSION, PrefetchGeneration, ctx_bound, spawn_context_thread
 from agent.skill_commands import extract_user_instruction_from_skill_message
 from hermes_constants import hermes_home_key
-from tools.hook_output_spill import get_spill_config, spill_if_oversized
+from agent.hook_output_spill import get_spill_config, spill_if_oversized
 from tools.registry import tool_error
 
 logger = logging.getLogger(__name__)
@@ -410,6 +411,7 @@ class MemoryManager:
         # turn writes and recall must not reach the user's memory. "primary" until initialized, so the legacy
         # construction path keeps writing.
         self._agent_context = "primary"
+        self._cron_retention = CronRunRetention()  # a quiet cron run hands nothing over (memory_cron_retention)
         self._tool_call_keywords_cache: dict[int, Optional[frozenset[str]]] = {}
 
     # Bounds how long entering incognito waits for already-queued public memory writes.
@@ -532,7 +534,7 @@ class MemoryManager:
         # ``clarify``, ``delegate_task``). Reject it here, at the door, so it never enters the routing table
         # at all — matching the built-ins-always-win invariant used by the TTS/browser/search provider
         # registries. See #40466.
-        from toolsets import _HERMES_CORE_TOOLS
+        from tools.toolsets import _HERMES_CORE_TOOLS
 
         for raw_schema in schemas:
             schema = normalize_tool_schema(raw_schema)
@@ -679,7 +681,7 @@ class MemoryManager:
 
     def queue_prefetch_all(self, query: str, *, session_id: str = "") -> None:
         """Queue background prefetch on all providers for the next turn (see ``sync_all``)."""
-        if self._fork_turn_hooks_suppressed():
+        if self._fork_turn_hooks_suppressed() or not self._cron_retention.admits_followups():
             return
         providers = list(self._providers)
         clean_query = self._strip_skill_scaffolding(query) if providers else None
@@ -734,7 +736,7 @@ class MemoryManager:
         (tool outputs included) go through ``_redact_for_provider`` so secrets are never archived
         verbatim in a provider's store (#115104).
         """
-        if self.read_only or self._fork_turn_hooks_suppressed():
+        if self.read_only or self._fork_turn_hooks_suppressed() or not self._cron_retention.admit_turn(assistant_content):
             return
         providers = list(self._providers)
         clean_user_content = self._strip_skill_scaffolding(user_content) if providers else None
@@ -778,7 +780,7 @@ class MemoryManager:
                 if self._sync_executor is None and not self._shutting_down:
                     try:
                         # Daemon workers: a wedged provider must never block interpreter exit.
-                        from tools.daemon_pool import DaemonThreadPoolExecutor
+                        from agent.daemon_pool import DaemonThreadPoolExecutor
                         self._sync_executor = DaemonThreadPoolExecutor(max_workers=1, thread_name_prefix="mem-sync")
                     except Exception as e:  # pragma: no cover - resource exhaustion
                         logger.warning("Failed to create memory sync executor: %s", e)
@@ -856,7 +858,7 @@ class MemoryManager:
     def get_all_tool_schemas(self) -> list[dict[str, Any]]:
         """Collect deduplicated tool schemas from all providers; reserved core tool names are
         skipped because :meth:`add_provider` refuses to route them."""
-        from toolsets import _HERMES_CORE_TOOLS
+        from tools.toolsets import _HERMES_CORE_TOOLS
 
         schemas: list[dict[str, Any]] = []
         seen = set()
@@ -932,7 +934,7 @@ class MemoryManager:
     def on_session_end(self, messages: list[dict[str, Any]]) -> None:
         if self.read_only or self._fork_turn_hooks_suppressed():
             return
-        if not self._owner_allows("on_session_end"):
+        if not self._cron_retention.admits_session_end(messages) or not self._owner_allows("on_session_end"):
             return
         # Builtin and Hindsight inherit the no-op hook. Scrubbing their entire
         # transcript has no egress consumer and can monopolize a shutdown worker.
@@ -940,8 +942,8 @@ class MemoryManager:
                      and getattr(p.on_session_end, "__func__", None) is not MemoryProvider.on_session_end]
         if not consumers:
             return
-        messages = _redact_messages_for_egress(messages or [])
-        self._each_provider("on_session_end failed", lambda p: p.on_session_end(messages), level=logging.WARNING,
+        redacted = _redact_messages_for_egress(messages or []) or []
+        self._each_provider("on_session_end failed", lambda p: p.on_session_end(redacted), level=logging.WARNING,
                             exc_info=True, providers=consumers)
 
     def commit_session_boundary_async(self, messages: list[dict[str, Any]], *, new_session_id: str,
@@ -1274,6 +1276,7 @@ class MemoryManager:
         self._bound_scope = bound_scope(kwargs["hermes_home"], kwargs.get("agent_identity"))
         _context = kwargs.get("agent_context")
         self._agent_context = _context if isinstance(_context, str) and _context.strip() else "primary"
+        self._cron_retention = CronRunRetention(self._agent_context)
         # One instance, one profile: never rebind an instance another profile's manager bound (#140058).
         for provider in [p for p in self._providers if p.name != "builtin"]:
             if not claim_instance(provider, kwargs["hermes_home"], manager=self):

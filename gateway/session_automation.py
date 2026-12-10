@@ -207,7 +207,7 @@ _FOLD_HEADER_RE = re.compile(r'\[IMPORTANT: \d+ background process results arriv
 
 def _fold_completion(event, waiting, identity):
     from gateway.run_notifications import INTERNAL_NOTIFICATION_FOOTER, _mark_internal_notification
-    from tools.process_registry_notifications import process_completion_display_text
+    from agent.completion_notices.rendering import process_completion_display_text
     descriptor = _descriptor(waiting['payload'])
     identities = sorted({*(descriptor.get('identities') or [waiting['request_id']]),
                          *(event.metadata.get('automation_identities') or [identity])})
@@ -257,7 +257,7 @@ async def prepare_heartbeat(runner, event):
     earlier = waiting and _descriptor(waiting.payload).get('tick')
     if not isinstance(earlier, dict):
         return event
-    from tools.process_registry_notifications import join_heartbeat_outputs
+    from agent.completion_notices.rendering import join_heartbeat_outputs
     return {**event, **join_heartbeat_outputs(earlier, event), '_replaces': waiting.admission_id}
 
 
@@ -748,11 +748,11 @@ def _local_automation_owner(authority, adapter, event, entry, *, ref=None):
 
 
 
-# The process-registry producers whose admission identity (``producer_identity``: a JSON list
-# ``[type, producer id, incarnation]``) names the turn's ``turn_origin()``.
+# The producers whose admission identity (a JSON list ``[type, producer id, incarnation]``: a
+# process-registry ``producer_identity``, or a Kanban ``route_wake_identity``) names the turn's ``turn_origin()``.
 _IDENTITY_ORIGINS = {'async_delegation': 'delegation_result', 'completion': 'process_notification',
                      'watch_match': 'process_notification', 'watch_disabled': 'process_notification',
-                     'heartbeat': 'process_notification'}
+                     'heartbeat': 'process_notification', 'kanban-wake': 'kanban_wake'}
 
 
 def _identity_origin(descriptor):
@@ -846,7 +846,7 @@ def check_local_automation(authority, ref, row, *, route=None):
     from gateway.session_detached import own_detached_key, route_entry
     # Admitted while its chat was elsewhere: the conversation's own key, whichever route it is on now.
     admitted = descriptor.get('route') if own_detached_key(descriptor.get('route'), ref.session_id) else route
-    if (not route or set(payload) != {'text', 'local_automation_v1'}
+    if (not route or not admitted or set(payload) != {'text', 'local_automation_v1'}
             or row['principal_id'] != 'automation:' + admitted
             or descriptor['owner'] != ref.session_id or descriptor['route'] != admitted
             or descriptor['identity'] != row['request_id']):
@@ -1205,11 +1205,23 @@ async def reset_and_rehome_messages(runner, session_key, old_session_id):
     return entry, release
 
 
+def route_wake_identity(runner, source, producer, request_id=None) -> str:
+    """The admission identity (its ``request_id``, and the admitted turn's ``message_id``) that
+    ``admit_route_wake`` gives a *producer* wake for ``source``'s route."""
+    import uuid
+    key = runner._session_key_for_source(source)
+    return json.dumps([producer, key, request_id or uuid.uuid4().hex], separators=(',', ':'))
+
+
 async def admit_route_wake(runner, adapter, source, text, producer, metadata=None, *, event=None, request_id=None,
-                           replay=None):
+                           replay=None, heartbeat_session_id=None):
     """Compatibility boolean for producers whose adapter fallback is still supported. A producer that
     names its own ``request_id`` (a plugin card's id) gets the admission's replay dedupe and reads
-    created-versus-existing from the ``AdmissionReplay`` it passes as ``replay``."""
+    created-versus-existing from the ``AdmissionReplay`` it passes as ``replay``. A heartbeat-form
+    wake (``/loop … --later --forever``) names ``heartbeat_session_id`` to deliver as quietly as a
+    heartbeat did."""
     from gateway.session_route_wake import admit_route_wake_receipt
-    return await admit_route_wake_receipt(runner, adapter, source, text, producer, metadata,
-                                          event=event, request_id=request_id, replay=replay) is not None
+    quiet = {} if heartbeat_session_id is None else {'heartbeat_session_id': heartbeat_session_id}
+    return await admit_route_wake_receipt(
+        runner, adapter, source, text, producer, metadata, event=event,
+        identity=route_wake_identity(runner, source, producer, request_id), replay=replay, **quiet) is not None

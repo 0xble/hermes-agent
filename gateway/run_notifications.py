@@ -65,7 +65,7 @@ def _watch_notification_metadata(evt: dict, source) -> dict[str, Any]:
         metadata["automation_identities"] = evt["_automation_identities"]
     if source.platform == Platform.LOCAL:
         metadata.update(_local_completion_card(evt))
-        from tools.process_registry_notifications import completion_resumes_parent, delegation_wakes_parent
+        from agent.completion_notices.rendering import completion_resumes_parent, delegation_wakes_parent
         if delegation_wakes_parent(evt):
             metadata["completion_wakes_parent"] = True
         if completion_resumes_parent(evt) and "notification_category" not in metadata:
@@ -336,7 +336,7 @@ class GatewayNotificationsMixin(
         if state.waiting_on_session:
             return state.waiting_on_session == process_id
         if state.waiting_on_pid is not None:
-            from tools.process_registry import process_registry
+            from terminal_backends.process_registry import process_registry
             session = process_registry.get(process_id) if process_id else None
             return session is not None and getattr(session, "pid", None) == state.waiting_on_pid
         return False
@@ -898,7 +898,7 @@ class GatewayNotificationsMixin(
         decodes with replacement. Chunk boundaries are Unicode-character boundaries, extended
         past any crossing ANSI escape, so stripping each chunk cannot leak half an escape.
         """
-        from tools.ansi_strip import strip_ansi, _ANSI_ESCAPE_RE
+        from utils.text import strip_ansi, _ANSI_ESCAPE_RE
         raw = data.decode("utf-8", errors="surrogateescape")
         consumed = 0
         pos = 0
@@ -1866,7 +1866,7 @@ class GatewayNotificationsMixin(
             if scope is None:
                 continue  # only this event: the rest of the batch still delivers
             async with scope:
-                from tools.process_registry_notifications import should_surface_notification
+                from agent.completion_notices.rendering import should_surface_notification
                 if not should_surface_notification(evt):
                     continue
                 if self._load_background_notifications_mode() == "off":
@@ -1929,8 +1929,8 @@ class GatewayNotificationsMixin(
         """Build the synthetic ``completion`` event for an agent-notify watcher."""
         from gateway.run import _redact_gateway_user_facing_secrets
         from agent.redact import redact_terminal_output
-        from tools.ansi_strip import strip_ansi
-        from tools.process_registry import COMPLETION_OUTPUT_CHARS, transform_process_output
+        from utils.text import strip_ansi
+        from terminal_backends.process_registry import COMPLETION_OUTPUT_CHARS, transform_process_output
         _command = getattr(session, "command", "") or ""
         _raw = strip_ansi(session.output_buffer) if session.output_buffer else ""
         _raw = transform_process_output(_raw, command=_command, returncode=session.exit_code,

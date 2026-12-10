@@ -2,8 +2,11 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from contextlib import contextmanager
+import contextvars
 import json
 from pathlib import Path
+import subprocess
 import sys
 import threading
 import uuid
@@ -58,11 +61,13 @@ def _refuse_cold_runtime(cold: InstallError, arguments) -> InstallError:
     return exc
 
 
-def _worker_command(spec, arguments, worker: Path, environment: dict) -> list[str]:
-    """How to start the worker; may disable lazy installs in *environment*."""
+def _worker_command(spec, arguments, worker: Path, environment: dict, launch=None) -> list[str]:
+    """How to start the worker; may disable lazy installs in *environment*. *launch* resolves the
+    interpreter command (default :func:`pm.runtime.runtime_command`)."""
     from pm.install import lazy_installs_allowed
     from pm.registry import get_package
 
+    launch = runtime_command if launch is None else launch
     # Bootstrap precedes dispatch and must share the operation's selected cache.
     cache = Path(arguments["cache"]) if arguments.get("cache") is not None else None
     state_sync = spec.bootstrap == "policy" or (
@@ -72,14 +77,14 @@ def _worker_command(spec, arguments, worker: Path, environment: dict) -> list[st
         # A ready PM still decides no-op/refusal under its install lock. A cold
         # PM is itself a missing prerequisite, not permission to bootstrap tools.
         try:
-            command = runtime_command(worker, bootstrap=False, cache=cache)
+            command = launch(worker, bootstrap=False, cache=cache)
         except InstallError as cold:
             raise _refuse_cold_runtime(cold, arguments) from None
         environment["HERMES_DISABLE_LAZY_INSTALLS"] = "1"
         return command
     if spec.bootstrap == "never":
-        return runtime_command(worker, bootstrap=False, cache=cache)
-    return runtime_command(worker, cache=cache)
+        return launch(worker, bootstrap=False, cache=cache)
+    return launch(worker, cache=cache)
 
 
 _WORKER_ERRORS = {"ValueError": ValueError, "TypeError": TypeError, "KeyError": KeyError,
@@ -100,6 +105,146 @@ def _raise_worker_error(error: dict):
         from pm.publication import SelectionChanged
         raise SelectionChanged(error["message"])
     raise _WORKER_ERRORS.get(error["type"], RuntimeError)(error["message"])
+
+
+class _SharedWorker:
+    """The worker process that serves every request of a :func:`one_worker` block, one at a time."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self._commands: dict[tuple, list[str]] = {}
+        self._process: subprocess.Popen | None = None
+        self._command: list[str] | None = None
+
+    def launch(self, script: Path, *, bootstrap: bool = True, cache: Path | None = None) -> list[str]:
+        """:func:`pm.runtime.runtime_command`, resolved once per block: resolving it validates the PM
+        runtime in a child interpreter, which a pass of many requests otherwise paid per request."""
+        key = (str(script), bootstrap, None if cache is None else str(cache))
+        if key not in self._commands:
+            self._commands[key] = runtime_command(script, bootstrap=bootstrap, cache=cache)
+        return list(self._commands[key])
+
+    def process(self, command: list[str], environment: dict) -> subprocess.Popen:
+        if self._process is not None and (self._command != command or self._process.poll() is not None):
+            self.close()
+        if self._process is None:
+            self._process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                             text=True, encoding="utf-8", env=environment)
+            self._command = command
+        return self._process
+
+    def close(self, *, terminate: bool = False) -> None:
+        process, self._process = self._process, None
+        if process is None:
+            return
+        try:
+            if terminate:
+                process.terminate()
+            else:
+                process.stdin.close()  # end of requests: the worker exits on EOF
+            process.wait(timeout=5)
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            process.kill()
+            process.wait()
+        finally:
+            for stream in (process.stdin, process.stdout):
+                if stream is not None and not stream.closed:
+                    stream.close()
+
+
+_worker_session: contextvars.ContextVar[_SharedWorker | None] = contextvars.ContextVar(
+    "pm_worker_session", default=None)
+
+
+@contextmanager
+def one_worker():
+    """Inside this block PM requests share one worker process instead of starting one each.
+
+    A pass that sends many requests (the default-plugins pass sends two per profile home) then pays
+    the interpreter start, the runtime check and the worker's per-process reads (the core lock
+    closure, Hermes's version, unchanged manifests) once instead of once per request. Each request
+    still runs whole and alone, under the worker's install lock, with the environment and context it
+    would have started its own worker with. A request made while another one is in flight (another
+    thread) starts its own worker, as outside the block.
+    """
+    if _worker_session.get() is not None or is_runtime():
+        yield
+        return
+    session = _SharedWorker()
+    token = _worker_session.set(session)
+    try:
+        yield
+    finally:
+        _worker_session.reset(token)
+        with session.lock:
+            session.close()
+
+
+def _exchange(process, message, *, callbacks, pause_event, deadline=None, result_received=None):
+    """Send *message* to *process* and serve its callbacks until its result: ``(response, callback error)``."""
+    request_id = message["id"]
+    assert process.stdin is not None and process.stdout is not None
+    writer = process.stdin
+    callback_error = None
+    stopped = threading.Event()
+    write_lock = threading.Lock()
+    monitor = None
+
+    def send(data):
+        with write_lock:
+            cancelled = pause_event is not None and pause_event.is_set()
+            writer.write(json.dumps({"id": request_id, "cancel": cancelled, **data}) + "\n")
+            writer.flush()
+
+    def watch_pause():
+        assert pause_event is not None
+        while not stopped.wait(0.05):
+            if pause_event.is_set():
+                try:
+                    send({"type": "cancel"})
+                except (OSError, ValueError):
+                    return  # The final response may already be on its way.
+                return
+
+    try:
+        send(message)
+        if pause_event is not None:
+            monitor = threading.Thread(target=watch_pause, daemon=True)
+            monitor.start()
+        while True:
+            line = process.stdout.readline()
+            if not line:
+                raise InstallError("pm", "worker exited without a result", "check the worker diagnostics on stderr")
+            response = json.loads(line)
+            if response["id"] != request_id:
+                raise InstallError("pm", "worker returned a different request id")
+            if response["type"] == "deadline":
+                if deadline is None:
+                    continue
+                if "additional" in response:
+                    deadline.extend(response["additional"])
+                elif response["suspended"]:
+                    deadline.suspend()
+                else:
+                    deadline.resume()
+                continue
+            if response["type"] == "result":
+                if result_received is not None:
+                    result_received.set()
+                return response, callback_error
+            name = response["callback"]
+            try:
+                callbacks[name](*response.get("args", []))
+                send({"type": "callback_result", "call": response["call"], "result": None})
+            except BaseException as exc:  # health: allow BLE001 -- the worker gets the error as its callback result; the caller re-raises it after the result
+                if callback_error is None:
+                    callback_error = exc
+                send({"type": "callback_result", "call": response["call"],
+                      "error": f"{type(exc).__name__}: {exc}"})
+    finally:
+        stopped.set()
+        if monitor is not None:
+            monitor.join()
 
 
 def _request(operation, arguments, *, callbacks=None, pause_event=None, project_root=None):
@@ -125,84 +270,51 @@ def _request(operation, arguments, *, callbacks=None, pause_event=None, project_
     }
     worker = Path(__file__).with_name("worker.py").resolve()
     environment = runtime_environment()
-    command = _worker_command(spec, arguments, worker, environment)
-    callback_error = None
-    stopped = threading.Event()
-    write_lock = threading.Lock()
-    monitor = None
-    result_received = threading.Event()
+    session = _worker_session.get()
+    if session is not None and not session.lock.acquire(blocking=False):
+        session = None  # another request holds the shared worker: this one gets its own
     timeout = max(WORKER_TIMEOUT, operation_budget(operation, arguments))
+    result_received = threading.Event()
     deadline = WorkerDeadline(timeout, result_received)
-    with worker_process(command, env=environment, operation=operation, timeout=timeout,
-                        result_received=result_received, deadline=deadline) as process:
-        assert process.stdin is not None and process.stdout is not None
-        writer = process.stdin
-
-        def send(data):
-            with write_lock:
-                cancelled = pause_event is not None and pause_event.is_set()
-                writer.write(json.dumps({"id": request_id, "cancel": cancelled, **data}) + "\n")
-                writer.flush()
-
-        def watch_pause():
-            assert pause_event is not None
-            while not stopped.wait(0.05):
-                if pause_event.is_set():
-                    try:
-                        send({"type": "cancel"})
-                    except (OSError, ValueError):
-                        return  # The final response may already be on its way.
-                    return
-
-        try:
-            send(message)
-            if pause_event is not None:
-                monitor = threading.Thread(target=watch_pause, daemon=True)
-                monitor.start()
-            while True:
-                line = process.stdout.readline()
-                if not line:
-                    raise InstallError("pm", "worker exited without a result", "check the worker diagnostics on stderr")
-                response = json.loads(line)
-                if response["id"] != request_id:
-                    raise InstallError("pm", "worker returned a different request id")
-                if response["type"] == "deadline":
-                    if "additional" in response:
-                        deadline.extend(response["additional"])
-                    elif response["suspended"]:
-                        deadline.suspend()
-                    else:
-                        deadline.resume()
-                    continue
-                if response["type"] == "result":
-                    result_received.set()
-                    break
-                name = response["callback"]
-                try:
-                    callbacks[name](*response.get("args", []))
-                    send({"type": "callback_result", "call": response["call"], "result": None})
-                except BaseException as exc:
-                    if callback_error is None:
-                        callback_error = exc
-                    send({"type": "callback_result", "call": response["call"],
-                          "error": f"{type(exc).__name__}: {exc}"})
-            stopped.set()
-            if monitor is not None:
-                monitor.join()
-            writer.close()
-            # The complete result is authoritative, including when the deadline
-            # killed the worker between its flush and our observation of it.
-            process.wait(timeout=5)
-            receipt.accept_worker_receipt(response.get("receipt"), update_id)
-            if callback_error is not None:
-                raise callback_error
-            if "error" in response:
-                _raise_worker_error(response["error"])
-            return response["result"]
-        finally:
-            stopped.set()
-            if monitor is not None:
-                monitor.join()
+    try:
+        command = _worker_command(spec, arguments, worker, environment,
+                                  launch=session.launch if session is not None else None)
+        if session is not None:
+            # The shared worker was started with an earlier request's environment (another profile's
+            # HERMES_HOME): this request's own travels with it and replaces it for the request.
+            message["environment"] = environment
+            process = session.process(command, environment)
+            deadline.start(process)
+            try:
+                response, callback_error = _exchange(process, message, callbacks=callbacks, pause_event=pause_event,
+                                                     deadline=deadline, result_received=result_received)
+            except BaseException:
+                session.close(terminate=True)  # mid-request: its protocol state is unknown
+                if deadline.expired.is_set() and not result_received.is_set():
+                    raise InstallError("pm", f"worker {operation} timed out after {deadline.timeout}s",
+                                       "inspect the worker diagnostics on stderr") from None
+                raise
+            finally:
+                deadline.stop()
+        else:
+            with worker_process(command, env=environment, operation=operation, timeout=timeout,
+                                result_received=result_received, deadline=deadline) as process:
+                response, callback_error = _exchange(process, message, callbacks=callbacks,
+                                                     pause_event=pause_event, deadline=deadline,
+                                                     result_received=result_received)
+                process.stdin.close()
+                # The complete result is authoritative, including when the deadline
+                # killed the worker between its flush and our observation of it.
+                process.wait(timeout=5)
+    finally:
+        if session is not None:
+            session.lock.release()
+    receipt.accept_worker_receipt(response.get("receipt"), update_id)
+    if callback_error is not None:
+        raise callback_error
+    if "error" in response:
+        _raise_worker_error(response["error"])
+    return response["result"]
 
 
 def ensure(name, *, base_env=None, explicit=False, verify=True, progress=None, pause_event=None,
@@ -363,13 +475,17 @@ def ensure_environment(
 
 def ensure_project_environment(
     name: str, project: Path, *, extras: Sequence[str] = (), groups: Sequence[str] = (),
-    root: Path | None = None, explicit: bool = False, timeout: int = 1800,
+    root: Path | None = None, env: Mapping[str, str] | None = None,
+    explicit: bool = False, timeout: int = 1800,
 ) -> Path:
     """Select an isolated environment of the project's locked dependencies."""
-    return Path(_python_operation("ensure_project_environment", {
+    arguments = {
         "name": name, "project": Path(project), "extras": list(extras), "groups": list(groups),
         "root": root, "explicit": explicit, "timeout": timeout,
-    }))
+    }
+    if env is not None:
+        arguments["env"] = dict(env)
+    return Path(_python_operation("ensure_project_environment", arguments))
 
 
 def ensure_python_tool(

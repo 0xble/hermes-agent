@@ -87,7 +87,7 @@ def test_the_cap_comes_from_the_route_owner_only(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     (tmp_path / "config.yaml").write_text("model:\n  default: anthropic/claude-sonnet-4.6\n", encoding="utf-8")
     from tools import delegate_tool as dt
-    import tools.delegate_tool_config as dtc
+    import agent.subagents.config as dtc
     monkeypatch.setattr(dt, "_load_config", lambda: {"max_retry_wait_seconds": 5})
     monkeypatch.setattr(dtc, "_load_config", dict)
     kw = dict(api_key="k", base_url="https://openrouter.ai/api/v1", provider="openrouter",

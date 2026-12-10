@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import argparse
 import os
-import sys
 import tempfile
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -23,21 +22,7 @@ def isolated_kanban_home(monkeypatch):
     test_home = tempfile.mkdtemp(prefix="kanban_cli_passthrough_")
     os.makedirs(os.path.join(test_home, "profiles", "default"), exist_ok=True)
     monkeypatch.setenv("HERMES_HOME", test_home)
-
-    def ours(mod):
-        return mod.startswith("hermes_cli") or mod.startswith("hermes_state") or mod == "hermes_constants"
-
-    # Re-import fresh copies for this test, then put the originals back: later tests hold the original
-    # modules (and the plugin manager registered on them), so fresh copies left behind split that state.
-    saved = {mod: module for mod, module in sys.modules.items() if ours(mod)}
-    for mod in saved:
-        del sys.modules[mod]
-    try:
-        yield test_home
-    finally:
-        for mod in [mod for mod in sys.modules if ours(mod)]:
-            del sys.modules[mod]
-        sys.modules.update(saved)
+    yield test_home
 
 
 def test_cli_dispatch_passes_max_in_progress_from_config(isolated_kanban_home, monkeypatch):

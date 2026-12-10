@@ -12,7 +12,7 @@ import pytest
 
 from tools import delegate_tool_registry as delegation
 from tools import process_registry as processes
-from tools.delegate_tool import delegate_task
+from agent.subagents.spawn import delegate_task
 from tools.registry import registry
 
 CEILING = 180

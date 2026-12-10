@@ -56,7 +56,7 @@ def _fake_managed_chromium(monkeypatch):
 def _fake_supervisor_registry(monkeypatch):
     """browser_exec attaches the vault supervisor to the resolved CDP endpoint; the fake endpoint above is
     not a real browser, so record the attach instead of opening a WebSocket (15 s start timeout)."""
-    from tools import browser_supervisor
+    from browser import supervisor as browser_supervisor
 
     attached = []
 
@@ -221,9 +221,9 @@ class TestToolSurfaceSwap:
 
         entry = registry.get_entry("browser_exec")
         monkeypatch.setattr(entry, "check_fn", lambda: True)
-        import model_tools
+        from tools import schemas as tool_schemas
 
-        defs = model_tools.get_tool_definitions(
+        defs = tool_schemas.get_tool_definitions(
             enabled_toolsets=["browser"], quiet_mode=False
         )
         names = {t["function"]["name"] for t in defs}
@@ -235,9 +235,9 @@ class TestToolSurfaceSwap:
 
         entry = registry.get_entry("browser_exec")
         monkeypatch.setattr(entry, "check_fn", lambda: True)
-        import model_tools
+        from tools import schemas as tool_schemas
 
-        defs = model_tools.get_tool_definitions(
+        defs = tool_schemas.get_tool_definitions(
             enabled_toolsets=["browser", "terminal"], quiet_mode=False
         )
         names = {t["function"]["name"] for t in defs}

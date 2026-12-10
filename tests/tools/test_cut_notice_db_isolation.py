@@ -10,7 +10,7 @@ import pytest
 from tools import async_delegation as ad
 from tools import delegation_resume as dr
 from tools.process_registry import process_registry
-from tools.process_registry_notifications import _format_async_delegation, format_process_notification
+from agent.completion_notices.rendering import _format_async_delegation, format_process_notification
 
 from tests.tools.test_delegation_recovery_admission import _cut_live_batch
 

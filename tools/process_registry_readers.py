@@ -45,7 +45,7 @@ class ProcessRegistry:
         status (see ``log_delta_command``). Sandboxes rate-limit exec starts."""
         import shlex
         import time
-        from tools.process_registry_env_log import fallback_exit_code, parse_log_delta_reply
+        from terminal_backends.process_registry_env_log import fallback_exit_code, parse_log_delta_reply
         registry = cast("ConcreteProcessRegistry", self)
         q = shlex.quote
         # Byte offset already read from the log (bytes, not chars: the shell counts bytes).

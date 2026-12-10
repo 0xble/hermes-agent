@@ -129,11 +129,11 @@ def test_bounded_mode_is_not_pinned_as_static_fields():
     assert not any(key in (result or {}) for key in ("service_tier", "speed"))
 
 
-@patch("tools.delegate_tool._load_config")
+@patch("agent.subagents.spawn._load_config")
 @patch("run_agent.AIAgent")
 def test_built_child_receives_explicit_reasoning_and_fast_mode(MockAgent, mock_cfg):
     """End to end through _build_child_agent: the child is constructed with both inherited settings."""
-    from tools.delegate_tool import _build_child_agent
+    from agent.subagents.spawn import _build_child_agent
     from tests.tools.test_delegate import _make_mock_parent
 
     mock_cfg.return_value = {"max_iterations": 50, "reasoning_effort": "medium", "inherit_service_tier": True}
@@ -153,11 +153,11 @@ def test_built_child_receives_explicit_reasoning_and_fast_mode(MockAgent, mock_c
     assert kwargs["service_tier"] == "priority"
 
 
-@patch("tools.delegate_tool._load_config")
+@patch("agent.subagents.spawn._load_config")
 @patch("run_agent.AIAgent")
 def test_explicit_pick_stays_explicit_for_grandchildren(MockAgent, mock_cfg):
     """An orchestrator child re-marks the inherited pick, so its own children keep it too."""
-    from tools.delegate_tool import _build_child_agent
+    from agent.subagents.spawn import _build_child_agent
     from tests.tools.test_delegate import _make_mock_parent
 
     mock_cfg.return_value = {"max_iterations": 50, "reasoning_effort": "medium"}

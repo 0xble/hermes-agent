@@ -460,7 +460,7 @@ def _proved_coverage(
         # repair (gateway timestamps), and a later row can equal the merged text. So the run is
         # resolved first, and a stamped dict that names none is still durable, never an unpersisted turn.
         run = _merged_user_run(holder, conn, session_id, message, watermark)
-        if message.get(MERGED_DURABLE_ROWS) and not run:
+        if run is None or (message.get(MERGED_DURABLE_ROWS) and not run):
             return None
         if not run and index_content and content_index is None:
             content_index = {}

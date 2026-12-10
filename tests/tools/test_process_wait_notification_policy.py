@@ -4,7 +4,7 @@ import pytest
 
 from gateway.session_context import preserved_session_context, set_session_vars
 from gateway.session_finite import finite_turn_scope
-from tools.process_registry_wait import wait_plan
+from terminal_backends.process_registry_wait import wait_plan
 
 
 @pytest.mark.parametrize("mode", ["off", "'off'", "concise"])

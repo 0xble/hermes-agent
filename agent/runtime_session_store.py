@@ -23,17 +23,6 @@ import time
 logger = logging.getLogger(__name__)
 
 OWNER_RESTART_TIMEOUT = 90.0
-# The owner allows itself the transcript-write patience for the commit behind a worker request, so the
-# worker's answer wait must outlast it (plus dispatch and reply hops), or a slow-but-successful commit
-# books 'execution unknown'. Derived, so retuning the store's patience retunes this with it.
-_ANSWER_MARGIN_S = 15.0
-
-
-def worker_answer_timeout_s():
-    from persistence.core.conventions import TRANSCRIPT_WRITE_PATIENCE_S
-    return TRANSCRIPT_WRITE_PATIENCE_S + _ANSWER_MARGIN_S
-
-
 # A slow canonical write (WAL checkpoint, writer-lock queue) can outlast one answer wait while
 # the owner is healthy. The store resends the SAME journal entry to the same owner with this backoff
 # (the last delay repeats); no resend starts past the budget. The owner's (execution, sequence,
@@ -58,6 +47,23 @@ def is_worker_process():
     """
     return _worker_process
 
+
+
+# The worker's reply deadline for an owner RPC must outlast the owner's own transcript-
+# write patience: the owner answers worker.persist only after committing that write, and a
+# worker that gives up first poisons its own store while the save still lands, and the
+# admission books 'execution unknown' despite success, burning the card's retry budget
+# (#145022 field data: worker waited 20 s against the owner's own 60 s). The margin covers
+# dispatch, serialization and the reply hop; the wait stays finite and a genuinely dead
+# owner still fails fast through the socket close path. The base value comes through the
+# sanctioned persistence door so retuning the store's patience retunes this deadline with
+# it; tests/agent/test_worker_rpc_patience.py guards the outlast-and-bounded relation.
+_RPC_REPLY_MARGIN_S = 15.0
+
+
+def _worker_rpc_patience_s() -> float:
+    from persistence_assembly import transcript_write_patience_s
+    return transcript_write_patience_s() + _RPC_REPLY_MARGIN_S
 
 
 def apply_row_annotations(messages, annotations):
@@ -127,6 +133,21 @@ def owner_link_lost(exc):
     return False
 
 
+class WorkerRPCRefused(WorkerPersistenceError):
+    """Refused before the request left this process, so nothing reached the owner.
+
+    The owner's receipt state is untouched and the entry is still the journal's next pending one,
+    so the store may re-probe such a failure on a later call instead of carrying it. Every other
+    failure (answer timeout, journal write) has an outcome the store cannot re-derive and stays
+    sticky until retry or adoption.
+    """
+
+
+class WorkerReceiptTimeout(TimeoutError):
+    """The owner link's reply queue stayed empty for the receipt wait: the outcome is unknown.
+    ``WorkerRPC`` re-types it as ``WorkerAnswerTimeout`` with the call's identity."""
+
+
 def _caller_summary(limit=8):
     """module:function:line of the frames above this store (its own frames skipped), never
     locals or argument values: best-effort callers swallow the guard's raise (#139029)."""
@@ -143,8 +164,8 @@ def call_off_event_loop(fn, *args, **kwargs):
     """Call ``fn`` here, or on a worker thread when this thread is running an event loop.
 
     For synchronous best-effort writers that can run inside a callback Relay drives on its private
-    loop (provider/tool callbacks): there ``WorkerRPC`` refuses the call (``synchronous_rpc_on_event_loop``,
-    sticky for the rest of the turn; #139029). The callback already blocks that loop, so waiting for the
+    loop (provider/tool callbacks): there ``WorkerRPC`` refuses the call (``synchronous_rpc_on_event_loop``;
+    #139029). The callback already blocks that loop, so waiting for the
     thread costs it nothing; the context is copied so session-scoped state survives the hop, and errors
     re-raise here. Async code awaits ``asyncio.to_thread`` instead.
     """
@@ -189,7 +210,7 @@ class _OwnerLink:
         try:
             reply = self.replies.get(timeout=timeout)
         except queue.Empty:
-            raise TimeoutError('worker_receipt_timeout') from None
+            raise WorkerReceiptTimeout('worker_receipt_timeout') from None
         if isinstance(reply, BaseException):
             raise reply
         return reply
@@ -354,7 +375,7 @@ class WorkerRPC:
         else:
             logger.warning('synchronous_rpc_on_event_loop: %s on thread %s; caller: %s',
                            method, threading.current_thread().name, _caller_summary())
-            raise WorkerPersistenceError('synchronous_rpc_on_event_loop')
+            raise WorkerRPCRefused('synchronous_rpc_on_event_loop')
         from websockets.exceptions import ConnectionClosed
         with self.lock:
             # Initial adopt and subsequent requests carry the owner's private
@@ -381,7 +402,7 @@ class WorkerRPC:
                     link = self._connection(deadline)
                     link.send(request_id, message)
                 try:
-                    answer_timeout = worker_answer_timeout_s()
+                    answer_timeout = _worker_rpc_patience_s()
                     response = link.receive(answer_timeout)
                 except TimeoutError as exc:
                     identity = ' '.join(f'{key}={params[key]}' for key in
@@ -419,6 +440,11 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
     A failed write remains pending, and failure is sticky until explicit retry or
     adoption. Local queue acceptance is never returned as canonical commit.
     Pending journals live outside age-pruned cache trees.
+
+    One class is not sticky: a refusal raised before the request left the process
+    (``WorkerRPCRefused``) never reached the owner, so the next call from a thread that can
+    run the RPC re-probes the pending entry instead of the refusal killing the worker for the
+    rest of the turn (#139029).
     """
     # The process's async-delegation ledger belongs to the adopted execution, never a reserved child.
     binds_delegation_ledger = True
@@ -430,6 +456,7 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
         self.lock = threading.RLock()
         self.failure = None
         self.failure_link_lost = False
+        self._failure_retryable = False
         # The worker's WorkerControls (its ``stopped`` and ``finish`` events), set by execute().
         # A persist that got no answer is resent only while this Stop reader is watching.
         self.stop_watch = None
@@ -454,7 +481,7 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
                 # publication moves it to the child); anything else is not this successor's outbox.
                 raise WorkerPersistenceError('outbox_scope_mismatch')
             if is_worker_process() and self.binds_delegation_ledger:
-                from tools.async_delegation_worker import bind_worker_delegation_store
+                from agent.subagents.worker_ledger import bind_worker_delegation_store
                 bind_worker_delegation_store(self)
         except Exception:
             self._outbox_owner.close()
@@ -497,12 +524,36 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
         if session_id != self.scope['session_id']:
             raise WorkerPersistenceError('permission_denied')
 
+    def _record_failure(self, exc):
+        """Remember why writes stopped, whether the owner link was lost, and whether a later call
+        may re-probe (only a refusal raised before the request left this process)."""
+        self.failure = str(exc)
+        self.failure_link_lost = owner_link_lost(exc)
+        self._failure_retryable = isinstance(exc, WorkerRPCRefused)
+
+    def _raise_if_failed(self):
+        """Stop every later write on a failure, except one the store can re-derive.
+
+        An answer timeout that outlasted ``_resend_unanswered``, or a failed journal write, has an
+        unknown outcome, so the pending entry must not be overtaken: that failure stays sticky until
+        ``retry_pending``, ``adopt`` or a successor replays the journal. A guard refusal is the calling
+        thread's loop rather than the store's fault, and the pending entry is still exactly the next
+        thing that must land, so a later call re-probes it here instead of poisoning the worker
+        (#139029).
+        """
+        if not self.failure:
+            return
+        if not self._failure_retryable:
+            raise (WorkerOwnerLinkLost if self.failure_link_lost else WorkerPersistenceError)(self.failure)
+        self.retry_pending()
+
     def _apply(self, operation, payload, *, best_effort=False, patience_s=None):
         # The journal is strictly ordered, so a write behind an unanswered one can only wait. A
         # bounded caller (the turn-lease refresher) gets contention after its patience instead.
         if not self.lock.acquire(timeout=-1 if patience_s is None else max(0.0, patience_s)):
             raise WorkerPersistBusy(f'worker_persist_busy: {operation} waited {patience_s:g}s behind another write')
         try:
+            self._raise_if_failed()
             from agent.runtime_session_privacy import journal_admission, queue_entry
             with journal_admission(self.scope, operation=operation, payload=payload):
                 queue_entry(self, operation, payload, best_effort=best_effort)
@@ -552,10 +603,10 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
             except Exception as exc:
                 from agent.runtime_session_privacy import authoritative_privacy_denial
                 if not authoritative_privacy_denial(exc):
-                    self.failure = str(exc)
-                    self.failure_link_lost = owner_link_lost(exc)
+                    self._record_failure(exc)
                 raise
             self.failure = None
+            self._failure_retryable = False
             return results
 
     def _resend_unanswered(self, entry, timeout, deadline):
@@ -620,6 +671,7 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
             self.scope = candidate['scope']
             self.journal = candidate
             self.failure = None
+            self._failure_retryable = False
 
     def append_message(self, session_id, role, content=None, *, archived=False,
                        compression_lock_holder=None, turn_lease_holder=None,
@@ -706,8 +758,7 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
 
     def flush_token_counts(self, timeout=5.0):
         with self.lock:
-            if self.failure:
-                raise (WorkerOwnerLinkLost if self.failure_link_lost else WorkerPersistenceError)(self.failure)
+            self._raise_if_failed()
             if self.journal['pending']:
                 raise WorkerPersistenceError('pending_receipt')
             return True
@@ -731,7 +782,6 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
                 'error': row.get('compression_failure_error')}
 
     def get_compression_failure_cooldown(self, session_id):
-        import time
         now = time.time()
         row = self.get_compression_failure_cooldown_row(session_id)
         deadline = row['cooldown_until']
@@ -766,6 +816,18 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
         self._session(session_id)
         self.patch_session_model_config(session_id, {key: update(self.get_session_model_config_value(session_id, key))})
         return session_id
+
+    def patch_model_config_at_tip(self, session_id, patch):
+        # The row a worker owns IS the live tip of its conversation; a rotation hands it a fresh owner,
+        # so there is no ended parent to resolve here.
+        self._session(session_id)
+        self.patch_session_model_config(session_id, dict(patch))
+        return session_id
+
+    def recent_model_config_key_ids(self, key, limit):
+        # The scan a worker can answer: its own session (it may read no other row).
+        sid = self.scope['session_id']
+        return [sid] if limit > 0 and self.get_session_model_config_value(sid, key) is not None else []
 
     def session_ids_with_model_config_key(self, key):
         # The scan a worker can answer: its own session (it may read no other row).

@@ -252,8 +252,8 @@ class GatewayTurnProgressMixin:
         from gateway.warning_notifications import render_notification
         status = kwargs.get("status")
         try:
-            from tools.delegate_tool import SUBAGENT_FAILURE_STATUSES, format_subagent_failure_line
-            from tools.delegate_tool_progress import subagent_failure_notice_claimed
+            from agent.subagents.progress import subagent_failure_notice_claimed
+            from agent.subagents.spawn import SUBAGENT_FAILURE_STATUSES, format_subagent_failure_line
             claimed = kwargs.get("failure_notice_claimed")
             if claimed is None and status in SUBAGENT_FAILURE_STATUSES:
                 # Only events that bypassed the delegation relay reach here without a decision.
@@ -1028,10 +1028,11 @@ class GatewayTurnProgressMixin:
             "ttl_ms": notice.ttl_ms, "key": notice.key, "id": notice.id}),
             platform=ctx.source.platform, user_config=ctx.user_config, diagnostic=is_diagnostic_notice(notice))
 
-    def _local_notice_clear_callback_sync(self, key) -> None:
-        """Recovery -> ``notification.clear`` for local viewers (main's TUI payload)."""
+    def _local_notice_clear_callback_sync(self, key, scope=None) -> None:
+        """Recovery -> ``notification.clear`` for local viewers (main's TUI payload); ``scope`` per
+        ``NotificationClearPayload``."""
         if key and self._status_live():
-            self._publish_execution("notification.clear", {"key": str(key)})
+            self._publish_execution("notification.clear", {"key": str(key), **({"scope": scope} if scope else {})})
 
     def _status_live(self) -> bool:
         """Status adapter present and this run is still the current generation."""

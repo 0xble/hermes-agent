@@ -170,7 +170,7 @@ def test_persistent_completion_during_shutdown_drain_reaches_successor(tmp_path,
 @pytest.mark.platforms("posix")
 @pytest.mark.parametrize("delivery_timing", ["before_shutdown", "during_drain"])
 def test_acknowledged_persistent_completion_is_not_handed_off(tmp_path, monkeypatch, delivery_timing):
-    from tools.process_registry_notifications import acknowledge_survivor_notifications
+    from agent.completion_notices.rendering import acknowledge_survivor_notifications
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
     registry = ProcessRegistry()

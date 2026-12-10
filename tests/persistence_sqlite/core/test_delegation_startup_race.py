@@ -12,7 +12,7 @@ import pytest
 
 
 @pytest.mark.platforms("any")
-@pytest.mark.parametrize("module", ["tools.async_delegation"])
+@pytest.mark.parametrize("module", ["agent.subagents.background"])
 def test_ledger_first_open_is_not_quarantined_by_sessiondb(tmp_path, monkeypatch, module):
     """Pause a real ledger connection in the empty-file -> schema-commit window.
 
@@ -113,7 +113,7 @@ def test_ledger_first_open_is_not_quarantined_by_sessiondb(tmp_path, monkeypatch
 
 
 @pytest.mark.platforms("any")
-@pytest.mark.parametrize("module", ["tools.async_delegation"])
+@pytest.mark.parametrize("module", ["agent.subagents.background"])
 def test_ledger_connection_is_visible_to_byte_probe_guard(tmp_path, monkeypatch, module):
     import importlib
     from hermes_cli.sqlite_safe_read import has_live_connection
@@ -130,7 +130,7 @@ def test_ledger_connection_is_visible_to_byte_probe_guard(tmp_path, monkeypatch,
 
 
 @pytest.mark.platforms("any")
-@pytest.mark.parametrize("module", ["tools.async_delegation"])
+@pytest.mark.parametrize("module", ["agent.subagents.background"])
 @pytest.mark.parametrize("damage", [b"", b"not a SQLite header" * 100], ids=["empty", "clobbered"])
 def test_ledger_refuses_invalid_existing_db_without_moving_evidence(tmp_path, monkeypatch, damage, module):
     import importlib
@@ -146,7 +146,7 @@ def test_ledger_refuses_invalid_existing_db_without_moving_evidence(tmp_path, mo
     assert not list(tmp_path.glob("state.db.*.bak"))
 
 @pytest.mark.platforms("any")
-@pytest.mark.parametrize("module", ["tools.async_delegation"])
+@pytest.mark.parametrize("module", ["agent.subagents.background"])
 def test_ledger_startup_lock_failure_leaves_no_database(tmp_path, monkeypatch, module):
     import contextlib
     import importlib
@@ -186,7 +186,7 @@ def test_ledger_rechecks_invalid_header_after_permission_repair(tmp_path, monkey
         path.chmod(0o600)
 
 @pytest.mark.platforms("any")
-@pytest.mark.parametrize("module", ["tools.async_delegation"])
+@pytest.mark.parametrize("module", ["agent.subagents.background"])
 @pytest.mark.parametrize("stage", ["connect", "initialize"])
 def test_failed_first_ledger_open_can_be_retried(tmp_path, monkeypatch, module, stage):
     import importlib

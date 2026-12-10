@@ -123,7 +123,7 @@ def patch_startup_side_effects(monkeypatch, tmp_path):
     monkeypatch.setattr(gateway_run, "_hermes_home", tmp_path)
     monkeypatch.setattr("hermes_cli.plugins.discover_plugins", lambda *a, **k: None)
     monkeypatch.setattr("agent.shell_hooks.register_from_config", lambda *args, **kwargs: None)
-    monkeypatch.setattr("tools.process_registry.process_registry.recover_from_checkpoint", lambda: 0)
+    monkeypatch.setattr("terminal_backends.process_registry.process_registry.recover_from_checkpoint", lambda: 0)
 
 
 @pytest.mark.asyncio
@@ -266,7 +266,7 @@ async def test_start_gateway_does_not_start_cron_after_aborted_startup(tmp_path,
 
     _patch_aborted_startup(monkeypatch, AbortedStartupRunner)
     monkeypatch.setattr("gateway.run._start_cron_ticker", fail_if_cron_starts)
-    monkeypatch.setattr("tools.mcp_tool_lifecycle.shutdown_mcp_servers", lambda: None)
+    monkeypatch.setattr("tools.mcp.runtime.shutdown_mcp_servers", lambda: None)
     teardown = []
 
     async def settle(_runner):
@@ -330,7 +330,7 @@ async def test_start_gateway_preserves_service_restart_fallback_after_aborted_st
 
     _patch_aborted_startup(monkeypatch, AbortedStartupRunner)
     monkeypatch.setattr("gateway.run._start_cron_ticker", fail_if_cron_starts)
-    monkeypatch.setattr("tools.mcp_tool_lifecycle.shutdown_mcp_servers", lambda: None)
+    monkeypatch.setattr("tools.mcp.runtime.shutdown_mcp_servers", lambda: None)
 
     with pytest.raises(SystemExit) as exc:
         await gateway_run.start_gateway(
@@ -400,7 +400,7 @@ async def test_start_gateway_classifies_startup_signal_exit(
         "gateway.run_bootstrap._start_gateway_make_shutdown_signal_handler", capture_signal_state
     )
     monkeypatch.setattr("gateway.run._start_cron_ticker", fail_if_cron_starts)
-    monkeypatch.setattr("tools.mcp_tool_lifecycle.shutdown_mcp_servers", lambda: None)
+    monkeypatch.setattr("tools.mcp.runtime.shutdown_mcp_servers", lambda: None)
 
     result = await gateway_run.start_gateway(
         config=GatewayConfig(), replace=False, verbosity=None

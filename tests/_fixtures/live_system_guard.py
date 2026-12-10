@@ -1,5 +1,8 @@
 """The autouse live-system guard: no real kills, Hermes-unit systemctl writes, gateway spawns or checkout writes.
 
+Also holds the audio-playback guard (same incident class, different primitive), moved out of
+``tests/conftest.py`` to keep it under the file-size gate.
+
 Imported into ``tests/conftest.py`` so pytest registers the fixture there;
 ``pytest_plugins`` is not an option because ``tests/conftest.py`` is not the
 rootdir conftest (the rootdir is the repo root, where ``pyproject.toml`` lives).
@@ -130,8 +133,12 @@ def _live_system_guard(request, monkeypatch):
             _owned_processes[pid] = identity
             return True
         except _psutil.NoSuchProcess as exc:
-            if exc.pid != pid:
-                return False  # A missing ancestor is not proof the target is gone.
+            # A missing ancestor is not proof the target is gone. ZombieProcess (a NoSuchProcess
+            # subclass) is an unreaped target, not a gone one: killpg of a foreign zombie leader
+            # still reaches its live group members. A PID that exists again was reused by someone
+            # else.
+            if exc.pid != pid or isinstance(exc, _psutil.ZombieProcess) or _psutil.pid_exists(pid):
+                return False
             import errno
             raise ProcessLookupError(errno.ESRCH, "signal target vanished", pid) from exc
         except _psutil.Error:
@@ -810,5 +817,118 @@ def _live_system_guard(request, monkeypatch):
         )
     except Exception:
         pass
+
+    yield
+
+
+# ── Audio-playback guard ───────────────────────────────────────────────────
+#
+# Same class of incident as the live-system guard (``tests/_fixtures/live_system_guard.py``),
+# different primitive:
+# a test run spoke the string "partial answer complete" out of the developer's
+# speakers. That string is a test fixture
+# (``tests/tui_gateway/test_tui_gateway_server.py``'s fake ``final_response``), and the
+# route it took is fully in-process — no leaked shell variable required:
+#
+#   1. ``test_voice_toggle_tts_branch_also_carries_record_key`` drives the
+#      ``voice.toggle`` RPC with ``action="tts"``. The handler
+#      (``tui_gateway/server.py``) flips the flag by writing the *real*
+#      process environment: ``os.environ["HERMES_VOICE_TTS"] = "1"``. The
+#      test's ``monkeypatch.delenv(..., raising=False)`` records no undo entry
+#      (pytest only records an undo when the key was present), so the "1"
+#      survives teardown and persists for the rest of the pytest process.
+#   2. Any later test in that process that drives a turn to completion hits
+#      the TTS dispatch in ``prompt.submit``, which checks
+#      ``_voice_tts_enabled()`` — now true — and fires
+#      ``hermes_cli.voice.speak_text(final_response)`` on a daemon thread.
+#   3. ``speak_text`` needs no API key to be audible: ``tools/tts_tool.py``
+#      defaults to the ``edge`` provider, which is keyless.
+#
+# Because the flag is set from *inside* the process, ``scripts/run_tests.sh``'s
+# ``env -i`` does not help, and neither does env-blanking on its own — the
+# hermetic fixture blanks at test setup, and step 1 re-sets it mid-test. So we
+# also intercept the primitive that does the damage, exactly as the
+# live-system guard intercepts ``os.kill`` rather than trusting every caller
+# to mock it:
+#
+#  • ``hermes_cli.voice.speak_text`` — the synth+playback entry point both
+#    gateway call sites late-import, so patching the module attribute catches
+#    them wherever they import it from.
+#  • ``hermes_cli.voice.play_audio_file`` — the module-level binding
+#    ``speak_text`` actually plays through.
+#  • ``speech.voice.mode.play_audio_file`` — the common sink used by late-import
+#    call sites such as the streaming speaker pipeline.
+#  • ``speech.voice.mode._play_int16_via_tempfile`` — the direct tempfile
+#    fallback used by beeps when sounddevice output is unavailable.
+#
+# Tests that intentionally exercise real playback code opt out with
+# ``@pytest.mark.real_audio_playback`` and keep their own backend mocks.
+#
+# Config cannot re-open this hole: the ``tts:`` section of ``config.yaml``
+# only selects *which* provider speaks, never *whether* to speak — that gate
+# is the env var alone.
+
+_AUDIO_GUARD_BYPASS_MARK = "real_audio_playback"
+
+
+@pytest.fixture(autouse=True)
+def _audio_playback_guard(request, monkeypatch):
+    """Stub TTS synthesis + speaker playback for every test.
+
+    See the block comment above for the incident this closes. Defence in
+    depth behind ``_HERMES_BEHAVIORAL_VARS``: the env blanking stops the flag
+    leaking *between* tests, this stops the speakers ever opening even when a
+    test sets the flag *itself* (which the ``voice.toggle`` RPC handler does,
+    by writing ``os.environ`` directly).
+
+    Deliberately silent rather than raising: unlike a stray ``os.kill``, a
+    stray ``speak_text`` is dispatched on a daemon thread whose exception
+    nobody would ever see, so a hard failure would neither stop the test nor
+    surface. Silence is the whole point. Tests that genuinely want real audio
+    can opt out with ``@pytest.mark.real_audio_playback``.
+    """
+    if request.node.get_closest_marker(_AUDIO_GUARD_BYPASS_MARK):
+        yield
+        return
+
+    _voice = None
+    try:
+        import hermes_cli.voice as _voice
+    except Exception:
+        pass
+
+    _voice_mode = None
+    try:
+        import speech.voice.mode as _voice_mode
+    except Exception:
+        pass
+
+    if _voice is None and _voice_mode is None:
+        # Optional audio deps missing — nothing importable to speak with.
+        yield
+        return
+
+    def _blocked_speak_text(text, *args, **kwargs):
+        return None
+
+    def _blocked_play_audio_file(path, *args, **kwargs):
+        return False
+
+    def _blocked_play_int16(audio, sample_rate, *args, **kwargs):
+        return None
+
+    if _voice is not None and hasattr(_voice, "speak_text"):
+        monkeypatch.setattr(_voice, "speak_text", _blocked_speak_text)
+    if _voice is not None and hasattr(_voice, "play_audio_file"):
+        monkeypatch.setattr(_voice, "play_audio_file", _blocked_play_audio_file)
+    if _voice_mode is not None:
+        if hasattr(_voice_mode, "play_audio_file"):
+            monkeypatch.setattr(
+                _voice_mode, "play_audio_file", _blocked_play_audio_file
+            )
+        if hasattr(_voice_mode, "_play_int16_via_tempfile"):
+            monkeypatch.setattr(
+                _voice_mode, "_play_int16_via_tempfile", _blocked_play_int16
+            )
 
     yield

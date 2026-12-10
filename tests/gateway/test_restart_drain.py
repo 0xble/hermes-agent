@@ -227,9 +227,9 @@ async def test_request_restart_waits_for_async_delegation(monkeypatch):
     runner._restart_after_turn_timeout = 5.0
     active_delegations = [1]
     monkeypatch.setattr(
-        "tools.async_delegation.active_count", lambda: active_delegations[0]
+        "agent.subagents.background.active_count", lambda: active_delegations[0]
     )
-    monkeypatch.setattr("tools.async_delegation.list_async_delegations", lambda: [
+    monkeypatch.setattr("agent.subagents.background.list_async_delegations", lambda: [
         {"delegation_id": "d1", "status": "running", "parent_session_id": "parent-s", "goal": "g"}
     ] if active_delegations[0] else [])
 
@@ -251,7 +251,7 @@ async def test_request_restart_waits_for_async_delegation(monkeypatch):
 def _fail_restart_wait(monkeypatch, runner):
     """The restart's idle wait raises (a broken import inside it, say) before any stop begins."""
     async def wait():
-        raise ImportError("cannot import name 'x' from 'tools.async_delegation'")
+        raise ImportError("cannot import name 'x' from 'agent.subagents.background'")
     monkeypatch.setattr(runner, "_await_active_work_before_restart", wait)
 
 
@@ -271,7 +271,9 @@ async def test_restart_that_fails_before_the_stop_is_logged_and_the_next_request
             raise RuntimeError("stop failed")
     runner.stop = stop
     if fails == "idle_wait":
-        _fail_restart_wait(monkeypatch, runner)
+        def units(_runner):
+            raise ImportError("cannot import name 'x' from 'agent.subagents.background'")
+        monkeypatch.setattr("gateway.restart_when_idle.background_units", units)
 
     with caplog.at_level("ERROR", logger="gateway.run"):
         assert runner.request_restart(detached=False, via_service=True) is True
@@ -319,7 +321,9 @@ async def test_a_forced_restart_that_fails_before_the_stop_gives_the_drain_budge
     runner._scale_to_zero_status = MagicMock()
     runner._restart_drain_timeout, runner._cron_drain_timeout = 180.0, 60.0
 
-    _fail_restart_wait(monkeypatch, runner)
+    def units(_runner):
+        raise ImportError("cannot import name 'x' from 'agent.subagents.background'")
+    monkeypatch.setattr("gateway.restart_when_idle.background_units", units)
 
     assert force_restart(runner) is True
     await asyncio.gather(runner._restart_task, return_exceptions=True)
@@ -337,7 +341,9 @@ async def test_a_planned_stop_after_a_failed_service_restart_exits_cleanly(monke
     runner._scale_to_zero_status = MagicMock()
     runner._exit_with_failure, runner._exit_reason, runner._exit_code = False, None, None
 
-    _fail_restart_wait(monkeypatch, runner)
+    def units(_runner):
+        raise ImportError("cannot import name 'x' from 'agent.subagents.background'")
+    monkeypatch.setattr("gateway.restart_when_idle.background_units", units)
 
     assert runner.request_restart(detached=True, via_service=True) is True
     await asyncio.gather(runner._restart_task, return_exceptions=True)
@@ -353,7 +359,9 @@ async def test_a_failed_chat_restart_does_not_claim_the_next_restart(monkeypatch
     runner._scale_to_zero_status = MagicMock()
     runner._restart_command_source = make_restart_source()
 
-    _fail_restart_wait(monkeypatch, runner)
+    def units(_runner):
+        raise ImportError("cannot import name 'x' from 'agent.subagents.background'")
+    monkeypatch.setattr("gateway.restart_when_idle.background_units", units)
 
     assert runner.request_restart(detached=True, via_service=False) is True
     await asyncio.gather(runner._restart_task, return_exceptions=True)
@@ -376,7 +384,9 @@ async def test_a_failed_chat_restart_leaves_no_restart_notice_for_the_next_boot(
     notice = get_hermes_home() / ".restart_notify.json"
     notice.write_text("{}", encoding="utf-8")
 
-    _fail_restart_wait(monkeypatch, runner)
+    def units(_runner):
+        raise ImportError("cannot import name 'x' from 'agent.subagents.background'")
+    monkeypatch.setattr("gateway.restart_when_idle.background_units", units)
 
     assert runner.request_restart(detached=True, via_service=False) is True
     await asyncio.gather(runner._restart_task, return_exceptions=True)
@@ -401,7 +411,9 @@ async def test_a_notice_that_cannot_be_removed_does_not_stop_the_recovery(monkey
     runner._restart_drain_timeout, runner._cron_drain_timeout = 180.0, 60.0
     monkeypatch.setattr("gateway.restart_when_idle.get_hermes_home", ReadOnlyHome)
 
-    _fail_restart_wait(monkeypatch, runner)
+    def units(_runner):
+        raise ImportError("cannot import name 'x' from 'agent.subagents.background'")
+    monkeypatch.setattr("gateway.restart_when_idle.background_units", units)
 
     assert force_restart(runner) is True
     await asyncio.gather(runner._restart_task, return_exceptions=True)
@@ -418,7 +430,9 @@ async def test_a_failed_restart_keeps_an_external_drain_in_the_status(monkeypatc
     runner._scale_to_zero_status = MagicMock()
     runner._external_drain_active = True
 
-    _fail_restart_wait(monkeypatch, runner)
+    def units(_runner):
+        raise ImportError("cannot import name 'x' from 'agent.subagents.background'")
+    monkeypatch.setattr("gateway.restart_when_idle.background_units", units)
 
     assert runner.request_restart(detached=False, via_service=True) is True
     await asyncio.gather(runner._restart_task, return_exceptions=True)
@@ -432,7 +446,9 @@ async def test_a_restart_wait_that_fails_while_another_stop_runs_is_still_logged
     runner, _adapter = make_restart_runner()
     runner._stop_task = object()  # a SIGTERM stop is under way
 
-    _fail_restart_wait(monkeypatch, runner)
+    def units(_runner):
+        raise ImportError("cannot import name 'x' from 'agent.subagents.background'")
+    monkeypatch.setattr("gateway.restart_when_idle.background_units", units)
 
     with caplog.at_level("WARNING", logger="gateway.run"):
         assert runner.request_restart(detached=False, via_service=True) is True
@@ -446,7 +462,7 @@ async def test_restart_wait_never_interrupts_a_delegation_at_the_cap(monkeypatch
     runner, _adapter = make_restart_runner()
     runner._restart_after_turn_timeout = 0.05
     runner._scale_to_zero_status = MagicMock()
-    monkeypatch.setattr("tools.async_delegation.active_count", lambda: 1)
+    monkeypatch.setattr("agent.subagents.background.active_count", lambda: 1)
     monkeypatch.setattr("gateway.restart_when_idle.background_units",
                         lambda _r: [{"kind": "delegation", "delegation_id": "d1", "session": "parent-s"}])
     warned = asyncio.Event()

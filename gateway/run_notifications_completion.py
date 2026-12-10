@@ -218,7 +218,7 @@ class GatewayNotificationsMixin:
             claim.delegation_id = str(evt.get("delegation_id") or "")
             if claim.delegation_id:
                 try:
-                    from tools.async_delegation import claim_event_delivery, defer_completion_delivery
+                    from agent.subagents.background import claim_event_delivery, defer_completion_delivery
                     claim_id = f"gateway:{id(self)}:{__import__('uuid').uuid4().hex}"
                     def _defer_claim(token):
                         if token:
@@ -285,7 +285,7 @@ class GatewayNotificationsMixin:
         event is the default profile's or the scope is already installed).
 
         The pre-flight (``_classify_completion_target`` → ``_session_db``) and every durable-ledger op
-        (``tools.async_delegation`` → ``get_hermes_home()/state.db``) resolve from the ambient scope.
+        (``agent.subagents.background`` → ``get_hermes_home()/state.db``) resolve from the ambient scope.
         The supervised ``_async_delegation_watcher`` and startup-recovered process watchers run under
         the ROOT scope, so a secondary profile's completion was looked up in the DEFAULT profile's
         state.db — classified ``terminal`` and dropped, its ledger row stranded ``pending`` forever."""
@@ -359,7 +359,7 @@ class GatewayNotificationsMixin:
         from gateway.run_notifications import asyncio
         from gateway.session_local_recovery import restore_completion_route
         from gateway.wake import WakeNotAccepted
-        from tools.process_registry_notifications import should_surface_notification
+        from agent.completion_notices.rendering import should_surface_notification
         if not should_surface_notification(evt):
             return None  # Suppressed noise is terminal, not a consumed process result.
         if cleanup_state is not None:
@@ -656,7 +656,7 @@ class GatewayNotificationsMixin:
         if scope is None:
             return None
         async with scope:
-            from tools.process_registry_notifications import should_surface_notification
+            from agent.completion_notices.rendering import should_surface_notification
             if not should_surface_notification(evt):
                 return None
         self._ensure_completion_batch_state()

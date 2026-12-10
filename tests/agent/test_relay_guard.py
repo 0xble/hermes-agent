@@ -47,13 +47,13 @@ def test_mcp_parent_relay_is_blocked_before_call_server_acquisition(tmp_path, mo
     tokens = _bind("parent-session")
     try:
         with delegated_child_context("child-session"), patch(
-            "tools.mcp_tool_handlers._acquire_call_server", side_effect=AssertionError("transport reached")
+            "tools.mcp.handlers._acquire_call_server", side_effect=AssertionError("transport reached")
         ):
             result = mcp_tool_handlers._make_tool_handler("relay", "send", 30.0)({
                 "address": "hermes:default/parent-session", "body": "do not send",
             })
         with delegated_child_context("child-session"), patch(
-            "tools.mcp_tool_handlers._acquire_call_server", return_value=(None, "other target reached")
+            "tools.mcp.handlers._acquire_call_server", return_value=(None, "other target reached")
         ):
             other_result = mcp_tool_handlers._make_tool_handler("relay", "send", 30.0)({
                 "address": "hermes:default/other-session", "body": "allowed",
@@ -89,10 +89,10 @@ def test_descendant_mcp_and_cli_guard_the_lineage_topic(tmp_path, monkeypatch, d
         with ExitStack() as stack:
             for child in children:
                 stack.enter_context(delegated_child_context(child))
-            with patch("tools.mcp_tool_handlers._acquire_call_server", side_effect=AssertionError("transport reached")):
+            with patch("tools.mcp.handlers._acquire_call_server", side_effect=AssertionError("transport reached")):
                 for target in (PARENT_ADDRESS, f"hermes:default/{children[-2]}"):
                     assert CHILD_PARENT_RELAY_ERROR in send({"address": target, "body": "do not send", "fyi": True})
-            with patch("tools.mcp_tool_handlers._acquire_call_server", return_value=(None, "peer reached")):
+            with patch("tools.mcp.handlers._acquire_call_server", return_value=(None, "peer reached")):
                 for target in ("hermes:default/peer", "hermes:default/old-topic", "hermes:other/parent-session"):
                     assert send({"address": target, "body": "allowed"}) == "peer reached"
             assert delegated_child_subprocess_env({})[RELAY_PARENT_ADDRESS_ENV] == PARENT_ADDRESS
@@ -131,7 +131,7 @@ def test_surface_labelled_child_rows_do_not_change_the_guarded_topic(tmp_path, m
             for child in children:
                 stack.enter_context(delegated_child_context(child))
             assert delegated_child_subprocess_env({})[RELAY_PARENT_ADDRESS_ENV] == PARENT_ADDRESS
-            with patch("tools.mcp_tool_handlers._acquire_call_server", side_effect=AssertionError("transport reached")):
+            with patch("tools.mcp.handlers._acquire_call_server", side_effect=AssertionError("transport reached")):
                 assert CHILD_PARENT_RELAY_ERROR in send({"address": PARENT_ADDRESS, "body": "do not send"})
     finally:
         session_context.clear_session_vars(tokens)
@@ -160,7 +160,7 @@ def test_chain_root_survives_a_child_worker_thread_without_the_parent_context(tm
     # build time and re-entered by the run, so a grandchild still guards the topic.
     import threading
     from unittest.mock import MagicMock
-    from tools.delegate_tool import _build_child_agent
+    from agent.subagents.spawn import _build_child_agent
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.delenv(RELAY_PARENT_ADDRESS_ENV, raising=False)
@@ -221,7 +221,7 @@ def test_child_run_enters_the_stamped_chain_root_on_its_worker_thread(tmp_path, 
     # The real run path, not a hand-built context: _run_single_child runs the conversation on a
     # worker thread, and the guard there must name the root stamped on the child.
     from unittest.mock import MagicMock
-    from tools.delegate_tool import _run_single_child
+    from agent.subagents.spawn import _run_single_child
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.delenv(RELAY_PARENT_ADDRESS_ENV, raising=False)
@@ -361,7 +361,7 @@ def test_top_level_mcp_parent_target_remains_allowed(tmp_path, monkeypatch, conf
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     tokens = _bind("parent-session")
     try:
-        with patch("tools.mcp_tool_handlers._acquire_call_server", return_value=(None, "stub")):
+        with patch("tools.mcp.handlers._acquire_call_server", return_value=(None, "stub")):
             result = mcp_tool_handlers._make_tool_handler("relay", "send", 30.0)({
                 "address": "hermes:default/parent-session", "body": "top level is legitimate",
             })
@@ -443,7 +443,7 @@ def test_wrapper_quotes_parent_address_and_keeps_it_out_of_snapshot(tmp_path):
     """Real bash: the command sees the address verbatim; the re-dumped snapshot does not carry it."""
     import subprocess
 
-    from tools.environments.base_session_env import _wrap_command_script
+    from terminal_backends.environment_session_env import _wrap_command_script
 
     snap = tmp_path / "snap.sh"
     snap.write_text("")
@@ -460,7 +460,7 @@ def test_wrapper_quotes_parent_address_and_keeps_it_out_of_snapshot(tmp_path):
 
 
 def test_managed_modal_exec_payload_carries_parent_address_only_for_children(tmp_path, monkeypatch):
-    from tools.environments.managed_modal import ManagedModalEnvironment
+    from terminal_backends.managed_modal import ManagedModalEnvironment
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     env = ManagedModalEnvironment.__new__(ManagedModalEnvironment)

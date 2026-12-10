@@ -361,7 +361,7 @@ def test_tool_handler_ignores_an_unbound_process_env_key(monkeypatch, engaged):
 
 
 def test_delegated_children_never_see_the_tool():
-    from tools.delegate_tool_toolsets import DELEGATE_BLOCKED_TOOLS, _blocked_toolsets_for_role
+    from agent.subagents.toolsets import DELEGATE_BLOCKED_TOOLS, _blocked_toolsets_for_role
     assert "fast_mode" in DELEGATE_BLOCKED_TOOLS
     assert "fast_mode" in _blocked_toolsets_for_role("leaf")
     assert "fast_mode" in _blocked_toolsets_for_role("orchestrator")

@@ -883,3 +883,47 @@ def test_a_corrupt_streak_file_cannot_buy_unbounded_restarts(monkeypatch, tmp_pa
 
     verdicts = [runner._transient_exits_exhausted() for _ in range(_TRANSIENT_EXIT_STREAK_LIMIT + 1)]
     assert any(verdicts), "a corrupt counter must still reach the limit"
+@pytest.mark.asyncio
+async def test_own_predecessor_token_lock_at_startup_stays_retryable(monkeypatch, tmp_path):
+    """#131875: a supervised restart (launchd ``kickstart -k`` and friends) starts the
+    replacement while the OLD gateway of the SAME home is still draining and holds the
+    platform lock. Routing that as a foreign startup conflict exits 78 — which the launchd
+    wrapper maps to 0 and ``KeepAlive.SuccessfulExit=false`` parks — leaving no gateway at
+    all. The own-home predecessor keeps the adapter retryable: the gateway stays up and the
+    reconnect watcher takes the lock over once the old process lands."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("HERMES_GATEWAY_LOCK_DIR", str(tmp_path / "locks"))
+    # Our own predecessor: a live holder record stamped with THIS home.
+    monkeypatch.setattr(
+        "gateway.status.acquire_scoped_lock",
+        lambda scope, identity, metadata=None: (
+            False,
+            {"pid": 424242, "start_time": 1, "hermes_home": str(tmp_path), "profile": "default"},
+        ),
+    )
+    config = GatewayConfig(
+        platforms={Platform.TELEGRAM: PlatformConfig(enabled=True, token="***")},
+        sessions_dir=tmp_path / "sessions",
+    )
+    runner = GatewayRunner(config)
+    monkeypatch.setattr(
+        runner, "_create_adapter", lambda platform, platform_config: _ForeignTokenLockAdapter()
+    )
+
+    ok = await runner.start()
+    try:
+        assert ok is True
+        assert runner.should_exit_cleanly is False
+        assert runner.exit_code is None
+        # The lock conflict stays retryable: queued for the reconnect watcher instead of
+        # exit-78 parking.
+        assert set(runner._failed_platforms) == {Platform.TELEGRAM}
+        state = read_runtime_status()
+        assert state["gateway_state"] != "startup_failed"
+        assert state["platforms"]["telegram"]["state"] == "retrying"
+        assert state["platforms"]["telegram"]["error_code"] == "telegram-bot-token_lock"
+        # No "stop that gateway" remedy: for this home it would stop the gateway that is retrying.
+        assert "retrying until it is released" in state["platforms"]["telegram"]["error_message"]
+        assert "gateway stop" not in state["platforms"]["telegram"]["error_message"]
+    finally:
+        await runner.stop()

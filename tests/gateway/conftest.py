@@ -33,6 +33,7 @@ incident.
 
 import ast
 import datetime as dt
+import importlib.util
 import os
 import sys
 from functools import wraps
@@ -110,33 +111,6 @@ def private_db_probe_cleanup(tmp_path):
                 os.close(fd)
 
 
-@pytest.fixture(scope="session", autouse=True)
-def _bind_lark_sdk_globals_when_installed():
-    """Bind the feishu adapter's lark SDK globals once per test session.
-
-    The adapter defers ``import lark_oapi`` to first use
-    (``_load_lark_oapi`` — called from connect()/probe_bot()/standalone
-    send), so the request-builder globals (``CreateMessageRequestBody``
-    etc.) stay ``None`` at module import time. Feishu tests across many
-    files inject a mock ``_client`` and skip connect() entirely, then call
-    send paths that reference those globals. Bind them eagerly when the
-    SDK is installed; when it isn't, the affected tests already skip via
-    their own ``skipUnless`` guards.
-    """
-    try:
-        import lark_oapi
-    except ImportError:
-        yield
-        return
-    try:
-        from plugins.platforms.feishu.adapter import _load_lark_oapi
-
-        _load_lark_oapi()
-    except Exception:
-        pass  # adapter not importable in this environment — tests will skip
-    yield
-
-
 class _FakeEnumMember(str):
     """A python-telegram-bot-faithful stand-in for a ``StrEnum`` member.
 
@@ -181,7 +155,9 @@ def _ensure_telegram_mock() -> None:
     already cached a module with ``ChatType = None``.
     """
     if "telegram" in sys.modules and hasattr(sys.modules["telegram"], "__file__"):
-        return  # Real library is installed — nothing to mock
+        return  # Real library is already imported — nothing to mock
+    if "telegram" not in sys.modules and importlib.util.find_spec("telegram") is not None:
+        return  # Real library is installed — let real imports succeed
 
     mod = MagicMock()
     mod.ext.ContextTypes.DEFAULT_TYPE = type(None)
@@ -257,7 +233,9 @@ def _ensure_discord_mock() -> None:
     maintaining their own mock setup.
     """
     if "discord" in sys.modules and hasattr(sys.modules["discord"], "__file__"):
-        return  # Real library is installed — nothing to mock
+        return  # Real library is already imported — nothing to mock
+    if "discord" not in sys.modules and importlib.util.find_spec("discord") is not None:
+        return  # Real library is installed — let real imports succeed
 
     from types import SimpleNamespace
 

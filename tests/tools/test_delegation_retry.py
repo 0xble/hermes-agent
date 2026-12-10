@@ -107,7 +107,7 @@ def test_user_stop_cut_batch_is_terminal_not_retry(state, metadata, cut_reason):
 @pytest.mark.parametrize("shape", ["tasks", "legacy"])
 def test_resume_context_links_through_model_dispatch_unit(monkeypatch, shape):
     from types import SimpleNamespace
-    from tools.delegate_tool_dispatch import _dispatch_unit
+    from agent.subagents.batch import _dispatch_unit
 
     ad._reset_for_tests()
     monkeypatch.setattr(dr.time, "time", lambda: T0 + 3600)
@@ -764,7 +764,7 @@ def test_pruning_never_removes_retry_pending_or_claimed_rows(monkeypatch):
 def test_real_failed_dispatch_is_classified_and_notice_says_hermes_retries():
     """End to end through the registry: the completion event carries the retry note (R5)."""
     from tools.process_registry import process_registry
-    from tools.process_registry_notifications import _format_async_delegation
+    from agent.completion_notices.rendering import _format_async_delegation
 
     while not process_registry.completion_queue.empty():
         process_registry.completion_queue.get_nowait()

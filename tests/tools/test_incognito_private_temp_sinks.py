@@ -14,7 +14,7 @@ import pytest
 
 import gateway.platforms.base as platform_base
 import plugins.platforms.telegram.telegram_media_flood as media_flood
-import tools.environments.file_sync as file_sync
+import terminal_backends.file_sync as file_sync
 import tools.transcription_audio as transcription_audio
 import tools.transcription_chunking as transcription_chunking
 from agent import incognito_private_dir as private_dirs

@@ -15,8 +15,8 @@ import pytest
 from PIL import Image
 
 import tools.browser_use_cli as bu_cli
-from tools import browser_session as bs
-from tools import browser_session_cloud as bs_cloud
+from browser import session as bs
+from browser import session_cloud as bs_cloud
 
 # sitecustomize on the harness's PYTHONPATH: the real browser_harness CLI runs, only its daemon transport is
 # faked. A png Page.captureScreenshot on a hidden target raises the harness's own IPC timeout.
@@ -73,8 +73,8 @@ def run_exec(monkeypatch, tmp_path):
     """browser_exec on the local or cloud-provider route; the real harness CLI with the fake transport above."""
     monkeypatch.delenv("BU_NAME", raising=False)
     monkeypatch.delenv("BU_AUTOSPAWN", raising=False)
-    monkeypatch.setattr("tools.browser_session_cdp.get_cdp_override", lambda: "")
-    monkeypatch.setattr("tools.browser_session_cdp.get_cdp_override_raw", lambda: "")
+    monkeypatch.setattr("browser.session_cdp.get_cdp_override", lambda: "")
+    monkeypatch.setattr("browser.session_cdp.get_cdp_override_raw", lambda: "")
     # The fork routes browser_exec through the browser tools' session layer (browser_tool_*),
     # so the shared state the tools use is what browser_exec must see as well.
     monkeypatch.setattr("tools.browser_tool_cdp._get_cdp_override", lambda: "")

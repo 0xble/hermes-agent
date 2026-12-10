@@ -16,7 +16,7 @@ from agent.turn_context import _memory_turn_start_and_prefetch
 from hermes_cli.goals import CONTINUATION_PROMPT_TEMPLATE
 from plugins.memory.hindsight.retention import filter_retain_messages
 from tools.delegation_resume import AUTO_RESUME_NOTICE_OPEN
-from tools.process_registry_notifications import PROCESS_NOTIFICATION_END, format_process_notification
+from agent.completion_notices.rendering import PROCESS_NOTIFICATION_END, format_process_notification
 
 HUMAN = "What did we decide about the deploy pipeline?"
 

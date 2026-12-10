@@ -389,7 +389,7 @@ AUTO_RESUME_NOTICE_OPEN = "[IMPORTANT: An interrupted single-task background del
 
 def build_auto_resume_notice(record: dict[str, Any]) -> str:
     """Build a bounded parent instruction; never include task context or credentials."""
-    from tools.process_registry_notifications import PROCESS_NOTIFICATION_END
+    from agent.completion_notices.rendering import PROCESS_NOTIFICATION_END
     delegation_id = str(record.get("delegation_id") or "")
     return (
         AUTO_RESUME_NOTICE_OPEN + "is eligible for conservative recovery. "
@@ -1514,7 +1514,7 @@ def retry_note(plan: Optional[dict[str, Any]]) -> str:
 
 
 def build_retry_notice(record: dict[str, Any]) -> str:
-    from tools.process_registry_notifications import PROCESS_NOTIFICATION_END
+    from agent.completion_notices.rendering import PROCESS_NOTIFICATION_END
     did = record["delegation_id"]
     attempt = record["retry_attempt"] + 1
     reprompt = record["retry_notices"] >= 1

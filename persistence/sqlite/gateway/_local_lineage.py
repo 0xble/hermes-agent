@@ -19,35 +19,32 @@ def moved_receipts(conn, target_ids=None, *, owners=None):
     (the stored identity check in ``gateway.session_local_recovery._checked_entry``). Only the
     current target counts: an earlier ``/new`` segment that moved leaves the conversation the
     receipt guards local, and releasing it would strand that transcript. *target_ids* narrows the
-    result to the rows one repoint rewrote; *owners* narrows the scan to those owners' receipts.
-
-    The scan uses ``idx_state_meta_local_policy_route`` and filters targets in SQL: it runs inside
-    the routing verbs' write transactions, where a full receipt decode held the writer for seconds."""
-    if owners is None:
-        # The literal is the partial index's own predicate: a bound GLOB cannot imply it, so the forced
-        # index raised "no query solution" and every boot fell back to json-parsing all receipts.
-        keys, key_params = f"m.key GLOB '{POLICY_PREFIX}*'", ()
-    else:
-        keys, key_params = "m.key IN (SELECT ? || value FROM json_each(?))", (POLICY_PREFIX, json.dumps(list(owners)))
-    sql = (
-        "SELECT substr(m.key, ?), s.id, s.source FROM state_meta m "
-        "INDEXED BY idx_state_meta_local_policy_route JOIN sessions s "
-        "ON s.id = CASE WHEN json_valid(m.value) THEN json_extract(m.value, '$.entry.session_id') END "
-        f"WHERE {keys} AND s.session_key IS NOT NULL "
+    scan to the rows one repoint rewrote; *owners* narrows it to those owners' receipts."""
+    if owners is not None and not owners:
+        return {}
+    # Match the partial expression index. TEXT is the affinity of sessions.id, including
+    # when an older receipt contains a numeric JSON id. Only the fixed prefix is SQL text.
+    target = "CAST(CASE WHEN json_valid(m.value) THEN json_extract(m.value, '$.entry.session_id') END AS TEXT)"
+    params: list[object] = [len(POLICY_PREFIX) + 1]
+    rows = "state_meta m JOIN sessions s"
+    if target_ids is not None:
+        if not target_ids:
+            return {}
+        # Drive each index probe from a requested ID, even after ANALYZE on a skewed store.
+        rows = (
+            "json_each(?) AS wanted CROSS JOIN state_meta m INDEXED BY idx_state_meta_local_target "
+            f"ON {target} = wanted.value AND wanted.type = 'text' CROSS JOIN sessions s"
+        )
+        params.append(json.dumps(list(target_ids)))
+    query = (
+        f"SELECT substr(m.key, ?), s.id, s.source FROM {rows} "
+        f"ON s.id = {target} WHERE m.key GLOB '{POLICY_PREFIX}*' AND s.session_key IS NOT NULL "
         "AND s.session_key IS NOT CASE WHEN json_valid(m.value) THEN json_extract(m.value, '$.route') END"
     )
-    params = (len(POLICY_PREFIX) + 1, *key_params)
-    if target_ids is not None:
-        sql += " AND s.id IN (SELECT value FROM json_each(?))"
-        params += (json.dumps(list(target_ids)),)
-    try:
-        rows = conn.execute(sql, params).fetchall()
-    except sqlite3.OperationalError as exc:
-        # Stores created before the index still answer correctly, only slower.
-        if 'idx_state_meta_local_policy_route' not in str(exc) and 'no query solution' not in str(exc):
-            raise
-        rows = conn.execute(sql.replace(' INDEXED BY idx_state_meta_local_policy_route', ''), params).fetchall()
-    return {owner: (target, source) for owner, target, source in rows}
+    if owners is not None:
+        query += " AND m.key IN (SELECT ? || value FROM json_each(?))"
+        params.extend((POLICY_PREFIX, json.dumps(list(owners))))
+    return {owner: (row_id, source) for owner, row_id, source in conn.execute(query, params)}
 
 
 def release_receipts(conn, owners):

@@ -282,12 +282,12 @@ async def test_foreground_delegate_returns_private_child_result_and_reuses_inter
     """The real delegate callback runs a foreground child inside its parent's private interval."""
     from agent import incognito_private_dir as private_dirs
     from agent.incognito import is_incognito
-    from tools.delegate_tool import delegate_task
+    from agent.subagents.spawn import delegate_task
 
     runner, _store, entry, _config, event, db = private_route
     provider = _ProviderBoundary()
     monkeypatch.setattr("agent.process_bootstrap.OpenAI", provider)
-    monkeypatch.setattr("tools.delegate_tool._get_max_spawn_depth", lambda: 2)
+    monkeypatch.setattr("agent.subagents.spawn._get_max_spawn_depth", lambda: 2)
     started(runner, db)
     key = entry.session_key
     assert "private-model" in await incognito(runner, event, "/incognito on")

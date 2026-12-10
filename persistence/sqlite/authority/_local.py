@@ -16,12 +16,12 @@ from persistence.authority.bindings import SessionBinding
 from persistence.authority.vocabulary import LEGACY_LOCAL_SOURCES
 from persistence.core.errors import AuthorityRefusal
 from persistence.core.identity import SessionId
+from persistence.sqlite._schema_ddl import LOCAL_POLICY_GLOB_LITERAL, local_policy_target_expr
 from session_rules.legacy_local import not_client_labels
 from persistence.sqlite._state.keys import prefix_range
 from persistence.sqlite._state.local_receipt import decode_receipt
 from session_rules.local_create import same_create_retry
 
-from ..conversation._store.local import POLICY_PREFIX as _POLICY_PREFIX
 from ..gateway._local_lineage import hand_off_conversations, moved_receipts
 from ._runtime import _epoch, _json
 
@@ -79,11 +79,11 @@ def commit_local_session(holder, *, epoch, receipt, client_request, created_sour
         created = created_source or None
         from ..conversation._store.sessions import _own_profile_name
         conn.execute('''INSERT INTO sessions(id,source,created_source,user_id,session_key,chat_id,chat_type,
-            model,cwd,profile_name,origin_json,started_at) VALUES(?,?,?,?,?,?,'dm',?,?,?,?,?)
+            model,cwd,profile_name,origin_json,started_at,project_id) VALUES(?,?,?,?,?,?,'dm',?,?,?,?,?,?)
             ON CONFLICT(id) DO NOTHING''',
             (sid, policy['source'], created, receipt['principal_id'], route,
              entry['origin']['chat_id'], policy['model'], _row_cwd(policy), _own_profile_name(holder),
-             _json(entry['origin']), started))
+             _json(entry['origin']), started, _row_project_id(policy)))
         conn.execute("INSERT INTO gateway_routing(scope,session_key,entry_json,updated_at) VALUES('',?,?,?)",
                      (route, _json(entry), started))
         conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?)', (key, encoded))
@@ -101,6 +101,16 @@ def _row_cwd(policy):
         request = {}
     value = request.get('row_cwd') if isinstance(request, dict) else None
     return policy['cwd'] if not isinstance(value, str) else (value or None)
+
+
+def _row_project_id(policy):
+    """The sessions-row ``project_id`` from the create request (row metadata only; absent -> None)."""
+    try:
+        request = json.loads(policy.get('request_json') or '{}')
+    except (TypeError, ValueError):
+        request = {}
+    value = request.get('project_id') if isinstance(request, dict) else None
+    return value if isinstance(value, str) and value.strip() else None
 
 
 def release_handed_off_receipts(holder, *, epoch, lanes):
@@ -208,18 +218,16 @@ def handoff_head(holder, session_id):
 # The receipts boot restores: an open row (or one compressed away, for its catch-up), unsettled input
 # or a stored close. An ended session keeps its receipt and stays resumable; ``authorize`` restores it
 # on first touch, so the live registry no longer grows with every session ever opened (#143547 LC-36).
-_BOOT_RECEIPTS_INDEX = 'idx_state_meta_local_policy_route'
-# The literal GLOB is the partial index's own predicate: a bound LIKE cannot imply it, so the planner
-# scanned every state_meta row and json-parsed each receipt. The covering index already carries each
-# receipt's parsed session id, so no receipt JSON is read.
+# The key GLOB and the join expression match idx_state_meta_local_policy_target, so the scan reads each
+# receipt's target from the index rather than parsing its blob.
+_BOOT_RECEIPTS_INDEX = 'idx_state_meta_local_policy_target'
 _BOOT_RECEIPTS_SQL = (
-    f"SELECT m.key FROM state_meta m INDEXED BY {_BOOT_RECEIPTS_INDEX} LEFT JOIN sessions s "
-    "ON s.id = CASE WHEN json_valid(m.value) THEN json_extract(m.value, '$.entry.session_id') END "
-    f"WHERE m.key GLOB '{_POLICY_PREFIX}*' AND (s.ended_at IS NULL OR s.end_reason = 'compression' "
+    f"SELECT m.key FROM state_meta m INDEXED BY {_BOOT_RECEIPTS_INDEX} LEFT JOIN sessions s ON s.id = {local_policy_target_expr('m.value')} "
+    f"WHERE m.key GLOB {LOCAL_POLICY_GLOB_LITERAL} AND (s.ended_at IS NULL OR s.end_reason = 'compression' "
     "OR EXISTS (SELECT 1 FROM session_admissions a WHERE a.target_session_id = substr(m.key, ?) "
     "AND a.status IN ('queued','started','unknown')) "
     "OR EXISTS (SELECT 1 FROM state_meta c WHERE c.key = ? || substr(m.key, ?)))")
-# Keys are only ever written as POLICY_PREFIX + id, so the literal GLOB returns what the old LIKE did.
+# Stores created before the index still answer correctly, only slower.
 _BOOT_RECEIPTS_SQL_UNFORCED = _BOOT_RECEIPTS_SQL.replace(f' INDEXED BY {_BOOT_RECEIPTS_INDEX}', '')
 
 
@@ -233,7 +241,6 @@ def local_receipt_ids(holder):
         try:
             rows = conn.execute(_BOOT_RECEIPTS_SQL, params).fetchall()
         except sqlite3.OperationalError as exc:
-            # Stores created before the index still answer correctly, only slower.
             if _BOOT_RECEIPTS_INDEX not in str(exc) and 'no query solution' not in str(exc):
                 raise
             rows = conn.execute(_BOOT_RECEIPTS_SQL_UNFORCED, params).fetchall()

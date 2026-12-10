@@ -790,8 +790,11 @@ def _clean_title(text: str, source: str = "") -> Optional[str]:
     title was generated from; it lets byte-spelled characters the user typed be restored."""
     typed = _typed_chars(source) if source else None
     text = _repair_mojibake(text or "", typed)
-    if typed is not None and (text := _repair_spelled_chars(text, typed)) is None:
-        return None
+    if typed is not None:
+        repaired = _repair_spelled_chars(text, typed)
+        if repaired is None:
+            return None
+        text = repaired
     title = _strip_title_prefix(" ".join((text or "").split()).strip("\"'").strip()).rstrip(".!,;:")
     if len(title) > 80:
         title = title[:77].rstrip() + "..."

@@ -85,7 +85,7 @@ def test_disabled_inheritance_never_pins_ultrafast(monkeypatch):
 
 @pytest.mark.parametrize("offered", [True, False])
 def test_built_child_gets_gated_mode_and_wire_fields(offered):
-    from tools.delegate_tool import _build_child_agent
+    from agent.subagents.spawn import _build_child_agent
     from tests.tools.test_delegate import _make_mock_parent
 
     parent = _make_mock_parent()
@@ -93,8 +93,8 @@ def test_built_child_gets_gated_mode_and_wire_fields(offered):
     parent.request_overrides = {}
     runtime = dict(model="gpt-6.1-sol", provider="custom:openai-proxy", base_url=PROXY,
                    api_key="child-token", api_mode="codex_responses")
-    with patch.object(run_agent, "AIAgent") as agent, patch("tools.delegate_tool._load_config", return_value={}), \
-         patch("tools.delegate_tool._resolve_child_runtime", return_value=runtime), \
+    with patch.object(run_agent, "AIAgent") as agent, patch("agent.subagents.spawn._load_config", return_value={}), \
+         patch("agent.subagents.spawn._resolve_child_runtime", return_value=runtime), \
          patch("agent.codex_service_tiers.ultrafast_offered", return_value=offered):
         agent.return_value = MagicMock()
         _build_child_agent(task_index=0, goal="test", context=None, toolsets=None, model=None,

@@ -343,6 +343,14 @@ def _bound_session_value(name: str) -> Any:
     return _UNSET if var is None else var.get()
 
 
+def bound_webhook_delivery_platforms() -> tuple[str, ...] | None:
+    """``MessageEvent.webhook_delivery_platforms`` of the turn this context runs, ``None`` with no
+    turn bound or for a turn no webhook route produced."""
+    event = _SESSION_TURN_EVENT.get()
+    reader = getattr(event, "webhook_delivery_platforms", None)
+    return reader() if callable(reader) else None
+
+
 def bound_session_env(name: str, default: str = "") -> str:
     """Like :func:`get_session_env`, but for identity that crosses a trust boundary: once any
     session has been bound in this process the ContextVar is authoritative and an unbound var is

@@ -38,8 +38,18 @@ async def test_claim_pending_read_keeps_the_owner_loop_ticking(tmp_path, monkeyp
 
     def slow_list(*args, **kwargs):
         if slow.is_set():
-            probe.hold('the claim pending-row read')
-        return real_list(*args, **kwargs)
+            time.sleep(SLOW_S)  # health: allow HX013 -- the slow storage read IS the stall under test
+        return real(*args, **kwargs)
+    monkeypatch.setattr(SQLiteAdmissionRepository, 'list', slow_list)
+    real_claim = SQLiteAdmissionRepository.claim
+
+    def claim(*args, **kwargs):
+        # Slow only the claim's own reads: the stamp's viewer publish after the commit reads on the
+        # loop by design (under the stream lock), and slowing it made the verdict a ready-queue race.
+        slow.clear()
+        return real_claim(*args, **kwargs)
+    monkeypatch.setattr(SQLiteAdmissionRepository, 'claim', claim)
+    gaps = []
 
     def claim(*args, **kwargs):
         slow.clear()  # the head is chosen; what follows is the claim's own publication

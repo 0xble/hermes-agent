@@ -1,6 +1,6 @@
 """Durable work routes to Kanban cards in model-facing tool guidance (fork patch ``durable-work-cards``)."""
 
-from tools.delegate_tool import _build_top_level_description
+from agent.subagents.spawn import _build_top_level_description
 from tools.kanban_tools_schemas import KANBAN_CREATE_SCHEMA
 
 

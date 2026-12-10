@@ -432,7 +432,7 @@ def _is_set(run: subprocess.CompletedProcess[str], value: object) -> bool:
 def _model_map_route(default: object, options: object) -> tuple[bool, str]:
     """Resolve the model-map default against the declared route options.
 
-    This mirrors ``tools.delegate_tool_routes.resolve_task_routes``'s runtime guard. The
+    This mirrors ``agent.subagents.routes.resolve_task_routes``'s runtime guard. The
     advanced-delegation provider accepts a model route or a profile route, so either non-empty
     field makes the selected option runnable.
     """

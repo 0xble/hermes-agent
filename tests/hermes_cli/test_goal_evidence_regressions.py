@@ -156,7 +156,7 @@ def test_an_unrevised_goal_has_no_revision_block(hermes_home):
 
 
 def test_process_complete_notices_are_runtime_evidence(hermes_home):
-    from tools.process_registry_notifications import format_process_notification
+    from agent.completion_notices.rendering import format_process_notification
     sid = "notice-process"
     db = _db(sid)
     mgr = GoalManager(session_id=sid)

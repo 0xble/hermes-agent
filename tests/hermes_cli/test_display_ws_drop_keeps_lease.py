@@ -9,7 +9,7 @@ import os
 import pytest
 
 from hermes_cli.web_routers import display
-from tools.bot_desktop import lease
+from bots.desktop import lease
 from tests.socket_paths import short_socket_dir
 from tests.bot_desktop_lease import reset_lease
 
@@ -94,7 +94,7 @@ class _OpenWs(_Ws):
 def test_a_takeover_made_by_another_process_stops_input_within_the_refresh_interval(monkeypatch):
     """The bridge caches the input decision instead of reading lease.json per message; a takeover
     written by ANOTHER process (no in-process listener fires) must still be seen quickly."""
-    from tools.bot_desktop import rfb_filter
+    from bots.desktop import rfb_filter
     captured = {}
 
     class _Filter(rfb_filter.RfbClientFilter):

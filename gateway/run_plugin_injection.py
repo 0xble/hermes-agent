@@ -656,9 +656,9 @@ class GatewayPluginInjectionMixin:
                     logger.warning("Plugin message injection refused: plugin=%s %s has no session under "
                                    "the session authority yet", plugin_id, target)
                     return False
-                return await self._admit_plugin_injection(
+                return bool(await self._admit_plugin_injection(
                     adapter, source, session_key=session_key, session_id=entry.session_id,
-                    content=content, plugin_id=plugin_id)
+                    content=content, plugin_id=plugin_id))
             from hermes_cli.plugin_injection import active_delivery
             if delivery := active_delivery():
                 delivery.started = True

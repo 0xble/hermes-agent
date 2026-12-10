@@ -779,14 +779,32 @@ async def _execution_scope(authority, home):
 
     def load():
         from pathlib import Path
+        from agent.prepared_scopes import scope_generation
+        from gateway.run_profile_scope import prepare_profile_runtime_scope
         scope_home = home
         if scope_home is None:  # owner_scope's home; symbolic test ids keep the ambient scope
             owner = Path(str(authority.profile_id))
             scope_home = owner if owner.is_absolute() and owner.is_dir() else None
-        return scope_home, scope_home and _load_profile_secret_scope(scope_home)
+        if scope_home is None:
+            return None, None, (0, 0)
+        generation = scope_generation()
+        return scope_home, prepare_profile_runtime_scope(scope_home, _load_profile_secret_scope,
+                                                         _profile_runtime_scope), generation
 
-    scope_home, secrets = await asyncio.to_thread(load)
-    return nullcontext() if scope_home is None else _profile_runtime_scope(scope_home, secrets)
+    scope_home, prepared, generation = await asyncio.to_thread(load)
+    if scope_home is None:
+        return nullcontext()
+    # The terminal policy is prepared here too, and recorded for the body: the turn re-enters this
+    # home from synchronous helpers on the loop (``_run_agent``), which then read no file (#153063).
+    from contextlib import contextmanager
+    from agent.prepared_scopes import remember_prepared
+
+    @contextmanager
+    def bound():
+        with _profile_runtime_scope(scope_home, prepared[0], prepared_terminal_scope=prepared[1]), \
+                remember_prepared(scope_home, prepared, generation):
+            yield
+    return bound()
 
 
 _post_delivery_tasks = set()
@@ -871,6 +889,7 @@ async def deliver_response(adapter, event, session_key, response):
     """Send a turn's reply; whether it was delivered (``_process_message_background``'s verdict:
     nothing to send, or at least one send that succeeded)."""
     from gateway.platforms.base import _thread_metadata_for_event, _mark_notify_metadata
+    from gateway.profile_scope_prefetch import prefetched_delivery_scopes
     from gateway.response_filters import display_kind_for_event, is_intentional_silence_response, silence_allowed
     text, ttl = adapter._unwrap_ephemeral(response)
     if not text:
@@ -878,22 +897,23 @@ async def deliver_response(adapter, event, session_key, response):
     if (is_intentional_silence_response(text)
             and silence_allowed(display_kind_for_event(event), event.reply_expected)):
         return
-    extracted = await adapter._extract_response_content(text, event, session_key, is_ephemeral_response=ttl > 0)
-    metadata = _mark_notify_metadata(_thread_metadata_for_event(event))
     results = []
-    attachments_pending = bool(extracted.images or extracted.media_files or extracted.local_files)
-    if extracted.text_content:
-        await adapter._send_final_text(event, session_key, extracted.text_content,
-                                       metadata, ttl > 0, ttl, results.append,
-                                       attachments_pending=bool(extracted.copy_blocks) or attachments_pending)
-    if extracted.copy_blocks:
-        await adapter._send_copy_blocks(
-            event, session_key, extracted.copy_blocks, metadata, results.append,
-            attachments_pending=attachments_pending,
-            is_ephemeral_response=ttl > 0, ephemeral_ttl=ttl)
-    await adapter._deliver_attachments(event, extracted, metadata, anything_sent=bool(results),
-                                       record_delivery=results.append, session_key=session_key,
-                                       is_ephemeral_response=ttl > 0)
+    async with prefetched_delivery_scopes(adapter, event):  # its scope binds read no file on the loop
+        extracted = await adapter._extract_response_content(text, event, session_key, is_ephemeral_response=ttl > 0)
+        metadata = _mark_notify_metadata(_thread_metadata_for_event(event))
+        attachments_pending = bool(extracted.images or extracted.media_files or extracted.local_files)
+        if extracted.text_content:
+            await adapter._send_final_text(event, session_key, extracted.text_content,
+                                           metadata, ttl > 0, ttl, results.append,
+                                           attachments_pending=bool(extracted.copy_blocks) or attachments_pending)
+        if extracted.copy_blocks:
+            await adapter._send_copy_blocks(
+                event, session_key, extracted.copy_blocks, metadata, results.append,
+                attachments_pending=attachments_pending,
+                is_ephemeral_response=ttl > 0, ephemeral_ttl=ttl)
+        await adapter._deliver_attachments(event, extracted, metadata, anything_sent=bool(results),
+                                           record_delivery=results.append, session_key=session_key,
+                                           is_ephemeral_response=ttl > 0)
     return any(getattr(result, 'success', False) for result in results if result is not None)
 
 

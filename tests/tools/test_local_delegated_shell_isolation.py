@@ -29,9 +29,9 @@ def test_child_exports_cannot_reach_parent_or_siblings(monkeypatch, tmp_path, su
     parent = "parent-task"
     if surface == "cron":
         tt.register_run_scoped_task(parent)
-    from tools.delegate_tool_child_run import _ChildRun
+    from agent.subagents.child_run import _ChildRun
 
-    monkeypatch.setattr("tools.delegate_tool_child_run._create_isolated_worktree", lambda *a: None)
+    monkeypatch.setattr("agent.subagents.child_run._create_isolated_worktree", lambda *a: None)
     seeded = []
     for index, owner in enumerate((parent, parent, None)):
         if owner is None:
@@ -80,7 +80,7 @@ def test_child_exports_cannot_reach_parent_or_siblings(monkeypatch, tmp_path, su
 
 @pytest.mark.platforms("linux", "macos")
 def test_routed_profile_children_keep_their_own_shells(monkeypatch, tmp_path):
-    from tools.delegate_tool_routes import delegated_profile_scope
+    from agent.subagents.routes import delegated_profile_scope
 
     home = tmp_path / "routed-profile"
     home.mkdir()

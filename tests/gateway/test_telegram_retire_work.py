@@ -30,7 +30,7 @@ def runtime(tmp_path, monkeypatch):
              "target": "", "handoffs": {}, "reason": "Current work is finished."}
     monkeypatch.setattr(work, "locate_command", lambda _: SimpleNamespace(command=()))
     from cron import jobs
-    import tools.async_delegation as delegation
+    import agent.subagents.background as delegation
     from tools.process_registry import process_registry
     monkeypatch.setattr(jobs, "list_jobs", lambda **_: [])
     monkeypatch.setattr(delegation, "retirement_inventory", lambda *_: [])
@@ -43,7 +43,7 @@ def runtime(tmp_path, monkeypatch):
 async def test_inventory_exact_routes_all_native_stores(runtime, monkeypatch):
     r = runtime
     from cron import jobs
-    import tools.async_delegation as delegation
+    import agent.subagents.background as delegation
     from tools.process_registry import process_registry
     r.db.state_meta.set("goal:old", json.dumps({"status": "active", "goal": "Maintain Service"}))
     r.db.state_meta.set("loop:old", json.dumps({"status": "paused", "prompt": "Watch Service"}))
@@ -688,7 +688,7 @@ async def test_process_watcher_delivers_only_to_transferred_topic(monkeypatch):
     send = AsyncMock(return_value=True)
     monkeypatch.setattr(runner, "_send_watcher_message", send)
     monkeypatch.setattr("gateway.run_notifications.asyncio.sleep", AsyncMock())
-    monkeypatch.setattr("tools.process_registry_notifications.should_surface_notification", lambda _: True)
+    monkeypatch.setattr("agent.completion_notices.rendering.should_surface_notification", lambda _: True)
     await runner._run_process_watcher({
         "session_id": session.id, "session_key": "old-key", "check_interval": 1,
         "platform": "telegram", "chat_id": "101", "thread_id": "17"})

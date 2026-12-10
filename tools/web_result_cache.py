@@ -15,6 +15,7 @@ import os
 import re
 import threading
 import time
+import hermes_time
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import ContextManager, Dict, Optional, Iterator, Tuple
@@ -341,7 +342,7 @@ class SearchMemo:
                         search_type=search_type, freshness_class=freshness_class)
         with self._store_lock:
             hit = self._store.get(key)
-            if hit is None or time.monotonic() >= hit[0]:
+            if hit is None or hermes_time.deadline_clock() >= hit[0]:
                 self._store.pop(key, None)
                 hit = None
         if hit is not None:
@@ -377,7 +378,7 @@ class SearchMemo:
         key = self._key(provider, query, limit, endpoint=endpoint,
                         search_type=search_type, freshness_class=freshness_class)
         with self._store_lock:
-            now = time.monotonic()  # opportunistic expiry sweep bounds memory
+            now = hermes_time.deadline_clock()  # opportunistic expiry sweep bounds memory
             for k in [k for k, (exp, _) in self._store.items() if now >= exp]:
                 del self._store[k]
             self._store[key] = (now + ttl_seconds(), _deep_copy(response))
@@ -484,8 +485,11 @@ def _cache_dir() -> Optional[Path]:
 
 
 def _load_index() -> dict:
+    d = _cache_dir()
+    if d is None:
+        return {}
     try:
-        data = json.loads((_cache_dir() / _INDEX_FILENAME).read_text(encoding="utf-8-sig"))
+        data = json.loads((d / _INDEX_FILENAME).read_text(encoding="utf-8-sig"))
         return data if isinstance(data, dict) else {}
     except Exception:
         return {}
@@ -551,7 +555,7 @@ def _is_cache_exempt_host(url: str) -> bool:
 def _is_local_dev_url(url: str) -> bool:
     """True for loopback/private/LAN URLs — never cached: they are the user's own fast-changing dev servers.
     Hostname heuristics only, no DNS: this is a freshness decision, not a security boundary (SSRF enforcement
-    lives in tools/url_safety.py, which blocks these by default anyway)."""
+    lives in utils/url_safety.py, which blocks these by default anyway)."""
     try:
         host = (urlparse(url).hostname or "").strip("[]").lower()
         # Unparseable → don't cache; single-label (no "." / ":") == LAN name, not public DNS.
@@ -585,7 +589,7 @@ def extract_cache_get(url: str, format: Optional[str] = None, provider: str = ""
     try:
         file_path, cache_root = Path(entry["file"]), _cache_dir()
         # The index is plain JSON on disk; never let a tampered entry read outside cache/web.
-        if cache_root.resolve() not in file_path.resolve().parents:
+        if cache_root is None or cache_root.resolve() not in file_path.resolve().parents:
             return None
         content = file_path.read_text(encoding="utf-8-sig")
     except Exception:
@@ -643,7 +647,7 @@ def extract_cache_put(
         file_path = _entry_file_path(url, format, provider)
         if len(content) > MAX_STORED_TEXT_CHARS or file_path is None:
             return False
-        from tools.spill_safety import write_text_exclusive
+        from utils.spill_safety import write_text_exclusive
         write_text_exclusive(file_path, content, private=False, overwrite=True)
         with _index_lock:
             index = _load_index()

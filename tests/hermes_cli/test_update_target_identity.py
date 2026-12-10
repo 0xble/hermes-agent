@@ -250,6 +250,7 @@ def test_stable_git_uses_remote_identity_without_moving_local_tags(update_tree, 
 
     monkeypatch.setattr(update_custody, 'run_git', guarded_run)
     if server == 'fetch-refused':
+        monkeypatch.setattr(cli_main, '_pause_windows_gateways_for_update', lambda: {"resume_needed": True})
         with pytest.raises(SystemExit) as error:
             cli_main.cmd_update(t.args)
         assert error.value.code == 1

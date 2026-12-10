@@ -232,7 +232,7 @@ def rewrite_pruned_rows_on_connection(holder: StoreHolder, conn: Any, session_id
         patch = model_config_patch is not None
         patched_model_config = _merge_model_config_json(holder,
             conn, session_id, model_config_patch, on_missing="raise") if patch else None
-        updates: list[tuple[int, list[str], list[Any], Any, Any]] = []
+        updates: list[tuple[int, list[str], list[Any], Any, int, dict[str, Any]]] = []
         for original, replacement in changes:
             row = _resolve(conn, original)
             role, timestamp = row["role"], row["timestamp"]
@@ -242,7 +242,7 @@ def rewrite_pruned_rows_on_connection(holder: StoreHolder, conn: Any, session_id
                 original.get("tool_calls")), timestamp, keep_reasoning=role == "assistant")
             after = _message_row_params(holder, session_id, role, replacement, _parse_tool_calls(
                 replacement.get("tool_calls")), timestamp, keep_reasoning=role == "assistant")
-            changed = [column for column, old, new in zip(_MESSAGE_ROW_COLUMNS, before, after)
+            changed: list[str] = [column for column, old, new in zip(_MESSAGE_ROW_COLUMNS, before, after)
                        if old != new and column not in _PRUNE_FIXED_COLUMNS]
             if changed:
                 updates.append((int(row["id"]), changed, [
@@ -271,7 +271,7 @@ def rewrite_pruned_rows_on_connection(holder: StoreHolder, conn: Any, session_id
                               for peer_id, peer_order in peers])
             live = conn.execute(
                 "SELECT role, content, timestamp, tool_call_id, tool_calls, tool_name, display_kind, "
-                "display_metadata FROM messages WHERE id = ?", (row_id,)).fetchone()
+                "display_metadata, api_content FROM messages WHERE id = ?", (row_id,)).fetchone()
             conn.execute("UPDATE messages SET display_identity = ?, display_order = ? WHERE id = ?",
                          (_display_identity(_display_dedupe_key(holder, live)), order, row_id))
             # Stamp the replacement with the stored row's new CAS digest (read back, not the bind values):

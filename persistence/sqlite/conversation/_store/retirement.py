@@ -190,7 +190,7 @@ def _derived_api_sessions(conn, session_ids):
         (json.dumps(list(session_ids)),))}
 
 
-def prunable_ids(conn, session_ids):
+def prunable_ids(conn, session_ids, *, filter_quiet=None):
     """``(quiet, derived)``: the ids of *session_ids* whose whole local conversation is swept and
     idle, and the ids whose fence is permanent (derived conversations)."""
     swept, (conversations, derived) = set(session_ids), _local_conversations(conn, session_ids)
@@ -199,10 +199,21 @@ def prunable_ids(conn, session_ids):
         whole = conversations.get(sid, (sid,))
         return swept.issuperset(whole) and not any(conn.execute(_LIVE_LEDGER_SQL, (x, x)).fetchone() for x in whole)
     quiet = [sid for sid in session_ids if removable(sid)]
+    if filter_quiet is not None and quiet:
+        # Iterate to fixed point so compression-parent retention and whole-conversation
+        # retention both hold before retire_sessions mutates tombstones/routes.
+        while quiet:
+            filtered = filter_quiet(conn, quiet)
+            kept_set = set(filtered)
+            whole_ok = [sid for sid in filtered if kept_set.issuperset(conversations.get(sid, (sid,)))]
+            if len(whole_ok) == len(quiet):
+                quiet = whole_ok
+                break
+            quiet = whole_ok
     return quiet, derived | _derived_api_sessions(conn, quiet)
 
 
-def retire_prunable(conn, session_ids, *, media_root, defer_messages=False):
+def retire_prunable(conn, session_ids, *, media_root, defer_messages=False, filter_quiet=None):
     """Sweep variant of :func:`retire_sessions`: fence the idle sessions and return only those ids.
     A session with live or unknown work is skipped, so one busy row cannot abort a whole
     prune/empty-session sweep (explicit deletes still refuse with ``session_busy``). A local
@@ -216,7 +227,7 @@ def retire_prunable(conn, session_ids, *, media_root, defer_messages=False):
     first unfenced id, so an aged-out marker would send the next turn back to the swept generation.
     A Bot Chat's mailbox receipts also outlive the horizon. A caller-named API id is not derived:
     its marker ages out, so the caller can use that id again, as for any other swept session."""
-    quiet, derived = prunable_ids(conn, session_ids)
+    quiet, derived = prunable_ids(conn, session_ids, filter_quiet=filter_quiet)
     retire_sessions(conn, quiet, expiring=[sid for sid in quiet if sid not in derived], media_root=media_root,
                     defer_messages=defer_messages)
     return quiet
@@ -268,5 +279,10 @@ def retire_routes(conn, session_ids, *, expiring=()):
         _mark_retired(conn, RETIRED_PREFIX + sid, expires=sid in expiring, own=True)
         conn.execute('DELETE FROM state_meta WHERE key=?', ('gateway.api.settings.v1.' + sid,))
         conn.execute('DELETE FROM state_meta WHERE key=?', (VIEWER_CLOSE_PREFIX + sid,))
-    # Filtered in SQL: decoding every routing entry in Python cost ~0.5 s per prune transaction.
-    conn.execute(_RETIRE_ROUTES_SQL, (json.dumps(list(session_ids)),))
+    if not session_ids:
+        return
+    conn.execute(
+        "DELETE FROM gateway_routing WHERE json_valid(entry_json) "
+        "AND json_extract(entry_json, '$.session_id') IN (SELECT value FROM json_each(?))",
+        (json.dumps(list(session_ids)),),
+    )

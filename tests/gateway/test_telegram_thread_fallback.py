@@ -123,6 +123,7 @@ def _inject_fake_telegram(monkeypatch):
 
 def _make_adapter():
     from plugins.platforms.telegram.adapter import TelegramAdapter
+    from plugins.platforms.telegram.dm_topic_callbacks import DmPromptIndex
 
     config = PlatformConfig(enabled=True, token="fake-token")
     adapter = object.__new__(TelegramAdapter)
@@ -140,6 +141,7 @@ def _make_adapter():
     adapter.platform = Platform.TELEGRAM
     adapter._bot = None
     adapter._mention_patterns = []
+    adapter._dm_prompt_index = DmPromptIndex()
     return adapter
 
 
@@ -816,7 +818,7 @@ async def test_send_image_upload_dm_topic_reply_not_found_retry_preserves_thread
             return _FakeResponse()
 
     adapter._bot = SimpleNamespace(send_photo=mock_send_photo)
-    from tools import url_safety
+    from utils import url_safety
 
     monkeypatch.setattr(url_safety, "is_safe_url", lambda _url: True)
     monkeypatch.setattr(
@@ -965,7 +967,7 @@ async def test_slash_confirm_forum_callback_followup_keeps_existing_thread_behav
     async def resolve(_session_key, _confirm_id, _choice):
         return "done"
 
-    from tools import slash_confirm
+    from approval import slash_confirm
 
     monkeypatch.setattr(slash_confirm, "resolve", resolve)
     adapter._bot = SimpleNamespace(send_message=mock_send_message)

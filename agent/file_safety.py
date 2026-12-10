@@ -24,7 +24,7 @@ from hermes_platform.host.facts import os_family
 
 # The bundled google-workspace skill's OAuth stores at the HERMES_HOME root: the live refresh token,
 # the OAuth client secret and the in-flight PKCE exchange state. Only the skill's own scripts touch
-# them (direct file I/O, never through these guards); tools.credential_files still mounts the two
+# them (direct file I/O, never through these guards); terminal_backends.credential_files still mounts the two
 # the skill declares in required_credential_files.
 GOOGLE_WORKSPACE_CREDENTIAL_FILES = ("google_token.json", "google_client_secret.json", "google_oauth_pending.json")
 
@@ -121,6 +121,24 @@ def deny_path_under(resolved: str | Path, base: str | Path) -> bool:
     return target == root or target.startswith(root.rstrip(os.sep) + os.sep)
 
 
+_PSEUDO_FILESYSTEM_WRITE_ROOTS = ("/dev", "/proc", "/sys")
+# Ordinary tmpfs scratch under /dev that programs legitimately write files into.
+_DEV_SCRATCH_ROOT = "/dev/shm"
+
+
+def is_pseudo_filesystem_write_path(path: str) -> bool:
+    """True for a /dev, /proc or /sys mutation target (no filesystem I/O)."""
+    raw = str(path)
+    if not raw.startswith("/"):
+        return False
+    normalized = "/" + posixpath.normpath(raw).lstrip("/")
+    # The exemption compares exactly: deny_key folds case, which may widen a deny list, never an exemption.
+    if normalized == _DEV_SCRATCH_ROOT or normalized.startswith(_DEV_SCRATCH_ROOT + "/"):
+        return False
+    key = deny_key(normalized)
+    return any(key == deny_key(root) or key.startswith(deny_key(root) + "/") for root in _PSEUDO_FILESYSTEM_WRITE_ROOTS)
+
+
 def _is_under(resolved: str | Path, base: str | Path) -> bool:
     """True when ``resolved`` equals ``base`` or lies below it (both already resolved);
     ``Path`` inputs use ``relative_to`` (platform semantics), ``str`` a realpath prefix test."""
@@ -138,7 +156,7 @@ def _resolve_target(path: str) -> Optional[Path]:
     if _named_remote():
         from tools.file_backend_state import remote_path
         return Path(remote_path(path))
-    from tools.environments.sandbox_scope import sandbox_lexical_path
+    from terminal_backends.hosted_scope import sandbox_lexical_path
     path = local_drive_spelling(path)
     if (lexical := sandbox_lexical_path(path)) is not None:
         return Path(lexical)
@@ -197,7 +215,7 @@ def _homes_and_resolved(path: str) -> tuple[set[str], str]:
     if _named_remote():
         from tools.file_backend_state import remote_path
         return _guard_homes(path), remote_path(path)
-    from tools.environments.sandbox_scope import sandbox_lexical_path
+    from terminal_backends.hosted_scope import sandbox_lexical_path
     lexical = sandbox_lexical_path(path)
     return _guard_homes(path), lexical if lexical is not None else os.path.realpath(os.path.expanduser(str(path)))
 
@@ -407,7 +425,7 @@ def build_write_approval_paths(home: str) -> set[str]:
 
 
 # Login shell startup files: approval-gated for the file tools and, via
-# tools.approval_detection._SHELL_RC_FILES, for terminal writes. One inventory so the two
+# approval.detection.patterns._SHELL_RC_FILES, for terminal writes. One inventory so the two
 # gates cannot drift apart (#85321).
 SHELL_RC_FILES: tuple[str, ...] = (".bashrc", ".zshrc", ".profile", ".bash_profile", ".zprofile")
 
@@ -428,7 +446,7 @@ def _approval_paths_by_key(home: str) -> dict[str, str]:
 
 
 def _classify_write_denial(path: str, *, entry: bool = False) -> Optional[str]:
-    """Return ``'credential'``, ``'safe_root'``, ``'nt_namespace'``, or ``None`` if writes are allowed.
+    """Return a credential, safe-root, device, or NT-namespace denial, else None.
 
     ``entry=True`` is for ops that unlink/rename the directory entry itself (a
     symlink, not its target): the entry — parent realpath'd, final component
@@ -439,6 +457,8 @@ def _classify_write_denial(path: str, *, entry: bool = False) -> Optional[str]:
     if is_nt_namespace_path(path):
         return "nt_namespace"
     path = local_drive_spelling(path)
+    if is_pseudo_filesystem_write_path(os.path.expanduser(path)):
+        return "device"
     homes, resolved = _homes_and_resolved(path)
 
     # The runtime's own interpreter/venv is never agent-writable (an overwrite
@@ -460,7 +480,7 @@ def _classify_write_denial(path: str, *, entry: bool = False) -> Optional[str]:
         return None
     # A named node expands ``~`` in its own home during resolution, never the controller's.
     parent, leaf = split_entry(str(path) if _named_remote() else os.path.expanduser(str(path)))
-    from tools.environments.sandbox_scope import sandbox_lexical_path
+    from terminal_backends.hosted_scope import sandbox_lexical_path
     lexical_parent = None if _named_remote() else sandbox_lexical_path(parent or ".")
     entry_base = _realpath(parent or ".") if _named_remote() else (lexical_parent or os.path.realpath(parent or "."))
     entry_path = os.path.join(entry_base, leaf)
@@ -469,6 +489,8 @@ def _classify_write_denial(path: str, *, entry: bool = False) -> Optional[str]:
 
 def _classify_resolved_write_denial(homes: set[str], resolved: str) -> Optional[str]:
     """Credential / protected-subpath / safe-root verdict for a normalized path."""
+    if is_pseudo_filesystem_write_path(resolved):
+        return "device"
     # Only ``~/.ssh/config`` skips the credential deny (so the ``.ssh/`` prefix doesn't swallow it)
     # and reaches the approval prompt. Shell rc files need no exemption, and granting one would let
     # ``~/.bashrc`` -> ``~/.ssh/authorized_keys`` turn the credential deny into a shell_rc_write
@@ -523,6 +545,8 @@ def get_write_denied_error(path: str, *, verb: str = "Write", entry: bool = Fals
         )
     if denial == "nt_namespace":
         return get_nt_namespace_error(path, verb=verb)
+    if denial == "device":
+        return f"{verb} denied: '{path}' is a device or kernel pseudo-filesystem path."
     return _credential_write_error(path, verb) if denial else None
 
 

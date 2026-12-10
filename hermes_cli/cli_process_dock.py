@@ -33,7 +33,7 @@ def process_status(entry: dict) -> str:
     reason = _STATUS_BY_REASON.get(entry.get("completion_reason") or "")
     if reason:
         return reason
-    from tools.process_registry_notifications import process_exit_unknown
+    from agent.completion_notices.rendering import process_exit_unknown
     if process_exit_unknown(entry.get("exit_code"), entry.get("completion_reason"), entry.get("termination_source")):
         return "lost"
     return "done" if entry.get("exit_code") == 0 else "failed"
@@ -71,7 +71,7 @@ def process_rows(now: float | None = None) -> list:
             "since_exit": max(0, int(now - exited_at)) if exited_at else 0,
             "detail": _last_output_line(proc.output_buffer),
         })
-    rows.sort(key=lambda r: (r["status"] != "running", -r["elapsed"] if r["status"] == "running" else r["since_exit"]))
+    rows.sort(key=lambda r: (r["status"] != "running", -int(r["elapsed"]) if r["status"] == "running" else int(r["since_exit"])))
     return rows
 
 

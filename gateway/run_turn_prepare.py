@@ -40,6 +40,9 @@ if TYPE_CHECKING:  # string annotations only; never imported at runtime (cycle)
 logger = logging.getLogger("gateway.run")
 # ``_resolve_turn_agent_config``'s default tier: the runner's per-turn ``_service_tier``.
 _TIER_FROM_RUNNER = object()
+# Serializes a first contact's read-check-latch of the one-time profile-build offer (taken in the
+# worker thread). One process-wide lock: first contacts are rare and the latch is per install.
+_FIRST_CONTACT_CLAIM = threading.Lock()
 
 
 def _resolve_policy_agent_runtime(runner, policy, *, fallback=True, session_key=None, record_notice=True) -> tuple[str, dict]:
@@ -67,6 +70,8 @@ def _resolve_policy_agent_runtime(runner, policy, *, fallback=True, session_key=
             fallback_entry.get('model') or 'default')
         model = fallback_entry['model']
     kwargs = _runtime_agent_kwargs(runtime)
+    if fallback_entry is None:
+        model = _default_model_if_unset(model, kwargs)
     if runtime.get("_preflight_fallback"):
         kwargs["_preflight_fallback"] = runtime["_preflight_fallback"]
     if policy_pins_model(policy, frozen):
@@ -80,6 +85,20 @@ def _resolve_policy_agent_runtime(runner, policy, *, fallback=True, session_key=
         return runner._commit_session_agent_runtime(session_key, (model, kwargs, notice, False))
     runner._pre_agent_fallback_notice = notice
     return model, kwargs
+
+
+def _default_model_if_unset(model, runtime_kwargs: dict):
+    """Provider resolved but no model.default (`hermes auth add` without `hermes model`): use the
+    provider's first catalog model. Returns *model* unchanged when set or when no default resolves."""
+    provider = runtime_kwargs.get("provider")
+    if model or not provider:
+        return model
+    with suppress(Exception):
+        from hermes_cli.models import get_default_model_for_provider
+        if default := get_default_model_for_provider(provider):
+            logger.info("No model configured — defaulting to %s for provider %s", default, provider)
+            return default
+    return model
 
 
 def _recover_or_remember_model(runner, skey, model):
@@ -121,16 +140,22 @@ def _managed_oauth_env_host(provider: str) -> str:
 
 
 def _session_override_uses_managed_oauth(override: Optional[dict]) -> bool:
-    """Only official Codex/xAI routes borrow the profile's current OAuth credential.
+    """Only official Codex/xAI/Anthropic routes borrow the profile's current OAuth credential.
 
     A direct alias can retain the provider label but owns its endpoint/key. Never refresh a
     custom host's credential from the official provider's store (or the reverse).
     """
+    from agent.anthropic_credentials import is_native_anthropic_host
     from hermes_cli.auth import PROVIDER_REGISTRY
 
     if not override or override.get("owns_credentials"):
         return False
     provider = str(override.get("provider") or "")
+    if provider == "anthropic":
+        # A refresh revokes the previous OAuth access token. Not gated on the recorded key's shape:
+        # a turn that ran on the pool's Console-key backup must still return to the subscription.
+        base_url = override.get("base_url") or ""
+        return bool(base_url) and is_native_anthropic_host(base_url)
     if provider not in ("openai-codex", "xai-oauth"):
         return False
     # The managed host is the registry default OR its documented override (HERMES_CODEX_BASE_URL /
@@ -192,7 +217,7 @@ def resolve_stored_override(override: Optional[dict], model: str):
         else:
             runtime.update(api_key=override["api_key"], credential_pool=override.get("credential_pool"))
     elif runtime.get("api_key") and runtime.get("credential_pool") is None and not override.get("owns_credentials"):
-        runtime["credential_pool"] = _credential_pool_for_provider(override.get("provider"))
+        runtime["credential_pool"] = _credential_pool_for_provider(override.get("provider"), override.get("model", model))
     return (override.get("model", model), runtime) if runtime.get("api_key") else None
 
 
@@ -346,16 +371,7 @@ def load_session_agent_runtime(*, runner=None, source, skey, user_config, config
         if override.get("model"):
             runtime_kwargs["model_pinned"] = True
 
-    # Provider resolved but no model.default (`hermes auth add` without `hermes model`): use the
-    # provider's first catalog model.
-    if not model and runtime_kwargs.get("provider"):
-        with suppress(Exception):
-            from hermes_cli.models import get_default_model_for_provider
-            model = get_default_model_for_provider(runtime_kwargs["provider"])
-            if model:
-                logger.info(
-                    "No model configured — defaulting to %s for provider %s", model, runtime_kwargs["provider"],
-                )
+    model = _default_model_if_unset(model, runtime_kwargs)
 
     # Final safety net: an empty model (transient config-cache miss) makes every API call 400 and
     # the session goes silent — reuse the last model resolved for this session, else process-wide.
@@ -585,6 +601,9 @@ class GatewayTurnPrepareMixin:
         from gateway.run_heartbeat_acceptance import resolve_heartbeat_owner
         if not await resolve_heartbeat_owner(self, event, session_entry):
             return
+        from gateway.run_loop_acceptance import loop_tick_is_current
+        if not await loop_tick_is_current(self, event, session_entry.session_id):
+            return  # its /loop was stopped or replaced while the tick waited in the queue
         from gateway.meeting_lane import apply_reasoning_default
         await apply_reasoning_default(self, event, session_key)
         return source, session_entry, session_key
@@ -608,6 +627,14 @@ class GatewayTurnPrepareMixin:
         if result is not None:
             result["result"] = {"interrupted": True, "completed": False, "final_response": "", "messages": []}
         return True
+
+    def _run_still_current_fn(self, session_key: Optional[str], run_generation: Optional[int]) -> Callable[[], bool]:
+        """Predicate: does this run's generation still own ``session_key``? (always True when untracked)."""
+        def _run_still_current() -> bool:
+            if run_generation is None or not session_key:
+                return True
+            return self._is_session_run_current(session_key, run_generation)
+        return _run_still_current
 
     async def _hmwa_heal_telegram_topic_binding(self, source, session_entry, session_key):
         """Follow the (chat_id, thread_id) topic binding — healed to its compression tip — or record
@@ -845,10 +872,18 @@ class GatewayTurnPrepareMixin:
             # Same branch logic as the TUI (profile-build offer once when "ask", else plain intro);
             # first_contact_turn_note already falls back to the plain intro on error.
             from agent.onboarding import first_contact_turn_note
-            note = first_contact_turn_note(
-                _load_gateway_config(), _gateway_config_home() / "config.yaml",
-                session_history_empty=True, install_has_prior_sessions=False,
-            )
+
+            def first_contact_note():
+                # Load, check and latch as one claim: two first contacts racing in workers would
+                # otherwise both read "not offered" and both get the one-time offer.
+                with _FIRST_CONTACT_CLAIM:
+                    return first_contact_turn_note(
+                        _load_gateway_config(), _gateway_config_home() / "config.yaml",
+                        session_history_empty=True, install_has_prior_sessions=False,
+                    )
+            # Loads config.yaml and may latch the offer into it: disk work, so off the loop (#153063);
+            # the claim lock is taken in the worker, so a waiting first contact never holds the loop.
+            note = await asyncio.to_thread(first_contact_note)
             if note:
                 turn_sidecar_notes.append(note)
 
@@ -874,11 +909,11 @@ class GatewayTurnPrepareMixin:
             if not home_env and self.config.get_home_channel(source.platform):
                 home_env = "set"
         # Secondary-profile platforms may only exist under that profile's config — re-read in scope.
-        if not home_env:
+        prof = (getattr(source, "profile", None) or "").strip()
+        if not home_env and prof and prof != "default":
             with suppress(Exception):
                 from gateway.config import load_gateway_config as _lgc
-                prof = (getattr(source, "profile", None) or "").strip()
-                if prof and prof != "default" and _lgc().get_home_channel(source.platform):
+                if (await asyncio.to_thread(_lgc)).get_home_channel(source.platform):  # a full load: off the loop
                     home_env = "set"
         if not home_env:
             # Slack routes every command through the parent `/hermes`; bare `/sethome` would fail.
@@ -893,7 +928,7 @@ class GatewayTurnPrepareMixin:
         model instruction, not authored text) — regardless of the toggle; only the in-context
         RENDER is gated behind gateway.message_timestamps.enabled (default OFF)."""
         from gateway.run import _load_gateway_config, _message_timestamps_enabled
-        from gateway.run_inbound import strip_discord_triggering_note
+        from gateway.run_inbound_media import durable_user_text
         persist_user_message = None
         persist_user_timestamp = None
         try:
@@ -906,7 +941,7 @@ class GatewayTurnPrepareMixin:
             _evt_tz = _get_evt_tz()
             if message_text and isinstance(message_text, str):
                 _clean_message_text, _embedded_ts = _strip_msg_ts(message_text, tz=_evt_tz)
-                persist_user_message = strip_discord_triggering_note(event, _clean_message_text)
+                persist_user_message = durable_user_text(event, _clean_message_text)
                 _event_epoch = _coerce_msg_ts(getattr(event, "timestamp", None), tz=_evt_tz)
                 persist_user_timestamp = _event_epoch if _event_epoch is not None else _embedded_ts
                 if _message_timestamps_enabled(_load_gateway_config()):
@@ -940,7 +975,7 @@ class GatewayTurnPrepareMixin:
         ``(_PreparedTurn, env_tokens)``; a ``str`` first element is a reply to send instead of
         running (history unreadable); ``None`` drops the turn (inbound text rejected)."""
         from gateway.run import _load_gateway_config
-        from tools.approval_yolo import restore_gateway_yolo
+        from approval.yolo import restore_gateway_yolo
         _was_auto_reset, _is_new_session = await self._hmwa_open_session(session_entry, session_key, source)
         restore_gateway_yolo(session_key, session_entry.yolo)
         context = build_session_context(source, self.config, session_entry, event)

@@ -172,6 +172,24 @@ class ConfigValueError(ConfigWriteError):
         super().__init__(message, code=code)
 
 
+def user_config_ignored() -> bool:
+    """``--ignore-user-config`` / ``HERMES_IGNORE_USER_CONFIG=1``."""
+    return os.environ.get("HERMES_IGNORE_USER_CONFIG") == "1"
+
+
+class ConfigIgnoredError(ConfigWriteError):
+    """A config write while :func:`user_config_ignored`."""
+
+    def __init__(self) -> None:
+        super().__init__("config.yaml is ignored in this run (--ignore-user-config, --safe-mode): "
+                         "start Hermes without it to change settings", code="config_ignored")
+
+
+def refuse_ignored_write() -> None:
+    if user_config_ignored():
+        raise ConfigIgnoredError()
+
+
 def drop_other_access(path: Path) -> None:
     """Strip world bits from a just-written config file (#59726).
 
@@ -434,9 +452,10 @@ def _route(config_path: PathLike) -> tuple[ConfigBackend, Path]:
 def local_file_layer(config_path: PathLike) -> tuple[ConfigBackend, Path]:
     """``(backend, home)`` for the LOCAL file at *config_path*, whichever backend is selected.
 
-    Only for PM's dependency runtime: it publishes plugin selections to the local file and
-    compare-and-swaps those bytes, and it carries neither the remote backend's client nor the
-    plane credential. Everything else goes through :func:`_route`."""
+    Only for callers that must see the bytes on disk: PM's dependency runtime publishes plugin
+    selections to the local file and compare-and-swaps those bytes, and uninstall's ownership
+    check asks whether this directory holds a Hermes config. Neither carries the remote
+    backend's client nor the plane credential. Everything else goes through :func:`_route`."""
     path = Path(config_path)
     return _ExplicitFile(path), path.parent
 
@@ -506,6 +525,28 @@ def config_exists(config_path: PathLike) -> bool:
     return backend.exists(home)
 
 
+# Bumped by every write through this module: state prepared from a config before a write is stale
+# after it (``agent.prepared_scopes``). Bumped even when the write raises: it may have half-landed.
+_WRITE_GENERATION = 0
+_WRITE_GENERATION_LOCK = threading.Lock()
+
+
+def config_write_generation() -> int:
+    """How many config writes this process has made through this module."""
+    return _WRITE_GENERATION
+
+
+def _write(config_path: PathLike, changes: Changes) -> None:
+    global _WRITE_GENERATION
+    refuse_ignored_write()
+    backend, home = _route(config_path)
+    try:
+        backend.write_changes(home, changes)
+    finally:
+        with _WRITE_GENERATION_LOCK:
+            _WRITE_GENERATION += 1
+
+
 def write_config_document(config_path: PathLike, document: dict, *, extra_content_on_create: Optional[str] = None) -> None:
     """Replace a config file's document (comment-preserving merge for the file backend)."""
     _audited_write(config_path, Changes(document=document, extra_content_on_create=extra_content_on_create))
@@ -537,7 +578,6 @@ def write_config_keys(config_path: PathLike, updates: Mapping[str, Any]) -> None
 def _audited_write(config_path: PathLike, changes: Changes) -> None:
     """Every user-layer write: protected-key check, the write, then the audit line (config_audit)."""
     from hermes_cli.config_audit import audited_write
-    backend, home = _route(config_path)
 
     def read_old() -> Any:  # a guard read, like _refuse_redacted_sets'; unreadable refuses the write
         try:
@@ -547,7 +587,7 @@ def _audited_write(config_path: PathLike, changes: Changes) -> None:
         except OSError as exc:
             raise ConfigWriteError(f"{config_path} could not be read before writing: {exc}") from exc
 
-    audited_write(config_path, changes, read_old, lambda: backend.write_changes(home, changes))
+    audited_write(config_path, changes, read_old, lambda: _write(config_path, changes))
 
 
 def _refuse_redacted_sets(config_path: PathLike, sets: Mapping[str, Any]) -> None:

@@ -35,6 +35,14 @@ class _SessionStore:
     def _save(self):
         self.save_calls += 1
 
+    def adopt_compression_child(self, session_key, parent_session_id, child_session_id):
+        entry = self._entries.get(session_key)
+        if entry is None or entry.session_id != parent_session_id:
+            return False
+        entry.session_id = child_session_id
+        self._save()
+        return True
+
     def _record_gateway_session_peer(self, session_id, session_key, source):
         # #55300 records the child's gateway peer metadata after a compression
         # split; the fake tracks the call so tests can assert it fired.
@@ -143,10 +151,10 @@ def _install_compression_failure_agent(monkeypatch, agent_cls=_CompressionThenFa
     monkeypatch.setattr(gateway_run, "_load_gateway_config", dict)
     monkeypatch.setattr("gateway.stream_consumer.GatewayStreamConsumer", _StreamConsumer)
 
-    from hermes_cli import tools_config
+    from tools import toolsets
     from hermes_cli.plugins import discover_plugins
 
-    monkeypatch.setattr(tools_config, "_get_platform_tools", lambda *_args, **_kwargs: {"core"})
+    monkeypatch.setattr(toolsets, "_get_platform_tools", lambda *_args, **_kwargs: {"core"})
     # The turn's stream-hold check lazily discovers plugins; do that one-time cold load here so
     # the 2s hang bound in _run_compression_failure_turn times the turn, not plugin import.
     discover_plugins()

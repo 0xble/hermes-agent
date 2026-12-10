@@ -98,7 +98,7 @@ async def _fyi_task_resolved(runner, source, task_id, origin_address, original_a
 
 async def inventory(runner, source, state) -> list[dict]:
     from cron.jobs import list_jobs, is_terminal_job
-    from tools.async_delegation import retirement_inventory
+    from agent.subagents.background import retirement_inventory
     from tools.process_registry import process_registry
 
     sid, key = state["session_id"], state["session_key"]
@@ -460,7 +460,7 @@ async def transfer(runner, source, state, item, dest):
         if before == json.dumps(readback) and (old_address in before or old_delivery in before):
             raise RuntimeError(f"Cron {job_id} has no supported movable destination")
     elif kind == "delegation":
-        from tools.async_delegation import transfer_retirement_owner
+        from agent.subagents.background import transfer_retirement_owner
         await asyncio.to_thread(transfer_retirement_owner, item["record"]["delegation_id"],
                                state["session_key"], old_sid, dest["session_key"], new_sid)
     elif kind == "process":

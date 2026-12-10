@@ -56,7 +56,7 @@ async def test_registry_producers_cross_real_admission(tmp_path, monkeypatch, ki
         assert evt['type'] == kind
         # Per-process watchers attach their captured parent pin before injection.
         evt.setdefault('parent_session_id', process.parent_session_id)
-        from tools.process_registry_notifications import format_process_notification
+        from agent.completion_notices.rendering import format_process_notification
         text = format_process_notification(evt)
         assert text and not text.startswith('/')
         assert await runner._inject_watch_notification(text, evt) is True

@@ -10,7 +10,7 @@ import time
 import pytest
 
 from tools.process_registry import ProcessRegistry, ProcessSession
-from tools.process_registry_notifications import format_process_notification
+from agent.completion_notices.rendering import format_process_notification
 
 
 @pytest.mark.platforms("posix")

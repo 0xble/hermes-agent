@@ -19,7 +19,7 @@ Layers under test:
 import queue
 import time
 
-from tools.process_registry import ProcessRegistry
+from terminal_backends.process_registry import ProcessRegistry
 
 
 def _make_registry():
@@ -56,7 +56,7 @@ def _delegation_event(session_key="", restored=False, delegation_id="d1"):
 
 def test_restore_stamps_restored_flag(tmp_path, monkeypatch):
     """Every durable completion re-enqueued at startup carries restored=True."""
-    import tools.async_delegation as ad
+    import agent.subagents.background as ad
 
     ad._reset_for_tests()
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))

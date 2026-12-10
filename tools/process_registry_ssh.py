@@ -255,7 +255,7 @@ class SSHProcessMixin:
 
     def _ssh_environment(self, session):
         if session.env_ref is None:
-            from tools.environments.ssh import SSHEnvironment
+            from terminal_backends.ssh import SSHEnvironment
             # Never consult nodes.default or a mutable named-node registry here.
             session.env_ref = SSHEnvironment(host=session.ssh_binding.ssh, user="", sync_files=False)
             from tools.nodes import Node

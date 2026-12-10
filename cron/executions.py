@@ -92,6 +92,12 @@ _PRUNABLE_DELIVERY = (
     " AND COALESCE({t}delivery_status, '') NOT IN ('pending','delivering')"
     " AND {t}delivery_status_provisional=0"
 )
+# Every write on this file waits out another writer this long before raising ``database is
+# locked``. The gateway and each restart-safe worker share the file, and a burst of synchronous
+# commits can hold the lock past ``open_db``'s 5 s default: the dispatch receipt then failed (the
+# occurrence was not run that tick) and a finished run's receipt was booked ``failed``. One
+# adoption grace, so gateway writes get the same budget as the worker's adoption retry.
+LEDGER_BUSY_TIMEOUT_MS = int(HANDOFF_ADOPTION_GRACE_SECONDS * 1000)
 _lock = threading.RLock()
 _PROCESS_ID = uuid.uuid4().hex
 
@@ -107,7 +113,8 @@ def _connect() -> sqlite3.Connection:
 
     path = EXECUTIONS_FILE or (get_hermes_home().resolve() / "cron" / "executions.db")
     _ensure_cron_dir(path.parent)
-    return open_db(path, db_label="cron/executions.db", synchronous_full=True, initialize=_initialize_schema)
+    return open_db(path, db_label="cron/executions.db", busy_timeout_ms=LEDGER_BUSY_TIMEOUT_MS,
+                   synchronous_full=True, initialize=_initialize_schema)
 
 
 def _initialize_schema(conn: sqlite3.Connection) -> None:
@@ -661,8 +668,9 @@ def create_execution(
              running_code_sha(), execution_id),
         )
         record = _fetch(conn, execution_id)
+    assert record is not None
     _emit_execution_state(record)
-    return record  # type: ignore[return-value]
+    return record
 
 
 def record_missed_execution(job_id: str, *, scheduled_instant: str, error: str) -> dict[str, Any]:

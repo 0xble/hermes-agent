@@ -263,7 +263,7 @@ def test_execution_id_header_leaves_prompt_cache_key_byte_for_byte():
 # ── delegation call site ───────────────────────────────────────────────────────────────────────
 
 def _task_route(provider="custom:openai-proxy", model="gpt-6.2-sol", label="worker"):
-    from tools.delegate_tool_routes import TaskRoute
+    from agent.subagents.routes import TaskRoute
     return TaskRoute(creds={"provider": provider, "model": model}, routing_cfg={}, label=label)
 
 
@@ -369,16 +369,16 @@ def test_managed_delegation_resolution_failure_never_returns_unfenced_route(db, 
     def unresolved(*args):
         raise ValueError("unavailable test provider")
 
-    monkeypatch.setattr("tools.delegate_tool_routes.route_for_config", unresolved)
+    monkeypatch.setattr("agent.subagents.routes.route_for_config", unresolved)
     with pytest.raises(ValueError, match="unavailable test provider"):
         admit_child(_parent(db, SOL), {"goal": "g", "option": "worker"}, 0,
                     _task_route("xai-oauth", "grok-4.3"), "deleg_failed")
 
 
 def test_delegation_durable_resume_keeps_admission_after_reset(db, monkeypatch):
-    from tools.delegate_tool_continue import _durable_spec
+    from agent.subagents.continuation import _durable_spec
     from tools.delegate_tool_quota import resume_pin
-    from tools.delegate_tool_resumable import _spec
+    from agent.subagents.resumable import _spec
 
     admit_child, _ = _delegation(monkeypatch)
     burn_state(IN_WINDOW)

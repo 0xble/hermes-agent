@@ -32,7 +32,7 @@ def test_voice_route_preserves_explicit_delegation_reasoning(
 ):
     from agent import route_binding
     from agent.voice_turn_route import begin_voice_turn_route, end_voice_turn_route
-    from tools.delegate_tool_config import explicit_parent_reasoning
+    from agent.subagents.config import explicit_parent_reasoning
 
     with FakeLLMServer([]) as main, FakeLLMServer([]) as voice:
         context = "128000" if voice_window_ok else "1000"

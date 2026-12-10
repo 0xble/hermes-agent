@@ -29,26 +29,32 @@ from ..conversation.sessions import session_record
 from ._local_lineage import hand_off_conversations, moved_receipts
 from ._routes import (
     _COMPRESSION_LINEAGE_CTE, _ORPHAN_CONTIGUITY_DONORS_SQL, _ORPHAN_LINEAGE_DONOR_SQL, _ORPHANS_SQL,
-    _PEER_BY_KEY_SQL, _PEER_BY_TUPLE_SQL, ROUTE_RETIRED_SQL, apply_telegram_topic_migration, fence_shared_routes,
-    route_retired_params,
+    _PEER_BY_KEY_SQL, _PEER_BY_TUPLE_SQL, ROUTE_RETIRED_MANY_SQL, ROUTE_RETIRED_SQL, ROUTE_SAVE_DELETE_SQL,
+    ROUTE_SAVE_UPSERT_SQL, apply_telegram_topic_migration, fence_shared_routes, route_retired_many_params,
+    route_retired_params, route_save_batches,
 )
 
 __all__ = ["SQLiteRoutingRepository"]
 
 # caplog tests pin the "hermes_state" logger name.
 logger = logging.getLogger("hermes_state")
-# Routing rows for one session_key in every scope. The primary key is (scope, session_key), so a bare
-# ``WHERE session_key = ?`` scanned the whole table inside the unbind write transaction, holding the
-# writer for seconds on a long-lived store. Walking the few distinct scopes through the same index
-# makes each probe a seek.
-_ROUTING_BY_KEY_SQL = (
-    "WITH RECURSIVE scopes(scope) AS ("
-    "SELECT MIN(scope) FROM gateway_routing UNION ALL "
-    "SELECT (SELECT MIN(g.scope) FROM gateway_routing g WHERE g.scope > scopes.scope) "
-    "FROM scopes WHERE scopes.scope IS NOT NULL) "
-    "{action} FROM gateway_routing "
-    "WHERE scope IN (SELECT scope FROM scopes WHERE scope IS NOT NULL) AND session_key = ?"
-)
+
+# How many routes one save statement carries. Binding the whole index as a single ``:wanted`` parameter
+# makes ``json_each`` materialise all of it at once; 5,000 routes a statement keeps the statement count
+# in single digits without holding the index a second time.
+_SAVE_BATCH = 5_000
+
+
+def _topic_binding_from_row(row) -> TopicBinding:
+    """Build a ``TopicBinding`` from a ``SELECT *`` row, dropping columns this build does not know.
+
+    ``state.db`` is user-owned and may carry columns written by a newer or downstream schema.
+    Passing one to the frozen dataclass raises ``TypeError``; the gateway callers surface that
+    only at ``DEBUG`` and give up, so every binding verb (auto-rename, ``/topic restore``, heal
+    paths) silently stops working.
+    """
+    known = TopicBinding.__dataclass_fields__
+    return TopicBinding(**{key: value for key, value in dict(row).items() if key in known})
 
 
 class SQLiteRoutingRepository:
@@ -98,13 +104,15 @@ class SQLiteRoutingRepository:
         return found
 
     def _delete_routing_entries_for_sessions(self, session_ids: set[str]) -> int:
-        """Drop ``gateway_routing`` rows pointing at any of *session_ids*."""
-        doomed = [(scope, key) for scope, key, _ in self._routing_entries_for_sessions(session_ids)]
-        if not doomed:
+        """Drop ``gateway_routing`` rows pointing at any of *session_ids*. The read only decides whether
+        to write: the delete matches on the row's current entry inside its own write, so a route a
+        concurrent save re-pointed at a live session between the read and the delete survives."""
+        if not self._routing_entries_for_sessions(session_ids):
             return 0
-        self._store.holder()._write_sql(
-            "DELETE FROM gateway_routing WHERE scope = ? AND session_key = ?", doomed, many=True)
-        return len(doomed)
+        return self._store.holder()._write_rowcount(
+            "DELETE FROM gateway_routing WHERE (CASE WHEN json_valid(entry_json) THEN"
+            " CASE WHEN json_type(entry_json) = 'object' THEN json_extract(entry_json, '$.session_id') END END)"
+            " IN (SELECT value FROM json_each(?))", (json.dumps(sorted(session_ids)),))
 
     # ── writes ──────────────────────────────────────────────────────────────
 
@@ -154,40 +162,41 @@ class SQLiteRoutingRepository:
         stored private row stays byte-exact and a private entry is never written."""
         from persistence.gateway.routing import route_namespace
         now = time.time()
-        # Unpaired surrogates stay a bind-time UnicodeEncodeError, so the caller falls back to sessions.json.
-        payload = json.dumps({k: {"entry": v, "ns": route_namespace(k)} for k, v in entries.items() if k and v},
-                             ensure_ascii=False)
-        params = {**route_retired_params("", "", now), "scope": routing_scope, "payload": payload}
-        wanted = ("WITH wanted AS (SELECT key, json_extract(value, '$.entry') AS entry, "
-                  "json_extract(value, '$.ns') AS ns FROM json_each(:payload)) ")
-        retired = ROUTE_RETIRED_SQL.replace(":entry", "wanted.entry").replace(":ns", "wanted.ns")
+        routes = [(k, v) for k, v in entries.items() if k and v]
+        # Every payload is serialised before the write starts: the transaction below is a fixed
+        # handful of set statements per _SAVE_BATCH routes and fetches no route into Python.
+        batches = route_save_batches(routes, _SAVE_BATCH)
+        keys = json.dumps([k for k, _ in routes])
 
         def _do(conn):
             from agent.incognito import any_incognito_sessions
             from hermes_state_incognito import private_write
-            write_params = params
+            write_batches, write_keys = batches, keys
             if any_incognito_sessions():
-                # The all-public path stays SQL-only.
+                # The all-public path stays SQL-only. During a private interval preserve stored
+                # private rows byte-exact and keep private incoming entries out of the payload,
+                # including the delete set (they are merged back as protected rows).
                 protected = {row[0]: row[1] for row in conn.execute(
                     "SELECT session_key, entry_json FROM gateway_routing WHERE scope = ?", (routing_scope,))
                     if private_write((row[0], row[1]))}
-                public = {key: value for key, value in entries.items()
-                          if key and value and key not in protected and not private_write((key, value))}
+                public = {key: value for key, value in routes
+                          if key not in protected and not private_write((key, value))}
                 public.update(protected)
-                write_params = {**params, "payload": json.dumps(
-                    {key: {"entry": value, "ns": route_namespace(key)} for key, value in public.items()},
-                    ensure_ascii=False)}
-            conn.execute("DELETE FROM gateway_routing WHERE scope = :scope "
-                         "AND session_key NOT IN (SELECT key FROM json_each(:payload))", write_params)
-            conn.execute(
-                wanted + "INSERT INTO gateway_routing (scope, session_key, entry_json, updated_at) "
-                "SELECT :scope, key, entry, :now FROM wanted WHERE NOT " + retired +
-                " ON CONFLICT(scope, session_key) DO UPDATE SET "
-                "entry_json=excluded.entry_json, updated_at=excluded.updated_at "
-                "WHERE gateway_routing.entry_json IS NOT excluded.entry_json", write_params)
-            return {row[0] for row in conn.execute(
-                wanted + "SELECT key FROM wanted WHERE NOT EXISTS ("
-                "SELECT 1 FROM gateway_routing WHERE scope = :scope AND session_key = wanted.key)", write_params)}
+                save_routes = list(public.items())
+                write_batches = route_save_batches(save_routes, _SAVE_BATCH)
+                write_keys = json.dumps([key for key, _ in save_routes])
+            # The predicate is re-judged every save (a fence can land between two saves), so an
+            # unchanged route that was since retired still leaves the index.
+            retired: list[str] = []
+            for wanted in write_batches:
+                retired += json.loads(
+                    conn.execute(ROUTE_RETIRED_MANY_SQL, route_retired_many_params(wanted, now)).fetchone()[0])
+            skip = json.dumps(retired)
+            conn.execute(ROUTE_SAVE_DELETE_SQL, {'scope': routing_scope, 'keys': write_keys, 'retired': skip})
+            for wanted in write_batches:
+                conn.execute(ROUTE_SAVE_UPSERT_SQL,
+                             {'scope': routing_scope, 'now': now, 'wanted': wanted, 'retired': skip})
+            return set(retired)
         with translated():
             holder = self._store.holder()
             return holder._execute_write(_do, skip_result=set())
@@ -380,7 +389,11 @@ class SQLiteRoutingRepository:
             artifacts.remove_for(outcome.removed_ids)
         kept = {str(sid) for sid in outcome.skipped_guarded}
         routing_deleted = sum(1 for _, _, sid in routed_before if sid not in kept)
-        return NeverActivePrune(outcome.deleted, routing_deleted, len(kept), tuple(sorted(ids - kept)), tuple(sorted(outcome.removed_ids)))
+        return NeverActivePrune(
+            outcome.deleted, routing_deleted, len(kept),
+            tuple(SessionId(sid) for sid in sorted(ids - kept)),
+            tuple(sorted(outcome.removed_ids)),
+        )
 
     def sweep_routing_entries_for_sessions(self, session_ids: Iterable[str]) -> int:
         with translated():
@@ -524,145 +537,7 @@ class SQLiteRoutingRepository:
                 # The binding's session_id references sessions(id): a missing row fails the foreign key.
                 if "FOREIGN KEY" not in str(exc):
                     raise
-                raise SessionRowMissing(session_id) from exc
-
-    def unbind_session_peer(self, session_key: str, expected_session_id: str) -> bool:
-        def _do(conn):
-            rows = conn.execute(_ROUTING_BY_KEY_SQL.format(action="SELECT entry_json"),
-                                (session_key,)).fetchall()
-            if any(json.loads(row[0]).get("session_id") != expected_session_id for row in rows):
-                return False
-            conn.execute(_ROUTING_BY_KEY_SQL.format(action="DELETE"), (session_key,))
-            conn.execute("UPDATE sessions SET session_key = NULL WHERE id = ? AND session_key = ?",
-                         (expected_session_id, session_key))
-            return True
-        with translated():
-            return bool(self._store.holder()._execute_write(_do))
-
-    @staticmethod
-    def _owner(row, reserved: bool = False) -> TopicOwner:
-        return TopicOwner(**{key: row[key] for key in TopicOwner.__dataclass_fields__ if key != "reserved"},
-                          reserved=reserved)
-
-    def reserve_topic_owner(self, *, chat_id: str, owner_key: str, topic_name: str,
-                            profile_name: str = "default") -> TopicOwner:
-        now = time.time()
-        profile_name = normalize_topic_profile_name(profile_name)
-        chat_id, owner_key, topic_name = str(chat_id), str(owner_key), str(topic_name)
-
-        def _do(conn):
-            cur = conn.execute(
-                """INSERT INTO telegram_dm_topic_owners
-                   (profile_name, chat_id, owner_key, thread_id, topic_name, status, created_at, updated_at)
-                   VALUES (?, ?, ?, NULL, ?, 'creating', ?, ?)
-                   ON CONFLICT(profile_name, chat_id, owner_key) DO NOTHING""",
-                (profile_name, chat_id, owner_key, topic_name, now, now),
-            )
-            row = conn.execute(
-                "SELECT * FROM telegram_dm_topic_owners WHERE profile_name = ? AND chat_id = ? AND owner_key = ?",
-                (profile_name, chat_id, owner_key),
-            ).fetchone()
-            if row is None:
-                raise RuntimeError("Telegram topic owner reservation disappeared")
-            return self._owner(row, reserved=bool(cur.rowcount))
-        with translated():
-            return self._store.holder()._execute_write(_do)
-
-    def set_topic_binding_managed_mode(self, *, chat_id: str, thread_id: str, managed_mode: str,
-                                       profile_name: str = "default") -> int:
-        if managed_mode not in {"auto", "automation", "manual", "restored"}:
-            raise ValueError("invalid Telegram topic managed mode")
-        self.prepare_topic_storage()
-        params = (managed_mode, time.time(), normalize_topic_profile_name(profile_name), str(chat_id), str(thread_id))
-        with translated():
-            return int(self._store.holder()._execute_write(lambda conn: conn.execute(
-                """UPDATE telegram_dm_topic_bindings SET managed_mode = ?, updated_at = ?
-                    WHERE profile_name = ? AND chat_id = ? AND thread_id = ?""", params).rowcount, skip_result=0) or 0)
-
-    def activate_topic_owner(self, *, chat_id: str, owner_key: str, thread_id: str, topic_name: str,
-                             profile_name: str = "default") -> TopicOwner | None:
-        profile_name = normalize_topic_profile_name(profile_name)
-        duplicate = False
-        with translated():
-            try:
-                self._store.holder()._write_sql(
-                    """UPDATE telegram_dm_topic_owners
-                          SET thread_id = ?, topic_name = ?, status = 'active', updated_at = ?
-                        WHERE profile_name = ? AND chat_id = ? AND owner_key = ? AND status = 'creating'""",
-                    (str(thread_id), str(topic_name), time.time(), profile_name, str(chat_id), str(owner_key)),
-                )
-            except sqlite3.IntegrityError:
-                duplicate = True  # the owners' unique active-thread index: another owner holds the thread
-        if duplicate:
-            holder = self.get_topic_owner_for_thread(chat_id=str(chat_id), thread_id=str(thread_id),
-                                                     profile_name=profile_name)
-            canonical = holder.owner_key if holder is not None else None
-            self.set_topic_owner_state(chat_id=str(chat_id), owner_key=str(owner_key), status="conflict",
-                                       canonical_owner_key=canonical, profile_name=profile_name)
-            raise TopicOwnerConflict(str(owner_key), str(thread_id), canonical) from None
-        return self.get_topic_owner(chat_id=str(chat_id), owner_key=str(owner_key), profile_name=profile_name)
-
-    def share_topic_owner(self, *, chat_id: str, owner_key: str, canonical_owner_key: str, topic_name: str,
-                          profile_name: str = "default") -> TopicOwner | None:
-        profile_name = normalize_topic_profile_name(profile_name)
-        with translated():
-            self._store.holder()._write_sql(
-                """UPDATE telegram_dm_topic_owners
-                      SET thread_id = NULL, topic_name = ?, status = 'active',
-                          canonical_owner_key = ?, updated_at = ?
-                    WHERE profile_name = ? AND chat_id = ? AND owner_key = ?
-                      AND status IN ('creating', 'conflict', 'retired')""",
-                (str(topic_name), str(canonical_owner_key), time.time(), profile_name, str(chat_id), str(owner_key)),
-            )
-        return self.get_topic_owner(chat_id=str(chat_id), owner_key=str(owner_key), profile_name=profile_name)
-
-    def set_topic_owner_state(self, *, chat_id: str, owner_key: str, status: str,
-                              canonical_owner_key: str | None = None,
-                              profile_name: str = "default") -> TopicOwner | None:
-        if status not in {"unresolved", "retired", "conflict", "active"}:
-            raise ValueError("invalid Telegram topic owner state")
-        profile_name = normalize_topic_profile_name(profile_name)
-        with translated():
-            self._store.holder()._write_sql(
-                """UPDATE telegram_dm_topic_owners SET status = ?, canonical_owner_key = ?, updated_at = ?
-                    WHERE profile_name = ? AND chat_id = ? AND owner_key = ?""",
-                (status, canonical_owner_key, time.time(), profile_name, str(chat_id), str(owner_key)),
-            )
-        return self.get_topic_owner(chat_id=str(chat_id), owner_key=str(owner_key), profile_name=profile_name)
-
-    def record_topic_icon(self, *, chat_id: str, thread_id: str, custom_emoji_id: str | None, emoji: str | None,
-                          owner: str = "auto", profile_name: str = "default") -> None:
-        if owner not in {"auto", "manual"}:
-            raise ValueError("owner must be auto or manual")
-        self.prepare_topic_storage()  # the icon tables are created on first write, as the topic owners are
-        with translated():
-            self._store.holder()._write_sql("""
-                INSERT INTO telegram_topic_icon_state(profile_name,chat_id,thread_id,custom_emoji_id,emoji,owner,updated_at)
-                VALUES(?,?,?,?,?,?,?) ON CONFLICT(profile_name,chat_id,thread_id) DO UPDATE SET
-                custom_emoji_id=excluded.custom_emoji_id, emoji=excluded.emoji, owner=excluded.owner,
-                updated_at=excluded.updated_at
-            """, (normalize_topic_profile_name(profile_name), str(chat_id), str(thread_id), custom_emoji_id, emoji,
-                  owner, time.time()))
-
-    def record_topic_icon_history(self, *, chat_id: str, emoji: str, custom_emoji_id: str | None = None,
-                                  profile_name: str = "default") -> None:
-        profile_name, chat_id = normalize_topic_profile_name(profile_name), str(chat_id)
-        self.prepare_topic_storage()  # the icon tables are created on first write, as the topic owners are
-
-        def _do(conn):
-            conn.execute("INSERT INTO telegram_topic_icon_history(profile_name,chat_id,emoji,custom_emoji_id,selected_at) "
-                         "VALUES(?,?,?,?,?)", (profile_name, chat_id, str(emoji), custom_emoji_id, time.time()))
-            conn.execute(
-                """DELETE FROM telegram_topic_icon_history
-                   WHERE profile_name=? AND chat_id=? AND rowid NOT IN (
-                       SELECT rowid FROM telegram_topic_icon_history
-                       WHERE profile_name=? AND chat_id=?
-                       ORDER BY selected_at DESC, rowid DESC LIMIT ?
-                   )""",
-                (profile_name, chat_id, profile_name, chat_id, TOPIC_ICON_HISTORY_LIMIT),
-            )
-        with translated():
-            self._store.holder()._execute_write(_do)
+                raise SessionRowMissing(SessionId(session_id)) from exc
 
     # ── reads ───────────────────────────────────────────────────────────────
 
@@ -870,7 +745,7 @@ class SQLiteRoutingRepository:
                     SELECT * FROM telegram_dm_topic_bindings
                     WHERE profile_name = ? AND chat_id = ? AND thread_id = ?
                     """, (profile_name, str(chat_id), str(thread_id)))
-        return TopicBinding(**dict(row)) if row else None
+        return _topic_binding_from_row(row) if row else None
 
     def list_topic_bindings_for_chat(self, *, chat_id: str, profile_name: str = "default") -> tuple[TopicBinding, ...]:
         profile_name = normalize_topic_profile_name(profile_name)
@@ -880,7 +755,7 @@ class SQLiteRoutingRepository:
                 "ORDER BY updated_at DESC",
                 (profile_name, str(chat_id)),
             )
-        return tuple(TopicBinding(**dict(row)) for row in rows)
+        return tuple(_topic_binding_from_row(row) for row in rows)
 
     def get_topic_binding_for_session(self, *, session_id: str) -> TopicBinding | None:
         with translated():
@@ -888,7 +763,7 @@ class SQLiteRoutingRepository:
                     SELECT * FROM telegram_dm_topic_bindings
                     WHERE session_id = ?
                     """, (str(session_id),))
-        return TopicBinding(**dict(row)) if row else None
+        return _topic_binding_from_row(row) if row else None
 
     def is_session_linked_to_topic(self, *, session_id: str) -> bool:
         with translated():

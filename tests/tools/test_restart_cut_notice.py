@@ -5,7 +5,7 @@ import pytest
 
 from tools import async_delegation as ad
 from tools.delegation_resume import stamp_resume_availability
-from tools.process_registry_notifications import _format_async_delegation
+from agent.completion_notices.rendering import _format_async_delegation
 
 
 @pytest.fixture(autouse=True)
@@ -123,7 +123,7 @@ def test_live_cut_completion_preserves_unit_indexes_for_notice_and_resume(tmp_pa
     import queue
     import threading
     from tools import async_delegation as ad
-    from tools.delegate_tool_registry import _handle_control_action
+    from agent.subagents.registry import _handle_control_action
     from tools.process_registry import process_registry
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))

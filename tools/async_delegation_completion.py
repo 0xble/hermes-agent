@@ -83,7 +83,7 @@ def _checkpoint_results(task, result, recorded):
             for key in ("subagent_id", "live_transcript"):
                 if current.get(key) is not None:
                     child[key] = current[key]
-            from tools.delegate_tool_auto_resume import waiting_on_resume
+            from agent.subagents.auto_resume import waiting_on_resume
             if waiting_on_resume(current) or waiting_on_resume(child):
                 child["status"] = "waiting_to_resume"
         if transcripts.get(str(index)) and not child.get("live_transcript"):
@@ -92,7 +92,7 @@ def _checkpoint_results(task, result, recorded):
         recovered.append(child)
     if recovered:
         # A crashed aggregator never applied the ordinary result's static summary ceiling.
-        from tools.delegate_tool_results import _apply_summary_budget
+        from agent.subagents.results import _apply_summary_budget
         _apply_summary_budget(recovered, None)
     if task.get("is_batch"):
         error = result.get("error") or "No terminal result was recorded for this child; outcome unknown."

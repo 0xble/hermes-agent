@@ -25,7 +25,7 @@ import pytest
 
 from tools import async_delegation as ad
 from tools import delegation_resume as dr
-from tools.delegate_tool import _handle_control_action, delegate_task
+from agent.subagents.spawn import _handle_control_action, delegate_task
 
 
 @pytest.fixture(autouse=True)
@@ -352,7 +352,7 @@ def test_resume_action_returns_brief_and_spawns_nothing(monkeypatch):
     did = _dispatch_row("deleg_action_ok")
     _mark(did, "unknown")
 
-    import tools.delegate_tool_dispatch as dtd
+    import agent.subagents.batch as dtd
 
     def _explode(*a, **k):  # pragma: no cover - must never run
         raise AssertionError("action='resume' must not reach spawn machinery")

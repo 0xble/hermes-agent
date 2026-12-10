@@ -180,7 +180,7 @@ def _apply_async_support(proc_session, result_data, notify_on_complete, watch_pa
     if not (notify_on_complete or watch_patterns):
         return notify_on_complete, watch_patterns
     from gateway.session_context import async_delivery_supported, get_session_env
-    from tools.environments.sandbox_scope import hosted_scope
+    from terminal_backends.hosted_scope import hosted_scope
 
     # A hosted agent's process is invisible outside its scope, and no notification consumer binds
     # that scope (the gateway watcher and every drain pass over it), so its notice could never land.
@@ -206,7 +206,7 @@ def handoff_process(session_id: str, args: dict, task_id: Optional[str]) -> dict
     process has none."""
     from gateway.session_context import async_delivery_supported, get_session_env
     from tools.process_registry import process_registry, _MAX_HANDOFFS_PER_CHILD
-    from tools.delegate_tool_registry import _active_subagents, _active_subagents_lock
+    from agent.subagents.registry import _active_subagents, _active_subagents_lock
     from tools.terminal_tool import _resolve_container_task_id
     with _active_subagents_lock:
         record = _active_subagents.get(str(task_id or ""))
@@ -288,7 +288,7 @@ def _annotate_launch_hint(
 
 def _annotate_cwd_fallback(proc_session, result_data: dict, requested_cwd: str) -> None:
     """Report when the spawner substituted a fallback for a dead cwd."""
-    from tools.environments.local import _msys_to_windows_path
+    from terminal_backends.local import _msys_to_windows_path
 
     used = getattr(proc_session, "cwd", None)
     if used and used not in (requested_cwd, _msys_to_windows_path(requested_cwd)):
@@ -316,7 +316,7 @@ def spawn_background_process(
     Never inline-polls ``is_interrupted()``: the spawn detaches and returns
     exit_code 0 immediately, so the stale-interrupt kill cannot occur here.
     """
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
     from agent.delegation_context import is_delegated_child_context
 
     if survive_restart and is_delegated_child_context():
@@ -458,12 +458,12 @@ def yield_to_background_handler(
     if env_type != "local":
         return None
 
-    def _handler(proc, output_so_far: str) -> dict:
-        from tools.process_registry import process_registry
+    def _handler(proc, output_so_far: str, held_back: str) -> dict:
+        from terminal_backends.process_registry import process_registry
         session = process_registry.adopt_local(
             proc, command=command, cwd=cwd, task_id=effective_task_id,
             owner_task_id=task_id or effective_task_id, session_key=session_key,
-            output_so_far=output_so_far)
+            output_so_far=output_so_far + held_back)
         _stamp_routing_if_gateway(process_registry, session, session_key)
         logger.info("foreground command yielded to background as %s (pid %s)", session.id, session.pid)
         return {

@@ -40,7 +40,7 @@ def budget(mode):
 def archive_transport(peers, monkeypatch):
     # These peers have separate namespaces, not the controller's spillover mount.
     monkeypatch.setattr("tools.tool_result_storage._sandbox_visible_spillover_path", lambda *args: None)
-    from tools.environments.ssh import SSHEnvironment
+    from terminal_backends.ssh import SSHEnvironment
 
     roots = peers[0]
     initialize = SSHEnvironment.__init__

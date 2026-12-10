@@ -23,9 +23,9 @@ def insert_session_row_in_transaction(
     from persistence.sqlite.conversation._store.retirement import RETIRED_PREFIX
     # A delayed constructor/accounting backfill must not recreate a deleted session
     # beside its durable tombstone (the exact delete retry would then report a stale
-    # success while a fresh delete collides with the existing marker). The id is bound to SQLite before
-    # its fence key is derived, so an unsupported identifier keeps the store's own binding refusal.
-    conn.execute('SELECT 1 FROM sessions WHERE id=?', (session_id,))
+    # success while a fresh delete collides with the existing marker).
+    # Bind the id before deriving its fence key so an unsupported identifier keeps the store's refusal.
+    prior = conn.execute('SELECT parent_session_id FROM sessions WHERE id=?', (session_id,)).fetchone()
     if any(conn.execute('SELECT 1 FROM state_meta WHERE key=?', (RETIRED_PREFIX + sid,)).fetchone()
            for sid in (session_id, parent_session_id) if sid):
         raise AuthorityRefusal('not_found')
@@ -84,7 +84,7 @@ def insert_session_row_in_transaction(
                    THEN NULL
                    ELSE sessions.system_prompt
                END,
-""" + _UPSERT_KEEP_EXISTING_SQL,
+    """ + _UPSERT_KEEP_EXISTING_SQL,
         (
             session_id, source, source, user_id, session_key, chat_id, chat_type, thread_id, model,
             json.dumps(model_config) if model_config else None, system_prompt_hash,
@@ -96,7 +96,9 @@ def insert_session_row_in_transaction(
         from persistence.sqlite.conversation._store.core import _delete_prompt_if_unreferenced
         _delete_prompt_if_unreferenced(conn, system_prompt_hash)
     if parent_session_id:
-        _inherit_parent_session_metadata(conn, session_id)
+        # The upsert keeps an existing parent edge, so a row that already had one is a re-upsert
+        # (the legacy server repeats it on every submit): its NULL membership is then the user's auto.
+        _inherit_parent_session_metadata(conn, session_id, inherit_project=prior is None or prior[0] is None)
     # The upsert may have just filled a compression tip's created_source (update_token_counts).
     from persistence.sqlite.conversation._store.compression import stamp_compression_ancestors
     stamp_compression_ancestors(conn, session_id)

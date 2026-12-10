@@ -83,6 +83,7 @@ async def worker_request(connection, ref, params, *, operation):
     claim = await _claim(connection, params)
     authority = connection.authority
     if operation == 'register':
+        require_serving(authority)
         authority._require_admission_open()
     scope = {key: params[key] for key in ('execution_id', 'session_id', 'generation')}
     if operation == 'register':

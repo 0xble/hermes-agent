@@ -55,6 +55,7 @@ from tests.e2e.core.security._helpers import (
     run_python,
     write_home,
 )
+from tests.fixtures.child_env import prebuilt_tui_env
 
 pytestmark = [
     pytest.mark.skipif(sys.platform == "win32", reason="process groups + POSIX loopback listeners"),
@@ -253,7 +254,7 @@ def _resume(home: Path, sid: str) -> tuple[subprocess.CompletedProcess, dict | N
         ["--tui", "--resume", sid], home, timeout=90,
         # The probe tests attachment, not a fresh PM/Node installation. The launcher's
         # supported runtime override keeps downloads outside the attachment deadline.
-        extra_env={"HERMES_TUI_DIR": str(home.parent / "tui-probe"), "HERMES_NODE": node,
+        extra_env={**prebuilt_tui_env(home.parent / "tui-probe"), "HERMES_NODE": node,
                    "HERMES_DISABLE_LAZY_INSTALLS": "1", "ATTACH_PROBE_OUT": str(out)})
     handoff = json.loads(out.read_text(encoding="utf-8")) if out.exists() else None
     return result, handoff

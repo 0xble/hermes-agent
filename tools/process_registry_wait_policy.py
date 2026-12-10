@@ -113,9 +113,9 @@ def _caller_receives_completion(session) -> bool:
     suppressed unless handed off or ``delegation.surface_child_process_notifications`` is on). Fails
     closed: an unbound caller cannot prove ownership of a keyed process."""
     from gateway.session_context import get_session_env
-    from tools.environments.sandbox_scope import producer_fields
-    from tools.process_registry import ProcessRegistry
-    from tools.process_registry_notifications import should_surface_notification
+    from terminal_backends.hosted_scope import producer_fields
+    from terminal_backends.process_registry import ProcessRegistry
+    from agent.completion_notices.rendering import should_surface_notification
     caller_key = get_session_env("HERMES_SESSION_KEY", "")
     evt = {"type": "completion", "session_id": session.id, "session_key": session.session_key,
            "task_id": session.task_id, "owner_task_id": session.owner_task_id,
@@ -162,7 +162,7 @@ def apply_wait_poll_policy(action: str, session_id: str, result: dict) -> dict:
     """Post-process one ``process_manage`` session action result (see module docstring)."""
     if not isinstance(result, dict) or not _enabled():
         return result
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
     # The action already gathered backend state. In particular a wait timeout
     # must not start another synchronous SSH refresh while shaping its result.
     session = process_registry._lookup_session(session_id)
@@ -189,7 +189,7 @@ def apply_wait_poll_policy(action: str, session_id: str, result: dict) -> dict:
             # was queued, so hand back the exit itself instead of promising a message.
             _forget(session.id)
             if action == "wait":
-                from tools.process_registry_wait import consume_settled_exit
+                from terminal_backends.process_registry_wait import consume_settled_exit
                 return consume_settled_exit(process_registry, session_id, session) or result
             return process_registry.poll(session_id)
         _promote(process_registry, session)

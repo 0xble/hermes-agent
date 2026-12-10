@@ -11,10 +11,10 @@ import pytest
 from gateway.run_shutdown import GatewayShutdownMixin
 from tests.gateway.restart_test_helpers import make_restart_runner
 from tools import async_delegation as ad
-from tools.delegate_tool_registry import _handle_control_action
+from agent.subagents.registry import _handle_control_action
 from tools.delegation_resume import is_trusted_restart_cut
 from tools.process_registry import process_registry
-from tools.process_registry_notifications import _format_async_delegation
+from agent.completion_notices.rendering import _format_async_delegation
 
 
 @pytest.mark.parametrize("reason", [

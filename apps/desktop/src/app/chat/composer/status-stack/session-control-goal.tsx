@@ -156,12 +156,12 @@ export const SessionControlGoalSection = memo(function SessionControlGoalSection
 
   const iconClass =
     visibleState === 'paused' && goal.last_verdict === 'blocked'
-      ? 'text-red-500'
+      ? 'text-ds-danger'
       : visibleState === 'done'
         ? 'text-muted-foreground/70'
         : visibleState === 'active'
-          ? 'text-emerald-500'
-          : 'text-amber-500'
+          ? 'text-ds-success'
+          : 'text-ds-warning'
 
   const stateLabel =
     visibleState === 'paused' && goal.last_verdict === 'blocked'

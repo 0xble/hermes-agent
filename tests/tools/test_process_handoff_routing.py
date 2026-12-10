@@ -19,7 +19,7 @@ import pytest
 from gateway.session_context import scoped_current_session_id, set_session_vars, clear_session_vars
 from tests.waiting import async_wait_until
 from tools import delegate_tool, process_registry as processes
-from tools.process_registry_wait import completion_reaches_session
+from terminal_backends.process_registry_wait import completion_reaches_session
 from tools.registry import registry as tools
 from tools.terminal_tool import terminal_tool  # imported to register the real terminal handler
 from tests.fixtures.storage_read import session_row
@@ -126,7 +126,7 @@ def test_handoff_survives_child_cleanup_and_transfers_completion(
     assert proc is not None
     assert child.closed and not proc.exited
     assert entry["handed_off_processes"][0]["session_id"] == proc.id
-    from tools.process_registry_notifications import _process_accounting_lines
+    from agent.completion_notices.rendering import _process_accounting_lines
     from gateway.run import _parse_session_key
     assert "Handed off to you:" in "\n".join(_process_accounting_lines(entry))
     parsed_route = _parse_session_key(proc.session_key)
@@ -143,7 +143,7 @@ def test_handoff_survives_child_cleanup_and_transfers_completion(
     assert len([w for w in reg.pending_watchers if w["session_id"] == proc.id]) == 1
 
     if nested:
-        from tools.delegate_tool import _register_subagent, _unregister_subagent
+        from agent.subagents.spawn import _register_subagent, _unregister_subagent
         grandparent = _Parent("grandparent-durable")
         parent._delegate_parent_ref = weakref.ref(grandparent)
         _register_subagent({"subagent_id": parent._current_task_id, "agent": parent})

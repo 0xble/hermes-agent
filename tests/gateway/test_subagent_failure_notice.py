@@ -5,7 +5,7 @@ Covers the Aug 2026 community report: a delegate_task child that dies
 with tool_progress off — the parent model saw the error but the human never
 did. Now:
 
-- ``tools.delegate_tool.format_subagent_failure_line`` renders one clean,
+- ``agent.subagents.spawn.format_subagent_failure_line`` renders one clean,
   human-readable line (no tracebacks/JSON walls).
 - ``TurnRunner.progress_callback`` intercepts ``subagent.complete`` events
   with a terminal failure status FIRST (before every progress-queue gate)
@@ -18,7 +18,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from gateway.turn_context import TurnContext
-from tools.delegate_tool import (
+from agent.subagents.spawn import (
     SUBAGENT_FAILURE_STATUSES,
     _clean_error_text,
     format_subagent_failure_line,
@@ -224,7 +224,7 @@ class TestClaimEvaluatedOncePerFailure:
 
     def _relay_into(self, runner, spinner=None):
         from types import SimpleNamespace
-        from tools.delegate_tool_progress import _build_child_progress_callback
+        from agent.subagents.progress import _build_child_progress_callback
         parent = SimpleNamespace(_delegate_spinner=spinner, tool_progress_callback=runner.progress_callback)
         return _build_child_progress_callback(0, "Review candidate c665c6b2d03f", parent, 1,
                                               session_ref={"session_id": "child-1"})

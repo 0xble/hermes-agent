@@ -84,7 +84,7 @@ async def test_promoted_watch_completion_has_a_delivery_owner(monkeypatch, budge
 
 @pytest.mark.asyncio
 async def test_unrouted_promotion_keeps_its_queue_consumer_contract(monkeypatch):
-    from tools.process_registry_notifications import acknowledge_survivor_notifications
+    from agent.completion_notices.rendering import acknowledge_survivor_notifications
 
     executed = []
     runner, adapter, authority, source = await owned_route(monkeypatch, executed)
@@ -276,7 +276,7 @@ async def test_empty_completion_notice_is_settled(monkeypatch):
     registry = ProcessRegistry()
     monkeypatch.setattr('tools.process_registry.process_registry', registry)
     monkeypatch.setattr(runner, '_load_background_notifications_mode', lambda: 'off')
-    monkeypatch.setattr('tools.process_registry_notifications.format_process_notification', lambda _event: '')
+    monkeypatch.setattr('agent.completion_notices.rendering.format_process_notification', lambda _event: '')
     process = owned_process(runner, source)
     registry._running[process.id] = process
     registry._finish_exited(process, 0)

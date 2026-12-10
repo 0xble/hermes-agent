@@ -217,7 +217,7 @@ def _notif_unowned_event(sid: str, evt: dict, deferred) -> None:
             "Dropping unowned %s notification (origin=%r key=%r) instead of delivering to session %s",
             evt_type, origin, key, sid)
         if is_delegation:
-            from tools.async_delegation import return_completion_offer
+            from agent.subagents.background import return_completion_offer
             return_completion_offer(evt)
 
 
@@ -425,7 +425,7 @@ def _session_owns_live_wakeup_schedule(session: dict) -> bool:
 
 def _session_owns_pending_process_notification(session: dict) -> bool:
     """True while a background process this session started will still report back into it (``notify_on_complete``
-    or ``watch_patterns``): running, or its notice not yet routed (see ``tools.process_registry_awaiting``). The notice
+    or ``watch_patterns``): running, or its notice not yet routed (see ``agent.completion_notices.awaiting``). The notice
     reaches the model only through THIS session's notification poller, and closing the session kills the process
     (``agent_close``), so the reapers must keep it alive. Ownership is the set close() kills by — the agent's raw
     spawning task ids, which keep pre-compression ids after the session key rotates. Bounded by delivery: the session
@@ -434,8 +434,8 @@ def _session_owns_pending_process_notification(session: dict) -> bool:
         # After Stop no notification turn can start until the user's next prompt (``_notif_claim_turn``), so a
         # pending notice is no reason to keep the session: the user's prompt resumes it like any other.
         return False
-    from tools.process_registry import process_registry
-    from tools.process_registry_awaiting import awaits_notification
+    from terminal_backends.process_registry import process_registry
+    from agent.completion_notices.awaiting import awaits_notification
     return awaits_notification(process_registry, _session_process_owners(session))
 
 
@@ -688,8 +688,8 @@ def _notif_poll_kanban_scoped(sid: str, session: dict) -> None:
 
 
 def _notif_defer_event(evt, claim, put=None):
-    from tools.async_delegation import defer_completion_delivery
-    from tools.process_registry import process_registry
+    from agent.subagents.background import defer_completion_delivery
+    from terminal_backends.process_registry import process_registry
     # Only a durable delegation or outbox row has a claim to defer; a process completion's copy is
     # simply re-queued (its survivor lease is refunded by the caller).
     if claim and (evt.get("delegation_id") or evt.get("_delivery_event_id")):
@@ -712,7 +712,7 @@ def _notif_dispatch_event(sid: str, session: dict, evt: dict, text: str, put=Non
     True: admitted and acknowledged. False: not run (claim lost or submit raised). ``"refused"``:
     the execution gate refused the turn; the claim is returned without spending an attempt and the
     event is re-offered through ``put`` (default: the shared completion queue)."""
-    from tools.async_delegation import claim_event_delivery, complete_event_delivery, release_event_delivery
+    from agent.subagents.background import claim_event_delivery, complete_event_delivery, release_event_delivery
     turn_claim = session.get("_notif_turn_claim")
     try:
         claim = claim_event_delivery(evt, "tui-poller")
@@ -733,7 +733,7 @@ def _notif_dispatch_event(sid: str, session: dict, evt: dict, text: str, put=Non
         # Model-facing scaffolding: the process row on the status stack already says it is running,
         # so the wake never paints as a user bubble (Desktop, TUI and the transcript preview all
         # honour ``hidden``). Only what the agent says about the new output is visible.
-        from tools.process_registry_notifications import HEARTBEAT_DISPLAY_KIND
+        from agent.completion_notices.rendering import HEARTBEAT_DISPLAY_KIND
         kwargs = {"display_kind": HEARTBEAT_DISPLAY_KIND}
     from agent.notification_presentation import diagnostic_process_event
     if diagnostic_process_event(evt):
@@ -790,7 +790,7 @@ def _notif_handle_event(sid, session, evt, emitted, registry, fmt, deferred, com
     ``_session_owns_notification_event`` (the post-turn safety net), so lineage resolves once."""
     queue = registry.completion_queue
     evt_type, is_delegation = evt.get("type", "completion"), evt.get("type") == "async_delegation"
-    from tools.environments.sandbox_scope import event_visible
+    from terminal_backends.hosted_scope import event_visible
     if not event_visible(evt) or not owned and _notification_event_belongs_elsewhere(sid, session, evt):
         if deferred is not None:
             deferred.append(evt)
@@ -810,7 +810,7 @@ def _notif_handle_event(sid, session, evt, emitted, registry, fmt, deferred, com
     if is_delegation:
         # Before the status row below: a terminal result whose durable ownership is unproven
         # is held (or a proven loser discarded), never shown.
-        from tools.async_delegation import resolve_event_ownership
+        from agent.subagents.background import resolve_event_ownership
         if not resolve_event_ownership(evt):
             return True
     text = fmt(evt)
@@ -819,7 +819,7 @@ def _notif_handle_event(sid, session, evt, emitted, registry, fmt, deferred, com
     # Emit once per dedup key: a re-queued completion would otherwise re-emit every 0.5s while the session is busy,
     # while distinct watch_match events from one process must stay visible.
     dedup_key = _notification_event_dedup_key(evt)
-    from tools.process_registry_notifications import acknowledge_survivor_notifications
+    from agent.completion_notices.rendering import acknowledge_survivor_notifications
     claim_survivor = getattr(registry, "claim_survivor_completion", None)
     if evt_type == "completion" and claim_survivor is not None and not claim_survivor(evt.get("session_id", "")):
         # UI dedup is not admission: fence every attempt, including stale queued offers.
@@ -836,7 +836,7 @@ def _notif_handle_event(sid, session, evt, emitted, registry, fmt, deferred, com
         peer_backoff = session.get("_notification_peer_backoff")
         if peer_backoff is not None:
             peer_backoff.pop(dedup_key, None)
-        from tools.process_registry_notifications import (
+        from agent.completion_notices.rendering import (
             async_delegation_display_text, process_completion_display_text)
         display_text = (async_delegation_display_text(evt) if is_delegation
                         else process_completion_display_text([evt]) if evt_type == "completion" else text)
@@ -878,8 +878,8 @@ def _notif_handle_event(sid, session, evt, emitted, registry, fmt, deferred, com
 
 
 def _notif_dispatch_completions(sid, session, notifications, registry, deferred, *, emitted=None):
-    from tools.process_registry_notifications import PROCESS_COMPLETE_DISPLAY_KIND, ProcessNotificationBatch, acknowledge_survivor_notifications
-    from tools.async_delegation import claim_event_delivery, complete_event_delivery, release_event_delivery
+    from agent.completion_notices.rendering import PROCESS_COMPLETE_DISPLAY_KIND, ProcessNotificationBatch, acknowledge_survivor_notifications
+    from agent.subagents.background import claim_event_delivery, complete_event_delivery, release_event_delivery
 
     if not notifications:
         return
@@ -946,7 +946,7 @@ def _notif_handle_ready(sid, session, events, emitted, registry, fmt, deferred, 
             for remaining in events[index + 1:]:
                 hand_back(remaining)
             _notif_dispatch_completions(sid, session, completions, registry, deferred)
-            from tools.async_delegation import return_completion_offer
+            from agent.subagents.background import return_completion_offer
             return_completion_offer(event)
             raise
         if not routed:
@@ -1078,11 +1078,11 @@ def _notification_poller_scoped_loop(stop_event: threading.Event, sid: str, sess
     subscriptions and delivers terminal task events the same way (status.update + agent turn) — the delivery
     path tools/kanban_tools.py documents for platform="tui" rows (issue #59890).
     """
-    from tools import async_delegation
-    from tools.process_registry import process_registry
-    from tools.process_registry_awaiting import release as release_in_flight, take_ready
+    from agent.subagents import background as async_delegation
+    from terminal_backends.process_registry import process_registry
+    from agent.completion_notices.awaiting import release as release_in_flight, take_ready
     from tui_gateway import notification_park
-    from tools.process_registry_notifications import format_process_notification
+    from agent.completion_notices.rendering import format_process_notification
     process_registry.restore_completions()  # first consumer in a TUI process (#123265)
     queue = process_registry.completion_queue
     emitted = session.setdefault("_notification_emitted", set())
@@ -1143,7 +1143,7 @@ def _notification_poller_scoped_loop(stop_event: threading.Event, sid: str, sess
 
 def _async_delegation_display_metadata(evt: dict) -> dict:
     """Build display-only metadata before the completion event is formatted."""
-    from tools.process_registry_notifications import async_delegation_display_text
+    from agent.completion_notices.rendering import async_delegation_display_text
     raw_results = evt.get("results")
     results: list[dict] = [r for r in raw_results if isinstance(r, dict)] if isinstance(raw_results, list) else []
     task_count = len(results) or 1
@@ -1164,7 +1164,7 @@ def _wire_desktop_sinks() -> None:
     `terminal.close` (drops a tab without killing the process) route to the window owning the process; desktop-only
     tools pass the turn's ``HERMES_UI_SESSION_ID`` as ``sid``. `_emit` is thread-safe."""
     global _desktop_ui_wired
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
 
     def _owner_sid(session) -> str:
         # session may be None (process already finished/pruned) — the tab can still linger and be closed.
