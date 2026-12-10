@@ -299,6 +299,18 @@ def _now() -> float:
     return time.time()
 
 
+def _admission_status(agent: Any) -> dict[str, Any]:
+    """A live child's background-admission wait and the routes it already left for one (#7226)."""
+    wait = getattr(agent, "_admission_wait", None)
+    failovers = getattr(agent, "_admission_failovers", None)
+    status: dict[str, Any] = {}
+    if isinstance(wait, dict) and isinstance(wait.get("since"), (int, float)):
+        status.update(route=wait.get("route"), waiting_s=max(0, int(_now() - wait["since"])))
+    if isinstance(failovers, list) and failovers:
+        status["failovers"] = [dict(f) for f in failovers if isinstance(f, dict)]
+    return {"admission": status} if status else {}
+
+
 def _list_payload(parent_agent: Any) -> dict[str, Any]:
     with _active_subagents_lock:
         records = list(_active_subagents.values())
@@ -316,6 +328,7 @@ def _list_payload(parent_agent: Any) -> dict[str, Any]:
             "running_seconds": round(_now() - started, 1) if isinstance(started, (int, float)) else None,
             "accepting_steer": bool(r.get("accepting_steer", False)),
             "live_transcript": getattr(r.get("agent"), "_live_transcript_path", None),
+            **_admission_status(r.get("agent")),
         })
     # A queued background unit has no child-agent record yet, but it is still
     # controllable by its delegation handle and must remain visible to its owner.
