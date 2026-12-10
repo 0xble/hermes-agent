@@ -179,10 +179,16 @@ def single_chain(provider: str, model: str, config: Mapping[str, Any], name: str
 def chain_for_mapping(name: str, config: Mapping[str, Any], default_provider: str = "") -> MappingChain:
     """The named mapping's chain. Resolving the mapping runs the mapping lint, so a mapping that fails it
     raises ``MappingError`` here exactly as an unknown mapping does."""
+    from hermes_cli.kanban_mapping import mapping_route
+    return chain_for_route(mapping_route(name, config), config, default_provider)
+
+
+def chain_for_route(mapped: Any, config: Mapping[str, Any], default_provider: str = "") -> MappingChain:
+    """The chain of an already resolved ``MappingRoute``. A route that is not a configured mapping (the
+    subagent route an unmapped card runs on) has no ``pace_band`` and keeps chain order."""
     from hermes_cli.fallback_config import get_fallback_chain
-    from hermes_cli.kanban_mapping import mapping_options, mapping_route
+    from hermes_cli.kanban_mapping import mapping_options
     from hermes_cli.model_alias_runtime import card_launch_route, expand_alias_entry
-    mapped = mapping_route(name, config)
     fields, alias = card_launch_route(mapped.model, mapped.provider, mapped.reasoning_effort, config)
     first: dict[str, Any] = {"provider": fields.get("provider") or default_provider, "model": fields.get("model", "")}
     if fields.get("reasoning"):
@@ -197,7 +203,7 @@ def chain_for_mapping(name: str, config: Mapping[str, Any], default_provider: st
                 get_fallback_chain({**config, "fallback_providers": mapped.fallback_providers, "fallback_model": None})]
     entries = (first, *rest)
     routes = tuple(_entry_route(entry, config, first=index == 0) for index, entry in enumerate(entries))
-    raw = mapping_options(config)[mapped.name].get("pace_band")
+    raw = mapping_options(config).get(mapped.name, {}).get("pace_band")
     band = raw if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 1 else 1
     # A primary carrying its own binding cannot be recreated from a stored provider/model pair.
     pinned = bool(first.get("base_url") or first.get("api_key"))

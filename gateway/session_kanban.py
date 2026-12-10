@@ -110,7 +110,7 @@ def build_kanban_policy(connection, params, config):
         if mapped is not None and not task.model_override:
             # The paced entry leads; the rest of the mapping's chain, first entry included, is its fallback.
             from agent import quota_routing as qr
-            mapping_chain = qr.chain_for_mapping(mapped.name, config, str(policy.provider or '')).fallbacks(
+            mapping_chain = qr.chain_for_route(mapped, config, str(policy.provider or '')).fallbacks(
                 qr.route_for(paced['provider'], paced['model'], config) or qr.Route('', paced['provider'], paced['model'], qr.Lane.UNKNOWN))
     if alias is not None and pin_model and (alias.base_url or alias.api_key):
         policy = _pin_alias_credential(policy, private, pin_model[1:], config)
@@ -174,7 +174,7 @@ def _admit_kanban(connection, params, board, task, policy, config, *, mapped=Non
     session_id = local_identity(connection.authority.profile_id, connection.actor.subject, request_id)
     key = (board, task.id, str(params['run_id']))
     provider = str(policy.provider or '')
-    chain = (qr.chain_for_mapping(mapped.name, config, provider) if mapped is not None
+    chain = (qr.chain_for_route(mapped, config, provider) if mapped is not None
              else qr.single_chain(provider, str(policy.model or ''), config))
     work = qr.Work(qr.Surface.KANBAN, key, chain.name or 'kanban_worker', session_id, False, chain.routes, chain.band)
     admitted = qr.admit(work, config, getattr(connection.authority, 'db', None))
@@ -659,9 +659,14 @@ def _admit_goal_loop(agent, context):
     mapping = context.get('mapping')
     if fence is None or not mapping:
         return
+    from hermes_cli.kanban_mapping import delegation_route, mapping_names
     owner = qr.GoalOwner(qr.Surface.KANBAN, (context['board'], context['task_id'], str(context['run_id'])),
                          agent.session_id, mapping, True)
-    qr.admit_goal_loop(owner, qr.chain_for_mapping(mapping, fence.config), fence.config, agent._session_db)
+    # An unmapped card on a profile without roles runs on the subagent route, which is not a mapping.
+    subagent = delegation_route(fence.config) if not mapping_names(fence.config) else None
+    chain = (qr.chain_for_route(subagent, fence.config) if subagent is not None and mapping == subagent.name
+             else qr.chain_for_mapping(mapping, fence.config))
+    qr.admit_goal_loop(owner, chain, fence.config, agent._session_db)
 
 
 def _run_task_turns(agent, frame, history, context):

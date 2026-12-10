@@ -453,13 +453,14 @@ def test_a_kanban_goal_loop_continues_the_cards_admission(db, serve):
 
 # ── call sites ─────────────────────────────────────────────────────────────────────────────────
 
-def _kanban_call(db, override=None, mapping="coder"):
+def _kanban_call(db, override=None, mapping="coder", config=CONFIG):
     from gateway.session_kanban import _admit_kanban
     connection = SimpleNamespace(authority=SimpleNamespace(profile_id="/p", db=db),
                                  actor=SimpleNamespace(subject="owner"))
     task = SimpleNamespace(id="t_k", model_override=override, provider_override=None)
     policy = SimpleNamespace(provider=SOL_P, model="gpt-6.2-sol")
-    return _admit_kanban(connection, {"run_id": 7}, "board", task, policy, CONFIG, mapped=SimpleNamespace(name=mapping))
+    mapped, _ = km.dispatch_mapping(mapping, override, config)  # what the claim resolves before admission
+    return _admit_kanban(connection, {"run_id": 7}, "board", task, policy, config, mapped=mapped)
 
 
 def test_kanban_claim_admits_on_the_card_mapping_and_replays_on_retry(db, serve):
@@ -472,6 +473,18 @@ def test_kanban_claim_admits_on_the_card_mapping_and_replays_on_retry(db, serve)
     assert pin.route == CLAUDE and pin.execution_id == payload["execution_id"]
     serve(pool("sol", 60), pool("claude", 0))
     assert _kanban_call(db)["execution_id"] == payload["execution_id"]
+
+
+def test_an_unmapped_card_on_the_subagent_route_admits_in_chain_order(db, serve):
+    costs(claude=(1.0, 40))
+    serve(pool("sol", 0), pool("claude", 30))
+    config = {"quota_routing": CONFIG["quota_routing"], "delegation": {
+        "model": "gpt-6.2-sol", "provider": SOL_P,
+        "fallback_providers": [{"provider": CLAUDE_P, "model": "claude-sonnet-5-5"}]}}
+    payload = _kanban_call(db, mapping=None, config=config)
+    assert payload["route"]["family"] == "sol"  # no mapping, no pace_band: chain order
+    chain = qr.chain_for_route(km.delegation_route(config), config)
+    assert chain.name == "delegation" and chain.band == 1 and [r.family for r in chain.routes] == ["sol", "claude"]
 
 
 def test_kanban_card_override_is_an_explicit_pin(db, serve):
