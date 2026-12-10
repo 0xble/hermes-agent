@@ -151,9 +151,10 @@ class DispatchResult:
     launch_parked: list[tuple[str, int]] = field(default_factory=list)
     """``(task_id, deadline)`` parked by the launch check: no model on the card's chain had
     usage its priority may spend (``kanban_launch_check``)."""
-    launch_routes: dict[tuple[str, str, str], int] = field(default_factory=dict)
-    """Workers this tick launched per first usable route. They hold no admission permit until
-    their first call, so the launch check counts them against the route's admission limit."""
+    launch_routes: dict[str, int] = field(default_factory=dict)
+    """Workers this tick launched per background-admission key (route and account) of the route
+    each will call first. They hold no permit until that call, so the launch check counts them
+    against the limits."""
     rate_limited: list[str] = field(default_factory=list)
     """Task ids whose workers bailed on a provider rate-limit / quota wall
     (EX_TEMPFAIL sentinel exit) and were released to ``ready`` WITHOUT counting
@@ -2180,10 +2181,11 @@ def _launch_check_parks(
             priority = klc.effective_priority(conn, task_id, task.priority)
             verdict = klc.check(task, config, priority=priority, pending=result.launch_routes)
         if verdict.launch:
-            first = next((r for r in verdict.routes if r.get("usable")), None)
-            if first is not None:
-                key = (first["provider"], first["base_url"], first["model"])
-                result.launch_routes[key] = result.launch_routes.get(key, 0) + 1
+            if verdict.calls is not None:
+                from agent.background_admission import route_keys
+                called = verdict.calls
+                for key in route_keys(called["provider"], called["base_url"], called["model"]):
+                    result.launch_routes[key] = result.launch_routes.get(key, 0) + 1
             if verdict.release_pin:
                 _kb.set_model_override(conn, task_id, None)
                 with _kb.write_txn(conn):
