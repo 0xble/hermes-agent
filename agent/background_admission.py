@@ -56,6 +56,9 @@ LATENCY_EWMA_ALPHA = 0.2
 POLL_S = 2.0
 REQUEUE_AFTER_S = 60.0
 _ACTIVITY_EVERY_S = 30.0
+WAIT_ACTIVITY = "waiting for background admission"
+"""Activity text of an admission wait. A Kanban worker's heartbeat carries it as its note, so a
+run cut by its runtime cap while waiting here settles as infrastructure time, not a failure."""
 
 # Platforms whose turns no person reads as they run. Kanban workers are found by ownership.
 _BACKGROUND_PLATFORMS = frozenset({"cron", "subagent", "batch"})
@@ -372,7 +375,7 @@ def admit_background_attempt(
                            getattr(agent, "log_prefix", ""), now - waited_since)
             return _throttled_result(agent, messages, conversation_history, api_call_count)
         if now - last_touch >= _ACTIVITY_EVERY_S:
-            agent._touch_activity(f"waiting for background admission, {now - waited_since:.0f}s")
+            agent._touch_activity(f"{WAIT_ACTIVITY}, {now - waited_since:.0f}s")
             last_touch = now
         from agent.turn_recovery import interruptible_backoff_sleep
         interrupted = interruptible_backoff_sleep(

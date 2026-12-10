@@ -9,6 +9,7 @@ late-bound via ``_kb`` (import-cycle breaking) so monkeypatching
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import re
 import signal
@@ -677,6 +678,20 @@ def heartbeat_worker(
     return True
 
 
+def _last_heartbeat_is_admission_wait(conn: sqlite3.Connection, task_id: str) -> bool:
+    """Whether the current run's newest heartbeat was a background-admission wait."""
+    from agent.background_admission import WAIT_ACTIVITY
+    row = conn.execute(
+        "SELECT payload FROM task_events WHERE task_id = ? AND kind = 'heartbeat' "
+        "AND run_id IS (SELECT current_run_id FROM tasks WHERE id = ?) ORDER BY id DESC LIMIT 1",
+        (task_id, task_id),
+    ).fetchone()
+    try:
+        return json.loads(row["payload"] or "{}").get("note") == WAIT_ACTIVITY if row else False
+    except (ValueError, AttributeError):
+        return False
+
+
 def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None) -> list[str]:
     """Terminate workers whose per-task ``max_runtime_seconds`` has elapsed.
 
@@ -744,6 +759,8 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None) -> list[str
             retry_status = _kb._retry_status_for_run(conn, tid)
             # The owner restarted under this run: its clock ran through the restart, not the card's work.
             restart = owner_restart_metadata(conn, tid)
+            # A worker cut while waiting for background admission spent its clock on host capacity.
+            admission_wait = _last_heartbeat_is_admission_wait(conn, tid)
             cur = conn.execute(
                 "UPDATE tasks SET status = ?, claim_lock = NULL, "
                 "claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL, "
@@ -760,6 +777,7 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None) -> list[str
                     "sigkill": killed,
                     "retry_status": retry_status,
                     **restart,
+                    **({"admission_wait": True} if admission_wait else {}),
                 }
                 run_id = _kb._end_run(
                     conn, tid, outcome="timed_out", status="timed_out",
@@ -773,7 +791,7 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None) -> list[str
         if cur.rowcount == 1:
             _record_task_failure(
                 conn, tid,
-                error=error, infrastructure=bool(restart),
+                error=error, infrastructure=bool(restart) or admission_wait,
                 outcome="timed_out",
                 release_claim=False,
                 end_run=False,

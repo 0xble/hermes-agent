@@ -304,6 +304,22 @@ def test_a_background_turn_waits_for_room_then_runs():
     assert _no_permits_left()
 
 
+def test_an_admission_wait_heartbeat_names_the_wait(monkeypatch):
+    """The board's runtime cap reads this note to settle a run cut while waiting uncharged."""
+    from tools import kanban_tools
+    from tests.agent.test_noninteractive_fallback_retry import _agent
+
+    notes = []
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_test")
+    monkeypatch.setattr(kanban_tools, "heartbeat_current_worker_from_env", lambda note=None: notes.append(note))
+    monkeypatch.setattr(kanban_tools, "inject_new_comments_from_env", lambda _agent: False)
+    agent = _agent("cron")
+    agent._touch_activity(f"{ba.WAIT_ACTIVITY}, 30s")
+    agent._touch_activity("background admission, 2s remaining")
+    agent._touch_activity("running tool terminal")
+    assert notes == [ba.WAIT_ACTIVITY, None, None]
+
+
 def test_a_throttled_fresh_kanban_run_is_requeued_without_a_call(monkeypatch):
     from hermes_cli.turn_exit import turn_exit_code
     from hermes_cli.kanban_db import KANBAN_RATE_LIMIT_EXIT_CODE
