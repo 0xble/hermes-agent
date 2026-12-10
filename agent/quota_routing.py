@@ -146,12 +146,13 @@ class MappingChain:
     entries: tuple[dict[str, Any], ...]
     band: int = 1
 
-    def index_of(self, route: Route) -> int:
+    def index_of(self, route: Route) -> Optional[int]:
+        """``route``'s position, or None when it is not in this chain (a replay that outlived a mapping edit)."""
         from hermes_cli.fallback_config import same_fallback_model
         for index, candidate in enumerate(self.routes):
             if candidate.provider == route.provider and same_fallback_model(candidate.model, route.model):
                 return index
-        return 0
+        return None
 
     def fallbacks(self, route: Route) -> list[dict[str, Any]]:
         """Every other entry in chain order: what the session falls back along after starting on ``route``."""
@@ -282,6 +283,27 @@ class Stored:
     route: Route
     execution_id: str
     reason: str
+    fresh: bool = field(default=True, compare=False)
+
+
+def _record_in(conn: Any, key: str, surface: Surface, session_id: str, select: Callable[[Any], Pick]) -> Stored:
+    """Create-if-absent on the caller's write transaction; an existing active row wins."""
+    _ensure_schema(conn)
+    existing = conn.execute("SELECT * FROM quota_admissions WHERE admission_key=?", (key,)).fetchone()
+    if existing is not None and existing["outcome"] == "active":
+        return Stored(_row_route(existing), existing["execution_id"], existing["reason"], fresh=False)
+    decision = select(conn)
+    chosen = decision.route
+    if chosen is None:
+        raise ValueError("cannot record an empty route")
+    execution_id = "hx_" + uuid.uuid4().hex
+    conn.execute(
+        "INSERT OR REPLACE INTO quota_admissions (admission_key, surface, session_id, family, provider, model, "
+        "lane, reason, decided_at, reading_observed_at, reset_at, execution_id, outcome, reasoning_effort) "
+        "VALUES (?,?,?,?,?,?,?,?,?,NULL,NULL,?,'active',?)",
+        (key, surface.value, session_id, chosen.family, chosen.provider, chosen.model, chosen.lane.value,
+         decision.reason, time.time(), execution_id, chosen.reasoning_effort))
+    return Stored(chosen, execution_id, decision.reason)
 
 
 def require_route(admitted: Admitted) -> Optional[Route]:
@@ -350,26 +372,12 @@ def record(db: Any, key: str, surface: Surface, session_id: str, route: Route, r
     is the existing row's when another start of the same execution won the race (it alone writes the route)."""
     if db is None:
         raise StoreDown("no state store")
-    execution_id = "hx_" + uuid.uuid4().hex
 
     def _write(conn):
-        _ensure_schema(conn)
-        existing = conn.execute("SELECT * FROM quota_admissions WHERE admission_key=?", (key,)).fetchone()
-        if existing is not None and existing["outcome"] == "active":
-            return Stored(_row_route(existing), existing["execution_id"], existing["reason"])
-        decision = select(conn) if select is not None else Pick(route, reason)
-        chosen = decision.route
-        if chosen is None:
-            raise ValueError("cannot record an empty route")
-        conn.execute(
-            "INSERT OR REPLACE INTO quota_admissions (admission_key, surface, session_id, family, provider, model, "
-            "lane, reason, decided_at, reading_observed_at, reset_at, execution_id, outcome, reasoning_effort) "
-            "VALUES (?,?,?,?,?,?,?,?,?,NULL,NULL,?,'active',?)",
-            (key, surface.value, session_id, chosen.family, chosen.provider, chosen.model, chosen.lane.value,
-             decision.reason, time.time(), execution_id, chosen.reasoning_effort))
-        if route_write is not None:
+        stored = _record_in(conn, key, surface, session_id, select or (lambda _conn: Pick(route, reason)))
+        if route_write is not None and stored.fresh:
             route_write(conn)
-        return Stored(chosen, execution_id, decision.reason)
+        return stored
 
     try:
         return db._execute_write(_write)
@@ -397,15 +405,29 @@ def _with_recent_admissions(conn: Any, readings: Mapping[str, quota_pacing.PoolR
     return quota_pacing.apply_burst(readings, [(r[0], r[1]) for r in rows])
 
 
+def unmanaged_admission(work: Work, config: Mapping[str, Any]) -> Optional[Admitted]:
+    """The answer for work quota routing leaves alone, or None when the work is managed."""
+    if not enabled(config) or work.explicit_pin or work.default is None:
+        return Admitted(None, "explicit_pin" if work.explicit_pin else "unmanaged", None)
+    if work.role in quota_pacing.PROTECTED_ROLES or not work.default.family:
+        return Admitted(None, "protected_role" if work.role in quota_pacing.PROTECTED_ROLES else "unclassified", None)
+    return None
+
+
+def _readings(work: Work, config: Mapping[str, Any], read_pools: Optional[Callable[[], Any]], now: Optional[datetime]):
+    if work.band > 1 and len(work.chain) > 1:
+        return read_pools() if read_pools else quota_pacing.read_pools(config, now or quota_pacing.now_utc())
+    return {}
+
+
 def admit(work: Work, config: Mapping[str, Any], db: Any, read_pools: Optional[Callable[[], Any]] = None,
           *, now: Optional[datetime] = None) -> Admitted:
     """Resolve one logical execution's route. A replay reuses the durable record (no re-roll). Otherwise
     ``pace_pick`` chooses among the mapping's band and the pick is stored; the route that comes back from
     the store is the answer, so racing starts agree. Store or quota trouble leaves the first entry."""
-    if not enabled(config) or work.explicit_pin or work.default is None:
-        return Admitted(None, "explicit_pin" if work.explicit_pin else "unmanaged", None)
-    if work.role in quota_pacing.PROTECTED_ROLES or not work.default.family:
-        return Admitted(None, "protected_role" if work.role in quota_pacing.PROTECTED_ROLES else "unclassified", None)
+    unmanaged = unmanaged_admission(work, config)
+    if unmanaged is not None:
+        return unmanaged
     if not work.key or not work.session_id:
         return Admitted(work.default, "no_execution_identity", None)
     key = admission_key(work.surface, work.key)
@@ -424,19 +446,64 @@ def admit(work: Work, config: Mapping[str, Any], db: Any, read_pools: Optional[C
         return Admitted(work.default, "store_down", None)
     # Fetch CPA before taking the write lock. Charge intervening admissions under the same
     # transaction as this decision, including concurrent starts with a different execution key.
-    readings = {}
-    if work.band > 1 and len(work.chain) > 1:
-        readings = read_pools() if read_pools else quota_pacing.read_pools(config, now or quota_pacing.now_utc())
+    readings = _readings(work, config, read_pools, now)
+
     def select(conn):
         return _pick(work, config, _with_recent_admissions(conn, readings))
     try:
-        stored = record(db, key, work.surface, work.session_id, work.default, "chain_order", select=select)
+        stored = record(db, key, work.surface, work.session_id, work.chain[0], "chain_order", select=select)
     except StoreDown as exc:
         logger.warning("quota admission %s not recorded (%s); starting on the first entry", key, exc)
         return Admitted(work.default, "store_down", None)
     logger.info("quota admission %s surface=%s role=%s reason=%s pool=%s", key, work.surface.value, work.role,
                 stored.reason, stored.route.family)
     return Admitted(stored.route, stored.reason, stored.execution_id)
+
+
+# ── a worker's delegated child: the owner records the admission with the reservation ──────────────
+
+def _route_wire(route: Route) -> dict[str, Any]:
+    return {"family": route.family, "provider": route.provider, "model": route.model, "lane": route.lane.value,
+            "reasoning_effort": route.reasoning_effort, "expensive": route.expensive}
+
+
+def _route_from_wire(raw: Mapping[str, Any]) -> Route:
+    effort = raw.get("reasoning_effort")
+    return Route(str(raw["family"]), str(raw["provider"]), str(raw["model"]), Lane(raw["lane"]),
+                 effort if isinstance(effort, str) else None, raw.get("expensive") is True)
+
+
+def child_request(work: Work, config: Mapping[str, Any], read_pools: Optional[Callable[[], Any]] = None,
+                  *, now: Optional[datetime] = None) -> dict[str, Any]:
+    """A worker child's admission, sent with ``child.reserve``: the owner mints the child's session id, so
+    it records the pick in the reservation's transaction (burst control included) with the worker's readings."""
+    readings = _readings(work, config, read_pools, now)
+    return {"key": list(work.key), "role": work.role, "band": work.band,
+            "chain": [_route_wire(route) for route in work.chain],
+            "readings": [quota_pacing.reading_wire(reading) for reading in readings.values()]}
+
+
+def record_child(conn: Any, home: Path, request: Mapping[str, Any], session_id: str) -> dict[str, Any]:
+    """Owner side of ``child_request`` on the reservation's write connection."""
+    try:
+        key = tuple(str(part) for part in request["key"])
+        chain = tuple(_route_from_wire(raw) for raw in request["chain"])
+        readings = {r.name: r for r in (quota_pacing.reading_from_wire(raw) for raw in request["readings"])}
+        work = Work(Surface.DELEGATION, key, str(request["role"]), session_id, False, chain, int(request["band"]))
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError(f"invalid child admission request: {exc}") from exc
+    if not key or not chain or not chain[0].family:
+        raise ValueError("invalid child admission request: no key or chain")
+    _ensure_schema(conn)
+    conn.execute("UPDATE quota_admissions SET outcome='abandoned' WHERE outcome='active' AND decided_at < ?",
+                 (time.time() - ABANDON_AFTER.total_seconds(),))
+    stored = _record_in(conn, admission_key(Surface.DELEGATION, key, home), Surface.DELEGATION, session_id,
+                        lambda c: _pick(work, {}, _with_recent_admissions(c, readings)))
+    return {"route": _route_wire(stored.route), "execution_id": stored.execution_id, "reason": stored.reason}
+
+
+def child_admitted(result: Mapping[str, Any]) -> Admitted:
+    return Admitted(_route_from_wire(result["route"]), str(result["reason"]), str(result["execution_id"]))
 
 
 @dataclass(frozen=True, slots=True)

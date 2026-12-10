@@ -47,6 +47,7 @@ CONFIG = {
         _mapping("attended", (SOL_P, "gpt-6.2-sol"), (CLAUDE_P, "claude-sonnet-5-5")),
         _mapping("paidmid", (SOL_P, "gpt-6.2-sol"), ("custom:paid", "gpt-6.2-sol"), (CLAUDE_P, "claude-sonnet-5-5"), band=3),
         _mapping("costly", (SOL_P, "gpt-6.2-sol"), (CLAUDE_P, "claude-opus-5-5")),
+        _mapping("opusfirst", (CLAUDE_P, "claude-opus-5-5"), (SOL_P, "gpt-6.2-sol")),
         _mapping("newpool", (SOL_P, "gpt-6.2-sol"), (GLM_P, "glm-5")),
         _mapping("automation", (SOL_P, "gpt-6.2-sol"), (CLAUDE_P, "claude-sonnet-5-5")),
     ]}}},
@@ -182,6 +183,15 @@ def test_an_expensive_entry_never_moves_ahead(db, serve):
     costs(claude=(1.0, 40))
     serve(pool("sol", 0), pool("claude", 60))
     assert qr.admit(chain_work("costly"), CONFIG, db).route == SOL
+
+
+def test_an_expensive_first_entry_still_yields_to_a_pool_further_behind(db, serve):
+    costs(sol=(1.0, 40), claude=(1.0, 40))
+    serve(pool("claude", 0), pool("sol", 30))
+    assert qr.admit(chain_work("opusfirst"), CONFIG, db).route == SOL
+    serve(pool("claude", 30), pool("sol", 0))
+    opus = qr.admit(chain_work("opusfirst", key=("board", "t_o", "1"), session_id="s_o"), CONFIG, db).route
+    assert (opus.provider, opus.model) == (CLAUDE_P, "claude-opus-5-5")
 
 
 # ── durable record ─────────────────────────────────────────────────────────────────────────────
@@ -411,6 +421,17 @@ def test_the_real_reader_paces_from_the_served_document_and_caches_it(db, cpa):
     assert first.route == second.route == CLAUDE
 
 
+def test_the_pools_cache_is_per_profile(db, cpa, tmp_path, monkeypatch):
+    body, config = cpa
+    body["payload"] = json.dumps({"pools": [pool("claude", 30)]}).encode()
+    assert qp._fetch(config)["pools"][0]["name"] == "claude"
+    body["payload"] = json.dumps({"pools": [pool("sol", 30)]}).encode()
+    other = tmp_path / "other-profile"
+    other.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(other))
+    assert qp._fetch(config)["pools"][0]["name"] == "sol"  # not the first profile's cached document
+
+
 def test_a_failed_read_starts_on_the_first_entry(db, cpa):
     body, config = cpa
     costs(claude=(1.0, 40))
@@ -509,6 +530,31 @@ def test_unpinned_cron_runs_the_automation_mapping_and_is_paced(db, serve):
     assert setup.quota_chain == [{"provider": SOL_P, "model": "gpt-6.2-sol"}]
 
 
+def test_a_cron_replay_off_the_edited_chain_takes_no_other_entrys_endpoint(db, serve):
+    from cron import scheduler
+    from gateway import session_cron
+    costs(claude=(1.0, 40))
+    serve(pool("sol", 0), pool("claude", 30))
+    # The edited mapping starts on an alias with its own endpoint and key (an alias with a base_url
+    # resolves to provider ``custom``), and no longer lists the admitted Claude entry.
+    routes = [{"provider": "custom", "model": "gpt-*", "family": "sol", "lane": "included"},
+              *CONFIG["quota_routing"]["routes"]]
+    edited = {**CONFIG, "quota_routing": {**CONFIG["quota_routing"], "routes": routes},
+              "model_aliases": {"solx": {"model": "gpt-6.2-sol", "provider": SOL_P,
+                                                   "base_url": "http://sol.invalid/v1", "api_key": "sol-only"}},
+              "delegation": {"backends": {"model_map": {"options": [
+                  {"name": "automation", "model": "solx", "fallback_providers": [{"provider": GLM_P, "model": "glm-5"}]}]}}}}
+    token = session_cron._execution.set((None, "cron_e", "job_e", "2026-12-09T14:00:00+00:00"))
+    try:
+        for config in (CONFIG, edited):  # the retry runs after the mapping dropped the admitted entry
+            jc = scheduler._CronJobConfig(cfg=config, model="gpt-6.2-sol", model_cfg={}, cron_default_provider=SOL_P)
+            paced = scheduler._admit_cron_route({"id": "job_e"}, "job_e", jc, scheduler._CronAgentSetup(), db)
+    finally:
+        session_cron._execution.reset(token)
+    assert (paced.cron_default_provider, paced.model) == (CLAUDE_P, "claude-sonnet-5-5")
+    assert (paced.route.base_url, paced.route.api_key) == ("", "")
+
+
 def _task_route(provider=SOL_P, model="gpt-6.2-sol", label="coder"):
     from tools.delegate_tool_routes import TaskRoute
     return TaskRoute(creds={"provider": provider, "model": model}, routing_cfg={}, label=label)
@@ -555,6 +601,59 @@ def _fenced_agent(route=SOL):
     agent = SimpleNamespace(model=route.model, provider=route.provider, allow_billing_fallback=False)
     qr.install(agent, qr.AgentPin(route, None, CONFIG))
     return agent
+
+
+def _worker_parent(db, tmp_path):
+    """A real worker store whose owner is the real ``child.reserve`` receipt transaction on ``db``."""
+    import os
+    from functools import partial
+    import psutil
+    import hermes_state_runtime as rt
+    from agent.runtime_session_store import RuntimeSessionStore
+    from gateway.session_worker_child import reserve_child_execution
+    from hermes_cli.process_identity import worker_birth
+    from tests.fakes.runtime_owner import begin_runtime_epoch
+    db.create_session("parent", source="kanban", profile_name="coder")
+    epoch = begin_runtime_epoch(db, instance_id="boot")
+    rt.register_worker_execution(db, epoch=epoch, execution_id="worker", session_id="parent", generation=0,
+                                 kind="compute", adoption_secret="private-fixture")
+    identity = {"profile_id": "home", "pid": os.getpid(), "birth": worker_birth(psutil.Process())}
+
+    def owner(method, **params):
+        handler = partial(reserve_child_execution, epoch=params["epoch"], execution_id=params["execution_id"],
+                          identity=identity, principal="local", limits=(100, 1), refused=None)
+        return rt.apply_worker_receipt(db, **{k: params[k] for k in (
+            "epoch", "execution_id", "session_id", "generation", "sequence", "operation", "payload")},
+            handlers={"child.reserve": handler})
+    scope = dict(epoch=epoch, execution_id="worker", session_id="parent", generation=0)
+    return RuntimeSessionStore(owner, scope, tmp_path / "outbox")
+
+
+def test_a_worker_process_child_is_paced_and_recorded_by_its_owner(db, serve, monkeypatch, tmp_path):
+    admit_child, _ = _delegation(monkeypatch)
+    costs(claude=(1.0, 40))
+    serve(pool("sol", 0), pool("claude", 30))
+    store = _worker_parent(db, tmp_path)
+    parent = SimpleNamespace(session_id="parent", _session_db=store, _quota_owner_key=("board", "t_w", "1"))
+    children = []
+    try:
+        route, kwargs = admit_child(parent, {"goal": "g", "option": "coder"}, 0, _task_route(), "deleg_w")
+        children.append(kwargs["child_session_db"])
+        child_sid = kwargs["child_session_db"].reserved_session_id
+        pin = kwargs["quota_admission"]
+        assert pin.route == CLAUDE and route.creds["model"] == "claude-sonnet-5-5" and "session_id" not in kwargs
+        row = qr.lookup(db, qr.admission_key(qr.Surface.DELEGATION, ("board", "t_w", "1", "deleg_w", "0")), child_sid)
+        assert row["execution_id"] == pin.execution_id and row["reason"].startswith("pace:paced")
+        # The owner charged it: a 30-point gap at 1 point a session closes as the fan-out lands.
+        for index in range(1, 40):
+            _, more = admit_child(parent, {"goal": "g", "option": "coder"}, index, _task_route(), "deleg_w")
+            children.append(more["child_session_db"])
+        families = [c.quota_admission["route"]["family"] for c in children]
+        assert 20 <= families.count("claude") <= 30 and families.count("sol") >= 10
+    finally:
+        for child in children:
+            child._outbox_owner.close()
+        store._outbox_owner.close()
 
 
 def test_init_fallback_chain_keeps_included_lanes_only():

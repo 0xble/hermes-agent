@@ -2486,7 +2486,9 @@ def _admit_cron_route(job: dict, job_id: str, jc: _CronJobConfig, setup: _CronAg
     if chain.name:
         setup.quota_chain = chain.fallbacks(route)
     from hermes_cli.model_alias_runtime import AliasRoute
-    entry = chain.entries[chain.index_of(route)]
+    # A replayed route the edited mapping no longer lists keeps none of another entry's endpoint or key.
+    index = chain.index_of(route)
+    entry = chain.entries[index] if index is not None else {}
     selected = AliasRoute("", route.provider, route.model, route.reasoning_effort or "",
                           str(entry.get("base_url") or ""), str(entry.get("api_key") or "")) if chain.name else jc.route
     return replace(jc, model=route.model, cron_default_provider=route.provider, route=selected)

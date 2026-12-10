@@ -65,28 +65,59 @@ def admit_child(parent_agent: Any, task: Mapping[str, Any], index: int, route: A
         return route, {}
     chain = _chain(route, task, config)
     parent_key = _parent_key(parent_agent)
-    from agent.runtime_session_store import is_worker_process
-    # A worker process's child session is reserved by the gateway owner during build, so its id is
-    # unknown here: no session id means no pick (the first entry still installs).
-    session_id = None if is_worker_process() else _new_session_id()
     key = (*parent_key, deleg_id, str(index)) if parent_key and deleg_id else ()
-    work = qr.Work(qr.Surface.DELEGATION, key, role, session_id, explicit, chain.routes, chain.band)
     db = getattr(parent_agent, "_session_db", None)
-    admitted = qr.admit(work, config, db)
-    target = qr.require_route(admitted)
-    if target is None:
-        return route, {}
-    pin = qr.agent_pin(admitted, config, key)
-    route = resolve_pin(route, target, parent_agent)
+    from agent.runtime_session_store import RuntimeSessionStore, is_worker_process
+    worker = is_worker_process() or isinstance(db, RuntimeSessionStore)
+    session_id = None if worker else _new_session_id()
+    work = qr.Work(qr.Surface.DELEGATION, key, role, session_id, explicit, chain.routes, chain.band)
+    store = None
+    if worker:
+        admitted, store = _admit_worker_child(work, config, db, parent_agent)
+    else:
+        admitted = qr.admit(work, config, db)
+    try:
+        target = qr.require_route(admitted)
+        if target is None:
+            return route, ({"child_session_db": store} if store is not None else {})
+        pin = qr.agent_pin(admitted, config, key)
+        route = resolve_pin(route, target, parent_agent)
+    except BaseException:
+        if store is not None:
+            store.close()
+        raise
     if pin is not None and len(chain.entries) > 1:
-        earlier = chain.routes[:chain.index_of(target)]
+        earlier = chain.routes[:chain.index_of(target) or 0]
         pin = replace(pin, skipped=tuple((r.provider, r.model, "provider pacing" if r.lane is qr.Lane.INCLUDED
                                          else "not included") for r in earlier))
         route = replace(route, routing_cfg={**route.routing_cfg, "fallback_providers": chain.fallbacks(target)})
     kwargs: dict[str, Any] = {"quota_admission": pin}
     if session_id:
         kwargs["session_id"] = session_id
+    if store is not None:
+        kwargs["child_session_db"] = store
     return route, kwargs
+
+
+def _admit_worker_child(work: qr.Work, config: Mapping[str, Any], db: Any, parent_agent: Any,
+                        ) -> tuple[qr.Admitted, Any]:
+    """A worker cannot mint its child's session: the gateway owner does, at ``child.reserve``. The child's
+    pace pick rides that reservation and the owner records it in the same transaction, so a worker's
+    fan-out is paced and charged to burst control like any other start. Returns the admission and the
+    reserved store (None when the child is not managed or the parent is private)."""
+    unmanaged = qr.unmanaged_admission(work, config)
+    if unmanaged is not None:
+        return unmanaged, None
+    from agent.incognito import is_incognito
+    from agent.runtime_session_store import RuntimeSessionStore
+    private = getattr(parent_agent, "incognito", False) is True or is_incognito(getattr(parent_agent, "session_id", None))
+    if not work.key or private or not isinstance(db, RuntimeSessionStore):
+        return qr.Admitted(work.default, "no_execution_identity", None), None
+    from agent.runtime_session_child import reserve_child_store
+    store = reserve_child_store(db, qr.child_request(work, config))
+    if store.quota_admission is None:
+        return qr.Admitted(work.default, "store_down", None), store
+    return qr.child_admitted(store.quota_admission), store
 
 
 def resume_pin(spec: Mapping[str, Any], parent_agent: Any, route: Any = None) -> tuple[qr.AgentPin, Any]:

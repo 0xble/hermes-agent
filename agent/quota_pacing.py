@@ -78,8 +78,6 @@ def pace_pick(chain: Sequence[Candidate], band: int, readings: Mapping[str, Pool
         return Pace(0, "protected_role", {})
     if band <= 1 or len(chain) < 2:
         return Pace(0, "band_1", {})
-    if chain[0].expensive:
-        return Pace(0, "expensive_first", {})
     gaps: dict[str, float] = {}
     best, best_gap = 0, 0.0
     for index, entry in enumerate(chain[:band]):
@@ -94,6 +92,26 @@ def pace_pick(chain: Sequence[Candidate], band: int, readings: Mapping[str, Pool
         if gap > best_gap:
             best, best_gap = index, gap
     return Pace(best, "paced" if best else "chain_order", gaps)
+
+
+def reading_wire(reading: PoolReading) -> dict[str, Any]:
+    return {"name": reading.name, "pace_boost": reading.pace_boost, "cost_pct": reading.cost_pct,
+            "windows": [{"elapsed_pct": w.elapsed_pct, "used_pct": w.used_pct, "stale": w.stale,
+                         "observed_at": w.observed_at.isoformat() if w.observed_at else None}
+                        for w in reading.windows]}
+
+
+def reading_from_wire(raw: Mapping[str, Any]) -> PoolReading:
+    """A reading a worker sent to its owner. Malformed fields read as stale, never as a gap."""
+    cost = raw.get("cost_pct")
+    windows = []
+    for w in raw.get("windows") or ():
+        observed = _parse_time(w.get("observed_at"))
+        elapsed, used = _pct(w.get("elapsed_pct")), _pct(w.get("used_pct"))
+        windows.append(Window(elapsed, used, observed, w.get("stale") is True or observed is None))
+    return PoolReading(str(raw["name"]), raw.get("pace_boost") is True, tuple(windows),
+                       float(cost) if isinstance(cost, (int, float)) and not isinstance(cost, bool) and cost > 0
+                       else None)
 
 
 def apply_burst(readings: Mapping[str, PoolReading], admitted: Sequence[tuple[str, float]]) -> dict[str, PoolReading]:
@@ -111,7 +129,7 @@ def apply_burst(readings: Mapping[str, PoolReading], admitted: Sequence[tuple[st
 
 # ── readings: CPA quota pools, cached ────────────────────────────────────────────────────────────
 
-_CACHE: dict[tuple[str, str], tuple[float, Optional[dict[str, Any]]]] = {}
+_CACHE: dict[tuple[str, str, str], tuple[float, Optional[dict[str, Any]]]] = {}
 _CACHE_LOCK = threading.Lock()
 
 
@@ -147,7 +165,9 @@ def _fetch(config: Mapping[str, Any]) -> Optional[dict[str, Any]]:
     if not url:
         return None
     key_env = str(settings.get("key_env") or "").strip()
-    cache_key = (url, key_env)
+    from hermes_constants import hermes_home_key
+    # Per profile: one multiplexed process serves several homes, each with its own key and readings.
+    cache_key = (hermes_home_key(), url, key_env)
     ttl = _number(settings.get("cache_seconds"), 300.0)
     with _CACHE_LOCK:
         cached = _CACHE.get(cache_key)
