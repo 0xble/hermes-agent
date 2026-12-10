@@ -99,6 +99,9 @@ def _route_report(child: Any) -> Optional[dict[str, Any]]:
     route = getattr(child, "_delegate_route", None)
     from agent.fallback_attribution import fallback_attribution
     fallback = fallback_attribution(child) if getattr(child, "_fallback_activated", False) is True else {}
+    failovers = getattr(child, "_admission_failovers", None)
+    if isinstance(failovers, list) and failovers:
+        fallback["admission_failovers"] = [dict(f) for f in failovers if isinstance(f, dict)]
     if not isinstance(route, dict) and not fallback:
         return None
     from agent.fast_mode import service_tier_word

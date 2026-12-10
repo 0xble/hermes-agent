@@ -37,7 +37,7 @@ import time
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterator, Mapping, Optional, TypeGuard
+from typing import Any, Callable, Iterator, Mapping, Optional, TypeGuard
 
 from agent.error_classifier import FailoverReason
 from agent.retry_budget import BUDGET_REASONS, endpoint_key
@@ -55,10 +55,15 @@ LATENCY_SPIKE_FLOOR_S = 20.0
 LATENCY_EWMA_ALPHA = 0.2
 POLL_S = 2.0
 REQUEUE_AFTER_S = 60.0
+# Longest a background attempt waits on one full route before moving to a later chain entry.
+ADMISSION_WAIT_CAP_S = 60.0
+_FAILOVER_HISTORY = 8
 _ACTIVITY_EVERY_S = 30.0
 WAIT_ACTIVITY = "waiting for background admission"
 """Activity text of an admission wait. A Kanban worker's heartbeat carries it as its note, so a
 run cut by its runtime cap while waiting here settles as infrastructure time, not a failure."""
+# ``admit_background_attempt`` moved the turn to a later chain entry; the request restarts there.
+FAILED_OVER = object()
 
 # Platforms whose turns no person reads as they run. Kanban workers are found by ownership.
 _BACKGROUND_PLATFORMS = frozenset({"cron", "subagent", "batch"})
@@ -353,37 +358,75 @@ def _throttled_result(agent: Any, messages: Any, conversation_history: Any, api_
     }, FailoverReason.rate_limit.value, True)
 
 
+def _route_name(agent: Any) -> str:
+    """``provider/model`` for the parent's status and completion: no endpoint, no credentials."""
+    provider, _endpoint, model = _route_parts(agent)
+    return f"{provider}/{model}"
+
+
+def _note_failover(agent: Any, *, waited_s: float, from_route: str) -> None:
+    """Record an admission failover where the parent reads it (delegate list and completion route)."""
+    to_route = _route_name(agent)
+    history = getattr(agent, "_admission_failovers", None)
+    history = list(history) if isinstance(history, list) else []
+    history.append({"from_route": from_route, "to_route": to_route, "waited_s": int(waited_s)})
+    agent._admission_failovers = history[-_FAILOVER_HISTORY:]
+    attribution = getattr(agent, "_fallback_attribution", None)
+    if isinstance(attribution, dict):
+        attribution["fallback_reason"] = "background_admission_wait"
+    logger.warning("%sBackground admission: waited %.0fs for %s; failed over to %s",
+                   getattr(agent, "log_prefix", ""), waited_s, from_route, to_route)
+
+
 def admit_background_attempt(
     agent: Any, *, messages: Any, conversation_history: Any, api_call_count: int,
-) -> Optional[dict[str, Any]]:
+    fail_over: Optional[Callable[[], bool]] = None,
+) -> Optional[dict[str, Any]] | object:
     """Admit this attempt, waiting while its domain is full. ``None`` admits; a dict ends the turn
-    (interrupted, or a fresh Kanban run throttled for ``REQUEUE_AFTER_S`` and requeued)."""
+    (interrupted, or a fresh Kanban run throttled for ``REQUEUE_AFTER_S`` and requeued).
+
+    After ``ADMISSION_WAIT_CAP_S`` on one route, ``fail_over`` is asked to move the turn to a later
+    chain entry; ``FAILED_OVER`` means it did and the caller restarts the request on that route.
+    With nothing to move to the wait goes on, re-asking every cap, and stays visible to the parent.
+    """
     release_background_attempt(agent)  # a permit an earlier attempt never reached the call with
     if not is_background_turn(agent):
         return None
     keys, labels = _route_domains(agent), _route_labels(agent)
     deadline = time.monotonic() + REQUEUE_AFTER_S if _fresh_kanban_turn(conversation_history, api_call_count) else None
     waited_since = last_touch = time.monotonic()
+    next_failover = waited_since + ADMISSION_WAIT_CAP_S
     announced = False
-    while is_background_turn(agent) and try_acquire(agent, keys, labels) is False:
-        now = time.monotonic()
-        if not announced:
-            announced = True
-            logger.info("%sBackground admission: waiting for %s capacity", getattr(agent, "log_prefix", ""), labels[0])
-        if deadline is not None and now >= deadline:
-            logger.warning("%sBackground admission: requeueing fresh Kanban run after %.0fs throttled",
-                           getattr(agent, "log_prefix", ""), now - waited_since)
-            return _throttled_result(agent, messages, conversation_history, api_call_count)
-        if now - last_touch >= _ACTIVITY_EVERY_S:
-            agent._touch_activity(f"{WAIT_ACTIVITY}, {now - waited_since:.0f}s")
-            last_touch = now
-        from agent.turn_recovery import interruptible_backoff_sleep
-        interrupted = interruptible_backoff_sleep(
-            agent, POLL_S, None, messages=messages, conversation_history=conversation_history,
-            api_call_count=api_call_count, abort_message="Interrupt detected during background admission, aborting.",
-            interrupt_text="Operation interrupted: waiting for background admission.",
-            activity_label="background admission",
-        )
-        if interrupted is not None:
-            return interrupted
-    return None
+    try:
+        while is_background_turn(agent) and try_acquire(agent, keys, labels) is False:
+            now = time.monotonic()
+            if not announced:
+                announced = True
+                agent._admission_wait = {"since": time.time() - (now - waited_since), "route": _route_name(agent)}
+                logger.info("%sBackground admission: waiting for %s capacity", getattr(agent, "log_prefix", ""), labels[0])
+            if fail_over is not None and now >= next_failover:
+                from_route = _route_name(agent)
+                if fail_over():
+                    _note_failover(agent, waited_s=now - waited_since, from_route=from_route)
+                    return FAILED_OVER
+                next_failover = now + ADMISSION_WAIT_CAP_S
+            if deadline is not None and now >= deadline:
+                logger.warning("%sBackground admission: requeueing fresh Kanban run after %.0fs throttled",
+                               getattr(agent, "log_prefix", ""), now - waited_since)
+                return _throttled_result(agent, messages, conversation_history, api_call_count)
+            if now - last_touch >= _ACTIVITY_EVERY_S:
+                agent._touch_activity(
+                    f"{WAIT_ACTIVITY} on {_route_name(agent)}, {now - waited_since:.0f}s")
+                last_touch = now
+            from agent.turn_recovery import interruptible_backoff_sleep
+            interrupted = interruptible_backoff_sleep(
+                agent, POLL_S, None, messages=messages, conversation_history=conversation_history,
+                api_call_count=api_call_count, abort_message="Interrupt detected during background admission, aborting.",
+                interrupt_text="Operation interrupted: waiting for background admission.",
+                activity_label="background admission",
+            )
+            if interrupted is not None:
+                return interrupted
+        return None
+    finally:
+        agent._admission_wait = None

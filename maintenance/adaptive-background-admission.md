@@ -36,6 +36,15 @@ gateway session, kanban worker and cron run shares it.
   counting this tick's launches against that route's route and account keys. If that route is full
   the card parks for `congestion_pause_seconds` (default 120) as a short pause, not a quota park: a
   free later route does not help, because nothing moves a worker off a full domain before the wait.
+- **Bounded wait per route.** After 60 s (`ADMISSION_WAIT_CAP_S`) waiting on one route, the turn
+  moves to the next chain entry that could take it now (`has_admissible_fallback`, then the normal
+  fallback walk with no failure reason, so no shared cooldown is armed for a local wait). With no
+  such entry it keeps waiting and asks again every cap. A cut to 1 with the permit held elsewhere
+  is not a reason to park a delegated child for tens of minutes while a later route is healthy.
+- **Visible to the parent.** While waiting, `delegate_task(action="list")` shows
+  `admission.route` and `admission.waiting_s`; each switch adds
+  `{from_route, to_route, waited_s}` to `admission.failovers` and to the completion's
+  `route.admission_failovers`, with `fallback_reason` `background_admission_wait`.
 - **Per physical attempt.** The permit is released when the call returns or raises, before any
   backoff, and on interrupt. Permits from dead processes or older than 30 minutes are pruned.
 - State errors fail open: the attempt is admitted and a warning is logged. A mistyped permit is
@@ -47,6 +56,11 @@ On 2026-12-04 the local proxy sustained 180-409 requests a minute of 429s after 
 overload, and 744 kanban runs ended `rate_limited` between 5 AM and 10 AM. The retry budget stops
 retries but not new first attempts, so background work kept sending into the wall. Brian rejected
 a static in-flight cap in November; on 2026-12-04 he approved this self-adjusting limit instead.
+
+On 2026-12-09 delegated research and review children waited 25 to 54 minutes at admission on
+routes cut to 1 by repeated 503s while later routes in their chains were healthy (Kanban
+t_70aedeae, #7226). Nothing told the parent why they were silent. The per-route cap and the
+parent-visible status came from that case.
 
 ## Provenance and patches
 
@@ -64,10 +78,12 @@ Contract tests: `tests/agent/test_background_admission.py`, including
 `test_an_outage_halves_admission_and_each_new_epoch_halves_it_again`,
 `test_sustained_success_grows_the_limit_without_a_ceiling`,
 `test_an_attended_turn_proceeds_while_background_admission_is_full` and
-`test_permits_and_limits_are_shared_across_processes`.
+`test_permits_and_limits_are_shared_across_processes`. The bounded wait is pinned by
+`test_a_route_cut_to_one_by_repeated_503s_fails_over_at_the_cap_to_a_healthy_later_route` and
+`test_with_no_route_to_move_to_the_wait_continues_and_re_asks_every_cap`.
 
 In production, `agent.log` shows `Background admission for <domain> cut to N`, `grew to N`, and
-`waiting for ... capacity`.
+`waiting for ... capacity`, and `waited Ns for <route>; failed over to <route>` at a capped switch.
 
 ## Retirement and rollback
 

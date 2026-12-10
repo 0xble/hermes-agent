@@ -377,6 +377,110 @@ def test_a_failed_heartbeat_write_does_not_throttle_the_retry(monkeypatch):
     assert writes == [ba.WAIT_ACTIVITY, ba.WAIT_ACTIVITY]
 
 
+def _cut_to_one_by_repeated_503s(agent):
+    """Re-cut ``agent``'s route on 503s until its limit is 1, then hold that 1 permit elsewhere."""
+    keys = ba._route_domains(agent)
+    for _ in range(4):
+        assert ba.try_acquire(SimpleNamespace(), keys) is True
+    for step in range(4):
+        later = ba.time.time() + step + 1
+        with patch.object(ba.time, "time", return_value=later):
+            failing = SimpleNamespace(provider=agent.provider, base_url=agent.base_url, model=agent.model,
+                                      _current_api_request_started_at=later)
+            ba.record_congestion(failing, SimpleNamespace(reason=FailoverReason.overloaded, status_code=503))
+    with ba._locked_state() as state:
+        assert ba._limit(state["domains"].get(keys[0])) == 1
+        state["permits"] = {}
+    holder = SimpleNamespace()
+    assert ba.try_acquire(holder, keys) is True
+    return holder
+
+
+def test_a_route_cut_to_one_by_repeated_503s_fails_over_at_the_cap_to_a_healthy_later_route():
+    """The 2026-12-09 case (deleg_0de788db): a subagent waited 25 min for a route re-cut to 1 on
+    repeated 503s while a later chain entry was healthy. After the cap the turn moves to that
+    entry, and the wait and the switch are recorded where the parent reads them."""
+    from tests.agent.test_noninteractive_fallback_retry import FALLBACK, PRIMARY, _agent, _drive, _ok
+
+    agent = _agent("subagent")
+    _cut_to_one_by_repeated_503s(agent)
+    with patch.object(ba, "ADMISSION_WAIT_CAP_S", 0.0):
+        result, calls, sleeps = _drive(agent, lambda route, _now: _ok("served after failover"))
+
+    assert result["final_response"] == "served after failover"
+    assert [route for route, _ in calls] == [FALLBACK]
+    assert sleeps == []  # moved at the cap, never parked on the full route
+    assert agent._fallback_activated is True
+    [failover] = agent._admission_failovers
+    assert failover["from_route"] == f"{PRIMARY[0]}/{PRIMARY[1]}"
+    assert failover["to_route"] == f"{FALLBACK[0]}/{FALLBACK[1]}"
+    assert agent._admission_wait is None
+    from tools.delegate_tool_child_run import _route_report
+    report = _route_report(agent)
+    assert report["admission_failovers"] == [failover]
+    assert report["fallback_reason"] == "background_admission_wait"
+
+
+class _Clock:
+    def __init__(self):
+        self.now = 1000.0
+
+    def monotonic(self):
+        return self.now
+
+    def time(self):
+        return self.now
+
+
+def _wait_with_clock(agent, fail_over, *, until_admitted_after=None):
+    """Drive ``admit_background_attempt`` on a fake clock; each poll advances it by ``POLL_S``."""
+    clock, asked = _Clock(), []
+    holder = _saturate(agent)
+
+    def sleep(agent_, wait, *a, **k):
+        clock.now += wait
+        if until_admitted_after is not None and clock.now - 1000.0 >= until_admitted_after:
+            ba.release_background_attempt(holder, succeeded=True)
+
+    def ask():
+        asked.append(clock.now - 1000.0)
+        return fail_over()
+
+    agent._touch_activity = lambda desc: None
+    with patch.object(ba, "time", SimpleNamespace(monotonic=clock.monotonic, time=ba.time.time)), \
+            patch("agent.turn_recovery.interruptible_backoff_sleep", side_effect=sleep), \
+            patch.object(ba, "_fresh_kanban_turn", return_value=False):
+        out = ba.admit_background_attempt(agent, messages=[], conversation_history=[], api_call_count=1, fail_over=ask)
+    return out, asked
+
+
+def test_the_admission_wait_asks_to_fail_over_only_once_the_cap_has_passed():
+    agent = _bg()
+    switched = []
+
+    def fail_over():
+        agent.model = "gpt-6.2-astra"  # the walk bound a later entry
+        switched.append(True)
+        return True
+
+    out, asked = _wait_with_clock(agent, fail_over)
+    assert out is ba.FAILED_OVER
+    assert asked == [ba.ADMISSION_WAIT_CAP_S]
+    assert agent._admission_failovers == [{
+        "from_route": "custom/gpt-6.2-sol", "to_route": "custom/gpt-6.2-astra", "waited_s": int(ba.ADMISSION_WAIT_CAP_S)}]
+    assert getattr(agent, "_background_permit", None) is None  # the failed-over attempt holds no permit
+    assert agent._admission_wait is None
+
+
+def test_with_no_route_to_move_to_the_wait_continues_and_re_asks_every_cap():
+    agent = _bg()
+    out, asked = _wait_with_clock(agent, lambda: False, until_admitted_after=3 * ba.ADMISSION_WAIT_CAP_S + 1)
+    assert out is None  # admitted once the holder finished
+    assert asked == [ba.ADMISSION_WAIT_CAP_S, 2 * ba.ADMISSION_WAIT_CAP_S, 3 * ba.ADMISSION_WAIT_CAP_S]
+    assert agent._admission_wait is None
+    ba.release_background_attempt(agent, succeeded=True)
+
+
 def test_a_throttled_fresh_kanban_run_is_requeued_without_a_call(monkeypatch):
     from hermes_cli.turn_exit import turn_exit_code
     from hermes_cli.kanban_db import KANBAN_RATE_LIMIT_EXIT_CODE
