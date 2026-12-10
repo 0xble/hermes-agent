@@ -68,7 +68,10 @@ Preset-local cron fallback metadata and its unused route field are retired. Cron
   defines blocks the card (`needs_input`). A card with no mapping and no model pin runs on
   `kanban.default_mapping` and records a `mapping_defaulted` event. A raw `model_override` replaces
   the mapping's model as an escape hatch. A mapped card is an explicit pin for quota routing.
-  Brian asked for this on 2026-12-06 (issue #6917).
+  Brian asked for this on 2026-12-06 (issue #6917). A profile with no roles runs an unpinned card
+  on the subagent route instead: `delegation.model` with its provider, effort and
+  `fallback_providers`, or the profile's route when `delegation.model` is unset. Brian moved card
+  workers off the main chain this way on 2026-12-09, when he dropped roles for 2 chains.
 
 Contract tests: `tests/hermes_cli/test_kanban_mapping.py`.
 Contract tests: `tests/hermes_cli/test_model_alias_migration.py`, `tests/tools/test_dynamic_model_aliases.py`.
