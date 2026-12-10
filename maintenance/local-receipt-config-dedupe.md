@@ -37,8 +37,8 @@ Either way:
   branch, profile-rename rekey) keep a stored ref unchanged: `encode_receipt` passes a
   ref-only policy through.
 - Inline receipts read unchanged and age out with their sessions. There is no data
-  migration and no schema change. Rows written before the encoder landed stay inline until
-  a separate, held rewrite.
+  migration and no schema change. A row written before the encoder landed stays inline
+  until one of the four writers next rewrites it, which stores the shared form.
 - A ref whose config row is missing refuses as `storage_unavailable`, the existing
   code for an unreadable receipt.
 
