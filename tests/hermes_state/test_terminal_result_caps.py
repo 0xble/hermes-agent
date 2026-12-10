@@ -14,8 +14,6 @@ import hermes_state_runtime as rt
 from gateway.session_results import admission_result, retain_result
 from hermes_state import SessionDB
 from hermes_state_mutation_retirement import (
-    RESULT_STRIP_CURSOR,
-    RESULT_STRIP_READ_LIMIT,
     RETRY_HORIZON_S,
     strip_expired_results,
 )
@@ -23,6 +21,7 @@ from hermes_state_terminal import (
     MESSAGE_CONTENT_CAP,
     RESULT_PREFIX,
     RESULT_ROW_CAP,
+    result_age_key,
     load_result,
     stored_result,
 )
@@ -57,6 +56,16 @@ def test_tool_content_is_capped_even_when_the_result_is_marked_a_turn_suffix():
     assert 'truncated' in tool['content']
     assert value['result']['final_response'] == REPLY
     assert value['stored_at'] == 100.0
+
+
+def test_multibyte_tool_content_and_an_oversized_user_row_are_bounded():
+    value = stored_result(_result([{'role': 'tool', 'content': '界' * 30_000}],
+                                  _messages_are_turn_suffix=True,
+                                  _turn_user_row={'role': 'user', 'api_content': 'x' * RESULT_ROW_CAP}),
+                          user_message='q', stored_at=100.0)
+    assert _row_size(value) <= RESULT_ROW_CAP
+    for message in value['result']['messages']:
+        assert len(message['content'].encode('utf-8')) <= MESSAGE_CONTENT_CAP
 
 
 def test_the_row_cap_drops_transcript_but_keeps_the_reply_usage_and_persisted_turn():
@@ -101,7 +110,7 @@ def test_a_compression_snapshot_is_shortened_never_cut_from_the_front():
                           user_message='q', stored_at=100.0)
     messages = load_result(json.dumps(value))['result']['messages']
     assert messages[0]['content'] == 'SUMMARY-OF-REWRITTEN-PREFIX'
-    assert '_messages_dropped' not in value['result']
+    assert _row_size(value) <= RESULT_ROW_CAP
     _assert_every_tool_has_its_call(messages)
 
 
@@ -137,8 +146,12 @@ def _put(db, admission_id, value):
 
 def _age(db, admission_id, seconds):
     value = _raw(db, admission_id)
+    old_key = result_age_key(value['stored_at'], admission_id)
     value['stored_at'] = time.time() - seconds
     _put(db, admission_id, value)
+    new_key = result_age_key(value['stored_at'], admission_id)
+    assert db._execute_write(lambda conn: conn.execute(
+        'UPDATE state_meta SET key=? WHERE key=?', (new_key, old_key)).rowcount) == 1
 
 
 def _strip(db, limit=50):
@@ -177,7 +190,7 @@ def test_strip_removes_only_expired_transcripts_and_keeps_the_reply(tmp_path):
         assert _strip(db) == (0, True)
 
 
-def test_strip_is_batched_and_resumes_from_its_cursor(tmp_path):
+def test_strip_is_batched_and_resumes_with_the_next_due_entry(tmp_path):
     with SessionDB(tmp_path / 'state.db') as db:
         epoch = _begin_owned_runtime_epoch(db, instance_id='owner')
         ids = [_settle(db, epoch, f's-{n}', f'a-{n}', _tool_messages(1, 50)) for n in range(3)]
@@ -224,14 +237,15 @@ def test_an_old_multi_megabyte_row_is_passed_over_unread(tmp_path):
         epoch = _begin_owned_runtime_epoch(db, instance_id='owner')
         aid = _settle(db, epoch, 's-old', 'a-old', _tool_messages(1, 50))
         value = _raw(db, aid)
-        value['stored_at'] = time.time() - RETRY_HORIZON_S - 60
-        value['result']['messages'][1]['content'] = 'x' * (RESULT_STRIP_READ_LIMIT + 1)
+        db._execute_write(lambda conn: conn.execute('DELETE FROM state_meta WHERE key=?',
+                             (result_age_key(value.pop('stored_at'), aid),)))
+        value['result']['messages'][1]['content'] = 'x' * (3 * 1024**2)
         _put(db, aid, value)
         assert _strip(db) == (0, True)
         assert _raw(db, aid)['result']['messages']
 
 
-def test_a_late_settling_turn_is_not_skipped_by_the_cursor(tmp_path):
+def test_a_late_settling_turn_does_not_block_expiry(tmp_path):
     with SessionDB(tmp_path / 'state.db') as db:
         epoch = _begin_owned_runtime_epoch(db, instance_id='owner')
         db.create_session('s-slow', source='api_server')
@@ -240,17 +254,19 @@ def test_a_late_settling_turn_is_not_skipped_by_the_cursor(tmp_path):
         slow = rt.claim_session_input(db, epoch=epoch, session_id='s-slow')  # started, settles last
         later = _settle(db, epoch, 's-later', 'later', _tool_messages(1, 50))
         _age(db, later, RETRY_HORIZON_S + 60)
-        assert _strip(db) == (0, True)  # waits behind the unsettled turn
+        assert _strip(db) == (1, True)  # a slow or abandoned turn cannot hold back other sessions
         retain_result(db, epoch=epoch, row=slow, result=_result(_tool_messages(1, 50), _messages_are_turn_suffix=True))
         _age(db, slow['admission_id'], RETRY_HORIZON_S + 60)
-        assert _strip(db) == (2, True)
+        assert _strip(db) == (1, True)
 
 
-def test_a_corrupt_cursor_restarts_the_walk(tmp_path):
+def test_window_closing_at_writer_acquisition_leaves_work_for_tomorrow(tmp_path, monkeypatch):
+    from hermes_state_mutation_retirement import strip_expired_results_paced
     with SessionDB(tmp_path / 'state.db') as db:
         epoch = _begin_owned_runtime_epoch(db, instance_id='owner')
         aid = _settle(db, epoch, 's1', 'a1', _tool_messages(1, 50))
         _age(db, aid, RETRY_HORIZON_S + 60)
-        db._execute_write(lambda conn: conn.execute(
-            'INSERT INTO state_meta(key,value) VALUES(?,?)', (RESULT_STRIP_CURSOR, 'not-a-number')))
+        checks = iter((True, False))
+        assert strip_expired_results_paced(db, window_open=lambda: next(checks)) == 0
+        assert _raw(db, aid)['result']['messages']
         assert _strip(db) == (1, True)

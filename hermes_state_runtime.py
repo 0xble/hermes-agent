@@ -5,7 +5,6 @@ SessionDB transaction owner, including its inode guard and SQLite retry policy.
 """
 import heapq
 import json
-import time
 import uuid
 from pathlib import Path
 from typing import NamedTuple, Optional
@@ -374,12 +373,8 @@ def settle_session_input(db, *, epoch: int, admission_id: str, generation: int, 
         if _terminal_write is not None:
             _terminal_write(conn, row)
         if result is not None:
-            from hermes_state_terminal import RESULT_PREFIX, stored_result
-            encoded = _json(stored_result(result, user_message=json.loads(row['payload_json']).get('text'),
-                                          stored_at=time.time()))
-            conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?) '
-                         'ON CONFLICT(key) DO UPDATE SET value=excluded.value',
-                         (RESULT_PREFIX + admission_id, encoded))
+            from hermes_state_terminal import write_result
+            write_result(conn, admission_id, result, user_message=json.loads(row['payload_json']).get('text'))
         conn.execute("UPDATE session_admissions SET status='terminal',outcome=? WHERE admission_id=?", (outcome, admission_id))
         settle_steer_transfers(conn, epoch=epoch, generation=generation, transfers=_transfers, outcome=outcome)
         conn.execute('UPDATE sessions SET runtime_revision=runtime_revision+1 WHERE id=?', (row['target_session_id'],))
@@ -867,12 +862,8 @@ def resolve_unknown_session_input(db, *, epoch: int, admission_id: str, generati
             outcome, stored = _captured
             if outcome not in ('completed', 'interrupted', 'failed'):
                 raise RuntimeStoreError('invalid_params')
-            from hermes_state_terminal import stored_result
-            conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?) '
-                         'ON CONFLICT(key) DO UPDATE SET value=excluded.value',
-                         (RESULT_PREFIX + admission_id, _json(stored_result(
-                             stored, user_message=json.loads(row['payload_json']).get('text'),
-                             stored_at=time.time()))))
+            from hermes_state_terminal import write_result
+            write_result(conn, admission_id, stored, user_message=json.loads(row['payload_json']).get('text'))
         if _terminal_write is not None:
             _terminal_write(conn, row)
         _retire_admission_workers(conn, row, row['owner_epoch'])
