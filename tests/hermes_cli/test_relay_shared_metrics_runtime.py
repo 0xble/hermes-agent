@@ -2524,12 +2524,17 @@ def parked_flush(direct_runtime, monkeypatch):
         "hermes_cli.observability.shared_metrics._utc_now",
         lambda: datetime(2026, 7, 28, 9, tzinfo=UTC),
     )
-    state = SimpleNamespace(attempts=0, entered=threading.Event(), release=threading.Event())
+    state = SimpleNamespace(
+        attempts=0, unparked_early=0, entered=threading.Event(), release=threading.Event()
+    )
 
     def parked() -> None:
         state.attempts += 1
         state.entered.set()
-        state.release.wait(3)
+        # Held until the test releases it. The timeout is only a hang guard: if it ever expired
+        # under load the pass would unwind early and the next task end would schedule an extra pass.
+        if not state.release.wait(60):
+            state.unparked_early += 1
 
     direct_runtime.subscribers.flush = parked
     yield state
@@ -2550,6 +2555,7 @@ def test_task_ends_do_not_wait_on_the_process_wide_flush_barrier(parked_flush, t
         _finish_desktop_task("s1", task_id)
     parked_flush.release.set()
     _join_export_workers()
+    assert parked_flush.unparked_early == 0
     assert parked_flush.attempts == 2
     assert len(list(outbox.glob("*.json"))) == 1
 
