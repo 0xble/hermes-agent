@@ -43,7 +43,7 @@ from gateway.run_loop_wake import GatewayLoopWakeMixin
 from gateway.run_turn_persistence import GatewayTurnPersistenceMixin, _acp_launch
 from gateway.platforms.helpers import typing_metadata_for_turn
 from gateway.response_filters import (
-    display_kind_for_event, display_metadata_for_event, is_machinery_display_kind, persisted_user_metadata_for_event, reply_expected_metadata, silence_allowed,
+    completion_blocker_metadata, display_kind_for_event, display_metadata_for_event, is_machinery_display_kind, persisted_user_metadata_for_event, reply_expected_metadata, silence_allowed,
     strip_edge_silence_markers,
 )
 from gateway.warning_notifications import diagnostic_metadata, diagnostic_turn_muted, diagnostic_wake_muted
@@ -2938,7 +2938,7 @@ class GatewayTurnMixin(
                         persist_user_display_kind=next_display_kind,
                         reply_expected=next_reply_expected,
                         persist_user_display_metadata={
-                            **reply_expected_metadata(next_reply_expected), **diagnostic_metadata(pending_event)} or None,
+                            **reply_expected_metadata(next_reply_expected), **diagnostic_metadata(pending_event), **completion_blocker_metadata(pending_event)} or None,
                     )
                 from gateway.run import _should_clear_resume_pending_after_turn
                 for consumed_event in _consumed_events:

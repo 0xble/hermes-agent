@@ -622,7 +622,27 @@ def persisted_user_metadata_for_event(event: Any) -> dict:
     """The user row's display metadata: ``display_metadata_for_event`` plus the canonical admission's
     ``submission_id``, which lets a client match a send whose ack it never received to its stored row."""
     from gateway.session_display import admission_submission
-    return {**display_metadata_for_event(event), **admission_submission(event)}
+    return {**display_metadata_for_event(event), **admission_submission(event), **completion_blocker_metadata(event)}
+
+
+def completion_blocker_metadata(event: Any) -> dict:
+    """Carry the producer's failure fallback, not a marker from user-authored prose."""
+    if getattr(event, "internal", False):
+        blocker = (getattr(event, "metadata", None) or {}).get("background_completion_blocker")
+        if isinstance(blocker, str) and blocker:
+            return {"background_completion_blocker": blocker}
+    return {}
+
+
+def replace_completion_silence(result: dict, display_metadata: dict | None) -> dict:
+    """An admitted failed completion owes either a real reply or a plain blocker."""
+    blocker = (display_metadata or {}).get("background_completion_blocker")
+    if not blocker or result.get("interrupted"):
+        return result
+    text = result.get("final_response")
+    if not isinstance(text, str) or text.strip() in ("", "(empty)") or is_intentional_silence_response(text):
+        return {**result, "final_response": blocker, "response_previewed": False}
+    return result
 
 
 def is_machinery_display_kind(display_kind: Any) -> bool:

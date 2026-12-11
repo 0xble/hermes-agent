@@ -19,3 +19,14 @@ def _persisted_turn(agent, agent_history, result, compressions) -> dict | None:
         compression_unchanged=type(compressions) is int and compressions == getattr(
             getattr(agent, "context_compressor", None), "compression_count", None),
         prefix_row_matches=lambda before, after: before is after)
+
+
+def _observed_turn_persist_message(run_message, override, live_text):
+    """Retain the clean native-image input when an observed group wraps its live view."""
+    if not isinstance(run_message, list):
+        return override if override is not None else live_text
+    first = run_message[0] if run_message else None
+    if (isinstance(override, str) and isinstance(first, dict) and first.get("type") == "text"
+            and isinstance(live_text, str) and str(first.get("text", "")).startswith(live_text)):
+        return [{**first, "text": override + first["text"][len(live_text):]}, *run_message[1:]]
+    return run_message

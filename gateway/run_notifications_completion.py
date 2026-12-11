@@ -13,6 +13,31 @@ logger = logging.getLogger('gateway.run')
 
 
 class GatewayNotificationsMixin:
+    def _prepare_completion_message(self, text: str, evt: dict, source, metadata: dict) -> str:
+        """Use producer-owned completion data, never text, to decide if this wake owes a reply."""
+        from agent.notification_presentation import diagnostic_process_event
+        from gateway.session_context import NON_MESSAGING_SESSION_SURFACES
+
+        if diagnostic_process_event(evt):
+            metadata["notification_category"] = "diagnostic"
+        platform = getattr(getattr(source, "platform", None), "value", getattr(source, "platform", None))
+        kind = evt.get("type")
+        if (
+            not platform or platform in NON_MESSAGING_SESSION_SURFACES
+            or kind not in ("completion", "async_delegation") or evt.get("task_failure_notice")
+            or not self._completion_is_failure(evt)
+        ):
+            return text
+        if kind == "async_delegation":
+            blocker = "I couldn't finish the follow-up because the delegated work failed."
+        elif type(code := evt.get("exit_code")) is int and code:
+            blocker = f"I couldn't finish the follow-up because the background process exited with code {code}."
+        else:
+            blocker = "I couldn't finish the follow-up because the background process stopped without a result."
+        metadata.update(background_completion_blocker=blocker, notification_category="result")
+        return (text + "\n\n[This is a failed completion of your own background work. "
+                "Continue if you can. Otherwise report the blocker in this conversation, not NO_REPLY.]")
+
     @dataclasses.dataclass
     class _CompletionClaim:
         """Pre-flight outcome for one completion delivery."""
@@ -522,7 +547,8 @@ class GatewayNotificationsMixin:
                 metadata["gateway_session_key"] = session_key
             if str(evt.get("parent_session_id") or "").strip():
                 metadata["gateway_session_id"] = str(evt["parent_session_id"]).strip()
-            event = MessageEvent(text=_mark_internal_notification(synth_text), message_type=MessageType.TEXT,
+            text = self._prepare_completion_message(_mark_internal_notification(synth_text), evt, source, metadata)
+            event = MessageEvent(text=text, message_type=MessageType.TEXT,
                                  source=source, internal=True, metadata=metadata)
             return bool(self._preserve_drain_event(self._session_key_for_source(source), event))
         except Exception:

@@ -205,3 +205,19 @@ async def test_producer_capture_cancellation_cannot_reorder_human_admission(loca
     assert commits == ['producer', 'human'] and scheduled == [ref]
     rows = await asyncio.to_thread(list_session_admissions, owner.db, session_id=ref.session_id)
     assert len(rows) == 1 and event._gateway_accepted
+
+
+@pytest.mark.asyncio
+async def test_failed_completion_blocker_survives_admission_and_restore(local_owner, monkeypatch):
+    from gateway.response_filters import persisted_user_metadata_for_event, replace_completion_silence
+    owner, ref = local_owner
+    event = _event(owner, ref)
+    blocker = "I couldn't finish the follow-up because the background process exited with code 1."
+    event.metadata['background_completion_blocker'] = blocker
+    _strict(monkeypatch)
+    await owner.admit_automation(owner.runner.adapters[event.source.platform], event, 'completion-1')
+    rows = await asyncio.to_thread(list_session_admissions, owner.db, session_id=ref.session_id)
+    assert rows[0]['payload']['local_automation_v1']['background_completion_blocker'] == blocker
+    restored = await asyncio.to_thread(automation.restore_local_automation, owner, ref, rows[0])
+    metadata = persisted_user_metadata_for_event(restored)
+    assert replace_completion_silence({'final_response': 'NO_REPLY'}, metadata)['final_response'] == blocker

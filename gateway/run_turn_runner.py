@@ -34,7 +34,7 @@ from gateway.platforms.typing_state import pause_typing_for_prompt, resume_typin
 from gateway.platforms.base_exec_approval import ea_default_reason_text
 from gateway.run_task_card_progress import TaskCardProgressMixin
 from gateway.run_turn_runner_progress import _ToolProgressLine, send_progress_text
-from gateway.run_turn_runner_receipts import _persisted_turn
+from gateway.run_turn_runner_receipts import _observed_turn_persist_message, _persisted_turn
 from gateway.turn_context import TurnContext, silence_retry_prompt
 from hermes_cli.config import cfg_get
 from hermes_cli.plugins_dispatch import stream_held
@@ -104,16 +104,6 @@ class _ExecApprovalDeclined(RuntimeError):
 
 from gateway.run_turn_runner_approval import TurnRunner as TurnRunnerApprovalMixin
 
-
-def _observed_turn_persist_message(run_message, override, live_text):
-    """Retain the clean native-image input when an observed group wraps its live view."""
-    if not isinstance(run_message, list):
-        return override if override is not None else live_text
-    first = run_message[0] if run_message else None
-    if (isinstance(override, str) and isinstance(first, dict) and first.get("type") == "text"
-            and isinstance(live_text, str) and str(first.get("text", "")).startswith(live_text)):
-        return [{**first, "text": override + first["text"][len(live_text):]}, *run_message[1:]]
-    return run_message
 
 class TurnRunner(TurnRunnerApprovalMixin, TurnSessionTitlesMixin, TaskCardProgressMixin, GatewayTurnProgressMixin, GatewaySessionAgentMixin):
     """Per-turn callbacks, with routing assignment supplied by gateway turn assembly."""
@@ -1025,6 +1015,9 @@ class TurnRunner(TurnRunnerApprovalMixin, TurnSessionTitlesMixin, TaskCardProgre
             agent.tool_complete_callback = self.combined_tool_complete_callback
         agent.step_callback = ctx._step_callback_sync if (ctx._hooks_ref.loaded_hooks or self._approval_owner is not None) else None
         agent.stream_delta_callback = stream_delta_cb
+        _consumer = (getattr(ctx, "stream_consumer_holder", None) or (None,))[0]
+        agent.stream_retract_callback = (
+            _consumer.retract_segment if _consumer and getattr(_consumer, "stream_deltas_enabled", False) else None)
         agent.interim_assistant_callback = interim_assistant_cb if want_interim_messages else None
         agent._gateway_interim_messages_enabled = bool(want_interim_messages)
         agent._session_interim_assistant_messages_enabled = bool(getattr(ctx, "interim_assistant_messages_enabled", False))
@@ -1103,7 +1096,7 @@ class TurnRunner(TurnRunnerApprovalMixin, TurnSessionTitlesMixin, TaskCardProgre
             agent.tool_start_callback = None
             agent.tool_complete_callback = None
             # Keep diagnostic observers installed; concrete sinks veto display.
-            agent.stream_delta_callback = None
+            agent.stream_delta_callback = agent.stream_retract_callback = None
             agent.interim_assistant_callback = None
             agent.thinking_progress = False
         ctx.agent_holder[0] = agent  # interrupt support
@@ -1984,6 +1977,8 @@ class TurnRunner(TurnRunnerApprovalMixin, TurnSessionTitlesMixin, TaskCardProgre
         from hermes_cli.goal_turn_outcome import model_final_response
         # Judge goals on the model's own text, before stream finish may add a recovery marker.
         model_response = model_final_response(result)
+        from gateway.response_filters import replace_completion_silence
+        result = replace_completion_silence(result, ctx.persist_user_display_metadata)
         # The hook returns the (possibly marked) result; hooks that only mutate in place return None.
         result = self._finish_stream_consumer(result, agent_history, stream_consumer) or result
         if _finite_viewer_turn() and getattr(agent, "_codex_session", None) is not None:
