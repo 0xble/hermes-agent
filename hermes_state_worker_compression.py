@@ -257,6 +257,8 @@ def _watermarks(payload):
 
 # Row lists a worker may stage in chunks when one receipt would exceed the 4 MiB entry cap.
 STAGEABLE_FIELDS = ('messages', 'held_messages', 'held_for_cas', 'carried_messages', 'unresolved_held')
+# Staged fields the archive validates as closed handoff rows; the rest only need to be dicts.
+HANDOFF_PROJECTED_FIELDS = ('messages', 'held_messages')
 STAGE_PREFIX = 'worker.stage.v1.'
 _STAGE_TOKEN_CHARS = frozenset('0123456789abcdef')
 
@@ -267,6 +269,12 @@ def _stage_key(conn, sid, token, field, index):
     if row is None:
         raise RuntimeStoreError('stale_generation')
     return f"{STAGE_PREFIX}{row['execution_id']}/{token}/{field}/{index}"
+
+
+def drop_staged(conn, execution_id):
+    """Chunks a compaction staged but never consumed (it failed or the worker died) end with the execution."""
+    prefix = STAGE_PREFIX + execution_id + '/'
+    conn.execute('DELETE FROM state_meta WHERE substr(key,1,?)=?', (len(prefix), prefix))
 
 
 def _stage_token(value):
@@ -281,7 +289,13 @@ def worker_stage(db, conn, sid, payload):
     token = _stage_token(payload['token'])
     if payload['field'] not in STAGEABLE_FIELDS or type(payload['index']) is not int or not 0 <= payload['index'] < 100000:
         raise RuntimeStoreError('invalid_params')
-    _handoff_messages(conn, sid, payload['rows'])
+    if payload['field'] in HANDOFF_PROJECTED_FIELDS:
+        _handoff_messages(conn, sid, payload['rows'])
+    elif not isinstance(payload['rows'], list) or len(payload['rows']) > 1000 \
+            or any(not isinstance(m, dict) for m in payload['rows']):
+        # The same check worker_archive applies to these fields: they carry persistence markers
+        # (_db_persisted, _retired_row) outside the closed handoff projection.
+        raise RuntimeStoreError('invalid_params')
     conn.execute('INSERT OR REPLACE INTO state_meta(key,value) VALUES(?,?)',
                  (_stage_key(conn, sid, token, payload['field'], payload['index']),
                   json.dumps(payload['rows'], allow_nan=False)))

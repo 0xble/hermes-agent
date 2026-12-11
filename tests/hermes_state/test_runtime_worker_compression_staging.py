@@ -66,6 +66,24 @@ def test_a_missing_staged_chunk_is_refused_and_the_transcript_is_untouched(worke
     assert [m['content'] for m in db.get_messages_as_conversation('owned')] == ['old']
 
 
+def test_staged_chunks_survive_a_child_that_finishes_itself_and_die_with_the_owner(worker):
+    # A child that finishes itself never reaches the live-child sweep, so its staged rows must
+    # still be dropped; the owner's staged rows must not, until the owner itself ends.
+    from hermes_state_runtime import register_worker_execution, mutate_worker_execution
+    db, store = worker
+    db.create_session('child-session', 'subagent')
+    child = dict(epoch=store.scope['epoch'], execution_id='worker/child:one', session_id='child-session', generation=0)
+    register_worker_execution(db, **child, kind='child', adoption_secret='secret')
+    child_store = type(store)(lambda method, **p: mutate_worker_execution(db, **p), child, store.path.parent / 'child')
+    child_store._apply('compression.stage', dict(token='c' * 32, field='messages', index=0, rows=_rows(1, 1_000)))
+    store._apply('compression.stage', dict(token='d' * 32, field='messages', index=0, rows=_rows(1, 1_000)))
+    child_store.finish()
+    keys = _stage_keys(db)
+    assert all('/child:one/' not in key for key in keys) and any(key.startswith('worker.stage.v1.worker/') for key in keys)
+    store.finish()
+    assert _stage_keys(db) == []
+
+
 def test_chunks_staged_for_an_abandoned_compaction_are_dropped_when_the_execution_ends(worker):
     db, store = worker
     store.append_messages_batch('owned', [{'role': 'user', 'content': 'old'}])
