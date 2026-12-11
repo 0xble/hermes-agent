@@ -1336,6 +1336,8 @@ def build_turn_context(
     agent._turn_independent_attempt_active = False
     agent._turn_independent_attempt_requested = False
     agent._turn_fallback_chain_exhausted = False
+    from agent.attended_reset_wait import reset_turn_state as _reset_attended_wait
+    _reset_attended_wait(agent)
     agent._restore_primary_runtime()
     from agent.fallback_notice import fallback_notice_hidden, surface_hidden_fallback
     surface_hidden_fallback(agent)

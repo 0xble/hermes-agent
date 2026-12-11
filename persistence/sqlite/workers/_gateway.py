@@ -133,7 +133,7 @@ def lose_admission_worker(holder, row, scope):
 def reserve_child_execution(holder, conn, session_id, payload, *, epoch, execution_id, identity, principal, limits, refused):
     from session_rules.session_ids import new_session_id
     secret = payload.get('secret') if isinstance(payload, dict) else None
-    if set(payload) != {'secret'} or not isinstance(secret, str) or not 16 <= len(secret) <= 256:
+    if not isinstance(payload, dict) or set(payload) - {'quota'} != {'secret'} or not isinstance(secret, str) or not 16 <= len(secret) <= 256:
         raise AuthorityRefusal('invalid_params')
     max_children, max_depth = limits
     prefix = execution_id + CHILD_SEPARATOR
@@ -155,7 +155,24 @@ def reserve_child_execution(holder, conn, session_id, payload, *, epoch, executi
     claim = admission_fingerprint(canonical_target=child_sid, payload=scope | {'principal': principal})
     conn.execute("INSERT INTO worker_executions(execution_id,session_id,kind,owner_epoch,generation,status,adoption_digest) "
                  "VALUES(?,?,'child',?,0,'running',?)", (child_eid, child_sid, epoch, _secret_digest(claim)))
-    return {'child': {'session_id': child_sid, 'execution_id': child_eid, 'generation': 0}}
+    child = {'session_id': child_sid, 'execution_id': child_eid, 'generation': 0}
+    if 'quota' in payload:
+        child['quota'] = _record_child_admission(holder, conn, payload['quota'], child_sid)
+    return {'child': child}
+
+
+def _record_child_admission(holder, conn, request, child_sid):
+    """The worker's pace pick for this child, recorded with the reservation so burst control counts it.
+    A malformed request is answered with no admission (the child starts on its first entry), never an
+    error that would strand the parent's journal."""
+    from pathlib import Path
+    from agent import quota_routing as qr
+    try:
+        return qr.record_child(conn, Path(holder.db_path).resolve().parent, request, child_sid)
+    except ValueError as exc:
+        import logging
+        logging.getLogger(__name__).warning('child quota admission refused: %s', exc)
+        return None
 
 
 # ``child.reserve`` through the worker's receipt stream.

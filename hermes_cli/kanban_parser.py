@@ -217,7 +217,7 @@ _SPECS = [
              help="Provider the --model belongs to (passed as --provider <name> to "
                   "the worker). Requires --model."),
         _arg("--completion-contract", metavar="CONTRACT",
-             help="local-only (default), OWNER/REPO for publication, or exact GitHub PR URL; required CI gates done."),
+             help="local-only (default), a real org/repo for publication, or exact GitHub PR URL; required CI gates done."),
         _arg("--goal", action="store_true", dest="goal_mode",
              help="Run the worker in a goal loop: after each turn a judge checks the "
                   "response against the card title/body and, if not done, the worker "
@@ -330,6 +330,9 @@ _SPECS = [
         _arg("--body", help="Replace the task body"),
         _arg("--priority", type=_priority, help=_PRIORITY_HELP),
         _arg("--result", help="Backfilled task result text for a done task"),
+        _arg("--completion-contract", metavar="CONTRACT",
+             help="Correct the completion contract of a card that is not done or archived "
+                  "(local-only, a real org/repo, or exact GitHub PR URL)."),
         *_STEP_HANDOFF,
     ], help="Edit task fields or recovery fields on an already-completed task"),
     _cmd("block", [

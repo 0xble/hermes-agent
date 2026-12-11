@@ -84,16 +84,20 @@ KANBAN_DEFAULTS = {
     "done_sub_retention_days": 30,
 }
 
-# ``quota_routing``: the session-start family picker for cron, Kanban and delegated workers
-# (website/docs/user-guide/features/quota-routing.md). Off by default.
+# ``quota_routing``: provider pacing for background sessions (website/docs/user-guide/features/quota-routing.md).
+# Off by default. Which entries of a mapping's chain may be paced is the mapping's own ``pace_band``.
 DEFAULT_QUOTA_ROUTING = {
     "enabled": False,
-    # One row per route: provider, model glob, family (sol|claude|grok) and billing lane
-    # (included|paid|unknown). Admission and every automatic recovery read this table.
+    # One row per chain entry the pacer may classify: provider, model glob, ``family`` (the pool name
+    # CLIProxyAPI reports), billing lane (included|paid|unknown) and ``expensive`` (never paced ahead).
+    # Admission and every automatic recovery read this table.
     "routes": [],
-    # The concrete Grok route admitted in its final 48 hours, and the burn job's state directory
-    # ("" = <HERMES_HOME>/state/quota-burn) with its sample interval.
-    "grok": {"provider": "", "model": "", "state_dir": "", "poll_interval_seconds": 300},
+    # CLIProxyAPI ``GET /v0/management/quota/pools``: ``url``, the .env variable holding its management
+    # key (``key_env``), and how long a reading is cached or trusted. A failed read counts as gap 0.
+    "pools": {"url": "", "key_env": "", "cache_seconds": 300, "max_age_seconds": 1200, "timeout_seconds": 3},
+    # The report's per-pool session cost (<HERMES_HOME>/state/quota-routing/pool-cost.json). A pool with
+    # fewer sessions than ``min_sessions`` or an older report has no usable estimate and is never paced.
+    "cost": {"min_sessions": 20, "max_age_hours": 36},
     # The .env variable holding the CLIProxyAPI client key with the ``retry-owner`` attribute. Only a
     # Kanban worker's own turn requests send it; "" keeps every request on the ordinary key.
     "retry_owner_key_env": "",
@@ -102,3 +106,15 @@ DEFAULT_QUOTA_ROUTING = {
 }
 
 BACKGROUND_WORK_DEFAULTS = {"quota_routing": DEFAULT_QUOTA_ROUTING, "kanban": KANBAN_DEFAULTS}
+
+AGENT_RECOVERY_DEFAULTS = {
+    # Once api_max_retries AND the fallback chain are spent on a transient outage (5xx, 529,
+    # connect/read timeouts) with nothing delivered, retry this many more cycles (jittered
+    # 15/30/60/60/60s, Retry-After wins up to 120s) behind a visible countdown; Esc stops it.
+    "auto_recovery_cycles": 5,  # auth/format/billing/policy errors never enter; 0 disables
+    "auto_recovery_max_wall_seconds": 300,  # turn-wide bound on one outage (0 = unbounded)
+    # A chat you started waits this long (total) for a route that comes back on its own, then
+    # retries from the top of the chain, instead of ending with "fallback chain exhausted". A reset
+    # further away fails at once, naming the time. 0 disables. Not for cron, workers or subagents.
+    "attended_reset_wait_seconds": 1200,
+}

@@ -1392,6 +1392,12 @@ agent:
   # fresh outage. 0 removes the bound (default 300).
   # auto_recovery_max_wall_seconds: 300
 
+  # A chat you started (messaging, TUI, CLI) waits this many seconds in total for a route that
+  # comes back on its own, then retries from the top of the fallback chain, instead of ending with
+  # "fallback chain exhausted". A reset further away fails at once and names the time. Cron,
+  # Kanban workers and subagents never wait. 0 disables (default 1200).
+  # attended_reset_wait_seconds: 1200
+
   # After the agent edits code without fresh passing verification, nudge it to
   # verify before finishing. Off by default (false). Set true to force it on
   # everywhere, or "auto" for the surface-aware mode: on for interactive

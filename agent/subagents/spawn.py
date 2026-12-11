@@ -250,6 +250,7 @@ def _build_child_agent(
     session_id: Optional[str] = None,
     expect_endpoint: Optional[tuple] = None,  # endpoint_identity it first ran on; a different one refuses
     quota_admission: Any = None,  # agent.quota_routing.AgentPin from the child's own admission
+    child_session_db: Any = None,  # a worker child's store, already reserved with its quota admission
 ):
     """Build (don't run) a child AIAgent on the main thread. override_* (from delegation config) replace parent
     inheritance so children can run on a different provider:model pair. ``profile_home`` builds (and later runs,
@@ -321,7 +322,8 @@ def _build_child_agent(
         parent_sid = getattr(parent_agent, "session_id", None)
         from agent.incognito import is_incognito
         private = (getattr(parent_agent, "incognito", False) is True) or is_incognito(parent_sid)
-        child_session_db = None if private else _open_child_session_db(parent_agent)
+        if child_session_db is None and not private:
+            child_session_db = _open_child_session_db(parent_agent)
         # Children run provider-less. Under compression.checkpoint_required the child arms the same gate
         # (read inside the delegated profile scope, as the child reads it) and would die at its first
         # compaction, so it inherits the provider, scoped as a fork. Cost: one initialize() per spawn.
@@ -577,6 +579,7 @@ def _build_children(
         _child_context = t.get("context")
         if _task_schema is not None:
             _child_context = append_output_contract(_child_context, _task_schema)
+        _quota_kwargs: dict[str, Any] = {}
         try:
             from tools.delegate_tool_quota import admit_child
             route, _quota_kwargs = admit_child(parent_agent, t, i, route, live_deleg_id) if rebuild is None else (route, {})
@@ -588,6 +591,11 @@ def _build_children(
                 **{"toolsets": None, "model": route.creds["model"], **_quota_kwargs, **(rebuild[i] if rebuild else {})},
             )
         except ValueError as exc:
+            # A reservation the failed build never took over is this call's to retire.
+            reserved = _quota_kwargs.get("child_session_db")
+            if reserved is not None and not reserved._outbox_owner.closed:
+                with _quiet("Failed to retire an unused child reservation"):
+                    reserved.close()
             # An owner refusal can land mid-batch: the siblings built so far hold reservations.
             for _, _, built in children:
                 _detach_child(parent_agent, built)

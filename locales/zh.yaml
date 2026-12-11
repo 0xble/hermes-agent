@@ -3600,6 +3600,9 @@ explainer:
     no_routes_requested: "未记录"
     attempted_routes: "已请求的路由：{routes}。"
     chain_exhausted: "回退链已用尽，没有可用的路由。"
+    earliest_reset: "The earliest route comes back at {time}."
+    waiting_for_reset: "Models are busy, retrying at {time}."
+    wait_cancelled: "Stopped waiting for a model to come back. Your new message is next."
     the_model: "模型"
 tips:
   t001: "/bg <prompt> 会在独立会话中运行任务，当前会话保持空闲；/btw <question> 可就本次对话提一个旁支问题，而不打断当前进程。"

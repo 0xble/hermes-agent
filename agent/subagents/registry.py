@@ -302,6 +302,18 @@ def _now() -> float:
     return time.time()
 
 
+def _live_route_status(record: dict[str, Any]) -> dict[str, Any]:
+    agent = record.get("agent")
+    skips = getattr(agent, "_quota_skipped_routes", None)
+    if agent is None or not isinstance(skips, tuple):
+        return {}
+    wait = getattr(agent, "_quota_wait_seconds", 0)
+    if not skips and wait < 120:
+        return {}
+    return {"model": agent.model, "provider": agent.provider, "admission_wait_seconds": wait,
+            "skipped_routes": [{"provider": p, "model": m, "reason": r} for p, m, r in skips]}
+
+
 def _list_payload(parent_agent: Any) -> dict[str, Any]:
     with _active_subagents_lock:
         records = list(_active_subagents.values())
@@ -314,7 +326,7 @@ def _list_payload(parent_agent: Any) -> dict[str, Any]:
             "subagent_id": r.get("subagent_id"),
             "parent_id": r.get("parent_id"),
             "goal": r.get("goal"),
-            "model": r.get("model"),
+            "model": r.get("model"), **_live_route_status(r),
             "status": r.get("status"), "tool_count": r.get("tool_count", 0),
             "running_seconds": round(_now() - started, 1) if isinstance(started, (int, float)) else None,
             "accepting_steer": bool(r.get("accepting_steer", False)),

@@ -6,7 +6,8 @@ a fallback chain. A card stores only the name. Dispatch resolves it from the own
 editing a mapping retargets every future attempt, and a name the config no longer defines blocks the card
 instead of running it on the profile default.
 
-When ``options`` is empty (an install without the model map) cards carry no mapping and run as before.
+When ``options`` is empty (an install without the model map) cards carry no mapping and run on the
+subagent route: ``delegation.model`` with its effort and fallback chain, or the profile's route when unset.
 ``kanban.default_mapping`` names the mapping for cards created before mappings were required.
 ``delegation.backends.model_map.redirects`` maps a renamed role's old name to its new one.
 """
@@ -15,7 +16,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from typing import Any, Mapping, Optional
+from typing import Any, Callable, Mapping, Optional, Sequence
 
 logger = logging.getLogger(__name__)
 
@@ -24,6 +25,31 @@ SETTINGS_PATH = "delegation.backends.model_map"
 
 class MappingError(ValueError):
     """A card names no mapping, or one the config does not define."""
+
+
+# The mapping lint (cost-ordered chains, quality bar) is owned by the model-config card. It plugs in here and
+# runs every time a mapping is resolved, so a mapping edited by hand that fails it blocks the session the
+# same way an unknown mapping does. A lint returns one message per finding, none when the mapping passes.
+MappingLint = Callable[[str, Mapping[str, Any], Mapping[str, Any]], Sequence[str]]
+_LINTS: list[MappingLint] = []
+
+
+def register_lint(lint: MappingLint) -> None:
+    if lint not in _LINTS:
+        _LINTS.append(lint)
+
+
+def unregister_lint(lint: MappingLint) -> None:
+    if lint in _LINTS:
+        _LINTS.remove(lint)
+
+
+def lint_mapping(name: str, config: Mapping[str, Any] | None) -> None:
+    """Raise ``MappingError`` when any registered lint rejects mapping ``name``."""
+    entry = mapping_options(config)[name]
+    findings = [finding for lint in tuple(_LINTS) for finding in lint(name, entry, config or {})]
+    if findings:
+        raise MappingError(f"mapping {name!r} fails the mapping lint ({SETTINGS_PATH}.options): " + "; ".join(findings))
 
 
 @dataclass(frozen=True)
@@ -114,7 +140,19 @@ def required_mapping(value: Any, config: Mapping[str, Any] | None) -> Optional[s
 
 def mapping_route(value: Any, config: Mapping[str, Any] | None) -> MappingRoute:
     name = canonical_mapping(value, config)
-    entry = mapping_options(config)[name]
+    lint_mapping(name, config)
+    return _route(name, mapping_options(config)[name], config)
+
+
+def delegation_route(config: Mapping[str, Any] | None) -> Optional[MappingRoute]:
+    """The subagent route (``delegation.model``, its effort and chain), or None when no model is set."""
+    entry = (config or {}).get("delegation")
+    if not isinstance(entry, Mapping) or not _text(entry.get("model")):
+        return None
+    return _route("delegation", entry, config)
+
+
+def _route(name: str, entry: Mapping[str, Any], config: Mapping[str, Any] | None) -> MappingRoute:
     model = _text(entry.get("model"))
     from hermes_cli.model_alias_runtime import alias_name
     alias = alias_name(model, config)
@@ -154,7 +192,7 @@ def dispatch_mapping(mapping: Optional[str], model_override: Optional[str],
                      config: Mapping[str, Any] | None) -> tuple[Optional[MappingRoute], bool]:
     """``(route, defaulted)`` a claimed card runs on. The card's own mapping when it has one; for a card
     with neither a mapping nor a model override, ``kanban.default_mapping`` (``defaulted`` True). With no
-    mappings configured at all, ``None`` (the profile's route, as before mappings existed).
+    mappings configured at all, the subagent route (``delegation_route``), else ``None`` (the profile's route).
 
     A raw ``model_override`` is the explicit escape hatch: it runs the profile's route and never logs
     ``mapping_defaulted``, even when a default is configured. Raises ``MappingError`` when the named
@@ -172,5 +210,5 @@ def dispatch_mapping(mapping: Optional[str], model_override: Optional[str],
                 f"card has no mapping and kanban.default_mapping is not set: set it to one of "
                 f"{SETTINGS_PATH}.options ({', '.join(mapping_names(config))}), name a mapping on the "
                 "card, or pin a raw model_override.")
-        return None, False
+        return delegation_route(config), False
     return mapping_route(fallback, config), True

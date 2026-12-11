@@ -735,7 +735,7 @@ def test_prune_releases_git_worktree_registration_of_idle_entry(tmp_path):
     held = next((tmp_path / "cache" / ".scratch-trash").glob("*/entries/lane"))
     assert held.exists()
     import hermes_constants_scratch as retention
-    assert retention.purge_expired_holds(scratch, time.time() + 8 * 24 * 3600, retention.logger) == 1
+    assert retention.purge_expired_holds(scratch, time.time() + 3 * 24 * 3600, retention.logger) == 1
     listing = subprocess.run(["git", "worktree", "list", "--porcelain"], cwd=repo, capture_output=True,
                              text=True, stdin=subprocess.DEVNULL, check=True).stdout
     assert str(tree) not in listing and not held.exists()
@@ -1306,9 +1306,10 @@ def test_holding_dir_resolves_beside_symlink_target_outside_scratch(tmp_path, mo
     entry = _idle_entry(scratch, "held-on-target")
     now = time.time()
     held = retention.hold_expired_entry(entry, scratch, 0, now)
-    _age_tree(trash)
-    # An old holding root is never selected by the ordinary 24-hour entry scan.
-    monkeypatch.setattr(retention.time, "time", lambda: now + 48 * 3600)
+    _age_tree(trash, hours=25)
+    # An old holding root is never selected by the ordinary 24-hour entry scan, and a root
+    # still inside the two-day hold is not purged by its directory mtime.
+    monkeypatch.setattr(retention.time, "time", lambda: now + 36 * 3600)
     assert prune_scratch_dir(scratch) == 0
     assert (held / "sub" / "out.log").read_text(encoding="utf-8") == "old output"
 
@@ -1453,7 +1454,7 @@ def test_purge_uses_hold_time_not_original_mtime(tmp_path):
     import hermes_constants_scratch as retention
 
     scratch = get_scratch_dir(tmp_path, prune=False)
-    entry = _idle_entry(scratch, "ancient")  # source mtime is far older than seven days
+    entry = _idle_entry(scratch, "ancient")  # source mtime is far older than two days
     os.utime(entry, (1, 1))
     now = time.time()
     held = retention.hold_expired_entry(entry, scratch, 0, now)
@@ -1488,23 +1489,28 @@ def test_day_dir_without_manifest_is_purged_by_its_date(tmp_path):
     (held.parent.parent / "manifest.jsonl").unlink()
     assert retention.purge_expired_holds(scratch, now + 3600, retention.logger) == 0
     assert held.exists()
-    assert retention.purge_expired_holds(scratch, now + 9 * 24 * 3600, retention.logger) == 1
+    assert retention.purge_expired_holds(scratch, now + 3 * 24 * 3600, retention.logger) == 1
     assert not held.exists()
     assert not (held.parent.parent / "manifest.jsonl").exists()
 
 
-def test_prune_purges_holding_entries_after_seven_days(tmp_path, monkeypatch):
+def test_prune_purges_holding_entries_after_two_days(tmp_path, monkeypatch):
     scratch = get_scratch_dir(tmp_path, prune=False)
     entry = scratch / "old-hold"
     entry.mkdir()
     (entry / "x").write_text("x", encoding="utf-8")
     _age_tree(entry)
-    now = time.time()
+    now = int(time.time())
+    monkeypatch.setattr("hermes_constants_scratch.time.time", lambda: now)
     assert prune_scratch_dir(scratch) == 1
     held = next((tmp_path / "cache" / ".scratch-trash").glob("*/entries/old-hold"))
     manifest = held.parent.parent / "manifest.jsonl"
     original_manifest = manifest.read_text(encoding="utf-8")
-    monkeypatch.setattr("hermes_constants_scratch.time.time", lambda: now + 8 * 24 * 3600)
+    now += 2 * 24 * 3600
+    assert prune_scratch_dir(scratch) == 0
+    assert (held / "x").read_text(encoding="utf-8") == "x"
+    assert manifest.read_text(encoding="utf-8") == original_manifest
+    now += 1
     assert prune_scratch_dir(scratch) == 0
     assert not held.exists()
     manifest_lines = manifest.read_text(encoding="utf-8").splitlines()
@@ -1588,7 +1594,7 @@ def test_entry_named_manifest_is_held_intact_and_restorable(tmp_path):
     now = time.time()
     held = retention.hold_expired_entry(entry, scratch, entry.stat().st_size, now)
     assert held is not None
-    assert retention.purge_expired_holds(scratch, now + 8 * 24 * 3600, retention.logger) == 1
+    assert retention.purge_expired_holds(scratch, now + 3 * 24 * 3600, retention.logger) == 1
     assert not held.exists()
     assert manifest.is_file()
 
@@ -1609,7 +1615,7 @@ def test_purge_held_tree_does_not_follow_directory_links(tmp_path):
     held = retention.hold_expired_entry(entry, scratch, 0, now)
     assert held is not None
 
-    assert retention.purge_expired_holds(scratch, now + 8 * 24 * 3600, retention.logger) == 1
+    assert retention.purge_expired_holds(scratch, now + 3 * 24 * 3600, retention.logger) == 1
     assert not held.exists()
     assert (target / "keep").read_text(encoding="utf-8") == "not held"
 
@@ -1632,7 +1638,7 @@ def test_failed_manifest_read_does_not_delete_manifest(tmp_path, monkeypatch):
         return real_read_text(self, *args, **kwargs)
 
     monkeypatch.setattr(Path, "read_text", fail_manifest)
-    monkeypatch.setattr("hermes_constants_scratch.time.time", lambda: now + 8 * 24 * 3600)
+    monkeypatch.setattr("hermes_constants_scratch.time.time", lambda: now + 3 * 24 * 3600)
     assert prune_scratch_dir(scratch) == 0
     monkeypatch.undo()
     assert manifest.read_text(encoding="utf-8") == original
@@ -1655,12 +1661,12 @@ def test_purge_preserves_a_hold_appended_after_manifest_read(tmp_path, monkeypat
     def append_during_purge(path):
         fresh = scratch / "fresh"
         fresh.write_text("fresh", encoding="utf-8")
-        # Same day namespace, but this hold is less than seven days old at the purge timestamp.
+        # Same day namespace, but this hold is less than two days old at the purge timestamp.
         fresh_held.append(retention.hold_expired_entry(fresh, scratch, 5, now + 3600))
         return real_remove(path)
 
     monkeypatch.setattr(retention, "_remove_nofollow", append_during_purge)
-    assert retention.purge_expired_holds(scratch, now + 7 * 24 * 3600 + 1, retention.logger) == 1
+    assert retention.purge_expired_holds(scratch, now + 2 * 24 * 3600 + 1, retention.logger) == 1
     assert fresh_held[0].read_text(encoding="utf-8") == "fresh"
     assert manifest.read_bytes().startswith(original)
     records = [json.loads(line) for line in manifest.read_text(encoding="utf-8").splitlines()]

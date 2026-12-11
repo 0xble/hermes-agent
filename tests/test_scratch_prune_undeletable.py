@@ -153,7 +153,7 @@ def test_unreadable_held_subtree_is_tracked_without_aborting_pass(tmp_path, monk
         held_root = root.parent / ".scratch-trash"
         held = next(held_root.glob("*/entries/lane"))
         (held / "ro").chmod(0)
-        later = time.time() + 8 * 24 * 3600
+        later = time.time() + 3 * 24 * 3600
         monkeypatch.setattr(scratch.time, "time", lambda: later)
         assert scratch.prune_idle_entries(root, 24, frozenset(), log_file, restorable_hold=True) == 0
         assert held.exists()
@@ -189,7 +189,7 @@ def test_deep_held_tree_is_removed_without_recursion_error(tmp_path, monkeypatch
     log_file = tmp_path / "logs" / "scratch-prune.log"
     assert scratch.prune_idle_entries(root, 24, frozenset(), log_file, restorable_hold=True) == 1
     held = next((root.parent / ".scratch-trash").glob("*/entries/deep"))
-    later = time.time() + 8 * 24 * 3600
+    later = time.time() + 3 * 24 * 3600
     monkeypatch.setattr(scratch.time, "time", lambda: later)
     limit = sys.getrecursionlimit()
     try:
@@ -222,7 +222,7 @@ def test_recursion_error_during_held_removal_does_not_abort_pass(tmp_path, monke
         return real_walk(path, *args, **kwargs)
 
     monkeypatch.setattr(scratch, "_walk_bottom_up_nofollow", walk)
-    later = time.time() + 8 * 24 * 3600
+    later = time.time() + 3 * 24 * 3600
     monkeypatch.setattr(scratch.time, "time", lambda: later)
     assert scratch.prune_idle_entries(root, 24, frozenset(), log_file, restorable_hold=True) == 0
     assert held_deep.exists()

@@ -4,7 +4,7 @@ Deleting an idle ``cache/scratch/<entry>`` is not enough on its own: a lane's e2
 headless browsers whose cwd was inside the tree (they survived for days with a ``(deleted)``
 cwd), and a repo whose linked worktree lived in the tree keeps a dangling registration until
 someone runs ``git worktree prune``. Both are reaped here, right before the entry is moved
-into a 7-day holding directory. The move is a same-volume rename: it does not follow
+into a 2-day holding directory. The move is a same-volume rename: it does not follow
 symlinks, and a cross-device copy is never used as a fallback.
 
 A process Hermes itself started is never an orphan, though: an idle entry a registered live
@@ -51,7 +51,7 @@ _KEEP_SCAN_SKIP = frozenset({"node_modules", ".venv", "venv"})
 # symlinked scratch stays on-volume and a scratch walk cannot select its own holding dir.
 # entries live below ``entries`` so no user entry name can collide with the holding manifest.
 _TRASH_DIR_NAME = ".scratch-trash"
-_TRASH_HOLD_SECONDS = 7 * 24 * 3600
+_TRASH_HOLD_SECONDS = 2 * 24 * 3600
 _TRASH_MANIFEST = "manifest.jsonl"
 # Literal scratch paths in an enabled cron job. Same field set and token shape as the Fleet
 # pin generator (scripts PR #691): prompt, script, script_args, args, command. Matched as
@@ -874,7 +874,7 @@ def _day_start(name: str) -> float | None:
 
 
 def purge_expired_holds(scratch_root: Path, now: float, audit: logging.Logger) -> int:  # health: allow CC -- explicit no-follow retention purge phases
-    """Delete held entries older than 7 days; append purge records without rewriting the manifest."""
+    """Delete held entries older than 2 days; append purge records without rewriting the manifest."""
     trash = holding_dir(scratch_root)
     try:
         st = os.lstat(trash)
@@ -920,7 +920,7 @@ def purge_expired_holds(scratch_root: Path, now: float, audit: logging.Logger) -
         try:
             if not os.path.lexists(manifest):
                 # Older/incomplete holds may have no manifest. The UTC day directory is
-                # still an authoritative seven-day purge clock for every entry below it.
+                # still an authoritative two-day purge clock for every entry below it.
                 pass
             elif manifest.is_file() and not manifest.is_symlink():
                 manifest_text = manifest.read_text(encoding="utf-8-sig")
@@ -993,7 +993,7 @@ def purge_expired_holds(scratch_root: Path, now: float, audit: logging.Logger) -
     # Registrations of linked worktrees are dropped only now that the held tree is really gone.
     release_git_worktrees(repos)
     if purged:
-        audit.info("scratch prune: purged %d holding-dir entr%s older than 7 days",
+        audit.info("scratch prune: purged %d holding-dir entr%s older than 2 days",
                    purged, "y" if purged == 1 else "ies")
     return purged
 
@@ -1120,7 +1120,7 @@ def prune_idle_entries(
     root: Path, max_idle_hours: float, skip_names: frozenset[str], log_file: Path | None = None,
     *, restorable_hold: bool = False,
 ) -> int:
-    """Prune idle entries, optionally moving them to a private seven-day hold.
+    """Prune idle entries, optionally moving them to a private two-day hold.
 
     ``restorable_hold`` is enabled only by the real Hermes scratch path. Test and other
     temporary roots retain the historical direct-delete behavior and never create a shared

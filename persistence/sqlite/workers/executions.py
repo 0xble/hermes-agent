@@ -150,7 +150,7 @@ class SQLiteWorkerExecutionRepository:
             return ChildReservation(refused=result['refused'])
         return ChildReservation(child=ChildExecution(
             session_id=SessionId(child['session_id']), execution_id=WorkerExecutionId(child['execution_id']),
-            generation=ExecutionGeneration(child['generation'])))
+            generation=ExecutionGeneration(child['generation']), quota=child.get('quota')))
 
     def persist_operation(self, *, epoch: AuthorityEpoch, execution_id: WorkerExecutionId, session_id: SessionId, generation: ExecutionGeneration, sequence: int, operation: str, payload: Mapping[str, JsonValue]) -> Mapping[str, JsonValue]:
         try:

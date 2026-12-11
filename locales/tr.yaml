@@ -3600,6 +3600,9 @@ explainer:
     no_routes_requested: "kayıt yok"
     attempted_routes: "İstenen rotalar: {routes}."
     chain_exhausted: "Yedek zinciri tükendi; uygun rota kalmadı."
+    earliest_reset: "The earliest route comes back at {time}."
+    waiting_for_reset: "Models are busy, retrying at {time}."
+    wait_cancelled: "Stopped waiting for a model to come back. Your new message is next."
     the_model: "Model"
 tips:
   t001: "/bg <prompt> bir görevi ayrı bir oturumda çalıştırır, mevcut oturumunuz boş kalır; /btw <question> ise bu konuşma hakkındaki yan bir soruyu konuşmayı bölmeden yanıtlar."

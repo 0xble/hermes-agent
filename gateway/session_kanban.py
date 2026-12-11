@@ -85,11 +85,20 @@ def build_kanban_policy(connection, params, config):
         raise AuthorityRefusal('stale_kanban_claim', detail='uncertain_checkpoint_parked')
     quota = (checkpoint['quota_admission'] if checkpoint is not None
              and checkpoint.get('quota_admission') is not None
-             else _admit_kanban(connection, params, board, task, policy, config, mapped=mapped is not None))
-    if quota is not None and quota['route'] is not None and (quota['route']['provider'], quota['route']['model']) != (policy.provider, policy.model):
+             else _admit_kanban(connection, params, board, task, policy, config, mapped=mapped))
+    paced = quota['route'] if quota is not None else None
+    if paced is not None and (paced['provider'], paced['model']) != (policy.provider, policy.model):
+        # A replay can outlive config edits. Do not carry the old alias's endpoint, key or effort
+        # onto the admitted provider when adopting the stored route.
+        paced_fields = _paced_launch_fields(cwd, paced, task.reasoning_effort)
         private = {}
-        policy = kanban_launch_policy(task, cwd, config, private, path=path,
-                                      pin=(pin_model, pin_provider, effort), route={'provider': quota['route']['provider'], 'model': quota['route']['model']})
+        policy = kanban_launch_policy(task, cwd, config, private, path=path, pin=(None, None, None),
+                                      route={k: v for k, v in paced_fields.items() if k not in ('source', 'cwd')})
+        if mapped is not None and not task.model_override:
+            # The paced entry leads; the rest of the mapping's chain, first entry included, is its fallback.
+            from agent import quota_routing as qr
+            mapping_chain = qr.chain_for_route(mapped, config, str(policy.provider or '')).fallbacks(
+                qr.route_for(paced['provider'], paced['model'], config) or qr.Route('', paced['provider'], paced['model'], qr.Lane.UNKNOWN))
     context = dict(params, workspace=cwd, branch=task.branch_name, tenant=task.tenant,
         profile=task.assignee, workspaces_root=str(kb.workspaces_root(board=board).resolve()),
         skills=skills, goal_mode=task.goal_mode, goal_max_turns=task.goal_max_turns,
@@ -172,21 +181,22 @@ def _prior_checkpoint(conn, task):
     return json.loads(row[0]) if row else None
 
 
-def _admit_kanban(connection, params, board, task, policy, config, *, mapped=False):
-    """Session-start family pick for this claim (agent/quota_routing.py), keyed by
-    ``(board, task_id, run_id)``: each dispatcher attempt is one logical execution and a retry of the
-    same attempt replays its record. A card mapping or model/provider override is an explicit pin."""
+def _admit_kanban(connection, params, board, task, policy, config, *, mapped=None):
+    """Session-start pace pick for this claim (agent/quota_pacing.py), keyed by ``(board, task_id, run_id)``:
+    each dispatcher attempt is one logical execution and a retry of the same attempt replays its record.
+    A card's model or provider override is an explicit pin. The pick runs among the card mapping's band."""
     from agent import quota_routing as qr
-    if not qr.enabled(config) or mapped or task.model_override or task.provider_override:
+    if not qr.enabled(config) or task.model_override or task.provider_override:
         return None
     from persistence.authority.bindings import local_session_id
     request_id = 'kanban:' + json.dumps([board, task.id, params['run_id']], separators=(',', ':'))
     session_id = local_session_id(connection.authority.profile_id, connection.actor.subject, request_id)
     key = (board, task.id, str(params['run_id']))
-    default = qr.route_for(str(policy.provider or ''), str(policy.model or ''), config)
-    work = qr.Work(qr.Surface.KANBAN, key, 'kanban_worker', session_id, False, default)
-    admitted = qr.admit(work, config, getattr(connection.authority, 'persistence', None),
-                        lambda ok: qr.read_quota_state(config, store_ok=ok))
+    provider = str(policy.provider or '')
+    chain = (qr.chain_for_route(mapped, config, provider) if mapped is not None
+             else qr.single_chain(provider, str(policy.model or ''), config))
+    work = qr.Work(qr.Surface.KANBAN, key, chain.name or 'kanban_worker', session_id, False, chain.routes, chain.band)
+    admitted = qr.admit(work, config, getattr(connection.authority, 'persistence', None))
     try:
         qr.require_route(admitted)
     except qr.RouteRefused as exc:
@@ -216,6 +226,13 @@ def _log_default_mapping(path, task, name):
         if conn.execute("SELECT 1 FROM task_events WHERE task_id = ? AND kind = 'mapping_defaulted' LIMIT 1",
                         (task.id,)).fetchone() is None:
             kb._append_event(conn, task.id, 'mapping_defaulted', {'mapping': name}, run_id=task.current_run_id)
+
+
+def _paced_launch_fields(cwd, route, card_effort):
+    fields = {'source': 'cli', 'cwd': cwd, 'provider': route['provider'], 'model': route['model']}
+    if effort := card_effort or route.get('reasoning_effort'):
+        fields['reasoning'] = effort
+    return fields
 
 
 def _pin_alias_credential(policy, private, name, config):
@@ -660,6 +677,25 @@ def _stored_conversation(agent):
     return [message.as_openai_message() for message in store.messages.read_conversation(agent.session_id)]
 
 
+def _admit_goal_loop(agent, context):
+    """Goal-loop start under the card's mapping. The card is the loop's owner and was admitted at claim, so
+    this replays that stored route and execution id instead of picking again, and resolving the mapping
+    re-runs its lint (a mapping edited into a failing state blocks the loop)."""
+    from agent import quota_routing as qr
+    fence = getattr(agent, '_quota_fence', None)
+    mapping = context.get('mapping')
+    if fence is None or not mapping:
+        return
+    from hermes_cli.kanban_mapping import delegation_route, mapping_names
+    owner = qr.GoalOwner(qr.Surface.KANBAN, (context['board'], context['task_id'], str(context['run_id'])),
+                         agent.session_id, mapping, True)
+    # An unmapped card on a profile without roles runs on the subagent route, which is not a mapping.
+    subagent = delegation_route(fence.config) if not mapping_names(fence.config) else None
+    chain = (qr.chain_for_route(subagent, fence.config) if subagent is not None and mapping == subagent.name
+             else qr.chain_for_mapping(mapping, fence.config))
+    qr.admit_goal_loop(owner, chain, fence.config, agent._session_db)
+
+
 def _run_task_turns(agent, frame, history, context):
     from agent.skill_commands import build_preloaded_skills_prompt
     skills, loaded, missing = build_preloaded_skills_prompt(context['skills'], task_id=agent.session_id)
@@ -687,6 +723,7 @@ def _run_task_turns(agent, frame, history, context):
     if not context['goal_mode'] or turn_exit_code(result, kanban_worker=True) != 0:
         return result
     from hermes_cli.goals import run_kanban_goal_loop, DEFAULT_MAX_TURNS
+    _admit_goal_loop(agent, context)
     from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_db_connect import connect_closing
     def status():

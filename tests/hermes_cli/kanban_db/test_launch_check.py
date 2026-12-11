@@ -96,6 +96,45 @@ def test_five_hour_share_is_held_back_for_chats(kanban_home, cpa):
     assert klc.check(_task(200), _config(), now=NOW).launch is True
 
 
+def _codex(label, *, week, five=0.0, week_reset=NOW + 5 * 86400, five_reset=NOW + 3600):
+    return {"provider": "codex", "label": label, "quota": {"signals": {
+        "X-Codex-Primary-Used-Percent": str(week * 100),
+        "X-Codex-Primary-Window-Minutes": str(7 * 24 * 60),
+        "X-Codex-Primary-Reset-At": str(int(week_reset)),
+        "X-Codex-Secondary-Used-Percent": str(five * 100),
+        "X-Codex-Secondary-Window-Minutes": "300",
+        "X-Codex-Secondary-Reset-At": str(int(five_reset)),
+    }}}
+
+
+LIVE_RESERVE = {"reserve_percent": 35, "final_reserve_percent": 10}
+
+
+def test_codex_has_no_reserve(kanban_home, cpa):
+    config = _config(**LIVE_RESERVE)
+    config["model"] = {"default": "gpt-6.2-sol", "provider": "custom", "base_url": CPA}
+    cpa["files"] = [_codex("c", week=0.8, five=0.9)]  # 20% weekly and 10% 5-hour left
+    assert klc.check(_task(0), config, now=NOW).launch is True
+    cpa["files"] = [_codex("c", week=1.0)]
+    assert klc.check(_task(0), config, now=NOW).launch is False
+
+
+@pytest.mark.parametrize("left,launch", [(0.34, False), (0.36, True)])
+def test_claude_p3_launches_only_above_the_reserve(kanban_home, cpa, left, launch):
+    cpa["files"] = [_claude("a", week=1.0 - left)]
+    assert klc.check(_task(0), _config(**LIVE_RESERVE), now=NOW).launch is launch
+
+
+def test_claude_p1_spends_the_reserve(kanban_home, cpa):
+    cpa["files"] = [_claude("a", week=0.66)]
+    assert klc.check(_task(150), _config(**LIVE_RESERVE), now=NOW).launch is True
+
+
+def test_claude_final_reserve_holds_p3_near_reset(kanban_home, cpa):
+    cpa["files"] = [_claude("a", week=0.91, week_reset=NOW + 12 * 3600)]  # 9% left, 10% reserve
+    assert klc.check(_task(0), _config(**LIVE_RESERVE), now=NOW).launch is False
+
+
 def test_unavailable_credential_parks_until_next_retry(kanban_home, cpa):
     retry = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(NOW + 900))
     cpa["files"] = [_claude("a", week=0.1, unavailable=True, next_retry_after=retry)]

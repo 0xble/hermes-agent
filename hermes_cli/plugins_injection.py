@@ -14,6 +14,7 @@ def inject_plugin_message(
     ctx: Any, content: str, role: str, *, session_key: Optional[str],
     origin: Optional[Mapping[str, Any]],
     await_dispatch: bool = False, correlation_id: Optional[str] = None,
+    expected_session_id: Optional[str] = None,
 ):
     from hermes_cli.plugin_injection import (REACTION_PRODUCER, GatewayInjectionHandle, InjectionDelivery,
                                              immediate_result, is_loaded_reaction_context, reaction_injection)
@@ -35,9 +36,16 @@ def inject_plugin_message(
     if reaction and not (session_key and origin is None):
         logger.warning("inject_message: a reaction-prompts injection needs the keyed gateway route")
         return finish(False, "not_routed")
+    # A pinned session exists only on the keyed gateway route: the CLI queue and the TUI host cannot
+    # hold the pin, so they never take it.
+    pinned = expected_session_id is not None
+    if pinned and not (isinstance(expected_session_id, str) and expected_session_id and session_key
+                       and origin is None):
+        logger.warning("inject_message: expected_session_id needs a session_key and no origin")
+        return finish(False, "not_routed")
     cli = manager._cli_ref
     # An origin names a messaging chat; the local REPL is never that chat.
-    if cli is not None and origin is None and not reaction:
+    if cli is not None and origin is None and not reaction and not pinned:
         queue_ = cli._interrupt_queue if getattr(cli, "_agent_running", False) else cli._pending_input
         queue_.put(msg)
         return finish(True, "adopted")
@@ -62,7 +70,7 @@ def inject_plugin_message(
     # session_key; a miss falls through so a co-resident messaging gateway
     # still receives its own keys. An exception fails closed — do not also
     # hand the same text to the gateway.
-    if session_key and not reaction and manager.has_tui_message_injector:
+    if session_key and not reaction and not pinned and manager.has_tui_message_injector:
         try:
             if manager.inject_tui_message(session_key=session_key, content=msg, plugin_id=ctx.plugin_id):
                 return finish(True, "adopted")
@@ -84,6 +92,8 @@ def inject_plugin_message(
                                   "plugin_home": manager.home_path}
     elif origin is None:
         target = {"session_key": session_key, "plugin_home": manager.home_path}
+        if pinned:
+            target["expected_session_id"] = expected_session_id
     else:
         target = {"origin": dict(origin), "plugin_home": manager.home_path}
     try:

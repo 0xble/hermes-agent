@@ -3913,6 +3913,9 @@ explainer:
     no_routes_requested: "aucune enregistrée"
     attempted_routes: "Routes demandées : {routes}."
     chain_exhausted: "La chaîne de repli est épuisée ; aucune route admissible ne reste."
+    earliest_reset: "The earliest route comes back at {time}."
+    waiting_for_reset: "Models are busy, retrying at {time}."
+    wait_cancelled: "Stopped waiting for a model to come back. Your new message is next."
     the_model: "Le modèle"
 tips:
   t001: "/bg <prompt> exécute une tâche dans une session séparée pendant que la vôtre reste disponible ; /btw <question> répond à une question annexe sur cette conversation sans l'interrompre."

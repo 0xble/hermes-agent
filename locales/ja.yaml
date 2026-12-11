@@ -3600,6 +3600,9 @@ explainer:
     no_routes_requested: "記録なし"
     attempted_routes: "リクエストしたルート: {routes}。"
     chain_exhausted: "フォールバックチェーンを使い切りました。利用可能なルートは残っていません。"
+    earliest_reset: "The earliest route comes back at {time}."
+    waiting_for_reset: "Models are busy, retrying at {time}."
+    wait_cancelled: "Stopped waiting for a model to come back. Your new message is next."
     the_model: "モデル"
 tips:
   t001: "/bg <prompt> は現在のセッションを空けたまま別セッションでタスクを実行します。/btw <question> は会話を中断せずに、この会話に関する補足の質問に答えます。"

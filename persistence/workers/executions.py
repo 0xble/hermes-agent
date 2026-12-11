@@ -99,6 +99,8 @@ class ChildExecution:
     session_id: SessionId
     execution_id: WorkerExecutionId
     generation: ExecutionGeneration
+    quota: Mapping[str, JsonValue] | None = None
+    """The owner's recorded pace pick for this child when the worker asked for one (``agent/quota_routing.py`` ``record_child``)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -189,7 +191,7 @@ class WorkerExecutionRepository(WorkerSessionVerbs, WorkerCompressionRepository,
     def reserve_child(self, *, epoch: AuthorityEpoch, execution_id: WorkerExecutionId, session_id: SessionId, generation: ExecutionGeneration, sequence: int, secret: str | WorkerDelegationPayload, profile_id: str, pid: int, birth: float, principal: str, max_concurrent_children: int, max_spawn_depth: int, refused: str | None = None) -> ChildReservation:
         """Operation ``child.reserve`` (``gateway/session_worker_child.py``): the digest covers the payload ``{"secret"}`` only; the claim fields, the two limits and ``refused`` (the caller's admission-closed or unreadable-policy code) are trusted values read before the call. A caller holding the worker's payload as sent passes it as a :class:`WorkerDelegationPayload` in place of ``secret``, so a payload of any other shape meets the fences first.
 
-        After the fences and the replay, a payload other than ``{"secret"}`` with a string of 16 to 256 characters is ``invalid_params``. A refusal is a committed receipt, not an error: ``refused`` when given, else ``delegation_depth_exceeded`` when the execution id already holds ``max_spawn_depth`` child separators, else ``delegation_capacity`` when the execution has ``max_concurrent_children`` live direct children. Otherwise a ``subagent`` session row is minted (``model_config`` ``{"_delegate_from": session_id}``, the parent's profile) and a ``running`` child execution at generation 0 under ``epoch``, whose digest is the SHA-256 of ``admission_fingerprint`` over the child's scope and ``principal``.
+        After the fences and the replay, a payload other than ``{"secret"}`` plus an optional ``quota`` request, with a string of 16 to 256 characters is ``invalid_params``. A refusal is a committed receipt, not an error: ``refused`` when given, else ``delegation_depth_exceeded`` when the execution id already holds ``max_spawn_depth`` child separators, else ``delegation_capacity`` when the execution has ``max_concurrent_children`` live direct children. Otherwise a ``subagent`` session row is minted (``model_config`` ``{"_delegate_from": session_id}``, the parent's profile) and a ``running`` child execution at generation 0 under ``epoch``, whose digest is the SHA-256 of ``admission_fingerprint`` over the child's scope and ``principal``.
         """
         ...
 

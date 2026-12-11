@@ -7,7 +7,9 @@ docs of config.yaml.
 from typing import Any
 from hermes_cli.config_defaults_auxiliary import _aux
 from hermes_cli.config_defaults_vault import DEFAULT_VAULT_CONFIG
-from hermes_cli.config_defaults_runtime import DEFAULT_CRON_MAX_PARALLEL_JOBS, BACKGROUND_WORK_DEFAULTS
+from hermes_cli.config_defaults_runtime import (
+    AGENT_RECOVERY_DEFAULTS, BACKGROUND_WORK_DEFAULTS, DEFAULT_CRON_MAX_PARALLEL_JOBS,
+)
 from hermes_cli.config_defaults_voice import VOICE_DEFAULTS
 from hermes_cli.config_defaults_sandbox import (
     DEFAULT_SANDBOX_IMAGE, DEFAULT_VERCEL_IMAGE, LEGACY_SANDBOX_IMAGE, LEGACY_SANDBOX_IMAGES, LEGACY_VERCEL_RUNTIME,
@@ -129,11 +131,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # SDK also retries (max_retries=2). Set 1 for fast failover to fallbacks; raise for longer hiccups.
         "api_max_retries": 3,
         "codex_request_compression": True,  # zstd to official Codex; a bare-400 frame resends as JSON
-        # Once api_max_retries AND the fallback chain are spent on a transient outage (5xx, 529,
-        # connect/read timeouts) with nothing delivered, retry this many more cycles (jittered
-        # 15/30/60/60/60s, Retry-After wins up to 120s) behind a visible countdown; Esc stops it.
-        "auto_recovery_cycles": 5,  # auth/format/billing/policy errors never enter; 0 disables
-        "auto_recovery_max_wall_seconds": 300,  # turn-wide bound on one outage (0 = unbounded)
+        **AGENT_RECOVERY_DEFAULTS,  # outage auto-recovery and the attended quota-reset wait
         # Seconds the Codex/Responses stream may keep reading after its terminal frame so the relay
         # finalizer can run. Relays that never close the SSE socket after response.completed would
         # otherwise wedge the turn until the idle watchdog discards the already-billed response

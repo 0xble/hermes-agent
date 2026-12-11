@@ -154,3 +154,18 @@ def test_decomposed_children_never_insert_a_card_without_a_mapping(tmp_path, mon
     with pytest.raises(km.MappingError):
         decompose_triage_task(conn, root, root_assignee="default", children=[{"title": "orphan"}], author="t")
     assert not [r[0] for r in conn.execute("SELECT id FROM tasks WHERE title = 'orphan'")]
+
+
+def test_dispatch_without_mappings_runs_the_subagent_route():
+    chain = [{"provider": "custom:openai-proxy", "model": "gpt-6.2-sol", "reasoning_effort": "high"}]
+    config = {"model_aliases": CONFIG["model_aliases"],
+              "delegation": {"model": "opus", "reasoning_effort": "high", "fallback_providers": chain}}
+    route, defaulted = km.dispatch_mapping(None, None, config)
+    assert defaulted is False
+    assert route == km.MappingRoute(name="delegation", model="@opus", provider=None,
+                                    reasoning_effort="high", fallback_providers=chain)
+    raw = km.dispatch_mapping(None, None, {"delegation": {"model": "claude-sonnet-5-5",
+                                                          "provider": "custom:claude-proxy"}})[0]
+    assert (raw.model, raw.provider, raw.fallback_providers) == ("claude-sonnet-5-5", "custom:claude-proxy", None)
+    assert km.dispatch_mapping(None, "some-model", config) == (None, False)
+    assert km.dispatch_mapping(None, None, {"delegation": {"model": ""}}) == (None, False)

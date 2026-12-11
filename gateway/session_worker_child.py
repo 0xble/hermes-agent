@@ -65,6 +65,8 @@ async def worker_child_request(connection, ref, params):
         child = reservation.child
         if child is None:
             return {'refused': reservation.refused}
-        return {'child': {'session_id': child.session_id, 'execution_id': child.execution_id,
-                          'generation': child.generation}}
+        wire = {'session_id': child.session_id, 'execution_id': child.execution_id, 'generation': child.generation}
+        if child.quota is not None:
+            wire['quota'] = child.quota
+        return {'child': wire}
     return await asyncio.to_thread(reserve)

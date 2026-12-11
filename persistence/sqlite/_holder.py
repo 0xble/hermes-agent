@@ -731,63 +731,38 @@ class StoreHolder:
             self._read_budget.release()
 
     def _checkout_read_conn(self, *, independent: bool = False) -> Optional[sqlite3.Connection]:
-        """Borrow a read connection, opening on a miss; wait briefly for a returned pooled slot
-        before degrading to the locked writer connection. None when the read path is unavailable.
-        A pool hit costs no permit (the connection already holds one). ``independent``: a recall
-        reader, see ``_get_read_conn``."""
+        """Borrow a read connection, opening on a miss; None when the read path is unavailable.
+        A pool hit costs no permit (the connection already holds one). Inside ``_read_ctx`` (which marks
+        the thread's lease ``wait``), a miss at the ceiling waits up to ``_READ_POOL_WAIT_S`` for a returned
+        slot before the caller degrades to the writer connection. Searches never wait here; their own
+        admission queue does. ``independent``: a recall reader, see ``_get_read_conn``."""
+        wait = getattr(self._thread_read_conn, "wait", False)
         if not independent and (not self._wal_active or self.read_only):
             return None
-        gen = _readpool.slot_generation()
+        generation = _readpool.slot_generation()
         try:
             return self._read_pool.get_nowait()
         except queue.Empty:
             pass
         if independent:
             return self._get_read_conn(independent=True)
-        conn = self._get_read_conn(warn=False)
+        conn = self._get_read_conn(warn=not wait)
+        if conn is not None or not wait:
+            return conn
+        started = time.monotonic()
+        conn = _readpool.wait_for_read_conn(self, generation)
+        self._read_budget.note_wait(time.monotonic() - started, served=conn is not None)
         if conn is not None:
             return conn
+        if self._read_path_open():  # closed or backing off is not saturation
+            note_read_pool_exhausted(self.db_path)
+        return None
+
+    def _read_path_open(self) -> bool:
+        """False once close() began or while a failed read open is backing off."""
         with self._read_conns_lock:
             failed_at = self._read_open_failed_at
-            backing_off = failed_at and time.monotonic() - failed_at < _READ_OPEN_RETRY_SECONDS
-            closed = self._read_conns_closed
-        if closed or backing_off:
-            return None
-        wait_s = 0.0 if getattr(self._thread_read_conn, "no_wait", False) else _readpool._READ_POOL_WAIT_S
-        if wait_s > 0 and _fd_headroom_ok():
-            started = time.monotonic()
-            deadline = started + wait_s
-            conn = None
-            try:
-                while True:
-                    remaining = deadline - time.monotonic()
-                    notified = _readpool.wait_for_slot_since(gen, remaining)
-                    with self._read_conns_lock:
-                        if self._read_conns_closed:
-                            return None
-                    gen = _readpool.slot_generation()
-                    try:
-                        conn = self._read_pool.get_nowait()
-                        return conn
-                    except queue.Empty:
-                        pass
-                    conn = self._get_read_conn(warn=False)
-                    if conn is not None:
-                        return conn
-                    # If the retry hit a SQLite open error (backoff) or fd-headroom ceiling, degrade
-                    # immediately without waiting out the rest of wait_s or logging pool saturation.
-                    with self._read_conns_lock:
-                        failed_at = self._read_open_failed_at
-                        backing_off = failed_at and time.monotonic() - failed_at < _READ_OPEN_RETRY_SECONDS
-                        closed = self._read_conns_closed
-                    if closed or backing_off or not _fd_headroom_ok():
-                        return None
-                    if not notified or time.monotonic() >= deadline:
-                        break
-            finally:
-                self._read_budget.note_wait(time.monotonic() - started, served=conn is not None)
-        note_read_pool_exhausted(self.db_path)
-        return None
+            return not (self._read_conns_closed or (failed_at and time.monotonic() - failed_at < _READ_OPEN_RETRY_SECONDS))
 
     @overload
     def _read_ctx(self, *, reopen: bool = True, pooled_only: Literal[False] = False) -> AbstractContextManager[sqlite3.Connection]: ...
@@ -852,6 +827,10 @@ class StoreHolder:
             return
         # Nested _read_ctx() on the same thread reuses its already-checked-out pooled connection
         # with an independent lease refcount so overlapping exits only return the connection on the last exit.
+        held_writer = getattr(self._thread_read_conn, "writer", None)
+        if held_writer is not None:  # nested read inside a degraded read: the writer lock is already ours
+            yield held_writer
+            return
         active = getattr(self._thread_read_conn, "conn", None)
         if active is not None:
             self._thread_read_conn.depth = getattr(self._thread_read_conn, "depth", 0) + 1
@@ -861,14 +840,14 @@ class StoreHolder:
                 self._release_thread_read_conn()
             return
         self._log_reopen_notice("read")
-        if pooled_only:
-            self._thread_read_conn.no_wait = True
-            try:
-                conn = self._checkout_read_conn()
-            finally:
-                self._thread_read_conn.no_wait = False
-        else:
+        on_loop = on_loop_thread()
+        # The event loop never waits for a slot (it has its own reader below); pooled_only callers
+        # asked not to degrade, so a wait would only delay their own fallback.
+        self._thread_read_conn.wait = not (pooled_only or on_loop)
+        try:
             conn = self._checkout_read_conn()
+        finally:
+            self._thread_read_conn.wait = False
         if conn is not None:
             self._thread_read_conn.conn = conn
             self._thread_read_conn.depth = 1
@@ -878,7 +857,7 @@ class StoreHolder:
             finally:
                 self._release_thread_read_conn()
             return
-        conn = checkout_loop_reader(self) if on_loop_thread() else None
+        conn = checkout_loop_reader(self) if on_loop else None
         if conn is not None:
             try:
                 yield conn
@@ -902,15 +881,22 @@ class StoreHolder:
                     conn = self._conn
                 if not self.read_only:  # a read-only handle's own connection blocks no writer
                     self._read_budget.note_writer_read()
+                lease = self._thread_read_conn
                 if self._wal_active or self.read_only:  # WAL: no SHARED-lock wait; ro: opened with the read budget
-                    yield conn
+                    lease.writer = conn
+                    try:
+                        yield conn
+                    finally:
+                        lease.writer = None
                     return
                 # DELETE-mode writer connection: wait out a sibling's commit like a pooled reader would.
                 previous_ms = conn.execute("PRAGMA busy_timeout").fetchone()[0]
                 conn.execute(f"PRAGMA busy_timeout={int(_READ_BUSY_TIMEOUT_S * 1000)}")
+                lease.writer = conn
                 try:
                     yield conn
                 finally:
+                    lease.writer = None
                     with suppress(sqlite3.Error):
                         conn.execute(f"PRAGMA busy_timeout={int(previous_ms)}")
             finally:

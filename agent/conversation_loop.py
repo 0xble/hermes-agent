@@ -83,7 +83,7 @@ from session_rules.turns import (  # noqa: F401 -- callers and tests import thes
 
 logger = logging.getLogger(__name__)
 
-# Must mirror _STALE_TOOL_CALL_MARKER_RE in hermes_state.py; kept local so importing
+# Must mirror _STALE_TOOL_CALL_MARKER_RE in hermes_state_common.py; kept local so importing
 # hermes_state (module-level DEFAULT_DB_PATH) is not forced at load time.
 _STALE_MARKER_RE = re.compile(r"^\[[A-Za-z_][A-Za-z0-9_.-]*\]$")
 

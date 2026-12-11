@@ -28,7 +28,7 @@ def _child_handler(*, epoch: Any, execution_id: str, identity: dict[str, Any], p
     """The child-execution reservation handler with its trusted inputs bound."""
     def handle(step: Step, payload: dict[str, Any]) -> dict[str, Any]:
         secret = payload.get("secret") if isinstance(payload, dict) else None
-        if set(payload) != {"secret"} or not isinstance(secret, str) or not 16 <= len(secret) <= 256:
+        if set(payload) - {"quota"} != {"secret"} or not isinstance(secret, str) or not 16 <= len(secret) <= 256:
             refuse("invalid_params")
         max_children, max_depth = limits
         prefix = execution_id + CHILD_SEPARATOR

@@ -3600,6 +3600,9 @@ explainer:
     no_routes_requested: "nessuno registrato"
     attempted_routes: "Percorsi richiesti: {routes}."
     chain_exhausted: "La catena di fallback è esaurita; non resta alcun percorso idoneo."
+    earliest_reset: "The earliest route comes back at {time}."
+    waiting_for_reset: "Models are busy, retrying at {time}."
+    wait_cancelled: "Stopped waiting for a model to come back. Your new message is next."
     the_model: "Il modello"
 tips:
   t001: "/bg <prompt> esegue un'attività in una sessione separata mentre quella corrente resta libera; /btw <question> risponde a una domanda a margine su questa conversazione senza interromperla."

@@ -447,16 +447,21 @@ class PluginContext(PluginCapabilityCtxMixin, PluginIdleTaskCtxMixin):
         self, content: str, role: str = "user", *, session_key: str | None = None,
         origin: Mapping[str, Any] | None = None,
         await_dispatch: bool = False, correlation_id: str | None = None,
+        expected_session_id: str | None = None,
     ) -> bool | GatewayInjectionHandle:
         """Queue content in this plugin's profile. The default Boolean acknowledges scheduling.
 
         ``await_dispatch=True`` returns a correlated admission handle, not a turn result.
         Timeout or cancellation after a possible commit is indeterminate and not retry-safe.
+        ``expected_session_id`` (with ``session_key``, gateway only) pins the turn to the conversation
+        the caller resolved the key to: if the key holds another session at scheduling, dispatch or
+        admission, nothing runs and the handle reports ``session_mismatch``.
         Contract: plugins_injection.py and the plugin injection docs.
         """
         from hermes_cli.plugins_injection import inject_plugin_message
         return inject_plugin_message(self, content, role, session_key=session_key, origin=origin,
-                                     await_dispatch=await_dispatch, correlation_id=correlation_id)
+                                     await_dispatch=await_dispatch, correlation_id=correlation_id,
+                                     expected_session_id=expected_session_id)
 
     def session_cwd(self) -> str:
         """The calling session's recorded cwd, never the gateway's own (``plugin_session``)."""

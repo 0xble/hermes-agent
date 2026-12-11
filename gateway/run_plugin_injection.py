@@ -186,13 +186,30 @@ class GatewayPluginInjectionMixin:
         entry = lookup(session_key) if callable(lookup) and session_key else None
         return entry.session_id if entry is not None and entry.session_id else None
 
+    def _keyed_session_pin(self, session_key: str, plugin_id: str, expected: Optional[str]):
+        """``(session id to pin dispatch to, refusal)`` for a keyed injection: the caller's
+        *expected* session if the key still holds it, the key's current one for the reaction
+        producer, else no pin."""
+        if expected is None and plugin_id != _REACTION_PRODUCER:
+            return None, None
+        current = self._pinned_session_id(session_key)
+        if current is None:
+            return None, "not_routed"
+        return (current, None) if expected in (None, current) else (None, "session_mismatch")
+
     def _schedule_plugin_message_injection(
         self, *, content: str, plugin_id: str, session_key: Optional[str] = None,
         origin: Optional[Mapping[str, Any]] = None, plugin_home: Optional[Path] = None,
         keyless: bool = False, calling_session_key: str = "",
         await_dispatch: bool = False, correlation_id: Optional[str] = None,
+        expected_session_id: Optional[str] = None,
     ):
         """Schedule a plugin-triggered turn on the live gateway loop (thread-safe).
+
+        ``expected_session_id`` (keyed route only; ``inject_plugin_message`` refuses it elsewhere) is
+        the conversation the caller resolved the key to: a key now bound to another session is
+        refused here (``session_mismatch``), and dispatch and admission refuse the same if it moves later. The reaction producer without one pins whatever
+        the key holds now.
 
         With ``origin`` the profile, origin and adapter checks run here, synchronously, so the plugin
         gets ``False`` for a chat it may not start; authorization is rechecked at dispatch. ``keyless``
@@ -238,9 +255,9 @@ class GatewayPluginInjectionMixin:
         else:
             if not self._plugin_session_key_admissible(session_key, plugin_home=plugin_home, plugin_id=plugin_id):
                 return refused("not_authorized")
-            expected_session_id = self._pinned_session_id(session_key) if plugin_id == _REACTION_PRODUCER else None
-            if plugin_id == _REACTION_PRODUCER and expected_session_id is None:
-                return refused("not_routed")
+            expected_session_id, reason = self._keyed_session_pin(session_key, plugin_id, expected_session_id)
+            if reason:
+                return refused(reason)
             target = f"session={session_key}"
             coro = self._dispatch_plugin_message_injection(
                 session_key=session_key, content=content, plugin_id=plugin_id, plugin_home=plugin_home,
@@ -381,7 +398,8 @@ class GatewayPluginInjectionMixin:
         return None
 
     async def _dispatch_plugin_local_injection(self, source: SessionSource, entry, *, content: str,
-                                               plugin_id: str, plugin_home: Optional[Path]) -> bool:
+                                               plugin_id: str, plugin_home: Optional[Path],
+                                               pinned: bool = False) -> bool:
         """A local (CLI/TUI/Desktop) session has no messaging adapter or chat allowlist: the plugin
         turn is committed to its FIFO on the live session's own source and adapter, as a bot delivery
         is, only when the plugin's own profile's authority holds the session (checked before entering
@@ -392,7 +410,7 @@ class GatewayPluginInjectionMixin:
         async with self._plugin_injection_scope(source, plugin_home):
             return bool(await self._admit_plugin_injection(
                 self._adapter_for_source(live.source), live.source, session_key=entry.session_key,
-                session_id=entry.session_id, content=content, plugin_id=plugin_id))
+                session_id=entry.session_id, content=content, plugin_id=plugin_id, pinned=pinned))
 
     def _plugin_origin_admissible(self, source: SessionSource, *, plugin_home: Optional[Path], plugin_id: str) -> bool:
         """Under the session authority a plugin turn borrows the connector provenance of a human
@@ -425,12 +443,16 @@ class GatewayPluginInjectionMixin:
 
     async def _admit_plugin_injection(
         self, adapter, source: SessionSource, *, session_key: str, session_id: str, content: str,
-        plugin_id: str,
+        plugin_id: str, pinned: bool = False,
     ) -> Optional[bool]:
         """Under a session authority, commit the plugin turn into the session's durable FIFO as a
         trusted producer admission (the heartbeat / completion seam) instead of running it on the
         in-process lane beside an admitted turn. ``None`` means no authority serves this scope and
-        the caller keeps the standalone adapter path; a refused admission is ``False``, logged."""
+        the caller keeps the standalone adapter path; a refused admission is ``False``, logged.
+        ``pinned``: *session_id* is the caller's expected conversation, so the authority's route-owner
+        check refusing it (``admission_conflict``: the key was reset or resumed away) is reported as
+        ``session_mismatch``. A conflict on ``request_id`` (this identity was already admitted with another
+        payload) stays indeterminate."""
         from agent.incognito import is_incognito
         from hermes_cli.plugin_injection import active_delivery
         # The reaction producer names each reaction by its dedupe key (``seen:<sha256>``) as the
@@ -484,6 +506,9 @@ class GatewayPluginInjectionMixin:
             # shielded commit and must remain ambiguous rather than replayable.
             if delivery is not None and exc.reason in {"duplicate", "queue_full"}:
                 delivery.finish(False, exc.reason)
+            elif (delivery is not None and pinned and exc.reason == "admission_conflict"
+                  and exc.field != "request_id"):
+                delivery.finish(False, "session_mismatch")
             logger.warning("Plugin message injection refused by the session authority: plugin=%s session=%s "
                            "correlation=%s (%s)", plugin_id, session_key,
                            delivery.correlation_id if delivery else None, exc.reason)
@@ -515,14 +540,18 @@ class GatewayPluginInjectionMixin:
             # replacement conversation.
             current_entry = await self.async_session_store.lookup_by_session_key(session_key)
             if current_entry is None or current_entry.origin is None or current_entry.session_id != expected_session_id:
+                from hermes_cli.plugin_injection import active_delivery
+                if delivery := active_delivery():
+                    delivery.finish(False, "session_mismatch")
                 return False
             entry = current_entry
 
         from gateway.session_identity import replace_source
         source = replace_source(self._restored_source(entry))
         if source.platform == Platform.LOCAL:
-            return await self._dispatch_plugin_local_injection(source, entry, content=content, plugin_id=plugin_id,
-                                                               plugin_home=plugin_home)
+            return await self._dispatch_plugin_local_injection(
+                source, entry, content=content, plugin_id=plugin_id, plugin_home=plugin_home,
+                pinned=expected_session_id is not None)
         if not self._plugin_messaging_session_owned(session_key, plugin_home=plugin_home, plugin_id=plugin_id):
             return False
         if not self._plugin_injection_authorized(source, plugin_id=plugin_id, target=f"session={session_key}"):
@@ -548,7 +577,7 @@ class GatewayPluginInjectionMixin:
             async with self._plugin_injection_scope(source):
                 admitted = await self._admit_plugin_injection(
                     adapter, source, session_key=session_key, session_id=entry.session_id,
-                    content=content, plugin_id=plugin_id)
+                    content=content, plugin_id=plugin_id, pinned=expected_session_id is not None)
                 if admitted is not None:
                     return admitted
                 # True only on the adapter's admission receipt: a busy queue can refuse the event
