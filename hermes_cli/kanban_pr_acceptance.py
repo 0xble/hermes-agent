@@ -391,6 +391,37 @@ def _landed_proof(repo: str, pull: dict, number: int, head: str, branch: str, re
 
 _BATCH_BRANCH = "mergify/merge-queue/"
 _BATCH_NUMBER = re.compile(r"^\s*-\s+number:\s+([1-9][0-9]*)\s*$", re.MULTILINE)
+_BATCH_SCAN_PAGES = 3  # newest 300 closed PRs on the base; a batch merges right after its PR
+
+
+def _is_queue_batch(pull: dict) -> bool:
+    return ((pull.get("user") or {}).get("login") == "mergify[bot]"
+            and str((pull.get("head") or {}).get("ref", "")).startswith(_BATCH_BRANCH))
+
+
+def _listed_batches(repo: str, number: int, landed: str, branch: str, known: set,
+                    profile_home: str | None) -> list:
+    """Merged queue batches found by listing the base's recent closed PRs.
+
+    ``commits/{sha}/pulls`` is eventually consistent and can omit the batch, so the batch is also
+    looked up through the pulls list. A listed PR is a candidate only when the bot opened it from
+    a queue branch, it merged, its body records this PR number, and its merge commit descends
+    from ``landed``. Every guard in ``_batch_proof`` then applies to it unchanged."""
+    found = []
+    for page in range(1, _BATCH_SCAN_PAGES + 1):
+        pulls = _api(f"repos/{repo}/pulls?state=closed&base={quote(branch, safe='')}"
+                     f"&sort=updated&direction=desc&per_page=100&page={page}", profile_home=profile_home)
+        for pull in pulls:
+            tip = pull.get("merge_commit_sha")
+            if (pull.get("number") in known or not _is_queue_batch(pull) or not pull.get("merged_at")
+                    or number not in {int(n) for n in _BATCH_NUMBER.findall(pull.get("body") or "")}
+                    or not (isinstance(tip, str) and re.fullmatch(r"[0-9a-f]{40}", tip))):
+                continue
+            if _contains(repo, landed, tip, profile_home):
+                found.append(pull)
+        if len(pulls) < 100:
+            break
+    return found
 
 
 def _batch_proof(repo: str, number: int, landed: str, branch: str, required: set,
@@ -398,15 +429,16 @@ def _batch_proof(repo: str, number: int, landed: str, branch: str, required: set
     """Required checks on the one qualified merge-queue batch tip that contains ``landed``.
 
     None when no queue batch is associated with the landed commit (caller keeps its own verdict).
+    Candidates come from the commit's pulls plus a listing of the base's closed PRs, because the
+    former can omit the batch.
     Otherwise success only when exactly one merged draft PR opened by the queue bot from this
     repository's ``mergify/merge-queue/`` branch holds the landed commit, its recorded tip is the
     commit it merged as, that tip descends from ``landed`` and sits on the protected base, the
     bot's own batch record lists this PR number, and every required context is pinned to an app
     and green on exactly that tip with a run from the batch's own pull_request workflow run."""
     pages = _api(f"repos/{repo}/commits/{landed}/pulls?per_page=100", paginate=True, profile_home=profile_home)
-    batches = [p for page in pages for p in page
-               if (p.get("user") or {}).get("login") == "mergify[bot]"
-               and str((p.get("head") or {}).get("ref", "")).startswith(_BATCH_BRANCH)]
+    batches = [p for page in pages for p in page if _is_queue_batch(p)]
+    batches += _listed_batches(repo, number, landed, branch, {p.get("number") for p in batches}, profile_home)
     if not batches:
         return None
     fail = {"classification": "stale", "checks": []}
