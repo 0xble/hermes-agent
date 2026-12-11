@@ -443,7 +443,7 @@ def _accepted_merged_head(conn: sqlite3.Connection, task_id: str) -> Optional[st
         if payload.get("ok") is True and payload.get("proof") in _MERGED_PR_PROOFS and sha:
             return str(sha)
     except Exception:
-        pass
+        _kb._log.debug("pr_acceptance receipt unreadable for task %s", task_id, exc_info=True)
     return None
 
 
@@ -471,6 +471,7 @@ def _worktree_work_is_integrated(wp: Path, merged_head: Optional[str] = None) ->
             return False
         return not any(line.startswith("+") for line in cherry.stdout.splitlines())
     except Exception:
+        _kb._log.debug("merge proof unavailable for worktree %s", wp, exc_info=True)
         return False
 
 
