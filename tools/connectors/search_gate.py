@@ -112,8 +112,11 @@ def _load_if_changed(state: _ProfileState) -> None:
         return
     # Another process's write supersedes anything this process had in flight.
     state.generation += 1
-    state.connected = connected if isinstance(connected, int) else None
-    state.counted_at = counted_at if state.connected is not None and counted_at is not None else 0.0
+    # A count without a plausible timestamp is unknown, never a count taken at monotonic 0.
+    if isinstance(connected, int) and counted_at is not None:
+        state.connected, state.counted_at = connected, counted_at
+    else:
+        state.connected, state.counted_at = None, 0.0
     state.opened_at = opened_at
 
 

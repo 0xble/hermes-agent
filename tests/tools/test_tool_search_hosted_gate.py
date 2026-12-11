@@ -311,7 +311,7 @@ def test_unreadable_state_file_means_unknown(monkeypatch):
 
 @pytest.mark.parametrize("field", ["counted_at", "opened_at"])
 @pytest.mark.parametrize("stamp", ["1e309", "9999999999", '"soon"', "true"])
-def test_a_future_or_invalid_persisted_timestamp_is_ignored(field, stamp):
+def test_a_future_or_invalid_persisted_timestamp_is_ignored(field, stamp, monkeypatch):
     from pathlib import Path
     from hermes_constants import get_hermes_home
 
@@ -326,6 +326,8 @@ def test_a_future_or_invalid_persisted_timestamp_is_ignored(field, stamp):
         encoding="utf-8",
     )
     _new_process()
+    # A freshly booted host: an unknown count must not read as a zero taken at monotonic 0.
+    monkeypatch.setattr(search_gate.time, "monotonic", lambda: 10.0)
     if field == "counted_at":
         assert search_gate.skip_reason() is None
         assert search_gate.needs_count()
