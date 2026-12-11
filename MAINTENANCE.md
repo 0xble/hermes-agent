@@ -355,6 +355,7 @@ as `0xble/hermes-agent-archived`; its history is not the replacement's baseline.
 | UI preferences store lock | Preference writers wait for a live lock owner with a 30-second backstop and recover stale owners only after PID verification | The machine-level UI preferences lock shared by Desktop and Webapp writers changes | [UI preferences store lock](maintenance/ui-preferences-store-lock.md) |
 | User preempts machine turns | A user message arriving while a machine-origin turn owns the session preempts it instead of waiting in queue | `_hm_admit_to_fifo`, `_hm_busy_preempt`, cold-turn lease contention, or internal-turn attribution changes | [User preempts machine turns](maintenance/user-preempts-machine-turns.md) |
 | Worker outbox capacity | The worker outbox bound admits legitimate large compression archive snapshots and classifies corrupt journals | Worker store outbox limits, compression archive payloads, or journal classification changes | [Worker outbox capacity](maintenance/worker-outbox-capacity.md) |
+| Worker outbox reconciliation | `hermes sessions reconcile-outboxes` clears receipt-proven stale worker journals and quarantines undelivered ones of terminal executions, dry-run by default | Worker journal layout, `worker_receipts` identity, or the `sessions` maintenance subcommands change | [Worker outbox reconciliation](maintenance/worker-outbox-reconciliation.md) |
 
 ## Active Patch Record: Release-bound launcher recovery
 

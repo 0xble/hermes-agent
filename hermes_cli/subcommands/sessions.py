@@ -43,6 +43,26 @@ def _add_refresh_prompts(sessions_subparsers) -> None:
     _flag(refresh, "--json", help="Machine-readable output")
 
 
+def _add_reconcile_outboxes(sessions_subparsers) -> None:
+    sessions_reconcile_outboxes = sessions_subparsers.add_parser(
+        "reconcile-outboxes", help="Settle stale worker retry journals left by finished workers",
+        description="Scan worker-outboxes/ for journals that still list pending receipts. An entry whose "
+            "receipt (same execution, sequence and payload digest) is in state.db is proven delivered and its "
+            "journal is cleared. A journal of a terminal execution with no matching receipt cannot be "
+            "replayed (the store refuses receipts for a terminal execution), so it is moved, not deleted, to "
+            "worker-outbox-quarantine/. Journals of live executions or held by a running owner are left alone. "
+            "Reports without touching anything unless --apply is given; state.db is only read.")
+    _flag(sessions_reconcile_outboxes, "--apply", help="Clear delivered journals and quarantine undelivered ones (default: report only)")
+    _flag(sessions_reconcile_outboxes, "--delivered-only", help="With --apply, act only on receipt-proven journals")
+    _flag(sessions_reconcile_outboxes, "--json", help="Machine-readable report")
+    _flag(sessions_reconcile_outboxes, "--yes", "-y", default=False, help="Skip the confirmation prompt")
+
+
+def _add_store_maintenance(sessions_subparsers) -> None:
+    _add_refresh_prompts(sessions_subparsers)
+    _add_reconcile_outboxes(sessions_subparsers)
+
+
 def _add_retention_prune_args(parser):
     parser.add_argument("--max-seconds", type=float,
         help="Stop retention pruning after this many seconds (also bounded by deletion_window); unfinished cleanup resumes next run")
@@ -303,7 +323,7 @@ def build_sessions_parser(subparsers, *, cmd_sessions: Callable) -> None:
         help="Machine-readable output; with --apply, apply without an interactive confirmation")
     sessions_repair_prompts.add_argument("session_id", nargs="?", default=None,
         help="Destructive override: clear this session even when its stored prompt is healthy")
-    _add_refresh_prompts(sessions_subparsers)
+    _add_store_maintenance(sessions_subparsers)
 
     sessions_recover = sessions_subparsers.add_parser(
         "recover", help="Rebuild canonical session data into a separate clean database",

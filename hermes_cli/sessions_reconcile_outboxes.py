@@ -1,0 +1,220 @@
+"""``hermes sessions reconcile-outboxes`` — settle stale worker retry journals.
+
+A worker keeps every receipt it has not seen acknowledged in ``worker-outboxes/<execution>/pending.json``.
+Nothing removes an entry once its worker is gone, so journals of finished workers pile up. Whether an
+entry is stale is decided by the canonical store, never by the worker's status alone:
+
+* **delivered**: ``worker_receipts`` holds the entry's (execution, sequence) with the same payload
+  digest. The journal is cleared (its ``next_sequence`` is kept).
+* **quarantine**: the execution is terminal or unknown and no receipt matches. The canonical owner
+  refuses a new receipt for a terminal execution (``stale_generation``), so the entry cannot be
+  replayed. The journal is moved, intact, under ``worker-outbox-quarantine/<run>/`` with a report.
+* **live_execution**: the execution can still accept receipts. The worker or its adopting successor
+  replays the entry through the normal persist path, so it is left alone.
+* **in_use**: a process holds the journal's owner lock. Left alone.
+
+Report-only unless ``--apply``. state.db is only ever opened read-only; no journal is deleted.
+"""
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+from hermes_cli.sessions_repair_profiles import enumerate_stores
+
+OUTBOX_DIRNAME = "worker-outboxes"
+QUARANTINE_DIRNAME = "worker-outbox-quarantine"
+_LIVE_STATUSES = ("registered", "running", "unknown")
+
+
+def _lock_probe(journal: Path):
+    """The journal's owner lock held non-blocking, ``None`` if a live owner has it, ``False`` if none exists."""
+    from gateway.status import _try_acquire_file_lock
+    lock_path = journal.parent / "owner.lock"
+    if lock_path.is_symlink() or not lock_path.exists():
+        return False
+    handle = lock_path.open("a+", encoding="utf-8")
+    if _try_acquire_file_lock(handle):
+        return handle
+    handle.close()
+    return None
+
+
+def _entry_proof(conn: sqlite3.Connection, scope: dict, entry: dict) -> bool:
+    from hermes_state_keys import admission_fingerprint
+    digest = admission_fingerprint(canonical_target=scope["session_id"],
+                                   payload={"operation": entry["operation"], "payload": entry["payload"]})
+    row = conn.execute("SELECT payload_digest FROM worker_receipts WHERE execution_id=? AND sequence=?",
+                       (scope["execution_id"], entry["sequence"])).fetchone()
+    return row is not None and row[0] == digest
+
+
+def _classify(conn: sqlite3.Connection, journal: dict) -> tuple[str, str]:
+    scope, pending = journal["scope"], journal["pending"]
+    if all(_entry_proof(conn, scope, entry) for entry in pending):
+        return "delivered", "every pending entry has a matching receipt"
+    row = conn.execute("SELECT status FROM worker_executions WHERE execution_id=?",
+                       (scope["execution_id"],)).fetchone()
+    if row is None:
+        return "quarantine", "execution unknown to state.db and no matching receipt"
+    if row[0] in _LIVE_STATUSES:
+        return "live_execution", f"execution is {row[0]}; its normal persist path replays the entry"
+    return "quarantine", "execution is terminal and no matching receipt (a terminal execution refuses replay)"
+
+
+def _scan_store(store, conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    from agent.runtime_session_journal import read_journal
+    from agent.runtime_session_store import WorkerPersistenceError
+    findings = []
+    root = store.home / OUTBOX_DIRNAME
+    if not root.is_dir():
+        return findings
+    for journal_path in sorted(root.glob("*/pending.json")):
+        if journal_path.is_symlink() or journal_path.parent.is_symlink():
+            continue
+        try:
+            journal = read_journal(journal_path, 4 * 1024 * 1024)
+            pending = journal["pending"]
+            scope = journal["scope"]
+        except (WorkerPersistenceError, KeyError, TypeError, OSError):
+            findings.append({"profile": store.profile, "path": str(journal_path), "verdict": "unreadable",
+                             "reason": "journal cannot be parsed; left untouched"})
+            continue
+        if not pending:
+            continue
+        finding = {"profile": store.profile, "path": str(journal_path), "execution_id": scope.get("execution_id"),
+                   "session_id": scope.get("session_id"),
+                   "entries": [{"sequence": e.get("sequence"), "operation": e.get("operation")} for e in pending]}
+        try:
+            verdict, reason = _classify(conn, journal)
+        except (KeyError, TypeError):
+            verdict, reason = "unreadable", "journal entries are malformed; left untouched"
+        finding.update(verdict=verdict, reason=reason)
+        findings.append(finding)
+    return findings
+
+
+def _apply_finding(finding: dict, run_dir: Path, delivered_only: bool) -> str | None:
+    """Act on one finding under its owner lock; returns the verdict applied, else ``None``."""
+    verdict = finding["verdict"]
+    if verdict not in ("delivered", "quarantine") or (delivered_only and verdict != "delivered"):
+        return None
+    journal_path = Path(finding["path"])
+    lock = _lock_probe(journal_path)
+    if lock is None:
+        finding["verdict"], finding["reason"] = "in_use", "a live owner holds the journal lock"
+        return None
+    try:
+        if verdict == "delivered":
+            from agent.runtime_session_journal import encode_journal, read_journal
+            from utils import atomic_write_bytes
+            journal = read_journal(journal_path, 4 * 1024 * 1024)
+            journal["pending"] = []
+            atomic_write_bytes(journal_path, encode_journal(journal, 4 * 1024 * 1024),
+                               tmp_prefix=".pending-", mode=0o600, fsync_dir=True)
+        else:
+            target = run_dir / journal_path.parent.name
+            target.mkdir(parents=True, exist_ok=True, mode=0o700)
+            os.replace(journal_path, target / "pending.json")  # moved, byte for byte
+        return verdict
+    finally:
+        if lock:
+            lock.close()
+
+
+def _confirm_lock_free(findings: list[dict]) -> None:
+    """Dry-run view of the lock: a held journal is reported in_use, never actionable."""
+    for finding in findings:
+        if finding["verdict"] in ("delivered", "quarantine"):
+            lock = _lock_probe(Path(finding["path"]))
+            if lock is None:
+                finding["verdict"], finding["reason"] = "in_use", "a live owner holds the journal lock"
+            elif lock:
+                lock.close()
+
+
+def reconcile(stores, *, apply: bool = False, delivered_only: bool = False) -> dict[str, Any]:
+    from hermes_cli.sqlite_safe_read import connect_tracked
+    from hermes_state_holders import read_only_db_uri
+    findings: list[dict] = []
+    skipped: list[dict] = []
+    applied: dict[str, int] = {}
+    run_stamp = time.strftime("%Y%m%dT%H%M%S")
+    for store in stores:
+        if not (store.home / OUTBOX_DIRNAME).is_dir():
+            continue
+        try:
+            conn = connect_tracked(read_only_db_uri(store.db_path), uri=True, timeout=5.0,
+                                   tracking_path=store.db_path)
+            conn.execute("SELECT 1 FROM worker_receipts LIMIT 1")
+        except sqlite3.Error as exc:
+            skipped.append({"profile": store.profile, "verdict": "state_db_unavailable", "reason": str(exc)})
+            continue
+        try:
+            found = _scan_store(store, conn)
+        finally:
+            conn.close()
+        _confirm_lock_free(found)
+        run_dir = store.home / QUARANTINE_DIRNAME / run_stamp
+        for finding in found:
+            if apply:
+                done = _apply_finding(finding, run_dir, delivered_only)
+                if done:
+                    applied[done] = applied.get(done, 0) + 1
+                    finding["applied"] = True
+        if apply and any(f.get("applied") for f in found if f["verdict"] == "quarantine"):
+            _write_report(run_dir, [f for f in found if f.get("applied") and f["verdict"] == "quarantine"])
+        findings.extend(found)
+    totals: dict[str, int] = {}
+    for finding in findings:
+        totals[finding["verdict"]] = totals.get(finding["verdict"], 0) + 1
+    return {"findings": findings, "totals": totals, "applied": applied, "skipped_stores": skipped}
+
+
+def _write_report(run_dir: Path, moved: list[dict]) -> None:
+    from utils import atomic_json_write
+    atomic_json_write(run_dir / "report.json", {"moved": moved}, mode=0o600)
+
+
+def _print_report(report: dict, apply: bool) -> None:
+    for skip in report["skipped_stores"]:
+        print(f"[{skip['profile']}] skipped: {skip['verdict']} ({skip['reason']})")
+    for verdict, count in sorted(report["totals"].items()):
+        print(f"{verdict}: {count}")
+    if not report["totals"]:
+        print("✓ No stale worker journal entries.")
+    if apply:
+        applied = ", ".join(f"{k}={v}" for k, v in sorted(report["applied"].items()))
+        print(f"Applied: {applied or 'nothing'}")
+    else:
+        print("Dry run. Re-run with --apply to clear delivered journals and quarantine the undelivered ones "
+              "(--delivered-only touches proven-delivered journals alone).")
+
+
+def cmd_reconcile_outboxes(args) -> int:
+    apply = bool(getattr(args, "apply", False))
+    as_json = bool(getattr(args, "json", False))
+    delivered_only = bool(getattr(args, "delivered_only", False))
+    stores = enumerate_stores()
+    if apply and not getattr(args, "yes", False) and not as_json:
+        dry = reconcile(stores)
+        _print_report(dry, apply=False)
+        pending = sum(n for v, n in dry["totals"].items() if v in ("delivered", "quarantine"))
+        if not pending:
+            return 0
+        from hermes_cli.sessions_cmd import _confirm_or_exit_code
+        refused = _confirm_or_exit_code(f"\nApply to {pending} journal(s)? Undelivered journals are moved, never deleted. [y/N] ",
+                                        declined="Aborted — nothing was changed.")
+        if refused is not None:
+            return refused
+    report = reconcile(stores, apply=apply, delivered_only=delivered_only)
+    if as_json:
+        print(json.dumps(report, indent=2))
+    else:
+        _print_report(report, apply)
+    return 0
