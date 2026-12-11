@@ -923,13 +923,16 @@ async def execute_managed(authority, ref, row, policy):
         from gateway.zero_cut_handover_drain import handover_runs_followups
         # A slot that released a zero-cut handover already handed its workers to the successor; a
         # turn it starts now is its own to finish, never one the successor could reattach to.
+        detaches = detach_enabled(policy) and not handover_runs_followups(authority.runner)
+        if detaches:
+            # Before the first await: the worker is already interruptible, so a Stop acknowledged
+            # while the socket path is made or the record reserved waits for the fence.
+            worker.expect_fence()
         detach = (await asyncio.to_thread(socket_path, authority.profile_id, 'admission-worker:' + row['admission_id'])
-                  if detach_enabled(policy) and not handover_runs_followups(authority.runner) else None)
+                  if detaches else None)
         # Owned by the turn from here: the mkdtemp fallback dir is removed with the worker even when
         # the reservation, bootstrap or send below raises.
         worker.detach_socket = detach
-        if detach is not None:
-            worker.expect_fence()
         # psutil + BEGIN IMMEDIATE: off-loop and retirement-tracked, like admission and claim.
         from gateway.session_runtime_workers import tracked_write
         scope = await tracked_write(authority, partial(reserve_admission_worker, authority,
@@ -971,9 +974,13 @@ async def _resume_managed(authority, ref, row, policy, record):
     over its socket and take the rest of its frames; a failed reattach is the ordinary loss."""
     from gateway.session_detached_workers import kill_recorded, reattach, resume_scope
     scope, worker = resume_scope(authority, record), None
+    # The record is durable but no worker answers a Stop until the handshake returns: ``interrupt``
+    # fences this record itself for a Stop acknowledged in between.
+    authority.detached_resuming[ref.session_id] = record
     try:
         worker = await reattach(authority, ref, row, record, ManagedWorker)
         authority.adopt_agent(ref.session_id, row['generation'], worker)
+        authority.detached_resuming.pop(ref.session_id, None)
         worker.writer.start()
         return await _pump(authority, ref, row, worker, worker.process, scope)
     except (Exception, asyncio.CancelledError) as exc:  # health: allow BLE001 -- every loss settles unknown (or hands off)
@@ -981,6 +988,7 @@ async def _resume_managed(authority, ref, row, policy, record):
             await asyncio.to_thread(kill_recorded, record)
         return await _turn_lost(authority, ref, row, policy, worker, scope, exc)
     finally:
+        authority.detached_resuming.pop(ref.session_id, None)
         if worker is not None:
             authority._managed_workers.pop(ref.session_id, None)
             await asyncio.to_thread(_closer(worker))

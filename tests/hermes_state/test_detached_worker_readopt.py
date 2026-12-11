@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from types import SimpleNamespace
 
 import psutil
@@ -219,13 +220,14 @@ class _Reattaching:
     next owner's boot ran (``_restart``) and reattached with its epoch before the resend."""
 
     def __init__(self, restart):
-        self.restart, self.attachments, self.epoch = restart, 0, None
+        self.restart, self.attachments, self.epoch, self.reattached_at = restart, 0, None, None
 
     def await_reattach(self, seen):
         if self.attachments:  # one owner restart; a second refusal is final
             return False
         self.epoch, _spared = self.restart()
         self.attachments += 1
+        self.reattached_at = time.monotonic()
         return True
 
 
@@ -705,3 +707,113 @@ def test_a_turn_that_fails_before_the_bootstrap_removes_its_fallback_socket_dir(
     with pytest.raises(RuntimeError, match='lost'):
         asyncio.run(managed.execute_managed(authority, SimpleNamespace(session_id='sid'), row, None))
     assert len(made) == 1 and not made[0].exists()
+
+
+@pytest.mark.platforms("linux", "macos")
+@pytest.mark.asyncio
+async def test_a_stop_during_the_socket_path_await_waits_for_the_fence(tmp_path, monkeypatch):
+    """The worker is interruptible from registration, but its detach record is only reserved after
+    the socket path is made off-loop: a Stop acknowledged in that await must still wait for the
+    fence that the reservation will arm, never return at once."""
+    import asyncio
+    import threading
+    import gateway.session_detached_workers as detached
+    import gateway.session_managed_worker as managed
+    from gateway.session_managed_worker import ManagedWorker
+    from tests.gateway.test_session_authority_cancel_settlement import ACTOR, REF, _authority, _submit
+    from gateway import session_finite
+
+    db, authority = _authority(tmp_path, monkeypatch)
+    in_socket_path, release = threading.Event(), threading.Event()
+    worker = ManagedWorker(SimpleNamespace(pid=os.getpid(), stdin=io.BytesIO(), stdout=None,
+                                           stderr=None, poll=lambda: None))
+
+    def socket_path(_home, _execution_id):
+        in_socket_path.set()
+        assert release.wait(10)
+        raise RuntimeError('socket path refused')  # the turn is lost after the Stop was acked
+    monkeypatch.setattr(detached, 'detach_enabled', lambda policy: True)
+    monkeypatch.setattr(detached, 'socket_path', socket_path)
+    monkeypatch.setattr('gateway.zero_cut_handover_drain.handover_runs_followups', lambda runner: False)
+
+    async def hello(*_args, **_kwargs):
+        return {'type': 'hello', 'pid': 1, 'birth': 1, 'ancestors': []}
+    worker.next_frame = hello
+    worker.close = lambda: None  # the fake handle is this very process: never signal it
+
+    async def no_text(_authority, _row, _policy):
+        return 'go', None
+
+    async def not_stopped(*_args):
+        return False
+
+    async def spawned(_authority, ref, _row, _policy):
+        authority._managed_workers = {ref.session_id: worker}
+        return worker, worker.process
+
+    async def lost(*_args):
+        return 'lost'
+    monkeypatch.setattr('gateway.session_context_refs.managed_turn_text', no_text)
+    monkeypatch.setattr(managed, '_stopped_before_spawn', not_stopped)
+    monkeypatch.setattr(managed, '_spawn_registered_worker', spawned)
+    monkeypatch.setattr(managed, '_turn_lost', lost)
+
+    async def execute(authority, ref, row):
+        return await managed.execute_managed(authority, ref, row, SimpleNamespace())
+    monkeypatch.setattr(session_finite, 'execute_finite_admission', execute)
+    with db:
+        await _submit(authority, 'turn')
+        assert await asyncio.to_thread(in_socket_path.wait, 10)
+        interrupt = asyncio.create_task(authority.interrupt(ACTOR, REF, authority._handle(REF).execution_generation))
+        await asyncio.wait_for(worker.stop.wait(), 10)
+        assert not interrupt.done()  # latched, but nothing durable backs it yet
+        release.set()
+        await asyncio.wait_for(interrupt, 10)  # the lost turn abandons the fence it expected
+        await asyncio.wait_for(authority.sessions['s'].task, 5)
+
+
+@pytest.mark.platforms("linux", "macos")
+@pytest.mark.asyncio
+async def test_a_stop_during_the_reattach_handshake_fences_the_spared_record(tmp_path, monkeypatch):
+    """A spared worker has no agent to take a Stop until its handshake returns. A Stop the
+    authority acknowledges in that gap must already have fenced the record, or an owner crash right
+    after re-adopts the turn the user stopped."""
+    import asyncio
+    import threading
+    import gateway.session_detached_workers as detached
+    import gateway.session_managed_worker as managed
+    from tests.gateway.test_session_authority_cancel_settlement import ACTOR, REF, _authority, _submit
+    from gateway import session_finite
+
+    db, authority = _authority(tmp_path, monkeypatch)
+    authority.runner._cached_agent_for = lambda _key: None  # no cached agent: only the handshake holds the turn
+    in_handshake, release = threading.Event(), threading.Event()
+    record = {'admission_id': 'a', 'execution_id': 'e1', 'session_id': 's', 'generation': 1, 'pid': 99999,
+              'birth': 1.0, 'socket': str(tmp_path / 'w.sock')}
+    fenced = []
+    monkeypatch.setattr(detached, 'fence_stop', lambda _db, execution_id, pid, birth: fenced.append(execution_id))
+    monkeypatch.setattr(detached, 'resume_scope', lambda _authority, rec: {'pid': rec['pid']})
+    monkeypatch.setattr(detached, 'cleanup_socket_dir', lambda _path: None)
+
+    async def reattach(*_args):
+        in_handshake.set()
+        assert await asyncio.to_thread(release.wait, 10)
+        raise RuntimeStoreError('managed_worker_lost')
+    monkeypatch.setattr(detached, 'reattach', reattach)
+    monkeypatch.setattr(detached, 'kill_recorded', lambda _record: None)
+
+    async def lost(*_args):
+        return 'lost'
+    monkeypatch.setattr(managed, '_turn_lost', lost)
+
+    async def execute(authority, ref, row):
+        return await managed._resume_managed(authority, ref, row, SimpleNamespace(), record)
+    monkeypatch.setattr(session_finite, 'execute_finite_admission', execute)
+    with db:
+        await _submit(authority, 'turn')
+        assert await asyncio.to_thread(in_handshake.wait, 10)
+        await asyncio.wait_for(authority.interrupt(ACTOR, REF, authority._handle(REF).execution_generation), 10)
+        assert fenced == ['e1']  # durable before the acknowledgment returned
+        release.set()
+        await asyncio.wait_for(authority.sessions['s'].task, 5)
+        assert 's' not in authority.detached_resuming

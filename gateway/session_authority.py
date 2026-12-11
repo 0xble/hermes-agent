@@ -209,6 +209,7 @@ class SessionAuthority:
         # Stops accepted for a running generation whose agent does not exist yet
         # (first-turn construction); consumed by adopt_agent, keyed session -> generation.
         self.pending_stops = {}
+        self.detached_resuming = {}  # session id -> spared record whose reattach handshake is in flight
         # session -> (generation, reason): a gateway restart/shutdown Stop latched before that
         # generation's managed worker existed; its pre-bootstrap result carries the cause (GW-22).
         self.pending_stop_causes = {}
@@ -1117,7 +1118,7 @@ class SessionAuthority:
         handle = self._handle(ref)
         if handle.execution_generation != generation:
             raise RuntimeStoreError('stale_generation')
-        live, agent = self.sessions[ref.session_id], None
+        live, agent, resuming = self.sessions[ref.session_id], None, None
         if handle.execution_state == 'running':
             # Latches are written under the lock adopt_agent takes on the executor thread, BEFORE the
             # agent is called: an adoption racing the call consumes them. The agent is called outside it.
@@ -1129,6 +1130,7 @@ class SessionAuthority:
                     returned = (live.event_stream.execution.get('execution_generation') == generation
                                 and self.executing.get(ref.session_id) != generation)
                     agent = None if returned else self.agent(ref)
+                    resuming = None if returned else self.detached_resuming.get(ref.session_id)
                     if not returned and not self._runs_own_agent(ref):
                         # Accepted for this exact claim before its turn adopted an agent: whatever agent
                         # the turn adopts for this generation must not run the work as if no Stop arrived.
@@ -1140,6 +1142,11 @@ class SessionAuthority:
         from agent.interrupt_compat import request_hard_interrupt
         from gateway.run_plugin_injection import wake_background_wait
         wake_background_wait(self, ref, person_input=True)  # a Stop never sits out a plugin turn's grace
+        if resuming is not None:
+            # A spared worker mid-handshake has no agent to fence it: commit the fence here, so the
+            # acknowledged Stop survives an owner crash and the handshake refuses the worker.
+            from gateway.session_detached_workers import fence_stop
+            await asyncio.to_thread(fence_stop, self.db, resuming['execution_id'], resuming['pid'], resuming['birth'])
         if agent is not None:
             request_hard_interrupt(agent)
             from gateway.session_managed_worker import ManagedWorker

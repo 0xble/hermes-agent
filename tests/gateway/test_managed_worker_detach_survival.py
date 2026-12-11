@@ -157,12 +157,14 @@ def test_an_orphaned_prompt_that_settles_is_scrubbed_from_the_buffer():
 class _FakeChannel:
     def __init__(self):
         self.attachments, self.epoch, self.reattaches = 0, None, 0
+        self.reattached_at = None
 
     def await_reattach(self, seen):
         self.reattaches += 1
         if self.reattaches > 1:
             return False
         self.attachments, self.epoch = seen + 1, 2
+        self.reattached_at = time.monotonic()
         return True
 
 
@@ -236,7 +238,7 @@ class _ServingChannel(_FakeChannel):
 
     def __init__(self):
         super().__init__()
-        self.attachments, self.epoch = 1, 2
+        self.attachments, self.epoch, self.reattached_at = 1, 2, time.monotonic()
 
     def await_reattach(self, seen):
         self.reattaches += 1
@@ -260,7 +262,7 @@ def test_a_persist_without_any_reattach_still_fails_on_owner_loss(monkeypatch):
     from agent.runtime_session_store import WorkerOwnerLinkLost
     rpc, calls = _detached_rpc(monkeypatch, [WorkerOwnerLinkLost('owner_link_lost')])
     rpc.channel = _ServingChannel()
-    rpc.channel.attachments, rpc.channel.epoch = 0, None  # never reattached
+    rpc.channel.attachments, rpc.channel.epoch, rpc.channel.reattached_at = 0, None, None  # never reattached
     with pytest.raises(WorkerOwnerLinkLost):
         rpc('worker.persist', epoch=1)
     assert calls == [1]
@@ -278,3 +280,16 @@ def test_the_owners_stop_reaches_the_wrapped_rpcs_redial_guard():
     stopped = threading.Event()
     wrapped.stopped = stopped
     assert inner.stopped is stopped
+
+
+@pytest.mark.platforms("linux", "macos")
+def test_an_owner_loss_long_after_a_reattach_waits_for_the_next_owner(monkeypatch):
+    """The epoch stays set for the worker's life: a second owner loss, long after the first
+    reattach, is an ordinary loss that waits for a new attachment, not a blind serve-window retry."""
+    from agent.runtime_session_store import WorkerOwnerLinkLost
+    rpc, calls = _detached_rpc(monkeypatch, [WorkerOwnerLinkLost('owner_link_lost')])
+    rpc.channel = _ServingChannel()
+    rpc.channel.reattached_at = time.monotonic() - 3600
+    with pytest.raises(WorkerOwnerLinkLost):
+        rpc('worker.persist', epoch=1)
+    assert calls == [2] and rpc.channel.reattaches == 1

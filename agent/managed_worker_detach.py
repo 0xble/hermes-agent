@@ -58,6 +58,7 @@ class DetachableChannel(WorkerChannel):
         self.path, self.identity = path, identity
         self.orphaned = False
         self.epoch = None  # the adopting owner's epoch once one reattached
+        self.reattached_at = None  # monotonic instant of the latest reattach
         self.attachments = 0
         self.changed = threading.Condition(self.lock)
         self.buffer, self.buffered = deque(), 0
@@ -169,6 +170,7 @@ class DetachableChannel(WorkerChannel):
                 self.buffered = 0
                 self.stream, self.inbound, self.conn = writer, reader, conn
                 self.epoch, self.orphaned = answer['epoch'], False
+                self.reattached_at = time.monotonic()
                 self.attachments += 1
                 self.timer.cancel()
                 self.changed.notify_all()
@@ -242,12 +244,14 @@ class DetachedRPC:
                 if method not in _RETRY_METHODS:
                     raise
                 from agent.runtime_session_store import WorkerOwnerLinkLost
-                if (deadline is None and self.channel.epoch is not None
-                        and isinstance(exc, (WorkerOwnerLinkLost, TimeoutError))):
-                    # Reattached earlier, so this call started after the new owner attached but
-                    # may precede its RPC endpoint serving: no attachment shows up during the
-                    # call, yet the link failure is the same serve window.
-                    deadline = time.monotonic() + REATTACH_SERVE_SECONDS
+                reattached_at = self.channel.reattached_at
+                if (deadline is None and reattached_at is not None
+                        and isinstance(exc, (WorkerOwnerLinkLost, TimeoutError))
+                        and time.monotonic() < reattached_at + REATTACH_SERVE_SECONDS):
+                    # The new owner attached recently: this call may precede its RPC endpoint
+                    # serving, so no attachment shows up during it, yet the link failure is the
+                    # same serve window. A reattach long past is an ordinary owner loss.
+                    deadline = reattached_at + REATTACH_SERVE_SECONDS
                 if deadline is not None and time.monotonic() < deadline:
                     # Inside the post-reattach window only a link still coming up is retried:
                     # the new owner's own refusal (a plain WorkerPersistenceError for
