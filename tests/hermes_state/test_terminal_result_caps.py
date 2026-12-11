@@ -331,3 +331,24 @@ def test_the_tool_pass_keeps_the_general_cap_on_assistant_and_user_rows():
         if isinstance(message.get('content'), str):
             assert len(message['content'].encode('utf-8')) <= MESSAGE_CONTENT_CAP
     assert load_result(json.dumps(value))['result']['messages'][-1]['content'] == REPLY
+
+
+def test_lone_surrogates_in_tool_output_do_not_abort_the_row():
+    # surrogateescape reads put U+DC80.. in tool output; capping must not raise, or settlement rolls back.
+    messages = _tool_messages(2, 50)
+    messages[2]['content'] = 'a\udc80b' * 20_000
+    value = stored_result(_result(messages, _messages_are_turn_suffix=True), user_message='q', stored_at=100.0)
+    assert value['result']['final_response'] == REPLY
+    assert len(json.dumps(value, ensure_ascii=False).encode('utf-8', errors='replace')) < RESULT_ROW_CAP
+
+
+def test_the_last_resort_row_keeps_session_usage_and_a_tool_row_summary():
+    merged = {'role': 'tool', 'tool_call_id': 'm0', 'content': 'TOOL-ROW-SUMMARY', '_compressed_summary': True}
+    snapshot = [{'role': 'user', 'content': 'q'}, merged] + _tool_messages(200, 100_000)[1:]
+    row = _result(snapshot, _compressed=True, _messages_are_turn_suffix=True, cron_result=[True, 'o', 'a' * 140_000, None],
+                  cron_job_flags={'pad': 'b' * 140_000})
+    row['session_usage'] = {'total': 7}
+    value = stored_result(row, user_message='q', stored_at=100.0)
+    assert value['session_usage'] == {'total': 7}
+    assert any(m.get('content') == 'TOOL-ROW-SUMMARY' for m in value['result']['messages'])
+    assert not any(m.get('role') == 'tool' for m in value['result']['messages'])
