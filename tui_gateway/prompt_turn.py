@@ -9,6 +9,8 @@ post-turn follow-ups (queued prompt, goal continuation, notifications).
 
 from __future__ import annotations
 
+import dataclasses
+
 if False:
     from .server import (
         _notif_release_claim,
