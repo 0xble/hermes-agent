@@ -273,6 +273,8 @@ _SPECS = [
                   "--provider <name>). Cleared together with the model."),
         _arg("--reason", help="1-line reason for the pin, recorded on the card (required to set one)"),
     ], help="Set or clear a task's model/provider override (takes effect on the next dispatch)"),
+    _cmd("pin-check", [_json_flag()],
+         help="Find open cards whose pinned model no longer resolves on its provider (read-only)"),
     _cmd("set-mapping", [
         _TASK_ID,
         _arg("mapping", help="delegation.backends.model_map.options role to run the card on"),

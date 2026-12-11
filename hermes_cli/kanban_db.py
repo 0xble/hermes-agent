@@ -1041,6 +1041,18 @@ def _validate_model_override(model: Optional[str], provider: Optional[str]) -> t
     return (card_model_alias(model) or model) if model and not provider else model, provider
 
 
+def _check_model_pin(model: Optional[str], provider: Optional[str]) -> Optional[str]:
+    """Refuse a pin its provider cannot resolve (naming the provider and what it serves). An
+    unreadable listing or a slow check returns a warning to record instead: never a hang."""
+    if not model:
+        return None
+    from hermes_cli.kanban_pin_check import resolve_pin
+    res = resolve_pin(model, provider)
+    if res.status == "unresolved":
+        raise ValueError(res.refusal(model))
+    return res.detail or "provider could not confirm the model" if res.status == "unverified" else None
+
+
 def _validate_mapping(mapping: Optional[str]) -> Optional[str]:
     """The card's role, canonical (a renamed role's redirect followed). Required whenever the profile
     configures mappings; a card on an install without them carries none (hermes_cli/kanban_mapping.py)."""
@@ -1230,6 +1242,7 @@ def create_task(
 
     completion_contract = validate_contract(completion_contract)
     model_override, provider_override = _validate_model_override(model_override, provider_override)
+    pin_warning = _check_model_pin(model_override, provider_override)
     mapping = _validate_mapping(mapping)
     reasoning_effort = normalize_reasoning_effort(reasoning_effort)
     assignee = _canonical_assignee(assignee)
@@ -1339,6 +1352,7 @@ def create_task(
                         "model_override": model_override,
                         "provider_override": provider_override,
                         "mapping": mapping,
+                        "pin_warning": pin_warning[:300] if pin_warning else None,
                     },
                 )
                 if task_status == "blocked":
@@ -1494,6 +1508,8 @@ def set_model_override(
     (1 line) is recorded on the card, and the pin clears when the card finishes."""
     model, provider = _validate_model_override(model, provider)
     payload = {"model": model, "provider": provider}
+    if warning := _check_model_pin(model, provider):
+        payload["warning"] = warning[:300]
     if model and reason and reason.strip():
         payload["reason"] = reason.strip().splitlines()[0][:300]
     return _set_task_override(
