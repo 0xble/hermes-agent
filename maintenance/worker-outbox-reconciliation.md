@@ -26,7 +26,7 @@ non-empty journal from a read-only `state.db` connection:
   worker or its adopting successor replays it through `RuntimeSessionStore`, so it is left alone.
 - `in_use`: a process holds the journal's `owner.lock`. Left alone.
 
-Dry run by default. `--apply` acts, `--delivered-only` limits it to receipt-proven journals. No
+Dry run by default, scoped to the selected profile (`-p` / `HERMES_HOME`); `--all-profiles` widens it and the apply prompt names each profile. A journal, execution directory or outbox root that is a symlink is never read or written through, and a quarantine never overwrites an earlier copy. `--apply` acts, `--delivered-only` limits it to receipt-proven journals. No
 journal is deleted and `state.db` is never written. Apply takes each journal's `owner.lock` (the
 same lock `RuntimeSessionStore` holds while a worker owns the journal), then re-reads the journal and
 re-proves every entry against `state.db` under that lock. The scan verdict is only a plan, so an entry a

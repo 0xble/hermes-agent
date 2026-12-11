@@ -13,7 +13,9 @@ entry is stale is decided by the canonical store, never by the worker's status a
   replays the entry through the normal persist path, so it is left alone.
 * **in_use**: a process holds the journal's owner lock. Left alone.
 
-Report-only unless ``--apply``. state.db is only ever opened read-only; no journal is deleted.
+Report-only unless ``--apply``. state.db is only ever opened read-only; no journal is deleted. Scope is the
+selected profile (``-p`` / ``HERMES_HOME``); ``--all-profiles`` widens it to every profile and the apply prompt
+names each one.
 """
 from __future__ import annotations
 
@@ -25,7 +27,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from hermes_cli.sessions_repair_profiles import enumerate_stores
+from hermes_cli.sessions_repair_profiles import Store, enumerate_stores
 
 OUTBOX_DIRNAME = "worker-outboxes"
 QUARANTINE_DIRNAME = "worker-outbox-quarantine"
@@ -59,6 +61,12 @@ def _lock_probe(journal: Path, *, create: bool = False):
     return None
 
 
+def _is_symlinked(journal: Path) -> bool:
+    """A journal, its execution directory or the outbox root that is a symlink is never read through or
+    written through: the target is outside this profile's outbox and its state.db proves nothing about it."""
+    return journal.is_symlink() or journal.parent.is_symlink() or journal.parent.parent.is_symlink()
+
+
 def _entry_proof(conn: sqlite3.Connection, scope: dict, entry: dict) -> bool:
     from hermes_state_keys import admission_fingerprint
     digest = admission_fingerprint(canonical_target=scope["session_id"],
@@ -86,10 +94,10 @@ def _scan_store(store, conn: sqlite3.Connection) -> list[dict[str, Any]]:
     from agent.runtime_session_store import WorkerPersistenceError
     findings = []
     root = store.home / OUTBOX_DIRNAME
-    if not root.is_dir():
+    if root.is_symlink() or not root.is_dir():
         return findings
     for journal_path in sorted(root.glob("*/pending.json")):
-        if journal_path.is_symlink() or journal_path.parent.is_symlink():
+        if _is_symlinked(journal_path):
             continue
         try:
             journal = read_journal(journal_path, 4 * 1024 * 1024)
@@ -134,6 +142,9 @@ def _apply_finding(store, finding: dict, run_dir: Path, delivered_only: bool) ->
     from agent.runtime_session_journal import encode_journal, read_journal
     from agent.runtime_session_store import WorkerPersistenceError
     journal_path = Path(finding["path"])
+    if _is_symlinked(journal_path):
+        finding["verdict"], finding["reason"] = "unreadable", "journal path is a symlink; left untouched"
+        return None
     lock = _lock_probe(journal_path, create=True)
     if lock is None:
         finding["verdict"], finding["reason"] = "in_use", "a live owner holds the journal lock"
@@ -159,13 +170,32 @@ def _apply_finding(store, finding: dict, run_dir: Path, delivered_only: bool) ->
             atomic_write_bytes(journal_path, encode_journal(journal, 4 * 1024 * 1024),
                                tmp_prefix=".pending-", mode=0o600, fsync_dir=True)
         else:
-            target = run_dir / journal_path.parent.name
-            target.mkdir(parents=True, exist_ok=True, mode=0o700)
-            os.replace(journal_path, target / "pending.json")  # moved, byte for byte
+            _quarantine(journal_path, run_dir)
         return verdict
     finally:
         if lock:
             lock.close()
+
+
+def _quarantine(journal_path: Path, run_dir: Path) -> Path:
+    """Move the journal, byte for byte, to a fresh directory under ``run_dir``; a previous quarantine copy is
+    never overwritten, and both directory entries are fsynced so a crash cannot drop the only copy."""
+    from utils import fsync_directory
+    name = journal_path.parent.name
+    target = run_dir / name
+    suffix = 0
+    while True:
+        try:
+            target.mkdir(parents=True, mode=0o700)
+            break
+        except FileExistsError:
+            suffix += 1
+            target = run_dir / f"{name}.{suffix}"
+    os.replace(journal_path, target / "pending.json")
+    fsync_directory(target)
+    fsync_directory(run_dir)
+    fsync_directory(journal_path.parent)
+    return target / "pending.json"
 
 
 def _report_in_use(findings: list[dict]) -> None:
@@ -185,7 +215,8 @@ def reconcile(stores, *, apply: bool = False, delivered_only: bool = False) -> d
     applied: dict[str, int] = {}
     run_stamp = time.strftime("%Y%m%dT%H%M%S")
     for store in stores:
-        if not (store.home / OUTBOX_DIRNAME).is_dir():
+        outbox_root = store.home / OUTBOX_DIRNAME
+        if outbox_root.is_symlink() or not outbox_root.is_dir():
             continue
         try:
             conn = _open_state(store)
@@ -233,14 +264,23 @@ def _print_report(report: dict, apply: bool) -> None:
               "(--delivered-only touches proven-delivered journals alone).")
 
 
+def _selected_store() -> Store:
+    """The profile this invocation targets (``-p`` / ``HERMES_HOME``), the scope every other
+    ``hermes sessions`` writer uses."""
+    from hermes_constants import get_hermes_home
+    home = get_hermes_home()
+    return Store(home.name if home.parent.name == "profiles" else "default", home)
+
+
 def cmd_reconcile_outboxes(args) -> int:
     apply = bool(getattr(args, "apply", False))
     as_json = bool(getattr(args, "json", False))
     delivered_only = bool(getattr(args, "delivered_only", False))
-    stores = enumerate_stores()
+    stores = enumerate_stores() if getattr(args, "all_profiles", False) else [_selected_store()]
     if apply and not getattr(args, "yes", False) and not as_json:
         dry = reconcile(stores)
         _print_report(dry, apply=False)
+        print("Profiles: " + ", ".join(f"{s.profile} ({s.home})" for s in stores))
         pending = sum(n for v, n in dry["totals"].items() if v in ("delivered", "quarantine"))
         if not pending:
             return 0

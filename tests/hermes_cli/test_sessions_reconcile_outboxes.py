@@ -61,9 +61,12 @@ class Fleet:
 def _run(home, monkeypatch, **options):
     from hermes_cli import sessions_reconcile_outboxes as mod
     from hermes_cli.sessions_cmd import cmd_sessions
-    monkeypatch.setattr(mod, 'enumerate_stores', lambda: [Store('default', home, routing=True)])
+    if 'stores' in options:
+        stores = options.pop('stores')
+        monkeypatch.setattr(mod, 'enumerate_stores', lambda: stores)
+    monkeypatch.setenv('HERMES_HOME', str(home))
     args = Namespace(**{'sessions_action': 'reconcile-outboxes', 'apply': False, 'json': True, 'yes': True,
-                        'delivered_only': False, **options})
+                        'delivered_only': False, 'all_profiles': False, **options})
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
         assert cmd_sessions(args) in (0, None)
@@ -203,3 +206,46 @@ def test_a_missing_state_db_proves_nothing(tmp_path, monkeypatch):
     report = _run(tmp_path, monkeypatch, apply=True)
     assert [s['verdict'] for s in report['skipped_stores']] == ['state_db_unavailable']
     assert journal.exists()
+
+
+def test_apply_is_scoped_to_the_selected_profile_unless_all_profiles_is_given(tmp_path, monkeypatch):
+    other_home = tmp_path / 'profiles' / 'other'
+    other_home.mkdir(parents=True)
+    mine, other = Fleet(tmp_path / 'mine'), Fleet(other_home)
+    try:
+        mine_path = mine.worker('mine', _lost_ack)
+        other_path = other.worker('theirs', _lost_ack)
+        stores = [Store('default', tmp_path / 'mine', routing=True), Store('other', other_home)]
+        before = other_path.read_bytes()
+        report = _run(tmp_path / 'mine', monkeypatch, apply=True, stores=stores)
+        assert report['applied'] == {'delivered': 1}
+        assert json.loads(mine_path.read_text())['pending'] == [] and other_path.read_bytes() == before
+        wide = _run(tmp_path / 'mine', monkeypatch, apply=True, all_profiles=True, stores=stores)
+        assert wide['applied'] == {'delivered': 1} and json.loads(other_path.read_text())['pending'] == []
+    finally:
+        mine.db.close()
+        other.db.close()
+
+
+def test_a_symlinked_outbox_root_or_journal_is_never_read_or_written_through(fleet, tmp_path, monkeypatch):
+    _, paths = fleet
+    real_root = tmp_path / 'elsewhere'
+    (tmp_path / 'worker-outboxes').rename(real_root)
+    (tmp_path / 'worker-outboxes').symlink_to(real_root)
+    before = {name: path.read_bytes() for name, path in paths.items()}
+    report = _run(tmp_path, monkeypatch, apply=True)
+    assert report['findings'] == [] and report['applied'] == {}
+    assert {name: (real_root / path.parent.name / 'pending.json').read_bytes() for name, path in paths.items()} == before
+    assert not (tmp_path / 'worker-outbox-quarantine').exists()
+
+
+def test_a_second_quarantine_of_the_same_execution_in_one_run_keeps_both_copies(tmp_path):
+    from hermes_cli.sessions_reconcile_outboxes import _quarantine
+    run_dir = tmp_path / 'run'
+    first, second = tmp_path / 'a' / 'exec', tmp_path / 'b' / 'exec'
+    for path, body in ((first, b'one'), (second, b'two')):
+        path.mkdir(parents=True)
+        (path / 'pending.json').write_bytes(body)
+    moved = [_quarantine(first / 'pending.json', run_dir), _quarantine(second / 'pending.json', run_dir)]
+    assert sorted(m.read_bytes() for m in moved) == [b'one', b'two'] and moved[0] != moved[1]
+    assert not (first / 'pending.json').exists() and not (second / 'pending.json').exists()

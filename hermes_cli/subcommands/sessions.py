@@ -54,6 +54,7 @@ def _add_reconcile_outboxes(sessions_subparsers) -> None:
             "Reports without touching anything unless --apply is given; state.db is only read.")
     _flag(sessions_reconcile_outboxes, "--apply", help="Clear delivered journals and quarantine undelivered ones (default: report only)")
     _flag(sessions_reconcile_outboxes, "--delivered-only", help="With --apply, act only on receipt-proven journals")
+    _flag(sessions_reconcile_outboxes, "--all-profiles", help="Cover every profile's outboxes (default: only the selected profile, -p / HERMES_HOME)")
     _flag(sessions_reconcile_outboxes, "--json", help="Machine-readable report")
     _flag(sessions_reconcile_outboxes, "--yes", "-y", default=False, help="Skip the confirmation prompt")
 
