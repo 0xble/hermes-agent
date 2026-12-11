@@ -1,7 +1,7 @@
 # Kanban card dispatch hardening
 
 Fork patch identity: `kanban-card-dispatch`.
-Contract tests: `tests/hermes_cli/test_kanban_host_cap.py`, `tests/hermes_cli/kanban_db/test_worktree_anchor.py`, `tests/hermes_cli/test_kanban_infrastructure_worker_loss.py`, `tests/hermes_cli/test_kanban_managed_worker_loss.py`, `tests/hermes_cli/test_kanban_pre_execution_loss.py`, `tests/gateway/test_kanban_notifier.py`, `tests/gateway/test_kanban_result_exit.py`, `tests/hermes_cli/test_kanban_worker_argv_safe_path.py`, `tests/hermes_cli/test_kanban_specify.py`, `tests/hermes_cli/test_kanban_pr_acceptance.py`, `tests/hermes_cli/test_kanban_pr_acceptance_refusals.py`, `tests/gateway/test_kanban_dispatcher_cadence.py`, `tests/gateway/test_session_kanban_review_skill.py`.
+Contract tests: `tests/hermes_cli/test_kanban_host_cap.py`, `tests/hermes_cli/kanban_db/test_worktree_anchor.py`, `tests/hermes_cli/test_kanban_infrastructure_worker_loss.py`, `tests/hermes_cli/test_kanban_managed_worker_loss.py`, `tests/hermes_cli/test_kanban_pre_execution_loss.py`, `tests/gateway/test_kanban_notifier.py`, `tests/gateway/test_kanban_result_exit.py`, `tests/hermes_cli/test_kanban_worker_argv_safe_path.py`, `tests/hermes_cli/test_kanban_specify.py`, `tests/hermes_cli/test_kanban_pr_acceptance.py`, `tests/hermes_cli/test_kanban_pr_acceptance_refusals.py`, `tests/hermes_cli/test_kanban_pr_acceptance_superseded.py`, `tests/gateway/test_kanban_dispatcher_cadence.py`, `tests/gateway/test_session_kanban_review_skill.py`.
 
 ## Required behavior
 
@@ -13,6 +13,13 @@ Contract tests: `tests/hermes_cli/test_kanban_host_cap.py`, `tests/hermes_cli/ka
   followed by the next at once). The boot delay sits inside the lock's
   `finally`, so cancellation before the first tick still releases the dispatcher lock. With psutil present,
   `_pid_alive` skips the macOS `ps` fork: `_pid_exists` already reports zombies dead.
+- A PR-URL completion contract whose PR is CLOSED unmerged is accepted only when a trusted
+  repository owner, member or collaborator explicitly comments at or after the close that it landed
+  in, was superseded by, or was squashed into a merged same-repo PR (negated mentions skipped), and
+  that replacement references the closed PR, changes all its files, is on the base branch and passes
+  acceptance (never chained). A cross-reference alone, closing alone, or an unmerged or failing superseder stays rejected.
+- `kanban edit --completion-contract` refuses any process under a worker (`HERMES_KANBAN_TASK`
+  set), and `kanban promote` moves a `triage` card to ready, so no one hand-edits the database.
 - Triage specification keeps plain `Done when:`, `Proof:` and `Workspace project:`
   lines and named approval/amendment blocks from the card body, including text
   beyond the prompt's length limit. A conflicting rewrite keeps the original

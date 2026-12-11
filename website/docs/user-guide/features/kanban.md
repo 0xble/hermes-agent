@@ -57,7 +57,16 @@ URL binds the card to that PR. Retries cannot substitute a sibling PR.
 If the contract is wrong, run `hermes kanban edit <card-id> --completion-contract <contract>`
 on a card that is not done or archived. Pass the contract flag on its own.
 The edit records the previous and new values in a `contract_changed` event.
+Workers, and anything they spawn, are refused.
 CLI `show --json` and `kanban_show` expose the persisted contract.
+
+A contracted PR that is closed without merging is accepted only when a repository
+owner, member or collaborator comments, at or after the close, that it "landed in",
+was "superseded by", "squashed into" or "replaced by" a merged PR in the same
+repository and base branch. A negated mention such as "not superseded by" does not
+count. That replacement must reference the closed PR in its title or body, change
+every file the closed PR changed, have its merge commit on the base branch, and pass
+acceptance itself. A cross-reference or a closed PR alone is not proof.
 
 The shared `complete_task` boundary covers worker tools, CLI, review approval and
 dashboard completion. It reads classic branch protection and active ruleset
@@ -971,8 +980,9 @@ hermes kanban show <id> [--json]
 hermes kanban assign <id> <profile>                    # or 'none' to unassign
 hermes kanban reassign <id>... <profile>               # bulk re-assign tasks to a profile
 hermes kanban edit <id> [--title ...] [--body ...]     # edit task title / body / priority in place
-        [--priority N]
-hermes kanban promote <id>...                          # move todo/blocked tasks to ready (recovery)
+        [--priority N] [--completion-contract C]       #   contract edits: orchestrator-only, audited
+hermes kanban promote <id>...                          # move todo/blocked/triage tasks to ready (recovery;
+                                                       #   a triage card skips specification)
 hermes kanban schedule <id> [reason] [--until <ISO8601>]  # park in Scheduled; --until auto-wakes at the deadline
 hermes kanban diagnostics [--json]                     # board health snapshot (alias: diag)
 hermes kanban link <parent_id> <child_id>
