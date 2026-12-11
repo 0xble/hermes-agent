@@ -26,9 +26,14 @@ def test_kanban_create_guidance_invites_any_session_to_start_durable_work():
     # Check for existing work first, and key to a task only when the card delivers all of it
     # (2026-11-29: a card was created without a check and keyed task:vps-preswitch-qa-20261129).
     assert "First check for existing work" in text and "kanban_list" in text and "is:open" in text
-    assert "task:<that task's uuid>" in text and "else omit the key" in text
+    assert "task:<that task's uuid>" in text and "else card:<key>" in text
     assert "Done when:" in text and "Proof:" in text
     assert "Orchestrator workers also use it" in text
+    # The install's creation gates refuse these, so the description states them up front (#7201).
+    for rule in ("`card:<key>`", "priority is a level", "P1 Urgent 150", "`Workspace project: ~/Workspace/projects/<slug>`", "`Workspace project: none`"):
+        assert rule in text
+    # priority_reason is not a kanban_create parameter: the handler rejects unknown keys, so only the body line works.
+    assert "`Priority reason: ...`" in text and "priority_reason" not in text
 
 
 def test_tool_pin_is_keyed_by_the_running_commit(monkeypatch):
