@@ -630,6 +630,33 @@ def test_migration_backfill_idempotent_under_re_run(tmp_path, monkeypatch):
 # Battle-test findings (May 2026: stress/ suite exposed zombie + id collision)
 # -------------------------------------------------------------------------
 
+@pytest.mark.platforms("macos")
+def test_pid_alive_detects_macos_zombie_in_process(kanban_home, monkeypatch):
+    """A macOS zombie worker reads dead without a ``ps`` spawn per check.
+
+    The dispatcher checks every running worker on each reclaim pass inside the gateway, so a
+    subprocess per check is a fork per worker per tick under the gateway's GIL.
+    """
+    import subprocess as _sp
+    from tests.waiting import wait_until
+
+    proc = _sp.Popen(["sleep", "3600"], stdin=_sp.DEVNULL, stdout=_sp.DEVNULL, stderr=_sp.DEVNULL)
+    try:
+        def no_spawn(*_args, **_kwargs):
+            raise AssertionError("_pid_alive spawned a subprocess")
+
+        monkeypatch.setattr(_sp, "run", no_spawn)
+        monkeypatch.setattr(_sp, "Popen", no_spawn)
+        assert kb._pid_alive(proc.pid) is True
+        os.kill(proc.pid, 9)
+        wait_until(lambda: kb._pid_alive(proc.pid) is False, timeout=5)
+    finally:
+        monkeypatch.undo()
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait(timeout=5)
+
+
 @pytest.mark.platforms("linux")
 def test_pid_alive_detects_zombie(kanban_home):
     """_pid_alive must return False for a zombie process.
