@@ -30,12 +30,7 @@ gateway session, kanban worker and cron run shares it.
   in-flight is at least half the limit (Netflix `AIMDLimit`).
 - **Throttle locally.** An attempt over its limit waits in 2 s interruptible slices. A fresh
   Kanban run (no history, first call) that waits 60 s ends as a `rate_limit` failure instead, which
-  exits 75 so the dispatcher requeues it without charging a failure. With
-  `kanban.launch_check.enabled`, the launch check reads the same state (`route_full`) for the route a
-  new worker calls first (the chain head, or its fallback when a shared cooldown is armed on it),
-  counting this tick's launches against that route's route and account keys. If that route is full
-  the card parks for `congestion_pause_seconds` (default 120) as a short pause, not a quota park: a
-  free later route does not help, because nothing moves a worker off a full domain before the wait.
+  exits 75 so the dispatcher requeues it without charging a failure.
 - **Per physical attempt.** The permit is released when the call returns or raises, before any
   backoff, and on interrupt. Permits from dead processes or older than 30 minutes are pruned.
 - State errors fail open: the attempt is admitted and a warning is logged. A mistyped permit is

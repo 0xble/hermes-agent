@@ -77,10 +77,7 @@ class ActivityTrackingMixin:
                 from tools.kanban_tools import (
                     heartbeat_current_worker_from_env, inject_new_comments_from_env
                 )
-                from agent.background_admission import WAIT_ACTIVITY
-                # An admission wait is named on the board so the runtime cap does not charge it.
-                heartbeat_current_worker_from_env(
-                    note=WAIT_ACTIVITY if str(desc).startswith(WAIT_ACTIVITY) else None)
+                heartbeat_current_worker_from_env()
                 # Fold new operator notes into the running turn (OUT-OF-BAND steer).
                 inject_new_comments_from_env(self)
         if force_persist or is_terminal_compression_provenance(resolved_provenance):
