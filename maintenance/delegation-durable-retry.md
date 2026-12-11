@@ -22,7 +22,9 @@ authorization settles the obligation without delivery.
   terminal state, `tools/delegation_resume.schedule_retry` classifies it once, inside a
   guarded `UPDATE ... WHERE retry_state='armed'`:
   - `none`: success, user stop (`stop_command`, `user_stop`, `/new`, session end),
-    cancel, superseded, or stateless origin (cron/one-shot). Today's delivery path only.
+    cancel, superseded, stateless origin (cron/one-shot), or every child waiting on a
+    promised `delegation.auto_resume` (it is the one recovery; a retry notice would make
+    the parent re-dispatch the same work). Today's delivery path only.
   - `scheduled`: transient failure (`FailoverReason` rate_limit, upstream_rate_limit,
     overloaded, server_error, timeout, incomplete_response, upstream_blocked, or a 429/5xx/
     "cooling down"/fallback-exhausted text) or a lost owner (`unknown`, `interrupted`

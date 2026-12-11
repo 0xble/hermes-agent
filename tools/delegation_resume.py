@@ -786,6 +786,11 @@ def classify_outcome(record: dict[str, Any]) -> tuple[str, str]:
     if not (record["parent_session_id"] or record["origin_session_id"]):
         return RETRY_NONE, "stateless origin"  # cron/one-shot: no chat owns a recovery
     results = _child_results(record)
+    from tools.delegate_tool_auto_resume import waiting_on_resume
+    if all(waiting_on_resume(r) for r in results or [record["result"]]):
+        # Every child's stop promised an automatic resume (delegate_tool_auto_resume): it is the one recovery, and a
+        # retry notice here would make the parent re-dispatch the same work beside it.
+        return RETRY_NONE, "automatic resume pending"
     failed = [r for r in results if r.get("status") not in _OK_STATUSES]
     if state == "completed" and not failed:
         return RETRY_NONE, REASON_COMPLETED

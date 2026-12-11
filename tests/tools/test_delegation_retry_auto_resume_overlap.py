@@ -1,0 +1,56 @@
+"""One failed background child gets one recovery: a promised automatic resume owns it, not the retry notice."""
+from __future__ import annotations
+
+import json
+import time
+
+import pytest
+
+from tools import async_delegation as ad
+from tools import delegation_resume as dr
+
+
+@pytest.fixture(autouse=True)
+def _home(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr(ad, "_db_path", lambda: tmp_path / "state.db")
+    ad._reset_for_tests()
+    yield
+    ad._reset_for_tests()
+
+
+def _failed_unit(did, entry, *, is_batch):
+    now = time.time()
+    ad._persist_dispatch({
+        "delegation_id": did, "goal": "g", "goals": ["g"], "is_batch": is_batch, "context": "c", "toolsets": None,
+        "role": "leaf", "model": "m", "session_key": "agent:main:telegram:dm:1", "origin_ui_session_id": "",
+        "origin_session_id": "", "parent_session_id": "sess-owner", "dispatched_at": now - 600})
+    result = {"results": [entry], "error": None} if is_batch else dict(entry)
+    event = {"type": "async_delegation", "delegation_id": did, "status": "error", "error": None}
+    with ad._DB_LOCK, ad._transaction() as conn:
+        conn.execute("UPDATE async_delegations SET state='error', completed_at=?, updated_at=?, event_json=?, "
+                     "result_json=?, delivery_state='delivered' WHERE delegation_id=?",
+                     (now, now, json.dumps(event), json.dumps(result), did))
+    return now
+
+
+def _timeout(**extra):
+    return {"task_index": 0, "status": "failed", "failure_reason": "timeout", "subagent_id": "sa-0-aaaa1111",
+            "error": "provider timed out on any of 4 attempts", **extra}
+
+
+PROMISE = {"at": time.time() + 5, "attempt": 1, "gives_up_at": time.time() + 3600}
+
+
+@pytest.mark.parametrize("is_batch", [True, False])
+def test_promised_auto_resume_suppresses_retry_notice(is_batch):
+    now = _failed_unit("deleg_promised", _timeout(auto_resume=PROMISE), is_batch=is_batch)
+    assert dr.schedule_retry("deleg_promised", now=now) is None
+    assert dr.retry_status("deleg_promised")["retry_state"] == dr.RETRY_NONE
+
+
+@pytest.mark.parametrize("is_batch", [True, False])
+def test_unpromised_failure_still_retries(is_batch):
+    now = _failed_unit("deleg_plain", _timeout(), is_batch=is_batch)
+    plan = dr.schedule_retry("deleg_plain", now=now)
+    assert plan["retry_state"] == dr.RETRY_SCHEDULED
