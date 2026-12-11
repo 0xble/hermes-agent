@@ -2882,6 +2882,15 @@ class TestOwnerSubjectRecall:
         p._client.arecall = AsyncMock(side_effect=_arecall)
         assert p._do_recall("where do we live") == ("- Original memory", 1)
 
+    def test_owner_twin_stays_inside_the_input_cap(self, provider_with_config):
+        p = provider_with_config(recall_owner_subject="Brian Le", recall_max_input_chars=40)
+        base = "my plan " + "x" * 200
+        p._client.arecall, calls = _recall_by_query({
+            base[:40]: [("a", "A")], base[:29] + " (Brian Le)": [("b", "B")],
+        })
+        p._do_recall(base)
+        assert len(calls) == 2 and all(len(c["query"]) <= 40 for c in calls)
+
     def test_owner_name_inside_another_word_still_adds_the_owner_query(self, provider_with_config):
         p = provider_with_config(recall_owner_subject="Ann")
         assert p._owner_subject_query("when is my anniversary") == "when is my anniversary (Ann)"

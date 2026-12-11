@@ -347,6 +347,10 @@ def _reply_quote_for_recall(text: str) -> str:
     return quote.strip()
 
 
+# ``[Name] `` from gateway.session.label_shared_sender: attribution, not part of the request.
+_SENDER_LABEL = re.compile(r"\A\[[^\]\n]*\]\s+")
+
+
 _RECALL_CONTEXT_PREFIXES = (
     _TRIGGER_RECALL_PREFIX, _REPLY_RECALL_PREFIX, _IMAGE_RECALL_PREFIX,
     _IMAGE_REFERENCE_RECALL_PREFIX, _ATTACHMENT_RECALL_NOTE,
@@ -404,7 +408,7 @@ def _attachment_recall_text(text: str, *, include_synthetic: bool, reply_quote: 
         descriptions.append(text)
         text = ""
     if text:
-        if reply_quote and not is_trivial_prompt(text):
+        if reply_quote and not is_trivial_prompt(_SENDER_LABEL.sub("", text, count=1)):
             # Keep the user's words first. Hindsight's existing cap truncates from the end
             # after egress redaction, so the quote uses only the space left by the request.
             return f"{text}\n\n{reply_quote}"
@@ -434,7 +438,9 @@ def auto_recall_query(
     human = human_prompt_text(text, display_kind=display_kind, platform=platform)
     query = text if include_synthetic else human
     if query:
-        quote = _reply_quote_for_recall(query) if human and (not include_synthetic or human == text) else ""
+        # Read the pointer from the raw turn: channel backfill sits inside it, so stripping
+        # the backfill above discards the pointer along with the backfill.
+        quote = _reply_quote_for_recall((content or "").strip()) if human and (not include_synthetic or human == text) else ""
         query = _attachment_recall_text(query, include_synthetic=include_synthetic, reply_quote=quote)
     if not query or is_trivial_prompt(query):
         return ""

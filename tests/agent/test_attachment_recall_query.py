@@ -483,3 +483,18 @@ def test_turns_without_a_reply_pointer_or_synthetic_turns_ignore_the_quote():
     prompt = _reply_turn("ElevenLabs credits", "was it because we upgraded the plan?")
     assert auto_recall_query(prompt, display_kind="internal_notification") == ""
     assert "ElevenLabs" not in auto_recall_query(_goal_prompt() + "\n\n" + prompt, include_synthetic=True)
+
+
+def test_reply_quote_survives_channel_backfill_in_the_gateway_wrapper_order():
+    from agent.attachment_context import CHANNEL_MESSAGE_BOUNDARY
+
+    typed = "was it because we upgraded the plan?"
+    quote = "ElevenLabs at 0 credits until 2026-12-18"
+    wrapped = "[Recent channel messages]\n[Bob] unrelated chatter\n" + CHANNEL_MESSAGE_BOUNDARY + typed
+    assert auto_recall_query(_reply_turn(quote, wrapped)) == f"{typed}\n\n{quote}"
+
+
+def test_a_labelled_acknowledgement_does_not_pull_in_the_quote():
+    assert auto_recall_query(_reply_turn("ElevenLabs at 0 credits", "[Alice] thanks!")) == "[Alice] thanks!"
+    query = auto_recall_query(_reply_turn("ElevenLabs at 0 credits", "[Alice] was it the plan?"))
+    assert query == "[Alice] was it the plan?\n\nElevenLabs at 0 credits"
