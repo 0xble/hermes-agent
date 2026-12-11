@@ -11,6 +11,7 @@ import functools
 import json
 import logging
 import os
+import datetime
 import time
 from contextlib import contextmanager
 from typing import Any, Callable, Optional
@@ -445,7 +446,7 @@ _COMMENT_FIELDS = ("author", "body", "created_at")
 _EVENT_FIELDS = ("kind", "payload", "created_at", "run_id")
 _ATTACHMENT_FIELDS = tuple(
     "id filename content_type size uploaded_by stored_path created_at".split())
-_CREATED_FIELDS = ("status", "workspace_kind", "workspace_path", "project_id")
+_CREATED_FIELDS = ("status", "workspace_kind", "workspace_path", "project_id", "mapping")
 
 
 def _fields(obj: Any, names: tuple[str, ...]) -> dict[str, Any]:
@@ -463,6 +464,7 @@ def _task_summary_dict(kb, conn, task) -> dict[str, Any]:
 
 # --- Goal-mode judge gate ---
 
+_SCHEDULED_UNTIL_PREFIX = "SCHEDULED_UNTIL="
 _GOAL_MODE_BLOCK_ALLOWED_KINDS = frozenset({"dependency", "needs_input"})
 
 
@@ -768,6 +770,15 @@ def _handle_complete(args: dict, **kw) -> str:
     if artifacts:
         metadata = _merge_artifacts(metadata, artifacts)
     _check(summary or result, "provide at least one of: summary (preferred), result")
+    # A leading ``SCHEDULED_UNTIL=`` marker is a wait request, not a handoff. Completing
+    # with it marks unfinished work done (#7140); a park goes through kanban_schedule.
+    for text in (summary, result):
+        if text and text.lstrip().startswith(_SCHEDULED_UNTIL_PREFIX):
+            raise _Reject(
+                "kanban_complete refused: the summary starts with SCHEDULED_UNTIL=, which "
+                "would mark unfinished work done. Your task is still in-flight. To wait, "
+                "call kanban_schedule(until=<ISO8601 wake time>, reason=<what to check on "
+                "wake>). Call kanban_complete only when Done when is met.")
     _require_dict_metadata(metadata)
     metadata = _stamp_worker_session_metadata(tid, metadata)
     with _board(args.get("board")) as (kb, conn):
@@ -861,20 +872,33 @@ def _handle_block(args: dict, **kw) -> str:
         task = kb.get_task(conn, tid)
         _check(not (task and task.goal_mode and kind not in _GOAL_MODE_BLOCK_ALLOWED_KINDS),
                f"goal_mode tasks can only block with kind in "
-               f"{sorted(_GOAL_MODE_BLOCK_ALLOWED_KINDS)} (got {kind!r}). If the task is actually "
-               f"finished or cannot proceed for another reason, call kanban_complete instead — "
-               f"the completion judge will evaluate it.")
+               f"{sorted(_GOAL_MODE_BLOCK_ALLOWED_KINDS)} (got {kind!r}). To wait on something timed "
+               f"(a quota reset, CI, an external party), call kanban_schedule with a future `until` "
+               f"instead of ending your turn. If the task is actually finished or cannot proceed for "
+               f"another reason, call kanban_complete — the completion judge will evaluate it.")
         ok = kb.block_task(conn, tid, reason=reason, kind=kind, expected_run_id=_worker_run_id(tid))
         _check(ok, f"could not block {tid} (unknown id or not in running/ready)")
-        landed_kind = kb.get_task(conn, tid).block_kind
-        extra: dict = {"block_kind": landed_kind}
-        if kind == "dependency" and landed_kind != kind:
-            # block_task re-kinds a dependency wait that no open parent can satisfy.
+        landed = kb.get_task(conn, tid)
+        extra: dict = {"block_kind": landed.block_kind}
+        if kind == "dependency" and landed.status == "scheduled":
+            # No open parent: a wait on the worker's own PR, CI, review or merge queue.
+            extra["requested_kind"] = kind
+            extra["scheduled_until"] = landed.scheduled_until
+            wake = datetime.datetime.fromtimestamp(
+                landed.scheduled_until, datetime.UTC).astimezone().isoformat(timespec="minutes")
+            extra["note"] = (
+                f"kind='dependency' has no open parent, so this is a timed wait, not a block on a "
+                f"human: the card is scheduled and the dispatcher wakes it at {wake}. Re-checks "
+                f"back off from 30 min to a 2 h cap, and after 24 h of continuous waiting the card "
+                f"goes to triage. Use kanban_schedule with until to pick the wake time yourself, and "
+                f"needs_input only for a question for a human."
+            )
+        elif kind == "dependency" and landed.block_kind != kind:
+            # 24 h of continuous waiting: block_task routed the card to triage as needs_input.
             extra["requested_kind"] = kind
             extra["note"] = (
-                "kind='dependency' only waits on an incomplete parent; no parent is open, "
-                "so this was recorded as needs_input (sticky until a human unblocks) "
-                "instead of parking in todo where the dispatcher would respawn it."
+                "kind='dependency' has waited 24 h with no open parent, so the card was sent to "
+                "triage as needs_input for a human to look at."
             )
         return _ok_landed(kb, conn, tid, "blocked", **extra)
 
@@ -1121,20 +1145,9 @@ def _handle_attachments(args: dict, **kw) -> str:
 
 def _persisted_session_id(session_id: Optional[str]) -> Optional[str]:
     """Return a session id only when it is present in this profile's state.db."""
-    if not session_id:
-        return None
-    try:
-        from hermes_state import SessionDB
-        from hermes_constants import get_hermes_home
+    from hermes_cli.kanban_db_graph import persisted_session_id
 
-        state = SessionDB(db_path=get_hermes_home() / "state.db", read_only=True)
-    except Exception:  # state.db may not exist for a CLI/dashboard invocation
-        logger.debug("Could not open state.db to verify Kanban provenance", exc_info=True)
-        return None
-    try:
-        return session_id if state.get_session(session_id) else None
-    finally:
-        state.close()
+    return persisted_session_id(session_id)
 
 
 def _assignee_spawnable(name: str) -> bool:
@@ -1213,6 +1226,7 @@ def _handle_create(args: dict, **kw) -> str:
             idempotency_key=args.get("idempotency_key"),
             max_runtime_seconds=_opt_int(args.get("max_runtime_seconds")), skills=skills,
             model_override=model_override, provider_override=provider_override,
+            mapping=args.get("mapping"),
             goal_mode=goal_mode, goal_max_turns=_opt_int(args.get("goal_max_turns")),
             completion_contract=args.get("completion_contract"),
             initial_status=str(args.get("initial_status") or "running"),
@@ -1400,9 +1414,32 @@ _TOOLS = (
     ("kanban_unblock", KANBAN_UNBLOCK_SCHEMA, _handle_unblock, "▶"),
     ("kanban_link", KANBAN_LINK_SCHEMA, _handle_link, "🔗"))
 
+def _create_schema_overrides() -> dict | None:
+    """``kanban_create``'s ``mapping`` lists the profile's live roles (enum + one "use when" line each),
+    re-read with the config on every schema build. It is required only while the profile configures
+    roles, so the static schema leaves it out and ``create_task`` enforces it either way."""
+    from hermes_cli.config import load_config_readonly
+    from hermes_cli.kanban_mapping import mapping_guide, mapping_names
+    config = load_config_readonly() or {}
+    names = mapping_names(config)
+    params = {**KANBAN_CREATE_SCHEMA["parameters"]}
+    props = {k: dict(v) for k, v in params["properties"].items()}
+    required = list(params["required"])
+    if not names:
+        props.pop("mapping")
+    else:
+        props["mapping"]["enum"] = names
+        props["mapping"]["description"] += " Roles (name: use when):\n" + mapping_guide(config)
+        required.append("mapping")
+    params["properties"] = props
+    params["required"] = required
+    return {"parameters": params}
+
+
 for _name, _sch, _handler, _emoji in _TOOLS:
     _gate = _check_kanban_orchestrator_mode if _name in _ORCHESTRATOR_TOOLS else _check_kanban_mode
     registry.register(name=_name, toolset="kanban", schema=_sch, handler=_handler, emoji=_emoji,
+                      dynamic_schema_overrides=_create_schema_overrides if _name == "kanban_create" else None,
                       check_fn=_gate, compat_args=_UNDECLARED_ARGS.get(_name, ()),
                       # _kanban_handler rejects unknown keys before anything else and each handler
                       # words its own missing-field errors, so required arguments stay with it.

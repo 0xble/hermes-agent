@@ -1,7 +1,7 @@
 # Kanban card dispatch hardening
 
 Fork patch identity: `kanban-card-dispatch`.
-Contract tests: `tests/hermes_cli/test_kanban_host_cap.py`, `tests/hermes_cli/kanban_db/test_worktree_anchor.py`, `tests/hermes_cli/test_kanban_infrastructure_worker_loss.py`, `tests/hermes_cli/test_kanban_managed_worker_loss.py`, `tests/hermes_cli/test_kanban_pre_execution_loss.py`, `tests/gateway/test_kanban_notifier.py`, `tests/gateway/test_kanban_result_exit.py`, `tests/hermes_cli/test_kanban_worker_argv_safe_path.py`, `tests/hermes_cli/test_kanban_specify.py`, `tests/hermes_cli/test_kanban_pr_acceptance.py`, `tests/hermes_cli/test_kanban_pr_acceptance_refusals.py`, `tests/gateway/test_kanban_dispatcher_cadence.py`.
+Contract tests: `tests/hermes_cli/test_kanban_host_cap.py`, `tests/hermes_cli/kanban_db/test_worktree_anchor.py`, `tests/hermes_cli/test_kanban_infrastructure_worker_loss.py`, `tests/hermes_cli/test_kanban_managed_worker_loss.py`, `tests/hermes_cli/test_kanban_pre_execution_loss.py`, `tests/gateway/test_kanban_notifier.py`, `tests/gateway/test_kanban_result_exit.py`, `tests/hermes_cli/test_kanban_worker_argv_safe_path.py`, `tests/hermes_cli/test_kanban_specify.py`, `tests/hermes_cli/test_kanban_pr_acceptance.py`, `tests/hermes_cli/test_kanban_pr_acceptance_refusals.py`, `tests/gateway/test_kanban_dispatcher_cadence.py`, `tests/gateway/test_session_kanban_review_skill.py`.
 
 ## Required behavior
 
@@ -38,7 +38,7 @@ Contract tests: `tests/hermes_cli/test_kanban_host_cap.py`, `tests/hermes_cli/ka
   cooldown spaces the next attempt. An unknown receipt, lost channel, or timed-out persistence
   acknowledgement is not startup proof. A matching bound interpreter's durable result can
   resolve an unknown receipt without inventing a successful run.
-- Worker exits reporting `gateway restarted or became unavailable` or `Kanban owner refused: storage_unavailable` use the existing storage-transient cooldown and 5-consecutive-retry limit. They do not trip or contribute to a systemic burst. A plain `Kanban execution unknown; retained by owner` stays charged and is not auto-replayed as infrastructure. Regression: `tests/hermes_cli/test_kanban_gateway_loss_infrastructure.py`.
+- A worker that exits reporting `gateway restarted or became unavailable` or `Kanban owner refused: storage_unavailable` uses the storage-transient cooldown and 5-consecutive-retry limit only when its run has no `owner_admitted`, `worker_bound`, `worker_result` or `worker_lost` event. The owner writes `owner_admitted` in the claim-check transaction before it submits, and the crash sweep releases the claim under the same board write lock, so a run without it never started. The text alone is never replay proof: an admitted turn the gateway lost prints the same words with `Do not resend the turn`, and it stays an ordinary charged crash, as does a plain `Kanban execution unknown; retained by owner`. Regression: `tests/hermes_cli/test_kanban_gateway_loss_infrastructure.py`.
 - A `completed` or `review_requested` wake carries the run's full summary (the task result for
   legacy rows), up to 16,000 characters with a pointer to `hermes kanban show` for the rest, and
   its guidance precedes the handoff. The event payload keeps its 400-character first line, which
@@ -82,9 +82,35 @@ Contract tests: `tests/hermes_cli/test_kanban_host_cap.py`, `tests/hermes_cli/ka
   other repos. Scratch and dir creation are unchanged. Regression:
   `tests/hermes_cli/kanban_db/test_worktree_anchor.py`. Upstream report
   NousResearch/hermes-agent#159047 (its PR #159048 closed unmerged).
+- `kanban.review_skill` (default `sdlc-review`) names the skill the review lane force-loads, at
+  both the dispatcher's review lane and the gateway Kanban policy. A profile that opts out of
+  bundled skills (`.no-bundled-skills`) has no `sdlc-review`, so every review run died at startup
+  with `kanban_skills_unavailable`. Brian chose on 2026-12-05 to load his own `review` skill
+  instead of turning bundled skills back on (Kanban card `t_d48c7e60`). Offered upstream; retire
+  when upstream ships an equivalent key.
+- With `kanban.launch_check.enabled`, a ready or review card launches only when 1 model on its
+  chain has usage its level may spend (`hermes_cli/kanban_launch_check.py`). Levels sit on the
+  numeric priority: P0 200, P1 150, P2 50, P3 0, P4 -50. P0 and P1 may spend the reserve, and their
+  turns send the `interactive` request class so CLIProxyAPI's floor admits them. P2 to P4 launch
+  only above the weekly reserve and the 5-hour share held back for chats. P4 launches only on
+  usage about to expire or at night. Usage comes from the shared cooldown store (429 resets,
+  overload pauses) and CLIProxyAPI's management auth-files. A card with no usable model parks
+  `scheduled` until the earliest reset with reason `launch_check`. It wakes when the 5-minute
+  recheck sees its pool back, when its priority is raised, or at the reset. A card waiting on
+  another lends it its higher priority in dispatch order and in the check. A walled pin waits for a
+  reset within 15 minutes, else it is released for the mapping chain. A pin needs a 1-line reason and
+  clears at completion. Brian asked for this on 2026-12-08 after 15,158 of 20,333 launches in 7
+  days ended rate-limited (Kanban card `t_eec61a5e`). Regression:
+  `tests/hermes_cli/kanban_db/test_launch_check.py`.
+- Reject literal template contracts on creation. An explicit CLI correction of a
+  non-terminal card records both values, and a concurrent completion must recheck
+  the contract before writing `done`. Upstream [placeholder fix](https://github.com/NousResearch/hermes-agent/pull/143909)
+  and [edit request](https://github.com/NousResearch/hermes-agent/issues/121391) are
+  separate efforts. Keep the fork behavior until both are covered upstream.
+  Regression: `tests/hermes_cli/test_kanban_completion_contract_fix.py`.
 
 ## Scope and retirement
 
 The source delta extends the existing `kanban.*` dispatch settings and dispatcher accounting. It
-adds no configuration keys, schema or services. Retire a bullet when upstream ships the same
+adds 2 configuration keys (`kanban.review_skill`, `kanban.launch_check`) and no schema or services. Retire a bullet when upstream ships the same
 behavior. Rollback is a source revert.

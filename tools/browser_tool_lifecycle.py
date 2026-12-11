@@ -692,8 +692,8 @@ def _force_reap_browser_session(task_id: str) -> None:
 
     Janitor last resort after repeated cleanup failures (#100738).
     """
-    from agent.redact import clear_vault_date_components, has_vault_date_components
-    if has_vault_date_components(task_id):
+    from agent.redact import clear_vault_date_components, has_vault_scoped_components
+    if has_vault_scoped_components(task_id):
         _bt.logger.warning("Cannot force-reap protected browser %s without confirmed close", task_id)
         return
     _cdp._stop_cdp_supervisor(task_id)
@@ -709,7 +709,7 @@ def _force_reap_browser_session(task_id: str) -> None:
 
 def _cleanup_single_browser_session(task_id: str) -> None:
     """Reap a single browser session by its exact session key."""
-    from agent.redact import clear_vault_date_components, has_vault_date_components
+    from agent.redact import clear_vault_date_components, has_vault_scoped_components
     _cdp._stop_cdp_supervisor(task_id)  # close our WebSocket BEFORE the backend tears down the endpoint
 
     # Camofox: managed persistence keeps the profile (cookies) across tasks; skip the full
@@ -729,13 +729,17 @@ def _cleanup_single_browser_session(task_id: str) -> None:
         session_info = _bt._active_sessions.get(task_id)
 
     if not session_info:
+        # No tracked session to close: a Browser Use local-engine harness keeps its own
+        # browser open past this task, so a filled card page may still be live. The card
+        # mark stays until a confirmed close (see _protected_exec_refusal for what exec
+        # still allows); nothing here proves the pixels are gone.
         _bt.logger.debug("No active session found for task_id: %s", task_id)
         return
 
     _bt.logger.debug("Found session for task %s: bb_session_id=%s", task_id, session_info.get("bb_session_id", "unknown"))
     _bt._maybe_stop_recording(task_id)  # saves the file before close
 
-    protected = has_vault_date_components(task_id)
+    protected = has_vault_scoped_components(task_id)
     if session_info.get("external_task_browser"):
         if not protected:
             _release_session_resources(task_id, session_info)

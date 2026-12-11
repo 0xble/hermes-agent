@@ -1410,6 +1410,41 @@ gateway in the middle of its drain. launchd caps its stop timeout at 60 s, so on
 is limited to what fits inside that.
 :::
 
+## Managed Worker Turns Across a Restart
+
+With `gateway.managed_workers: true`, a CLI session on a custom OpenAI-compatible provider
+(`--provider custom --base-url ...`) runs each turn in its own worker process instead of inside the
+gateway. Safe-mode, config-only and Kanban sessions always run this way. Every other session
+(a bot platform, TUI, Desktop, ACP, or a CLI or `oneshot` session without that provider) keeps
+running inside the gateway. By default a worker dies
+with its gateway: a restart or crash in the middle of a turn ends the turn, and it is recorded as
+`unknown` (the session pauses until you Discard it).
+
+`gateway.detached_workers: true` lets those turns survive the restart:
+
+```yaml
+gateway:
+  managed_workers: true     # unset by default (turns run in the gateway process)
+  detached_workers: true    # unset by default (a worker dies with its gateway)
+```
+
+- The worker keeps running when its gateway goes away. It buffers its output and waits on a private
+  socket in the profile's `worker-outboxes/` directory (only your user can connect).
+- The next gateway re-adopts it at startup: same worker process, same turn. The rest of its output
+  reaches your session, and the turn settles normally (`gateway.log` logs `Re-adopted managed worker`).
+- A stopping or restarting gateway hands these turns over instead of interrupting them, and a
+  restart-when-idle does not wait for them.
+- A worker that no gateway re-adopts within 15 minutes ends itself and its process group. Its turn
+  is then `unknown`, as without the setting.
+- Under a systemd service, each worker runs in its own transient user scope, so the service's
+  restart does not kill it. That needs a user D-Bus session (`loginctl enable-linger`). Without one
+  the worker stays inside the service cgroup and dies with it. Under launchd, the worker already
+  runs in its own session and process group, so unloading the gateway job does not reach it.
+- The next gateway checks a worker's identity before it re-adopts it. The socket's kernel-reported
+  peer (`SO_PEERCRED` on Linux, `LOCAL_PEERPID` on macOS) must be the recorded pid and your uid.
+- POSIX only; ignored on Windows. The setting is read from the session's frozen config, so it
+  applies to sessions created after you turn it on.
+
 ## Session Stall Watchdog
 
 The gateway runs a notify-only stall watchdog (`agent.session_stall_timeout`, default `300` seconds, `0` = disabled). When a busy session has a **pending inbound follow-up** and the agent's shared activity clock has been idle for at least this long, the gateway logs a WARNING and sends the user a one-shot notification:
@@ -1502,6 +1537,8 @@ agent:
   budget_warning_ratio: null   # Optional one-time checkpoint warning, e.g. 0.75
   api_max_retries: 3           # Retries per provider before fallback engages (default: 3)
   auto_recovery_cycles: 5      # Wait-and-retry cycles after retries + fallback are spent on an outage (0 = off)
+  auto_recovery_max_wall_seconds: 300  # Turn-wide bound on one transient outage (0 = unbounded)
+  attended_reset_wait_seconds: 1200    # Chats you started wait this long for a route to reopen (0 = off)
 ```
 
 `agent.max_turns` is **unlimited by default** — the turn cap caused more problems than it solved (silent mid-task truncation), so out of the box Hermes runs a conversation turn to completion. To impose a cap, set a positive integer. To be explicit about "no limit", any of these case-insensitive spellings work: `"none"`, `"null"`, `"unlimited"`, `"infinite"`, `"infinity"`, `"inf"`, `0`, `-1` (they resolve to a `sys.maxsize` sentinel so the loop never exits on a turn count).
@@ -1513,6 +1550,10 @@ agent:
 A rate limit that names its reset (`Retry-After` or a `retry_after` body field) is waited out, capped at 600 s per retry. The live status line shows the wait and, when the provider names it, when the limit resets. One exception: on the free Nous tier (no sign-in), a session someone is watching (the Desktop app, the TUI, the `hermes` terminal chat, an ACP editor) does not sit through a cooldown longer than 60 s, because the free tier's pause covers the whole service and a retry before the reset only meets the same refusal. The turn ends at once and says when the limit lifts; a configured fallback runs first. Unattended runs (`hermes chat -q`, cron, messaging platforms, delegated subagents) keep waiting.
 
 `agent.auto_recovery_cycles` is the safety net *after* both the retries and the fallback chain are spent. When the failure is a transient outage (HTTP 5xx, an `overloaded`/529 response, a connect or read timeout) and no answer text has reached you yet, Hermes does not end the turn with "API failed after N retries" — it waits and tries again, up to this many cycles (default `5`), with a jittered 15/30/60/60/60 s schedule. A provider `Retry-After` header wins over the schedule (honoured up to 120 s). Every surface shows the same line while it waits — `⏳ Provider temporarily unavailable — retrying automatically in 30s (cycle 2/5); press Esc to stop` on the CLI/TUI/Desktop, a status bubble on messaging platforms (`send /stop to cancel`), a `hermes.status` SSE event on the API server, and a log line for cron jobs. Pressing Esc (or `/stop`) cancels the wait immediately. Fallback still comes first: with a fallback chain configured, exhaustion moves to the next provider as before, and the ladder only engages once the chain has nothing left. Authentication, billing, request-format, entitlement, content-policy and account-policy errors never enter the ladder. Set `0` to disable it.
+
+`agent.auto_recovery_max_wall_seconds` (default `300`) bounds the whole outage so it cannot multiply into hours. It runs from the outage's first transient failure, across same-route retries, fallback repeats, primary-transport rebuilds and ladder cycles alike. Once it is spent, no repeat attempt or recovery cycle starts (a fallback route not yet tried still gets its first attempt, and an attempt already in flight may overshoot the wall bound), and the turn fails reporting the true totals, e.g. "API failed after 7 attempts over 6m". A successful response starts a fresh outage. Set it to `0` to remove the bound. Note that a local endpoint declaring `capabilities.concurrent_requests: true` — a proxy or gateway fronting hosted models — is treated as hosted for stream-stall patience, so a dead upstream behind it fails at the cloud timeout instead of the 900 s local prefill grace; single-slot local servers (Ollama, llama.cpp) keep the grace.
+
+`agent.attended_reset_wait_seconds` (default `1200`) applies to chats a person started. When retries, the fallback chain and the ladder are spent and the earliest route reopens within this many seconds (a provider reset, `Retry-After`, a shared cooldown, or a transient overload backing off), Hermes posts one status line such as "Models are busy, retrying at 9:32 AM", waits, and retries from the top of the chain, repeating until the turn succeeds or the total wait passes the budget. A reset further away ends the turn at once and names its time. A new message in the same chat ends the wait and runs next, and `/stop` cancels it. Cron, Kanban workers and subagents never wait. Set `0` to disable.
 
 ## Wall-Clock Run Budget
 

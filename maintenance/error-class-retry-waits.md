@@ -13,7 +13,10 @@ The wait before a main-turn API retry is chosen by error class, the same way for
   `RETRY_AFTER_CAP_S` (600 s). A usage window resets on its own clock. A 429 that names a plan
   usage window (Codex `usage_limit_reached`) classifies as a rate limit when it carries a reset,
   so `compute_error_backoff` treats it as a quota wall on the classifier's reset instead of
-  retrying it every few seconds.
+  retrying it every few seconds. A quota wall whose reset is past that cap is not waited on at all
+  (`agent/turn_api_error.py` `quota_reset_outlasts_retry_wait`): every capped retry would meet the
+  same wall, so the route is spent for the turn. The next chain entry takes over at once, or the
+  turn ends naming the reset.
 - **Any other class with `Retry-After` at or under `LIVE_RETRY_WAIT_CAP_S` (60 s):** honored.
 - **Shared capacity** (`overloaded`, or HTTP 503/529) otherwise: a jittered 10-30 s wait. A longer
   `Retry-After` is ignored. This covers an upstream `server_is_overloaded`, a relay's
@@ -33,12 +36,22 @@ the wait by their window.
 Auxiliary calls already refuse a `Retry-After` over 5 s and rotate or fall back
 (`agent/auxiliary_rate_limit_backoff.py`), so they need no change.
 
+## User-started chats wait out a short reset
+
+When retries, the chain and the auto-recovery ladder are spent, a user-started chat does not end at
+once. `agent/attended_reset_wait.py` waits for the earliest known reset when it is inside
+`agent.attended_reset_wait_seconds` (default 1200 s, total per turn) and retries from the top of the
+chain. See `MAINTENANCE.md` "attended reset wait".
+
 ## Why
 
 On 2026-12-04 the OpenAI and Claude proxies returned 503s with `Retry-After` 243-541 s. Turns with
 no eligible fallback, often because every chain entry was under a shared cooldown, slept the full
-value, leaving users waiting 4-9 minutes. Proxy logs for the same account and model showed the next
-attempt succeeding 89% of the time 10-30 s after an overload, against 44% at 1-5 minutes.
+value, leaving users waiting 4-9 minutes. On 2026-12-07 an Io turn's last chain entry, Opus behind
+the Claude proxy, answered 429 `model_cooldown` with a reset about 27.6 h away. The turn slept the
+600 s cap 3 times against a wall that could not reopen, then failed after 30 minutes. Proxy logs
+for the same account and model showed the next attempt succeeding 89% of the time 10-30 s after
+an overload, against 44% at 1-5 minutes.
 
 ## Provenance and patches
 
@@ -49,9 +62,9 @@ the cap to 600 s for Anthropic Tier 1 token buckets. This unit keeps that cap fo
 
 ## Verification
 
-Contract tests: `tests/agent/test_error_class_retry_waits.py`, `tests/agent/test_fast_failover_on_capacity.py::test_same_overload_without_fallback_retries_within_30_seconds_not_retry_after`, `tests/agent/test_turn_recovery_autorecover.py`.
+Contract tests: `tests/agent/test_error_class_retry_waits.py`, `tests/agent/test_quota_wall_past_retry_cap.py`, `tests/agent/test_fast_failover_on_capacity.py::test_same_overload_without_fallback_retries_within_30_seconds_not_retry_after`, `tests/agent/test_turn_recovery_autorecover.py`.
 
-`scripts/run_tests.sh tests/agent/test_error_class_retry_waits.py tests/agent/test_fast_failover_on_capacity.py tests/agent/test_turn_recovery_autorecover.py`
+`scripts/run_tests.sh tests/agent/test_error_class_retry_waits.py tests/agent/test_quota_wall_past_retry_cap.py tests/agent/test_fast_failover_on_capacity.py tests/agent/test_turn_recovery_autorecover.py`
 
 ## Retirement and rollback
 

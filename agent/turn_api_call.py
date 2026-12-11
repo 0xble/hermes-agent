@@ -328,4 +328,5 @@ def nous_rate_limit_guard(
                 }, FailoverReason.rate_limit.value, True))
         except Exception:
             pass  # Never let rate guard break the agent loop
+
     return _verdict("fallthrough")

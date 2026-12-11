@@ -1,31 +1,59 @@
-"""Gateway-unavailable losses are infrastructure: uncharged, never systemic, bounded (#145022)."""
+"""Owner-unavailable losses are infrastructure only before the owner admitted the attempt (#145022).
+
+The worker's text names the condition. The board decides whether a retry is safe: the owner writes
+``owner_admitted`` in its claim-check transaction before it submits anything, so a run without it
+never started. An admitted turn the gateway lost prints the same words with "Do not resend the
+turn", and its effects are unknown, so it stays an ordinary charged crash.
+"""
 from __future__ import annotations
 
 import json
 
 import pytest
 
+from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_dispatch as kbd
+from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
 from tests.hermes_cli.test_kanban_infrastructure_worker_loss import _crash_with_output, _gave_up
 
 pytest_plugins = ("tests.hermes_cli.test_kanban_managed_worker_loss",)
 
-GATEWAY_LOSS = "Kanban owner refused: the Hermes gateway restarted or became unavailable and did not return"
+# Verbatim worker output of an admitted run lost in the 2026-12-03 burst.
+GATEWAY_LOSS = ("⚠️ No reply: the Hermes gateway restarted or became unavailable during this turn and did not "
+                "return before the retry deadline. Pending worker writes remain in the local journal for explicit "
+                "retry or authenticated adoption. Do not resend the turn.")
 STORAGE_REFUSED = "Kanban owner refused: storage_unavailable"
 UNKNOWN = "Kanban owner refused: Kanban execution unknown; retained by owner"
+TEXTS = pytest.mark.parametrize("text", [GATEWAY_LOSS, STORAGE_REFUSED], ids=["gateway-unavailable", "storage-refused"])
 
 
-@pytest.mark.parametrize("text", [GATEWAY_LOSS, STORAGE_REFUSED])
-def test_only_the_two_gateway_loss_texts_are_classified(text):
-    assert kbd._is_storage_transient(f"pid 1 exited with code 1 Worker's last output: {text!r}")
+def _admitted_crash(board, tid: str, output: str) -> int:
+    """A run the owner admitted and bound, whose interpreter then lost the gateway mid-turn."""
+    run_id = board.running(tid, claim_expires_in=900, heartbeat_age=30, owner=True,
+                           admission=("terminal", "unknown"))
+    lock = board.state(tid)["claim_lock"]
+    interpreter = board.state(tid)["worker_pid"] + 10_000
+    with board.conn:
+        kb._append_event(board.conn, tid, "worker_bound", {"pid": interpreter, "claim_lock": lock}, run_id=run_id)
+        kb._append_event(board.conn, tid, "worker_result",
+                         {"pid": interpreter, "claim_lock": lock, "exit_code": 1, "last_output": output}, run_id=run_id)
+        kb._append_event(board.conn, tid, "worker_lost",
+                         {"reason": "managed_worker_failed", "claim_lock": lock, "run_id": run_id,
+                          "pid": interpreter, "bound": True}, run_id=run_id)
+    log = kb.worker_log_path(tid)
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text(f"{output}\n{KANBAN_WORKER_EXIT_TRAILER}1\n", encoding="utf-8")
+    return run_id
 
 
-def test_plain_unknown_outcome_is_not_auto_replayed():
-    assert not kbd._is_storage_transient(UNKNOWN)
+def test_text_alone_is_not_replay_proof():
+    for text in (GATEWAY_LOSS, STORAGE_REFUSED, UNKNOWN):
+        assert not kbd._is_storage_transient(f"pid 1 exited with code 1 Worker's last output: {text!r}")
 
 
-@pytest.mark.parametrize("text", [GATEWAY_LOSS, STORAGE_REFUSED])
+@TEXTS
 def test_a_burst_of_gateway_losses_leaves_every_card_ready_and_uncharged(board, text):
+    """Never admitted: the owner refused or was gone before its claim-check transaction."""
     runs = {f"t_gw{n}": _crash_with_output(board, f"t_gw{n}", text) for n in range(4)}
     result = board.tick()
     assert result.auto_blocked == []
@@ -37,6 +65,26 @@ def test_a_burst_of_gateway_losses_leaves_every_card_ready_and_uncharged(board, 
         assert _gave_up(board, tid) is None
 
 
+@TEXTS
+def test_an_admitted_turn_lost_to_the_gateway_is_never_replayed(board, text):
+    """The full do-not-resend output after admission stays a charged crash with no infrastructure cooldown."""
+    run_id = _admitted_crash(board, "t_admitted", text)
+    board.tick(failure_limit=5)
+    row, run = board.state("t_admitted"), board.run(run_id)
+    assert run["outcome"] == "crashed"
+    assert row["consecutive_failures"] == 1
+    meta = json.loads(run["metadata"])
+    assert not meta.get("infrastructure") and not meta.get("storage_transient")
+    assert kbd.check_respawn_guard(board.conn, "t_admitted") != "infrastructure_cooldown"
+
+
+def test_a_burst_of_admitted_gateway_losses_still_trips_sticky(board):
+    for n in range(3):
+        _admitted_crash(board, f"t_adm{n}", GATEWAY_LOSS)
+    board.tick()
+    assert all(_gave_up(board, f"t_adm{n}") for n in range(3))
+
+
 def test_a_burst_of_plain_unknown_outcomes_still_trips_sticky(board):
     for n in range(3):
         _crash_with_output(board, f"t_unk{n}", UNKNOWN)
@@ -44,7 +92,7 @@ def test_a_burst_of_plain_unknown_outcomes_still_trips_sticky(board):
     assert all(_gave_up(board, f"t_unk{n}") for n in range(3))
 
 
-@pytest.mark.parametrize('text', [GATEWAY_LOSS, STORAGE_REFUSED], ids=['gateway-unavailable', 'storage-refused'])
+@TEXTS
 def test_gateway_losses_past_the_retry_cap_are_charged(board, text):
     for attempt in range(kbd.STORAGE_TRANSIENT_RETRY_LIMIT):
         _crash_with_output(board, "t_gwcap", text)

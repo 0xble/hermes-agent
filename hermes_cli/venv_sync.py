@@ -130,12 +130,16 @@ def sync(project_root: Path | None = None, *, check: bool = False) -> dict:
         return {"state": "failed", "ok": False, "detail": str(exc)}
 
 
-def collect_superseded_generations(project_root: Path, *, include_test_environment: bool = False) -> None:
+def collect_superseded_generations(project_root: Path, *, include_test_environment: bool = False,
+                                   min_generation_age_seconds: float | None = None) -> None:
     """Collect what a publish just superseded, as the Docker boot already does.
 
     Without this only a manual `hermes pm gc` reclaimed old environments. Safe
     right after a sync: the collectors skip leased, selected and day-young
     generations and yield to any in-flight install instead of waiting.
+    *min_generation_age_seconds* narrows that day-young grace for callers whose
+    runs are short and bursty (portable CI): every rerun stages a fresh
+    generation, and the default grace would retain each one a burst creates.
     """
     import logging
 
@@ -147,7 +151,9 @@ def collect_superseded_generations(project_root: Path, *, include_test_environme
     from pm.testenv import testenv_root
 
     try:
-        removed = collect_generations(project_root) + collect_runtime_generations(
+        age_kwargs = {} if min_generation_age_seconds is None else {
+            "min_age_seconds": min_generation_age_seconds}
+        removed = collect_generations(project_root, **age_kwargs) + collect_runtime_generations(
             install_state_dir(project_root) / "pm-runtime")
         if include_test_environment:
             removed += collect_environment_generations(testenv_root(project_root), keep_previous=1)

@@ -47,13 +47,16 @@ The eight canonical collaboration patterns are catalogued in [Collaboration patt
 
 ## PR completion contracts
 
-Declare PR work at creation with `--completion-contract OWNER/REPO` (or an exact
-`https://github.com/OWNER/REPO/pull/123` URL for existing work). `kanban_create`
-accepts the same `completion_contract`. Use `local-only` for intentionally local
-work; existing and undeclared cards retain that default. Prose URLs are not policy.
+Declare PR work at creation with `--completion-contract` and the actual GitHub
+repository slug or exact PR URL. `kanban_create` accepts the same
+`completion_contract`. Literal placeholders such as `OWNER/REPO` are rejected.
+Use `local-only` for intentionally local work. Prose URLs are not policy.
 
 After publishing, pass `metadata.published_pr` to completion. The first matching
-URL binds the card permanently; retries cannot substitute a green sibling PR.
+URL binds the card to that PR. Retries cannot substitute a sibling PR.
+If the contract is wrong, run `hermes kanban edit <card-id> --completion-contract <contract>`
+on a card that is not done or archived. Pass the contract flag on its own.
+The edit records the previous and new values in a `contract_changed` event.
 CLI `show --json` and `kanban_show` expose the persisted contract.
 
 The shared `complete_task` boundary covers worker tools, CLI, review approval and
@@ -329,8 +332,11 @@ kanban:
   dispatch_in_gateway: true        # default
   dispatch_interval_seconds: 60    # default
   review_dispatch: true            # default: spawn the assigned profile with
-                                   # the bundled sdlc-review skill. Set false
-                                   # for human-only review boards.
+                                   # review_skill. Set false for human-only
+                                   # review boards.
+  review_skill: sdlc-review        # default: the skill every review-lane
+                                   # worker force-loads. Name your own skill
+                                   # to replace the bundled reviewer.
   # dispatch_profiles: [sage]       # unset (key omitted): this home may claim
                                    # cards for any existing profile. Set to a
                                    # list (or comma-separated string) of profile
@@ -471,7 +477,7 @@ Dispatcher-owned workers receive their task lifecycle tools automatically.
 | `kanban_complete` | Finish with `summary` + `metadata` structured handoff. | at least one of `summary` / `result` |
 | `kanban_request_review` | Start same-card review with a durable `summary`, optional `metadata`, and optional reviewer profile. The task moves to `review`; this is not a block. | `summary` |
 | `kanban_request_changes` | Reviewer verdict from an active review run. Closes that run, reapplies parent gating, and routes the task to its original implementer without block-loop accounting. | `reason` |
-| `kanban_block` | Stop work and route by why: `kind=dependency` (waits in `todo`, auto-resumes when an incomplete parent finishes; with no open parent it is recorded as `needs_input` instead, since the wait could never be satisfied), `needs_input`/`capability`/`transient` (surface to a human). Repeated same-kind re-blocks auto-escalate to `triage`. | `reason` |
+| `kanban_block` | Stop work and route by why: `kind=dependency` (waits in `todo`, auto-resumes when an incomplete parent finishes; with no open parent it is a timed wait: the card parks `scheduled`, wakes by itself after 30 min, doubling to a 2 h cap, and goes to `triage` after 24 h of continuous waiting), `needs_input`/`capability`/`transient` (surface to a human). Repeated same-kind re-blocks auto-escalate to `triage`. | `reason` |
 | `kanban_heartbeat` | Signal liveness during long operations. Pure side-effect. | — |
 | `kanban_comment` | Append a durable note to the task thread. | `task_id`, `body` |
 | `kanban_attach` | Attach a file to a task by passing its bytes inline (base64); stored under the task's attachments dir (25 MB cap). | file bytes + name |
@@ -682,11 +688,11 @@ hermes kanban create "hard refactor" --assignee coder \
     --model claude-opus-4.6 --provider anthropic
 
 # Or later — takes effect on the next dispatch
-hermes kanban set-model t_abcd claude-opus-4.6 --provider anthropic
+hermes kanban set-model t_abcd claude-opus-4.6 --provider anthropic --reason "needs the stronger model"
 hermes kanban set-model t_abcd none    # clear the override
 ```
 
-The dispatcher spawns the worker with the pinned model (`--provider <name>` is passed when set; `--provider` requires a model). The dashboard's per-task model dropdown drives the same `model_override` field. With no override, the worker uses its profile's configured model.
+Setting a pin with `set-model` needs `--reason`, a 1-line note recorded on the card. A pin is a preference: it clears when the card completes, and with `kanban.launch_check.enabled` a pinned model that is walled for long falls back to the card's mapping chain. The dispatcher spawns the worker with the pinned model (`--provider <name>` is passed when set; `--provider` requires a model). The dashboard's per-task model dropdown and create-time `--model` drive the same `model_override` field and record no reason. With no override, the worker uses its profile's configured model.
 
 ### Cost strategy: frontier orchestrator, inexpensive workers
 
@@ -1041,7 +1047,7 @@ hermes kanban create "nightly backup audit" \
 
 ### Respawn guard
 
-The dispatcher refuses to re-spawn a ready task when it hit a quota/auth/429 error on the previous run (`blocker_auth`), or completed a run successfully within the guard window (`recent_success`). Two cooldowns hold a card without ever counting against it: `rate_limit_cooldown` after a quota-wall requeue and `infrastructure_cooldown` after the host refused to place the worker (no restart-safe systemd scope — see [Workers and systemd cgroups](#workers-and-systemd-cgroups)); both share the `HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS` window (default 300 s). This prevents repeat worker storms on the same bug or task while a human catches up. See the `respawn_guarded` row in the [event reference](#event-reference).
+The dispatcher refuses to re-spawn a ready task when it hit a quota/auth/429 error on the previous run (`blocker_auth`), or completed a run successfully within the guard window (`recent_success`). A quota-wall worker exit is parked as `scheduled` until the earliest reset recorded for its effective route chain (or a bounded exponential backoff when no record exists); it wakes back to its source lane without counting a failure. The `respawn_guarded` row remains for legacy immediate requeues and infrastructure cooldowns. See the `respawn_guarded` row in the [event reference](#event-reference).
 
 Run `hermes kanban dispatch --dry-run` to see why work did not start. The output names cooldowns, unassigned work, reserved review capacity and limits such as `host_cap=12/12`. These are reasons to wait, not worker failures. The gateway and daemon warn about a stuck dispatcher only when admitted work repeatedly fails to start.
 
@@ -1460,7 +1466,7 @@ Every transition appends a row to `task_events`. Each row carries an optional `r
 | `promoted` | — | `todo → ready` because all parents hit `done`. `run_id` is `NULL`. |
 | `claimed` | `{lock, expires, run_id}` | Dispatcher atomically claimed a `ready` task for spawn. |
 | `completed` | `{result_len, summary?}` | Worker wrote `--result` / `--summary` and task hit `done`. `summary` is the first-line handoff (400-char cap); full version lives on the run row. If `complete_task` is called on a never-claimed task with handoff fields, a zero-duration run is synthesized so `run_id` still points at something. |
-| `blocked` | `{reason, kind, recurrences}` | Worker or human flipped the task to `blocked`. `kind` is the typed block reason (`needs_input`, `capability`, `transient`, or `null` for a generic block); `recurrences` is the unblock-loop counter. A `kind=dependency` block with no incomplete parent lands here as `needs_input` (payload adds `requested_kind: dependency`, `rekind_reason: no_open_parent`) because `todo` would only get it re-promoted and respawned on the next dispatch tick. Synthesizes a zero-duration run when called on a never-claimed task with `--reason`. |
+| `blocked` | `{reason, kind, recurrences}` | Worker or human flipped the task to `blocked`. `kind` is the typed block reason (`needs_input`, `capability`, `transient`, or `null` for a generic block); `recurrences` is the unblock-loop counter. A `kind=dependency` block with no incomplete parent does not land here: it parks `scheduled` (timed wait, see `scheduled`) because `todo` would only get it re-promoted and respawned on the next dispatch tick. After 24 h of continuous waiting it lands in `triage` as `needs_input` (payload adds `requested_kind: dependency`, `rekind_reason: no_open_parent_wait_exceeded`). Synthesizes a zero-duration run when called on a never-claimed task with `--reason`. |
 | `dependency_wait` | `{reason, kind}` or `{reason: parent_not_done, demoted: true, parent}` | Worker blocked with `kind=dependency` while at least one parent is still open — the task is only waiting on another task, so it routes to `todo` (parent-gated, auto-promoted) instead of `blocked` and no recurrence is counted. No human needed. Also emitted when `link`/`kanban_link` puts a `ready` child under a parent that is not `done`: the child drops back to `todo` and this event records why (the `ready → running` claim re-checks parents, so nothing can run it until the parent completes or the link is removed with `hermes kanban unlink`). |
 | `block_loop_detected` | `{reason, kind, recurrences, limit}` | A task was unblocked and re-blocked for the same reason `BLOCK_RECURRENCE_LIMIT` times (default 2). Instead of landing in `blocked` again — where a cron would keep unblocking it — it routes to `triage` for orchestration attention, breaking the unblock↔re-block loop. |
 | `unblocked` | — | `blocked → ready` (or `todo` if parents are still open), either manually or via `/unblock`. Resets the dispatcher's `consecutive_failures` but deliberately preserves `block_recurrences` so the loop breaker keeps its memory. `run_id` is `NULL`. |

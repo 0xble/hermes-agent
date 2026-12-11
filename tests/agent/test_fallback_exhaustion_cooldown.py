@@ -182,8 +182,11 @@ class TestRateLimitBackoffEscalation:
     """Exponential backoff for consecutive rate-limit failures (#29702).
 
     The first rate-limit keeps the historical 60s cooldown; each consecutive
-    rate-limit within one degradation window doubles it (60 → 120 → 240 → ...)
-    capped at 4h (14400s).  A successful primary restore resets the counter.
+    rate-limit within one degradation window doubles it (60 → 120 → 240 → 300),
+    capped at five minutes. A successful primary restore resets the counter.
+    The cap used to be 4 h: the level lives in a record every process on the host
+    shares, and on 2026-12-08 kanban workers walked it to 266, so a transient
+    overload benched the route host-wide for four hours.
     """
 
     @staticmethod
@@ -201,6 +204,17 @@ class TestRateLimitBackoffEscalation:
         agent._fallback_index = 0
         if get_cooldown(route_from_agent(agent)) is not None:
             _expire_shared_window(agent)
+
+    def _activate(self, agent, frozen):
+        with (
+            patch("agent.chat_completion_helpers.time.monotonic", return_value=frozen),
+            patch(
+                "agent.auxiliary_client.resolve_provider_client",
+                return_value=(_mock_client(), "resolved"),
+            ),
+        ):
+            agent._try_activate_fallback(reason=FailoverReason.rate_limit)
+        return agent._rate_limited_until - frozen
 
     def test_backoff_doubles_per_consecutive_rate_limit(self):
         """Each consecutive primary rate-limit doubles the cooldown:
@@ -259,24 +273,31 @@ class TestRateLimitBackoffEscalation:
         assert agent._rate_limit_backoff_count == 3
         assert agent._rate_limited_until == frozen + 240
 
-    def test_backoff_caps_at_four_hours(self):
-        """Escalation is capped at 14400s (4h) no matter how many
-        consecutive rate-limits occurred."""
+    def test_backoff_without_a_provider_reset_caps_at_five_minutes(self):
+        """Escalation is capped at 300 s no matter how many consecutive rate-limits occur:
+        each one is a real re-probe that failed again, and the record is host-wide."""
+        fbs = [{"provider": "openai", "model": "gpt-4o"}]
+        agent = _make_agent(fallback_model=fbs)
+        snapshot = (agent.provider, agent.model, agent.base_url)
+        frozen = 1_000.0
+        windows = []
+        for _ in range(6):
+            agent._rate_limited_until = 0
+            self._back_on_primary(agent, snapshot)
+            windows.append(self._activate(agent, frozen))
+        assert windows == [60, 120, 240, 300, 300, 300]
+        # The stored level stops climbing once it no longer changes the window.
+        assert agent._rate_limit_backoff_count == 5
+
+    def test_inflated_in_memory_level_cannot_seed_a_fresh_shared_record(self):
+        """An agent whose own counter walked high (60 * 2**10 here) starts a new shared
+        outage at the first level: one process's streak is not every process's."""
         fbs = [{"provider": "openai", "model": "gpt-4o"}]
         agent = _make_agent(fallback_model=fbs)
         agent._rate_limited_until = 0
-        # 60 * 2**10 = 61440s, far past the cap.
         agent._rate_limit_backoff_count = 10
-        frozen = 1_000.0
-        with (
-            patch("agent.chat_completion_helpers.time.monotonic", return_value=frozen),
-            patch(
-                "agent.auxiliary_client.resolve_provider_client",
-                return_value=(_mock_client(), "resolved"),
-            ),
-        ):
-            agent._try_activate_fallback(reason=FailoverReason.rate_limit)
-        assert agent._rate_limited_until == frozen + 14400
+        assert self._activate(agent, 1_000.0) == 60
+        assert agent._rate_limit_backoff_count == 1
 
     def test_implausible_provider_reset_is_ignored_when_the_shared_write_fails(self):
         """The in-memory cooldown shares the record's 31-day ceiling: an absurd provider reset

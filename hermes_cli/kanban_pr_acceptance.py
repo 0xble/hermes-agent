@@ -26,12 +26,68 @@ _REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 _PR = re.compile(r"https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/([1-9][0-9]*)")
 
 
+_PLACEHOLDER_OWNERS = frozenset({
+    "owner", "org", "organization", "user", "username", "your-org", "your-owner",
+    "your-user", "your-username", "yourorg", "yourowner", "your_org", "your_owner",
+    "your_user", "your_username", "example", "xxx", "foo",
+})
+_PLACEHOLDER_REPOS = frozenset({
+    "repo", "repository", "reponame", "repo-name", "repo_name", "your-repo",
+    "yourrepo", "your_repo", "your-repository", "example", "xxx", "bar",
+})
+
+
+def _is_placeholder(repo: str) -> bool:
+    owner, _, name = repo.partition("/")
+    return owner.lower() in _PLACEHOLDER_OWNERS and name.lower() in _PLACEHOLDER_REPOS
+
+
 def validate_contract(value: str | None) -> str:
     if value is None or value == "local-only":
         return "local-only"
-    if not isinstance(value, str) or not (_REPO.fullmatch(value) or _PR.fullmatch(value)):
-        raise ValueError("completion_contract must be local-only, OWNER/REPO, or an exact GitHub PR URL")
+    if not isinstance(value, str):
+        raise ValueError("completion_contract must be local-only, an org/repo, or an exact GitHub PR URL")
+    pr = _PR.fullmatch(value)
+    if not (_REPO.fullmatch(value) or pr):
+        raise ValueError("completion_contract must be local-only, an org/repo, or an exact GitHub PR URL")
+    if _is_placeholder(pr[1] if pr else value):
+        raise ValueError(
+            f"completion_contract {value!r} is a template placeholder, not a real repository; "
+            "use local-only, the actual org/repo, or an exact GitHub PR URL"
+        )
     return value
+
+
+def correct_contract(conn, task_id: str, value: str) -> bool:
+    """Replace a card's completion contract and record a ``contract_changed`` event.
+
+    Validated like creation. Returns False for an unknown id or a ``done`` or
+    ``archived`` card, whose contract is settled.
+    """
+    from hermes_cli.kanban_db import _append_event
+    from hermes_cli.kanban_db_connect import write_txn
+
+    contract = validate_contract(value)
+    with write_txn(conn):
+        row = conn.execute(
+            "SELECT status, completion_contract FROM tasks WHERE id = ?", (task_id,)
+        ).fetchone()
+        if row is None or row["status"] in ("done", "archived"):
+            return False
+        old_contract = row["completion_contract"] or "local-only"
+        if old_contract == contract:
+            return True
+        # The old contract's acceptance failure no longer applies, and an
+        # auth-shaped one would otherwise hold the card in the respawn guard.
+        # Other failure stamps are not the contract's and stay latched.
+        conn.execute(
+            "UPDATE tasks SET completion_contract = ?, last_failure_error = CASE "
+            "WHEN last_failure_error LIKE 'PR acceptance %' THEN NULL "
+            "ELSE last_failure_error END WHERE id = ?",
+            (contract, task_id),
+        )
+        _append_event(conn, task_id, "contract_changed", {"from": old_contract, "to": contract})
+    return True
 
 
 def _api(endpoint: str, *, query: str | None = None, paginate: bool = False,
@@ -335,6 +391,37 @@ def _landed_proof(repo: str, pull: dict, number: int, head: str, branch: str, re
 
 _BATCH_BRANCH = "mergify/merge-queue/"
 _BATCH_NUMBER = re.compile(r"^\s*-\s+number:\s+([1-9][0-9]*)\s*$", re.MULTILINE)
+_BATCH_SCAN_PAGES = 3  # newest 300 closed PRs on the base; a batch merges right after its PR
+
+
+def _is_queue_batch(pull: dict) -> bool:
+    return ((pull.get("user") or {}).get("login") == "mergify[bot]"
+            and str((pull.get("head") or {}).get("ref", "")).startswith(_BATCH_BRANCH))
+
+
+def _listed_batches(repo: str, number: int, landed: str, branch: str, known: set,
+                    profile_home: str | None) -> list:
+    """Merged queue batches found by listing the base's recent closed PRs.
+
+    ``commits/{sha}/pulls`` is eventually consistent and can omit the batch, so the batch is also
+    looked up through the pulls list. A listed PR is a candidate only when the bot opened it from
+    a queue branch, it merged, its body records this PR number, and its merge commit descends
+    from ``landed``. Every guard in ``_batch_proof`` then applies to it unchanged."""
+    found = []
+    for page in range(1, _BATCH_SCAN_PAGES + 1):
+        pulls = _api(f"repos/{repo}/pulls?state=closed&base={quote(branch, safe='')}"
+                     f"&sort=updated&direction=desc&per_page=100&page={page}", profile_home=profile_home)
+        for pull in pulls:
+            tip = pull.get("merge_commit_sha")
+            if (pull.get("number") in known or not _is_queue_batch(pull) or not pull.get("merged_at")
+                    or number not in {int(n) for n in _BATCH_NUMBER.findall(pull.get("body") or "")}
+                    or not (isinstance(tip, str) and re.fullmatch(r"[0-9a-f]{40}", tip))):
+                continue
+            if _contains(repo, landed, tip, profile_home):
+                found.append(pull)
+        if len(pulls) < 100:
+            break
+    return found
 
 
 def _batch_proof(repo: str, number: int, landed: str, branch: str, required: set,
@@ -342,15 +429,16 @@ def _batch_proof(repo: str, number: int, landed: str, branch: str, required: set
     """Required checks on the one qualified merge-queue batch tip that contains ``landed``.
 
     None when no queue batch is associated with the landed commit (caller keeps its own verdict).
+    Candidates come from the commit's pulls plus a listing of the base's closed PRs, because the
+    former can omit the batch.
     Otherwise success only when exactly one merged draft PR opened by the queue bot from this
     repository's ``mergify/merge-queue/`` branch holds the landed commit, its recorded tip is the
     commit it merged as, that tip descends from ``landed`` and sits on the protected base, the
     bot's own batch record lists this PR number, and every required context is pinned to an app
     and green on exactly that tip with a run from the batch's own pull_request workflow run."""
     pages = _api(f"repos/{repo}/commits/{landed}/pulls?per_page=100", paginate=True, profile_home=profile_home)
-    batches = [p for page in pages for p in page
-               if (p.get("user") or {}).get("login") == "mergify[bot]"
-               and str((p.get("head") or {}).get("ref", "")).startswith(_BATCH_BRANCH)]
+    batches = [p for page in pages for p in page if _is_queue_batch(p)]
+    batches += _listed_batches(repo, number, landed, branch, {p.get("number") for p in batches}, profile_home)
     if not batches:
         return None
     fail = {"classification": "stale", "checks": []}

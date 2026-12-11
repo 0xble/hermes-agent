@@ -6,9 +6,9 @@ forever. The fix gives ``block_task`` a typed ``kind`` and a persistent
 ``block_recurrences`` counter:
 
 * ``dependency`` blocks route to ``todo`` (parent-gated, auto-resumed) and
-  never enter the human ``blocked`` bucket a cron would keep unblocking —
-  unless no parent is open, in which case the wait can never be satisfied
-  and the block is recorded as ``needs_input`` (sticky, loop-counted).
+  never enter the human ``blocked`` bucket a cron would keep unblocking.
+  With no parent open the wait is a timed park (``scheduled``, 30 min doubling
+  to a 2 h cap) that wakes by itself, and after 24 h goes to ``triage``.
 * ``needs_input`` / ``capability`` / un-typed blocks land in ``blocked``;
   each same-cause re-block after an unblock increments ``block_recurrences``,
   and at ``BLOCK_RECURRENCE_LIMIT`` the task routes to ``triage`` for a human.
@@ -20,6 +20,8 @@ forever. The fix gives ``block_task`` a typed ``kind`` and a persistent
 from __future__ import annotations
 
 import argparse
+import json
+import time
 from pathlib import Path
 
 import pytest
@@ -113,41 +115,111 @@ def test_dependency_then_parent_done_promotes(kanban_home: Path) -> None:
         assert kb.get_task(conn, child).status == "ready"
 
 
-def test_dependency_block_with_terminal_parents_parks_then_escalates(
+def _wait_event(conn, tid):
+    return [e for e in kb.list_events(conn, tid) if e.kind == "scheduled"][-1].payload
+
+
+def _rewind_wait(conn, tid, **changes):
+    """Rewrite the newest wait event's chain fields and put the card back to ``ready``."""
+    payload = {**_wait_event(conn, tid), **changes}
+    with kb.write_txn(conn):
+        conn.execute(
+            "UPDATE task_events SET payload = ? WHERE task_id = ? AND kind = 'scheduled'",
+            (json.dumps(payload), tid),
+        )
+        conn.execute("UPDATE tasks SET status='ready', scheduled_until=NULL WHERE id=?", (tid,))
+    assert kb.claim_task(conn, tid, claimer="worker") is not None
+
+
+def test_parentless_dependency_block_parks_scheduled_with_timed_wake(
     kanban_home: Path, capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """A ``dependency`` block whose parents are all terminal can never be
-    satisfied by ``recompute_ready``: it must park in ``blocked`` as
-    ``needs_input`` (no ``dependency_wait``, no re-promotion), say so on the
-    CLI, and count toward the loop breaker so a re-block after an unblock
-    reaches ``triage``."""
+    """A ``dependency`` block with no open parent (a worker waiting on its own PR, CI or
+    merge queue) parks ``scheduled`` for 30 min: not ``needs_input``, no loop count, no
+    early wake, and the dispatcher's recompute pass wakes it at the deadline."""
     with kbc.connect_closing() as conn:
         parent = kb.create_task(conn, title="already-done-parent", assignee="worker")
         with kb.write_txn(conn):
             conn.execute("UPDATE tasks SET status='done' WHERE id=?", (parent,))
         # The edge exists before the run: link_tasks refuses to gate a running child retroactively.
         child = _running_task(conn, title="child-of-done", parents=(parent,))
+        before = int(time.time())
 
-        # `hermes kanban block <child> --kind dependency waiting on upstream`
-        args = argparse.Namespace(task_id=child, ids=None, reason=["waiting", "on", "upstream"], kind="dependency")
+        # `hermes kanban block <child> --kind dependency waiting on CI`
+        args = argparse.Namespace(task_id=child, ids=None, reason=["waiting", "on", "CI"], kind="dependency")
         assert kanban_cli._cmd_block(args) == 0
-        assert "needs_input" in capsys.readouterr().out
+        assert "timed wait" in capsys.readouterr().out
         parked = kb.get_task(conn, child)
-        assert (parked.status, parked.block_kind, parked.block_recurrences) == ("blocked", "needs_input", 1)
-        events = kb.list_events(conn, child)
-        assert not [e for e in events if e.kind == "dependency_wait"]
-        blocked = [e for e in events if e.kind == "blocked"][-1].payload
-        assert (blocked["requested_kind"], blocked["rekind_reason"]) == ("dependency", "no_open_parent")
-        assert kb.recompute_ready(conn) == 0
-        assert kb.get_task(conn, child).status == "blocked"
+        assert (parked.status, parked.block_kind, parked.block_recurrences) == ("scheduled", None, 0)
+        assert before + 30 * 60 <= parked.scheduled_until <= int(time.time()) + 30 * 60
+        payload = _wait_event(conn, child)
+        assert (payload["wait"], payload["wait_streak"], payload["requested_kind"]) == (
+            "no_open_parent", 1, "dependency")
+        assert not [e for e in kb.list_events(conn, child) if e.kind in ("blocked", "block_loop_detected")]
 
-        # A cron/human unblocks; the worker re-declares the same impossible wait.
-        assert kb.unblock_task(conn, child)
-        assert kb.claim_task(conn, child, claimer="worker") is not None
-        assert kb.block_task(conn, child, reason="still waiting", kind="dependency")
-        assert kb.get_task(conn, child).status == "triage"
-        loop = [e for e in kb.list_events(conn, child) if e.kind == "block_loop_detected"][-1].payload
-        assert loop["recurrences"] == kb.BLOCK_RECURRENCE_LIMIT
+        deadline = parked.scheduled_until
+        with kb.write_txn(conn):
+            assert kb.wake_due_scheduled(conn, deadline - 1) == 0
+        assert kb.get_task(conn, child).status == "scheduled"
+        assert kb.recompute_ready(conn) == 0
+        with kb.write_txn(conn):
+            assert kb.wake_due_scheduled(conn, deadline) == 1
+        assert kb.get_task(conn, child).status == "ready"
+
+
+def test_parentless_dependency_wait_survives_restart_and_backs_off(kanban_home: Path) -> None:
+    """The deadline lives in the DB, so a fresh connection (a restart) still wakes it on time.
+    Each re-block of the same chain doubles the wait (30 min, 1 h, 2 h) and caps at 2 h."""
+    with kbc.connect_closing() as conn:
+        tid = _running_task(conn)
+        waits = []
+        for _ in range(5):
+            assert kb.block_task(conn, tid, reason="queue", kind="dependency")
+            task = kb.get_task(conn, tid)
+            assert task.status == "scheduled"
+            waits.append(task.scheduled_until - int(time.time()))
+            with kb.write_txn(conn):
+                assert kb.wake_due_scheduled(conn, task.scheduled_until) == 1
+            _make_running_again(conn, tid)
+        assert [round(w / 60) for w in waits] == [30, 60, 120, 120, 120]
+        assert kb.block_task(conn, tid, reason="queue", kind="dependency")
+    with kbc.connect_closing() as conn:
+        task = kb.get_task(conn, tid)
+        assert task.status == "scheduled" and task.scheduled_until is not None
+        assert kb.recompute_ready(conn) == 0
+        assert kb.get_task(conn, tid).status == "scheduled"
+        with kb.write_txn(conn):
+            assert kb.wake_due_scheduled(conn, task.scheduled_until) == 1
+        assert kb.get_task(conn, tid).status == "ready"
+
+
+def test_parentless_dependency_wait_goes_to_triage_after_24h(kanban_home: Path) -> None:
+    """24 h of continuous waiting stops the park: the card goes to triage as ``needs_input``."""
+    with kbc.connect_closing() as conn:
+        tid = _running_task(conn)
+        assert kb.block_task(conn, tid, reason="queue", kind="dependency")
+        # Chain started 24 h + 1 min ago and the last wait elapsed just now: still continuous.
+        _rewind_wait(
+            conn, tid, wait_started_at=int(time.time()) - 24 * 60 * 60 - 60,
+            scheduled_until=int(time.time()),
+        )
+        assert kb.block_task(conn, tid, reason="queue", kind="dependency")
+        task = kb.get_task(conn, tid)
+        assert (task.status, task.block_kind) == ("triage", "needs_input")
+        loop = [e for e in kb.list_events(conn, tid) if e.kind == "block_loop_detected"][-1].payload
+        assert loop["rekind_reason"] == "no_open_parent_wait_exceeded"
+
+
+def test_parentless_dependency_wait_chain_resets_after_real_work(kanban_home: Path) -> None:
+    """A re-block long after the last wake is new work, not a continuation of the old chain."""
+    with kbc.connect_closing() as conn:
+        tid = _running_task(conn)
+        assert kb.block_task(conn, tid, reason="queue", kind="dependency")
+        old = int(time.time()) - 10 * 60 * 60
+        _rewind_wait(conn, tid, wait_streak=3, wait_started_at=old - 3600, scheduled_until=old)
+        assert kb.block_task(conn, tid, reason="queue", kind="dependency")
+        assert _wait_event(conn, tid)["wait_streak"] == 1
+        assert kb.get_task(conn, tid).status == "scheduled"
 
 
 def test_dependency_block_with_open_parent_stays_parked_across_dispatch_tick(

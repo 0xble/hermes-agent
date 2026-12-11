@@ -1,0 +1,228 @@
+"""A messaging reply that promises a later update must leave something that will wake the agent."""
+import json
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import pytest
+
+from agent import turn_stop_gates
+from agent.promise_stop import PROMISE_STOP_BLOCKER
+from agent.turn_finalizer import _drop_verification_continuation_scaffolding
+from gateway.session_context import clear_session_vars, set_session_vars
+
+# Verbatim Everguide Slack reply that lapsed on 2026-12-03: the turn ended, nothing was scheduled.
+IO_DEC3_PROMISE = (
+    "I'm checking what the No-Show workflow would send Joe and the other link-less contacts, and why "
+    "the 6 'success' contacts aren't in Demio. I'll post both answers here."
+)
+
+
+def _agent():
+    return SimpleNamespace(
+        platform="slack", session_id="s", _emit_interim_assistant_message=MagicMock(),
+        _flush_messages_to_session_db=MagicMock(), _emit_diagnostic_status=MagicMock(),
+        _interim_content_was_streamed=lambda text: False, _turn_file_mutation_paths=set(),
+    )
+
+
+def _turn(*tool_rounds):
+    messages: list[dict] = [{"role": "user", "content": "can you check the no-show workflow for Joe?"}]
+    for i, (name, args, result) in enumerate(tool_rounds):
+        messages.append({"role": "assistant", "content": "", "tool_calls": [
+            {"id": f"c{i}", "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}]})
+        messages.append({"role": "tool", "name": name, "tool_call_id": f"c{i}", "content": json.dumps(result)})
+    return messages
+
+
+def _gate(agent, messages, text):
+    return turn_stop_gates.apply_stop_gates(
+        agent, {"role": "assistant", "content": text}, final_response=text, messages=messages,
+        conversation_history=[], pending_verification_response=None,
+        pending_verification_response_previewed=False,
+    )
+
+
+@pytest.fixture(autouse=True)
+def _slack_session(monkeypatch):
+    monkeypatch.setattr(turn_stop_gates, "_late_lsp_verdicts", lambda agent: None)
+    monkeypatch.setattr(turn_stop_gates, "_verify_on_stop_nudge", lambda agent: None)
+    monkeypatch.setattr(turn_stop_gates, "_kanban_stop_nudge", lambda agent, messages: None)
+    monkeypatch.delenv("HERMES_PLATFORM", raising=False)
+    tokens = set_session_vars(platform="slack", chat_id="C0BN2V5734G", thread_id="1733000000.000001")
+    yield
+    clear_session_vars(tokens)
+
+
+def test_io_dec3_unbacked_followup_promise_is_held_then_replaced(monkeypatch):
+    agent, messages = _agent(), _turn(("terminal", {}, {"output": "ok", "exit_code": 0}))
+    late_lsp = MagicMock(return_value=None)
+    monkeypatch.setattr(turn_stop_gates, "_late_lsp_verdicts", late_lsp)
+    held = _gate(agent, messages, IO_DEC3_PROMISE)
+    assert held.continue_turn and held.final_response is None
+    assert held.pending_verification_response == PROMISE_STOP_BLOCKER
+    assert messages[-1]["_promise_stop_synthetic"] and "not sent" in messages[-1]["content"]
+    late_lsp.assert_not_called()
+    agent._emit_interim_assistant_message.assert_not_called()
+
+    retried = _gate(agent, messages, IO_DEC3_PROMISE)
+    assert not retried.continue_turn and retried.final_response.endswith(PROMISE_STOP_BLOCKER)
+    assert "I'm checking" in retried.final_response
+    _drop_verification_continuation_scaffolding(messages)
+    assert all(not row.get("_promise_stop_synthetic") for row in messages)
+
+
+@pytest.mark.parametrize("handle", [
+    ("delegate_task", {}, {"status": "dispatched", "mode": "background", "delegation_id": "d1"}),
+    ("delegate_task", {}, {"status": "queued", "mode": "background", "delegation_id": "d2"}),
+    ("delegate_task", {}, {"status": "partial", "mode": "background", "units": [{"delegation_id": "d3"}], "error": "capacity"}),
+    ("cronjob_manage", {"action": "run"}, {"success": True, "job": {"execution_mode": "background", "delegation_id": "d4"}}),
+    ("terminal", {}, {"session_id": "p1", "notify_on_complete": True}),
+    ("kanban_create", {"title": "check"}, {"ok": True, "task_id": "t_1", "status": "running", "subscribed": True}),
+    ("loop_set", {"action": "set"}, {"success": True, "action": "set", "persisted": True, "state": {"status": "active"}}),
+    ("goal_set", {"action": "set"}, {"success": True, "action": "set", "persisted": True, "state": {"status": "active"}}),
+    ("goal_set", {"action": "wait"}, {"success": True, "action": "wait", "persisted": True, "state": {"status": "active"}}),
+])
+def test_io_dec3_promise_backed_by_a_same_turn_handle_passes(handle):
+    messages = _turn(handle)
+    # Stop-gate rows aren't new human turns. A real user turn ends the handle window.
+    messages.append({"role": "user", "_late_lsp_note": True, "content": "Check your edits."})
+    assert not _gate(_agent(), messages, IO_DEC3_PROMISE).continue_turn
+    messages.append({"role": "user", "content": "What about a different workflow?"})
+    assert _gate(_agent(), messages, IO_DEC3_PROMISE).continue_turn
+
+
+@pytest.mark.parametrize("handle", [
+    ("kanban_create", {}, {"ok": True, "task_id": "t_1", "subscribed": False}),
+    ("kanban_create", {}, {"ok": False, "error": "unknown assignee"}),
+    ("loop_set", {"action": "status"}, {"success": True, "action": "status", "state": {"status": "active"}}),
+    ("loop_set", {"action": "set"}, {"success": True, "action": "set", "persisted": False}),
+    ("goal_set", {"action": "complete"}, {"success": True, "action": "complete", "persisted": True, "state": {"status": "done"}}),
+    ("goal_set", {"action": "set"}, {"success": True, "action": "set", "persisted": True, "state": {"status": "paused"}}),
+])
+def test_kanban_goal_loop_results_without_a_live_wake_are_not_handles(handle):
+    assert _gate(_agent(), _turn(handle), IO_DEC3_PROMISE).continue_turn
+
+
+@pytest.mark.parametrize("text", [
+    "Joe's link is missing because the form never fired.",
+    "I'll report the status: the form never fired.",
+    "I'll share what I found: the form never fired.",
+    "I'll get back the deleted rows.",
+    "I'll let you know the form never fired.",
+    "I'll report back what I found: the form never fired.",
+    'Suggested reply: "I’ll post the answers here."',
+    "I'll share the full list here:\n1. Joe\n2. Ana",
+    "We'll send Joe the replay link once he's tagged.",
+])
+def test_ordinary_replies_are_unchanged(text):
+    verdict = _gate(_agent(), _turn(), text)
+    assert not verdict.continue_turn and verdict.final_response == text
+
+
+@pytest.mark.parametrize("text,matched", [
+    ("I'll get back to you tomorrow.", True),
+    ("I'll let you know once the export finishes.", True),
+    ("I'll report back when the import lands.", True),
+    ("I'll follow up on your second question now: the job exited at noon.", False),
+])
+def test_promise_detection_distinguishes_later_commitments_from_immediate_answers(text, matched):
+    from agent.promise_stop import reply_promises_followup
+    assert reply_promises_followup(text) is matched
+
+
+@pytest.mark.parametrize("deliver,thread,times,enabled,allowed", [
+    ("origin", "1733000000.000001", 1, True, True),
+    ("slack:C0BN2V5734G:1733000000.000001", "other", 1, True, True),
+    ("origin", "other", 1, True, False),
+    ("origin", "1733000000.000001", 2, True, False),
+    ("origin", "1733000000.000001", 1, False, False),
+    ("local", "1733000000.000001", 1, True, False),
+])
+def test_deferred_cron_requires_a_one_shot_readback_in_this_thread(monkeypatch, deliver, thread, times, enabled, allowed):
+    from cron import jobs
+
+    readback = MagicMock(return_value={
+        "deliver": deliver, "origin": {"platform": "slack", "chat_id": "C0BN2V5734G", "thread_id": thread},
+        "enabled": enabled, "next_run_at": "2026-12-04T01:06:00Z", "repeat": {"times": times, "completed": 0},
+    })
+    monkeypatch.setattr(jobs, "get_job", readback)
+    args = {"calls": json.dumps({"name": "cronjob_manage", "arguments": {"action": "create"}})}
+    handle = ("tool_call", args, {"success": True, "job_id": "j1"})
+    assert _gate(_agent(), _turn(handle), IO_DEC3_PROMISE).continue_turn is not allowed
+    readback.assert_called_once_with("j1")
+
+
+def test_failed_or_unrelated_tool_result_is_not_a_handle():
+    failed = ("tool_call", {"name": "cronjob_manage", "arguments": {"action": "create"}}, {"error": "denied"})
+    unrelated = ("terminal", {}, {"session_id": "p1", "output": '{"notify_on_complete":true}'})
+    assert _gate(_agent(), _turn(failed, unrelated), IO_DEC3_PROMISE).continue_turn
+
+
+def test_anchored_turn_ignores_an_earlier_turn_handle_behind_scaffolding_text():
+    messages = _turn(("delegate_task", {}, {"status": "dispatched", "mode": "background", "delegation_id": "d1"}))
+    messages.append({"role": "user", "content": "[IMPORTANT: Background process proc_x finished. Any update?]"})
+    agent = _agent()
+    agent._persist_user_message_idx = len(messages) - 1
+    assert _gate(agent, messages, IO_DEC3_PROMISE).continue_turn
+
+
+def test_compression_reanchor_past_the_user_row_keeps_this_turns_handle():
+    messages = _turn(("delegate_task", {}, {"status": "dispatched", "mode": "background", "delegation_id": "d1"}))
+    agent = _agent()
+    # Mid-turn compression adopts a durable parent and re-anchors at the tail, not at a user row.
+    agent._persist_user_message_idx = len(messages) - 1
+    assert not _gate(agent, messages, IO_DEC3_PROMISE).continue_turn
+
+
+def test_withdrawn_promise_keeps_the_real_results():
+    from agent.promise_stop import withdraw_promise
+
+    text = "Joe's form never fired, so he has no link. I'll post the Demio answer here later."
+    assert withdraw_promise(text) == f"Joe's form never fired, so he has no link.\n\n{PROMISE_STOP_BLOCKER}"
+    assert withdraw_promise(IO_DEC3_PROMISE).startswith("I'm checking what the No-Show workflow")
+    assert withdraw_promise("I'll post both answers here.") == PROMISE_STOP_BLOCKER
+
+
+def test_consumed_background_completion_is_not_a_wake(monkeypatch):
+    from tools.process_registry import process_registry
+    handle = ("terminal", {}, {"session_id": "proc_consumed", "notify_on_complete": True})
+    monkeypatch.setattr(process_registry, "is_completion_consumed", lambda sid: sid == "proc_consumed")
+    assert _gate(_agent(), _turn(handle), IO_DEC3_PROMISE).continue_turn
+
+
+def test_unreadable_cron_store_takes_the_bounded_recovery_path(monkeypatch):
+    from cron import jobs
+
+    def broken(job_id):
+        raise RuntimeError("Cron database corrupted and unrepairable")
+
+    monkeypatch.setattr(jobs, "get_job", broken)
+    handle = ("cronjob_manage", {"action": "create"}, {"success": True, "job_id": "j1"})
+    assert _gate(_agent(), _turn(handle), IO_DEC3_PROMISE).continue_turn
+
+
+def test_cron_route_uses_the_scheduler_resolved_destination(monkeypatch):
+    from cron import jobs, scheduler_delivery
+
+    monkeypatch.setattr(jobs, "get_job", lambda job_id: {
+        "deliver": "origin", "origin": {"platform": "slack", "chat_id": "C0BN2V5734G", "thread_id": "1733000000.000001"},
+        "enabled": True, "next_run_at": "2026-12-04T01:06:00Z", "repeat": {"times": 1, "completed": 0},
+    })
+    # Slack home-channel origins are redirected to the home thread (or top level).
+    monkeypatch.setattr(scheduler_delivery, "_get_home_target_chat_id", lambda platform: "C0BN2V5734G")
+    monkeypatch.setattr(scheduler_delivery, "_get_home_target_thread_id", lambda platform: None)
+    handle = ("cronjob_manage", {"action": "create"}, {"success": True, "job_id": "j1"})
+    assert _gate(_agent(), _turn(handle), IO_DEC3_PROMISE).continue_turn
+
+
+def test_codex_app_server_reply_is_guarded(monkeypatch):
+    from agent import codex_runtime
+
+    turn = SimpleNamespace(final_text=IO_DEC3_PROMISE, interrupted=False, projected_messages=[
+        {"role": "assistant", "content": IO_DEC3_PROMISE}])
+    agent = _agent()
+    agent._hold_stream = False
+    monkeypatch.setattr("agent.turn_finalizer.apply_llm_output_transform", lambda a, text, **kw: (text, False, None))
+    reply = codex_runtime._transform_codex_reply(agent, turn, "t1")
+    assert reply["final_response"].endswith(PROMISE_STOP_BLOCKER)
+    assert "I'm checking" in turn.projected_messages[0]["content"]

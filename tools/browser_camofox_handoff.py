@@ -45,3 +45,45 @@ def release_identity(session: dict, task_id, *, timeout: int) -> str:
     cf.keep_task_tabs(task_id, keep=False)
     return json.dumps({"success": True, "account": session["account"], "released": data["released"],
                        **({"warning": data["warning"]} if "warning" in data else {})})
+
+
+_USER_ACTIONS = {
+    "placement_unconfirmed": ("Camofox showed the browser app, but could not confirm this tab's window placement. "
+                              "Ask the user to check that the Camoufox window shows the expected page, "
+                              "or retry the handoff."),
+    "unconfirmed": ("Camofox did not confirm that the browser window is showing. Ask the user to check that "
+                    "a Camoufox window shows the expected page, or retry the handoff."),
+    "behind_other_windows": ("The tab's window is on the main display but macOS kept another app in front. "
+                             "Ask the user to click the Camoufox Dock icon to bring it forward."),
+}
+
+
+def user_view(data: dict) -> dict:
+    """Describe what the user can see, separate from whether the model may use the tab."""
+    if data.get("focused") is True and data.get("targetUnconfirmed") is not True:
+        return {"userView": "frontmost"}
+    # Claim the window is on screen only when the server confirmed it.
+    if data.get("visible") is not True:
+        return {"userView": "unconfirmed", "userAction": _USER_ACTIONS["unconfirmed"]}
+    if data.get("targetUnconfirmed") is True:
+        return {"userView": "unconfirmed", "userAction": _USER_ACTIONS["placement_unconfirmed"]}
+    return {"userView": "behind_other_windows", "userAction": _USER_ACTIONS["behind_other_windows"]}
+
+
+def http_failure_message(status, *, release: bool) -> str:
+    """Name the actual cause of a failed handoff or release."""
+    action = "release" if release else "handoff"
+    if status == 404:
+        return ("This account is not configured as a shared visible identity on the Camofox server. "
+                "Configure it there before handoff or release.")
+    if status == 409:
+        return f"Camofox account {action} is currently busy; no task tab binding was changed. Retry the {action} later."
+    if status in (401, 403):
+        return "Camofox rejected the account handoff/release credentials; check CAMOFOX_API_KEY"
+    if status == 503:
+        return (f"Camofox timed out showing or hiding the account window; no task tab binding was changed. "
+                f"Retry the {action}.")
+    if status is None:
+        return f"Camofox account {action} failed without an HTTP response; check that the Camofox server is running"
+    kind = "a server error" if status >= 500 else "an unexpected response"
+    return f"Camofox account {action} failed with {kind} (HTTP {status}); check the Camofox server log"

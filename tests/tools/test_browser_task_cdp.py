@@ -144,13 +144,23 @@ def test_normal_cleanup_never_sends_close_to_external_browser(boundary, monkeypa
     camo_cleanup.assert_called_once_with("external")
 
 
-def test_quarantined_attachment_cannot_be_silently_detached(boundary, monkeypatch):
+@pytest.mark.parametrize("mark", ["date", "card"])
+def test_quarantined_attachment_cannot_be_silently_detached(boundary, mark):
+    from agent.redact import (
+        clear_vault_date_components, register_vault_card_component, register_vault_date_component,
+    )
     from tools.browser_task_cdp import attach_task_browser, detach_task_browser, task_browser_url
     attach_task_browser("external", ENDPOINT)
-    monkeypatch.setattr("agent.redact.has_vault_date_components", lambda task: True)
-    assert not detach_task_browser("external")
-    bt._lifecycle.cleanup_browser("external")
-    assert task_browser_url("external") == ENDPOINT
+    if mark == "date":
+        register_vault_date_component("bday-year", "1990", tab="external", origin="https://a.example.test")
+    else:
+        register_vault_card_component("exp_month", "07", tab="external", origin="https://a.example.test")
+    try:
+        assert not detach_task_browser("external")
+        bt._lifecycle.cleanup_browser("external")
+        assert task_browser_url("external") == ENDPOINT
+    finally:
+        clear_vault_date_components("external")
 
 
 def test_inactivity_reaper_preserves_attachment_and_dispatch_route(boundary, monkeypatch):

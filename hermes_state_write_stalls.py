@@ -279,7 +279,9 @@ class NoopObservation:
 class WriteObservation:
     def __init__(self, db_path, fn):
         name = getattr(fn, "__qualname__", type(fn).__qualname__)
-        operation = getattr(fn, "_state_operation", None)
+        # A receipt batch reports the caller's logical operation in diagnostics; the
+        # batch identity itself stays on _state_operation for hooks and retries.
+        operation = getattr(fn, "_state_operation_detail", None) or getattr(fn, "_state_operation", None)
         self.operation = (operation if isinstance(operation, str) else name.split(".<locals>.")[0])[:160]
         self.wal_path = Path(str(db_path) + "-wal")
         self.warnings = []

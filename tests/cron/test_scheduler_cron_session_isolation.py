@@ -95,6 +95,31 @@ def test_cron_run_scope_uses_job_scoped_relay_identity(monkeypatch):
     assert get_session_env("HERMES_SESSION_ID") == ""
     assert os.environ["HERMES_SESSION_ID"] == "unrelated-session"
 
+def test_cron_run_scope_binds_the_job_id_to_the_run(monkeypatch):
+    from cron.scheduler import _CronRunScope
+    from gateway.session_context import get_session_env, reset_session_vars
+
+    reset_session_vars()
+    monkeypatch.delenv("HERMES_CRON_JOB_ID", raising=False)
+    scope = _CronRunScope({"id": "fleet-checker", "name": "Agent Fleet Checker"}, "fleet-checker", "run-1")
+    try:
+        scope.enter()
+        assert get_session_env("HERMES_CRON_JOB_ID") == "fleet-checker"
+        # A terminal/tool child env names the job, so attribution never depends on the title.
+        env = {"PATH": "/usr/bin"}
+        from tools.environments.local import _inject_session_context_env
+
+        _inject_session_context_env(env)
+        assert env["HERMES_CRON_JOB_ID"] == "fleet-checker"
+        assert env["HERMES_CRON_SESSION"] == "1"
+    finally:
+        scope.exit()
+    assert get_session_env("HERMES_CRON_JOB_ID") == ""
+    env = {"PATH": "/usr/bin"}
+    _inject_session_context_env(env)
+    assert "HERMES_CRON_JOB_ID" not in env
+
+
 def test_run_job_cron_execute_code_deny_does_not_pollute_later_gateway_execute_code(
     monkeypatch, tmp_path, cron_owner
 ):

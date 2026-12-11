@@ -1197,18 +1197,24 @@ class GatewayInboundMixin(
                           and human_preempts)
         text_busy = (event.message_type == MessageType.TEXT and mode != "steer"
                      and not superseded and self._effective_busy_text_mode(source) == "queue")
+
+        def yield_machine_to_durable_input():
+            from gateway.run_turn_pending_preemption import schedule_authority_machine_preemption
+            if not getattr(event, "_gateway_machine_preemption_scheduled", False):
+                event._gateway_machine_preemption_scheduled = True
+                schedule_authority_machine_preemption(
+                    self, event, source, _quick_key, state, state.turn,
+                    self._current_session_run_generation(_quick_key), running_agent,
+                )
+
+        preemptible_input = event.message_type == MessageType.TEXT or event.message_type in _PREEMPTING_MEDIA_TYPES
         if (running_agent is _AGENT_PENDING_SENTINEL or media_preempts or text_busy):
             if human_preempts:
-                if mode == "queue" and (event.message_type == MessageType.TEXT or media_preempts):
+                if ((mode == "queue" and (event.message_type == MessageType.TEXT or media_preempts))
+                        or (mode == "steer" and preemptible_input)):
                     # Keep the user message as a durable FIFO row and cut the machine turn
                     # cooperatively; admission never awaits publication or the interrupt.
-                    from gateway.run_turn_pending_preemption import schedule_authority_machine_preemption
-                    if not getattr(event, "_gateway_machine_preemption_scheduled", False):
-                        event._gateway_machine_preemption_scheduled = True
-                        schedule_authority_machine_preemption(
-                            self, event, source, _quick_key, state, state.turn,
-                            self._current_session_run_generation(_quick_key), running_agent,
-                        )
+                    yield_machine_to_durable_input()
                 else:
                     # Steer mode keeps queue semantics: saved as a queued row, say so.
                     queued = self._BusySteerOutcome(
@@ -1216,8 +1222,14 @@ class GatewayInboundMixin(
                         steered=False, redirected=False)
                     await self._busy_interrupt_and_ack(event, _quick_key, adapter, state, running_agent, queued)
             return False
-        outcome = await self._resolve_busy_steer_or_redirect(event, _quick_key, mode, running_agent)
+        # A person's text redirects a live machine turn: steer alone waits for its next tool result.
+        outcome = await self._resolve_busy_steer_or_redirect(
+            event, _quick_key, mode, running_agent, preempt=human_preempts)
         note_busy_outcome(event, outcome)
+        if (human_preempts and mode == "steer" and preemptible_input
+                and not (outcome.steered or outcome.redirected)):
+            yield_machine_to_durable_input()
+            return False
         await self._busy_interrupt_and_ack(event, _quick_key, adapter, state, running_agent, outcome)
         return bool(outcome.steered or outcome.redirected)
 

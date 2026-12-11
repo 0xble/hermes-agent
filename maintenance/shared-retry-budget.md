@@ -46,8 +46,7 @@ Fork patch identity: `shared-retry-budget`. Kanban t_3c9df2ce (#6832).
 
 Upstream NousResearch/hermes-agent had no shared retry budget when this landed. Its nearest work
 is #109889 (a proposed process-wide concurrency gate) and #126666 (per-turn retry counts), neither
-of which limits retries across processes. Adaptive background concurrency (t_bfe65db8) is meant to
-read this budget rather than keep its own.
+of which limits retries across processes.
 
 ## Verification
 

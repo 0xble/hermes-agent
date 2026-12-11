@@ -2579,7 +2579,8 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackReactionsMixin, SlackThreadSt
                     "[Slack] Native draft stream %s expired (message_not_in_streaming_state); "
                     "reopening a fresh stream for chat %s", stream["ts"], chat_id)
                 return await self._start_stream(
-                    client, stream_key, draft_id, text, metadata, base=len(sent))
+                    client, stream_key, draft_id, text, metadata,
+                    base=self._word_boundary_base(text, len(sent)))
             stream["sent"] = text
             return SendResult(success=True, message_id=stream["ts"])
         except Exception as e:  # pragma: no cover - network/API errors
@@ -2600,6 +2601,20 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackReactionsMixin, SlackThreadSt
             else:
                 logger.debug("[Slack] Native stream frame failed: %s", err)
             return SendResult(success=False, error=err)
+
+    @staticmethod
+    def _word_boundary_base(text: str, cut: int) -> int:
+        """Where a reopened stream's message starts inside ``text``: ``cut`` (the end of what the
+        sealed message shows), backed up to the start of the word the cut falls inside. Frames
+        are cut on a throttle tick, not at a word boundary, so seeding the new message with
+        only the tail would split one word across two messages. The sealed message keeps the
+        word's fragment and the new one repeats the whole word. A cut already on a boundary, or
+        inside the first word (no boundary to back up to), is kept."""
+        if 0 < cut < len(text) and not text[cut].isspace() and not text[cut - 1].isspace():
+            boundary = max(text.rfind(" ", 0, cut), text.rfind("\n", 0, cut), text.rfind("\t", 0, cut))
+            if boundary >= 0:
+                return boundary + 1
+        return cut
 
     async def _start_stream(
         self, client: Any, stream_key: tuple[str, str, str], draft_id: int, text: str,

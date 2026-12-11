@@ -12,6 +12,8 @@ The `goal-lifecycle` and `loop-lifecycle` plugins provide `goal_set` and `loop_s
 
 A `reaction-prompts` injection is accepted only through the loaded plugin's registered `PluginContext` on the keyed gateway route. The scheduler checks the caller and profile, then pins the conversation. A fresh context with the same manifest does not inherit that grant. This is API attribution, not a sandbox for arbitrary in-process Python. The CLI queue, the TUI host, the origin route and the keyless route refuse reactions because those routes do not commit the reaction identity.
 
+A caller that resolved the conversation itself (the reaction consumer's anchor lookup) passes `expected_session_id` with the key. The scheduler refuses a key that already holds another session, and dispatch and the authority's admission refuse one that moves later, each with reason `session_mismatch` and no turn started. Omitting it pins the key's session at scheduling, as before.
+
 A `/new` or `/resume` before dispatch refuses the turn. A reset withdraws queued reactions instead of moving them onto the new transcript. The admission transaction rejects a duplicate key for the same chat, even across a rebind while the original admission is retained. A restored reaction turn has gateway commands forced off, so slash text never reaches command handling.
 
 ## Upstream Findings
@@ -20,10 +22,10 @@ No upstream equivalent: upstream plugin injection does not persist producer prov
 
 ## Verification
 
-Run `scripts/run_tests.sh tests/gateway/test_reaction_effect_policy.py tests/tools/test_hosted_deny_by_default.py tests/gateway/test_plugin_message_injection.py`.
+Run `scripts/run_tests.sh tests/gateway/test_reaction_effect_policy.py tests/tools/test_hosted_deny_by_default.py tests/gateway/test_plugin_message_injection.py tests/gateway/test_plugin_session_pin.py`.
 
 ## Rollback and Retirement
 
 Revert as one unit. No storage migration: the identity is an admission request id. Retire when upstream persists producer provenance and gates effect tools by it.
 
-Contract tests: `tests/gateway/test_reaction_effect_policy.py`.
+Contract tests: `tests/gateway/test_reaction_effect_policy.py`, `tests/gateway/test_plugin_session_pin.py`.

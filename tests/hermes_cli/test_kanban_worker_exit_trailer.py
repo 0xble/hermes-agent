@@ -50,7 +50,7 @@ def _dead_worker_with_log(conn, tid: str, pid: int, rc: int) -> None:
 
 @pytest.mark.parametrize(
     "rc, event, failure_counted",
-    [(0, "protocol_violation", False), (kb.KANBAN_RATE_LIMIT_EXIT_CODE, "rate_limited", False)],
+    [(0, "protocol_violation", False), (kb.KANBAN_RATE_LIMIT_EXIT_CODE, "scheduled", False)],
 )
 def test_fresh_process_sweep_books_the_logged_exit_code(kanban_home, rc, event, failure_counted):
     """Empty reap registry + exit trailer in the log: a clean exit is the protocol violation
@@ -68,9 +68,10 @@ def test_fresh_process_sweep_books_the_logged_exit_code(kanban_home, rc, event, 
             "SELECT outcome, error, metadata FROM task_runs WHERE task_id=? ORDER BY id DESC LIMIT 1",
             (tid,)).fetchone()
         task = kb.get_task(conn, tid)
+        assert task is not None
         assert ev["kind"] == event
         assert "not alive" not in (run["error"] or "")
-        assert task.status == "ready"
+        assert task.status == ("scheduled" if rc == kb.KANBAN_RATE_LIMIT_EXIT_CODE else "ready")
         assert task.consecutive_failures == (1 if failure_counted else 0)
         # The decoded rc lands in the run row so quota (75) vs crash stays tellable after
         # the fact even though the worker_output tail is trimmed (#113611).

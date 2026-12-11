@@ -548,6 +548,24 @@ async def _handle_compression_deferred_admission(authority, ref, row, event, cap
             await asyncio.sleep(0.1)
 
 
+async def _resume_or_note(authority, ref, row):
+    """``(True, answer)`` when the claim is answered before the source routes, else ``(False, None)``.
+
+    A spared detached worker already started this turn under the previous owner, so it resumes
+    before any route (a completion note, cron) can settle the admission under the running worker.
+    """
+    from gateway.session_detached_workers import has_resume
+    if not has_resume(authority, row):
+        from gateway.session_completion_notes import note_if_unviewed
+        noted = await note_if_unviewed(authority, ref, row)  # #134889 LC-7: no viewer, no turn
+        return noted is not None, noted
+    from gateway.session_managed_worker import managed_policy, admit_managed
+    policy = managed_policy(authority, ref)
+    if policy is None:
+        return False, None
+    return True, await admit_managed(authority, ref, row, policy)
+
+
 async def execute_admission(authority, ref, row):
     # An admission explicitly claimed by the restore executor owns the corresponding queued
     # inbound event. Remove it before dispatch so replay cannot run it a second time.
@@ -560,10 +578,9 @@ async def execute_admission(authority, ref, row):
             and getattr(event, '_outbox_admission_id', None) != admission_id
         ]
     busy_turn_started(row['admission_id'])
-    from gateway.session_completion_notes import note_if_unviewed
-    noted = await note_if_unviewed(authority, ref, row)  # #134889 LC-7: no viewer, no turn
-    if noted is not None:
-        return noted
+    answered, answer = await _resume_or_note(authority, ref, row)
+    if answered:
+        return answer
     from gateway.session_policy import policy_for_source
     policy = policy_for_source(authority.runner, authority.sessions[ref.session_id].source)
     if policy is not None and policy.source == 'cron':

@@ -1,58 +1,87 @@
-"""Real-import E2E for the session-start family picker (plan rev 6, Verification 2, 3 and 5a).
+"""Real-import E2E for provider pacing (agent/quota_pacing.py, agent/quota_routing.py).
 
-Everything runs against the sandboxed HERMES_HOME with a real ``SessionDB`` and the real burn-state
-reader; only provider resolution and network clients are replaced at their call sites.
+Everything runs against the sandboxed HERMES_HOME with a real ``SessionDB``, the real mapping resolver, the
+real pool and cost readers and the real call sites. The CPA document is replaced at ``quota_pacing._fetch``,
+except in the 2 tests that serve it from a local socket through the real reader and its cache.
 """
 
 import json
+import threading
 from datetime import UTC, datetime, timedelta
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from types import SimpleNamespace
 
 import pytest
 
+from agent import quota_pacing as qp
 from agent import quota_routing as qr
+from hermes_cli import kanban_mapping as km
 from hermes_constants import get_hermes_home
 from hermes_state import SessionDB
 
-RESET = datetime(2026, 12, 9, 12, 39, tzinfo=UTC)
-IN_WINDOW = RESET - timedelta(hours=40)
+SOL_P, CLAUDE_P, GLM_P = "custom:openai-proxy", "custom:claude-proxy", "custom:glm"
+
+
+def _mapping(name, *chain, band=2):
+    first, *rest = chain
+    return {"name": name, "model": first[1], "provider": first[0], "pace_band": band,
+            "fallback_providers": [{"provider": p, "model": m} for p, m in rest]}
+
+
 CONFIG = {
     "quota_routing": {
         "enabled": True,
+        "pools": {"url": "http://cpa.invalid/pools", "cache_seconds": 300, "max_age_seconds": 1200},
         "routes": [
-            {"provider": "custom:openai-proxy", "model": "gpt-*", "family": "sol", "lane": "included"},
-            {"provider": "custom:claude-proxy", "model": "claude-*", "family": "claude", "lane": "included"},
+            {"provider": CLAUDE_P, "model": "claude-opus-*", "family": "claude", "lane": "included", "expensive": True},
+            {"provider": SOL_P, "model": "gpt-*", "family": "sol", "lane": "included"},
+            {"provider": CLAUDE_P, "model": "claude-*", "family": "claude", "lane": "included"},
+            {"provider": GLM_P, "model": "glm-*", "family": "glm", "lane": "included"},
             {"provider": "custom:paid", "model": "gpt-*", "family": "sol", "lane": "paid"},
-            {"provider": "xai-oauth", "model": "grok-*", "family": "grok", "lane": "included"},
         ],
-        "grok": {"provider": "xai-oauth", "model": "grok-4.3", "poll_interval_seconds": 300},
     },
+    "delegation": {"backends": {"model_map": {"options": [
+        _mapping("coder", (SOL_P, "gpt-6.2-sol"), (CLAUDE_P, "claude-sonnet-5-5")),
+        _mapping("solo", (SOL_P, "gpt-6.2-sol"), (CLAUDE_P, "claude-sonnet-5-5"), band=1),
+        _mapping("main", (SOL_P, "gpt-6.2-sol"), (CLAUDE_P, "claude-sonnet-5-5")),
+        _mapping("attended", (SOL_P, "gpt-6.2-sol"), (CLAUDE_P, "claude-sonnet-5-5")),
+        _mapping("paidmid", (SOL_P, "gpt-6.2-sol"), ("custom:paid", "gpt-6.2-sol"), (CLAUDE_P, "claude-sonnet-5-5"), band=3),
+        _mapping("costly", (SOL_P, "gpt-6.2-sol"), (CLAUDE_P, "claude-opus-5-5")),
+        _mapping("opusfirst", (CLAUDE_P, "claude-opus-5-5"), (SOL_P, "gpt-6.2-sol")),
+        _mapping("newpool", (SOL_P, "gpt-6.2-sol"), (GLM_P, "glm-5")),
+        _mapping("automation", (SOL_P, "gpt-6.2-sol"), (CLAUDE_P, "claude-sonnet-5-5")),
+    ]}}},
 }
-SOL = qr.Route(qr.Family.SOL, "custom:openai-proxy", "gpt-6.2-sol", qr.Lane.INCLUDED)
+SOL = qr.Route("sol", SOL_P, "gpt-6.2-sol", qr.Lane.INCLUDED)
+CLAUDE = qr.Route("claude", CLAUDE_P, "claude-sonnet-5-5", qr.Lane.INCLUDED)
 
 
-def burn_state(now, *, fenced=True, active=False, age=timedelta(0), used=(1.0, 1.1)):
-    directory = get_hermes_home() / "state" / "quota-burn"
+def now():
+    return datetime.now(UTC)
+
+
+def pool(name, gap, *, boost=True, stale=False, age=60):
+    """A CPA pool whose one window is ``gap`` points behind pace (used 10%, elapsed 10% + gap)."""
+    return {"name": name, "pace_boost": boost, "windows": [{
+        "elapsed_percent": 10.0 + gap, "used_percent": 10.0, "stale": stale,
+        "observed_at": (now() - timedelta(seconds=age)).isoformat()}]}
+
+
+def costs(**sessions):
+    """Write ``pool-cost.json``: ``pool=(median_session_pct, sessions)``."""
+    directory = get_hermes_home() / "state" / "quota-routing"
     directory.mkdir(parents=True, exist_ok=True)
-    (directory / "run.lock").touch()
-    t1 = (now - age).timestamp()
-    state = {"writes_fenced": fenced, "pools": {"grok": {
-        "samples_reset": RESET.isoformat(),
-        "samples": [[t1 - 300, used[0]], [t1, used[1]]],
-        "records": {"delegation": {"active": active}}}}}
-    (directory / "state.json").write_text(json.dumps(state))
+    stamp = (now() - timedelta(hours=1)).isoformat()
+    (directory / "pool-cost.json").write_text(json.dumps({"computed_at": stamp, "pools": [
+        {"pool": name, "median_session_pct": median, "sessions": count, "computed_at": stamp}
+        for name, (median, count) in sessions.items()]}))
 
 
-_READ = qr.read_quota_state
-
-
-def reader(now, credentials=(True, False)):
-    return lambda ok: _READ(CONFIG, store_ok=ok, now=now, credentials=credentials)
-
-
-def work(surface=qr.Surface.KANBAN, key=("board", "t_1", "1"), role="kanban_worker", session_id: str | None = "s1",
-         explicit_pin=False, default=SOL):
-    return qr.Work(surface, key, role, session_id, explicit_pin, default)
+@pytest.fixture(autouse=True)
+def fresh_pool_cache():
+    qp._CACHE.clear()
+    yield
+    qp._CACHE.clear()
 
 
 @pytest.fixture()
@@ -62,215 +91,466 @@ def db():
     store.close()
 
 
-# ── Verification 2: picker ─────────────────────────────────────────────────────────────────────
-
-def test_admits_grok_only_in_the_final_window_when_behind_pace(db):
-    burn_state(IN_WINDOW)
-    admitted = qr.admit(work(), CONFIG, db, reader(IN_WINDOW))
-    assert admitted.route is not None and admitted.execution_id is not None
-    assert admitted.route.family is qr.Family.GROK and admitted.route.model == "grok-4.3"
-    assert admitted.execution_id.startswith("hx_")
-
-    early = RESET - timedelta(hours=60)
-    burn_state(early)
-    refused = qr.admit(work(key=("board", "t_2", "1"), session_id="s2"), CONFIG, db, reader(early))
-    assert refused.route == SOL and refused.reason == "outside_window"
+@pytest.fixture()
+def serve(monkeypatch):
+    """``serve(*pools)`` sets the CPA document the real reader parses (cost file and staleness included)."""
+    def install(*pools):
+        monkeypatch.setattr(qp, "_fetch", lambda config: {"pools": list(pools)})
+    return install
 
 
-@pytest.mark.parametrize("case,expected", [
-    ("stale", "quota_unknown"),
-    ("unknown", "fence_absent"),  # no burn state: the fence cannot be verified
-    ("fence_absent", "fence_absent"),
-    ("burn_active", "fence_absent"),
-    ("cooldown", "lane_unavailable"),
-])
-def test_unknown_quota_refuses_grok_and_installs_the_default(db, case, expected):
-    if case == "stale":
-        burn_state(IN_WINDOW, age=timedelta(minutes=20))
-    elif case == "unknown":
-        pass  # no state file at all
-    else:
-        burn_state(IN_WINDOW, fenced=case != "fence_absent", active=case == "burn_active")
-    credentials = (True, True) if case == "cooldown" else (True, False)
-    admitted = qr.admit(work(), CONFIG, db, reader(IN_WINDOW, credentials))
-    assert admitted.route == SOL
-    assert admitted.reason == expected
+def chain_work(mapping="coder", key=("board", "t_1", "1"), session_id="s1", surface=qr.Surface.KANBAN,
+               explicit_pin=False):
+    chain = qr.chain_for_mapping(mapping, CONFIG)
+    return qr.Work(surface, key, chain.name, session_id, explicit_pin, chain.routes, chain.band)
 
 
-def test_explicit_pin_and_ineligible_role_are_never_managed(db):
-    burn_state(IN_WINDOW)
-    assert qr.admit(work(explicit_pin=True), CONFIG, db, reader(IN_WINDOW)).route is None
-    assert qr.admit(work(role="attended"), CONFIG, db, reader(IN_WINDOW)).route is None
-    assert qr.admit(work(), {"quota_routing": {**CONFIG["quota_routing"], "enabled": False}}, db,
-                    reader(IN_WINDOW)).route is None
+def picked(admitted):
+    return None if admitted.route is None else admitted.route.family
 
 
-def test_no_session_id_and_store_down_refuse_grok(db):
-    burn_state(IN_WINDOW)
-    assert qr.admit(work(session_id=None), CONFIG, db, reader(IN_WINDOW)).route == SOL
-    down = qr.admit(work(), CONFIG, None, reader(IN_WINDOW))
-    assert down.route == SOL and down.reason == "store_down"
+def reading(name, gap, cost=1.0):
+    window = qp.Window(10.0 + gap, 10.0, now() - timedelta(seconds=30))
+    return qp.PoolReading(name, True, (window,), cost)
 
 
-def test_restart_replays_the_record_without_re_rolling(db):
-    burn_state(IN_WINDOW)
-    first = qr.admit(work(), CONFIG, db, reader(IN_WINDOW))
+# ── the pick ───────────────────────────────────────────────────────────────────────────────────
+
+def test_behind_pace_pool_in_the_band_takes_the_start(db, serve):
+    costs(claude=(1.0, 40))
+    serve(pool("sol", 0), pool("claude", 30))
+    admitted = qr.admit(chain_work(), CONFIG, db)
+    assert admitted.route == CLAUDE and admitted.execution_id.startswith("hx_")
+    assert admitted.reason.startswith("pace:paced")
+
+
+@pytest.mark.parametrize("mapping", ["main", "attended"])
+def test_protected_roles_and_explicit_pins_are_never_paced(db, serve, mapping):
+    costs(claude=(1.0, 40))
+    serve(pool("sol", 0), pool("claude", 30))
+    assert qr.admit(chain_work(mapping), CONFIG, db).route is None
+    assert qr.admit(chain_work(explicit_pin=True), CONFIG, db).route is None
+    off = {**CONFIG, "quota_routing": {**CONFIG["quota_routing"], "enabled": False}}
+    assert qr.admit(chain_work(), off, db).route is None
+
+
+def test_band_1_keeps_chain_order_and_never_reads_the_pools(db, monkeypatch):
+    def unreachable(config):
+        raise AssertionError("band 1 must not read the pools")
+    monkeypatch.setattr(qp, "_fetch", unreachable)
+    admitted = qr.admit(chain_work("solo"), CONFIG, db)
+    assert admitted.route == SOL and admitted.reason == "band_1"
+
+
+def test_stale_or_failed_read_is_gap_0(db, serve, monkeypatch):
+    costs(claude=(1.0, 40))
+    serve(pool("sol", 0), pool("claude", 40, stale=True))
+    assert picked(qr.admit(chain_work(key=("b", "t_stale", "1"), session_id="s_stale"), CONFIG, db)) == "sol"
+    serve(pool("sol", 0), pool("claude", 40, age=3600))  # observed an hour ago: past max_age_seconds
+    assert picked(qr.admit(chain_work(key=("b", "t_old", "1"), session_id="s_old"), CONFIG, db)) == "sol"
+    monkeypatch.setattr(qp, "_fetch", lambda config: None)  # the read itself failed
+    assert picked(qr.admit(chain_work(key=("b", "t_down", "1"), session_id="s_down"), CONFIG, db)) == "sol"
+
+
+def test_pool_that_does_not_boost_never_moves_ahead(db, serve):
+    costs(claude=(1.0, 40))
+    serve(pool("sol", 0), pool("claude", 40, boost=False))
+    assert picked(qr.admit(chain_work(), CONFIG, db)) == "sol"
+
+
+def test_gap_under_the_threshold_keeps_chain_order(db, serve):
+    costs(claude=(1.0, 40))
+    serve(pool("sol", 0), pool("claude", qp.GAP_THRESHOLD - 0.5))
+    assert picked(qr.admit(chain_work(), CONFIG, db)) == "sol"
+    serve(pool("sol", 0), pool("claude", qp.GAP_THRESHOLD + 0.5))
+    assert picked(qr.admit(chain_work(key=("b", "t_2", "1"), session_id="s2"), CONFIG, db)) == "claude"
+
+
+def test_a_paid_entry_never_competes_and_the_fallback_chain_skips_it(db, serve):
+    from agent.agent_init_fallback import _pin_init_fallbacks
+    costs(claude=(1.0, 40), sol=(1.0, 40))
+    serve(pool("sol", 0), pool("claude", 30))
+    admitted = qr.admit(chain_work("paidmid"), CONFIG, db)
+    assert admitted.route == CLAUDE  # the paid middle entry sat out the pick
+    chain = qr.chain_for_mapping("paidmid", CONFIG)
+    agent = SimpleNamespace(model=CLAUDE.model, provider=CLAUDE.provider, allow_billing_fallback=False)
+    qr.install(agent, qr.AgentPin(admitted.route, admitted.execution_id, CONFIG))
+    assert _pin_init_fallbacks(agent, chain.fallbacks(admitted.route), False) == [
+        {"provider": SOL_P, "model": "gpt-6.2-sol"}]
+
+
+def test_an_expensive_entry_never_moves_ahead(db, serve):
+    costs(claude=(1.0, 40))
+    serve(pool("sol", 0), pool("claude", 60))
+    assert qr.admit(chain_work("costly"), CONFIG, db).route == SOL
+
+
+def test_an_expensive_first_entry_still_yields_to_a_pool_further_behind(db, serve):
+    costs(sol=(1.0, 40), claude=(1.0, 40))
+    serve(pool("claude", 0), pool("sol", 30))
+    assert qr.admit(chain_work("opusfirst"), CONFIG, db).route == SOL
+    serve(pool("claude", 30), pool("sol", 0))
+    opus = qr.admit(chain_work("opusfirst", key=("board", "t_o", "1"), session_id="s_o"), CONFIG, db).route
+    assert (opus.provider, opus.model) == (CLAUDE_P, "claude-opus-5-5")
+
+
+# ── durable record ─────────────────────────────────────────────────────────────────────────────
+
+def test_restart_replays_the_record_without_re_picking(db, serve):
+    costs(claude=(1.0, 40))
+    serve(pool("sol", 0), pool("claude", 30))
+    first = qr.admit(chain_work(), CONFIG, db)
     db.close()
     reopened = SessionDB(db_path=get_hermes_home() / "state.db")
     try:
-        burn_state(IN_WINDOW, fenced=False)  # would refuse a fresh admission
-        replay = qr.admit(work(), CONFIG, reopened, reader(IN_WINDOW))
+        serve(pool("sol", 60), pool("claude", 0))  # a fresh pick would now go the other way
+        replay = qr.admit(chain_work(), CONFIG, reopened)
     finally:
         reopened.close()
-    assert replay.reused and replay.route == first.route and replay.execution_id == first.execution_id
+    assert replay.reused and replay.route == first.route == CLAUDE and replay.execution_id == first.execution_id
 
 
-def test_foreign_owner_with_the_same_session_is_refused(db):
-    burn_state(IN_WINDOW)
-    qr.admit(work(), CONFIG, db, reader(IN_WINDOW))
-    other = qr.admit(work(key=("board", "t_9", "1")), CONFIG, db, reader(IN_WINDOW))
+def test_compressed_continuation_resolves_to_its_admission(db, serve):
+    costs(claude=(1.0, 40))
+    serve(pool("sol", 0), pool("claude", 30))
+    db.create_session("root", "cli")
+    first = qr.admit(chain_work(session_id="root"), CONFIG, db)
+    db.end_session("root", "compression")
+    db.create_session("tip", "cli", parent_session_id="root")
+    replay = qr.admit(chain_work(session_id="tip"), CONFIG, db)
+    assert replay.reused and replay.execution_id == first.execution_id and replay.route == first.route
+
+
+def test_foreign_owner_with_the_same_session_is_refused_onto_the_first_entry(db, serve):
+    costs(claude=(1.0, 40))
+    serve(pool("sol", 0), pool("claude", 30))
+    qr.admit(chain_work(), CONFIG, db)
+    other = qr.admit(chain_work(key=("board", "t_9", "1")), CONFIG, db)
     assert other.route == SOL and other.reason == "foreign_owner"
 
 
-def test_compressed_continuation_resolves_to_its_admission(db):
-    burn_state(IN_WINDOW)
-    db.create_session("root", "cli")
-    first = qr.admit(work(session_id="root"), CONFIG, db, reader(IN_WINDOW))
-    db.end_session("root", "compression")
-    db.create_session("tip", "cli", parent_session_id="root")
-    replay = qr.admit(work(session_id="tip"), CONFIG, db, reader(IN_WINDOW))
-    assert replay.reused and replay.execution_id == first.execution_id
+def test_store_down_starts_on_the_first_entry_unpaced(serve):
+    costs(claude=(1.0, 40))
+    serve(pool("sol", 0), pool("claude", 30))
+    down = qr.admit(chain_work(), CONFIG, None)
+    assert down.route == SOL and down.reason == "store_down"
 
 
 def test_failed_route_write_leaves_no_active_record(db):
     key = qr.admission_key(qr.Surface.KANBAN, ("board", "t_1", "1"))
-    grok = qr.grok_route(CONFIG)
-    assert grok is not None
 
     def boom(conn):
         raise RuntimeError("route write failed")
 
     with pytest.raises(qr.StoreDown):
-        qr.record(db, key, qr.Surface.KANBAN, "s1", grok, "behind_pace", route_write=boom)
+        qr.record(db, key, qr.Surface.KANBAN, "s1", CLAUDE, "pace:paced", route_write=boom)
     assert qr.lookup(db, key, "s1") is None
 
 
-def test_each_delegation_child_is_its_own_admission(db):
-    burn_state(IN_WINDOW)
-    parent = ("board", "t_1", "1")
-    first = qr.admit(work(qr.Surface.DELEGATION, (*parent, "deleg_a", "0"), "worker", "c1"),
-                     CONFIG, db, reader(IN_WINDOW))
-    second = qr.admit(work(qr.Surface.DELEGATION, (*parent, "deleg_b", "0"), "worker", "c2"),
-                      CONFIG, db, reader(IN_WINDOW))
-    aliased = qr.admit(work(qr.Surface.DELEGATION, (*parent, "deleg_c", "0"), "worker", "c3", explicit_pin=True),
-                       CONFIG, db, reader(IN_WINDOW))
-    assert first.execution_id != second.execution_id
-    assert aliased.route is None
+def test_two_concurrent_starts_agree_on_route_and_execution_id_with_one_route_write(db):
+    barrier = threading.Barrier(2)
+    writes, results = [], []
+    key = qr.admission_key(qr.Surface.KANBAN, ("board", "t_race", "1"))
+
+    def start(route):
+        barrier.wait()
+        results.append(qr.record(db, key, qr.Surface.KANBAN, "s_race", route, "pace:paced",
+                                 route_write=lambda conn: writes.append(route.family)))
+
+    threads = [threading.Thread(target=start, args=(route,)) for route in (SOL, CLAUDE)]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    assert len(writes) == 1
+    assert results[0] == results[1]
+    assert db._read_one("SELECT COUNT(*) FROM quota_admissions WHERE admission_key=?", (key,))[0] == 1
 
 
-# ── Verification 3: family guard on every automatic recovery path ──────────────────────────────
+def test_two_concurrent_admissions_reading_opposite_gaps_agree(db):
+    barrier = threading.Barrier(2)
+    results = []
 
-def _fenced_agent(route=SOL):
-    agent = SimpleNamespace(model=route.model, provider=route.provider, allow_billing_fallback=False)
-    qr.install(agent, qr.AgentPin(route, None, CONFIG))
-    return agent
+    def start(sol_gap, claude_gap):
+        readings = {"sol": reading("sol", sol_gap), "claude": reading("claude", claude_gap)}
+        barrier.wait()
+        results.append(qr.admit(chain_work(), CONFIG, db, lambda: readings))
 
-
-def test_init_fallback_chain_keeps_family_model_and_included_lane():
-    from agent.agent_init_fallback import _pin_init_fallbacks
-    agent = _fenced_agent()
-    chain = [
-        {"provider": "custom:claude-proxy", "model": "claude-opus-5-5"},
-        {"provider": "xai-oauth", "model": "grok-4.3"},
-        {"provider": "custom:paid", "model": "gpt-6.2-sol"},
-        {"provider": "unknown", "model": "gpt-6.2-sol"},
-        {"provider": "custom:openai-proxy", "model": "gpt-6.2-sol"},
-    ]
-    assert _pin_init_fallbacks(agent, chain, False) == [{"provider": "custom:openai-proxy", "model": "gpt-6.2-sol"}]
+    threads = [threading.Thread(target=start, args=gaps) for gaps in ((0, 40), (40, 0))]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    assert results[0].route == results[1].route
+    assert results[0].execution_id == results[1].execution_id
+    assert db._read_one("SELECT COUNT(*) FROM quota_admissions")[0] == 1
 
 
-def test_init_bind_and_mid_turn_bind_refuse_cross_family():
-    from agent.agent_init_fallback import _bind_init_fallback
-    from agent.route_binding import bind_route_entry
-    agent = _fenced_agent()
-    assert _bind_init_fallback(agent, "xai-oauth", "grok-4.3", None) == (False, False)
-    assert bind_route_entry(agent, {"provider": "custom:claude-proxy", "model": "claude-opus-5-5"},
-                            "custom:claude-proxy", "claude-opus-5-5") is None
+# ── burst control ──────────────────────────────────────────────────────────────────────────────
+
+def _burst(db, mapping, count):
+    tally = {}
+    for index in range(count):
+        admitted = qr.admit(chain_work(mapping, key=("b", f"t_{index}", "1"), session_id=f"s_{index}"), CONFIG, db)
+        tally[picked(admitted)] = tally.get(picked(admitted), 0) + 1
+    return tally
 
 
-def test_explicit_model_switch_clears_the_fence():
-    agent = _fenced_agent()
-    qr.clear_fence(agent)
-    assert qr.recovery_allowed(agent, "custom:claude-proxy", "claude-opus-5-5")
+def test_simultaneous_starts_charge_each_previous_commit(db, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    barrier = threading.Barrier(4, timeout=10)
+    record = qr.record
+    def together(*args, **kwargs):
+        barrier.wait()
+        return record(*args, **kwargs)
+    monkeypatch.setattr(qr, "record", together)
+    readings = {p: reading(p, 30, 10) for p in ("sol", "claude")}
+    def start(i):
+        admitted = qr.admit(chain_work(key=(str(i),), session_id=str(i)), CONFIG, db, lambda: readings)
+        assert admitted.route is not None
+        return admitted.route.family
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        assert sorted(executor.map(start, range(4))) == ["claude", "claude", "sol", "sol"]
 
 
-# ── Verification 5a: family / lane ─────────────────────────────────────────────────────────────
+def test_a_90_start_burst_spreads_in_proportion_to_the_gaps(db, serve):
+    # Gaps 65 and 35 points, 1 point per session, 5 point threshold: each start takes the larger remaining gap.
+    costs(sol=(1.0, 40), claude=(1.0, 40))
+    serve(pool("sol", 65), pool("claude", 35))
+    tally = _burst(db, "coder", 90)
+    assert sum(tally.values()) == 90
+    assert tally["sol"] > tally["claude"] > 0
+    assert 1.5 <= tally["sol"] / tally["claude"] <= 2.5, tally  # the gaps are 65:35 (about 1.9:1)
 
-def test_stale_read_then_default_auth_failure_sends_zero_grok_requests(db, monkeypatch):
+
+def test_a_burst_against_a_pool_with_no_cost_estimate_makes_no_paced_picks(db, serve):
+    costs(sol=(1.0, 40), glm=(1.0, 5))  # glm: under 20 sessions, no usable estimate
+    serve(pool("sol", 0), pool("glm", 60))
+    assert _burst(db, "newpool", 90) == {"sol": 90}
+    assert db._read_one("SELECT COUNT(*) FROM quota_admissions WHERE reason LIKE 'pace:paced%'")[0] == 0
+
+
+def test_missing_cost_removes_first_pool_from_competition(db, serve):
+    costs(claude=(1.0, 20))
+    serve(pool("sol", 90), pool("claude", 10))
+    assert qr.admit(chain_work(), CONFIG, db).route == CLAUDE
+
+
+def test_child_can_bind_an_included_fallback_after_pacing(db, serve, monkeypatch):
+    from agent.agent_init_fallback import _bind_init_fallback, _pin_init_fallbacks
+    admit_child, _ = _delegation(monkeypatch)
+    costs(claude=(1.0, 40))
+    serve(pool("sol", 0), pool("claude", 30))
+    route, kwargs = admit_child(_parent(db), {"option": "paidmid"}, 0, _task_route(), "deleg_a")
+    child = SimpleNamespace(model=route.creds["model"], provider=route.creds["provider"])
+    fallbacks = _pin_init_fallbacks(child, route.routing_cfg.get("fallback_providers"), True,
+                                    quota_admission=kwargs["quota_admission"])
+    assert fallbacks == [SOL.entry()]
+    assert _bind_init_fallback(child, SOL.provider, SOL.model, SimpleNamespace(base_url=""))[0]
+
+
+def test_parent_can_see_pacing_skips_and_cooldown_on_the_active_model(db, serve, monkeypatch):
+    from agent.chat_completion_helpers import _should_skip_fallback_candidate
+    from tools import delegate_tool_registry as registry
+    parent = _parent(db)
+    admit_child, _ = _delegation(monkeypatch)
+    costs(claude=(1.0, 40))
+    serve(pool("sol", 0), pool("claude", 30))
+    _, kwargs = admit_child(parent, {"option": "paidmid"}, 0, _task_route(), "d_live")
+    child = SimpleNamespace(provider=CLAUDE.provider, model=CLAUDE.model, platform="subagent",
+                            _touch_activity=lambda label: None)
+    qr.install(child, kwargs["quota_admission"])
+    monkeypatch.setattr(registry, "_active_subagents", {"s": {"subagent_id": "s", "owner_agent_session_id": "parent",
+                                                            "agent": child, "model": SOL.model}})
+    monkeypatch.setattr("agent.chat_completion_helpers._candidate_pool_exhausted", lambda *a: True)
+    assert _should_skip_fallback_candidate(child, {"model": "glm-5", "provider": GLM_P}, (), GLM_P, "glm-5", set())
+    payload = registry._list_payload(parent)["subagents"][0]
+    assert payload["model"] == CLAUDE.model
+    assert [(r["provider"], r["model"], r["reason"]) for r in payload["skipped_routes"]] == [
+        (SOL_P, SOL.model, "provider pacing"), ("custom:paid", SOL.model, "not included"),
+        (GLM_P, "glm-5", "credential pool exhausted")]
+
+
+def test_a_stale_cost_report_is_no_estimate(db, serve):
+    directory = get_hermes_home() / "state" / "quota-routing"
+    directory.mkdir(parents=True, exist_ok=True)
+    old = (now() - timedelta(days=3)).isoformat()
+    (directory / "pool-cost.json").write_text(json.dumps({"pools": [
+        {"pool": "glm", "median_session_pct": 1.0, "sessions": 90, "computed_at": old}]}))
+    serve(pool("sol", 0), pool("glm", 60))
+    assert picked(qr.admit(chain_work("newpool"), CONFIG, db)) == "sol"
+
+
+# ── the real reader over a socket ──────────────────────────────────────────────────────────────
+
+@pytest.fixture()
+def cpa():
+    body = {"payload": b""}
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if body["payload"] is None:
+                self.send_response(500)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(body["payload"])
+
+        def log_message(self, *args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    pools = {**CONFIG["quota_routing"]["pools"],
+             "url": f"http://127.0.0.1:{server.server_port}/v0/management/quota/pools", "timeout_seconds": 2}
+    yield body, {**CONFIG, "quota_routing": {**CONFIG["quota_routing"], "pools": pools}}
+    server.shutdown()
+
+
+def test_the_real_reader_paces_from_the_served_document_and_caches_it(db, cpa):
+    body, config = cpa
+    costs(claude=(1.0, 40))
+    body["payload"] = json.dumps({"pools": [pool("sol", 0), pool("claude", 30)]}).encode()
+    first = qr.admit(chain_work(), config, db)
+    body["payload"] = None  # CPA goes down: the cached document still answers
+    second = qr.admit(chain_work(key=("b", "t_c", "1"), session_id="s_c"), config, db)
+    assert first.route == second.route == CLAUDE
+
+
+def test_the_pools_cache_is_per_profile(db, cpa, tmp_path, monkeypatch):
+    body, config = cpa
+    body["payload"] = json.dumps({"pools": [pool("claude", 30)]}).encode()
+    assert qp._fetch(config)["pools"][0]["name"] == "claude"
+    body["payload"] = json.dumps({"pools": [pool("sol", 30)]}).encode()
+    other = tmp_path / "other-profile"
+    other.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(other))
+    assert qp._fetch(config)["pools"][0]["name"] == "sol"  # not the first profile's cached document
+
+
+def test_a_failed_read_starts_on_the_first_entry(db, cpa):
+    body, config = cpa
+    costs(claude=(1.0, 40))
+    body["payload"] = None
+    assert qr.admit(chain_work(), config, db).route == SOL
+
+
+# ── goal loops ─────────────────────────────────────────────────────────────────────────────────
+
+def test_a_background_goal_loop_is_paced_under_its_owners_mapping(db, serve):
+    costs(claude=(1.0, 40))
+    serve(pool("sol", 0), pool("claude", 30))
+    chain = qr.chain_for_mapping("coder", CONFIG)
+    owner = qr.GoalOwner(qr.Surface.GOAL, ("session", "bg", "goal", "2026-12-09T00:00:00"), "g1", "coder", True)
+    admitted = qr.admit_goal_loop(owner, chain, CONFIG, db)
+    assert admitted.route == CLAUDE and admitted.reason.startswith("pace:paced")
+
+
+def test_an_attended_goal_loop_is_never_paced(db, serve):
+    costs(claude=(1.0, 40))
+    serve(pool("sol", 0), pool("claude", 30))
+    chain = qr.chain_for_mapping("coder", CONFIG)
+    attended = qr.GoalOwner(qr.Surface.GOAL, ("session", "me", "goal", "x"), "g2", "attended", False)
+    assert qr.admit_goal_loop(attended, chain, CONFIG, db).route is None
+    protected = qr.GoalOwner(qr.Surface.GOAL, ("session", "me", "goal", "y"), "g3", "main", True)
+    assert qr.admit_goal_loop(protected, chain, CONFIG, db).route is None
+
+
+def test_a_kanban_goal_loop_continues_the_cards_admission(db, serve):
+    from gateway.session_kanban import _admit_goal_loop
+    costs(claude=(1.0, 40))
+    serve(pool("sol", 0), pool("claude", 30))
+    claim = qr.admit(chain_work(key=("board", "t_k", "7"), session_id="card_s"), CONFIG, db)
+    serve(pool("sol", 60), pool("claude", 0))
+    agent = SimpleNamespace(session_id="card_s", _session_db=db, _quota_fence=qr.Fence(claim.route, CONFIG))
+    _admit_goal_loop(agent, {"mapping": "coder", "board": "board", "task_id": "t_k", "run_id": 7})
+    rows = [tuple(r) for r in db._read_all("SELECT execution_id, family FROM quota_admissions")]
+    assert rows == [(claim.execution_id, "claude")]
+
+
+# ── call sites ─────────────────────────────────────────────────────────────────────────────────
+
+def _kanban_call(db, override=None, mapping="coder", config=CONFIG):
+    from gateway.session_kanban import _admit_kanban
+    connection = SimpleNamespace(authority=SimpleNamespace(profile_id="/p", db=db),
+                                 actor=SimpleNamespace(subject="owner"))
+    task = SimpleNamespace(id="t_k", model_override=override, provider_override=None)
+    policy = SimpleNamespace(provider=SOL_P, model="gpt-6.2-sol")
+    mapped, _ = km.dispatch_mapping(mapping, override, config)  # what the claim resolves before admission
+    return _admit_kanban(connection, {"run_id": 7}, "board", task, policy, config, mapped=mapped)
+
+
+def test_kanban_claim_admits_on_the_card_mapping_and_replays_on_retry(db, serve):
+    costs(claude=(1.0, 40))
+    serve(pool("sol", 0), pool("claude", 30))
+    payload = _kanban_call(db)
+    assert payload["route"]["family"] == "claude" and payload["owner_key"] == ["board", "t_k", "7"]
+    assert json.loads(json.dumps(payload)) == payload
+    pin = qr.pin_from_payload(payload, CONFIG)
+    assert pin.route == CLAUDE and pin.execution_id == payload["execution_id"]
+    serve(pool("sol", 60), pool("claude", 0))
+    assert _kanban_call(db)["execution_id"] == payload["execution_id"]
+
+
+def test_an_unmapped_card_on_the_subagent_route_admits_in_chain_order(db, serve):
+    costs(claude=(1.0, 40))
+    serve(pool("sol", 0), pool("claude", 30))
+    config = {"quota_routing": CONFIG["quota_routing"], "delegation": {
+        "model": "gpt-6.2-sol", "provider": SOL_P,
+        "fallback_providers": [{"provider": CLAUDE_P, "model": "claude-sonnet-5-5"}]}}
+    payload = _kanban_call(db, mapping=None, config=config)
+    assert payload["route"]["family"] == "sol"  # no mapping, no pace_band: chain order
+    chain = qr.chain_for_route(km.delegation_route(config), config)
+    assert chain.name == "delegation" and chain.band == 1 and [r.family for r in chain.routes] == ["sol", "claude"]
+
+
+def test_kanban_card_override_is_an_explicit_pin(db, serve):
+    serve(pool("sol", 0), pool("claude", 30))
+    assert _kanban_call(db, override="@sol") is None
+
+
+def test_unpinned_cron_runs_the_automation_mapping_and_is_paced(db, serve):
     from cron import scheduler
-    from hermes_cli.auth import AuthError
-    burn_state(IN_WINDOW, age=timedelta(minutes=30))
-    resolved = []
-
-    def resolve(**kwargs):
-        resolved.append(kwargs["requested"])
-        if kwargs["requested"] == "custom:openai-proxy":
-            raise AuthError("expired", provider="custom:openai-proxy")
-        return {"provider": kwargs["requested"], "api_key": "x", "base_url": "https://example.invalid"}
-
-    monkeypatch.setattr("hermes_cli.runtime_provider.resolve_runtime_provider", resolve)
-    admitted = qr.admit(work(qr.Surface.CRON, ("job", "2026-12-07T13:00:00+00:00"), "cron", "cron_s"),
-                        CONFIG, db, reader(IN_WINDOW))
-    assert admitted.route is not None and admitted.route == SOL
-    cfg = {**CONFIG, "fallback_providers": [{"provider": "xai-oauth", "model": "grok-4.3"},
-                                            {"provider": "custom:claude-proxy", "model": "claude-opus-5-5"}]}
-    jc = scheduler._CronJobConfig(cfg=cfg, model=SOL.model, model_cfg={}, cron_default_provider=SOL.provider)
-    with pytest.raises(RuntimeError):
-        scheduler._resolve_job_runtime({"id": "job"}, "job", jc, qr.Fence(admitted.route, cfg))
-    assert "xai-oauth" not in resolved and "custom:claude-proxy" not in resolved
+    from gateway import session_cron
+    costs(claude=(1.0, 40))
+    serve(pool("sol", 0), pool("claude", 30))
+    token = session_cron._execution.set((None, "cron_s", "job", "2026-12-09T13:00:00+00:00"))
+    try:
+        jc = scheduler._CronJobConfig(cfg=CONFIG, model="gpt-6.2-sol", model_cfg={}, cron_default_provider=SOL_P)
+        setup = scheduler._CronAgentSetup()
+        paced = scheduler._admit_cron_route({"id": "job"}, "job", jc, setup, db)
+    finally:
+        session_cron._execution.reset(token)
+    assert (paced.cron_default_provider, paced.model) == (CLAUDE_P, "claude-sonnet-5-5")
+    assert setup.quota_pin.route == CLAUDE
+    assert setup.quota_chain == [{"provider": SOL_P, "model": "gpt-6.2-sol"}]
 
 
-def test_same_model_paid_fallback_sends_zero_requests():
-    from agent.route_binding import bind_route_entry
-    agent = _fenced_agent()
-    assert bind_route_entry(agent, {"provider": "custom:paid", "model": "gpt-6.2-sol"},
-                            "custom:paid", "gpt-6.2-sol") is None
+def test_a_cron_replay_off_the_edited_chain_takes_no_other_entrys_endpoint(db, serve):
+    from cron import scheduler
+    from gateway import session_cron
+    costs(claude=(1.0, 40))
+    serve(pool("sol", 0), pool("claude", 30))
+    # The edited mapping starts on an alias with its own endpoint and key (an alias with a base_url
+    # resolves to provider ``custom``), and no longer lists the admitted Claude entry.
+    routes = [{"provider": "custom", "model": "gpt-*", "family": "sol", "lane": "included"},
+              *CONFIG["quota_routing"]["routes"]]
+    edited = {**CONFIG, "quota_routing": {**CONFIG["quota_routing"], "routes": routes},
+              "model_aliases": {"solx": {"model": "gpt-6.2-sol", "provider": SOL_P,
+                                                   "base_url": "http://sol.invalid/v1", "api_key": "sol-only"}},
+              "delegation": {"backends": {"model_map": {"options": [
+                  {"name": "automation", "model": "solx", "fallback_providers": [{"provider": GLM_P, "model": "glm-5"}]}]}}}}
+    token = session_cron._execution.set((None, "cron_e", "job_e", "2026-12-09T14:00:00+00:00"))
+    try:
+        for config in (CONFIG, edited):  # the retry runs after the mapping dropped the admitted entry
+            jc = scheduler._CronJobConfig(cfg=config, model="gpt-6.2-sol", model_cfg={}, cron_default_provider=SOL_P)
+            paced = scheduler._admit_cron_route({"id": "job_e"}, "job_e", jc, scheduler._CronAgentSetup(), db)
+    finally:
+        session_cron._execution.reset(token)
+    assert (paced.cron_default_provider, paced.model) == (CLAUDE_P, "claude-sonnet-5-5")
+    assert (paced.route.base_url, paced.route.api_key) == ("", "")
 
 
-def test_grok_parent_child_after_reset_re_admits(db):
-    burn_state(IN_WINDOW)
-    parent = qr.admit(work(), CONFIG, db, reader(IN_WINDOW))
-    assert parent.route is not None and parent.route.family is qr.Family.GROK
-    after = RESET + timedelta(hours=1)
-    burn_state(after)
-    child = qr.Work(qr.Surface.DELEGATION, ("board", "t_1", "1", "deleg_x", "0"), "worker", "child", False, SOL,
-                    inherited_family=qr.Family.GROK)
-    assert qr.admit(child, CONFIG, db, reader(after)).route == SOL
-
-
-# ── execution id ───────────────────────────────────────────────────────────────────────────────
-
-def test_execution_id_header_leaves_prompt_cache_key_byte_for_byte():
-    agent = SimpleNamespace(_quota_execution_id="hx_1")
-    kwargs = {"prompt_cache_key": "cache-é-1", "extra_headers": {"x-hermes-execution-id": "stale"}}
-    out = qr.with_execution_id(agent, kwargs)
-    assert out["prompt_cache_key"] == kwargs["prompt_cache_key"]
-    assert out["extra_headers"] == {qr.EXECUTION_HEADER: "hx_1"}
-    assert qr.with_execution_id(SimpleNamespace(), kwargs) is kwargs
-
-
-# ── delegation call site ───────────────────────────────────────────────────────────────────────
-
-def _task_route(provider="custom:openai-proxy", model="gpt-6.2-sol", label="worker"):
+def _task_route(provider=SOL_P, model="gpt-6.2-sol", label="coder"):
     from tools.delegate_tool_routes import TaskRoute
     return TaskRoute(creds={"provider": provider, "model": model}, routing_cfg={}, label=label)
-
-
-def _parent(db, fence_route=None, key=("board", "t_1", "1")):
-    parent = SimpleNamespace(session_id="parent", _session_db=db, _quota_owner_key=key)
-    if fence_route is not None:
-        qr.install(parent, qr.AgentPin(fence_route, None, CONFIG, key))
-    return parent
 
 
 def _delegation(monkeypatch):
@@ -287,120 +567,152 @@ def _delegation(monkeypatch):
     return delegate_tool_quota.admit_child, resolved
 
 
-def test_delegation_child_admitted_to_grok_gets_its_own_pin(db, monkeypatch):
+def _parent(db):
+    return SimpleNamespace(session_id="parent", _session_db=db, _quota_owner_key=("board", "t_1", "1"))
+
+
+def test_each_delegation_child_is_its_own_admission_and_pins_are_untouched(db, serve, monkeypatch):
     admit_child, resolved = _delegation(monkeypatch)
-    burn_state(IN_WINDOW)
-    monkeypatch.setattr(qr, "read_quota_state", lambda cfg, store_ok: reader(IN_WINDOW)(store_ok))
+    costs(claude=(1.0, 40))
+    serve(pool("sol", 0), pool("claude", 30))
     parent = _parent(db)
-    route, kwargs = admit_child(parent, {"goal": "g", "option": "worker"}, 0, _task_route(), "deleg_a")
+    route, kwargs = admit_child(parent, {"goal": "g", "option": "coder"}, 0, _task_route(), "deleg_a")
     pin = kwargs["quota_admission"]
-    assert resolved == [("xai-oauth", "grok-4.3")] and route.creds["model"] == "grok-4.3"
-    assert pin.route.family is qr.Family.GROK and pin.owner_key == ("board", "t_1", "1", "deleg_a", "0")
-    _, sibling = admit_child(parent, {"goal": "g", "option": "worker"}, 1, _task_route(), "deleg_a")
+    assert resolved == [(CLAUDE_P, "claude-sonnet-5-5")] and route.creds["model"] == "claude-sonnet-5-5"
+    assert pin.route.family == "claude" and pin.owner_key == ("board", "t_1", "1", "deleg_a", "0")
+    _, sibling = admit_child(parent, {"goal": "g", "option": "coder"}, 1, _task_route(), "deleg_a")
     assert sibling["quota_admission"].execution_id != pin.execution_id
+    pinned = _task_route()
+    assert admit_child(parent, {"goal": "g", "model": "sol", "option": "coder"}, 0, pinned, "deleg_b") == (pinned, {})
+    attended = _task_route(label="attended")
+    assert admit_child(parent, {"goal": "g", "option": "attended"}, 0, attended, "deleg_b") == (attended, {})
 
 
-def test_delegation_alias_and_attended_role_are_untouched(db, monkeypatch):
-    admit_child, resolved = _delegation(monkeypatch)
-    burn_state(IN_WINDOW)
-    monkeypatch.setattr(qr, "read_quota_state", lambda cfg, store_ok: reader(IN_WINDOW)(store_ok))
-    route = _task_route()
-    assert admit_child(_parent(db), {"goal": "g", "model": "sol"}, 0, route, "deleg_b") == (route, {})
-    assert admit_child(_parent(db), {"goal": "g", "option": "attended"}, 0, _task_route(label="attended"),
-                       "deleg_b") == (_task_route(label="attended"), {})
-    assert resolved == []
+# ── billing-lane fence ─────────────────────────────────────────────────────────────────────────
+
+def _fenced_agent(route=SOL):
+    agent = SimpleNamespace(model=route.model, provider=route.provider, allow_billing_fallback=False)
+    qr.install(agent, qr.AgentPin(route, None, CONFIG))
+    return agent
 
 
-def test_delegation_child_of_grok_parent_after_reset_gets_the_non_grok_default(db, monkeypatch):
-    admit_child, resolved = _delegation(monkeypatch)
-    after = RESET + timedelta(hours=1)
-    burn_state(after)
-    monkeypatch.setattr(qr, "read_quota_state", lambda cfg, store_ok: reader(after)(store_ok))
-    grok = qr.grok_route(CONFIG)
-    route, kwargs = admit_child(_parent(db, grok), {"goal": "g", "option": "worker"}, 0, _task_route(), "deleg_c")
-    assert route.creds["model"] == "gpt-6.2-sol" and resolved == []
-    assert kwargs["quota_admission"].route == SOL
+def _worker_parent(db, tmp_path):
+    """A real worker store whose owner is the real ``child.reserve`` receipt transaction on ``db``."""
+    import os
+    from functools import partial
+    import psutil
+    import hermes_state_runtime as rt
+    from agent.runtime_session_store import RuntimeSessionStore
+    from gateway.session_worker_child import reserve_child_execution
+    from hermes_cli.process_identity import worker_birth
+    from tests.fakes.runtime_owner import begin_runtime_epoch
+    db.create_session("parent", source="kanban", profile_name="coder")
+    epoch = begin_runtime_epoch(db, instance_id="boot")
+    rt.register_worker_execution(db, epoch=epoch, execution_id="worker", session_id="parent", generation=0,
+                                 kind="compute", adoption_secret="private-fixture")
+    identity = {"profile_id": "home", "pid": os.getpid(), "birth": worker_birth(psutil.Process())}
+
+    def owner(method, **params):
+        handler = partial(reserve_child_execution, epoch=params["epoch"], execution_id=params["execution_id"],
+                          identity=identity, principal="local", limits=(100, 1), refused=None)
+        return rt.apply_worker_receipt(db, **{k: params[k] for k in (
+            "epoch", "execution_id", "session_id", "generation", "sequence", "operation", "payload")},
+            handlers={"child.reserve": handler})
+    scope = dict(epoch=epoch, execution_id="worker", session_id="parent", generation=0)
+    return RuntimeSessionStore(owner, scope, tmp_path / "outbox")
 
 
-# ── Kanban claim call site ─────────────────────────────────────────────────────────────────────
-
-def _kanban_call(db, override=None):
-    from gateway.session_kanban import _admit_kanban
-    connection = SimpleNamespace(authority=SimpleNamespace(profile_id="/p", db=db),
-                                 actor=SimpleNamespace(subject="owner"))
-    task = SimpleNamespace(id="t_k", model_override=override, provider_override=None)
-    policy = SimpleNamespace(provider=SOL.provider, model=SOL.model)
-    return _admit_kanban(connection, {"run_id": 7}, "board", task, policy, CONFIG)
-
-
-def test_kanban_claim_admits_and_the_worker_rebuilds_the_same_pin(db, monkeypatch):
-    burn_state(IN_WINDOW)
-    monkeypatch.setattr(qr, "read_quota_state", lambda cfg, store_ok: reader(IN_WINDOW)(store_ok))
-    payload = _kanban_call(db)
-    assert payload["route"]["family"] == "grok" and payload["owner_key"] == ["board", "t_k", "7"]
-    assert json.loads(json.dumps(payload)) == payload
-    pin = qr.pin_from_payload(payload, CONFIG)
-    assert pin.route == qr.grok_route(CONFIG) and pin.execution_id == payload["execution_id"]
-    burn_state(IN_WINDOW, fenced=False)
-    assert _kanban_call(db)["execution_id"] == payload["execution_id"]  # claim retry replays
-
-
-def test_kanban_card_override_is_never_managed(db):
-    assert _kanban_call(db, override="@sol") is None
-
-
-def test_refusal_never_leaves_delegation_on_grok(db, monkeypatch):
-    admit_child, resolved = _delegation(monkeypatch)
-    burn_state(IN_WINDOW, fenced=False)
-    monkeypatch.setattr(qr, "read_quota_state", lambda cfg, store_ok: reader(IN_WINDOW)(store_ok))
-    grok = _task_route("xai-oauth", "grok-4.3")
-    task = {"goal": "g", "option": "worker"}
-    with pytest.raises(qr.RouteRefused, match="no classified non-Grok default"):
-        admit_child(_parent(db), task, 0, grok, "deleg_refused")
-    assert resolved == []
-
-
-def test_managed_delegation_resolution_failure_never_returns_unfenced_route(db, monkeypatch):
+def test_a_worker_process_child_is_paced_and_recorded_by_its_owner(db, serve, monkeypatch, tmp_path):
     admit_child, _ = _delegation(monkeypatch)
-    burn_state(IN_WINDOW, fenced=False)
-    monkeypatch.setattr(qr, "read_quota_state", lambda cfg, store_ok: reader(IN_WINDOW)(store_ok))
+    costs(claude=(1.0, 40))
+    serve(pool("sol", 0), pool("claude", 30))
+    store = _worker_parent(db, tmp_path)
+    parent = SimpleNamespace(session_id="parent", _session_db=store, _quota_owner_key=("board", "t_w", "1"))
+    children = []
+    try:
+        route, kwargs = admit_child(parent, {"goal": "g", "option": "coder"}, 0, _task_route(), "deleg_w")
+        children.append(kwargs["child_session_db"])
+        child_sid = kwargs["child_session_db"].reserved_session_id
+        pin = kwargs["quota_admission"]
+        assert pin.route == CLAUDE and route.creds["model"] == "claude-sonnet-5-5" and "session_id" not in kwargs
+        row = qr.lookup(db, qr.admission_key(qr.Surface.DELEGATION, ("board", "t_w", "1", "deleg_w", "0")), child_sid)
+        assert row["execution_id"] == pin.execution_id and row["reason"].startswith("pace:paced")
+        # The owner charged it: a 30-point gap at 1 point a session closes as the fan-out lands.
+        for index in range(1, 40):
+            _, more = admit_child(parent, {"goal": "g", "option": "coder"}, index, _task_route(), "deleg_w")
+            children.append(more["child_session_db"])
+        families = [c.quota_admission["route"]["family"] for c in children]
+        assert 20 <= families.count("claude") <= 30 and families.count("sol") >= 10
+    finally:
+        for child in children:
+            child._outbox_owner.close()
+        store._outbox_owner.close()
 
-    def unresolved(*args):
-        raise ValueError("unavailable test provider")
 
-    monkeypatch.setattr("tools.delegate_tool_routes.route_for_config", unresolved)
-    with pytest.raises(ValueError, match="unavailable test provider"):
-        admit_child(_parent(db, SOL), {"goal": "g", "option": "worker"}, 0,
-                    _task_route("xai-oauth", "grok-4.3"), "deleg_failed")
+def test_init_fallback_chain_keeps_included_lanes_only():
+    from agent.agent_init_fallback import _pin_init_fallbacks
+    chain = [
+        {"provider": CLAUDE_P, "model": "claude-sonnet-5-5"},
+        {"provider": "custom:paid", "model": "gpt-6.2-sol"},
+        {"provider": "unknown", "model": "gpt-6.2-sol"},
+        {"provider": SOL_P, "model": "gpt-6.2-sol"},
+    ]
+    assert _pin_init_fallbacks(_fenced_agent(), chain, False) == [chain[0], chain[3]]
 
 
-def test_delegation_durable_resume_keeps_admission_after_reset(db, monkeypatch):
-    from tools.delegate_tool_continue import _durable_spec
-    from tools.delegate_tool_quota import resume_pin
-    from tools.delegate_tool_resumable import _spec
+def test_mid_turn_and_init_binds_refuse_a_paid_entry():
+    from agent.agent_init_fallback import _bind_init_fallback
+    from agent.route_binding import bind_route_entry
+    agent = _fenced_agent()
+    assert _bind_init_fallback(agent, "custom:paid", "gpt-6.2-sol", None) == (False, False)
+    assert bind_route_entry(agent, {"provider": "custom:paid", "model": "gpt-6.2-sol"},
+                            "custom:paid", "gpt-6.2-sol") is None
+
+
+def test_explicit_model_switch_clears_the_fence():
+    agent = _fenced_agent()
+    qr.clear_fence(agent)
+    assert qr.recovery_allowed(agent, "custom:paid", "gpt-6.2-sol")
+
+
+# ── mapping lint gate ──────────────────────────────────────────────────────────────────────────
+
+def test_a_hand_edited_failing_mapping_blocks_every_surface_and_starts_on_no_entry(db, serve, monkeypatch):
+    costs(claude=(1.0, 40))
+    serve(pool("sol", 0), pool("claude", 30))
+
+    def lint(name, entry, config):
+        return ["fallback chain is not cost ordered"] if name == "coder" else []
 
     admit_child, _ = _delegation(monkeypatch)
-    burn_state(IN_WINDOW)
-    monkeypatch.setattr(qr, "read_quota_state", lambda cfg, store_ok: reader(IN_WINDOW)(store_ok))
-    parent = _parent(db)
-    route, kwargs = admit_child(parent, {"goal": "g", "option": "worker"}, 0, _task_route(), "deleg_resume")
-    admitted = kwargs["quota_admission"]
-    child = SimpleNamespace(session_id=kwargs["session_id"], model=route.creds["model"],
-                            _delegate_resume={"route": route, "quota_admission": qr.pin_payload(admitted)})
-    record = json.loads(json.dumps(_spec(child)))
-    burn_state(RESET + timedelta(hours=1), fenced=False)
-    spec, err = _durable_spec("child", record, parent)
-    assert err is None and spec is not None
-    pin, rebuilt = resume_pin(spec, parent, spec["route"])
-    assert pin == admitted
-    assert rebuilt.creds["model"] == admitted.route.model
-    assert pin.route is not None and not qr.Fence(pin.route, pin.config).allows(SOL.provider, SOL.model)
+    km.register_lint(lint)
+    try:
+        with pytest.raises(km.MappingError, match="fails the mapping lint"):
+            qr.chain_for_mapping("coder", CONFIG)
+        with pytest.raises(km.MappingError, match="fails the mapping lint"):
+            _kanban_call(db)
+        with pytest.raises(km.MappingError, match="fails the mapping lint"):
+            admit_child(_parent(db), {"goal": "g", "option": "coder"}, 0, _task_route(), "deleg_lint")
+        assert qr.chain_for_mapping("solo", CONFIG).name == "solo"  # other mappings are untouched
+    finally:
+        km.unregister_lint(lint)
+    assert qr.lookup(db, qr.admission_key(qr.Surface.KANBAN, ("board", "t_k", "7")), None) is None
+    assert qr.chain_for_mapping("coder", CONFIG).name == "coder"
 
 
-@pytest.mark.parametrize("malformed", [None, 42, {"grok": {"records": []}}])
-def test_malformed_burn_state_uses_fenced_default(db, malformed):
-    burn_state(IN_WINDOW)
-    path = get_hermes_home() / "state" / "quota-burn" / "state.json"
-    path.write_text(json.dumps({"pools": malformed, "writes_fenced": True}))
-    admitted = qr.admit(work(), CONFIG, db, reader(IN_WINDOW))
-    assert admitted.route == SOL
+# ── execution id and the cache key ─────────────────────────────────────────────────────────────
+
+def test_a_provider_pick_leaves_prompt_cache_key_and_body_byte_for_byte(db, serve):
+    costs(claude=(1.0, 40))
+    request = {"model": "m", "input": [{"role": "user", "content": "héllo"}], "prompt_cache_key": "cache-é-1"}
+    serve(pool("sol", 0), pool("claude", 0))
+    unpaced = qr.admit(chain_work(key=("b", "t_u", "1"), session_id="s_u"), CONFIG, db)
+    serve(pool("sol", 0), pool("claude", 30))
+    paced = qr.admit(chain_work(key=("b", "t_p", "1"), session_id="s_p"), CONFIG, db)
+    assert unpaced.route == SOL and paced.route == CLAUDE
+    sent = [qr.with_execution_id(SimpleNamespace(_quota_execution_id=a.execution_id), {**request, "extra_headers": {}})
+            for a in (unpaced, paced)]
+    assert [json.dumps(s["prompt_cache_key"]) for s in sent] == [json.dumps(request["prompt_cache_key"])] * 2
+    assert [{k: v for k, v in s.items() if k != "extra_headers"} for s in sent] == [request, request]
+    assert sent[0]["extra_headers"][qr.EXECUTION_HEADER] != sent[1]["extra_headers"][qr.EXECUTION_HEADER]
+    assert qr.with_execution_id(SimpleNamespace(), request) is request

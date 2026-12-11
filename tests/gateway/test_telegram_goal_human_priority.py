@@ -300,3 +300,54 @@ async def test_typed_message_passes_queued_goal_burst_after_preempting_first(top
     started = [r['timestamp'] for r in receipts if r['event'] == 'agent_start' and r['message_id'] == 'new']
     assert len(started) == 1
     assert 0 <= started[0] - received < 30
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('busy_mode', ['queue', 'steer'])
+async def test_typed_message_passes_queued_kanban_wake(topic, monkeypatch, busy_mode):
+    """A running wake that cannot take a steer yields, then the queue favors the human."""
+    from gateway.session_automation import admit_route_wake
+
+    runner, adapter, _, source, key, rows = topic
+    runner._busy_input_mode = runner._busy_text_mode = busy_mode
+    wake_running, cut = asyncio.Event(), asyncio.Event()
+    starts = []
+    interrupts = []
+
+    class Machine:
+        def interrupt(self, *args, **kwargs):
+            interrupts.append(kwargs.get('tool_reason'))
+            cut.set()
+
+        def get_activity_summary(self):
+            return {}
+
+    async def run_agent(*args, **kwargs):
+        turn = runner._session_state(key).turn
+        event = turn.event
+        starts.append('wake' if event.internal else event.message_id)
+        if event.internal and not wake_running.is_set():
+            turn.agent = Machine()
+            wake_running.set()
+            await cut.wait()
+            return {'final_response': '', 'messages': [], 'interrupted': True,
+                    'interrupt_source': 'gateway_user_turn_preemption', 'api_calls': 1}
+        return {'final_response': 'Reply', 'messages': [], 'api_calls': 0}
+
+    monkeypatch.setattr(runner, '_run_agent', run_agent)
+    monkeypatch.setattr('gateway.wake.automatic_route_available', AsyncMock(return_value=True))
+    await adapter.handle_message(MessageEvent(text='Seed the topic', source=source, message_id='seed'))
+    await async_wait_until(lambda: rows() and rows()[0]['status'] == 'terminal' and not adapter._background_tasks,
+                           timeout=10, what='seed delivered')
+    assert await admit_route_wake(runner, adapter, source, '[kanban] Task t_1 gave up', 'kanban-wake')
+    await asyncio.wait_for(wake_running.wait(), 5)
+    assert await admit_route_wake(runner, adapter, source, '[kanban] Task t_2 gave up', 'kanban-wake')
+    assert len(rows()) == 3 and rows()[-1]['status'] == 'queued'
+    await adapter.handle_message(MessageEvent(text='Answer me', source=source, message_id='user',
+                                              reply_expected=True))
+    await asyncio.wait_for(cut.wait(), 5)
+    await async_wait_until(lambda: len(rows()) == 4 and all(row['status'] == 'terminal' for row in rows()),
+                           timeout=5, what='all admissions settled')
+    assert interrupts == ['gateway user turn preemption']
+    assert starts == ['seed', 'wake', 'user', 'wake']
+    assert [row['outcome'] for row in rows() if row['request_id'] == 'user'] == ['completed']

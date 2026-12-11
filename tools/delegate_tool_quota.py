@@ -28,14 +28,13 @@ def _parent_key(parent_agent: Any) -> tuple[str, ...]:
     return ("session", sid) if sid else ()
 
 
-def _default(route: Any, parent_agent: Any, config: Mapping[str, Any]) -> Optional[qr.Route]:
-    own = qr.route_for(str(route.creds.get("provider") or ""), str(route.creds.get("model") or ""), config)
-    fence = getattr(parent_agent, "_quota_fence", None)
-    parent = fence.route if isinstance(fence, qr.Fence) else None
-    # A Sol or Claude parent's family carries to an eligible child; a Grok parent's never does.
-    if parent is not None and parent.family is not qr.Family.GROK and (own is None or own.family is not parent.family):
-        return parent
-    return own
+def _chain(route: Any, task: Mapping[str, Any], config: Mapping[str, Any]) -> qr.MappingChain:
+    """The delegation role's mapping chain when it names one, else the child's own single route."""
+    from hermes_cli.kanban_mapping import mapping_names
+    option = task.get("option")
+    if isinstance(option, str) and option in mapping_names(config):
+        return qr.chain_for_mapping(option, config, str(route.creds.get("provider") or ""))
+    return qr.single_chain(str(route.creds.get("provider") or ""), str(route.creds.get("model") or ""), config, _role(task, route))
 
 
 def resolve_pin(route: Any, target: qr.Route, parent_agent: Any) -> Any:
@@ -50,7 +49,7 @@ def resolve_pin(route: Any, target: qr.Route, parent_agent: Any) -> Any:
         raise qr.RouteRefused(f"Delegation resolver did not preserve the admitted route {target.provider}/{target.model}")
     if route is None:
         return resolved
-    return replace(route, creds=resolved.creds, routing_cfg=resolved.routing_cfg)
+    return replace(route, creds=resolved.creds, routing_cfg=resolved.routing_cfg, reasoning_effort=target.reasoning_effort)
 
 
 def admit_child(parent_agent: Any, task: Mapping[str, Any], index: int, route: Any,
@@ -62,27 +61,63 @@ def admit_child(parent_agent: Any, task: Mapping[str, Any], index: int, route: A
         return route, {}
     explicit = bool(task.get("model")) or route.profile_home is not None
     role = _role(task, route)
-    if explicit or role not in qr.ELIGIBLE_ROLES:
+    if explicit:
         return route, {}
-    default = _default(route, parent_agent, config)
+    chain = _chain(route, task, config)
     parent_key = _parent_key(parent_agent)
-    from agent.runtime_session_store import is_worker_process
-    # A worker process's child session is reserved by the gateway owner during build, so its id is
-    # unknown here: no session id means no Grok admission (the default still installs).
-    session_id = None if is_worker_process() else _new_session_id()
     key = (*parent_key, deleg_id, str(index)) if parent_key and deleg_id else ()
-    fence = getattr(parent_agent, "_quota_fence", None)
-    inherited = fence.route.family if isinstance(fence, qr.Fence) else None
-    work = qr.Work(qr.Surface.DELEGATION, key, role, session_id, explicit, default, inherited)
     db = getattr(parent_agent, "_session_db", None)
-    admitted = qr.admit(work, config, db, lambda ok: qr.read_quota_state(config, store_ok=ok))
-    target = qr.require_route(admitted)
-    pin = qr.agent_pin(admitted, config, key)
-    route = resolve_pin(route, target, parent_agent)
+    from agent.runtime_session_store import RuntimeSessionStore, is_worker_process
+    worker = is_worker_process() or isinstance(db, RuntimeSessionStore)
+    session_id = None if worker else _new_session_id()
+    work = qr.Work(qr.Surface.DELEGATION, key, role, session_id, explicit, chain.routes, chain.band)
+    store = None
+    if worker:
+        admitted, store = _admit_worker_child(work, config, db, parent_agent)
+    else:
+        admitted = qr.admit(work, config, db)
+    try:
+        target = qr.require_route(admitted)
+        if target is None:
+            return route, ({"child_session_db": store} if store is not None else {})
+        pin = qr.agent_pin(admitted, config, key)
+        route = resolve_pin(route, target, parent_agent)
+    except BaseException:
+        if store is not None:
+            store.close()
+        raise
+    if pin is not None and len(chain.entries) > 1:
+        earlier = chain.routes[:chain.index_of(target) or 0]
+        pin = replace(pin, skipped=tuple((r.provider, r.model, "provider pacing" if r.lane is qr.Lane.INCLUDED
+                                         else "not included") for r in earlier))
+        route = replace(route, routing_cfg={**route.routing_cfg, "fallback_providers": chain.fallbacks(target)})
     kwargs: dict[str, Any] = {"quota_admission": pin}
     if session_id:
         kwargs["session_id"] = session_id
+    if store is not None:
+        kwargs["child_session_db"] = store
     return route, kwargs
+
+
+def _admit_worker_child(work: qr.Work, config: Mapping[str, Any], db: Any, parent_agent: Any,
+                        ) -> tuple[qr.Admitted, Any]:
+    """A worker cannot mint its child's session: the gateway owner does, at ``child.reserve``. The child's
+    pace pick rides that reservation and the owner records it in the same transaction, so a worker's
+    fan-out is paced and charged to burst control like any other start. Returns the admission and the
+    reserved store (None when the child is not managed or the parent is private)."""
+    unmanaged = qr.unmanaged_admission(work, config)
+    if unmanaged is not None:
+        return unmanaged, None
+    from agent.incognito import is_incognito
+    from agent.runtime_session_store import RuntimeSessionStore
+    private = getattr(parent_agent, "incognito", False) is True or is_incognito(getattr(parent_agent, "session_id", None))
+    if not work.key or private or not isinstance(db, RuntimeSessionStore):
+        return qr.Admitted(work.default, "no_execution_identity", None), None
+    from agent.runtime_session_child import reserve_child_store
+    store = reserve_child_store(db, qr.child_request(work, config))
+    if store.quota_admission is None:
+        return qr.Admitted(work.default, "store_down", None), store
+    return qr.child_admitted(store.quota_admission), store
 
 
 def resume_pin(spec: Mapping[str, Any], parent_agent: Any, route: Any = None) -> tuple[qr.AgentPin, Any]:
@@ -91,7 +126,13 @@ def resume_pin(spec: Mapping[str, Any], parent_agent: Any, route: Any = None) ->
     pin = qr.pin_from_payload(spec.get("quota_admission"), _full_config())
     if pin is None or pin.route is None or not qr.Fence(pin.route, pin.config).allows(pin.route.provider, pin.route.model):
         raise qr.RouteRefused("The delegated session's admitted route is no longer available")
-    return pin, resolve_pin(route, pin.route, parent_agent)
+    resolved = resolve_pin(route, pin.route, parent_agent)
+    request = spec.get("route_request") or resolved.request or {}
+    if name := request.get("option"):
+        chain = qr.chain_for_mapping(name, pin.config, pin.route.provider)
+        resolved = replace(resolved, request=request, routing_cfg={**resolved.routing_cfg,
+                           "fallback_providers": chain.fallbacks(pin.route)})
+    return pin, resolved
 
 
 def _new_session_id() -> str:

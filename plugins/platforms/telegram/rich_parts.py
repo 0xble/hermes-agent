@@ -25,6 +25,7 @@ from typing import Any, Optional, Sequence
 
 from gateway.platforms.base import SendResult
 from gateway.platforms.helpers import TABLE_SEPARATOR_RE
+from plugins.platforms.telegram.reply_anchor import REPLY_ANCHOR_KEY, carry_reply_anchor
 from plugins.platforms.telegram.rich_markdown import closes_fence, fence_opener
 
 logger = logging.getLogger(__name__)
@@ -290,15 +291,22 @@ async def _deliver_parts(
 ) -> Optional[SendResult]:
     """Send *parts* as rich messages after the ones already in *sent* (appending each that lands).
     ``None`` only when nothing is in the chat yet and the first part found rich unavailable."""
+    # Only a fresh delivery's first part carries the reaction anchor (a resumed tail never does), so one
+    # name binds the whole reply through the first part's message id.
+    first_anchor = None
     for index, part in enumerate(parts):
         # Only the first part of the reply anchors it; later parts continue the same reply in order.
-        result = await adapter._try_send_rich(chat_id, part, None if sent else reply_to, metadata)
+        anchor_ok = not sent and index == 0
+        result = await adapter._try_send_rich(chat_id, part, None if sent else reply_to, metadata, anchor_ok=anchor_ok)
+        if anchor_ok and result is not None and result.success:
+            first_anchor = _delivered_anchor(result)
         if result is None and not sent:
             return None  # nothing delivered — the legacy path may own the whole message
         if result is None:
             # A later part was refused for good (or rich went away): its text never reached the chat,
             # so the rest goes out as MarkdownV2 after the parts already shown, never re-sending them.
-            return await _send_legacy_tail(adapter, chat_id, parts[index:], sent, metadata, whole=whole)
+            return await _send_legacy_tail(adapter, chat_id, parts[index:], sent, metadata, whole=whole,
+                                           anchor=first_anchor)
         if not result.success:
             raw = result.raw_response if isinstance(result.raw_response, dict) else {}
             if raw.get("delivery_uncertain") and index + 1 < len(parts):
@@ -308,12 +316,19 @@ async def _deliver_parts(
                     _legacy_chunks(adapter, _BLOCK_SEPARATOR.join(parts[index + 1:])))}
             if not sent:
                 return result  # nothing landed: the caller's normal retry still owns the message
-            return _partial_failure(result, sent, total, rest=parts[index:])
+            return carry_reply_anchor(_partial_failure(result, sent, total, rest=parts[index:]), first_anchor)
         sent.append(result)
     logger.info("Telegram: delivered an oversized rich message in %d parts", total)
-    return SendResult(
-        success=True, message_id=sent[0].message_id,
-        raw_response={"message_ids": [r.message_id for r in sent if r.message_id is not None]})
+    raw: dict[str, Any] = {"message_ids": [r.message_id for r in sent if r.message_id is not None]}
+    if first_anchor:
+        raw[REPLY_ANCHOR_KEY] = first_anchor
+    return SendResult(success=True, message_id=sent[0].message_id, raw_response=raw)
+
+
+def _delivered_anchor(result: SendResult) -> Optional[dict[str, Any]]:
+    raw = result.raw_response if isinstance(result.raw_response, dict) else {}
+    anchor = raw.get(REPLY_ANCHOR_KEY)
+    return dict(anchor) if isinstance(anchor, dict) else None
 
 
 async def resume_rich_parts(adapter: Any, chat_id: str, result: SendResult,
@@ -362,7 +377,7 @@ async def edit_rich_parts(
     sent = [SendResult(success=True, message_id=str(message_id))]
     for part in parts[1:]:
         previous_id = sent[-1].message_id
-        outcome = await adapter._try_send_rich(chat_id, part, previous_id, metadata)
+        outcome = await adapter._try_send_rich(chat_id, part, previous_id, metadata, anchor_ok=False)
         if outcome is None:
             tail = await _send_legacy_tail(adapter, chat_id, parts[len(sent):], sent, metadata)
             if tail.success:
@@ -437,7 +452,7 @@ def _legacy_chunks(adapter: Any, text: str) -> list[str]:
 
 async def _send_legacy_tail(
     adapter: Any, chat_id: str, rest: list[str], sent: list[SendResult], metadata: Optional[dict[str, Any]],
-    whole: Optional[str] = None,
+    whole: Optional[str] = None, anchor: Optional[dict[str, Any]] = None,
 ) -> SendResult:
     """Deliver the rich parts *rest* (none of them in the chat) as MarkdownV2 chunks after the
     parts in *sent*, through the adapter's partial-send resume: same lock, flood window, retries
@@ -450,12 +465,12 @@ async def _send_legacy_tail(
         from gateway.platforms.helpers import hand_off_split
         if as_file := await hand_off_split(adapter, chat_id, whole, len(chunks), delivered, metadata=metadata):
             return as_file
-    pending = SendResult(success=False, raw_response={
+    pending = carry_reply_anchor(SendResult(success=False, raw_response={
         "undelivered_chunks": chunks,
-        "delivered_message_ids": delivered})
+        "delivered_message_ids": delivered}), anchor)
     result = await adapter._resume_partial_send(chat_id, pending, reply_to=None, metadata=metadata)
     if result is None:  # nothing to resume over (no bot): report the honest partial
-        return _partial_failure(None, sent, len(sent) + len(rest))
+        return carry_reply_anchor(_partial_failure(None, sent, len(sent) + len(rest)), anchor)
     return result
 
 

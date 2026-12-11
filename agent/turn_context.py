@@ -706,7 +706,7 @@ _PER_TURN_RESET_STATE: tuple[tuple[str, Any], ...] = (
     ("_harness_metrics_turn", None),
     ("_iteration_budget_warning_injected", False),
     ("_run_budget_wrapup_injected", False), ("_verification_stop_nudges", 0),
-    ("_pre_verify_nudges", 0), ("_lsp_turn_end_notes", 0),
+    ("_pre_verify_nudges", 0), ("_lsp_turn_end_notes", 0), ("_promise_stop_nudges", 0),
 )
 
 
@@ -1302,6 +1302,8 @@ def build_turn_context(
     agent._turn_independent_attempt_active = False
     agent._turn_independent_attempt_requested = False
     agent._turn_fallback_chain_exhausted = False
+    from agent.attended_reset_wait import reset_turn_state as _reset_attended_wait
+    _reset_attended_wait(agent)
     agent._restore_primary_runtime()
     _publish_runtime_main(agent)
     _refresh_mcp_tools_between_turns(agent)

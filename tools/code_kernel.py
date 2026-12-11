@@ -107,6 +107,13 @@ def _scan_edited_modules(report):
 
 def run_cell(request, execution_count):
     """Exec one cell; returns (response payload, FULL stdout text)."""
+    # The calling turn's session identity, bound per cell (None unsets): processes the cell
+    # spawns attribute to the session that ran it, not the one that spawned the kernel.
+    for name, value in (request.get("env") or {}).items():
+        if value is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = value
     out, err = io.StringIO(), io.StringIO()
     status, trace = "ok", ""
     # An imported module keeps the code it was loaded with: name the ones edited on disk since
@@ -1337,7 +1344,9 @@ def _run_cell(kernel: SessionKernel, key: tuple, code: str, *, task_id: str, chi
             kernel.cell_authority = authority
             _log_kernel_lifecycle(kernel, "cell_start", task_id=task_id, caller=kernel.current_caller, reason="execute")
             started = True
-            kernel.proc.stdin.write((json.dumps({"id": uuid.uuid4().hex, "code": code}) + "\n").encode("utf-8"))
+            from tools.code_execution_env import session_identity_env
+            request = {"id": uuid.uuid4().hex, "code": code, "env": session_identity_env(session_id)}
+            kernel.proc.stdin.write((json.dumps(request) + "\n").encode("utf-8"))
             kernel.proc.stdin.flush()
             status, payload = _await_cell(kernel, timeout, is_interrupted)
             result = _cell_result(

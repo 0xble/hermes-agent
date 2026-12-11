@@ -20,7 +20,7 @@ or day date, never the entry's original mtime. `hermes doctor` excludes `.scratc
 unpruned-cache warning and reports stuck held entries. A JSONL manifest at
 `<UTC-date>/manifest.jsonl` records the original path, apparent tree size, source mtime, prune
 timestamp, and holding path. Entries live under `entries/` so no scratch entry name can collide
-with the manifest. A later pass purges held entries older than seven days and appends a `purged`
+with the manifest. A later pass purges held entries older than two days and appends a `purged`
 record; it never rewrites or deletes the manifest. A failed manifest read leaves both the
 manifest and that day's held entries untouched. Manifests remain as append-only audit history even
 after all their entries are purged. Holding-dir cleanup uses an explicit bottom-up stack (Python
@@ -28,7 +28,7 @@ after all their entries are purged. Holding-dir cleanup uses an explicit bottom-
 are unlinked as links and never traversed. A held subtree that cannot be removed is tracked with
 the existing stuck-entry state outside `entries/` and is not retried every pass.
 
-The seven-day purge is the point at which a held linked worktree is actually gone; until then,
+The two-day purge is the point at which a held linked worktree is actually gone; until then,
 its git registration is intentionally left intact. If an operator restores a held linked worktree
 manually, run `git worktree repair` in the containing repository if Git needs the registration
 repaired. Do not run `git worktree prune` before purge, or it can discard the registration needed
@@ -50,12 +50,12 @@ by the 24-hour prune. The selected route reuses Fleet's already-published matchi
 after the 2026-11-13 switch cutover is the activation point; the switch freeze's scratch-prune
 hold covers the interval before promotion.
 
-Preserve the same-volume rename boundary, no-follow behavior, seven-day purge, manifest fields,
+Preserve the same-volume rename boundary, no-follow behavior, two-day purge, manifest fields,
 existing pins, enabled-job matching, and fail-closed handling when syncing upstream. Restore is
-manual: move a held entry back to its recorded original path before the seven-day purge.
+manual: move a held entry back to its recorded original path before the two-day purge.
 
 Contract tests: `tests/test_scratch_dir.py::test_prune_moves_expired_entry_to_restorable_holding_dir`
-  `tests/test_scratch_dir.py::test_prune_purges_holding_entries_after_seven_days`
+  `tests/test_scratch_dir.py::test_prune_purges_holding_entries_after_two_days`
   `tests/test_scratch_dir.py::test_holding_dir_resolves_beside_symlink_target_outside_scratch`
   `tests/test_scratch_dir.py::test_prune_symlinked_scratch_avoids_cross_device_rename`
   `tests/test_scratch_dir.py::test_holding_directories_are_always_private_regardless_of_home_mode`

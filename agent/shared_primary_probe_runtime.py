@@ -59,14 +59,19 @@ def _builtin_base_url(provider: str) -> str:
         return ""
 
 
-def fallback_route_is_active(provider, base_url, model) -> bool:
+def fallback_route_shared_cooldown(provider, base_url, model):
+    """The route's active shared cooldown record, or None when no record holds it."""
     from agent.shared_primary_cooldown import active_cooldown, canonical_route
     resolved_base_url = (
         str(base_url or "").strip()
         or _configured_base_url(provider, model)
         or _builtin_base_url(provider)
     )
-    return bool(active_cooldown(canonical_route((provider, resolved_base_url, model))))
+    return active_cooldown(canonical_route((provider, resolved_base_url, model)))
+
+
+def fallback_route_is_active(provider, base_url, model) -> bool:
+    return bool(fallback_route_shared_cooldown(provider, base_url, model))
 
 
 def primary_probe_lease_seconds(agent) -> float:
