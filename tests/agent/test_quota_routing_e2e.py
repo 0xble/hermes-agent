@@ -738,19 +738,25 @@ def test_the_users_slash_model_clears_the_fence_on_the_cached_agent():
 
 # ── durable-pin contract: detached cron, 24h abandonment ───────────────────────────────────────
 
-def _worker_owner_store(db, tmp_path):
-    """A worker store whose owner runs the real ``worker.persist`` mutation transaction on ``db``."""
+def _worker_owner_store(db, tmp_path, unanswered=0):
+    """A worker store whose owner runs the real ``worker.persist`` mutation transaction on ``db``. The first
+    ``unanswered`` calls get no answer, as when the owner link drops."""
     import os
     import psutil
     import hermes_state_runtime as rt
-    from agent.runtime_session_store import RuntimeSessionStore
+    from agent.runtime_session_store import RuntimeSessionStore, WorkerAnswerTimeout
     from tests.fakes.runtime_owner import begin_runtime_epoch
     db.create_session("cron_w", source="cron", profile_name="default")
     epoch = begin_runtime_epoch(db, instance_id="boot")
     rt.register_worker_execution(db, epoch=epoch, execution_id="cron-exec", session_id="cron_w", generation=0,
                                  kind="compute", adoption_secret="private-fixture")
 
+    silent = [unanswered]
+
     def owner(method, **params):
+        if silent[0]:
+            silent[0] -= 1
+            raise WorkerAnswerTimeout("no answer from the owner")
         return rt.mutate_worker_execution(db, **{k: params[k] for k in (
             "epoch", "execution_id", "session_id", "generation", "sequence", "operation", "payload")})
     scope = dict(epoch=epoch, execution_id="cron-exec", session_id="cron_w", generation=0)
@@ -796,6 +802,44 @@ def test_a_replay_after_24h_reuses_the_execution_and_unreferenced_rows_are_aband
     gone = qr.admission_key(qr.Surface.KANBAN, ("board", "t_gone", "1"))
     assert db._read_one("SELECT outcome FROM quota_admissions WHERE admission_key=?", (gone,))[0] == "abandoned"
     assert other.execution_id != first.execution_id
+
+
+def test_an_unanswered_owner_admission_starts_on_the_first_entry_and_never_wedges_the_worker(db, serve, tmp_path):
+    costs(claude=(1.0, 40))
+    serve(pool("sol", 0), pool("claude", 30))
+    store = _worker_owner_store(db, tmp_path, unanswered=1)
+    try:
+        down = qr.admit(chain_work(key=("board", "t_w", "1"), session_id="cron_w"), CONFIG, store)
+        assert down.route == SOL and down.reason == "store_down"
+        store.flush_token_counts()  # a mandatory write behind the fallback still lands (it raised before)
+        store.append_message("cron_w", "user", "hello")
+        assert not store.journal["pending"] and store.failure is None
+    finally:
+        store._outbox_owner.close()
+    assert db._read_one("SELECT COUNT(*) FROM quota_admissions")[0] == 1  # the resend settled the pick
+
+
+def test_a_refused_child_admission_starts_on_the_first_entry(db, tmp_path, monkeypatch):
+    from tools import delegate_tool_quota
+    work = chain_work(key=("board", "t_w", "1", "deleg_r", "0"), session_id=None, surface=qr.Surface.DELEGATION)
+    parent = SimpleNamespace(session_id="parent", incognito=False)
+    store = _worker_parent(db, tmp_path)
+    try:
+        for answer, reason in (({"refused": "foreign_owner"}, "foreign_owner"), ({"refused": "invalid_request"}, "store_down")):
+            monkeypatch.setattr("agent.runtime_session_child.reserve_child_store",
+                                lambda *_a, answer=answer: SimpleNamespace(quota_admission=answer))
+            admitted, _ = delegate_tool_quota._admit_worker_child(work, CONFIG, store, parent)
+            assert (admitted.route, admitted.reason) == (SOL, reason)
+    finally:
+        store._outbox_owner.close()
+
+
+def test_an_admission_is_stamped_used_when_it_is_recorded(db, serve):
+    costs(claude=(1.0, 40))
+    serve(pool("sol", 0), pool("claude", 30))
+    qr.admit(chain_work(), CONFIG, db)
+    stamps = db._read_one("SELECT decided_at, last_used_at FROM quota_admissions")
+    assert stamps[1] == stamps[0]  # the 24 hours run from the admission, never from a NULL
 
 
 # ── mapping lint gate ──────────────────────────────────────────────────────────────────────────

@@ -48,8 +48,8 @@ A logical execution is:
   the gateway owner, which hosts the table. When the store is down, the session starts on the
   mapping's first entry.
 - **Billing-lane fence.** Every automatic recovery path refuses a credential whose lane is not
-  `included`, so a paced session falls back along its mapping chain but never to a paid entry. An
-  the user's own `/model` is an override and clears the fence. Automatic switches, such as a wire
+  `included`, so a paced session falls back along its mapping chain but never to a paid entry. The
+  user's own `/model` is an override and clears the fence. Automatic switches, such as a wire
   change or an attended switch, keep it.
 - **Execution id.** On providers that opt in with `hermes_request_class: true`, Hermes sends
   `X-Hermes-Execution-Id` with the admission's id. The id also rides auxiliary requests (compression, titles) and is dropped on a redirect with the
