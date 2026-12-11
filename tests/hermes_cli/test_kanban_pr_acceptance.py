@@ -3,6 +3,7 @@ import json
 import os
 import sys
 import threading
+from urllib.parse import parse_qs, urlsplit
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
@@ -380,7 +381,9 @@ def queue(tmp_path, monkeypatch):
             elif "/commits/" in path and path.endswith("/pulls"):
                 value = [state["commit_pulls"]]
             elif path.endswith("/pulls"):
-                value = state["listed_pulls"]
+                # created-desc pages of 100, like GitHub's pulls list
+                page = int(parse_qs(urlsplit(self.path).query).get("page", ["1"])[0])
+                value = state["listed_pulls"][(page - 1) * 100: page * 100]
             elif "/actions/runs/" in path:
                 value = state["run_meta"].get(path.split("/")[-1], {})
             elif "/rules/branches/" in path or path.endswith("/statuses"):
@@ -389,8 +392,9 @@ def queue(tmp_path, monkeypatch):
                 sha = path.split("/")[-2]
                 runs = [{"id": 10 * i + 1, "name": name, "head_sha": state.get("run_sha", sha),
                          "app": {"id": app}, "status": "in_progress" if c is None else "completed",
-                         "conclusion": c, "html_url": state["urls"].get(sha, f"https://github.com/acme/repo/runs/{i}")}
-                        for i, (name, c, app) in enumerate(state["runs"].get(sha, []))]
+                         "conclusion": c,
+                         "html_url": (url[0] if url else state["urls"].get(sha, f"https://github.com/acme/repo/runs/{i}"))}
+                        for i, (name, c, app, *url) in enumerate(state["runs"].get(sha, []))]
                 value = [{"total_count": len(runs), "check_runs": runs}]
             elif "/compare/" in path:
                 ancestor, descendant = path.split("/compare/")[1].split("...")
@@ -552,6 +556,74 @@ def test_listed_batch_keeps_every_guard(nested):
     nested["runs"][TIP] = [("qualification", "success", QUEUE_APP)]
     nested["listed_pulls"][0]["user"] = {"login": "mallory"}
     assert not collect_acceptance("https://github.com/acme/repo/pull/7", None)["ok"]
+
+
+@pytest.mark.platforms("posix")
+def test_later_scheduled_run_on_the_batch_tip_does_not_mask_the_batch_run(nested):
+    """The tip becomes main's head, so a newer scheduled run of the same workflow lands on it.
+    Only the batch's own pull_request run is evidence, whichever run is newest."""
+    from hermes_cli.kanban_pr_acceptance import collect_acceptance
+
+    later = "https://github.com/acme/repo/actions/runs/888/job/2"
+    nested["run_meta"]["888"] = {"head_sha": TIP, "head_branch": "main", "event": "schedule",
+                                 "conclusion": "success"}
+    own = nested["urls"][TIP]
+    nested["runs"][TIP] = [("qualification", "success", QUEUE_APP, own), ("qualification", "success", QUEUE_APP, later)]
+    receipt = collect_acceptance("https://github.com/acme/repo/pull/7", None)
+    assert receipt["ok"], receipt
+    assert {c["url"] for c in receipt["landed"]["checks"]} == {own}
+    nested["runs"][TIP] = [("qualification", "failure", QUEUE_APP, own), ("qualification", "success", QUEUE_APP, later)]
+    assert not collect_acceptance("https://github.com/acme/repo/pull/7", None)["ok"]
+
+
+@pytest.mark.platforms("posix")
+def test_newer_failed_batch_run_is_not_masked_by_an_older_green_run(nested):
+    """Both runs are the batch's own pull_request runs on the tip. The newest one wins, so a newer
+    failed or unfinished workflow run must block even though an older one succeeded."""
+    from hermes_cli.kanban_pr_acceptance import collect_acceptance
+
+    older = "https://github.com/acme/repo/actions/runs/700/job/1"
+    newer = "https://github.com/acme/repo/actions/runs/800/job/1"
+    nested["run_meta"]["700"] = {"head_sha": TIP, "head_branch": BATCH_REF, "event": "pull_request",
+                                 "conclusion": "success"}
+    nested["run_meta"]["800"] = {"head_sha": TIP, "head_branch": BATCH_REF, "event": "pull_request",
+                                 "conclusion": "failure"}
+    nested["runs"][TIP] = [("qualification", "success", QUEUE_APP, older),
+                           ("qualification", "success", QUEUE_APP, newer)]
+    assert not collect_acceptance("https://github.com/acme/repo/pull/7", None)["ok"]
+    nested["runs"][TIP] = [("qualification", "success", QUEUE_APP, older),
+                           ("qualification", "failure", QUEUE_APP, newer)]
+    assert not collect_acceptance("https://github.com/acme/repo/pull/7", None)["ok"]
+    nested["runs"][TIP] = [("qualification", "success", QUEUE_APP, older),
+                           ("qualification", None, QUEUE_APP, newer)]
+    assert not collect_acceptance("https://github.com/acme/repo/pull/7", None)["ok"]
+
+
+@pytest.mark.platforms("posix")
+def test_batch_beyond_the_first_pages_of_the_listing_is_found(nested):
+    """A batch buried under hundreds of newer PRs is still found: the scan is bounded by the
+    PR number, not by a recency window."""
+    from hermes_cli.kanban_pr_acceptance import collect_acceptance
+
+    batch = nested["commit_pulls"]
+    filler = [{"number": 5000 - i, "user": {"login": "dev"}, "head": {"ref": f"f/{i}"}} for i in range(450)]
+    nested["listed_pulls"] = filler + batch + [{"number": 3, "user": {"login": "dev"}, "head": {"ref": "old"}}]
+    nested["commit_pulls"] = [{"number": 7, "user": {"login": "dev"}, "head": {"ref": "feature/x"}}]
+    receipt = collect_acceptance("https://github.com/acme/repo/pull/7", None)
+    assert receipt["ok"], receipt
+    assert receipt["landed"]["batch_sha"] == TIP
+
+
+@pytest.mark.platforms("posix")
+def test_listing_that_never_reaches_the_pr_is_not_treated_as_no_batch(nested, monkeypatch):
+    from hermes_cli import kanban_pr_acceptance as m
+
+    monkeypatch.setattr(m, "_BATCH_SCAN_PAGES", 2)
+    nested["listed_pulls"] = [{"number": 5000 - i, "user": {"login": "dev"}, "head": {"ref": f"f/{i}"}}
+                              for i in range(450)] + nested["commit_pulls"]
+    nested["commit_pulls"] = []
+    receipt = m.collect_acceptance("https://github.com/acme/repo/pull/7", None)
+    assert not receipt["ok"] and receipt["classification"] != "missing", receipt
 
 
 NESTED_FAIL_CLOSED = {
