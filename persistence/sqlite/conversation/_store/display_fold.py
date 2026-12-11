@@ -34,7 +34,7 @@ _VISIBLE = " AND (active = 1 OR compacted = 1)"
 _STEER_SIDECAR_SQL = f"CASE WHEN display_kind = '{STEER_DISPLAY_KIND}' THEN api_content END"
 _DISPLAY_FOLD_COLUMNS = ("id", "role", "content", "timestamp", "tool_call_id", "tool_calls", "tool_name",
                          "display_kind", "display_metadata", "display_order", "display_identity", "api_content")
-_CARRIER_FOLD_COLUMNS = (*_DISPLAY_FOLD_COLUMNS, "message_uid", "_compressed_summary")
+_CARRIER_FOLD_COLUMNS = (*_DISPLAY_FOLD_COLUMNS, "message_uid", "absorbed_message_uids", "_compressed_summary")
 
 
 def _select_columns(columns: tuple[str, ...]) -> str:
@@ -403,7 +403,7 @@ def _resolve_display_identities(holder: StoreHolder, conn, visible, plan):
         stale.extend(row[0] for row in conn.execute(
             f"SELECT id FROM messages WHERE id IN ({_placeholders(batch)}) AND message_uid IS NOT NULL "
             "AND (_compressed_summary = 1 OR (role = 'user' AND (instr(display_metadata, ?) > 0 "
-            "OR instr(substr(content, 1, ?), ?) > 0)))",
+            "OR instr(substr(CAST(content AS BLOB), 1, ?), CAST(? AS BLOB)) > 0)))",  # JSON-encoded content starts with a NUL
             (*batch, INFLIGHT_TASK_RESTATEMENT, _REPLAY_FRAME_SCAN, _REPLAY_FRAME_GATE)))
     fresh: dict[int, bytes] = {}
     add_write_rows("display_stale", len(stale))
@@ -414,7 +414,7 @@ def _resolve_display_identities(holder: StoreHolder, conn, visible, plan):
                 # The carrier rule: a summary carrier or a re-stated request is a copy of the first row
                 # holding the uid it repeats.
                 from persistence.sqlite.conversation._store import messages
-                uids = (row["message_uid"],) if row["_compressed_summary"] else messages._restated_uids(row)
+                uids = dict.fromkeys((row["message_uid"], *messages._restated_uids(row)))
                 first_by_uid = {}
                 for uid in uids:
                     original = conn.execute(
