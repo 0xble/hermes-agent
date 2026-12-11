@@ -18,6 +18,7 @@ import pytest
 from gateway.config import Platform, PlatformConfig
 from gateway.platforms.base import BasePlatformAdapter
 from gateway.platforms.event import MessageEvent, MessageType
+from gateway.run_busy import GatewayBusySessionMixin
 from gateway.run_goals import GatewayGoalsMixin
 from gateway.session import SessionSource, build_session_key
 
@@ -272,13 +273,19 @@ async def test_probe_reads_the_scope_the_handler_authorizes_under():
 class _ClassifyingRunner(_StubRunner, GatewayGoalsMixin):
     """The real typed turn-origin classification the proxy path's ``quiet_activity`` gates on."""
 
+    # The production runner gets this from the busy-session mixin; without it a goal continuation
+    # would raise inside the classifier and fail open to an attended turn.
+    _is_goal_continuation_event = staticmethod(GatewayBusySessionMixin._is_goal_continuation_event)
+
     def __init__(self):
         _StubRunner.__init__(self, authorized=True)
 
 
 def _origin_event(*, internal=False, allow_control=True, reply_expected=None, resume_human=False,
-                  heartbeat=None):
+                  heartbeat=None, goal_continuation=False):
     event = _event(internal=internal)
+    if goal_continuation:
+        event.metadata = {"goal_continuation": True}
     event.allow_gateway_control = allow_control
     event.reply_expected = reply_expected
     if resume_human:
@@ -296,6 +303,7 @@ _ORIGINS = {
     "internal_notice": (dict(internal=True), False),
     "cron_or_kanban_wake": (dict(internal=True, allow_control=False), False),
     "relayed_message": (dict(allow_control=False), False),
+    "goal_continuation": (dict(goal_continuation=True), False),
     "synthetic_with_reply_expected_false": (dict(internal=True, allow_control=False, reply_expected=False), False),
 }
 
@@ -354,3 +362,40 @@ async def test_classifier_error_keeps_typing():
 
     assert adapter._keep_typing.await_count == 1
     assert adapter.hook_calls == ["start", "complete"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("origin,shown", [
+    ("machine_wake", False),
+    ("person", True),
+    ("owed_reply_on_a_machine_turn", True),
+])
+async def test_queued_followup_typing_ping_follows_turn_origin(origin, shown):
+    """A follow-up drained behind a busy session restarts typing only for an attended turn."""
+    from types import SimpleNamespace
+    from tests.gateway.test_goal_mutation_continuations import _runner
+
+    runner, adapter, source, key, entry = _runner()
+    event = MessageEvent(text="next", source=source, message_id="queued-1")
+    if origin != "person":
+        event.internal = True
+        event.allow_gateway_control = False
+    if origin == "owed_reply_on_a_machine_turn":
+        event.reply_expected = True
+    adapter.send_typing = AsyncMock()
+    runner._run_agent = AsyncMock(return_value={"final_response": "next", "messages": []})
+    runner._refresh_agent_cache_message_count = AsyncMock()
+    runner._prepare_profile_scoped_inbound_message_text = AsyncMock(side_effect=lambda **kw: kw["event"].text)
+    runner._pinned_channel_inputs = lambda key, prompt, source, **kwargs: (prompt, source)
+    runner._persist_prompt_pins = AsyncMock()
+    ctx = SimpleNamespace(
+        source=source, session_id=entry.session_id, session_key=key, run_generation=1,
+        _interrupt_depth=0, history=[], _status_thread_metadata={}, context_prompt=None,
+        result_holder=[None], _post_delivery_adapter=adapter, channel_prompt=None,
+    )
+
+    await runner._run_agent_queued_followup(
+        ctx, adapter, event.text, event, "partial", {"interrupted": True, "messages": []}, None)
+
+    assert adapter.send_typing.await_count == (1 if shown else 0)
+    assert runner._run_agent.await_args.kwargs["quiet_progress"] is (not shown)
