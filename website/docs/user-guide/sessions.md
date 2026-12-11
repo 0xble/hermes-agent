@@ -849,6 +849,34 @@ A running gateway keeps each cached session's old prompt in memory, so restart
 the gateway after `--apply` (`hermes gateway restart`) for repaired rows to
 take effect.
 
+### Settle Stale Worker Journals
+
+A managed worker keeps each receipt it has not seen acknowledged in
+`worker-outboxes/<execution>/pending.json`. Finished workers can leave such journals
+behind. `hermes sessions reconcile-outboxes` decides each one from `state.db`, never from the
+worker's status alone:
+
+```bash
+# Report only (default); state.db is only ever read
+hermes sessions reconcile-outboxes
+
+# Clear receipt-proven journals only
+hermes sessions reconcile-outboxes --apply --delivered-only
+
+# Also move undelivered journals of terminal executions to worker-outbox-quarantine/
+hermes sessions reconcile-outboxes --apply
+```
+
+| Verdict | Meaning | Action |
+|---|---|---|
+| `delivered` | every pending entry has a receipt with the same payload digest | journal cleared, sequence counter kept |
+| `quarantine` | execution is terminal (or unknown) and a receipt is missing or differs | journal moved intact, with a `report.json` |
+| `live_execution` | the execution can still accept receipts | left for its worker or successor to replay |
+| `in_use` | a running process holds the journal's owner lock | left alone |
+
+A terminal execution refuses new receipts, so an undelivered entry cannot be replayed. It is
+quarantined, not deleted.
+
 ### Repair State Crossed Between Profiles
 
 Every profile owns one `state.db`, and every gateway session key names the
