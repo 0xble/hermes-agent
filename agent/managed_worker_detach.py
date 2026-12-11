@@ -223,6 +223,13 @@ class DetachedRPC:
     def __getattr__(self, name):
         return getattr(self.rpc, name)
 
+    def __setattr__(self, name, value):
+        # ``stopped`` is the wrapped WorkerRPC's redial guard: set here it would never be read.
+        if name == 'stopped':
+            self.rpc.stopped = value
+        else:
+            super().__setattr__(name, value)
+
     def __call__(self, method, **params):
         deadline = None
         while True:
@@ -234,11 +241,17 @@ class DetachedRPC:
             except Exception as exc:  # health: allow BLE001 -- re-raised unless the owner provably restarted
                 if method not in _RETRY_METHODS:
                     raise
+                from agent.runtime_session_store import WorkerOwnerLinkLost
+                if (deadline is None and self.channel.epoch is not None
+                        and isinstance(exc, (WorkerOwnerLinkLost, TimeoutError))):
+                    # Reattached earlier, so this call started after the new owner attached but
+                    # may precede its RPC endpoint serving: no attachment shows up during the
+                    # call, yet the link failure is the same serve window.
+                    deadline = time.monotonic() + REATTACH_SERVE_SECONDS
                 if deadline is not None and time.monotonic() < deadline:
                     # Inside the post-reattach window only a link still coming up is retried:
                     # the new owner's own refusal (a plain WorkerPersistenceError for
                     # stale_epoch/permission_denied/...) is definitive and fails at once.
-                    from agent.runtime_session_store import WorkerOwnerLinkLost
                     if not isinstance(exc, (WorkerOwnerLinkLost, TimeoutError)):
                         raise
                     time.sleep(1)  # a just-reattached owner may adopt before its RPC endpoint serves

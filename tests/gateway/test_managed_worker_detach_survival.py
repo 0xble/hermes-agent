@@ -229,3 +229,52 @@ def test_the_pre_spawn_gates_never_settle_a_resumed_claim(monkeypatch, with_resu
         authority, SimpleNamespace(session_id='s'), row, SimpleNamespace(cwd='/nope-hmw')))
     assert (result == 'reattached') is with_resume
     assert ('a1' in authority.pending_results) is not with_resume
+
+
+class _ServingChannel(_FakeChannel):
+    """A worker that reattached on an earlier call: the new owner's attachment is already counted."""
+
+    def __init__(self):
+        super().__init__()
+        self.attachments, self.epoch = 1, 2
+
+    def await_reattach(self, seen):
+        self.reattaches += 1
+        return False  # no NEW attachment shows up during this call
+
+
+@pytest.mark.platforms("linux", "macos")
+def test_a_persist_that_starts_after_reattach_waits_for_the_owner_to_serve(monkeypatch):
+    """A persist begun after the new owner attached but before its RPC endpoint serves sees no
+    attachment during the call; the known epoch still puts it inside the serve window."""
+    from agent.runtime_session_store import WorkerOwnerLinkLost
+    rpc, calls = _detached_rpc(monkeypatch, [WorkerOwnerLinkLost('owner_link_lost'),
+                                             WorkerOwnerLinkLost('owner_unavailable'), {'ok': True}])
+    rpc.channel = _ServingChannel()
+    assert rpc('worker.persist', epoch=1) == {'ok': True}
+    assert calls == [2, 2, 2]
+
+
+@pytest.mark.platforms("linux", "macos")
+def test_a_persist_without_any_reattach_still_fails_on_owner_loss(monkeypatch):
+    from agent.runtime_session_store import WorkerOwnerLinkLost
+    rpc, calls = _detached_rpc(monkeypatch, [WorkerOwnerLinkLost('owner_link_lost')])
+    rpc.channel = _ServingChannel()
+    rpc.channel.attachments, rpc.channel.epoch = 0, None  # never reattached
+    with pytest.raises(WorkerOwnerLinkLost):
+        rpc('worker.persist', epoch=1)
+    assert calls == [1]
+
+
+@pytest.mark.platforms("linux", "macos")
+def test_the_owners_stop_reaches_the_wrapped_rpcs_redial_guard():
+    """``execute`` sets ``rpc.stopped`` on whatever it holds, which is the detach wrapper: the
+    guard that ends a redial through a restarting owner lives on the wrapped WorkerRPC."""
+    import threading
+    import types as _types
+    import agent.managed_worker_detach as detach
+    inner = _types.SimpleNamespace(stopped=None)
+    wrapped = detach.DetachedRPC(inner, _FakeChannel())
+    stopped = threading.Event()
+    wrapped.stopped = stopped
+    assert inner.stopped is stopped

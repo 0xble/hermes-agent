@@ -1142,6 +1142,9 @@ class SessionAuthority:
         wake_background_wait(self, ref, person_input=True)  # a Stop never sits out a plugin turn's grace
         if agent is not None:
             request_hard_interrupt(agent)
+            from gateway.session_managed_worker import ManagedWorker
+            if isinstance(agent, ManagedWorker):
+                await agent.fenced()
         return self._handle(ref)
 
     async def _classic_turn_holds(self, route):

@@ -511,3 +511,150 @@ def test_a_claim_that_settles_without_its_spared_worker_ends_it(tmp_path):
             child.kill()
             child.wait(timeout=5)
         db.close()
+
+
+@pytest.mark.platforms("linux", "macos")
+def test_one_record_that_cannot_resume_never_strands_the_rest(tmp_path, monkeypatch):
+    """``resume_live_workers`` is the only place the spared turns start: a record that raises is
+    its own loss (worker ended, admission unknown) and the records after it still resume."""
+    import asyncio
+    import gateway.session_detached_workers as detached
+    from tests.waiting import wait_until
+    doomed = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], start_new_session=True)
+    healthy = SimpleNamespace(task=None)
+    resumed, lost = [], []
+
+    def record(admission_id, child):
+        return {'admission_id': admission_id, 'execution_id': 'e-' + admission_id, 'session_id': 's-' + admission_id,
+                'generation': 1, 'pid': child.pid, 'birth': worker_birth(psutil.Process(child.pid)),
+                'socket': str(tmp_path / (admission_id + '.sock'))}
+
+    def admission(_db, *, admission_id):
+        if admission_id == 'bad':
+            raise RuntimeError('unreadable admission')
+        return {'admission_id': admission_id, 'target_session_id': 's'}
+
+    async def resume(_authority, _ref, _live, row):
+        resumed.append(row['admission_id'])
+
+    async def lose(_authority, row, rec):
+        lost.append(row['admission_id'])
+        await asyncio.to_thread(detached.kill_recorded, rec)
+    monkeypatch.setattr(detached, 'get_session_admission', admission)
+    monkeypatch.setattr(detached, '_resume', resume)
+    monkeypatch.setattr(detached, 'lose_recorded', lose)
+    authority = SimpleNamespace(db=None, profile_id='p', sessions={'s': healthy})
+    survivor = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], start_new_session=True)
+    try:
+        async def run():
+            await detached.resume_live_workers(authority, [record('bad', doomed), record('good', survivor)])
+            await healthy.task
+        asyncio.run(run())
+        assert lost == ['bad'] and resumed == ['good']
+        assert set(authority.detached_resumes) == {'good'}
+        assert wait_until(lambda: doomed.poll() is not None, timeout=10)
+    finally:
+        for child in (doomed, survivor):
+            if child.poll() is None:
+                child.kill()
+            child.wait(timeout=5)
+
+
+@pytest.mark.platforms("linux", "macos")
+@pytest.mark.asyncio
+async def test_a_stop_is_acknowledged_only_after_its_fence_committed(tmp_path, monkeypatch):
+    """The Stop the authority acknowledges must already be durable: an owner crash right after the
+    ack otherwise lets the next owner re-adopt the turn the user stopped (the control writer, which
+    used to be the only committer, had not run yet)."""
+    import asyncio
+    import threading
+    from gateway.session_managed_worker import ManagedWorker
+    from tests.gateway.test_session_authority_cancel_settlement import ACTOR, REF, _authority, _submit
+    from gateway import session_finite
+
+    db, authority = _authority(tmp_path, monkeypatch)
+    fenced, release, started = threading.Event(), threading.Event(), threading.Event()
+    adopted, stopped = asyncio.Event(), asyncio.Event()
+    worker = ManagedWorker(SimpleNamespace(pid=os.getpid(), stdin=io.BytesIO(), stdout=None,
+                                           stderr=None, poll=lambda: None))  # control writer never started
+
+    def fence():
+        started.set()
+        assert release.wait(10)
+        fenced.set()
+    worker.on_stop = fence
+
+    async def execute(authority, ref, row):
+        authority.adopt_agent(ref.session_id, row['generation'], worker)
+        adopted.set()
+        await asyncio.wait_for(stopped.wait(), 15)
+        return 'done'
+    monkeypatch.setattr(session_finite, 'execute_finite_admission', execute)
+    with db:
+        await _submit(authority, 'turn')
+        await asyncio.wait_for(adopted.wait(), 5)
+        interrupt = asyncio.create_task(authority.interrupt(ACTOR, REF, authority._handle(REF).execution_generation))
+        assert await asyncio.to_thread(started.wait, 10)  # the fence is mid-commit
+        assert not interrupt.done() and not fenced.is_set()
+        release.set()
+        await asyncio.wait_for(interrupt, 10)
+        assert fenced.is_set()
+        stopped.set()
+        await asyncio.wait_for(authority.sessions['s'].task, 5)
+        worker.closed.set()
+
+
+@pytest.mark.platforms("linux", "macos")
+def test_a_turn_that_fails_before_the_bootstrap_removes_its_fallback_socket_dir(tmp_path, monkeypatch):
+    """``socket_path`` may create the ``hmw-`` mkdtemp directory before the worker records it; a
+    reservation that raises afterwards must still remove it with the turn."""
+    import asyncio
+    import tempfile
+    from pathlib import Path
+    import gateway.session_detached_workers as detached
+    import gateway.session_managed_worker as managed
+    made = []
+
+    def socket_path(_home, _execution_id):
+        directory = Path(tempfile.mkdtemp(prefix='hmw-', dir=tmp_path))
+        made.append(directory)
+        return str(directory / 'w.sock')
+
+    async def refuse(_authority, _write):
+        raise RuntimeError('reservation refused')
+
+    class Worker:
+        def __init__(self, process):
+            self.stop, self.stop_cause, self.handed_off, self.detach_socket = asyncio.Event(), None, False, None
+            self.secrets = []
+
+        async def next_frame(self, *args, **kwargs):
+            return {'type': 'hello', 'pid': 1, 'birth': 1, 'ancestors': []}
+
+        def close(self):
+            pass
+
+    async def no_text(_authority, _row, _policy):
+        return 'go', None
+
+    async def not_stopped(*_args):
+        return False
+    monkeypatch.setattr(detached, 'detach_enabled', lambda policy: True)
+    monkeypatch.setattr(detached, 'socket_path', socket_path)
+    monkeypatch.setattr('gateway.zero_cut_handover_drain.handover_runs_followups', lambda runner: False)
+    monkeypatch.setattr('gateway.session_runtime_workers.tracked_write', refuse)
+    monkeypatch.setattr('gateway.session_context_refs.managed_turn_text', no_text)
+    monkeypatch.setattr(managed, '_stopped_before_spawn', not_stopped)
+    monkeypatch.setattr(managed, '_worker_env', lambda authority: {})
+    monkeypatch.setattr(managed.subprocess, 'Popen', lambda *a, **k: object())
+    monkeypatch.setattr(managed, 'ManagedWorker', Worker)
+
+    async def lost(*_args):
+        raise RuntimeError('lost')
+    monkeypatch.setattr(managed, '_turn_lost', lost)
+    authority = SimpleNamespace(profile_id='p', runner=None, pending_stops={}, pending_results={}, _managed_spawning={},
+                                adopt_agent=lambda *a: None)
+    row = {'admission_id': 'adm', 'generation': 1, 'principal_id': 'human'}
+    with pytest.raises(RuntimeError, match='lost'):
+        asyncio.run(managed.execute_managed(authority, SimpleNamespace(session_id='sid'), row, None))
+    assert len(made) == 1 and not made[0].exists()
