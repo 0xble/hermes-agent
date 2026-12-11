@@ -460,3 +460,45 @@ def test_origin_contract_on_wire_and_redirect(labels, expected):
         protect_request_class_redirects(client)
         client.chat.completions.create(**apply_turn_request_class(agent, {"model": MODEL, "messages": MESSAGES}))
     assert sent == [("proxy.example.test", expected), ("elsewhere.example.test", None)]
+
+
+@pytest.mark.parametrize("async_mode", [False, True])
+def test_auxiliary_calls_carry_the_turns_execution_id_and_drop_it_on_redirect(monkeypatch, async_mode):
+    from agent.proxy_request_class import bind_aux_request_turn
+    from agent.quota_routing import EXECUTION_HEADER
+
+    sent = []
+
+    def handle(request):
+        sent.append((request.url.host, request.headers.get(HEADER), request.headers.get(EXECUTION_HEADER)))
+        if request.url.host == "proxy.example.test":
+            return httpx.Response(307, headers={"location": "https://elsewhere.example.test/v1/chat/completions"})
+        return _chat_response(request)
+
+    transport = httpx.MockTransport(handle)
+
+    def http_kwargs(_base, *, async_mode=False, **_kwargs):
+        cls = httpx.AsyncClient if async_mode else httpx.Client
+        return {"http_client": cls(transport=transport, follow_redirects=True)}
+
+    monkeypatch.setattr(aux, "_openai_http_client_kwargs", http_kwargs)
+    agent = SimpleNamespace(api_mode="chat_completions", provider=NAMED, base_url=PROXY, _turn_provenance="kanban",
+                            _quota_execution_id="hx_abc")
+    with frozen_runtime_config(_config()), bind_aux_request_turn(agent):
+        kwargs = {"provider": NAMED, "model": MODEL, "messages": MESSAGES, "task": "compression"}
+        if async_mode:
+            asyncio.run(aux.async_call_llm(**kwargs))
+        else:
+            aux.call_llm(**kwargs)
+    assert sent == [("proxy.example.test", "background", "hx_abc"), ("elsewhere.example.test", None, None)]
+
+
+def test_auxiliary_calls_without_a_paced_turn_send_no_execution_id():
+    from agent.proxy_request_class import apply_aux_request_class, bind_aux_request_turn
+    from agent.quota_routing import EXECUTION_HEADER
+
+    client = SimpleNamespace(base_url=PROXY)
+    agent = SimpleNamespace(_turn_provenance="user")
+    with frozen_runtime_config(_config()), bind_aux_request_turn(agent):
+        result = apply_aux_request_class(client, {"model": MODEL}, NAMED, "chat_completions", "compression")
+    assert HEADER in result["extra_headers"] and EXECUTION_HEADER not in result["extra_headers"]

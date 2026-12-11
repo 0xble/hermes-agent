@@ -53,7 +53,7 @@ class ChildSessionStore(RuntimeSessionStore):
 
 def reserve_child_store(parent, quota=None):
     """A ``ChildSessionStore`` the owner reserved under ``parent``'s verified execution. ``quota`` is the
-    child's admission request (agent/quota_routing.py ``child_request``); the owner's recorded answer is
+    child's admission request (agent/quota_routing.py ``admission_request``); the owner's recorded answer is
     the store's ``quota_admission``."""
     secret = secrets.token_urlsafe(32)
     payload = {'secret': secret, **({'quota': quota} if quota is not None else {})}

@@ -19,7 +19,7 @@ _ASSIGNED_ONLY = frozenset({
     'compression.prune.rewrite',
     'compression.lock.acquire', 'compression.lock.renew', 'compression.lock.release', 'compression.lock.holder',
     'compression.cooldown.record', 'compression.cooldown.restore', 'compression.cooldown.clear',
-    'compression.fallback', 'compression.ineffective', 'compression.recovery', 'child.reserve',
+    'compression.fallback', 'compression.ineffective', 'compression.recovery', 'child.reserve', 'quota.admit',
     'delegation.child', 'delegation.read', 'delegation.claim', 'delegation.unscheduled',
     'delegation.ack', 'delegation.drop', 'delegation.defer', 'delegation.release',
 })

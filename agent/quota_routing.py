@@ -244,7 +244,8 @@ CREATE TABLE IF NOT EXISTS quota_admissions (
     reset_at TEXT,
     execution_id TEXT NOT NULL,
     outcome TEXT NOT NULL DEFAULT 'active',
-    reasoning_effort TEXT
+    reasoning_effort TEXT,
+    last_used_at REAL
 )"""
 _INDEX = "CREATE INDEX IF NOT EXISTS idx_quota_admissions_session ON quota_admissions(session_id)"
 
@@ -252,8 +253,20 @@ _INDEX = "CREATE INDEX IF NOT EXISTS idx_quota_admissions_session ON quota_admis
 def _ensure_schema(conn: Any) -> None:
     conn.execute(_DDL)
     conn.execute(_INDEX)
-    if "reasoning_effort" not in {row[1] for row in conn.execute("PRAGMA table_info(quota_admissions)")}:
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(quota_admissions)")}
+    if "reasoning_effort" not in columns:
         conn.execute("ALTER TABLE quota_admissions ADD COLUMN reasoning_effort TEXT")
+    if "last_used_at" not in columns:
+        conn.execute("ALTER TABLE quota_admissions ADD COLUMN last_used_at REAL")
+
+
+def _touch_and_sweep(conn: Any, key: str, now: float) -> None:
+    """A lookup is a reference. It stamps the row it resolves and never abandons it, so a replay of a live
+    execution reuses its pick and execution id however long the gap, and the 24 hours run from the last use.
+    Every other row unreferenced for 24 hours is abandoned (``decided_at`` stands in for a row never looked up)."""
+    conn.execute("UPDATE quota_admissions SET last_used_at=? WHERE admission_key=? AND outcome='active'", (now, key))
+    conn.execute("UPDATE quota_admissions SET outcome='abandoned' WHERE outcome='active' AND admission_key<>? "
+                 "AND COALESCE(last_used_at, decided_at) < ?", (key, now - ABANDON_AFTER.total_seconds()))
 
 
 class StoreDown(RuntimeError):
@@ -342,8 +355,7 @@ def lookup(db: Any, key: str, session_id: Optional[str], *, now: Optional[float]
 
     def _read(conn):
         _ensure_schema(conn)
-        conn.execute("UPDATE quota_admissions SET outcome='abandoned' WHERE outcome='active' AND decided_at < ?",
-                     (now - ABANDON_AFTER.total_seconds(),))
+        _touch_and_sweep(conn, key, now)
         row = conn.execute("SELECT * FROM quota_admissions WHERE admission_key=?", (key,)).fetchone()
         return dict(row) if row is not None else None
 
@@ -431,6 +443,8 @@ def admit(work: Work, config: Mapping[str, Any], db: Any, read_pools: Optional[C
     if not work.key or not work.session_id:
         return Admitted(work.default, "no_execution_identity", None)
     key = admission_key(work.surface, work.key)
+    if callable(getattr(db, "admit_quota", None)):
+        return _admit_via_owner(db, work, config, read_pools, now)
     store_ok = True
     try:
         row = lookup(db, key, work.session_id)
@@ -460,7 +474,7 @@ def admit(work: Work, config: Mapping[str, Any], db: Any, read_pools: Optional[C
     return Admitted(stored.route, stored.reason, stored.execution_id)
 
 
-# ── a worker's delegated child: the owner records the admission with the reservation ──────────────
+# ── a worker's admission: the owner hosts the table and records the pick ──────────────────────────
 
 def _route_wire(route: Route) -> dict[str, Any]:
     return {"family": route.family, "provider": route.provider, "model": route.model, "lane": route.lane.value,
@@ -473,37 +487,66 @@ def _route_from_wire(raw: Mapping[str, Any]) -> Route:
                  effort if isinstance(effort, str) else None, raw.get("expensive") is True)
 
 
-def child_request(work: Work, config: Mapping[str, Any], read_pools: Optional[Callable[[], Any]] = None,
-                  *, now: Optional[datetime] = None) -> dict[str, Any]:
-    """A worker child's admission, sent with ``child.reserve``: the owner mints the child's session id, so
-    it records the pick in the reservation's transaction (burst control included) with the worker's readings."""
+def admission_request(work: Work, config: Mapping[str, Any], read_pools: Optional[Callable[[], Any]] = None,
+                      *, now: Optional[datetime] = None) -> dict[str, Any]:
+    """A worker's admission, sent to the owner that hosts ``quota_admissions`` (``quota.admit`` for the
+    worker's own execution, ``child.reserve`` for a delegated child whose session id the owner mints). The
+    owner records the pick in the receipt's transaction, burst control included, with the worker's readings."""
     readings = _readings(work, config, read_pools, now)
-    return {"key": list(work.key), "role": work.role, "band": work.band,
+    return {"surface": work.surface.value, "key": list(work.key), "role": work.role, "band": work.band,
             "chain": [_route_wire(route) for route in work.chain],
             "readings": [quota_pacing.reading_wire(reading) for reading in readings.values()]}
 
 
-def record_child(conn: Any, home: Path, request: Mapping[str, Any], session_id: str) -> dict[str, Any]:
-    """Owner side of ``child_request`` on the reservation's write connection."""
+def record_remote(conn: Any, home: Path, request: Mapping[str, Any], session_id: str) -> dict[str, Any]:
+    """Owner side of ``admission_request`` on the receipt's write connection: a replay of the key returns
+    its stored row, a session id already bound to another key is refused, anything else is picked and stored."""
     try:
+        surface = Surface(str(request["surface"]))
         key = tuple(str(part) for part in request["key"])
         chain = tuple(_route_from_wire(raw) for raw in request["chain"])
         readings = {r.name: r for r in (quota_pacing.reading_from_wire(raw) for raw in request["readings"])}
-        work = Work(Surface.DELEGATION, key, str(request["role"]), session_id, False, chain, int(request["band"]))
+        work = Work(surface, key, str(request["role"]), session_id, False, chain, int(request["band"]))
     except (KeyError, TypeError, ValueError) as exc:
-        raise ValueError(f"invalid child admission request: {exc}") from exc
+        raise ValueError(f"invalid admission request: {exc}") from exc
     if not key or not chain or not chain[0].family:
-        raise ValueError("invalid child admission request: no key or chain")
+        raise ValueError("invalid admission request: no key or chain")
     _ensure_schema(conn)
-    conn.execute("UPDATE quota_admissions SET outcome='abandoned' WHERE outcome='active' AND decided_at < ?",
-                 (time.time() - ABANDON_AFTER.total_seconds(),))
-    stored = _record_in(conn, admission_key(Surface.DELEGATION, key, home), Surface.DELEGATION, session_id,
+    owned = admission_key(surface, key, home)
+    _touch_and_sweep(conn, owned, time.time())
+    from hermes_state_runtime_workers import runtime_lineage
+    for sid in runtime_lineage(conn, session_id):
+        other = conn.execute("SELECT admission_key FROM quota_admissions WHERE session_id=? "
+                             "AND outcome='active' AND admission_key<>?", (sid, owned)).fetchone()
+        if other is not None:
+            return {"refused": "foreign_owner"}
+    stored = _record_in(conn, owned, surface, session_id,
                         lambda c: _pick(work, {}, _with_recent_admissions(c, readings)))
-    return {"route": _route_wire(stored.route), "execution_id": stored.execution_id, "reason": stored.reason}
+    return {"route": _route_wire(stored.route), "execution_id": stored.execution_id, "reason": stored.reason,
+            "reused": not stored.fresh}
 
 
-def child_admitted(result: Mapping[str, Any]) -> Admitted:
-    return Admitted(_route_from_wire(result["route"]), str(result["reason"]), str(result["execution_id"]))
+def admitted_from_wire(result: Mapping[str, Any]) -> Admitted:
+    return Admitted(_route_from_wire(result["route"]), str(result["reason"]), str(result["execution_id"]),
+                    reused=result.get("reused") is True)
+
+
+def _admit_via_owner(db: Any, work: Work, config: Mapping[str, Any], read_pools: Optional[Callable[[], Any]],
+                     now: Optional[datetime]) -> Admitted:
+    """``admit`` for a worker process: its store has no admission table, so the owner admits on its behalf.
+    A refused or unreachable owner leaves the first entry, exactly as a down store does."""
+    try:
+        result = db.admit_quota(admission_request(work, config, read_pools, now=now))
+    except Exception:  # health: allow BLE001 -- an unreachable owner must start the session on its first entry
+        logger.warning("quota admission via the owner failed for %s; starting on the first entry", work.key,
+                       exc_info=True)
+        return Admitted(work.default, "store_down", None)
+    if result.get("refused") == "foreign_owner":
+        return Admitted(work.default, "foreign_owner", None)
+    if "route" not in result:
+        logger.warning("quota admission via the owner refused for %s: %s", work.key, result.get("refused"))
+        return Admitted(work.default, "store_down", None)
+    return admitted_from_wire(result)
 
 
 @dataclass(frozen=True, slots=True)
@@ -609,10 +652,13 @@ def clear_fence(agent: Any) -> None:
     agent._quota_fence = None
 
 
-def with_execution_id(agent: Any, kwargs: dict) -> dict:
+def with_execution_header(kwargs: dict, execution_id: Any) -> dict:
     """Add the execution id header; ``prompt_cache_key`` and the body are untouched."""
-    execution_id = getattr(agent, "_quota_execution_id", None)
     if not isinstance(execution_id, str) or not execution_id:
         return kwargs
     headers = {k: v for k, v in (kwargs.get("extra_headers") or {}).items() if k.lower() != EXECUTION_HEADER.lower()}
     return {**kwargs, "extra_headers": {**headers, EXECUTION_HEADER: execution_id}}
+
+
+def with_execution_id(agent: Any, kwargs: dict) -> dict:
+    return with_execution_header(kwargs, getattr(agent, "_quota_execution_id", None))
