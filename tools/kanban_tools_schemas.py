@@ -406,7 +406,13 @@ KANBAN_CREATE_SCHEMA = _schema(
         "\"task:<that task's uuid>\" only when it delivers the whole task, else omit the key). "
         "Orchestrator workers also use it to fan out — decompose work into child tasks with specific "
         "assignees, link them into a pipeline, then complete your own task. The dispatcher picks up "
-        "the new tasks on its next tick and spawns the assigned profiles."
+        "the new tasks on its next tick and spawns the assigned profiles. "
+        "Refusal rules (nothing is created when one fails): idempotency_key is required, formatted "
+        "`card:<key>` (or `task:<task uuid>` to deliver an existing task); assignee is required; "
+        "priority must be a level (P0 Critical 200, P1 Urgent 150, P2 High 50, P3 Normal 0, "
+        "P4 Low -50), and P0 to P2 also need priority_reason; mapping is required on a profile with "
+        "mappings configured; the body must have `Done when:` and `Proof:` lines and a "
+        "`Workspace project: ~/Workspace/projects/<slug>` line (or `Workspace project: none`)."
     ),
     {
         "title": _prop("string", "Short task title (required)."),
@@ -424,7 +430,9 @@ KANBAN_CREATE_SCHEMA = _schema(
         "body": _prop("string", (
                 "Opening post: full spec, acceptance criteria, "
                 "links. The assigned worker reads this as part of "
-                "its context."
+                "its context. It must carry a `Done when:` line, a `Proof:` line "
+                "and a `Workspace project: ~/Workspace/projects/<slug>` line "
+                "(or `Workspace project: none`), or creation is refused."
         )),
         "parents": {
             "type": "array",
@@ -442,9 +450,9 @@ KANBAN_CREATE_SCHEMA = _schema(
                 "Defaults to HERMES_TENANT env if set."
         )),
         "priority": _prop("integer", (
-                "Priority level; higher runs sooner. P0 Critical 200, P1 Urgent 150, "
-                "P2 High 50, P3 Normal 0 (default), P4 Low -50. Only P0 and P1 may "
-                "spend the reserved model usage."
+                "Required. Priority level as its number; higher runs sooner. P0 Critical 200, "
+                "P1 Urgent 150, P2 High 50, P3 Normal 0, P4 Low -50. Only P0 and P1 may "
+                "spend the reserved model usage. P0 to P2 also need priority_reason."
         )),
         "workspace_kind": {
             "type": "string",
@@ -473,9 +481,9 @@ KANBAN_CREATE_SCHEMA = _schema(
                 "the body before work starts."
         )),
         "idempotency_key": _prop("string", (
-                "If a non-archived task with this key already "
-                "exists, return that task's id instead of creating "
-                "a duplicate. Useful for retry-safe automation."
+                "Required. `card:<key>` for new work, or `task:<task uuid>` when the card "
+                "delivers that whole existing task. If a non-archived task with this key already "
+                "exists, return that task's id instead of creating a duplicate."
         )),
         "max_runtime_seconds": _prop("integer", (
                 "Per-task runtime cap. When exceeded, the "
@@ -549,7 +557,7 @@ KANBAN_CREATE_SCHEMA = _schema(
                 "to a different one. Requires 'model'."
         )),
     },
-    ["title", "assignee"],
+    ["title", "assignee", "idempotency_key", "priority"],
 )
 
 KANBAN_UNBLOCK_SCHEMA = _schema(

@@ -38,3 +38,19 @@ def test_tool_pin_is_keyed_by_the_running_commit(monkeypatch):
 
     monkeypatch.setattr(version_info, "get_code_identity", lambda refresh=False: {"sha": "a" * 40, "version": "0.0.0"})
     assert mcp_tool_agent.tool_pin_version() == "a" * 40
+
+
+def test_kanban_create_schema_requires_what_creation_refuses_without():
+    """2026-12-08: the schema listed idempotency_key as optional while creation refused without it, so a
+    first call could not succeed. Creation also refuses a body with no Done when, Proof or Workspace project line."""
+    schema = KANBAN_CREATE_SCHEMA["parameters"]
+    assert set(schema["required"]) == {"title", "assignee", "idempotency_key", "priority"}
+    for name in ("idempotency_key", "priority"):
+        assert schema["properties"][name]["description"].startswith("Required."), name
+    assert "card:<key>" in schema["properties"]["idempotency_key"]["description"]
+    body = schema["properties"]["body"]["description"]
+    assert all(line in body for line in ("Done when:", "Proof:", "Workspace project: ~/Workspace/projects/<slug>",
+                                         "Workspace project: none"))
+    text = _kanban_create_description()
+    assert all(rule in text for rule in ("idempotency_key is required", "assignee is required", "priority_reason",
+                                         "Workspace project: none"))
