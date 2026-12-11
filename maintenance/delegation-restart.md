@@ -157,3 +157,17 @@ columns on `async_delegations` are additive with safe defaults
 rollback is harmless and avoids a destructive table rebuild.
 
 Contract tests: `tests/gateway/test_restart_after_turn.py`, `tests/gateway/test_restart_drain.py`, `tests/gateway/test_cron_active_work_drain.py`, `tests/gateway/test_drain_active_work_report.py`, `tests/tools/test_delegate_interrupt_reason.py`, `tests/tools/test_async_delegation.py`, `tests/tools/test_delegation_resume.py`, `tests/tools/test_delegate_control_actions.py`, `tests/hermes_state/test_hermes_state.py`, `tests/hermes_cli/test_gateway_service.py`, `tests/hermes_cli/test_update_wedged_gateway.py`.
+
+## Automatic resume keeps old ids resolvable
+
+Fork patch identity: `delegation-auto-resume-old-ids`.
+
+- The ledger pruner (`KEEP_WAITING_UNITS_SQL`) keeps the row of a child whose automatic resume is waiting, claimed
+  or running, and every earlier unit id recorded in the child's `prior_unit_ids`. The 2026-12-09 loss was a
+  prune 194 ms before the resumed run started: the child was `claimed`, which the old predicate did not cover.
+- `delegate_task(action='resume', subagent_id=<old delegation or subagent id>)` consults
+  `delegate_tool_auto_resume.successor_of` first and answers `resumed_waiting_to_resume`, `resumed_resuming`,
+  `resumed_running` or `resumed_finished` with `resumed_as=<live delegation id>`. "No durable record remains" is
+  only for an id nothing resumed from, and it points at `action='list'`.
+- The resumed run's completion carries `Resumed automatically: ... continued it as delegation <new id>`, and the
+  waiting notice says the result arrives under a new id.

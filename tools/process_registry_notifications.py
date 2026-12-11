@@ -282,6 +282,14 @@ def _auto_resume_lines(r: dict) -> list[str]:
     return [notice_line(str(r["subagent_id"]), r["auto_resume"])]
 
 
+def _resumed_from_lines(r: dict, deleg_id: str) -> list[str]:
+    """The line for a result whose child was stopped earlier and continued by ``delegation.auto_resume``."""
+    if not r.get("subagent_id") or not r.get("resumed_from"):
+        return []
+    from tools.delegate_tool_auto_resume import resumed_line
+    return [resumed_line(str(r["subagent_id"]), [str(i) for i in r["resumed_from"]], deleg_id)]
+
+
 def _notice_lines(results) -> list[str]:
     """Blank + model_not_found notice block, or [] when the notice does not apply."""
     notice = _delegation_model_not_found_notice(results)
@@ -474,6 +482,7 @@ def _format_batch_delegation(evt: dict, deleg_id: str, completed_at: float) -> s
             lines += ["Partial output:", r_summary]
         else:
             lines.append(f"(no summary — status={r_status}" + (f": {r_error}" if r_error else "") + ")")
+        lines += _resumed_from_lines(r, deleg_id)
         if r_status not in _DONE:
             lines += _auto_resume_lines(r) or _failure_recovery_lines(r)
         if r.get("live_transcript"):

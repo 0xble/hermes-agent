@@ -408,8 +408,9 @@ def _owns_durable_delegation(record: dict[str, Any], parent_agent: Any) -> bool:
 # the interrupted work is not safe to resume automatically.
 _RESUME_REFUSALS = {
     "no_such_delegation": (
-        "No durable record remains for delegation '{sid}'. It may have been pruned after retention; "
-        "check the transcript paths in the completion message before dispatching replacement work."
+        "No durable record remains for delegation '{sid}', and no live subagent was resumed from it. Run "
+        "delegate_task(action='list') to see what is running or waiting to resume, and check the transcript paths in "
+        "the completion message, before dispatching replacement work: the work may be running under a newer id."
     ),
     "not_interrupted": (
         "Delegation '{sid}' is not an interrupted single-task delegation awaiting recovery (it is "
@@ -453,6 +454,11 @@ def _handle_resume_action(subagent_id: Optional[str], parent_agent: Any) -> str:
             "action='resume' requires subagent_id set to the delegation_id of the interrupted "
             "background delegation (it appears in its completion message)."
         )
+    from tools.delegate_tool_auto_resume import successor_of
+    if live := successor_of(parent_agent, sid):  # an id its child was automatically resumed from: never "lost"
+        return json.dumps({"action": "resume", "delegation_id": sid, "subagent_id": live["subagent_id"],
+                           "status": f"resumed_{live['status']}", "resumed_as": live["delegation_id"],
+                           "note": live["note"]}, ensure_ascii=False)
     from tools.delegation_resume import RETRY_PENDING_STATES, claim_retry_dispatch, retry_status
     retry = retry_status(sid)
     if retry is not None and retry["retry_state"] in RETRY_PENDING_STATES + ("dispatched", "reported"):

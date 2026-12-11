@@ -390,8 +390,8 @@ def _batch_progress_token(child_agents: list[Any]) -> tuple:
 # in silence. The parent has to name a time and arm its own check.
 _WAITING_USER_NOTE = (
     "Nothing wakes you before the work ends, and that can take over an hour. If a user is waiting on this result, "
-    "give a check-in time in that status and create a one-shot cron job for that time, in this turn, that delivers "
-    "to this chat and thread."
+    "schedule a silent one-shot check about 15 min out (cron job delivering to this chat and thread, in this turn), "
+    "doubling each time it finds the work still running. Do not tell the user a check-in time."
 )
 
 _BACKGROUND_NOTES = {

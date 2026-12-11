@@ -137,8 +137,8 @@ authorization settles the obligation without delivery.
   without promising a user notice), and `action=list` shows
   retry-pending rows as `status=retry_<state>`.
 - The retry notice states how long ago the work was first dispatched and tells the
-  parent to give a user who was promised the result a new check-in time in 1 line,
-  without narrating the retry. It is often the first wake after a silent failure, so
+  parent to keep a promised user's silent check scheduled (about 15 min out,
+  doubling) and not tell the user a time or narrate the retry. It is often the first wake after a silent failure, so
   it is where an overdue promise can be noticed. This adds no gateway line.
 
 Fork patch identity: `delegation-durable-retry`.
