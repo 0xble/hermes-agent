@@ -100,5 +100,9 @@ def branch_in_transaction(db, conn, session_id, payload, prepared=None):
     receipt['picks'] = sorted(picks_on(conn, session_id))
     conn.execute("INSERT INTO gateway_routing(scope,session_key,entry_json,updated_at) VALUES('',?,?,?)",
                  (route, _json(entry.to_dict()), now.timestamp()))
-    conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?)', (POLICY_PREFIX + child, _json(receipt)))
+    from hermes_state_local import encode_receipt
+    # The parent's policy may already carry config_ref: encode_receipt passes a ref through and
+    # dedupes a legacy inline policy, so a branch never adds a second inline config copy.
+    conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?)',
+                 (POLICY_PREFIX + child, encode_receipt(conn, receipt)))
     return {session_id}, {'branched_session_id': child, 'copied_messages': len(ids)}

@@ -25,9 +25,11 @@ So readers ship first and writers follow:
    `commit_local_session` and `adopt_untracked_compression`. Every writer still stores
    the inline form, so this step changes nothing on its own.
 2. **Encoder.** `commit_local_session`, `_commit_policy`
-   (`hermes_state_mutation_prepared.py`) and `_commit_local_target`
-   (`hermes_state_local_lineage.py`) store the shared form. Land it only once every
-   retained release carries the decoder.
+   (`hermes_state_mutation_prepared.py`), `_commit_local_target`
+   (`hermes_state_local_lineage.py`) and branch (`hermes_state_mutation_branch.py`) store the
+   shared form. It landed after all 12 releases then retained carried the decoder, checked by
+   `def decode_receipt` in each release's `hermes_state_local.py`. Before rolling back past a
+   release without the decoder, check the same way.
 
 Either way:
 
@@ -35,7 +37,8 @@ Either way:
   branch, profile-rename rekey) keep a stored ref unchanged: `encode_receipt` passes a
   ref-only policy through.
 - Inline receipts read unchanged and age out with their sessions. There is no data
-  migration and no schema change.
+  migration and no schema change. A row written before the encoder landed stays inline
+  until one of the four writers next rewrites it, which stores the shared form.
 - A ref whose config row is missing refuses as `storage_unavailable`, the existing
   code for an unreadable receipt.
 
@@ -43,7 +46,8 @@ Known gap: config rows are never deleted. They grow by one row per distinct froz
 config, about 50 KB each, which tracks config edits rather than session volume: about
 1 MB a day at the November 2026 rate.
 
-Contract tests: `tests/hermes_state/test_local_policy_config_dedupe.py`.
+Contract tests: `tests/hermes_state/test_local_policy_config_dedupe.py` (encoder and decoder) and
+  `tests/hermes_state/test_local_receipt_writer_dedupe.py` (every writer stores the shared form).
 
 Retirement: remove when upstream stores frozen session config without a full copy
 per receipt.
