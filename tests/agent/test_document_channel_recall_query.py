@@ -53,7 +53,9 @@ def test_stacked_document_channel_reply_and_attachment_notes():
     text = (f'[Replying to: "Quoted earlier message"]\n\n'
             f"[The user sent a text document: 'notes.txt']\n\n{document}\n\n"
             f'{history}\n\n[New message]\n{CAPTION}')
-    assert auto_recall_query(text) == CAPTION
+    # The outermost reply pointer's quote follows the human text, never
+    # displacing the caption, document body, or channel history.
+    assert auto_recall_query(text) == f'{CAPTION}\n\nQuoted earlier message'
 
 
 def test_multiple_documents_and_document_only_turn():
