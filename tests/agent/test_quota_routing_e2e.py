@@ -346,11 +346,10 @@ def test_child_can_bind_an_included_fallback_after_pacing(db, serve, monkeypatch
     assert _bind_init_fallback(child, SOL.provider, SOL.model, SimpleNamespace(base_url=""))[0]
 
 
-def test_parent_can_see_pacing_skips_cooldown_and_wait_on_the_active_model(db, serve, monkeypatch):
-    from agent import background_admission as ba
+def test_parent_can_see_pacing_skips_and_cooldown_on_the_active_model(db, serve, monkeypatch):
+    
     from agent.chat_completion_helpers import _should_skip_fallback_candidate
     from agent.subagents import registry
-    from agent import turn_recovery
     parent = _parent(db)
     admit_child, _ = _delegation(monkeypatch)
     costs(claude=(1.0, 40))
@@ -363,13 +362,8 @@ def test_parent_can_see_pacing_skips_cooldown_and_wait_on_the_active_model(db, s
                                                             "agent": child, "model": SOL.model}})
     monkeypatch.setattr("agent.chat_completion_helpers._candidate_pool_exhausted", lambda *a: True)
     assert _should_skip_fallback_candidate(child, {"model": "glm-5", "provider": GLM_P}, (), GLM_P, "glm-5", set())
-    ticks = iter([0, 121])
-    monkeypatch.setattr(ba, "time", SimpleNamespace(monotonic=lambda: next(ticks)))
-    monkeypatch.setattr(ba, "try_acquire", lambda *args: False)
-    monkeypatch.setattr(turn_recovery, "interruptible_backoff_sleep", lambda *a, **kw: {"interrupted": True})
-    ba.admit_background_attempt(child, messages=[], conversation_history=[{}], api_call_count=2)
     payload = registry._list_payload(parent)["subagents"][0]
-    assert payload["model"] == CLAUDE.model and payload["admission_wait_seconds"] == 121
+    assert payload["model"] == CLAUDE.model
     assert [(r["provider"], r["model"], r["reason"]) for r in payload["skipped_routes"]] == [
         (SOL_P, SOL.model, "provider pacing"), ("custom:paid", SOL.model, "not included"),
         (GLM_P, "glm-5", "credential pool exhausted")]

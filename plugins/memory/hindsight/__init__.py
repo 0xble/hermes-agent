@@ -1669,12 +1669,29 @@ class HindsightMemoryProvider(MemoryProvider):
             raise PrivateReadError("Private Hindsight read was not acknowledged.")
         return response.tool_result(text)
 
-    # tool name -> (required arg, handler, user-facing failure prefix)
+    # tool name -> (required arg, handler, user-facing failure prefix, timeout caveat)
+    # A timeout stops the client's wait, not the request (see _run_sync), so a write
+    # that timed out may still land and its message must not claim it failed.
     _TOOL_HANDLERS = {
-        "hindsight_retain": ("content", _tool_retain, "Failed to store memory"),
-        "hindsight_recall": ("query", _tool_recall, "Failed to search memory"),
-        "hindsight_reflect": ("query", _tool_reflect, "Failed to reflect"),
+        "hindsight_retain": ("content", _tool_retain, "Failed to store memory",
+                             " (the write may still finish on the server)"),
+        "hindsight_recall": ("query", _tool_recall, "Failed to search memory", ""),
+        "hindsight_reflect": ("query", _tool_reflect, "Failed to reflect", ""),
     }
+
+    def _tool_failure_reason(self, exc: Exception, timeout_caveat: str) -> str:
+        """Readable reason for a failed tool call. A bare ``TimeoutError()`` from the
+        client wait, or any other exception without a message, would otherwise
+        render as an empty reason."""
+        detail = str(exc).strip()
+        if isinstance(exc, TimeoutError):
+            if detail:
+                # Raised by the client itself (e.g. a socket timeout), not by our wait: keep its own words.
+                return f"timed out waiting for Hindsight: {detail}{timeout_caveat}"
+            # A bare TimeoutError is _run_sync's wait expiring at the configured limit.
+            limit = self._timeout if self._timeout is not None else _DEFAULT_TIMEOUT
+            return f"timed out after {limit:g}s waiting for Hindsight{timeout_caveat}"
+        return detail or type(exc).__name__
 
     def handle_tool_call(self, tool_name: str, args: dict, **kwargs) -> str:
         if self._mode == "disabled":
@@ -1685,7 +1702,7 @@ class HindsightMemoryProvider(MemoryProvider):
             return tool_error("Hindsight retain is disabled in cron context.")
         if tool_name not in self._TOOL_HANDLERS:
             return tool_error(f"Unknown tool: {tool_name}")
-        required, handler, failure = self._TOOL_HANDLERS[tool_name]
+        required, handler, failure, timeout_caveat = self._TOOL_HANDLERS[tool_name]
         if not args.get(required, ""):
             return tool_error(f"Missing required parameter: {required}")
         try:
@@ -1693,8 +1710,9 @@ class HindsightMemoryProvider(MemoryProvider):
             # already carries its dispatch-bound proof and must not be wrapped again.
             return handler(self, args)
         except Exception as e:
-            logger.warning("%s failed: %s", tool_name, e, exc_info=True)
-            return tool_error(f"{failure}: {e}")
+            reason = self._tool_failure_reason(e, timeout_caveat)
+            logger.warning("%s failed: %s", tool_name, reason, exc_info=True)
+            return tool_error(f"{failure}: {reason}")
 
     # -- session lifecycle -------------------------------------------------------
 
