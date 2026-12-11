@@ -1495,6 +1495,13 @@ def _when(ts: Optional[float]) -> str:
     return time.strftime("%H:%M", time.localtime(ts)) if ts else "soon"
 
 
+def retry_will_run(plan: Optional[dict[str, Any]]) -> bool:
+    """True when Hermes itself will rerun this work, so the failure needs no report to the user. A cut
+    by a trusted restart is only offered to the parent (``retry_note``), never rerun automatically."""
+    return bool(plan and plan["retry_state"] == RETRY_SCHEDULED
+                and not (plan.get("cut_reason") and is_trusted_restart_cut(plan.get("cut_reason"))))
+
+
 def retry_note(plan: Optional[dict[str, Any]]) -> str:
     """One line for the completion notice so the parent does not dispatch a duplicate (R5)."""
     if not plan:

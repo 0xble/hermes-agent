@@ -30,7 +30,16 @@ class GatewayNotificationsMixin:
         ):
             return text
         if kind == "async_delegation":
-            blocker = "I couldn't finish the follow-up because the delegated work failed."
+            from gateway.completion_failure_notice import delegation_failure, fallback_key
+            failure = delegation_failure(evt)
+            if failure is not None and failure.recoverable:
+                # Hermes retries this itself: the owning session already has the completion text,
+                # and nothing here needs the user.
+                return text
+            blocker = (failure.blocker() if failure is not None
+                       else "I couldn't finish the follow-up because the delegated work failed.")
+            if failure is not None:
+                metadata["background_completion_blocker_key"] = fallback_key(evt, failure)
         elif type(code := evt.get("exit_code")) is int and code:
             blocker = f"I couldn't finish the follow-up because the background process exited with code {code}."
         else:
