@@ -28,8 +28,8 @@ class GatewayBusySlashConfirmMixin:
             approvals = self._read_user_config().get("approvals")
             if isinstance(approvals, dict):
                 confirm_required = bool(approvals.get("destructive_slash_confirm", True))
-        except Exception:
-            pass
+        except Exception:  # health: allow BLE001 -- an unreadable config keeps the safe default (confirm required)
+            logger.debug("destructive_slash_confirm config read failed; confirming", exc_info=True)
         if not confirm_required:
             return await execute()
 
@@ -73,7 +73,7 @@ class GatewayBusySlashConfirmMixin:
                         "Could not persist destructive_slash_confirm=false "
                         "(session=%s); config.yaml is not writable", session_key,
                     )
-            except Exception as exc:
+            except Exception as exc:  # health: allow BLE001 -- the opt-out write is best-effort; the confirmed command still runs
                 logger.warning("Failed to persist destructive_slash_confirm=false: %s", exc)
         result = await execute()
         # Only plain-string results get the note: it would mangle an EphemeralReply.
@@ -138,7 +138,7 @@ class GatewayBusySlashConfirmMixin:
                     )
                     _slash_confirm_mod.clear(session_key)
                     return None
-            except Exception as exc:
+            except Exception as exc:  # health: allow BLE001 -- a failed button send falls back to the text prompt below
                 logger.debug("send_slash_confirm failed for %s on %s: %s", command, source.platform, exc)
         # Text fallback — the prompt message itself is the direct reply.
         return message

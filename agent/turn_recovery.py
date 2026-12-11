@@ -1146,7 +1146,7 @@ def max_retries_exhausted_result(
 
     # SSE stream-drop (e.g. "Network connection lost"): usually a proxy/CDN cutting a very
     # large tool call mid-response.
-    _is_stream_drop = _print_stream_drop_guidance(agent, getattr(api_error, "status_code", None), error_msg)
+    _is_stream_drop = _print_stream_drop_guidance(agent, classified.status_code, error_msg)
 
     # A known reasoning model hit a transport error before the first content token.
     # Distinct from _is_stream_drop; detection lives in agent.thinking_timeout_guidance.
