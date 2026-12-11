@@ -1,12 +1,14 @@
-"""The claim phase's reopen of a finalized local row is a write: it runs off the owner loop."""
+"""The claim phase's reopen of a finalized local row is a write: it runs off the owner loop.
+
+A stall is decided by loop progress while the reopen waits, not wall time (``tests.loop_progress``)."""
 from tests.fakes.runtime_owner import begin_runtime_epoch as _begin_owned_runtime_epoch
 import asyncio
 import sqlite3
 import threading
-import time
 
 import pytest
 
+from tests.loop_progress import LoopProgressProbe
 from tests.waiting import async_wait_until
 
 
@@ -60,25 +62,21 @@ async def test_reopening_a_finalized_local_row_behind_a_contended_writer_keeps_t
             holder.start()
             held.wait(5)
     monkeypatch.setattr(session_operator, 'check_local_input', check_then_contend)
-    gaps = []
+    from hermes_state import SessionDB
+    probe, reopen = LoopProgressProbe(), SessionDB.reopen_session
 
-    async def ticker():
-        last = time.monotonic()
-        while True:
-            await asyncio.sleep(0.02)  # health: allow HX013 -- the ticker measures event-loop stalls; its fixed period IS the probe
-            now = time.monotonic()
-            gaps.append(now - last)
-            last = now
-    tick = asyncio.create_task(ticker())
+    def probed_reopen(self, *args, **kwargs):
+        probe.hold('the finalized-row reopen')
+        return reopen(self, *args, **kwargs)
+    monkeypatch.setattr(SessionDB, 'reopen_session', probed_reopen)
     try:
         queued = await authority.submit(owner.actor, Submission('first', ref, {'text': 'FIRST'}, 'queue'))
         await async_wait_until(lambda: rt.get_session_admission(db, admission_id=queued.admission_id)['status'] == 'terminal',
                                timeout=10, what='the first turn to settle')
         assert executed == ['FIRST']
         assert db.get_session(ref.session_id)['end_reason'] is None
-        assert max(gaps) < 0.5, f'the owner loop stalled {max(gaps):.2f}s behind the reopen writer'
+        probe.assert_kept_serving('the finalized-row reopen')
     finally:
-        tick.cancel()
         release.set()
         if holder.is_alive():
             holder.join(5)

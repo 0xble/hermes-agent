@@ -151,9 +151,9 @@ def test_ladder_schedule_honours_retry_after_and_platform_stop_hint(monkeypatch)
     assert [ladder_wait_seconds(c, plain) for c in (1, 2, 3, 4, 5)] == [15, 30, 60, 60, 60]
     assert calls[0] == (1, 15.0, 60.0)
     assert ladder_wait_seconds(1, _Err(529, "Overloaded", {"Retry-After": "4"})) == 4
-    # Past the 60 s cap the provider's own cooldown is honoured, up to 120 s.
-    assert ladder_wait_seconds(1, _Err(529, "Overloaded", {"Retry-After": "90"})) == 90
-    assert ladder_wait_seconds(1, _Err(529, "Overloaded", {"Retry-After": "900"})) == 120
+    # A provider cooldown past the live cap never parks the turn longer than 60 s.
+    assert ladder_wait_seconds(1, _Err(529, "Overloaded", {"Retry-After": "90"})) == 60
+    assert ladder_wait_seconds(1, _Err(529, "Overloaded", {"Retry-After": "900"})) == 60
 
     tg = _Agent(platform="telegram")
     _settle(tg, plain)

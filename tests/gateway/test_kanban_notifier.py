@@ -1,6 +1,8 @@
 import asyncio
 
 
+import pytest
+
 from gateway.config import Platform
 from gateway.kanban_watchers_common import (
     _acquire_singleton_lock,
@@ -10,6 +12,9 @@ from gateway.run import GatewayRunner
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_notify as kbn
+
+
+pytestmark = pytest.mark.usefixtures("settled_kanban_wakes")
 
 
 class RecordingAdapter:

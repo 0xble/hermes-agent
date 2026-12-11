@@ -244,6 +244,7 @@ class LoadedPlugin:
     error: Optional[str] = None
     # Bundled platform recorded as a not-yet-imported loader (see _register_deferred_platform).
     deferred: bool = False
+    context: PluginContext | None = field(default=None, repr=False, compare=False)
 
 
 def _resolve_hook_callback_timeout() -> float:
@@ -1256,7 +1257,22 @@ def _dispatch_pre_tool_call_hooks(
     details = _get_pre_tool_call_directive_details(tool_name, args, **hook_kwargs)
     block_msg = _resolve_block_from_details(
         details, tool_name, **{k: hook_kwargs.get(k, "") for k in ("turn_id", "tool_call_id", "session_id")})
+    if block_msg is None:
+        block_msg = _topic_title_refusal(tool_name, args if details.modified_args is None else details.modified_args)
     return (block_msg, details.modified_args)
+
+
+def _topic_title_refusal(tool_name: str, args: Optional[dict[str, Any]]) -> Optional[str]:
+    """Topic names proposed in briefs, and direct Telegram topic writes, follow the rule telegram_topic
+    enforces. Every dispatch path runs pre_tool_call hooks through here, so this is the one place a bad
+    name in a Kanban card, relay or delegation brief is refused before another agent acts on it."""
+    try:
+        from agent.title_rules import check_tool_call
+
+        return check_tool_call(tool_name, args or {})
+    except Exception:  # health: allow BLE001 -- a broken guard must never block every tool call
+        logger.exception("topic title guard failed for %s", tool_name)
+        return None
 
 
 def get_pre_verify_continue_message(

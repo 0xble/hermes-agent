@@ -19,6 +19,13 @@ caps, queues, pauses, or chunking:
   `LIKE` cannot imply it and the planner would scan every row and parse every receipt's JSON. On a
   70k-receipt clone (2026-11-28) the scan dropped from 462 s to 17.9 s cold (0.3 s warm), and the
   404-row result was identical. A missing index falls back to the unforced query.
+- The local reset lookup (`hermes_state_local.local_lineage_index`), which runs on every session list
+  and count and on each cache miss after a commit, reads the same covering index. A receipt has more
+  than one lineage segment only when its entry no longer points at its own id, so the scan compares
+  the index's parsed entry session id with the key and parses receipt JSON only for those rows. The
+  old query parsed every receipt's frozen config. On the 2026-12-03 store (83k receipts, about 65 KB
+  each) that took 144 to 390 s and pinned a WAL read snapshot for the whole call, while the indexed
+  form took 0.09 s. Its results are the same, and a missing index falls back to the unforced query.
 - Held-media collection uses the partial `idx_session_admissions_held` index. The
   exact predicate is shared by the schema DDL and production query, with no
   `json_valid` guard.
@@ -37,6 +44,12 @@ caps, queues, pauses, or chunking:
 - Prompt and tool-pin updates, including worker receipts, collect only the previous
   hash when its binding changes. Both reference columns are checked in the same
   transaction, so one binding cannot remove a prompt still shared by another.
+- The gateway housekeeping tick schedules the shared
+  `gateway/run_housekeeping_disk.housekeeping_media_caches`, which sweeps spillover archives on
+  the session retention window. The fork's tick had kept a private copy that passed the 24h
+  media age, so every hourly tick ran `referenced_spillover_names` over every message row that
+  mentions a spill. On the 75 GB default store in December 2026 that read held one snapshot for
+  minutes, pinned WAL checkpoints and competed with commits for the disk.
 
 The declarative indexes are created on the first writable open of an existing store
 (`CREATE INDEX IF NOT EXISTS`). The receipt index build parses every
@@ -67,12 +80,14 @@ work removed. Live latency also depends on storage and process scheduling.
 
 `hermes_state_keys.py`, `hermes_state_common.py`, `hermes_state_local.py`, `hermes_state_mutation_retirement.py`,
 `gateway/session_ingress_media.py`, `hermes_state.py`, `hermes_state_sessions.py`,
-`hermes_state_worker_context.py`, `hermes_state_worker_lifecycle.py`, and
-`tests/hermes_state/test_lock_hold_indexes.py`.
+`hermes_state_worker_context.py`, `hermes_state_worker_lifecycle.py`, `gateway/run.py`,
+`tests/hermes_state/test_lock_hold_indexes.py`, and `tests/gateway/test_spillover_sweep_housekeeping.py`.
 
 ## Verification
 
-**Contract tests:** `tests/hermes_state/test_lock_hold_indexes.py`.
+**Contract tests:** `tests/hermes_state/test_lock_hold_indexes.py`,
+  `tests/hermes_state/test_local_lineage_cache.py`, and
+  `tests/gateway/test_spillover_sweep_housekeeping.py`.
 
 The tests record SQL and bound parameters at the production function boundary,
 assert the receipt plan with and without target ids and the held-media partial

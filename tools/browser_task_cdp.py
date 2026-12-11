@@ -78,12 +78,12 @@ def detach_task_browser(task_id: str) -> bool:
     """
     from tools import browser_tool as bt
     from tools import browser_tool_lifecycle as lifecycle
-    from agent.redact import has_vault_date_components
+    from agent.redact import has_vault_scoped_components
     from hermes_constants import hermes_home_key
     task_id = _task_id(task_id)
     with bt._cleanup_lock:
         info = bt._active_sessions.get(task_id)
-        if not info or not info.get("external_task_browser") or info.get("home_key") != hermes_home_key() or has_vault_date_components(task_id):
+        if not info or not info.get("external_task_browser") or info.get("home_key") != hermes_home_key() or has_vault_scoped_components(task_id):
             return False
     # Force reap is resource-only: no backend close and no Camofox cleanup.
     lifecycle._force_reap_browser_session(task_id)

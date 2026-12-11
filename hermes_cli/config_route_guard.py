@@ -1,4 +1,5 @@
-"""Set-time stale-route guard for provider switches.
+"""Set-time guards for the model route: stale-route cleanup on provider switches, and
+effective-config readback before ``hermes config set`` reports a route change.
 
 ``hermes config set <block>.provider X`` must not carry the previous provider's route: the
 runtime honours ``base_url``/``api_mode`` for whatever provider the block now names — and in an
@@ -8,6 +9,7 @@ runtime honours ``base_url``/``api_mode`` for whatever provider the block now na
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from typing import Any
 
 from hermes_cli.colors import Colors, color
@@ -15,6 +17,48 @@ from hermes_cli.route_identity import normalize_route_base_url
 from utils import same_base_url_origin
 
 _AUX_KEY_FIELDS = ("api_key", "key_env", "api_key_env")
+
+
+_VERIFIED_ROUTE_KEYS = frozenset({"model.default", "model.provider", "model.base_url", "model.api_mode"})
+
+
+@contextmanager
+def verified_config_set(key: str, value: Any):
+    """Pin an explicit set, then confirm a main-route change in the effective configuration.
+
+    The expected value goes through the same load canon as the effective read, so a dict-valued
+    ``model.default`` or a stringified/stripped provider is compared as the runtime will see it.
+    Scope: ``hermes config set`` on the main route. Interactive model pickers and setup flows
+    persist through their own writers and are not covered here."""
+    from hermes_cli.config_backend import pinning_keys
+
+    with pinning_keys(key):
+        yield
+    if key not in _VERIFIED_ROUTE_KEYS:
+        return
+
+    from hermes_cli.config import (
+        FailedConfigRead, _canonicalize_config, _exit_invalid, _expand_env_vars, _get_nested,
+        load_config_readonly,
+    )
+
+    effective = load_config_readonly()
+    if isinstance(effective, FailedConfigRead) or _get_nested(effective, key) != _expected_after_load(
+        effective, key.split(".", 1)[1], _expand_env_vars(value), _canonicalize_config,
+    ):
+        _exit_invalid(
+            f"✗ Could not verify {key} in the effective configuration after writing. "
+            f"Check 'hermes config get {key}' before retrying."
+        )
+
+
+def _expected_after_load(effective: dict, leaf: str, value: Any, canonicalize) -> Any:
+    # Overlay the set value on the effective model section and run the load canon, so the
+    # comparison sees what a load of the written document yields, not the raw CLI value.
+    section = effective.get("model")
+    section = dict(section) if isinstance(section, dict) else {}
+    section[leaf] = value
+    return canonicalize({"model": section})["model"].get(leaf)
 
 
 def _route_of(provider: Any, base_url: Any) -> tuple[str, str]:

@@ -71,7 +71,7 @@ from utils import base_url_host_matches
 
 logger = logging.getLogger(__name__)
 
-# Must mirror _STALE_TOOL_CALL_MARKER_RE in hermes_state.py; kept local so importing
+# Must mirror _STALE_TOOL_CALL_MARKER_RE in hermes_state_common.py; kept local so importing
 # hermes_state (module-level DEFAULT_DB_PATH) is not forced at load time.
 _STALE_MARKER_RE = re.compile(r"^\[[A-Za-z_][A-Za-z0-9_.-]*\]$")
 
@@ -1906,16 +1906,15 @@ def run_conversation(
     from agent.turn_context import export_current_turn_boundary
     from agent.turn_finalizer import fence_result_reply, settle_held_final
     from agent.voice_turn_route import end_voice_turn_route
+    from gateway.session_context import bound_turn_origin, normalize_turn_origin
     from tools.vision_tools_history_budget import native_turn_images
 
     if turn_origin == "unknown":
         # Gateway and cron bind provenance in task-local session context rather than widening the
         # run_conversation call shape, which test doubles and provider adapters also implement.
         # Only the task-local binding counts: ambient os.environ must never grant user origin.
-        from gateway.session_context import bound_turn_origin
         turn_origin = bound_turn_origin()
-    if turn_origin not in {"user", "relay", "process", "goal_loop", "cron", "unknown"}:
-        turn_origin = "unknown"
+    turn_origin = normalize_turn_origin(turn_origin)
 
     # A gateway steer can arrive after this turn was admitted but before its agent enters
     # run_conversation.  ``steer()`` latches the intervention flag before queuing the text;

@@ -19,6 +19,10 @@ One helper, `wait_plan(notify_on_complete, max_timeout, completion_reaches_sessi
 
 A Kanban worker (`HERMES_KANBAN_TASK` set) holds a dispatcher slot while it waits and can never be notified, so `wait_plan` returns a 60 s cap (`KANBAN_WORKER_MAX_WAIT`, also applied by `max_wait_timeout`) and guidance to park the ticket with `kanban_schedule(until=...)` (the `kanban-timed-wait` route) and end the run, never to wait again or sleep-poll. Upstream has no equivalent (searched NousResearch/hermes-agent issues and PRs for Kanban worker waits). Contract test: `test_kanban_worker_wait_is_capped_at_60s_and_told_to_park`.
 
+## Wait until expected output
+
+`process_manage(action='wait', until_pattern=...)` returns status `matched` (process still running, output tail included) as soon as the plain substring is in the retained, ANSI-stripped output, including output printed before the wait began. Exit still wins over a match, and no match still ends at the timeout. Upstream `main` at `1e9eb48` (and `v0.23.6`) has one-shot `watch_patterns` notifications but its `wait` still blocks until exit or timeout; companion upstream report on foreground sleeps: NousResearch/hermes-agent#162344. Contract tests: `tests/tools/test_process_registry_wait_until_pattern.py`.
+
 ## Proof and retirement
 
 Authoritative regressions: `tests/tools/test_wait_polling_ergonomics.py`, alongside existing process-registry, delegate-control and retry-control tests. They exercise registered/public control paths without real wait durations. They assert invariants on key tokens, not exact phrasing: notify plus reachable gives the short default and end-the-turn guidance; no notify, a stateless session (driven through `declare_stateless_channel()`) or a delegated child gives the full default and wait-again guidance; a child also gets the handoff option; and the unchanged list respects `can_receive_later()`. Tests drive time through the `_monotonic` and `_now` module seams, not the shared `time` module.

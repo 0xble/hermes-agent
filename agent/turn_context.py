@@ -706,7 +706,7 @@ _PER_TURN_RESET_STATE: tuple[tuple[str, Any], ...] = (
     ("_harness_metrics_turn", None),
     ("_iteration_budget_warning_injected", False),
     ("_run_budget_wrapup_injected", False), ("_verification_stop_nudges", 0),
-    ("_pre_verify_nudges", 0), ("_lsp_turn_end_notes", 0),
+    ("_pre_verify_nudges", 0), ("_lsp_turn_end_notes", 0), ("_promise_stop_nudges", 0),
 )
 
 
@@ -1013,10 +1013,13 @@ def _merge_gateway_notes(
     tool result carried, then the surface-switch correction. Multimodal (list) content can't take the
     string sidecar — append a durable text part instead."""
     forward_lsp_verdicts(agent)  # late LSP verdicts on last turn's edits ride the plugin-notice queue
+    from agent.compact_context import context_usage_note
+
     _turn_notes = "\n\n".join(
         part for part in (consume_gateway_turn_context_notes(agent), pop_plugin_notices(agent),
                           consume_surface_switch_note(agent),
-                          consume_skills_index_note(agent)) if part
+                          consume_skills_index_note(agent),
+                          context_usage_note(agent, messages)) if part
     )
     if not _turn_notes:
         return plugin_user_context
@@ -1299,6 +1302,8 @@ def build_turn_context(
     agent._turn_independent_attempt_active = False
     agent._turn_independent_attempt_requested = False
     agent._turn_fallback_chain_exhausted = False
+    from agent.attended_reset_wait import reset_turn_state as _reset_attended_wait
+    _reset_attended_wait(agent)
     agent._restore_primary_runtime()
     _publish_runtime_main(agent)
     _refresh_mcp_tools_between_turns(agent)
@@ -1313,7 +1318,7 @@ def build_turn_context(
         persist_user_timestamp, persist_user_platform_id,
     )
     _reset_per_turn_agent_state(agent)
-    # Provenance of this turn (user/relay/process/goal_loop/cron/unknown); distinct from the fork-turn
+    # Provenance of this turn; distinct from the fork-turn
     # tag ``_turn_origin``. The guardrail halt reads it to avoid asking an absent user to continue.
     agent._turn_provenance = turn_origin
     agent._unattended_guardrail_halts = 0
@@ -1375,6 +1380,8 @@ def build_turn_context(
     if agent._cached_system_prompt is None:
         restore_or_build_system_prompt(agent, system_message, conversation_history)
     active_system_prompt = agent._cached_system_prompt
+    from agent.turn_timing import mark
+    mark("prompt_built")
     # `/delegation <backend> --now`: after the pin restore, so a fresh agent rebuilds too.
     from agent.delegation_backends import apply_requested_tool_rebuild
     apply_requested_tool_rebuild(agent)
@@ -1472,7 +1479,9 @@ def build_turn_context(
                 plugin_user_context, preflight_compressed=compaction.compressed,
             )
 
+    mark("context_loaded")
     _persist_turn_start(agent, messages, conversation_history, pending_cli_message)
+    mark("turn_start_persisted")
 
     return TurnContext(
         user_message=user_message, original_user_message=original_user_message, messages=messages,

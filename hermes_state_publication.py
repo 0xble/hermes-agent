@@ -101,13 +101,12 @@ def record_publication_write(*, wait_s=0.0, hold_s=0.0, rows_written=0):
 
 
 @contextmanager
-def state_lock(lock, *, db_path, deadline: float | None = None, db=None, site=None, patience_s: float | None = None):
+def state_lock(lock, *, db_path, deadline: float | None = None, db=None, site=None, patience_s: float | None = None, strict: bool = False):
     """Bound compaction publication and retention prune admission, including degraded reads.
 
-    Ordinary writers retain their unbounded mutex wait: their SQLite retry budget
-    must not turn a queued transcript append into a failed write. Never interrupt
-    an acquired transaction. Under a prune budget, its deadline overrides the
-    passed deadline and acquisition uses a 50 ms non-blocking spin.
+    A strict absolute deadline never falls back to an unbounded mutex wait. Never
+    interrupt an acquired transaction. Under a prune budget, acquisition also
+    observes the prune budget.
     """
     from hermes_state_prune_budget import current_budget
     if budget := current_budget():
@@ -127,12 +126,15 @@ def state_lock(lock, *, db_path, deadline: float | None = None, db=None, site=No
         # Ordinary writes use their patience budget for the local mutex too. Preserve the
         # historical unbounded wait for an explicitly expired budget (used by callers/tests
         # that reserve patience for SQLite's cross-process retry loop).
-        if patience_s is not None and patience_s > 0 and deadline is not None and deadline > time.monotonic():
+        if deadline is not None and (strict or (patience_s is not None and patience_s > 0 and deadline > time.monotonic())):
             from hermes_state_write import writer_mutex_until
-            with writer_mutex_until(lock, deadline, db=db, site=site):
+            with writer_mutex_until(lock, deadline, db=db, site=site, strict=strict):
                 yield
         else:
+            waited_from = time.monotonic()
             with lock:
+                from agent.turn_timing import add_wait
+                add_wait("state_mutex", time.monotonic() - waited_from)
                 yield
         return
     started = time.monotonic()
@@ -141,7 +143,10 @@ def state_lock(lock, *, db_path, deadline: float | None = None, db=None, site=No
     patience_s = max(0.0, deadline - started)
     snapshot = getattr(lock, "owner_snapshot", None)
     acquisitions_before = snapshot()[0] if snapshot is not None else None
-    acquired = lock.acquire(timeout=patience_s)
+    acquired = not (strict and deadline <= started) and lock.acquire(timeout=patience_s)
+    if acquired and strict and time.monotonic() >= deadline:
+        lock.release()
+        acquired = False
     record_publication_write(wait_s=time.monotonic() - started)
     if not acquired:
         from hermes_state_lockowners import log_write_lock_holders
@@ -191,8 +196,8 @@ def record_publication_attempt():
         metrics["publish_attempts"] += 1
 
 
-def raise_if_nonretryable_contention(exc):
+def raise_if_nonretryable_contention(exc, *, replay_safe: bool = True):
     """Expired patience and lost holders are terminal, not a live foreign writer."""
     from hermes_state_errors import CompressionLeaseLostError
-    if isinstance(exc, (LocalStateLockTimeout, CompressionLeaseLostError)):
+    if not replay_safe or isinstance(exc, (LocalStateLockTimeout, CompressionLeaseLostError)):
         raise exc

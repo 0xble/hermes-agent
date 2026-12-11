@@ -6,6 +6,8 @@ their permit and are reclaimable across peers on the same path."""
 import errno
 import logging
 import os
+import queue
+import sqlite3
 import threading
 import time
 import weakref
@@ -34,6 +36,11 @@ logger = logging.getLogger("hermes_state")
 # IOERR there means a real storage/fd problem.
 _READ_POOL_MAX = 8
 
+# Bounded wait for an in-flight pooled reader to return a connection before degrading to the
+# locked writer connection: short enough not to wedge under stalled readers, long enough that a
+# burst of short reads gets a real WAL reader instead of queueing writers behind the mutex.
+_READ_POOL_WAIT_S = 0.5
+
 # Ceiling ALIVE in this PROCESS across every state.db (a multiplexed gateway
 # opens one per profile); three profiles' worth, then readers degrade likewise.
 # _READ_POOL_MAX bounds one file. A multiplexed gateway serves N profiles from one process and each profile
@@ -60,6 +67,36 @@ _FD_HEADROOM_RESERVE = 64
 _FD_USAGE_CACHE_SECONDS = 0.25
 
 _process_read_permits = threading.BoundedSemaphore(_READ_POOL_PROCESS_MAX)
+
+# Process-wide generation counter and Condition for overflow readers, bumped whenever any handle on
+# any path returns a pooled connection or releases a permit. A reader captures the generation before
+# its last non-blocking attempt, so a slot returned between that attempt and the wait is never lost.
+_slot_cond = threading.Condition()
+_slot_generation = 0
+
+
+def slot_generation() -> int:
+    with _slot_cond:
+        return _slot_generation
+
+
+def notify_slot_returned() -> None:
+    """Wake overflow readers waiting for a pooled connection or a permit."""
+    global _slot_generation
+    with _slot_cond:
+        _slot_generation += 1
+        _slot_cond.notify_all()
+
+
+def wait_for_slot_since(seen_generation: int, timeout_s: float) -> bool:
+    """Wait up to *timeout_s* for a slot event newer than *seen_generation*; True if one occurred."""
+    with _slot_cond:
+        if _slot_generation != seen_generation:
+            return True
+        if timeout_s <= 0:
+            return False
+        _slot_cond.wait(timeout=timeout_s)
+        return _slot_generation != seen_generation
 
 # Read opens refused for low descriptor headroom — the only visible signal the
 # guard fires. Guarded by _read_budgets_lock.
@@ -204,17 +241,22 @@ class _PathReadBudget:
             with _read_budgets_lock:
                 _read_open_denied_fd_headroom += 1
             return False
-        if not self._acquire_process_permit():
+        # Path permit first: a reader refused by its own file never takes and returns a process
+        # permit, so it cannot swallow a cross-path wakeup.
+        if not self._acquire_path_permit(requester):
             return False
-        if self._acquire_path_permit(requester):
+        if self._acquire_process_permit():
             return True
-        _process_read_permits.release()
+        # No wakeup here: nothing became free (the path permit was free before this attempt), and
+        # notifying would wake this caller's own overflow wait into a spin.
+        self.permits.release()
         return False
 
     def release(self) -> None:
         """Return one connection's permits. Pairs with a successful acquire()."""
         self.permits.release()
         _process_read_permits.release()
+        notify_slot_returned()
 
     def _acquire_process_permit(self) -> bool:
         # Another thread may take a freed permit first: legitimate loss, no looping.
@@ -345,3 +387,31 @@ def close_loop_reader_if_closed(db: "SessionDB") -> None:
     if conn is not None:
         db._close_conn_logged(conn, "loop reader")
 
+
+
+def wait_for_read_conn(db: "SessionDB", generation: int) -> "Optional[sqlite3.Connection]":
+    """Wait up to ``_READ_POOL_WAIT_S`` for a pooled reader or permit after a miss; None on timeout.
+    ``generation`` was read before the caller's last attempt, and each loop re-reads it before its own
+    attempt, so a slot returned mid-attempt is retried (one zero-timeout grace pass past the deadline)
+    instead of dropped."""
+    deadline = time.monotonic() + _READ_POOL_WAIT_S
+    grace_used = False
+    while db._read_path_open() and _fd_headroom_ok():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            if grace_used:
+                break
+            grace_used = True
+        if not wait_for_slot_since(generation, max(remaining, 0.0)):
+            break
+        generation = slot_generation()
+        if not db._read_path_open():
+            return None
+        try:
+            return db._read_pool.get_nowait()
+        except queue.Empty:
+            pass
+        conn = db._get_read_conn(warn=False)
+        if conn is not None:
+            return conn
+    return None

@@ -1521,12 +1521,17 @@ def build_retry_notice(record: dict[str, Any]) -> str:
     spawn = ("then call delegate_task(tasks=<returned tasks list>), preserving each child's context verbatim. "
              "Do not rerun completed children. " if _goal_count(record.get("task") or {}) > 1 else
              "then call delegate_task with the returned goal and pass 'recovery_context' verbatim as context. ")
+    # The first dispatch, not this attempt: what a waiting user has actually sat through.
+    waited = int(max(0.0, time.time() - float(record.get("retry_root_started_at") or record["dispatched_at"])) // 60)
     return (
         f"[IMPORTANT: AUTOMATIC RETRY DUE — {did}] "
         + ("REMINDER: the previous retry notice was not acted on. " if reprompt else "")
         + f"A background delegation stopped ({record['retry_reason']}) and Hermes scheduled retry "
-        f"{attempt}/{MAX_RETRY_ATTEMPTS}. Do it now: call delegate_task(action='resume', subagent_id='{did}'), "
+        f"{attempt}/{MAX_RETRY_ATTEMPTS}. This work was first dispatched {waited} min ago. "
+        f"Do it now: call delegate_task(action='resume', subagent_id='{did}'), "
         + spawn + "If it is no longer wanted, say so to the user. "
+        "If a user was promised this result and has had no update since, give them a new check-in time in 1 line "
+        "without narrating the retry. "
         + ("If you do not dispatch it, Hermes will stop retrying it." if reprompt else
            "Replying NO_REPLY without dispatching does not cancel the retry; you will be asked once more.")
         + f"]\n{PROCESS_NOTIFICATION_END}"

@@ -88,6 +88,8 @@ class TurnFacadeMixin:
                 self, session_id=session_id, relay_turn_id=relay_turn_id, task_context=task_context,
                 conversation_history=conversation_history,
             )
+            from agent.turn_timing import mark
+            mark("lease_admitted")
             if admission.early_result is not None:
                 carry_unadmitted_user_message(
                     admission.early_result, user_message, persist_user_message,

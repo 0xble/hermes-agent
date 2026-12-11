@@ -16,6 +16,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from agent import turn_timing
+from agent.turn_timing import TurnTiming
 from gateway.attended_model import is_genuine_user_message
 from gateway.platforms.event import turn_origin_for_event
 
@@ -29,10 +31,12 @@ class ReplyReceipt:
     replied: bool = False
     visible: bool = False
     admitted: bool = False
+    admitted_at: float | None = None
     last_delivery_at: float | None = None
     last_delivery_kind: str | None = None
     last_delivery_text: str = ""
     log_dir: Path | None = None
+    timing: TurnTiming | None = None
 
 
 _current: contextvars.ContextVar[ReplyReceipt | None] = contextvars.ContextVar(
@@ -119,7 +123,15 @@ def bind_agent_start(event: Any) -> None:
     _current.set(receipt)  # synthetic turns must clear an inherited human clock
     if receipt is not None and not receipt.started:
         receipt.started = True
-        _emit(receipt, "agent_start", time.time())
+        now = time.time()
+        received = getattr(event, "_attended_activity_received_at", None) or now
+        receipt.timing = TurnTiming(origin=received)
+        receipt.timing.mark("received", received)
+        if receipt.admitted_at is not None:
+            receipt.timing.mark("admitted", receipt.admitted_at)
+        receipt.timing.mark("agent_start", now)
+        _emit(receipt, "agent_start", now)
+    turn_timing.bind(receipt.timing if receipt is not None else None)
 
 
 def record_admitted(event: Any) -> None:
@@ -127,7 +139,8 @@ def record_admitted(event: Any) -> None:
     receipt = record_received(event)
     if receipt is not None and not receipt.admitted:
         receipt.admitted = True
-        _emit(receipt, "admitted", time.time())
+        receipt.admitted_at = time.time()
+        _emit(receipt, "admitted", receipt.admitted_at)
 
 
 def current_receipt() -> ReplyReceipt | None:
@@ -150,12 +163,15 @@ def record_no_reply(event: Any) -> None:
     receipt = getattr(event, "_terminal_reply_latency_receipt",
                       getattr(event, "_reply_latency_receipt", None))
     if receipt is not None and not receipt.replied:
-        _emit(receipt, "no_reply", time.time())
+        now = time.time()
+        _emit(receipt, "no_reply", now)
+        emit_turn_timing(receipt, "no_reply", now)
 
 
 def restore_receipt(receipt: ReplyReceipt | None) -> None:
     """Restore a recursive turn's parent without emitting another agent_start."""
     _current.set(receipt)
+    turn_timing.bind(receipt.timing if receipt is not None else None)
 
 
 @contextmanager
@@ -191,6 +207,8 @@ def record_first_reply(
         _emit(receipt, "first_visible", stamp, delivery_kind=kind)
     if not receipt.replied and kind.startswith("text_"):
         receipt.replied = True
+        if receipt.timing is not None:
+            receipt.timing.mark("first_reply", stamp)
         _emit(receipt, "first_reply", stamp, delivery_kind=kind)
     return stamp
 
@@ -217,6 +235,29 @@ def record_final_reply(receipt: ReplyReceipt | None, text: str, result: Any, *, 
     stamp = record_first_reply(receipt, text, result, kind=kind)
     if stamp is not None:
         _emit(receipt, "final_delivery", stamp, delivery_kind=kind)
+        emit_turn_timing(receipt, "final_delivery", stamp)
+
+
+def mark_send_enqueued(receipt: ReplyReceipt | None) -> None:
+    """The final text is handed to the transport; its acknowledgement is ``final_delivery``."""
+    if receipt is not None and receipt.timing is not None:
+        receipt.timing.mark("send_enqueue")
+
+
+def emit_turn_timing(receipt: ReplyReceipt | None, end: str, stamp: float) -> None:
+    """One ``gateway_turn_timing`` line per turn, through the queued gateway log."""
+    if receipt is None or receipt.timing is None or receipt.timing.emitted:
+        return
+    timing = receipt.timing
+    timing.emitted = True
+    timing.mark(end, stamp)
+    try:
+        fields = ("profile", "platform", "chat_id", "thread_id", "message_id")
+        logger.info("gateway_turn_timing %s", json.dumps(
+            {**{key: receipt.identity[key] for key in fields}, **timing.summary()},
+            separators=(",", ":"), sort_keys=True))
+    except Exception:
+        logger.debug("Could not emit turn timing", exc_info=True)
 
 
 def record_stream_final(receipt: ReplyReceipt | None, text: str) -> None:
@@ -226,3 +267,4 @@ def record_stream_final(receipt: ReplyReceipt | None, text: str) -> None:
             and text.strip() and receipt.last_delivery_text == text.strip()):
         _emit(receipt, "final_delivery", receipt.last_delivery_at,
               delivery_kind=receipt.last_delivery_kind)
+        emit_turn_timing(receipt, "final_delivery", receipt.last_delivery_at)

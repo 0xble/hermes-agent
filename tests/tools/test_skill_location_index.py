@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 
 import pytest
 
@@ -85,6 +86,11 @@ def test_clear_skills_cache_drops_the_index_and_ttl_bounds_in_place_edits(roots,
     (d / "SKILL.md").write_text("---\nname: again\n---\n", encoding="utf-8")
     assert locate_skill("again", None, rs)[2] is None
     clock["now"] += st._SKILLS_CACHE_TTL_SECONDS + 1
+    locate_skill("again", None, rs)  # expired: served stale while a background refresh runs
+    for _ in range(100):
+        if not st._SKILL_LOCATION_LOCK.locked():
+            break
+        time.sleep(0.02)
     assert locate_skill("again", None, rs)[2] == d / "SKILL.md"
 
 
@@ -93,3 +99,43 @@ def test_path_shaped_names_keep_the_direct_and_scan_semantics(roots):
     d = _skill(root, "mlops/axolotl")
     assert locate_skill("mlops/axolotl", None, rs)[2] == d / "SKILL.md"
     assert locate_skill("axolotl", "mlops/axolotl", rs)[2] == d / "SKILL.md"
+
+
+def test_expired_ttl_serves_stale_index_and_refreshes_in_background(roots, monkeypatch):
+    import time as _time
+    root, rs = roots
+    _skill(root, "cat/alpha")
+    assert locate_skill("alpha", None, rs)[2] is not None
+    monkeypatch.setattr(st, "_SKILLS_CACHE_TTL_SECONDS", 0.0)
+    built = []
+    real = st._build_location_index
+    monkeypatch.setattr(st, "_build_location_index", lambda *a: built.append(1) or real(*a))
+    assert locate_skill("alpha", None, rs)[2] is not None  # served without a synchronous rebuild
+    for _ in range(100):
+        if built and not st._SKILL_LOCATION_LOCK.locked():
+            break
+        _time.sleep(0.02)
+    assert built
+
+
+def test_install_is_seen_immediately_despite_stale_index(roots):
+    root, rs = roots
+    _skill(root, "cat/alpha")
+    locate_skill("alpha", None, rs)
+    _skill(root, "cat/newcomer")
+    st._SCAN_POLL.clear()
+    assert locate_skill("newcomer", None, rs)[2] == root / "cat" / "newcomer" / "SKILL.md"
+
+
+def test_clear_cache_discards_a_rebuild_started_before_it(roots, monkeypatch):
+    root, rs = roots
+    _skill(root, "cat/alpha")
+    real = st._frontmatter_name
+
+    def clear_mid_build(skill_md):
+        st.clear_skills_cache()
+        return real(skill_md)
+
+    monkeypatch.setattr(st, "_frontmatter_name", clear_mid_build)
+    st._build_location_index(root, st._skills_scan_signature([root], set()))
+    assert root not in st._SKILL_LOCATION_CACHE

@@ -2468,8 +2468,15 @@ def _fill_missing_next_run(updated: dict[str, Any]) -> None:
     updated["next_run_at"] = next_run
 
 
-def update_job(job_id: str, updates: dict[str, Any]) -> Optional[dict[str, Any]]:
-    """Update a job by ID, refreshing derived schedule fields when needed."""
+def update_job(
+    job_id: str, updates: dict[str, Any], *,
+    check_merged: Optional[Callable[[dict[str, Any]], Optional[str]]] = None,
+) -> Optional[dict[str, Any]]:
+    """Update a job by ID, refreshing derived schedule fields when needed.
+
+    ``check_merged`` runs on the merged record under the store lock; a returned error string
+    aborts the write with ``ValueError``, so a concurrent edit cannot slip past a caller's check.
+    """
     # ``id`` is a path component under OUTPUT_DIR — changing it would leak path-escape values.
     bad_fields = _IMMUTABLE_JOB_FIELDS.intersection(updates or {})
     if bad_fields:
@@ -2483,6 +2490,10 @@ def update_job(job_id: str, updates: dict[str, Any]) -> Optional[dict[str, Any]]
         if "priority" in updates and updates["priority"] is None:
             updated.pop("priority", None)
         _reject_terminal_activation(job, updated, job_id)
+        if check_merged is not None:
+            merged_error = check_merged(updated)
+            if merged_error:
+                raise ValueError(merged_error)
         # Re-check on the MERGED record; scoped to changed fields so legacy records keep loading.
         if {"monitor_script", "monitor_url", "no_agent", "script"}.intersection(updates):
             _validate_job_mode_invariants(

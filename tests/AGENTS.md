@@ -35,7 +35,8 @@ just test tests/agent/test_foo.py -k test_x             # same runner; refuses t
   `HERMES_TEST_FILE_RETRIES=0` disables); a worker killed by signal or the file timeout is never
   retried (relaunching a runaway doubles the damage). Pass-on-retry is green but printed under `⚠ FLAKY`
   with both outputs — a bug to fix, not noise. Timing tests must not assume a quiet runner:
-  wall-clock bounds ≥ 2s, event-based sync, no `assert not _wait_until(...)` races. A new
+  wall-clock bounds ≥ 2s, event-based sync, no `assert not _wait_until(...)` races. Loop-stall
+  tests prove progress with `tests.loop_progress.LoopProgressProbe`, never tick lag under a bound. A new
   non-zero `time.sleep`/`asyncio.sleep` in a test fails the ratchet (HX013): wait on an Event or
   poll with `tests.waiting.wait_until` / `async_wait_until`.
 - **Placement mirrors the source tree.** A test lives in `tests/<top-level source dir>/` (`tests/hermes_cli/`,

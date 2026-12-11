@@ -269,3 +269,37 @@ def test_expired_gateway_fast_overlay_does_not_remove_nonmatching_values(monkeyp
     monkeypatch.setattr(fast_mode.time, "time", lambda: 100.0)
 
     assert fast_mode.effective_request_overrides(agent) == agent.request_overrides
+
+
+class _CodexSpeedTierRefusal(Exception):
+    """CLIProxyAPI's pre-send refusal: every Codex account left would bill usage credits."""
+
+    def __init__(self):
+        super().__init__("Error code: 429 - speed tier refused before send")
+        self.status_code = 429
+        self.body = {"error": {"message": str(self), "type": "server_error",
+                               "code": "fast_tier_plan_exhausted", "retryable": False}}
+        self.response = SimpleNamespace(headers={})
+
+
+def test_codex_credit_guard_refusal_drops_the_speed_tier_and_retries_once():
+    from agent.turn_recovery import recover_before_classification
+
+    printed = []
+    agent = _agent(
+        service_tier="priority", model="gpt-6.2", provider="custom:openai-proxy",
+        api_mode="codex_responses", request_overrides={"service_tier": "priority"},
+    )
+    agent.log_prefix, agent._fast_mode_unavailable_models = "", set()
+    agent._vprint = lambda *a, **k: printed.append(" ".join(str(x) for x in a))
+    kwargs = {"model": "gpt-6.2", "service_tier": "priority"}
+    assert fast_mode.fast_mode_unprovisioned(_CodexSpeedTierRefusal(), kwargs) is True
+    # A normal-speed request with the same code is not a Fast problem.
+    assert fast_mode.fast_mode_unprovisioned(_CodexSpeedTierRefusal(), {"model": "gpt-6.2"}) is False
+
+    retry, _ = recover_before_classification(
+        agent, _CodexSpeedTierRefusal(), messages=[], api_messages=[], api_kwargs=kwargs, active_system_prompt="sys")
+    assert retry is True
+    assert "service_tier" not in fast_mode.effective_request_overrides(agent)
+    assert sum("standard speed" in line for line in printed) == 1
+    assert fast_mode.mark_fast_mode_unavailable(agent) is False  # one retry and one notice per model

@@ -582,6 +582,8 @@ def retarget_local_automation(db, *, epoch: int, session_id: str, principal_id: 
     goes stale, and the drain refuses a stale one (``admission_conflict``), pausing the FIFO for
     good. Admission id, request id and seq are kept; the digest is re-keyed to the new payload.
     Nothing moves behind an ``unknown`` head. Returns the retargeted admission ids in FIFO order."""
+    from hermes_cli.plugin_injection import is_reaction_identity
+
     for value in (session_id, principal_id, new_target, *old_targets):
         _text(value)
     old_targets = set(old_targets)
@@ -598,6 +600,10 @@ def retarget_local_automation(db, *, epoch: int, session_id: str, principal_id: 
             payload = json.loads(row['payload_json'])
             descriptor = payload.get('local_automation_v1') if isinstance(payload, dict) else None
             if not isinstance(descriptor, dict) or descriptor.get('target') not in old_targets:
+                continue
+            # A reaction is pinned to the conversation it was made in. A reset must drop it, not point
+            # it at the fresh transcript, where it would run as a turn of a conversation it never saw.
+            if is_reaction_identity(principal_id, row['request_id']):
                 continue
             descriptor['target'] = new_target
             digest = admission_fingerprint(canonical_target=session_id, payload={'input': payload, 'intent': row['intent']})
@@ -1226,7 +1232,11 @@ def apply_worker_receipt(db, *, epoch, execution_id, session_id, generation, seq
             compact_terminal_receipts(conn, execution_id)
         return result
     write._state_operation = operation
-    from hermes_state_runtime_privacy import execute_owned_write, resolve_worker_owners, worker_owners
-    owners = worker_owners(session_id, operation, payload)
-    return execute_owned_write(db, write, owners, patience_s=db._TRANSCRIPT_WRITE_PATIENCE_S,
-        resolve=lambda conn: resolve_worker_owners(conn, owners, operation, payload, execution_id))
+    from hermes_state_receipt_batch import submit
+    from hermes_state_runtime_privacy import prepare_owned_write, resolve_worker_owners, run_owned_write, worker_owners
+    declared = worker_owners(session_id, operation, payload)
+    owners, guarded = prepare_owned_write(
+        db, write, declared, resolve=lambda conn: resolve_worker_owners(conn, declared, operation, payload, execution_id))
+    # Concurrent receipts share one commit; any member that cannot is answered by this solo path.
+    return submit(db, guarded, owners, operation, execution_id, patience_s=db._TRANSCRIPT_WRITE_PATIENCE_S,
+                  solo=lambda **options: run_owned_write(db, guarded, owners, **options))

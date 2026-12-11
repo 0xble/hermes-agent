@@ -1104,12 +1104,13 @@ hermes cron create "every 5m" \
   --no-agent \
   --script memory-watchdog.sh \
   --deliver telegram \
+  --user-delivery-reason "Each alert indicates memory pressure the operator must investigate." \
   --name "memory-watchdog"
 ```
 
 Semantics:
 
-- Script stdout (trimmed) → delivered verbatim as the message.
+- Script stdout (trimmed) is saved locally by default. Direct chat delivery is verbatim and requires a per-job `--user-delivery-reason` on create or edit. This also applies to a separate `--failure-deliver` chat target. Failures follow the ordinary route if no override is set.
 - **Empty stdout → silent tick**, no delivery. This is the watchdog pattern: "only say something when something is wrong".
 - Non-zero exit or timeout → an error alert is delivered, so a broken watchdog can't fail silently.
 - `{"wakeAgent": false}` on the last line → silent tick (same gate LLM jobs use).
@@ -1142,7 +1143,8 @@ Hermes will write the check script to `~/.hermes/scripts/` via `write_file`, the
 ```python
 cronjob(action="create", schedule="every 5m",
         script="memory-watchdog.sh", no_agent=True,
-        deliver="telegram", name="memory-watchdog")
+        deliver="telegram", name="memory-watchdog",
+        user_delivery_reason="Each alert indicates memory pressure the operator must investigate.")
 ```
 
 It picks `no_agent=True` automatically when the message content is fully determined by the script (watchdogs, threshold alerts, heartbeats). The same tool also lets the agent pause, resume, edit, and remove jobs — so the whole lifecycle is chat-driven without anyone touching the CLI.
@@ -1364,7 +1366,10 @@ startup. An expired occurrence does not execute or consume its repeat budget.
 Instead, Hermes records `last_status: "skipped"`, a `skipped: missed window`
 diagnostic and a structured `last_missed_window` result, then advances to the
 next future occurrence. It queues one owner notice through the cron failure
-route even when normal or failure delivery is `local`.
+route, or the explicit `failure_deliver` lane when set. A job whose failure
+delivery is `local` (or a local-only job with no failure lane) sends no
+message: the miss is recorded as a `detected` failure incident, visible in
+`hermes cron incidents`, for whatever screens your incidents to pick up.
 
 This deadline is independent of the backlog grace window and applies to both
 interval and cron schedules. An explicit manual Run now is unchanged. A one-shot

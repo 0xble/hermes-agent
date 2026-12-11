@@ -12,7 +12,13 @@ first status posts fresh instead of editing a message the platform no longer
 has. The cache invalidation lives in each adapter's `delete_message`, the one
 place that knows the message is gone. Telegram additionally fences status callbacks
 to the originating turn and adapter; receipts arriving after confirmed final
-delivery are deleted through that originating adapter. It adds no config surface.
+delivery are deleted through that originating adapter. Every progress or status
+card send logs one `Progress card send:` line (session, generation, event,
+success, confirmed message IDs, cleanup outcome and reason), so a card left in
+the chat can be traced to what happened to its ID. Late receipts distinguish
+confirmed deletes from delete failures. Telegram includes every confirmed ID in
+split-send receipts, even when a later chunk times out and its delivery is
+unknown. Cleanup tracks only the confirmed IDs. No configuration changes.
 
 Fork patch identity: `status-cache-after-cleanup`.
 

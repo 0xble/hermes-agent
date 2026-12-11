@@ -15,6 +15,10 @@ _skill_view_tracker: dict[str, dict[tuple, str]] = {}
 _skill_view_tracker_lock = threading.Lock()
 _SKILL_VIEW_DEDUP_CAP = 200
 _SKILL_VIEW_DEDUP_TASK_CAP = 512
+# Fast-path records: task -> {(name, file_path): (fingerprint_fn args, fingerprint, pointer)}.
+# A repeat view whose on-disk fingerprint is unchanged returns its pointer without re-resolving,
+# reading or rendering the skill (the heavy path).
+_skill_view_fast: dict[str, dict[tuple, tuple]] = {}
 
 # The digest covers everything the model acts on: every payload field except those that vary with
 # no change the model needs to see (absolute install paths). Deriving it from the payload instead
@@ -34,6 +38,53 @@ def _view_digest(payload: dict, result: str) -> str:
     stable = {field: value for field, value in payload.items() if field not in _DIGEST_EXCLUDED_FIELDS}
     encoded = json.dumps(stable, sort_keys=True, ensure_ascii=False, default=str)
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def fast_skill_view_stub(task_id, name, file_path, fingerprint_of) -> str | None:
+    """The "unchanged" stub for a repeat view of the same requested (name, file_path) whose
+    on-disk fingerprint still matches the one recorded when the full view was served; None means
+    take the full path. ``fingerprint_of(ctx)`` recomputes the fingerprint from the stored ctx."""
+    if not task_id:
+        return None
+    with _skill_view_tracker_lock:
+        entry = (_skill_view_fast.get(str(task_id)) or {}).get((name, file_path or ""))
+    if entry is None:
+        return None
+    ctx, fingerprint, pointer = entry
+    try:
+        if fingerprint_of(ctx) != fingerprint:
+            return None
+    except Exception:  # health: allow BLE001 -- a fingerprint that cannot be computed must fall back to the full view, never fail it
+        return None
+    return json.dumps(pointer, ensure_ascii=False)
+
+
+def record_fast_skill_view(task_id, name, file_path, ctx, fingerprint, payload: dict, result: str) -> None:
+    """Remember a served view's fingerprint so an identical repeat skips the heavy path. Only
+    called after ``dedup_skill_view`` accepted the view (so setup-needed views never get here)."""
+    if (not task_id or ctx is None or fingerprint is None or payload.get("setup_needed")
+            or payload.get("readiness_status") == "setup_needed"):
+        return
+    pointer = _pointer(payload, result, file_path)
+    with _skill_view_tracker_lock:
+        table = _skill_view_fast.setdefault(str(task_id), {})
+        table.pop((name, file_path or ""), None)
+        table[(name, file_path or "")] = (ctx, fingerprint, pointer)
+        while len(table) > _SKILL_VIEW_DEDUP_CAP:
+            del table[next(iter(table))]
+        while len(_skill_view_fast) > _SKILL_VIEW_DEDUP_TASK_CAP:
+            del _skill_view_fast[next(iter(_skill_view_fast))]
+
+
+def _pointer(payload: dict, result: str, file_path) -> dict:
+    pointer = {
+        "success": True, "status": "unchanged", "name": str(payload.get("name") or ""),
+        "file": file_path or "SKILL.md", "dedup": True, "content_returned": False,
+        "content_hash": _view_digest(payload, result), "message": _SKILL_VIEW_DEDUP_MESSAGE,
+    }
+    if "path" in payload:
+        pointer["path"] = payload["path"]
+    return pointer
 
 
 def dedup_skill_view(task_id, name, file_path, payload: dict, result: str) -> str | None:
@@ -77,6 +128,7 @@ def advance_skill_view_dedup_generation(task_id: str | None) -> None:
         return
     with _skill_view_tracker_lock:
         _skill_view_tracker.pop(str(task_id), None)
+        _skill_view_fast.pop(str(task_id), None)
 
 
 def reset_skill_view_dedup(task_id: str | None = None) -> None:
@@ -84,5 +136,7 @@ def reset_skill_view_dedup(task_id: str | None = None) -> None:
     with _skill_view_tracker_lock:
         if task_id is None:
             _skill_view_tracker.clear()
+            _skill_view_fast.clear()
         else:
             _skill_view_tracker.pop(str(task_id), None)
+            _skill_view_fast.pop(str(task_id), None)

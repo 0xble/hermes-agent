@@ -297,7 +297,7 @@ compression:
   # model_thresholds:        # Per-model threshold overrides (substring match,
   #   "glm-5.2": 0.40        # longest key wins). See "Per-model threshold
   #   "claude-sonnet": 0.35  # overrides" below.
-  agent_request_floor_ratio: 0.30 # Refuse requests below 30% of auto threshold
+  agent_request_floor_ratio: 0.6 # Refuse requests below 60% of auto threshold
   agent_request_cooldown_api_calls: 10 # Minimum API calls between accepted requests
   target_ratio: 0.20         # How much of threshold to keep as tail (default: 0.20)
   tail_mode: lean            # Tail retention policy: lean | legacy (default: lean)
@@ -325,7 +325,7 @@ auxiliary:
 |-----------|---------|-------|-------------|
 | `threshold` | `0.50` | 0.0-1.0 | Compression triggers when prompt tokens ≥ `threshold × context_length` (floored at 0.75 below 512K windows) |
 | `threshold_tokens` | `null` | int or `null` | Optional absolute cap on the trigger: when set, compaction fires at the lower of the ratio trigger and this count. `null` = ratio-only |
-| `agent_request_floor_ratio` | `0.30` | ≥0 | Minimum fraction of the automatic threshold required for `compact_context`. |
+| `agent_request_floor_ratio` | `0.6` | ≥0 | Minimum fraction of the automatic threshold required for `compact_context`. A refusal below it reports current usage as a percent of the threshold. |
 | `agent_request_cooldown_api_calls` | `10` | ≥0 | Minimum API calls between accepted agent-requested compactions. |
 | `model_thresholds` | `{}` | map | Per-model overrides of `threshold`. Keys are substring-matched against the model name (longest match wins); `"<provider>:<substring>"` keys apply only on that provider. The small-context floor still applies on top (see below) |
 | `target_ratio` | `0.20` | 0.10-0.80 | Controls tail protection token budget: `threshold_tokens × target_ratio` (legacy mode only — `lean` uses its own clamp) |
@@ -361,9 +361,21 @@ cooldown at the boundary keeps the request pending; a hard failure or the end of
 the turn clears it. `codex_app_server` refuses every request because native
 thread compaction cannot accept focus guidance.
 
-The tool description asks the model to call it at a phase boundary, after a
-finished sub-task or an unrelated topic switch. Size stays with the automatic
-threshold. `evals/agent_requested_compaction` measures that behavior.
+The tool description asks the model to call it only when context is at least
+60% of the automatic threshold and the finished work's raw detail is no longer
+needed: after a tool-heavy phase or debugging milestone, or before a long new
+phase. Same-topic follow-ups, clarifications, quick questions and small contexts
+never qualify, and a request that would make sense in a brand-new session
+should start one instead. Each agent-requested compaction costs a summary call
+and loses some detail, so the floor keeps it near real context pressure.
+While the tool is offered and usage is at or above the floor, each user turn
+carries a one-shot runtime note with current usage as a percent of the
+threshold, so the model decides from a number rather than transcript length.
+Below the floor the note is omitted and the user's text reaches the model
+unchanged. At the boundary, an accepted request first runs
+the deterministic tool-result prune; when that alone brings context under the
+floor the request is satisfied and the LLM summary is skipped.
+`evals/agent_requested_compaction` measures that behavior.
 
 ### In-place compaction (single stable session id)
 

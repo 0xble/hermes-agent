@@ -77,11 +77,11 @@ def test_small_context_default_keeps_floor_but_lowered_manual_cap_overrides_it()
 
 
 def test_focus_admission_never_silently_drops_identifiers():
-    agent = SimpleNamespace(context_compressor=SimpleNamespace(threshold_tokens=1000, last_prompt_tokens=500))
+    agent = SimpleNamespace(context_compressor=SimpleNamespace(threshold_tokens=1000, last_prompt_tokens=700))
     focus = "x" * 1490 + " /a/123abc"
     assert json.loads(request_compaction(agent, {"reason": "phase done", "focus": focus}))["accepted"]
     assert agent._pending_agent_compaction["focus"] == focus
-    agent = SimpleNamespace(context_compressor=SimpleNamespace(threshold_tokens=1000, last_prompt_tokens=500))
+    agent = SimpleNamespace(context_compressor=SimpleNamespace(threshold_tokens=1000, last_prompt_tokens=700))
     result = json.loads(request_compaction(agent, {"reason": "phase done", "focus": "x" * 1501}))
     assert not result["accepted"]
     assert "1500" in result["reason"] and "identifiers" in result["reason"]

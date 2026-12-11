@@ -129,3 +129,45 @@ async def test_auto_description_requests_english_without_translating_quoted_text
         f"[If you need a closer look, use vision_analyze with image_url: {image_path} ~]"
     )
     assert result == (f"{expected}\n\n{caption}" if caption else expected)
+
+
+@pytest.mark.asyncio
+async def test_photo_burst_is_described_concurrently_in_order_with_bound():
+    import asyncio
+
+    from gateway import run_inbound
+    from gateway.run import GatewayRunner
+
+    runner = GatewayRunner.__new__(GatewayRunner)
+    paths = [f"/tmp/img{i}.jpg" for i in range(6)]
+    release = {path: asyncio.Event() for path in paths}
+    active = peak = 0
+
+    async def fake_vision(image_url, user_prompt):
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        try:
+            await asyncio.wait_for(release[image_url].wait(), timeout=5)
+        finally:
+            active -= 1
+        return json.dumps({"success": True, "analysis": f"desc {image_url}"})
+
+    async def settle():
+        for _ in range(20):
+            await asyncio.sleep(0)
+
+    with patch("tools.vision_tools.vision_analyze_tool", fake_vision):
+        task = asyncio.create_task(runner._enrich_message_with_vision("hi", paths))
+        await settle()
+        # A serial loop would have 1 image in flight here, an unbounded one 6.
+        assert active == peak == run_inbound._VISION_PREANALYSIS_CONCURRENCY == 4
+        for path in reversed(paths):  # finish out of order: the output must still follow send order
+            release[path].set()
+            await settle()
+        out = await asyncio.wait_for(task, timeout=5)
+
+    assert peak == 4
+    positions = [out.index(f"desc {p}") for p in paths]
+    assert positions == sorted(positions)
+    assert out.endswith("\n\nhi")

@@ -1439,7 +1439,7 @@ def _parse_compression_config(agent, _agent_cfg) -> CompressionSettings:
             str(k): float(v) for k, v in _cfg_dict(cfg, "model_thresholds").items()
             if isinstance(v, (int, float)) and not isinstance(v, bool)
         },
-        threshold_tokens=threshold_tokens, agent_request_floor_ratio=max(0.0, float(cfg.get("agent_request_floor_ratio", 0.30))),
+        threshold_tokens=threshold_tokens, agent_request_floor_ratio=max(0.0, float(cfg.get("agent_request_floor_ratio", 0.6))),
         agent_request_cooldown_api_calls=max(0, _parse_config_int(cfg.get("agent_request_cooldown_api_calls", 10), 10)),
         checkpoint_required=checkpoint_required,
         # In-place compaction: no session-id rotation. default=True MUST match DEFAULT_CONFIG
@@ -2114,7 +2114,7 @@ def init_agent(
     requested_provider: str | None = None, capabilities: Optional[dict[str, bool]] = None, cwd: Optional[str] = None,
     side_agent: bool = False, memory_manager=None, memory_agent_context: str | None = None,
     tool_result_metadata_callback: Optional[Callable[..., dict]] = None,
-    incognito: bool = False,
+    incognito: bool = False, quota_admission: Any = None,
 ):
     from agent.safe_worker_policy import safe_worker_enabled
 
@@ -2191,7 +2191,7 @@ def init_agent(
     _init_prompt_cache_config(agent)
     _init_turn_state(agent, run_budget_seconds)
     _set_defaults(agent, _STREAM_STATE)
-    fallback_chain = _pin_init_fallbacks(agent, fallback_model, model_pinned, fallback_chain_owned)
+    fallback_chain = _pin_init_fallbacks(agent, fallback_model, model_pinned, fallback_chain_owned, quota_admission)
     _build_client(agent, api_key, base_url, fallback_chain)
     _init_fallback_chain(agent, fallback_chain)
     _load_tools(agent, enabled_toolsets, disabled_toolsets)

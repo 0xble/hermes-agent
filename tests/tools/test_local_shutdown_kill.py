@@ -120,7 +120,10 @@ def test_execute_gateway_shutdown_skips_descendant_scan_on_deadline_worker(monke
 
     def execute():
         try:
-            results.append(env.execute("sleep 20", timeout=20))
+            # A single real group leader is enough for this test. A shell with
+            # its own sleep child can die first, orphaning the child halfway
+            # through the live-system guard's group ownership check.
+            results.append(env.execute("exec sleep 20", timeout=20))
         except BaseException as exc:
             errors.append(exc)
         finally:

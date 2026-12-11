@@ -647,6 +647,8 @@ def test_overload_no_reset_backoff_escalates_only_after_the_window_lapses():
     assert held is not None
     assert held["outage_id"] == armed["outage_id"] and held["backoff_count"] == 1
     assert 59 <= held["reset_at"] - held["recorded_at"] <= 61
+    # The window stands exactly as recorded: an in-flight failure never pushes its end back.
+    assert held["reset_at"] == armed["reset_at"] and held["recorded_at"] == armed["recorded_at"]
     assert _pending(in_flight) == []  # the claimed outage notice already covers it
     # The window lapsed and a real re-probe is overloaded again: 120 s.
     _age_record(route, reset_ago=1, window=60)
@@ -805,7 +807,7 @@ def test_stale_probe_owner_cannot_clear_or_escalate_newer_outage():
 
 
 def test_probe_success_clears_alias_spellings_and_tombstone_prevents_flap(monkeypatch):
-    monkeypatch.setattr(spc, "_custom_provider_for_url", lambda _url: "custom:proxy")
+    monkeypatch.setattr(spc, "_custom_provider_for_url", lambda _url, _model="": "custom:proxy")
     route = ("custom", _ROUTE[1], _ROUTE[2])
     entry = spc.arm_cooldown(route, reason="rate_limit")
     with spc._locked_state() as (path, state):
@@ -818,7 +820,7 @@ def test_probe_success_clears_alias_spellings_and_tombstone_prevents_flap(monkey
 
 
 def test_custom_alias_merges_only_when_owner_is_unambiguous(monkeypatch):
-    monkeypatch.setattr(spc, "_custom_provider_for_url", lambda _url: "custom:proxy")
+    monkeypatch.setattr(spc, "_custom_provider_for_url", lambda _url, _model="": "custom:proxy")
     first = {**dict(provider="custom", base_url=_ROUTE[1], model="m", reset_at=time.time() + 60,
                       recorded_at=time.time(), backoff_count=1, outage_id="a", notice_claimed=False),
              "reason": "rate_limit"}
@@ -833,7 +835,7 @@ def test_custom_alias_merges_only_when_owner_is_unambiguous(monkeypatch):
 
 
 def test_merged_loser_outage_can_still_settle_or_clear(monkeypatch):
-    monkeypatch.setattr(spc, "_custom_provider_for_url", lambda _url: "custom:proxy")
+    monkeypatch.setattr(spc, "_custom_provider_for_url", lambda _url, _model="": "custom:proxy")
     route = ("custom", _ROUTE[1], "merge-model")
     now = time.time()
     first = {**dict(provider="custom", base_url=_ROUTE[1], model=route[2], reset_at=now + 60,
@@ -1399,3 +1401,93 @@ def test_stream_first_delta_does_not_announce_recovery():
                 turn_id="turn", interrupted=False,
             )
     recovered.assert_not_called()
+
+
+# ── 2026-12-03 Codex overload: the breaker re-opened every few seconds ───────────────────────
+
+def test_repeated_short_provider_resets_still_double_the_window():
+    """A proxy answering every failure with a seconds-long Retry-After must not hold the breaker
+    open: past the first arm the doubling window is the floor (100-190 failed calls per 45 min).
+    The floor itself stops at the five-minute cap: the level is host-wide, and 2026-12-08 showed
+    an unbounded ladder turning a transient overload into a multi-hour ban."""
+    windows = []
+    counts = []
+    for attempt in range(6):
+        entry = spc.arm_cooldown(_ROUTE, reason="overloaded", reset_at=time.time() + 3,
+                                 request_id=f"req-{attempt}")
+        windows.append(round(entry["reset_at"] - time.time()))
+        counts.append(entry["backoff_count"])
+        _age_record(_ROUTE, reset_ago=1, window=windows[-1])  # the probe fires right after expiry
+    assert windows[0] == 3  # the first arm still honours the provider's own hint
+    assert entry is not None
+    assert windows[1:] == [120, 240, 300, 300, 300]
+    assert counts == [1, 2, 3, 4, 5, 5]  # the level stops once it no longer lengthens the window
+    assert entry["source"] == "backoff"
+
+
+def test_long_provider_reset_still_wins_over_the_backoff_floor():
+    spc.arm_cooldown(_ROUTE, reason="rate_limit", reset_at=time.time() + 3)
+    _age_record(_ROUTE, reset_ago=1, window=3)
+    entry = spc.arm_cooldown(_ROUTE, reason="rate_limit", reset_at=time.time() + 7200)
+    assert entry["reset_at"] - time.time() > 7100
+    assert entry["source"] == "provider_reset"
+
+
+def test_bare_custom_on_a_shared_proxy_resolves_to_the_provider_listing_the_model():
+    """claude-proxy and openai-proxy share one base_url; a bare ``custom`` route for gpt-6.2-sol
+    is the openai-proxy outage, not a second record with its own backoff and probe owner."""
+    from hermes_constants import get_hermes_home
+    url = "http://127.0.0.1:8317/v1"
+    (get_hermes_home() / "config.yaml").write_text(json.dumps({"providers": {
+        "claude-proxy": {"base_url": url, "models": ["claude-opus-5-5", "claude-sonnet-5-5"]},
+        "openai-proxy": {"base_url": url, "models": ["gpt-6.2-sol"]},
+    }}))
+    spc._load_provider_owners.cache_clear()
+    assert spc.canonical_route(("custom", url, "gpt-6.2-sol"))[0] == "custom:openai-proxy"
+    assert spc.canonical_route(("custom", url, "claude-opus-5-5"))[0] == "custom:claude-proxy"
+    assert spc.canonical_route(("custom", url, "unlisted"))[0] == "custom"  # still ambiguous
+    bare = spc.arm_cooldown(("custom", url, "gpt-6.2-sol"), reason="overloaded")
+    named = spc.arm_cooldown(("custom:openai-proxy", url, "gpt-6.2-sol"), reason="overloaded")
+    assert named["outage_id"] == bare["outage_id"]
+    with spc._locked_state() as (_path, state):
+        assert [k for k in state["routes"] if "gpt-6.2-sol" in k] == [
+            spc.route_key(provider="custom:openai-proxy", base_url=url, model="gpt-6.2-sol")]
+
+
+@pytest.mark.parametrize("field", ["model", "default_model", "defaultModel"])
+def test_bare_custom_on_a_shared_proxy_resolves_by_a_providers_single_model_field(field):
+    """A provider naming its model only through ``model``/``default_model`` still owns it."""
+    from hermes_constants import get_hermes_home
+    url = "http://127.0.0.1:8317/v1"
+    (get_hermes_home() / "config.yaml").write_text(json.dumps({"providers": {
+        "claude-proxy": {"base_url": url, field: "claude-opus-5-5"},
+        "openai-proxy": {"base_url": url, field: "gpt-6.2-sol"},
+    }}))
+    spc._load_provider_owners.cache_clear()
+    assert spc.canonical_route(("custom", url, "gpt-6.2-sol"))[0] == "custom:openai-proxy"
+    assert spc.canonical_route(("custom", url, "claude-opus-5-5"))[0] == "custom:claude-proxy"
+
+
+@pytest.mark.parametrize("same_request", [True, False])
+def test_in_flight_short_provider_reset_never_shortens_an_active_window(same_request):
+    """A short Retry-After from a request already in flight must not shrink the active window."""
+    first = spc.arm_cooldown(_ROUTE, reason="overloaded", request_id="req-0")  # 60 s backoff
+    assert first["reset_at"] - time.time() > 55
+    repeat = spc.arm_cooldown(_ROUTE, reason="overloaded", reset_at=time.time() + 3,
+                              request_id="req-0" if same_request else "req-1")
+    assert repeat["reset_at"] - time.time() > 55
+    assert abs(repeat["reset_at"] - first["reset_at"]) < 1
+    assert repeat["backoff_count"] == 1
+
+
+def test_bare_custom_on_a_shared_proxy_resolves_by_a_list_of_model_objects():
+    """``models: [{"id": ...}]`` (or ``name``) is a supported catalog form and owns the model."""
+    from hermes_constants import get_hermes_home
+    url = "http://127.0.0.1:8317/v1"
+    (get_hermes_home() / "config.yaml").write_text(json.dumps({"providers": {
+        "claude-proxy": {"base_url": url, "models": [{"id": "claude-opus-5-5"}]},
+        "openai-proxy": {"base_url": url, "models": [{"name": "gpt-6.2-sol"}]},
+    }}))
+    spc._load_provider_owners.cache_clear()
+    assert spc.canonical_route(("custom", url, "gpt-6.2-sol"))[0] == "custom:openai-proxy"
+    assert spc.canonical_route(("custom", url, "claude-opus-5-5"))[0] == "custom:claude-proxy"

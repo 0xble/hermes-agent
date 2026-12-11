@@ -634,8 +634,11 @@ def test_handoff_keeps_another_task_bound_to_the_visible_tab(camofox):
     assert not _dispatch("browser_snapshot", {}, "second")["success"]  # no prior binding to continue
 
 
-def test_a_protected_binding_does_not_move_to_a_continuation(camofox):
-    from agent.redact import clear_vault_date_components, register_vault_date_component
+@pytest.mark.parametrize("mark", ["date", "card"])
+def test_a_protected_binding_does_not_move_to_a_continuation(camofox, mark):
+    from agent.redact import (
+        clear_vault_date_components, register_vault_card_component, register_vault_date_component,
+    )
     from agent.turn_context import _bind_turn_identity
 
     cf = camofox.cf
@@ -645,7 +648,10 @@ def test_a_protected_binding_does_not_move_to_a_continuation(camofox):
         assert _dispatch("browser_navigate", {"url": "https://a.example.test/"}, first)["success"]
         tab = cf._sessions[first]["tab_id"]
         cf.quarantine_current_protected_tab(first)
-        register_vault_date_component("bday-year", "1990", tab=first, origin="https://a.example.test")
+        if mark == "date":
+            register_vault_date_component("bday-year", "1990", tab=first, origin="https://a.example.test")
+        else:
+            register_vault_card_component("exp_month", "07", tab=first, origin="https://a.example.test")
         try:
             _end_turn(first)
             second, _ = _bind_turn_identity(agent, None, None, None, None, None)

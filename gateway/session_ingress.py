@@ -42,54 +42,137 @@ ALREADY_ADMITTED_REPLY = ('⚠️ Hermes already received a different message un
 
 
 async def admit_message(authority, event):
-    from gateway.session_refusals import internal_input, log_internal_refusal, user_notice_due
-    from gateway.session_authority import messaging_admission
+    from gateway.session_authority import AdmissionStorageBusy, messaging_admission
     accepted, committed = busy_acceptance.get(), busy_commit.get()
     busy_acceptance.set(None)  # the drain task this schedules must not inherit the busy caller's future
     busy_commit.set(None)
     ingress = messaging_admission.set(True if accepted is None else accepted)
     try:
-        receipt = await authority.admit_native(event)
-        from gateway.reply_latency import record_admitted
-        record_admitted(event)
-        if committed is not None and not committed.done():
-            committed.set_result(None)  # the row is durable (any status): a barrier may go on
-    except RuntimeStoreError as exc:
-        if internal_input(event):
-            log_internal_refusal(authority.runner, event.source, exc.reason, exc.field)
-            return None
-        if exc.reason == 'stale_generation' and exc.field == 'route':
-            return None  # a later /stop or /new of the chat fenced it, as main cancels a queued row
-        if exc.reason == 'invalid_params' and exc.field:
-            if not user_notice_due(authority, event, exc.reason):
-                return None
-            # Refused before commit (_validate_native): a refusal notice instead of a generic turn error.
-            # The reply reaches the whole chat, so only content clauses are named; trust and provenance
-            # clauses (and any new one) stay generic, and gateway.log keeps the clause (``_refuse``).
-            named = f'{exc.reason}: {exc.field}' if exc.field in _CONTENT_CLAUSES else exc.reason
-            return (f'⚠️ Hermes refused this message ({named}), so it was not saved '
-                    'or answered. Ask the operator to check gateway.log.')
-        runner = authority.runner
-        if exc.reason == 'runtime_draining' and runner._draining:
-            # A restart's after-turn wait or a stop refused it before commit: the same notice the
-            # in-process path gives, not a turn error that offers a /retry into the drain (#152410).
-            from agent.i18n import t
-            return t('gateway.busy.drain_rejected_new_work', action=runner._status_action_gerund())
-        if exc.reason == 'admission_conflict' and exc.field == ADMITTED_REQUEST_CONFLICT['field']:
-            # The provider id is already admitted with other content (a redelivery of the same message
-            # resolves to its row in ``reconcile_native_retry``): the earlier message is the one that runs.
-            logger.warning('Native message %s refused: its id is already admitted with other content',
-                           getattr(event, 'message_id', None))
-            return ALREADY_ADMITTED_REPLY
-        if exc.reason != 'queue_full':
-            raise
-        # Nothing was committed (main's busy-queue cap): say so instead of a generic turn error.
-        return QUEUE_FULL_REPLY if user_notice_due(authority, event, exc.reason) else None
+        receipt = await _admit_within_patience(authority, event)
+    except (RuntimeStoreError, AdmissionStorageBusy) as exc:
+        return _refusal_reply(authority, event, exc)
     finally:
         messaging_admission.reset(ingress)
+    if receipt is None:
+        # A held state.db writer outlasted this caller's wait: the admission keeps retrying in the
+        # background and its reply (or a refusal notice) goes out on its own. The chat already has
+        # the queued notice from its first refusal (#6594).
+        return None
+    from gateway.reply_latency import record_admitted
+    record_admitted(event)
+    if committed is not None and not committed.done():
+        committed.set_result(None)  # the row is durable (any status): a barrier may go on
     if receipt.status == 'terminal':
         return None
     return await _await_native_reply(authority, event, receipt, accepted)
+
+
+async def _admit_within_patience(authority, event):
+    """``admit_native``, or None once it has taken longer than the caller's patience (a held
+    state.db writer, or an earlier admission retrying on one): a serial reader's next frame can wait
+    on this caller. The admission itself goes on in its own task (``_finish_detached``) and is
+    answered when its turn settles, so the message is never dropped (#6594)."""
+    from gateway.session_authority import _ADMIT_CALLER_PATIENCE_S
+    from gateway.session_refusals import internal_input
+    if internal_input(event):
+        # A wake or replay decides whether to retire its own durable copy from this caller's
+        # acceptance, so it waits for the admission's own outcome.
+        return await authority.admit_native(event)
+    task = asyncio.ensure_future(authority.admit_native(event))
+    try:
+        await asyncio.wait({task}, timeout=_ADMIT_CALLER_PATIENCE_S)
+    except asyncio.CancelledError:
+        task.cancel()  # admit_native shields its own write once it starts
+        raise
+    if task.done():
+        return task.result()
+    # This caller's turn ends now, but the queued notice stays true until the reply lands: keep it.
+    event._admission_detached = True
+    event._temporary_notices = []
+    _finish_detached(authority, event, task)
+    return None
+
+
+_detached_admissions = set()
+
+
+def _finish_detached(authority, event, task):
+    """Own an admission whose caller stopped waiting. A commit needs nothing more here: no delivery
+    waiter is registered, so the drain sends the reply once the turn settles (``deliver_settled``).
+    A refusal is told to the chat as the caller would have told it."""
+    async def finish():
+        try:
+            await task
+        except asyncio.CancelledError:
+            return
+        except Exception as exc:
+            logger.warning('Detached native admission %s ended without a commit',
+                           getattr(event, 'message_id', None), exc_info=True)
+            try:
+                notice = _refusal_reply(authority, event, exc)
+            except Exception:
+                logger.error('Detached native admission %s failed', getattr(event, 'message_id', None),
+                             exc_info=True)
+                from agent.i18n import t
+                notice = t('gateway.busy.storage_unsaved')
+            if notice:
+                adapter = authority.runner._delivery_adapter_for(event.source)
+                if adapter is not None:
+                    await authority.runner._send_busy_reply(event, adapter, notice)
+            return
+        from gateway.reply_latency import record_admitted
+        record_admitted(event)
+    done = asyncio.ensure_future(finish())
+    _detached_admissions.add(done)
+    done.add_done_callback(_detached_admissions.discard)
+
+
+def _refusal_reply(authority, event, exc):
+    """The chat's answer to an admission refused before commit: a notice, None, or the error raised
+    again for the generic turn-error path."""
+    from gateway.session_authority import AdmissionStorageBusy
+    from gateway.session_refusals import internal_input, log_internal_refusal, user_notice_due
+    if isinstance(exc, AdmissionStorageBusy):
+        # The writer stayed held past every retry (``_patient_write``): nothing was committed. Say
+        # so plainly, for each message, instead of a generic turn error (#6594).
+        logger.warning('Native message %s not admitted: state.db writer still held (%s)',
+                       getattr(event, 'message_id', None), exc)
+        if internal_input(event):
+            return None
+        from agent.i18n import t
+        return t('gateway.busy.storage_unsaved')
+    if not isinstance(exc, RuntimeStoreError):
+        raise exc
+    if internal_input(event):
+        log_internal_refusal(authority.runner, event.source, exc.reason, exc.field)
+        return None
+    if exc.reason == 'stale_generation' and exc.field == 'route':
+        return None  # a later /stop or /new of the chat fenced it, as main cancels a queued row
+    if exc.reason == 'invalid_params' and exc.field:
+        if not user_notice_due(authority, event, exc.reason):
+            return None
+        # Refused before commit (_validate_native): a refusal notice instead of a generic turn error.
+        # The reply reaches the whole chat, so only content clauses are named; trust and provenance
+        # clauses (and any new one) stay generic, and gateway.log keeps the clause (``_refuse``).
+        named = f'{exc.reason}: {exc.field}' if exc.field in _CONTENT_CLAUSES else exc.reason
+        return (f'⚠️ Hermes refused this message ({named}), so it was not saved '
+                'or answered. Ask the operator to check gateway.log.')
+    runner = authority.runner
+    if exc.reason == 'runtime_draining' and runner._draining:
+        # A restart's after-turn wait or a stop refused it before commit: the same notice the
+        # in-process path gives, not a turn error that offers a /retry into the drain (#152410).
+        from agent.i18n import t
+        return t('gateway.busy.drain_rejected_new_work', action=runner._status_action_gerund())
+    if exc.reason == 'admission_conflict' and exc.field == ADMITTED_REQUEST_CONFLICT['field']:
+        # The provider id is already admitted with other content (a redelivery of the same message
+        # resolves to its row in ``reconcile_native_retry``): the earlier message is the one that runs.
+        logger.warning('Native message %s refused: its id is already admitted with other content',
+                       getattr(event, 'message_id', None))
+        return ALREADY_ADMITTED_REPLY
+    if exc.reason != 'queue_full':
+        raise exc
+    # Nothing was committed (main's busy-queue cap): say so instead of a generic turn error.
+    return QUEUE_FULL_REPLY if user_notice_due(authority, event, exc.reason) else None
 
 
 async def _await_native_reply(authority, event, receipt, accepted):
@@ -465,6 +548,24 @@ async def _handle_compression_deferred_admission(authority, ref, row, event, cap
             await asyncio.sleep(0.1)
 
 
+async def _resume_or_note(authority, ref, row):
+    """``(True, answer)`` when the claim is answered before the source routes, else ``(False, None)``.
+
+    A spared detached worker already started this turn under the previous owner, so it resumes
+    before any route (a completion note, cron) can settle the admission under the running worker.
+    """
+    from gateway.session_detached_workers import has_resume
+    if not has_resume(authority, row):
+        from gateway.session_completion_notes import note_if_unviewed
+        noted = await note_if_unviewed(authority, ref, row)  # #134889 LC-7: no viewer, no turn
+        return noted is not None, noted
+    from gateway.session_managed_worker import managed_policy, admit_managed
+    policy = managed_policy(authority, ref)
+    if policy is None:
+        return False, None
+    return True, await admit_managed(authority, ref, row, policy)
+
+
 async def execute_admission(authority, ref, row):
     # An admission explicitly claimed by the restore executor owns the corresponding queued
     # inbound event. Remove it before dispatch so replay cannot run it a second time.
@@ -477,10 +578,9 @@ async def execute_admission(authority, ref, row):
             and getattr(event, '_outbox_admission_id', None) != admission_id
         ]
     busy_turn_started(row['admission_id'])
-    from gateway.session_completion_notes import note_if_unviewed
-    noted = await note_if_unviewed(authority, ref, row)  # #134889 LC-7: no viewer, no turn
-    if noted is not None:
-        return noted
+    answered, answer = await _resume_or_note(authority, ref, row)
+    if answered:
+        return answer
     from gateway.session_policy import policy_for_source
     policy = policy_for_source(authority.runner, authority.sessions[ref.session_id].source)
     if policy is not None and policy.source == 'cron':
@@ -652,9 +752,16 @@ async def _admission_scope(authority, ref, home, row, event, captured):
     """The execution scope, inside the adapter lifecycle the executor owns for a producer-admitted
     turn (``session_producer_lifecycle``; a no-op for every other admission)."""
     from agent.runtime_scope import bind_turn, claim_fence
+    from gateway.run_plugin_injection import reaction_admission
+    from tools.hosted_tool_policy import reaction_origin_turn
+    if reaction_admission(row):
+        # A reaction never runs gateway commands, including a row queued before the flag was
+        # committed and one a restore rebuilt without it.
+        event.allow_gateway_control = False
     async with producer_turn(authority, row, event, captured):
         with await _execution_scope(authority, home), bind_turn(ref.session_id, row['admission_id'], claim_fence(row)):
-            yield
+            with reaction_origin_turn() if reaction_admission(row) else nullcontext():
+                yield
 
 
 async def _execution_scope(authority, home):

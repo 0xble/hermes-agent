@@ -7,8 +7,11 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import contextlib
+import json
 from contextvars import ContextVar
 from dataclasses import dataclass
+from typing import Optional
 import uuid
 
 
@@ -68,6 +71,44 @@ class InjectionDelivery:
 
 
 current_delivery: ContextVar[InjectionDelivery | None] = ContextVar("plugin_injection_delivery", default=None)
+REACTION_PRODUCER = "reaction-prompts"
+_reaction_context = ContextVar("hermes_reaction_plugin_context", default=None)
+
+
+def is_reaction_identity(principal_id: str, request_id: str) -> bool:
+    """Use the committed producer identity, including legacy rows without a reaction pin."""
+    if principal_id.startswith("automation:") and request_id.startswith("["):
+        with contextlib.suppress(ValueError):
+            identity = json.loads(request_id)
+            return isinstance(identity, list) and identity[:2] == ["plugin", REACTION_PRODUCER]
+    return False
+
+
+def is_loaded_reaction_context(ctx) -> bool:
+    """Check the registered caller, not a caller-constructed context with a matching name.
+
+    In-process plugin code is trusted Python, not sandboxed by this API check.
+    """
+    loaded = ctx._manager._plugins.get(REACTION_PRODUCER)
+    return loaded is not None and loaded.enabled and loaded.context is ctx
+
+
+@contextlib.contextmanager
+def reaction_injection(ctx):
+    """Carry the loaded caller to the synchronous gateway scheduler, not into the turn."""
+    token = _reaction_context.set(ctx)
+    try:
+        yield
+    finally:
+        _reaction_context.reset(token)
+
+
+def is_reaction_caller(plugin_home) -> bool:
+    from hermes_cli.plugins_context import PluginContext
+
+    ctx = _reaction_context.get()
+    return (isinstance(ctx, PluginContext) and is_loaded_reaction_context(ctx)
+            and plugin_home == ctx._manager.home_path)
 
 
 def active_delivery():

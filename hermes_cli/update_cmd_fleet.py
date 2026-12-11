@@ -925,6 +925,7 @@ def _restart_launchd_gateway_after_update(
         get_launchd_label, get_launchd_plist_path, launchd_restart, wait_for_launchd_gateway_supervision,
         _is_pid_ancestor_of_current_process, _launchctl_supervised_pid, _ancestor_chain_to,
     )
+    from gateway.status import get_running_pid
     current_label = get_launchd_label()
     old_pid = None
     try:
@@ -942,6 +943,10 @@ def _restart_launchd_gateway_after_update(
         # actually changed distinguishes a restart from a no-op (the sibling loop's contract). Read-only
         # and verification-only — the restart itself is never gated on `launchctl list` (#74973).
         old_pid = _launchctl_supervised_pid(current_label) if supervision_verify else None
+        # ``launchd_restart`` signals the gateway that owns this home's pid file, which is not
+        # necessarily launchd's pid: a gateway started outside launchd (``supervisor: manual``)
+        # holds the home while the label runs nothing or something else.
+        serving_pid = get_running_pid(cleanup_stale=False)
         try:
             if (pending_pid := launchd_restart()) is not None:
                 if self_restart_pending is not None:
@@ -968,15 +973,18 @@ def _restart_launchd_gateway_after_update(
 
     if not supervision_verify:
         return [current_label], []
-    if old_pid is not None and _is_pid_ancestor_of_current_process(old_pid):
+    enclosing = [pid for pid in dict.fromkeys((old_pid, serving_pid))
+                 if pid is not None and _is_pid_ancestor_of_current_process(pid)]
+    if enclosing:
         # launchd_restart() handed the restart to the gateway this updater runs INSIDE (cron job in
         # the gateway tree, #100179): it exits only after this process does, so no fresh supervised
         # pid can appear while we wait. Record it as pending for the fleet matrix (#119597) — together
         # with every process between it and this updater: launchd supervises a wrapper (osascript →
         # stderr_timestamp → gateway), and the gateway row carries the gateway's own pid.
         if self_restart_pending is not None:
-            self_restart_pending.add(old_pid)
-            self_restart_pending.update(_ancestor_chain_to(old_pid))
+            for pid in enclosing:
+                self_restart_pending.add(pid)
+                self_restart_pending.update(_ancestor_chain_to(pid))
         return [current_label], []
 
     # launchd_restart() returning only means "restart REQUESTED" (async). A helper dying

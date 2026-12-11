@@ -70,6 +70,8 @@ def _add_worktree(repo: Path, target: Path, branch: str) -> Path:
 
 
 def test_decompose_worktree_children_get_own_workspace(kanban_home):
+    # Pathless worktree children need a board anchor to be created at all.
+    kb.write_board_metadata("default", default_workdir="/repo")
     with kbc.connect() as conn:
         root = kb.create_task(conn, title="build the feature", triage=True)
         conn.execute(

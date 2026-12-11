@@ -345,7 +345,8 @@ def _route_slots(home: Path) -> list[dict]:
         return value if isinstance(value, dict) else {}
 
     def with_chain(slot: dict) -> list[dict]:
-        return [slot, *get_fallback_chain({"fallback_providers": slot.get("fallback_providers")})]
+        return [slot, *get_fallback_chain({**cfg, "fallback_providers": slot.get("fallback_providers"),
+                                          "fallback_model": None})]
     delegation = block(cfg.get("delegation"))
     slots = [block(cfg.get("model")), *get_fallback_chain(cfg), *map(block, block(cfg.get("auxiliary")).values()),
              *with_chain(delegation), {"provider": cron_default_provider(cfg)}]

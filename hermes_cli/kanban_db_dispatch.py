@@ -30,6 +30,7 @@ from typing import TYPE_CHECKING
 from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
 from hermes_cli._startup_fast import project_root_str
 from hermes_cli.config_defaults_runtime import DEFAULT_KANBAN_MAX_IN_PROGRESS as DEFAULT_MAX_IN_PROGRESS
+from hermes_cli.kanban_db_schedule import park_rate_limited
 
 if TYPE_CHECKING:
     from hermes_cli.kanban_db import Task
@@ -147,6 +148,9 @@ class DispatchResult:
     """``(task_id, reason)`` skipped by the respawn guard: ``"blocker_auth"``
     (quota/auth error — also auto-blocked), ``"recent_success"`` (completed run
     within guard window), or a rate-limit / infrastructure cooldown."""
+    launch_parked: list[tuple[str, int]] = field(default_factory=list)
+    """``(task_id, deadline)`` parked by the launch check: no model on the card's chain had
+    usage its priority may spend (``kanban_launch_check``)."""
     rate_limited: list[str] = field(default_factory=list)
     """Task ids whose workers bailed on a provider rate-limit / quota wall
     (EX_TEMPFAIL sentinel exit) and were released to ``ready`` WITHOUT counting
@@ -320,18 +324,30 @@ def reap_worker_zombies() -> list[int]:
     return reaped
 
 
+def _psutil_available() -> bool:
+    """psutil is a declared dependency on every non-Android platform; the ``ps`` probe is its fallback.
+
+    Same test ``gateway.status._pid_exists`` uses, so the two agree on whether zombies were checked.
+    """
+    try:
+        import psutil
+    except ImportError:
+        return False
+    return True
+
+
 def _pid_alive(pid: Optional[int]) -> bool:
     """Return True if ``pid`` is still running on this host.
 
-    Uses ``gateway.status._pid_exists`` (OpenProcess on Windows, psutil or ``os.kill(pid, 0)``
-    on POSIX). **DO NOT** call ``os.kill(pid, 0)`` directly on Windows: there ``sig=0`` is
-    ``CTRL_C_EVENT`` broadcast to the console group, potentially killing unrelated processes.
+    Uses ``gateway.status._pid_exists`` (OpenProcess on Windows, ``os.kill(pid, 0)``
+    on POSIX). **DO NOT** call ``os.kill(pid, 0)`` directly on Windows — there
+    ``sig=0`` is ``CTRL_C_EVENT`` broadcast to the console group, potentially
+    killing unrelated processes.
 
-    Zombies (exited, not yet reaped) still pass a bare existence check, so a worker would look
-    "alive" forever between exit and reap. ``_pid_exists`` reads the process status through
-    psutil and reports a zombie as dead; Linux also peeks at ``/proc/<pid>/status`` for hosts
-    without psutil. The dispatcher calls this per worker on every reclaim pass, so it stays
-    in-process: a ``ps`` spawn per call cost the gateway a fork per worker per tick.
+    Zombies (exited, not yet reaped) still pass a bare existence check, so a
+    worker would look "alive" forever between exit and reap. ``_pid_exists``
+    reports psutil zombies dead; without psutil, Linux peeks at
+    ``/proc/<pid>/status`` (``State: Z``) and macOS asks ``ps`` for ``stat``.
     """
     if not pid or pid <= 0:
         return False
@@ -343,12 +359,31 @@ def _pid_alive(pid: Optional[int]) -> bool:
             with open(f"/proc/{int(pid)}/status", "r", encoding="utf-8") as f:
                 for line in f:
                     if line.startswith("State:"):
-                        # "State:\tZ (zombie)" -> dead
+                        # "State:\tZ (zombie)" → dead
                         if "Z" in line.split(":", 1)[1]:
                             return False
                         break
         except (FileNotFoundError, PermissionError, OSError):
-            # proc entry gone -> already reaped; treat as dead.
+            # proc entry gone → already reaped; treat as dead.
+            pass
+    elif sys.platform == "darwin" and not _psutil_available():
+        # With psutil, ``_pid_exists`` already reports zombies dead. The ``ps`` fork costs ~20 ms
+        # per running worker per tick and dominated reclaim time with many workers live.
+        try:
+            proc = subprocess.run(
+                ["ps", "-o", "stat=", "-p", str(int(pid))],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True, encoding='utf-8', errors='replace',
+                timeout=1,
+                check=False,
+            )
+            if proc.returncode != 0:
+                return False
+            if "Z" in (proc.stdout or "").strip():
+                return False
+        except (OSError, subprocess.SubprocessError, TimeoutError):
+            # If the secondary probe fails, keep the kill(0) answer.
             pass
     return True
 
@@ -930,13 +965,15 @@ def _error_fingerprint(error_text: str) -> str:
 
 
 # A worker that died because the host's state.db could not take its writes (the save-failure /
-# writer-lock family) or because the gateway that owns its session stalled or restarted says
-# nothing about the card, and a retry after a cooldown usually works. Only these texts qualify:
-# a plain ``Kanban execution unknown`` may have repeated a non-idempotent effect and stays charged.
+# writer-lock family) says nothing about the card, and a retry after a cooldown usually works.
 _STORAGE_TRANSIENT_RE = re.compile(
     r"couldn't save this conversation|holding the database|WriterMutexTimeout"
-    r"|gateway restarted or became unavailable"
-    r"|Kanban owner refused: storage_unavailable", re.IGNORECASE)
+    r"|outbox_full", re.IGNORECASE)
+# An unavailable owner says nothing about the card only while the owner never admitted the attempt.
+# The text is a hint, not proof: a started turn the gateway lost reports the same words with "Do not
+# resend the turn", and its effects are unknown. Proof is the board, see ``_owner_never_admitted``.
+_OWNER_UNAVAILABLE_RE = re.compile(
+    r"gateway restarted or became unavailable|Kanban owner refused: storage_unavailable", re.IGNORECASE)
 # Consecutive uncharged storage retries per card before the next one is charged like any crash,
 # so a permanently broken database ends in a block instead of an endless loop.
 STORAGE_TRANSIENT_RETRY_LIMIT = 5
@@ -945,6 +982,25 @@ _STORAGE_TRANSIENT_SCAN_LIMIT = STORAGE_TRANSIENT_RETRY_LIMIT + 1
 
 def _is_storage_transient(error_text: str) -> bool:
     return bool(_STORAGE_TRANSIENT_RE.search(error_text or ""))
+
+
+_PROVIDER_WALL_OUTPUT_RE = re.compile(
+    r"\bHTTP (?:429|5\d\d)\b.*fallback chain was exhausted", re.IGNORECASE | re.DOTALL)
+
+
+def _is_provider_wall_output(output: str) -> bool:
+    """The worker's last output is an exhausted provider route chain, not card-side prose."""
+    return bool(_PROVIDER_WALL_OUTPUT_RE.search(output or ""))
+
+
+def _owner_never_admitted(conn: sqlite3.Connection, task_id: str) -> bool:
+    """The current run carries no owner execution event. The owner writes ``owner_admitted`` in
+    the same board write transaction as its claim check, before it submits anything, and this
+    sweep holds the board write lock while it releases the claim: an admission either committed
+    first (and is seen here) or is refused as a stale claim afterwards."""
+    from hermes_cli.kanban_owner_recovery import _has_execution_event
+    return not _has_execution_event(
+        conn, task_id, ("owner_admitted", "worker_bound", "worker_result", "worker_lost"))
 
 
 def _storage_transient_streak(conn: sqlite3.Connection, task_id: str) -> int:
@@ -960,20 +1016,26 @@ def _storage_transient_streak(conn: sqlite3.Connection, task_id: str) -> int:
     return streak
 
 
-def _mark_storage_transient(conn: sqlite3.Connection, task_id: str, dead: "_DeadWorker") -> None:
-    """Book a crash whose output shows a transient state.db failure as infrastructure while the
-    card's streak is under :data:`STORAGE_TRANSIENT_RETRY_LIMIT`; past it the crash is charged."""
+def _mark_storage_transient(conn: sqlite3.Connection, task_id: str, dead: _DeadWorker,
+                            *, provider_wall: bool = False) -> None:
+    """Book a transient state.db, pre-admission owner, or exhausted provider-route failure as
+    infrastructure while the card's streak is under :data:`STORAGE_TRANSIENT_RETRY_LIMIT`; past it
+    the crash is charged. An admitted attempt the owner lost stays an ordinary crash unless its last
+    output proves a provider wall (``provider_wall``), which bounds the retry the same way."""
     if dead.event_kind != "crashed" or dead.rate_limited or dead.terminal_provider or dead.owner_restart:
         return
-    if not _is_storage_transient(dead.error_text):
+    if not provider_wall and not (_is_storage_transient(dead.error_text) or (
+            _OWNER_UNAVAILABLE_RE.search(dead.error_text or "") and _owner_never_admitted(conn, task_id))):
         return
     dead.storage_transient = True
     dead.event_payload["storage_transient"] = True
+    if provider_wall:
+        dead.event_payload["provider_wall"] = True
     if _storage_transient_streak(conn, task_id) < STORAGE_TRANSIENT_RETRY_LIMIT:
         dead.infrastructure = True
         dead.event_payload["infrastructure"] = True
     else:
-        dead.error_text = (f"state.db save failed {STORAGE_TRANSIENT_RETRY_LIMIT + 1} times in a row; "
+        dead.error_text = (f"host storage or owner loss repeated {STORAGE_TRANSIENT_RETRY_LIMIT + 1} times in a row; "
                            f"charged as a failure. {dead.error_text}")
 
 
@@ -1122,6 +1184,8 @@ def _classify_dead_worker_exit(
     if kind == "rate_limited":
         # Quota wall — NOT a task failure. Release to the source phase and do
         # NOT count a failure so a long quota window can't trip the breaker.
+        # ``detect_crashed_workers`` then parks the card ``scheduled`` until the
+        # chain's earliest cooldown reset (``kanban_db_schedule.park_rate_limited``).
         return _DeadWorker(
             kind, code,
             f"pid {pid} exited rate-limited (quota wall) — requeued without counting a failure",
@@ -1363,6 +1427,10 @@ def detect_crashed_workers(conn: sqlite3.Connection, board: Optional[str] = None
     ``_last_rate_limited`` attribute (the return stays crashed-only).
     """
     sweep = _reclaim_dead_workers(conn, board=board)
+    # Outside the reclaim txn (the chain's cooldown records are read under a cross-process
+    # lock with no timeout): park each rate-limited card until its chain's earliest cooldown
+    # reset instead of leaving it ``ready`` for the next free slot to relaunch into the wall.
+    park_rate_limited(conn, sweep.rate_limited)
     # Outside the main txn: account each crash and maybe trip the breaker.
     auto_blocked = _account_crashes(conn, sweep.crash_details) if sweep.crash_details else []
     # Side-channel attributes keep the public ``list[str]`` return stable;
@@ -1597,18 +1665,10 @@ def check_respawn_guard(
 ) -> Optional[str]:
     """Return a guard reason if ``task_id`` should NOT be re-spawned, else None.
 
-    Called per ready/review row before any claim attempt. Priority order:
-    ``"infrastructure_cooldown"`` (latest run is a ``spawn_failed`` the host
-    refused — no restart-safe scope — or a ``crashed`` managed worker lost to
-    its channel, within the cooldown; never counted),
-    ``"rate_limit_cooldown"`` (latest run ``rate_limited`` within the cooldown;
-    checked BEFORE ``blocker_auth`` because the requeue stamps a quota-flavored
-    ``last_failure_error`` that would otherwise park the task forever — that
-    path never increments ``consecutive_failures``), ``"blocker_auth"``
-    (quota/auth pattern; the breaker still trips eventually), then for the
-    ready lane only ``"recent_success"`` (completed run within the window,
-    unless an explicit re-queue followed it). PR URLs in comments are not
-    admission evidence. Workers reconcile delivery at their work boundary.
+    Both lanes check infrastructure cooldown, provider cooldown, and then
+    authentication evidence before claiming. A recent success holds only the
+    ready lane until the success window expires or an operator requeues it.
+    Workers reconcile previous delivery. A PR URL in a comment cannot block admission.
     """
     row = conn.execute(
         "SELECT last_failure_error FROM tasks WHERE id = ?",
@@ -1626,7 +1686,7 @@ def check_respawn_guard(
     #    reaches the breaker.
     rl_cooldown = _kb._resolve_rate_limit_cooldown_seconds()
     latest_run = conn.execute(
-        "SELECT outcome, ended_at, metadata FROM task_runs "
+        "SELECT outcome, ended_at, metadata, error FROM task_runs "
         "WHERE task_id = ? AND ended_at IS NOT NULL "
         "ORDER BY ended_at DESC, id DESC LIMIT 1",
         (task_id,),
@@ -1643,6 +1703,12 @@ def check_respawn_guard(
             # the stamped rate-limit text doesn't re-trap the task.
             return None
         ended_at = _kb._to_epoch(latest_run["ended_at"])
+        # A scheduled rate-limit park (``kanban_db_schedule.park_rate_limited``) already spaced
+        # this retry to the chain's cooldown reset: once that deadline has passed the card is
+        # due, not cooling — the guard's own window must not hold it a second time.
+        parked_until = _kb._json_dict(latest_run["metadata"]).get("scheduled_until")
+        if isinstance(parked_until, (int, float)) and now >= int(parked_until):
+            return None
         if ended_at is not None and (now - ended_at) < rl_cooldown:
             return "rate_limit_cooldown"
         # Cooldown elapsed — return early so blocker_auth doesn't catch the
@@ -1650,14 +1716,19 @@ def check_respawn_guard(
         # (spaced by the cooldown) until quota returns or a real run supersedes it.
         return None
 
-    # 2. Quota / auth blocker: retrying immediately will not help.  A plain
-    # crash is different: its persisted error includes the worker's last
-    # captured output, which is context rather than a diagnosis and may contain
-    # benign commands such as ``claude auth status`` (#117097).
-    err = _kb._lossy_text(row["last_failure_error"])
+    # The task stamp is an operator-reset latch. A later run owns the evidence:
+    # a stale quota error cannot turn a successful handoff into an auth hold.
+    # Crash and reclaim errors can contain worker prose rather than a diagnosis.
+    stamp = row["last_failure_error"]
     latest_outcome = latest_run["outcome"] if latest_run is not None else None
-    if err and latest_outcome != "crashed" and _RESPAWN_BLOCKER_RE.search(err):
-        return "blocker_auth"
+    if stamp is not None and latest_outcome not in {"crashed", "reclaimed"}:
+        error = latest_run["error"] if latest_run is not None else stamp
+        if error is None and latest_outcome in {"spawn_failed", "timed_out", "gave_up"}:
+            # Legacy records can lack a run error for failures that set the stamp.
+            error = stamp
+        decoded_error = _kb._lossy_text(error)
+        if decoded_error and _RESPAWN_BLOCKER_RE.search(decoded_error):
+            return "blocker_auth"
 
     # A recent successful run is an input to review, not a reason to defer it.
     if lane == "review":
@@ -1823,6 +1894,38 @@ def review_dispatch_enabled() -> bool:
         return bool((load_config() or {}).get("kanban", {}).get("review_dispatch", True))
     except Exception:
         return True
+
+
+DEFAULT_REVIEW_SKILL = "sdlc-review"
+
+
+def review_skill(config: Optional[Mapping[str, Any]] = None) -> str:
+    """The skill every review-lane worker force-loads: ``kanban.review_skill``.
+
+    Both force-load sites (this dispatcher and the gateway's Kanban policy) read it here, so a
+    profile that replaces the bundled reviewer with its own skill gets it on every review run.
+    ``config`` is the caller's already-loaded config; an absent, blank or non-string value is
+    the bundled ``sdlc-review``.
+    """
+    if config is None:
+        from hermes_cli.config import load_config
+        config = load_config() or {}
+    kanban = config.get("kanban") if isinstance(config, Mapping) else None
+    name = kanban.get("review_skill") if isinstance(kanban, Mapping) else None
+    return name.strip() if isinstance(name, str) and name.strip() else DEFAULT_REVIEW_SKILL
+
+
+def _assignee_review_skill(assignee: str) -> str:
+    """:func:`review_skill` from the ASSIGNEE profile's config, the one its gateway's Kanban policy
+    reads, never the dispatcher's launch profile (a shared board serves many profiles)."""
+    from hermes_cli.profiles import normalize_profile_name, resolve_profile_env
+    try:
+        profile_home = resolve_profile_env(normalize_profile_name(assignee))
+    except FileNotFoundError:
+        # No profile dir (isolated fixtures): the same fallback _default_spawn takes.
+        return review_skill()
+    with _worker_profile_scope(profile_home):
+        return review_skill()
 
 
 # Host concurrency: ``kanban.max_in_progress`` caps running cards on this host
@@ -2035,6 +2138,65 @@ def _record_guard_entry(conn: sqlite3.Connection, task_id: str, reason: str, lan
             _kb._append_event(conn, task_id, "respawn_guarded", {"reason": reason})
 
 
+@contextlib.contextmanager
+def _assignee_scope(assignee: Optional[str]):
+    """Bind the assignee profile (a shared board serves many profiles) and yield its config, so
+    the launch check reads that profile's settings and its cooldown store, where its workers
+    record 429 resets. The ambient profile when the assignee has no profile directory."""
+    from hermes_cli.config import load_config_readonly
+    from hermes_cli.profiles import normalize_profile_name, resolve_profile_env
+    scope: Any = contextlib.nullcontext()
+    if assignee:
+        try:
+            scope = _worker_profile_scope(resolve_profile_env(normalize_profile_name(assignee)))
+        except FileNotFoundError:
+            pass
+    with scope:
+        yield load_config_readonly() or {}
+
+
+def _assignee_config(assignee: Optional[str]) -> dict:
+    with _assignee_scope(assignee) as config:
+        return dict(config)
+
+
+def _launch_check_parks(
+    conn: sqlite3.Connection, task_id: str, assignee: str, lane: str, result: DispatchResult,
+) -> bool:
+    """Run the launch check (``kanban_launch_check``) before a claim. True when the card was
+    parked until its chain's earliest reset instead of launching. Never raises: a check that
+    cannot run launches the card, as before the check existed."""
+    from hermes_cli import kanban_launch_check as klc
+    try:
+        with _assignee_scope(assignee) as config:
+            if not klc.enabled(config):
+                return False
+            task = _kb.get_task(conn, task_id)
+            if task is None:
+                return False
+            priority = klc.effective_priority(conn, task_id, task.priority)
+            verdict = klc.check(task, config, priority=priority)
+        if verdict.launch:
+            if verdict.release_pin:
+                _kb.set_model_override(conn, task_id, None)
+                with _kb.write_txn(conn):
+                    _kb._append_event(conn, task_id, "pin_released", {"reason": verdict.reason[:300]})
+            return False
+        cfg = klc.settings(config)
+        deadline = klc.park(conn, task_id, lane, verdict, cfg)
+        if deadline is None:
+            return False
+        result.launch_parked.append((task_id, deadline))
+        if not verdict.overload_only:
+            klc.notify_pool_empty(conn, task, verdict, cfg, deadline)
+        return True
+    except Exception:
+        import logging
+        logging.getLogger(__name__).warning(
+            "kanban launch check failed for %s; launching", task_id, exc_info=True)
+        return False
+
+
 def _dispatch_lane_task(
     conn: sqlite3.Connection,
     row: sqlite3.Row,
@@ -2089,6 +2251,8 @@ def _dispatch_lane_task(
         if not dry_run:
             _record_guard_entry(conn, task_id, guard_reason, lane)
         return False
+    if not dry_run and _launch_check_parks(conn, task_id, assignee, lane, result):
+        return False
 
     def _count_spawn(name: str) -> None:
         # Later rows in this tick respect the per-profile cap; subsequent
@@ -2122,11 +2286,12 @@ def _dispatch_lane_task(
     if claimed.workspace_kind == "worktree":
         _kbw.set_branch_name(conn, claimed.id, resolved_branch_name or (claimed.branch_name or "").strip() or f"wt/{claimed.id}")
     _kbw._maybe_emit_scratch_tip(conn, claimed.id, claimed.workspace_kind)
-    if lane == "review":
-        # Force-load sdlc-review; the kanban lifecycle is already in every
-        # worker's system prompt via KANBAN_GUIDANCE.
-        claimed.skills = list(dict.fromkeys([*(claimed.skills or []), "sdlc-review"]))
     try:
+        if lane == "review":
+            # Force-load the configured review skill; the kanban lifecycle is already in every
+            # worker's system prompt via KANBAN_GUIDANCE. Inside the guard: reading the assignee's
+            # config can raise, and that must release the claim like any other spawn failure.
+            claimed.skills = list(dict.fromkeys([*(claimed.skills or []), _assignee_review_skill(assignee)]))
         pid = _call_spawn_fn(spawn_fn if spawn_fn is not None else _default_spawn, claimed, str(workspace), board)
         if pid:
             _set_worker_pid(conn, claimed.id, int(pid), run_id=claimed.current_run_id, claim_lock=claimed.claim_lock)
@@ -2175,11 +2340,27 @@ def _run_reclaim_phase(
     result.stale = detect_stale_running(conn, stale_timeout_seconds=stale_timeout_seconds)
     result.crashed = detect_crashed_workers(conn, board=board)
     # Side-channel attributes (see detect_crashed_workers); rate-limited tasks
-    # went back to ``ready`` and the respawn guard defers them until quota clears.
+    # were parked ``scheduled`` at their chain's cooldown reset and wake by
+    # ``recompute_ready``; the respawn guard spaces any unparked requeue.
     result.auto_blocked.extend(getattr(detect_crashed_workers, "_last_auto_blocked", []))
     result.rate_limited.extend(getattr(detect_crashed_workers, "_last_rate_limited", []))
     result.timed_out = enforce_max_runtime(conn)
+    _recheck_quota_parks(conn)
     result.promoted = _kb.recompute_ready(conn, failure_limit=failure_limit)
+
+
+def _recheck_quota_parks(conn: sqlite3.Connection) -> None:
+    """Every ``kanban.launch_check.recheck_seconds``, wake quota parks whose pool came back
+    (account added, usage reset, cooldown cleared). Launches nothing itself."""
+    try:
+        from hermes_cli.config import load_config_readonly
+        from hermes_cli import kanban_launch_check as klc
+        config = load_config_readonly() or {}
+        if klc.enabled(config):
+            klc.recheck_parks(conn, config, scope=_assignee_scope)
+    except Exception:
+        import logging
+        logging.getLogger(__name__).warning("kanban park recheck failed", exc_info=True)
 
 
 def _tick_spawn_budget(
@@ -2259,11 +2440,18 @@ def _tick_spawn_budget(
 
 
 def _lane_rows(conn: sqlite3.Connection, status: str) -> list[sqlite3.Row]:
-    """Unclaimed rows of one lane in dispatch order."""
+    """Unclaimed rows of one lane in dispatch order: priority first, raised to that of any
+    unfinished card waiting on the row (it inherits the higher level while they wait)."""
     return conn.execute(
-        "SELECT id, assignee FROM tasks "
-        f"WHERE status = '{status}' AND claim_lock IS NULL "
-        "ORDER BY priority DESC, created_at ASC"
+        "SELECT t.id, t.assignee FROM tasks t "
+        f"WHERE t.status = '{status}' AND t.claim_lock IS NULL "
+        "ORDER BY MAX(t.priority, COALESCE(("
+        "  WITH RECURSIVE waiting(id) AS ("
+        "    SELECT child_id FROM task_links WHERE parent_id = t.id"
+        "    UNION SELECT l.child_id FROM task_links l JOIN waiting w ON l.parent_id = w.id)"
+        "  SELECT MAX(x.priority) FROM tasks x JOIN waiting w ON x.id = w.id"
+        "   WHERE x.status IN ('todo', 'ready', 'scheduled', 'blocked', 'triage')"
+        "), t.priority)) DESC, t.created_at ASC"
     ).fetchall()
 
 
@@ -2401,7 +2589,7 @@ def _dispatch_once_locked(
         if _dispatch_lane_task(conn, row, row_assignee, result, lane="ready", **lane_kwargs):
             spawned += 1
 
-    # A review agent (sdlc-review) approves (→ done) or requests changes
+    # A review agent (kanban.review_skill) approves (→ done) or requests changes
     # (→ ready/todo). Review spawns share max_spawn with ready tasks. The loop
     # checks the FULL shared ``spawn_budget`` — the reservation above caps the
     # ready lane, it grants no extra capacity here.

@@ -2008,10 +2008,10 @@ def cmd_approvals(args):
 
 def cmd_config(args):
     """Configuration management."""
-    from hermes_cli.config import config_command
+    from hermes_cli import config, config_audit
 
     try:
-        config_command(args)
+        config_audit.run_with_user_intent(config.config_command, args)
     except RuntimeError as exc:
         # Fail-closed config write guard (require_readable_config_before_write);
         # covers migrate and future write subcommands so none end in a traceback.

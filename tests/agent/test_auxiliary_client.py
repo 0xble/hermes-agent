@@ -4699,7 +4699,7 @@ class TestCompressionFallbackContextFilter:
         ]
 
         def fake_resolve(entry):
-            if entry is entries[0]:
+            if entry["model"] == "tiny-8k":
                 return small_client, "tiny-8k"
             return large_client, "huge-1m"
 

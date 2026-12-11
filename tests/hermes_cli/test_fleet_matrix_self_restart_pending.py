@@ -140,6 +140,65 @@ def test_launchd_wrapper_pid_still_marks_the_gateway_below_it_pending(monkeypatc
     _fleet_homes(monkeypatch, tmp_path, {"default": {"pid": gw, "gateway_state": "running", "code_sha": OLD}})
     fleet = ur.collect_fleet_versions(pre_restart_pids=[gw], self_restart_pending=pending)
     assert [row["state"] for row in fleet] == [ur.RESTART_PENDING_STATE]
+def _launchd_restart_inside_gateway(monkeypatch, *, supervised_pid, serving_pid, ancestors):
+    """Run the launchd restart branch for an updater that descends from ``ancestors[0]``'s gateway."""
+    from hermes_cli import gateway
+    import gateway.status as gateway_status
+
+    parents = dict(zip([os.getpid(), *ancestors], [*ancestors, 1]))
+    monkeypatch.setattr(gateway, "_get_parent_pid", lambda pid: parents.get(pid))
+
+    class _Plist:
+        def exists(self):
+            return True
+
+    monkeypatch.setattr(gateway, "get_launchd_plist_path", lambda: _Plist())
+    monkeypatch.setattr(gateway, "get_launchd_label", lambda: "ai.hermes.gateway")
+    monkeypatch.setattr(gateway, "_launchctl_supervised_pid", lambda label: supervised_pid)
+    monkeypatch.setattr(gateway, "launchd_restart", lambda: None)
+    monkeypatch.setattr(gateway_status, "get_running_pid", lambda *a, **k: serving_pid)
+    pending: set = set()
+    result = fleet_mod._restart_launchd_gateway_after_update(supervision_verify=True, self_restart_pending=pending)
+    return result, pending
+
+
+def test_gateway_outside_launchd_that_hosts_the_updater_is_restart_pending(monkeypatch, tmp_path):
+    """request_update inside a gateway started outside launchd (supervisor ``manual``): launchd's
+    own pid for the label is a different process, but ``launchd_restart`` signalled the gateway
+    that holds the home. That gateway still serves the pre-update code when the matrix runs, so its
+    row must read ``restart_pending``; ``stale`` made the update notice report a false failure
+    while the gateway was still draining."""
+    from hermes_cli import gateway
+
+    gw, other_launchd_pid = 800002, 800009
+    monkeypatch.setattr(gateway, "wait_for_launchd_gateway_supervision", lambda **k: True)
+    (restarted, failed), pending = _launchd_restart_inside_gateway(
+        monkeypatch, supervised_pid=other_launchd_pid, serving_pid=gw, ancestors=[800001, gw, 800003])
+    assert (restarted, failed) == (["ai.hermes.gateway"], [])
+    assert gw in pending and other_launchd_pid not in pending
+
+    _fleet_homes(monkeypatch, tmp_path, {"default": {"pid": gw, "gateway_state": "running", "code_sha": OLD}})
+    fleet = ur.collect_fleet_versions(pre_restart_pids=[gw], self_restart_pending=pending)
+    assert [row["state"] for row in fleet] == [ur.RESTART_PENDING_STATE]
+
+
+def test_serving_gateway_that_is_not_the_updaters_ancestor_still_waits_for_a_fresh_supervised_pid(monkeypatch, tmp_path):
+    """Fail closed: only an ancestor can be pending. A foreign serving gateway on old code stays
+    ``stale`` and the restart still has to produce a fresh supervised pid."""
+    from hermes_cli import gateway
+
+    waited = []
+    monkeypatch.setattr(gateway, "wait_for_launchd_gateway_supervision", lambda **k: waited.append(k) or False)
+    (restarted, failed), pending = _launchd_restart_inside_gateway(
+        monkeypatch, supervised_pid=800009, serving_pid=800777, ancestors=[800001])
+    assert (restarted, failed) == ([], ["ai.hermes.gateway"])
+    assert waited and not pending
+
+    _fleet_homes(monkeypatch, tmp_path, {"default": {"pid": 800777, "gateway_state": "running", "code_sha": OLD}})
+    fleet = ur.collect_fleet_versions(pre_restart_pids=[800777], self_restart_pending=pending)
+    assert [row["state"] for row in fleet] == ["stale"]
+
+
 def test_a_planned_gateway_left_with_its_restart_pending_is_not_reported_unaccounted(monkeypatch, tmp_path):
     """A gateway still running live work past the drain wait is left running with its restart pending
     (self_restart_pending_pids). The runtime reconciliation must read that as a deferred restart, the

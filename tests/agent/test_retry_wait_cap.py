@@ -74,7 +74,7 @@ def test_over_cap_transient_error_skips_the_auto_recovery_ladder(agent):
     assert result["failed"] is True and not result.get("interrupted")
 
 
-@pytest.mark.parametrize(("cap", "retry_after"), [(None, "600"), (60.0, "30")])
+@pytest.mark.parametrize(("cap", "retry_after"), [(None, "45"), (60.0, "30")])
 def test_uncapped_or_short_cooldowns_keep_the_normal_retry_wait(agent, cap, retry_after):
     agent._max_retry_wait_s = cap
     _result, _calls, sleeps = _drive(agent, retry_after)

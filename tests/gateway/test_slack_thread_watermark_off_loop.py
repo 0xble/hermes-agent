@@ -7,19 +7,17 @@ on the event loop inside the adapter's message handler, holding ``SessionStore._
 storage I/O, so every loop-side reader of that lock waited for it too.
 
 Real SlackAdapter ``_handle_slack_message`` + real SessionStore/SessionDB; only the store's write
-choke point is slowed, and the stall is measured as loop-tick lag.
+choke point is slowed, and a stall is decided by loop progress while it waits (``tests.loop_progress``).
 """
 import asyncio
 import threading
-import time
 from unittest.mock import AsyncMock, patch
 
 import pytest
 
 from tests.gateway.test_slack_ignore_other_user_mentions import CHANNEL_ID, _redirect_cache, adapter
+from tests.loop_progress import LoopProgressProbe
 
-SLOW_S = 2.0
-MAX_LAG_S = 0.2
 THREAD = '1700000000.000010'
 __all__ = ['_redirect_cache', 'adapter']  # imported pytest fixtures (``_redirect_cache`` is autouse)
 
@@ -37,44 +35,29 @@ async def test_slack_thread_watermark_write_keeps_the_loop_ticking(adapter, tmp_
     await asyncio.to_thread(store.get_or_create_session, source)  # the thread already has a session
     adapter._thread_rehydration_checked.add(adapter._thread_rehydration_key(CHANNEL_ID, THREAD, 'U_HUMAN', ''))
     adapter._mentioned_threads.add(THREAD)  # the bot is part of this thread
-    write, slow, writes = SessionDB._execute_write, threading.Event(), []
+    write, slow, writes, probe = SessionDB._execute_write, threading.Event(), [], LoopProgressProbe()
 
     def slow_write(self, *args, **kwargs):
         if slow.is_set():
             writes.append(threading.get_ident())
-            time.sleep(SLOW_S)  # health: allow HX013 -- the slow storage write IS the stall under test
+            probe.hold('the Slack thread watermark write')
         return write(self, *args, **kwargs)
     monkeypatch.setattr(SessionDB, '_execute_write', slow_write)
-    gaps = []
-
-    async def tick():
-        last = time.monotonic()
-        while True:
-            await asyncio.sleep(0.02)  # health: allow HX013 -- the ticker's period is the event-loop stall measurement
-            now = time.monotonic()
-            gaps.append(now - last)
-            last = now
     event = {'channel': CHANNEL_ID, 'channel_type': 'channel', 'user': 'U_HUMAN', 'text': 'follow-up',
              'ts': '1700000000.000020', 'thread_ts': THREAD}
-    started = time.monotonic()
     slow.set()
-    ticker = asyncio.create_task(tick())
-    await asyncio.sleep(0.05)  # health: allow HX013 -- the ticker is running before the handler starts
     try:
         with patch.object(adapter, '_resolve_user_name', new=AsyncMock(return_value='human')), \
                 patch.object(adapter, '_fetch_thread_context', new=AsyncMock(return_value=None)), \
                 patch.object(adapter, '_fetch_thread_parent_text', new=AsyncMock(return_value='')):
             await asyncio.wait_for(adapter._handle_slack_message(event), 30)
-            await asyncio.sleep(0.1)  # health: allow HX013 -- one more tick after the handler returns
     finally:
         slow.clear()
-        ticker.cancel()
         await asyncio.to_thread(store.close_all_db_handles)
     adapter.handle_message.assert_awaited_once()
     assert writes, 'the thread watermark was not persisted'
     assert store.get_session_metadata(key, f'slack_thread_watermark:{CHANNEL_ID}:{THREAD}') == event['ts']
-    lag = max(gaps) if gaps else time.monotonic() - started
-    assert lag < MAX_LAG_S, f'event loop stalled {lag:.2f}s behind the Slack thread watermark write'
+    probe.assert_kept_serving('the Slack thread watermark write')
 
 
 @pytest.mark.asyncio

@@ -95,6 +95,8 @@ def perform_api_call(
         # within one logical API call must not reuse the outer call timestamp
         # when guarding a recovery tombstone.
         agent._current_api_request_started_at = time.time()
+        from agent.turn_timing import mark
+        mark("api_dispatch")
         from agent import relay_llm
         from agent.turn_usage import log_response_service_tier
 
@@ -134,6 +136,7 @@ def perform_api_call(
                     defer_logical_completion=True,
                 )
         log_response_service_tier(agent, result, provider_kwargs)
+        mark("api_first_response")
         return result
 
     from hermes_cli.middleware import run_llm_execution_middleware
@@ -325,4 +328,5 @@ def nous_rate_limit_guard(
                 }, FailoverReason.rate_limit.value, True))
         except Exception:
             pass  # Never let rate guard break the agent loop
+
     return _verdict("fallthrough")

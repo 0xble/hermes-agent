@@ -327,7 +327,14 @@ def apply_attempt_note(conn, task_id, pid, dead, *, exit_code=None) -> None:
         dead.error_text = (f"pid {pid} ended in its owner's restart {OWNER_RESTART_LIMIT + 1} times in a row; "
                            f"charged as a failure{sep}{output}")
     elif lost:
+        from hermes_cli import kanban_db_dispatch
         dead.event_payload["worker_lost"] = lost
+        if (str(lost.get("reason") or "") == "EOFError"
+                and kanban_db_dispatch._is_provider_wall_output(dead.error_text)):
+            # The pipe closed after every provider route failed. The typed exit/result frame was
+            # lost with it, but the last output is specific enough to distinguish this from an
+            # ambiguous EOF. Reuse the bounded host-transient path: no charge until its cap.
+            kanban_db_dispatch._mark_storage_transient(conn, task_id, dead, provider_wall=True)
         if dead.protocol_violation:
             from hermes_cli.kanban_db_dispatch import _PROTOCOL_VIOLATION_ERROR
             dead.protocol_violation = False

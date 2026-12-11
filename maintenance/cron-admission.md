@@ -22,6 +22,13 @@ An `every 1m` job therefore rearms 30 seconds after completion and runs more
 often than once per minute.
 All other schedules retain their existing rearm calculation.
 
+Reservation eligibility also covers agent cron expressions whose computed
+cadence is at most 120 seconds, such as `* * * * *`. They keep their cron rearm
+and do not get the completion headroom. Without this, moving an every-minute job
+from `every 1m` to `* * * * *` silently put it back in the general FIFO behind
+multi-hour agent runs, where it waited up to 34 minutes on 2026-12-03.
+Script-only cron jobs stay on the script lane and never take the reservation.
+
 Each profile's existing FIFO general executor keeps `cron.max_parallel_jobs`
 (default 4). Add exactly 1 reserved worker, selecting the eligible protected job
 with the best business-impact rank (`live`, then `production`/unset, then
@@ -161,9 +168,11 @@ Commit one owner failure notice to the existing durable cron delivery outbox
 before advancing the job. Key it by job and canonical scheduled instant so
 repeated scans, queue retries, and a restart between outbox and job-store commits
 cannot duplicate an attempted send. Missed-run owner notices use the ordinary
-failure resolver with the explicit non-local `failure_deliver` when configured.
-When the failure override is unset or local, keep the origin/home backstop and
-the incident. Do not let local-only normal output suppress a missed deadline.
+failure resolver with the explicit non-local `failure_deliver` when configured,
+and the origin/home backstop when the failure lane is unset and output is not
+local-only. A local failure lane, or local-only output with no failure lane,
+sends no message: the miss is recorded as a `detected` incident for the cron
+failure router to screen and route to its owner, never silently dropped.
 If queue admission fails, do not run or discard the expired occurrence. Group
 repeated missed windows under the same job-and-cause incident by normalizing
 both elapsed durations and the scheduled instant, while retaining an outbox
@@ -178,7 +187,7 @@ Contract tests: `tests/cron/test_catch_up_lateness.py` and
   `tests/tools/test_cronjob_catch_up_lateness.py`; qualification also covers all
 `tests/cron/` and existing cron tool tests. Retire this patch when the selected
 upstream release preserves admission/start deadlines, explicit remote failure
-routing and a durable backstop for local or unset lanes. Rollback reverts these
+routing and a durable incident for local lanes. Rollback reverts these
 source hooks and interfaces; an unset field is already backward-compatible. Coordinate the
 owner-alert helper with the separate one-shot-retirement patch: it was not on
 `origin/main` at this patch's base, and both use the same delivery outbox and

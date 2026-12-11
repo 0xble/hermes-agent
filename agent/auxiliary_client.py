@@ -141,6 +141,7 @@ from agent.auxiliary_health import (
     clear_health_after_probe as _clear_auxiliary_health_after_probe,
     fallback_candidate_quarantine_ttl, mark_unhealthy as _mark_auxiliary_health,
     read_health as _read_auxiliary_health, reset_health_state as _reset_auxiliary_health,
+    last_reason as _last_health_reason, probe_owner_scope as _probe_owner_scope,
 )
 from agent.auxiliary_unavailable import (
     AuxiliaryClientUnavailable, clear_nous_credential_failure, missing_provider_credentials_message,
@@ -715,91 +716,7 @@ def _compression_threshold_for_model(
     return None
 
 
-# Aux "fast tier" families, fastest first (measured p50 titling latency). Matched as substrings
-# against the LIVE /v1/models catalog because pinned ids rot; rolling "-latest" aliases lead.
-_FAST_MODEL_FAMILIES: tuple = (
-    "gpt-mini-latest", "gpt-nano-latest", "claude-haiku-latest", "gemini-flash-latest",
-    "gpt-5.4-nano", "gpt-5.4-mini", "gpt-5-mini", "haiku-4.5", "gemini-3.6-flash", "flash-lite",
-    "-nano", "-mini", "-flash", "haiku",
-)
-
-# Disqualifiers: reasoning variants think before answering; ":batch" is a queue; ":free" tiers
-# are rate-limited and slowest; embedders/modality endpoints match a rung but cannot answer.
-_FAST_MODEL_EXCLUDE: tuple = (
-    "thinking", "reason", "-r1", "minilm", ":batch", ":free",
-    "o1-", "o3-", "o4-", "codex", "audio", "-vl", "embed",
-    "-tts", "-transcribe", "-realtime", "-image", "-search-preview",
-)
-
-
-def _model_recency_key(model_id: str) -> tuple:
-    """Sort key putting a family's newest release first: digit runs compare numerically (plain
-    string order picks ``gpt-3.5-mini`` over ``gpt-5.4-mini`` and breaks at 9 vs 10)."""
-    # re.split with one capturing group alternates text, number, text, …
-    return tuple(
-        (1, float(part), "") if index % 2 else (0, 0.0, part)
-        for index, part in enumerate(re.split(r"(\d+(?:\.\d+)?)", model_id.lower())) if part)
-
-
-def _fast_model_from_catalog(provider_id: str) -> str:
-    """Newest ``_FAST_MODEL_FAMILIES`` match from the provider's live (cached) catalog.
-
-    "" when the catalog is unavailable or holds no small model (caller falls through to the
-    curated default). Never raises; the fetch is memory+disk cached.
-    """
-    is_nous = provider_id.strip().lower() == "nous"
-    try:
-        from hermes_cli.auth import resolve_api_key_provider_credentials
-        from hermes_cli.models_pricing import fetch_models_with_pricing
-        from providers import get_provider_profile
-        # Most /v1/models endpoints are authenticated; an anonymous 401 would read as "no small
-        # model" and pin the curated default forever.
-        api_key, base_url = "", ""
-        try:
-            creds = resolve_api_key_provider_credentials(provider_id) or {}
-            api_key = str(creds.get("api_key", "")).strip()
-            base_url = str(creds.get("base_url", "")).strip()
-        except Exception:
-            # Not an API-key provider, or nothing configured; anonymous fetch may still work.
-            logger.debug("No credentials for %s catalog", provider_id, exc_info=True)
-        if not api_key and is_nous:
-            # Nous is OAuth (resolver raises); anonymous reads return the full catalog.
-            try:
-                from hermes_cli.models_pricing import _resolve_nous_pricing_credentials
-                api_key, base_url = _resolve_nous_pricing_credentials()
-            except Exception:
-                logger.debug("No Nous credentials for catalog", exc_info=True)
-        if not base_url:
-            base_url = str(getattr(get_provider_profile(provider_id), "base_url", "") or "")
-        base_url = base_url.rstrip("/")
-        if not base_url:
-            return ""
-        base_url = base_url.removesuffix("/v1")
-        # Nous-only args must match the pickers' or the seeded cache loses sale chrome and
-        # policy-catalog expiry.
-        _nous_kwargs = {}
-        if is_nous:
-            from hermes_cli.models_pricing import _NOUS_CATALOG_TTL_SECONDS
-            _nous_kwargs = {"include_sale_original": True, "cache_ttl_seconds": _NOUS_CATALOG_TTL_SECONDS}
-        catalog = fetch_models_with_pricing(
-            api_key=api_key or None, base_url=base_url, timeout=3.0, **_nous_kwargs) or {}
-    except Exception:
-        logger.debug("Fast-model catalog lookup failed for %s", provider_id, exc_info=True)
-        return ""
-    ids = sorted((str(m) for m in catalog), key=_model_recency_key, reverse=True)
-    if is_nous:
-        # Narrow catalog ids by org policy, as the pickers do.
-        try:
-            from hermes_cli.models_pricing import nous_policy_allowed_ids, restrict_to_nous_policy
-            ids = restrict_to_nous_policy(ids, nous_policy_allowed_ids())
-        except Exception:
-            logger.debug("Nous policy filter unavailable", exc_info=True)
-    for family in _FAST_MODEL_FAMILIES:
-        for model_id in ids:
-            lowered = model_id.lower()
-            if family in lowered and not any(x in lowered for x in _FAST_MODEL_EXCLUDE):
-                return model_id
-    return ""
+from agent.auxiliary_fast_model import _fast_model_from_catalog  # noqa: E402
 
 
 # Default auxiliary models for direct API-key providers (cheap/fast for side tasks)
@@ -2437,26 +2354,16 @@ def _refresh_nous_recommended_model(*, vision: bool, stale_model: Optional[str])
 
 
 def _read_main_field(field: str, *, readonly: bool, lower: bool = False) -> str:
-    """Main ``model.<field>``: runtime override (``set_runtime_main``) first, then config.yaml.
-
-    The override wins so "active main model" gates see the live CLI/gateway runtime, not the persisted
-    default. ``readonly`` picks ``load_config_readonly`` (model/provider) vs ``load_config`` (api_key/base_url).
-    """
-    override = _runtime_main_value(field)
-    if isinstance(override, str) and override.strip():
-        value = override.strip()
-        return value.lower() if lower else value
+    """Prefer the active main route to the persisted default for model, endpoint and credentials."""
+    value = _runtime_main_value(field)
+    if isinstance(value, str) and value.strip():
+        return value.strip().lower() if lower else value.strip()
     with contextlib.suppress(Exception):
         from hermes_cli import config as _cfg_mod
+        from hermes_cli.model_alias_runtime import read_default_route_field
         cfg = (_cfg_mod.load_config_readonly if readonly else _cfg_mod.load_config)()
-        model_cfg = cfg.get("model", {})
-        if field == "model" and isinstance(model_cfg, str) and model_cfg.strip():
-            return model_cfg.strip()
-        if isinstance(model_cfg, dict):
-            value = model_cfg.get("default" if field == "model" else field, "")
-            if isinstance(value, str) and value.strip():
-                value = value.strip()
-                return value.lower() if lower else value
+        value = read_default_route_field(cfg, field)
+        return value.lower() if lower else value
     return ""
 
 
@@ -2544,7 +2451,8 @@ def _relay_aux_call_scope(args: tuple, kwargs: dict):
         "api_mode": "chat_completions",
     })
     try:
-        yield
+        with _probe_owner_scope():  # a recovery probe belongs to this request, whichever thread it runs on
+            yield
     except BaseException as exc:
         _fail_relay_auxiliary_call(exc)
         raise
@@ -3810,6 +3718,38 @@ def _prepare_same_provider_retry(
     return retry_client, retry_kwargs
 
 
+class _RouteQuarantined(Exception):
+    """Raised in place of a request to a primary route another caller already marked unhealthy. ``reason`` is the
+    mark's fallback label, so fallback selection follows the failure that set it, not a new classification."""
+
+    def __init__(self, provider: str, model: Optional[str], reason: str) -> None:
+        super().__init__(f"{provider} {model or ''} is marked unhealthy ({reason}); skipped without a request")
+        self.reason = reason
+
+
+_LANE_FALLBACK_LABELS = {"auth": aux_errors.AUTH_ERROR, "quota": aux_errors.PAYMENT_ERROR,
+                         "rate_limit": "rate limit", "model": aux_errors.MODEL_INCOMPATIBLE}
+
+
+def _primary_route_quarantined(req: "_PreparedAuxRequest", task: Optional[str],
+                               main_runtime: Optional[dict[str, Any]]) -> Optional[_RouteQuarantined]:
+    """A route mark written by any task or process applies to every task using that provider and model. After it
+    expires only the request holding the recovery probe goes through (resolution may already hold it)."""
+    provider = _health_provider_for_route(req.resolved_provider, req.client, main_runtime=main_runtime)
+    base_url = req.base_info or req.resolved_base_url
+    if not provider or not _candidate_is_unhealthy(provider, task=task, base_url=base_url, model=req.final_model):
+        return None
+    reasons, candidates = _local_health_caches()[2], _health_route_candidates(provider, base_url, req.final_model)
+    stored = next((reasons[key] for _m, key, _i in candidates if key in reasons), "") or next(
+        (r for _m, _k, ident in candidates if (r := _health_store_call("read reason", _last_health_reason, ident))), "")
+    labels = set(_LANE_FALLBACK_LABELS.values()) | {"auth unavailable", "provider unavailable", "connection error",
+                                                    "request timed out", aux_errors.MODEL_NOT_FOUND}
+    from agent.auxiliary_health import _failure_lane
+    reason = stored if stored in labels else _LANE_FALLBACK_LABELS.get(_failure_lane(stored).value,
+                                                                       "provider unavailable")
+    return _RouteQuarantined(provider, req.final_model, reason)
+
+
 class _ClassifiedAttempt(Exception):
     """A failed request, raised where it was classified on the client/model it was sent to (a rebuilt same-provider
     retry, a judged stream negotiation, a credit-limited 402): recovery reads ``failure`` instead of classifying
@@ -3949,8 +3889,10 @@ def _fallback_chain_entry(task: Optional[str], fb_label: str) -> Optional[dict[s
     if not m:
         return None
     try:
+        from hermes_cli.fallback_config import expand_fallback_chain
         chain = _get_auxiliary_task_config(task).get("fallback_chain")
-        entry = chain[int(m.group(1))] if isinstance(chain, list) else None
+        expanded = expand_fallback_chain(chain)
+        entry = expanded[int(m.group(1))] if isinstance(chain, list) else None
     except Exception:
         return None
     return entry if isinstance(entry, dict) else None
@@ -4450,8 +4392,9 @@ def _try_configured_fallback_chain(
     model-scoped failure); this walk's ``skip_lanes`` are passed over. Returns (client, model, label)."""
     if not task:
         return None, None, ""
-    chain = _get_auxiliary_task_config(task).get("fallback_chain")
-    if not chain or not isinstance(chain, list):
+    from hermes_cli.fallback_config import expand_fallback_chain
+    chain = expand_fallback_chain(_get_auxiliary_task_config(task).get("fallback_chain"))
+    if not chain:
         return None, None, ""
     skip = _failed_backend_skip(
         failed_provider, failed_model, failed_base_url=failed_base_url, failure_scope=failure_scope)
@@ -7551,7 +7494,8 @@ def _resolve_call_client(
             effective_provider, client, final_model = resolve_vision_provider_client(
                 provider="auto", model=resolved_model, async_mode=async_mode,
                 main_runtime=main_runtime)
-        if client is not None:
+        # The resolver returns the bare name; keep ``custom:<name>`` so health marks share one key with text tasks.
+        if client is not None and _normalize_vision_provider(resolved_provider) != effective_provider:
             resolved_provider = effective_provider or resolved_provider
     else:
         client, final_model = _get_cached_client(
@@ -8009,7 +7953,8 @@ def _ladder_provider_fallback(failure: aux_errors.Failure, route: _LadderRoute, 
     task's own configured fallback_chain; it never implies an unconfigured provider hop."""
     task, tag, resolved_provider, first_err = route.task, route.tag, route.resolved_provider, failure.error
     is_auto = resolved_provider in {"auto", "", None}
-    reason = aux_errors.fallback_label(failure, rung_spent=rung_spent)
+    reason = (first_err.reason if isinstance(first_err, _RouteQuarantined)
+              else aux_errors.fallback_label(failure, rung_spent=rung_spent))
     is_capacity_error = reason not in (None, aux_errors.AUTH_ERROR)
     task_chain = _get_auxiliary_task_config(task).get("fallback_chain") if task else None
     has_task_fallback_chain = isinstance(task_chain, list) and bool(task_chain)
@@ -8023,7 +7968,9 @@ def _ladder_provider_fallback(failure: aux_errors.Failure, route: _LadderRoute, 
     sender = _failure_sender(route, failure)
     health_provider = _health_provider_for_route(resolved_provider, sender, main_runtime=route.main_runtime)
     named_custom_route = health_provider.startswith("custom:")
-    if reason in {"payment error", "auth error", "rate limit"} or (reason == "auth unavailable" and named_custom_route):
+    # A skipped route keeps its existing mark: re-marking would extend it forever and never let a probe through.
+    if not isinstance(first_err, _RouteQuarantined) and (
+            reason in {"payment error", "auth error", "rate limit"} or (reason == "auth unavailable" and named_custom_route)):
         sender_url = "" if sender is route.client else str(getattr(sender, "base_url", "") or "")
         _mark_provider_unhealthy(
             health_provider,
@@ -8111,6 +8058,12 @@ def _aux_recovery_ladder(
         client, task, tag, async_mode, base_info, resolved_provider, resolved_model,
         resolved_base_url, resolved_api_key, resolved_api_mode, final_model, main_runtime, route_info,
         kwargs.get("timeout"))
+    if isinstance(getattr(first_err, "error", first_err), _RouteQuarantined):
+        # The route is already known bad: no parameter, credential or refresh rung can help, go to the fallbacks.
+        resp = yield from _ladder_provider_fallback(_failure(route, first_err), route)
+        if resp is not None:
+            return resp
+        raise getattr(first_err, "error", first_err)
     resp, first_err, kwargs, repairs = yield from _ladder_parameter_rungs(
         _failure(route, first_err), route, kwargs, max_tokens)
     if first_err is None:
@@ -8278,6 +8231,10 @@ def _should_retry_same_provider(task: Optional[str], failure: aux_errors.Failure
 
 
 def _primary_failure(req: _PreparedAuxRequest, exc: Exception) -> aux_errors.Failure:
+    if isinstance(exc, _RouteQuarantined):  # no request was sent: nothing to classify or report to the relay
+        from agent.error_classifier import ClassifiedError, FailoverReason
+        return aux_errors.Failure(exc, ClassifiedError(FailoverReason.unknown, message=str(exc), retryable=False,
+                                                       should_fallback=True), False, req.client)
     return _classify_failure(exc, req.resolved_provider, req.client, req.final_model,
                              req.base_info or req.resolved_base_url)
 
@@ -8330,6 +8287,30 @@ def _call_llm_impl(
         extra_headers=extra_headers, api_mode=api_mode, route_info=route_info,
     )
     client, kwargs, request_provider = req.client, req.kwargs, req.request_provider
+
+    def _perform(step: _LadderStep) -> Any:
+        kind, args, kw = _ladder_step_call(step, req, retry_kwargs, candidate_kwargs)
+        if kind == "call":
+            response = _validate_llm_response(_relay_sync_completion(*args, **kw), task)
+            _clear_provider_health(req.request_provider, req.base_info, req.final_model)
+            return response
+        if kind == "retry":
+            response = _retry_same_provider_sync(**kw)
+            _clear_provider_health(req.request_provider, req.base_info, req.final_model)
+            return response
+        return _call_fallback_candidate_sync(*args, **kw)
+
+    def _skip(quarantined: _RouteQuarantined) -> Any:
+        return _drive_ladder(_start_recovery_ladder(
+            _primary_failure(req, quarantined), req, retry_kwargs, task=task, async_mode=False,
+            route_info=route_info), _perform)
+
+    if (quarantined := _primary_route_quarantined(req, task, retry_kwargs["main_runtime"])) is not None:
+        if not stream:
+            return _skip(quarantined)
+        # Callers of stream=True consume chunks: hand back the fallback's answer in that shape.
+        from agent.acp_openai_bridge import completion_to_stream_chunks
+        return completion_to_stream_chunks(_skip(quarantined))
     if stream:
         stream_kwargs = {**kwargs, "stream": True}
         if stream_options:
@@ -8378,6 +8359,9 @@ def _call_llm_impl(
                         "retrying same provider after %.1fs before fallback: %s",
                         task or "call", _attempt, _max_transient_retries, _backoff, failure.error)
             time.sleep(_backoff)
+            # A sibling request may have marked the route while this one slept: follow that mark instead.
+            if (quarantined := _primary_route_quarantined(req, task, retry_kwargs["main_runtime"])) is not None:
+                return _skip(quarantined)
             resp, exc = _outcome(_primary)
             if exc is None:
                 return resp
@@ -8385,17 +8369,6 @@ def _call_llm_impl(
             if not aux_errors.same_provider_retry(failure.verdict):
                 break
 
-    def _perform(step: _LadderStep) -> Any:
-        kind, args, kw = _ladder_step_call(step, req, retry_kwargs, candidate_kwargs)
-        if kind == "call":
-            response = _validate_llm_response(_relay_sync_completion(*args, **kw), task)
-            _clear_provider_health(req.request_provider, req.base_info, req.final_model)
-            return response
-        if kind == "retry":
-            response = _retry_same_provider_sync(**kw)
-            _clear_provider_health(req.request_provider, req.base_info, req.final_model)
-            return response
-        return _call_fallback_candidate_sync(*args, **kw)
     return _drive_ladder(
         _start_recovery_ladder(failure, req, retry_kwargs, task=task, async_mode=False, route_info=route_info),
         _perform)
@@ -8455,26 +8428,6 @@ async def _async_call_llm_impl(
             client, kwargs, provider=request_provider, api_mode=req.resolved_api_mode, create=_acreate), task, **validate_kw)
         _clear_provider_health(request_provider, req.base_info, req.final_model)
         return response
-    # Retry ONCE on the same provider for a transient blip before fallback (see call_llm()). (PR #16587)
-    resp, exc = await _aoutcome(_primary(provider=request_provider, base_url=req.base_info))
-    if exc is None:
-        return resp
-    failure = _primary_failure(req, exc)
-    if _should_retry_same_provider(task, failure, " (async)"):
-        import asyncio
-        retries = _transient_retry_count()
-        for attempt in range(1, retries + 1):
-            backoff = min(_TRANSIENT_RETRY_BACKOFF_BASE * (2.0 ** (attempt - 1)), 8.0)
-            logger.info("Auxiliary %s (async): transient transport error (attempt %d/%d); retrying after %.1fs",
-                        task or "call", attempt, retries, backoff)
-            await asyncio.sleep(backoff)
-            resp, exc = await _aoutcome(_primary())
-            if exc is None:
-                return resp
-            failure = _primary_failure(req, exc)
-            if not aux_errors.same_provider_retry(failure.verdict):
-                break
-
     async def _perform(step: _LadderStep) -> Any:
         kind, args, kw = _ladder_step_call(step, req, retry_kwargs, candidate_kwargs)
         if kind == "call":
@@ -8491,6 +8444,45 @@ async def _async_call_llm_impl(
         classify_as = _candidate_classification_provider(fb_client, fb_model, fb_label, task)
         fb_client, _ = _to_async_client(fb_client, fb_model or "", is_vision=(task == "vision"))
         return await _call_fallback_candidate_async(fb_client, fb_model, fb_label, classify_as=classify_as, **kw)
+
+    import asyncio
+
+    async def _quarantined_skip() -> tuple[bool, Any]:
+        # The health store takes a cross-process file lock: keep it off the event loop.
+        quarantined = await asyncio.to_thread(_primary_route_quarantined, req, task, retry_kwargs["main_runtime"])
+        if quarantined is None:
+            return False, None
+        return True, await _drive_ladder_async(_start_recovery_ladder(
+            _primary_failure(req, quarantined), req, retry_kwargs, task=task, async_mode=True,
+            route_info=route_info), _perform)
+
+    skipped, resp = await _quarantined_skip()
+    if skipped:
+        return resp
+
+    # Retry ONCE on the same provider for a transient blip before fallback (see call_llm()). (PR #16587)
+    resp, exc = await _aoutcome(_primary(provider=request_provider, base_url=req.base_info))
+    if exc is None:
+        return resp
+    failure = _primary_failure(req, exc)
+    if _should_retry_same_provider(task, failure, " (async)"):
+        import asyncio
+        retries = _transient_retry_count()
+        for attempt in range(1, retries + 1):
+            backoff = min(_TRANSIENT_RETRY_BACKOFF_BASE * (2.0 ** (attempt - 1)), 8.0)
+            logger.info("Auxiliary %s (async): transient transport error (attempt %d/%d); retrying after %.1fs",
+                        task or "call", attempt, retries, backoff)
+            await asyncio.sleep(backoff)
+            skipped, resp = await _quarantined_skip()  # a sibling may have marked the route meanwhile
+            if skipped:
+                return resp
+            resp, exc = await _aoutcome(_primary())
+            if exc is None:
+                return resp
+            failure = _primary_failure(req, exc)
+            if not aux_errors.same_provider_retry(failure.verdict):
+                break
+
     return await _drive_ladder_async(
         _start_recovery_ladder(failure, req, retry_kwargs, task=task, async_mode=True, route_info=route_info),
         _perform)

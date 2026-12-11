@@ -978,6 +978,20 @@ try {
 
             self.assertEqual(events, ['install', 'dependencies', 'gc'])
 
+    def test_ci_generation_collector_collects_immediately(self):
+        # Gate reruns burst: the collector must narrow the one-day grace to zero,
+        # or every rerun's generation (~0.7 GiB) survives the burst (a worktree's
+        # pm-home crossed 120 GiB that way).
+        with ExitStack() as stack:
+            run = stack.enter_context(patch.object(ci, 'run'))
+            stack.enter_context(patch.object(ci, 'python', return_value=sys.executable))
+
+            ci.collect_ci_dependency_generations({})
+
+            command = run.call_args[0][0]
+            self.assertEqual(command[3], str(ci.ROOT))
+            self.assertIn('min_generation_age_seconds=0', command[2])
+
     def test_exact_gate_runs_the_bounded_partition_locally_and_hosted(self):
         for hosted in ('', 'true'):
             with self.subTest(hosted=hosted), tempfile.TemporaryDirectory() as directory, ExitStack() as stack:

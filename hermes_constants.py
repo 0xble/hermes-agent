@@ -1079,7 +1079,7 @@ def get_scratch_dir(home: str | Path | None = None, *, prune: bool = True) -> Pa
 
 def prune_scratch_dir(scratch: Path | None = None, max_idle_hours: float = SCRATCH_MAX_IDLE_HOURS) -> int:
     """Move top-level scratch entries with no write anywhere in their subtree for
-    *max_idle_hours* into ``.scratch-trash`` beside the real scratch target for 7 days, reaping processes
+    *max_idle_hours* into ``.scratch-trash`` beside the real scratch target for 2 days, reaping processes
     and git worktree registrations rooted in them first (``hermes_constants_scratch``);
     return the count that left scratch. Each move, each kill and each entry rescued
     mid-prune is recorded in ``<home>/logs/scratch-prune.log``
@@ -1305,11 +1305,39 @@ def resolve_reasoning_config(cfg: dict | None, model: str = "") -> dict | None:
     cfg = cfg if isinstance(cfg, dict) else {}
     agent_cfg = cfg.get("agent") if isinstance(cfg.get("agent"), dict) else {}
 
+    # The default route's declared alias effort outranks the per-model override and the global
+    # effort, but only while the caller is on that route. A switched or fallback model keeps the
+    # per-model override, then the global effort. An alias that declares no effort defers.
+    alias_effort = None
+    default_model = ""
+    raw_default = ""
+    model_section = cfg.get("model")
+    if isinstance(model_section, str):
+        raw_default = model_section.strip()
+    elif isinstance(model_section, dict):
+        raw = model_section.get("default") or model_section.get("model") or ""
+        raw_default = raw.strip() if isinstance(raw, str) else ""
+    from hermes_cli.model_alias_runtime import ModelAliasError, resolve_model_alias
+    try:
+        route = resolve_model_alias(raw_default, cfg)
+        if route.name:
+            default_model = str(route.model or "").strip()
+            if route.reasoning_effort != "":
+                alias_effort = parse_reasoning_effort(route.reasoning_effort)
+    except ModelAliasError:
+        pass
+
     if not model:
         model_cfg = cfg.get("model")
         if isinstance(model_cfg, dict):
             model_cfg = model_cfg.get("default") or model_cfg.get("model") or ""
         model = model_cfg.strip() if isinstance(model_cfg, str) else ""
+    # Empty, the stored default name, or the alias's resolved wire model all mean the default route.
+    on_default = not str(model or "").strip() or model in {default_model, raw_default}
+    if on_default and default_model:
+        if alias_effort is not None:
+            return alias_effort
+        model = default_model
     per_model = resolve_per_model_reasoning_effort(model, agent_cfg.get("reasoning_overrides") or {})
     if per_model is not None:
         return per_model

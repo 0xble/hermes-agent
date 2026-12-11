@@ -6,7 +6,9 @@ docs of config.yaml.
 
 from hermes_cli.config_defaults_auxiliary import _aux
 from hermes_cli.config_defaults_vault import DEFAULT_VAULT_CONFIG
-from hermes_cli.config_defaults_runtime import DEFAULT_CRON_MAX_PARALLEL_JOBS, DEFAULT_KANBAN_MAX_IN_PROGRESS
+from hermes_cli.config_defaults_runtime import (
+    AGENT_RECOVERY_DEFAULTS, BACKGROUND_WORK_DEFAULTS, DEFAULT_CRON_MAX_PARALLEL_JOBS,
+)
 from hermes_cli.config_defaults_voice import VOICE_DEFAULTS
 from hermes_cli.config_defaults_sandbox import (
     DEFAULT_SANDBOX_IMAGE, DEFAULT_VERCEL_IMAGE, LEGACY_SANDBOX_IMAGE, LEGACY_SANDBOX_IMAGES, LEGACY_VERCEL_RUNTIME,
@@ -129,12 +131,7 @@ DEFAULT_CONFIG = {
         # whole call; the OpenAI SDK also retries transient errors (max_retries=2). Set 1 for fast
         # failover to fallback providers; raise to tolerate longer provider hiccups.
         "api_max_retries": 3,
-        # Once api_max_retries AND the fallback chain are spent on a transient outage (5xx,
-        # overloaded/529, connect/read timeouts) with nothing delivered yet, wait and retry this many
-        # more cycles (jittered 15/30/60/60/60s; a provider Retry-After wins up to 120s) with a
-        # visible "retrying automatically" countdown instead of ending the turn. Esc/interrupt stops
-        # the wait; auth/format/billing/policy errors never enter. 0 disables.
-        "auto_recovery_cycles": 5,
+        **AGENT_RECOVERY_DEFAULTS,  # outage auto-recovery and the attended quota-reset wait
         # Seconds the Codex/Responses stream may keep reading after its terminal frame so the relay
         # finalizer can run. Relays that never close the SSE socket after response.completed would
         # otherwise wedge the turn until the idle watchdog discards the already-billed response
@@ -149,13 +146,13 @@ DEFAULT_CONFIG = {
             # drops from 3 to 1. Unknown pricing / missing usage leaves it untouched.
             "cost_threshold_usd": 0.25,
         },
-        # Fast: ""/normal (off), fast (always), auto (first fast_auto_seconds each turn),
-        # cold (first turn only). Gateway sessions expire per tier: Fast 30m, Ultrafast 5m.
-        # Zero disables that tier's expiry. CLI/TUI sessions do not expire.
+        # Fast: ""/normal, fast, auto (first fast_auto_seconds/turn), cold (first turn). Gateway expiry: Fast 30m,
+        # Ultrafast 5m (0 = never); fast_mode tool max fast_max_seconds; providers.<n>[.models.<m>] override.
         "service_tier": "",
         "fast_auto_seconds": 60,
         "fast_expiry_seconds": 1800,
         "ultrafast_expiry_seconds": 300,
+        "fast_max_seconds": 7200,
         # Responses-only `text.verbosity` (never chat_completions): "" = not sent, or low | medium | high.
         "text_verbosity": "",
         "daybreak": False,  # opt-in; only catalog-listed Codex models (agent/codex_service_tiers.py)
@@ -615,7 +612,7 @@ DEFAULT_CONFIG = {
         # are floored at 0.75 (raise-only) so compaction doesn't fire with half the window free; set
         # above 0.75 to override the floor.
         "threshold": 0.50,
-        "threshold_tokens": None, "agent_request_floor_ratio": 0.30, "agent_request_cooldown_api_calls": 10,
+        "threshold_tokens": None, "agent_request_floor_ratio": 0.6, "agent_request_cooldown_api_calls": 10,
         # "progress_notices": False,    # opt-in (#52995): when True, routine compression
         "target_ratio": 0.20,         # fraction of threshold to preserve as recent tail
         # tail_mode: "lean" = clamped 2.5%-of-window tail (10K floor / 25K cap) plus chunked
@@ -1823,7 +1820,7 @@ DEFAULT_CONFIG = {
         # Answers inside these blocks are the proxy's sentinels, not internal hosts, so the guard
         # dials them instead of rejecting them as private. Empty = normal private-address verdict.
         "fake_ip_ranges": [],
-        "redact_secrets": True,
+        "redact_secrets": True, "protected_config_keys": [],  # agent-refused keys: hermes_cli/config_audit.py
         "redact_phone_numbers": True,  # false: E.164 numbers shown in replies/chat only, never other secrets
         # Ack for unattended model overrides on a vendor-trains-on-prompts tier (startup still warns).
         "allow_data_training_tiers_noninteractive": False,
@@ -1939,76 +1936,7 @@ DEFAULT_CONFIG = {
         # cron.scheduler.DEFAULT_FAILURE_REPEAT_ALERT_HOURS.
         "failure_repeat_alert_hours": 6,
     },
-    # Kanban multi-agent coordination. The dispatcher ticks every N seconds, reclaims stale claims,
-    # promotes dependency-satisfied todos to ready, and fires `hermes -p <assignee> chat -q ...` per
-    # claimable task. Run ONE dispatcher per profile; two on the same kanban.db race for claims.
-    "kanban": {
-        # Auto-subscribe kanban_create's gateway/TUI session to completion + block events (disable
-        # for explicit kanban_notify-subscribe); mode "wake" wakes it without posting a status line.
-        "auto_subscribe_on_create": True,
-        "auto_subscribe_delivery_mode": "notify+wake",
-        # Poll and deliver Kanban subscriptions from this gateway. Disable on profiles that do
-        # not own notification subscriptions to avoid an idle five-second board probe.
-        "notify_in_gateway": True,
-        # Run the dispatcher inside the gateway process (~300µs per idle tick). False only if you
-        # run it as a separate unit or don't want the gateway spawning workers.
-        "dispatch_in_gateway": True,
-        # Auto-claim tasks in the review column and spawn the assigned profile with the bundled
-        # sdlc-review skill. Disable where every review is done manually from the dashboard.
-        "review_dispatch": True,
-        # Seconds between dispatcher ticks. Lower = snappier pickup; higher = less SQL pressure.
-        "dispatch_interval_seconds": 60,
-        # Auto-block after this many consecutive non-success attempts (spawn_failed, timed_out,
-        # crashed) for the same task/profile. Reassignment resets the streak.
-        "failure_limit": 2,
-        # Worker stdout/stderr log rotation at spawn time (2 MiB + one backup). Raise to keep more
-        # early failure evidence from long-running workers.
-        "worker_log_rotate_bytes": 2 * 1024 * 1024,
-        "worker_log_backup_count": 1,
-        # Profile for the root/orchestration task after Triage decomposition; "" = default profile.
-        # Does not control the decomposer LLM path (see auxiliary.kanban_decomposer).
-        "orchestrator_profile": "",
-        # Assignee when the orchestrator can't match one to an installed profile; "" = default
-        # profile. A task never ends up with assignee=None.
-        "default_assignee": "",
-        # Global concurrency cap (#33488): the HOST never has more than N tasks in 'running' at once —
-        # counted across every active board and profile and across both the ready and review dispatch
-        # lanes (workers share one machine, so the cap bounds the machine, not each board; OOF-30). At the
-        # cap, ready cards stay queued and are not charged. A missing or invalid value means this
-        # default (12); the memory-pressure guard still holds spawns back on a Linux host that runs
-        # short of memory.
-        "max_in_progress": DEFAULT_KANBAN_MAX_IN_PROGRESS,
-        # Per-profile cap: positive int = no single profile runs more than N workers even if the
-        # global caps allow; blocked tasks defer to the next tick. None = no per-profile cap. Useful
-        # when fan-out would saturate one profile's model/API quota/browser pool.
-        # Unset (None) means "no per-profile cap" — backward-compatible with existing installs. Useful for
-        # fan-out workflows that would otherwise saturate one profile's local model / API quota / browser
-        # pool while leaving other profiles idle. See #21582.
-        "max_in_progress_per_profile": None,
-        # Per-home claim allowlist for boards shared across Hermes homes (#110995): profile names
-        # this home's dispatcher may claim (list or comma-separated string). None = any existing
-        # profile is claimable. Set = fail-closed (an empty list claims nothing). Every home has a
-        # root profile named "default", so on a shared kanban.db every home can otherwise claim
-        # default-assigned cards.
-        "dispatch_profiles": None,
-        # Auto-run the decomposer on Triage tasks every tick. False = manual via `hermes kanban
-        # decompose <id>` or the dashboard's Decompose button.
-        "auto_decompose": True,
-        # Max triage tasks decomposed per tick, bounding the aux-LLM burst from a bulk load. Excess
-        # defers to the next tick.
-        "auto_decompose_per_tick": 3,
-        # Running tasks with no heartbeat (last_heartbeat_at) for this many seconds are reclaimed to
-        # ready on the next tick; a still-running local worker is terminated first. 0 = off.
-        "dispatch_stale_timeout_seconds": 14400,
-        # Each tick, requeue 'running' cards with broken claim bookkeeping (claim_lock or
-        # claim_expires NULL with a dead worker) that TTL/crash/stale recovery can't see. False
-        # keeps orphans frozen for manual forensics.
-        "reconcile_orphans": True,
-        # Notify subscriptions survive `done` (completion is reversible) and are removed on archive.
-        # On boards that never archive, the notifier GC purges subscriptions for tasks done with no
-        # activity for this many days so stale rows aren't scanned forever. 0 = off.
-        "done_sub_retention_days": 30,
-    },
+    **BACKGROUND_WORK_DEFAULTS,
     # Bot Mode cross-connection relay (tools/bot_relay.py): envelopes queued by message_agent for
     # agents on other connections wait in an on-disk outbox until the Desktop drains them.
     "bot_mode": {
@@ -2354,10 +2282,10 @@ DEFAULT_CONFIG = {
         # Inactive days of ended-session history to keep (= `hermes sessions prune`).
         "retention_days": 90,
         "cron_retention_days": None,  # shorter, for finished cron fires nobody talked in; None = retention_days
+        "compacted_history_backup_receipt": None,  # gateway-only: absolute path to this store's verified backup receipt enables weekly deletion of inactive, compacted rows older than 14 days (no VACUUM)
         # Auto-archive (soft-hide, never delete) sessions idle auto_archive_days, once per min_interval_hours; pins exempt.
         "auto_archive": False,
-        # Idle days before auto-archive hides a session (only when auto_archive is true).
-        "auto_archive_days": 3,
+        "auto_archive_days": 3,  # idle days before auto-archive hides a session (only when auto_archive is true)
         # List delegate_task subagent runs in session lists (desktop sidebar, dashboard, session.list),
         # nested under their parent. Off by default: they are machinery, not conversations.
         "show_subagents": False,

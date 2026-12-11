@@ -246,7 +246,8 @@ def test_human_intervention_promotes_goal_loop_on_wire(monkeypatch, intervention
 
 @pytest.mark.parametrize(("mode", "endpoint"), [("chat_completions", "chat/completions"),
                                                 ("codex_responses", "responses")])
-def test_primary_turns_on_wire(mode, endpoint):
+@pytest.mark.parametrize("background_origin", ["cron", "goal_loop", "kanban"])
+def test_primary_turns_on_wire(mode, endpoint, background_origin):
     sent = []
 
     def handle(request):
@@ -266,7 +267,7 @@ def test_primary_turns_on_wire(mode, endpoint):
         create(**apply_turn_request_class(agent, kwargs))
         grown = [*MESSAGES, {"role": "assistant", "content": "ok"}, {"role": "user", "content": "Again"}]
         create(**apply_turn_request_class(agent, {**kwargs, ("input" if mode == "codex_responses" else "messages"): grown}))
-        agent._turn_provenance = "cron"
+        agent._turn_provenance = background_origin
         create(**apply_turn_request_class(agent, kwargs))
 
     assert [req.headers[HEADER] for req in sent] == ["interactive", "interactive", "interactive", "background"]
@@ -428,3 +429,34 @@ def test_redirect_guard_idempotent():
         protect_request_class_redirects(client)
         protect_request_class_redirects(client)
         assert len(client._client.event_hooks["request"]) == 1
+
+
+@pytest.mark.parametrize(("labels", "expected"), [
+    ({"_turn_provenance": "kanban"}, "background"),
+    ({"_turn_provenance": "goal_loop"}, "background"),
+    ({"_turn_provenance": "cron"}, "background"),
+    ({"_turn_provenance": "user", "is_subagent": True}, "background"),
+    ({"_turn_provenance": "goal_loop", "_turn_origin": "side_question"}, "interactive"),
+])
+def test_origin_contract_on_wire_and_redirect(labels, expected):
+    """Upstream-sync contract: each origin's class reaches the proxy and never a redirect target."""
+    from gateway.session_context import normalize_turn_origin
+
+    # A provenance the gateway binding drops becomes ``unknown`` and silently runs interactive.
+    assert normalize_turn_origin(labels["_turn_provenance"]) == labels["_turn_provenance"]
+    sent = []
+
+    def handle(request):
+        sent.append((request.url.host, request.headers.get(HEADER)))
+        if request.url.host == "proxy.example.test":
+            return httpx.Response(307, headers={"location": "https://elsewhere.example.test/v1/chat/completions"})
+        return _chat_response(request)
+
+    agent = SimpleNamespace(api_mode="chat_completions", provider=NAMED, base_url=PROXY, **labels)
+    with frozen_runtime_config(_config()), OpenAI(
+        api_key="test", base_url=PROXY, max_retries=0,
+        http_client=httpx.Client(transport=httpx.MockTransport(handle), follow_redirects=True),
+    ) as client:
+        protect_request_class_redirects(client)
+        client.chat.completions.create(**apply_turn_request_class(agent, {"model": MODEL, "messages": MESSAGES}))
+    assert sent == [("proxy.example.test", expected), ("elsewhere.example.test", None)]

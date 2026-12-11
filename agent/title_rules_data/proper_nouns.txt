@@ -1,0 +1,21 @@
+# Names that are also common English words, so title-case detection keeps their capitals.
+# One name per line, matched case-insensitively as a whole phrase. Add a name here when the
+# topic-name check flags a real proper noun as title case.
+Apple Notes
+Claude Code
+Codex
+Donut
+Google Drive
+Hindsight
+Home Assistant
+Mac
+Mac Studio
+Meta
+Muse
+Notion
+Railway
+Slack
+Stripe
+Studio
+Supabase
+Zoom

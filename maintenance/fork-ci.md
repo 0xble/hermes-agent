@@ -199,9 +199,9 @@ carry different evidence and must not be confused:
 
 - **Two-step queue.** A PR push runs the quick lane (repository guards, static and Node gate, prompt-surface
   diff), aggregated as `pr-checks`, which admits the PR to the Mergify queue together with
-  `landing/reviewed-gated`. Mergify batches queued PRs (up to 5 per batch, 1 batch checked at a time because fast-forward requires it) on a draft
-  `mergify/merge-queue/*` PR, and only that batch head runs the full gate, every Python and e2e shard
-  included, aggregated as the required `qualification` check. Mergify then fast-forwards main to the exact
+  `landing/reviewed-gated`. Mergify batches queued PRs (dynamic batches of 1 to 5, 2 batches checked
+  speculatively at once) on a draft `mergify/merge-queue/*` PR, and only that batch head runs the full
+  gate, every Python and e2e shard included, aggregated as the required `qualification` check. Mergify then fast-forwards main to the exact
   qualified SHA. Branch protection requires `qualification` without strict up-to-date. While the base has no
   `.mergify.yml`, an ordinary ready PR qualifies directly, which is how the queue configuration itself landed.
 - **PR gate** (`./bin/ci gate <sha>`, run by `.github/workflows/gate.yml`, aggregated as the
@@ -1252,3 +1252,28 @@ warm main's nightly. The first main nightly seeds its own entries.
 
 Rollback by reverting this cache change. Retire it when the owning CI bootstrap
 provides equivalent pinned, verified, outage-independent warm archive inputs.
+
+## Owner-loop stall probes
+
+The `fork-ci-reliability` identity covers how owner-loop stall tests decide a stall.
+Tick lag against a wall-clock bound failed hosted batches with nothing blocked, and
+could miss a real stall: the ticker records a gap only when it runs again, and a test
+could cancel it first. The claim-read test's 4.03 s failure in Mergify run 47204482393
+was a real on-loop read hidden that way. The claim's `session.info` publication reads
+pending rows on the loop on purpose (`KEPT_ON_LOOP` in `tests/gateway/test_sessiondb_loop_guard.py`),
+so that test now slows only the head-selection reads it covers.
+
+`tests/loop_progress.LoopProgressProbe` runs inside the slowed call. A call on the
+loop thread fails at once. An off-loop call holds its worker until the loop runs
+callbacks it scheduled through `call_soon_threadsafe`, so a loop blocked behind the
+call fails after its patience and a merely slow runner passes. Held-writer tests
+put it on `SessionDB._execute_write` (`slow_writes`) and wait for a measured write
+instead of sleeping a fixed stall window. The thread-tracker test decides by
+ordering: the worker in the rename waits for the loop's membership check. No
+production behavior changes. Do not convert a probe back to a tick bound or widen
+one to pass.
+
+Retire this when upstream adopts an equivalent progress-based probe for these tests.
+Roll back the commits carrying `Fork-Patch: fork-ci-reliability` for this change.
+
+Contract tests: `tests/gateway/test_owner_loop_claim_read.py`, `tests/gateway/test_owner_loop_cron_polling.py`, `tests/gateway/test_slack_thread_watermark_off_loop.py`, `tests/gateway/test_session_mutation_model_busy.py`, `tests/gateway/test_completion_delivery.py`, `tests/gateway/test_claim_reopen_off_loop.py`, `tests/gateway/test_mutation_prepare_off_loop.py`, `tests/gateway/test_owner_loop_writes_a2a_hosted_create.py`, `tests/gateway/test_owner_loop_writes_bot_chat_create.py`, `tests/gateway/test_owner_loop_writes_cron_create.py`, `tests/gateway/test_ingress_admission_off_loop.py`, `tests/gateway/test_session_bot_retry.py`, `tests/gateway/test_thread_tracker_mark_off_loop.py`

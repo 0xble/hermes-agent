@@ -3150,11 +3150,8 @@ class TestRestoreCronPromptFieldsIfDegraded:
 # (issue #64160)
 # ---------------------------------------------------------------------------
 
-class TestRestoreConfigModelSettingsIfRewritten:
-    """Desktop update/repair cycles have rewritten user-set model.provider /
-    model.default and dropped the moa: section (#64160).
-    `restore_config_model_settings_if_rewritten` is the post-update safety net
-    that restores only the protected keys from the pre-update snapshot."""
+class TestFindConfigModelSettingsDrift:
+    """Changed model settings and dropped MoA are reported, not overwritten."""
 
     USER_CONFIG = (
         "_config_version: 39\n"
@@ -3181,85 +3178,40 @@ class TestRestoreConfigModelSettingsIfRewritten:
         cfg.write_text(self.USER_CONFIG, encoding="utf-8")
         return cfg
 
-    def test_restores_rewritten_provider_and_dropped_moa(self, tmp_path):
-        import hermes_yaml as yaml
-        from hermes_cli.backup import restore_config_model_settings_if_rewritten
+    def test_reports_rewritten_provider_and_dropped_moa_without_writing(self, tmp_path):
+        from hermes_cli.backup import find_config_model_settings_drift
 
         hermes_home = tmp_path / ".hermes"
         cfg = self._seed(hermes_home)
         snap_id = self._make_snapshot(hermes_home)
         assert snap_id
+        current = "_config_version: 40\nnew_section: {}\nmodel: {provider: deepseek, default: deepseek-chat}\n"
+        cfg.write_text(current, encoding="utf-8")
 
-        # The update flow rewrites config.yaml with defaults: provider flips
-        # to deepseek, MoA section is gone (the #64160 field report).
-        cfg.write_text(
-            "_config_version: 39\nmodel:\n  provider: deepseek\n  default: deepseek-chat\n",
-            encoding="utf-8",
-        )
-
-        result = restore_config_model_settings_if_rewritten(
-            snap_id, hermes_home=hermes_home
-        )
-        assert result is not None
-        assert result["restored"] is True
-        assert result["snapshot_id"] == snap_id
-        assert "model.provider" in result["keys"]
-        assert "model.default" in result["keys"]
-        assert "moa" in result["keys"]
-
-        after = yaml.safe_load(cfg.read_text(encoding="utf-8"))
-        assert after["model"]["provider"] == "custom"
-        assert after["model"]["default"] == "zyphra/zamba-3-large"
-        assert after["model"]["base_url"] == "https://api.zyphra.example/v1"
-        assert after["moa"]["enabled"] is True
-        assert after["moa"]["presets"]["council"]["aggregator"]["model"] == (
-            "zyphra/zamba-3-large"
-        )
+        assert find_config_model_settings_drift(snap_id, hermes_home=hermes_home) == {
+            "snapshot_id": snap_id,
+            "keys": ["model.provider", "model.default", "model.base_url", "moa"],
+        }
+        assert cfg.read_text(encoding="utf-8") == current
 
     def test_noop_when_config_untouched(self, tmp_path):
-        from hermes_cli.backup import restore_config_model_settings_if_rewritten
+        from hermes_cli.backup import find_config_model_settings_drift
 
         hermes_home = tmp_path / ".hermes"
         cfg = self._seed(hermes_home)
         snap_id = self._make_snapshot(hermes_home)
         before = cfg.read_text(encoding="utf-8")
 
-        result = restore_config_model_settings_if_rewritten(
+        result = find_config_model_settings_drift(
             snap_id, hermes_home=hermes_home
         )
         assert result is None
         assert cfg.read_text(encoding="utf-8") == before
 
-    def test_preserves_legitimate_update_writes(self, tmp_path):
-        """Only protected keys are restored — a version bump or a new section
-        the migration legitimately wrote must survive the restore."""
-        import hermes_yaml as yaml
-        from hermes_cli.backup import restore_config_model_settings_if_rewritten
-
-        hermes_home = tmp_path / ".hermes"
-        cfg = self._seed(hermes_home)
-        snap_id = self._make_snapshot(hermes_home)
-
-        cfg.write_text(
-            "_config_version: 40\n"      # legitimate migration bump
-            "new_section:\n  added: true\n"  # legitimate new default
-            "model:\n  provider: deepseek\n",  # illegitimate rewrite
-            encoding="utf-8",
-        )
-
-        result = restore_config_model_settings_if_rewritten(
-            snap_id, hermes_home=hermes_home
-        )
-        assert result is not None
-        after = yaml.safe_load(cfg.read_text(encoding="utf-8"))
-        assert after["model"]["provider"] == "custom"          # restored
-        assert after["_config_version"] == 40                   # kept
-        assert after["new_section"] == {"added": True}          # kept
-
     def test_noop_when_user_never_set_protected_keys(self, tmp_path):
-        """A config that never had model.provider/moa set gets no restore even
+        """A config that never had model.provider/moa set reports no drift even
         if the update writes those keys fresh — nothing of the user's was lost."""
-        from hermes_cli.backup import restore_config_model_settings_if_rewritten
+        from hermes_cli.backup import find_config_model_settings_drift
 
         hermes_home = tmp_path / ".hermes"
         hermes_home.mkdir(parents=True)
@@ -3270,7 +3222,7 @@ class TestRestoreConfigModelSettingsIfRewritten:
         cfg.write_text(
             "_config_version: 39\nmodel:\n  provider: deepseek\n", encoding="utf-8"
         )
-        result = restore_config_model_settings_if_rewritten(
+        result = find_config_model_settings_drift(
             snap_id, hermes_home=hermes_home
         )
         assert result is None
@@ -3278,23 +3230,23 @@ class TestRestoreConfigModelSettingsIfRewritten:
     def test_noop_on_unreadable_live_config(self, tmp_path):
         """An unparseable live config is a different failure the user must see;
         the safety net leaves it alone (mirrors the cron net's posture)."""
-        from hermes_cli.backup import restore_config_model_settings_if_rewritten
+        from hermes_cli.backup import find_config_model_settings_drift
 
         hermes_home = tmp_path / ".hermes"
         cfg = self._seed(hermes_home)
         snap_id = self._make_snapshot(hermes_home)
 
         cfg.write_text(": not [valid yaml", encoding="utf-8")
-        result = restore_config_model_settings_if_rewritten(
+        result = find_config_model_settings_drift(
             snap_id, hermes_home=hermes_home
         )
         assert result is None
         assert cfg.read_text(encoding="utf-8") == ": not [valid yaml"
 
     def test_noop_without_snapshot_id(self, tmp_path):
-        from hermes_cli.backup import restore_config_model_settings_if_rewritten
+        from hermes_cli.backup import find_config_model_settings_drift
 
-        assert restore_config_model_settings_if_rewritten(
+        assert find_config_model_settings_drift(
             "", hermes_home=tmp_path / ".hermes"
         ) is None
 

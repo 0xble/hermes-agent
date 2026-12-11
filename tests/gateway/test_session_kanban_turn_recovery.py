@@ -6,28 +6,45 @@ from agent import kanban_turn_recovery as rec
 from gateway import session_kanban
 from hermes_cli import kanban_db as kb
 from hermes_cli.kanban_db_connect import connect_closing
+from hermes_cli.runtime_provider import frozen_runtime_config
 
 FAILED = {"failed": True, "failure_retryable": True, "failure_reason": "timeout",
           "error": "stream died", "messages": [{"role": "user", "content": "first"}]}
+
+
+def _proxy_config():
+    return frozen_runtime_config({
+        "providers": {"openai-proxy": {
+            "api": "https://proxy.example.test/v1", "hermes_request_class": True,
+        }},
+    })
 
 
 class _Agent:
     session_id = "s1"
 
     def __init__(self, results):
-        self.results, self.calls, self.authors = list(results), [], []
+        self.results, self.calls, self.authors, self.classes = list(results), [], [], []
         self._session_db = self
 
     def get_messages_as_conversation(self, _sid):
         return [{"role": "user", "content": "from-store"}]
 
     def run_conversation(self, message, conversation_history=None, turn_author=None):
+        from agent.proxy_request_class import HEADER, apply_turn_request_class
+        from gateway.session_context import bound_turn_origin
+
         self.calls.append((message, conversation_history))
         self.authors.append(turn_author)
+        self._turn_provenance = bound_turn_origin()
+        self.api_mode = "chat_completions"
+        self.provider = "custom:openai-proxy"
+        self.base_url = "https://proxy.example.test/v1"
+        self.classes.append(apply_turn_request_class(self, {})["extra_headers"][HEADER])
         return self.results.pop(0)
 
 
-def _claimed_frame(tmp_path, monkeypatch, *, expired=False, goal_mode=False):
+def _claimed_frame(tmp_path, monkeypatch, *, expired=False, goal_mode=False, background=False, card=True):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.delenv("HERMES_KANBAN_TURN_RECOVERY", raising=False)
     # The owner/gateway process carries a FOREIGN (stale) env carrier: the proof must ignore it.
@@ -50,14 +67,19 @@ def _claimed_frame(tmp_path, monkeypatch, *, expired=False, goal_mode=False):
                 conn.execute("UPDATE task_runs SET claim_expires = 1 WHERE id = ?", (task.current_run_id,))
     context = {"db": str(path), "task_id": task_id, "run_id": task.current_run_id, "claim_lock": task.claim_lock,
                "skills": [], "context": "", "goal_mode": goal_mode, "goal_text": "g", "goal_max_turns": 2}
-    return path, context, {"text": "work", "policy": {"kanban_json": json.dumps(context)}}
+    if background:
+        context["background_request_class"] = True
+    request = {"kanban_card_v1": True} if card else {}
+    return path, context, {"text": "work", "policy": {"kanban_json": json.dumps(context),
+                                                      "request_json": json.dumps(request)}}
 
 
 def test_failed_turn_retries_in_place_from_frame_carrier(tmp_path, monkeypatch):
-    path, context, frame = _claimed_frame(tmp_path, monkeypatch)
+    path, context, frame = _claimed_frame(tmp_path, monkeypatch, background=True)
     agent = _Agent([dict(FAILED), {"completed": True, "final_response": "done"}])
 
-    result = session_kanban.run_worker_turns(agent, frame, [])
+    with _proxy_config():
+        result = session_kanban.run_worker_turns(agent, frame, [])
 
     assert result["final_response"] == "done" and len(agent.calls) == 2
     nudge, history = agent.calls[1]
@@ -66,6 +88,48 @@ def test_failed_turn_retries_in_place_from_frame_carrier(tmp_path, monkeypatch):
     assert session_kanban.worker_exit_code(path, context) == 0
     # Both the first turn and the in-place retry are the dispatcher's, never the operator's (#137406).
     assert agent.authors == [{"id": "kanban:dispatcher", "name": "Kanban dispatcher", "is_bot": True}] * 2
+    assert agent.classes == ["background", "background"]
+
+
+def test_request_class_for_kanban_goal_turns_does_not_leak(tmp_path, monkeypatch):
+    from gateway.session_context import bound_turn_origin
+
+    _, _, frame = _claimed_frame(tmp_path, monkeypatch, goal_mode=True, background=True)
+    monkeypatch.setattr("hermes_cli.goals.run_kanban_goal_loop", lambda **kw: kw["run_turn"]("continue"))
+    agent = _Agent([{"completed": True, "final_response": "next"}] * 2)
+
+    with _proxy_config():
+        session_kanban.run_worker_turns(agent, frame, [])
+
+    assert agent.classes == ["background", "background"]
+    assert bound_turn_origin() == "unknown"
+
+
+def test_goal_judge_outage_is_a_transient_requeue_not_a_clean_exit(tmp_path, monkeypatch):
+    path, context, frame = _claimed_frame(tmp_path, monkeypatch, goal_mode=True)
+    monkeypatch.setattr("hermes_cli.goals.run_kanban_goal_loop", lambda **kw: {
+        "outcome": "stopped", "reason": "judge transport failure", "turns": 1,
+    })
+    agent = _Agent([{"completed": True, "final_response": "the next run can complete this"}])
+
+    with _proxy_config():
+        result = session_kanban.run_worker_turns(agent, frame, [])
+
+    assert result["failed"] is True
+    assert result["failure_reason"] == "judge_unavailable"
+    assert session_kanban.worker_exit_code(path, context) == kb.KANBAN_RATE_LIMIT_EXIT_CODE
+
+
+def test_operator_prompt_on_a_live_card_session_stays_interactive(tmp_path, monkeypatch):
+    # An attached operator's prompt reaches the worker with the same frozen opt-in, but no
+    # dispatcher marker: a person is waiting on it, so it must not be paced as background.
+    _, _, frame = _claimed_frame(tmp_path, monkeypatch, background=True, card=False)
+    agent = _Agent([{"completed": True, "final_response": "ok"}])
+
+    with _proxy_config():
+        session_kanban.run_worker_turns(agent, frame, [])
+
+    assert agent.classes == ["interactive"]
 
 
 def test_unprovable_claim_denies_retry_and_goal_continuation(tmp_path, monkeypatch):
@@ -74,7 +138,9 @@ def test_unprovable_claim_denies_retry_and_goal_continuation(tmp_path, monkeypat
     monkeypatch.setattr("hermes_cli.goals.run_kanban_goal_loop", lambda **kw: goal_calls.append(kw))
     agent = _Agent([dict(FAILED)])
 
-    result = session_kanban.run_worker_turns(agent, frame, [])
+    with _proxy_config():
+        result = session_kanban.run_worker_turns(agent, frame, [])
 
     assert result["failed"] and len(agent.calls) == 1 and goal_calls == []
+    assert agent.classes == ["interactive"]
     assert session_kanban.worker_exit_code(path, context) == kb.KANBAN_RATE_LIMIT_EXIT_CODE

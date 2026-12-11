@@ -42,6 +42,15 @@ def _soft_accept(message: Optional[str]) -> dict[str, Any]:
     return _verdict(True, True, False, message)
 
 
+def _listing_miss(message: str) -> dict[str, Any]:
+    """Soft-accept a name the provider's own listing or catalog was read and does not contain.
+
+    Interactive ``/model`` keeps the warning-only behavior. Agent callers that cannot see the
+    warning (``telegram_topic``) refuse on ``listing_miss`` instead of storing a typo.
+    """
+    return {**_soft_accept(message), "listing_miss": True}
+
+
 # ── Catalog matching ─────────────────────────────────────────────────────
 
 @dataclass
@@ -348,7 +357,7 @@ def _validate_ollama_native(req: _Request) -> Optional[dict[str, Any]]:
     if match.exact:
         return _accept()
     empty_hint = " No models are currently listed by `/api/tags`." if not models else ""
-    return _soft_accept(
+    return _listing_miss(
         f"Note: `{req.requested}` was not found in this Ollama endpoint's `/api/tags` model listing."
         f"{empty_hint} It may still work if the server supports hidden or aliased models."
         f"{match.suggestion_text}"
@@ -376,7 +385,7 @@ def _validate_custom(req: _Request) -> dict[str, Any]:
         if probe.get("used_fallback"):
             message += (f"\n  Endpoint verification succeeded after trying `{probe.get('resolved_base_url')}`. "
                         "Consider saving that as your base URL.")
-        return _soft_accept(message)
+        return _listing_miss(message)
 
     # Many OpenAI-compatible and Anthropic-compatible proxies (DashScope coding plan, Cline,
     # MiniMax) never implement GET /models; /chat/completions works fine. Rejecting the switch
@@ -489,7 +498,7 @@ def _validate_static_catalog(req: _Request) -> Optional[dict[str, Any]]:
             "accepted. If it belongs to another configured provider, switch with `--provider <slug>` "
             f"(or select it from the `/model` picker).{match.suggestion_text}"
         )
-    return _soft_accept(
+    return _listing_miss(
         f"Note: `{req.requested}` was not found in the {label} model listing. "
         "It may still work if your account has access to a newer or hidden model ID."
         f"{match.suggestion_text}"
@@ -503,7 +512,7 @@ def _validate_minimax(req: _Request) -> Optional[dict[str, Any]]:
     if not catalog:
         return None
     match = _match_in_catalog(req.lookup, catalog, case_insensitive=True)
-    return match.verdict(req) or _soft_accept(
+    return match.verdict(req) or _listing_miss(
         f"Note: `{req.requested}` was not found in the MiniMax catalog."
         f"{match.suggestion_text}"
         "\n  MiniMax does not expose a /models endpoint, so Hermes cannot verify the model name."
@@ -523,7 +532,7 @@ def _validate_anthropic(req: _Request) -> Optional[dict[str, Any]]:
     match = _match_in_catalog(req.lookup, models, suggest_query=req.requested)
     # Accept anyway — Anthropic gates newer/preview models (snapshot IDs, early access) behind
     # accounts even though they aren't listed on /v1/models.
-    return match.verdict(req) or _soft_accept(
+    return match.verdict(req) or _listing_miss(
         f"Note: `{req.requested}` was not found in Anthropic's /v1/models listing. "
         f"It may still work if you have early-access or snapshot IDs."
         f"{match.suggestion_text}"
@@ -546,7 +555,7 @@ def _validate_anthropic_messages(req: _Request) -> dict[str, Any]:
     # Vendor alias pairs sit below the default 0.5 similarity cutoff (kimi-k3 vs k3 ≈ 0.44).
     match = _match_in_catalog(req.lookup, models, case_insensitive=True, suggest_query=req.requested,
                               suggest_cutoff=0.4)
-    return match.verdict(req) or _soft_accept(
+    return match.verdict(req) or _listing_miss(
         f"Note: `{req.requested}` is not named in this endpoint's model listing (it may still serve it "
         f"under an alias).{match.suggestion_text}"
         "\n  The model name has been accepted without verification."
@@ -686,7 +695,7 @@ def _validate_bedrock(req: _Request) -> Optional[dict[str, Any]]:
         if match.exact:
             return _accept()
         # Still accept (custom inference profiles / cross-account access), but warn.
-        return _soft_accept(
+        return _listing_miss(
             f"Note: `{req.requested}` was not found in Bedrock model discovery for {region}. "
             f"It may still work with custom inference profiles or cross-account access."
             f"{match.suggestion_text}"
@@ -711,7 +720,7 @@ def _validate_external_process(req: _Request) -> Optional[dict[str, Any]]:
     match = _match_in_catalog(req.lookup, catalog, case_insensitive=True)
     if match.exact:
         return _accept()
-    return match.verdict(req) or _soft_accept(
+    return match.verdict(req) or _listing_miss(
         f"Note: `{req.requested}` is not declared by {profile.display_name or profile.name}."
         f"{match.suggestion_text}\n  The model may still work if the local client accepts it.")
 

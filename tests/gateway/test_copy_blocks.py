@@ -657,7 +657,7 @@ def test_crash_left_reply_keeps_copy_bodies_literal(body) -> None:
     runner = object.__new__(GatewayRunner)
     origin = SimpleNamespace(platform="telegram", chat_id="c")
     content = f"Intro\n[[copy]]\n{body}\n[[/copy]]\n"
-    history = [{"role": "user", "content": "q"}, {"role": "assistant", "content": content, "timestamp": 10**10}]
+    history = [{"role": "user", "content": "q"}, {"role": "assistant", "content": content, "timestamp": 1_700_000_000}]
     text = runner._crash_left_reply(history, 0, origin)
     assert text is not None
     assert extract_copy_blocks(text)[1] == [body]

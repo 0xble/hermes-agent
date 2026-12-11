@@ -423,11 +423,14 @@ model:
 # Kanban Review Dispatch
 # =============================================================================
 # First-class review tasks are dispatched automatically by default. The worker
-# is spawned with the bundled sdlc-review skill and can approve, request changes
-# back to the original implementer, or escalate a genuine external blocker.
-# Disable this only when every review is performed manually from the dashboard.
+# is spawned with the review_skill skill (default: the bundled sdlc-review) and
+# can approve, request changes back to the original implementer, or escalate a
+# genuine external blocker. Set review_skill to your own skill to replace the
+# bundled reviewer. Disable dispatch only when every review is performed
+# manually from the dashboard.
 kanban:
   review_dispatch: true
+  review_skill: sdlc-review
 
 # =============================================================================
 # Terminal Tool Configuration
@@ -1373,6 +1376,18 @@ agent:
   # instead of ending the turn. Auth/format/billing/policy errors never enter.
   # Set 0 to disable (default 5).
   # auto_recovery_cycles: 5
+  # Turn-wide wall bound on one transient outage, counted from its first failure across
+  # retries, fallback repeats, transport rebuilds and the cycles above: once spent, no
+  # repeat attempt or cycle starts (each untried fallback route still gets its first
+  # attempt) and the turn fails with the true totals. A successful response starts a
+  # fresh outage. 0 removes the bound (default 300).
+  # auto_recovery_max_wall_seconds: 300
+
+  # A chat you started (messaging, TUI, CLI) waits this many seconds in total for a route that
+  # comes back on its own, then retries from the top of the fallback chain, instead of ending with
+  # "fallback chain exhausted". A reset further away fails at once and names the time. Cron,
+  # Kanban workers and subagents never wait. 0 disables (default 1200).
+  # attended_reset_wait_seconds: 1200
 
   # After the agent edits code without fresh passing verification, nudge it to
   # verify before finishing. Off by default (false). Set true to force it on
@@ -1436,10 +1451,14 @@ agent:
   # Fast defaults to 30 minutes, Ultrafast to 5 minutes; 0 disables that tier's expiry.
   # CLI/TUI sessions do not expire.
   # Expiry changes the session to normal, even if the configured default is fast.
+  # fast_max_seconds caps the window the fast_mode tool may request (0 = no cap).
+  # All 3 timer keys can also be set per route under providers.<name> and
+  # providers.<name>.models.<model>; the most specific one wins.
   service_tier: ""
   fast_auto_seconds: 60
   fast_expiry_seconds: 1800
   ultrafast_expiry_seconds: 300
+  fast_max_seconds: 7200
 
   # OpenAI Daybreak (Trusted Access for Cyber) on the ChatGPT/Codex
   # subscription. Sent only on models your account's Codex catalog lists for

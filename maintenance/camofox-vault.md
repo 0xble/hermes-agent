@@ -65,7 +65,10 @@ profile, routing, consent and vault boundaries without the fork bridge.
   `browser_handoff(account=...)` opens/focuses that account's shared identity, restarts
   its headless-by-default browser as visible, adopts the returned tabId for subsequent
   browser actions (across turns, see [Camofox tab reuse](camofox-tab-reuse.md)), and never
-  returns the userId. The restart restores the last URL but
+  returns the userId. The result's `userView` says what the user can see: `frontmost`,
+  `behind_other_windows` (placed on the main display, another app kept focus) or
+  `unconfirmed` (the server's native-only rescue showed the app without confirming the
+  tab's placement); the last two carry a `userAction` the caller relays. The restart restores the last URL but
   can lose page-only state such as half-filled forms; logins persist. Confirm no other
   work is using the account, then call handoff before the step whose page state matters
   (for example, before submitting a password when an OTP is likely). A server-side 404

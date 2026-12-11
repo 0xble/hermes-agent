@@ -327,6 +327,7 @@ def test_managed_worker_stop_frame_carries_shutdown_source(monkeypatch):
         controls.agent, controls.stop_source, controls.owner_stop = None, None, False
         controls.stopped, controls.finish = threading.Event(), threading.Event()
         controls.lock, controls.clarifications = threading.Lock(), {}
+        controls.channel = None  # a plain stdin channel: EOF means the owner is gone
         controls.read()
         return controls
 
@@ -358,6 +359,7 @@ def test_only_the_owners_stop_control_marks_an_owner_stop(monkeypatch):
         controls.agent, controls.stop_source, controls.owner_stop = None, None, False
         controls.stopped, controls.finish = threading.Event(), threading.Event()
         controls.lock, controls.clarifications = threading.Lock(), {}
+        controls.channel = None  # a plain stdin channel: EOF means the owner is gone
         controls.read()
         return controls
 

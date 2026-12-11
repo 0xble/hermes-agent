@@ -526,7 +526,7 @@ def _get_model_config() -> dict[str, Any]:
     config = load_config()
     model_cfg = config.get("model")
     if isinstance(model_cfg, str) and model_cfg.strip():
-        return {"default": model_cfg.strip()}
+        model_cfg = {"default": model_cfg.strip()}
     if not isinstance(model_cfg, dict):
         return {}
     cfg = dict(model_cfg)
@@ -545,6 +545,20 @@ def _get_model_config() -> dict[str, Any]:
         detected = _auto_detect_local_model(base_url)
         if detected:
             cfg["default"] = detected
+            _default = detected
+    # Keep the default alias's model, provider and credentials bound to the same destination.
+    if str(_default or "").strip():
+        from hermes_cli.model_alias_runtime import resolve_default_route, resolve_model_alias, stale_binding_keys
+        route = resolve_default_route(config)
+        if route.name:
+            stale = stale_binding_keys(resolve_model_alias(route.name, config), model_cfg.get("provider"))
+            for key in stale:
+                cfg.pop(key, None)
+            cfg.update(default=route.model, provider=route.provider)
+            if "base_url" in stale:
+                cfg["base_url"] = route.base_url
+            if route.api_key:
+                cfg["api_key"] = route.api_key
     return cfg
 
 

@@ -8,6 +8,7 @@ when another worker recorded the failure.
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import json
 import logging
 import math
@@ -70,11 +71,22 @@ _MAX_RECORD_SECONDS = 31 * 86_400
 _STALE_GRACE_SECONDS = 600.0
 _PROBE_NONCE = uuid.uuid4().hex
 _private_lock = threading.RLock()
+_REQUEST_PROBE_OWNER: contextvars.ContextVar[str] = contextvars.ContextVar("auxiliary_probe_owner", default="")
+
+
+@contextmanager
+def probe_owner_scope() -> Iterator[None]:
+    """Make one auxiliary request, across the threads it hops to, the owner of any probe it claims."""
+    token = _REQUEST_PROBE_OWNER.set(f"request:{uuid.uuid4().hex}")
+    try:
+        yield
+    finally:
+        _REQUEST_PROBE_OWNER.reset(token)
 
 
 def _probe_owner() -> str:
-    """Return a process/thread-specific owner token for recovery probes."""
-    return f"{os.getpid()}:{threading.get_ident()}:{_PROBE_NONCE}"
+    """Return the request-scoped owner token, else a process/thread-specific one."""
+    return _REQUEST_PROBE_OWNER.get() or f"{os.getpid()}:{threading.get_ident()}:{_PROBE_NONCE}"
 
 
 def _state_path() -> Path:
@@ -89,13 +101,31 @@ def _unhealthy_cache_key(
     provider: str, base_url: Optional[str] = None, model: Optional[str] = None,
 ) -> tuple[str, str, str, str]:
     """Return a profile/endpoint/model-scoped, non-secret route key."""
-    from agent.auxiliary_client import _normalize_chain_label, _normalize_resolved_model
-    label = _normalize_chain_label(provider)
+    from agent.auxiliary_client import _normalize_resolved_model
+    label = _canonical_route_label(provider)
     endpoint = normalize_route_base_url(_custom_health_base_url(provider, base_url))
     normalized_model = str(_normalize_resolved_model(model, provider) or "").strip().lower()
     return AuxiliaryRouteIdentity(
         home=hermes_home_key(), provider=label, endpoint=endpoint, model=normalized_model,
     ).as_key()
+
+
+def _canonical_route_label(provider: str) -> str:
+    """One label per configured named endpoint, so ``openai-proxy`` and ``custom:openai-proxy`` share health."""
+    from agent.auxiliary_client import _normalize_chain_label
+    label = _normalize_chain_label(provider)
+    if not label or label == "local/custom":
+        return label
+    with contextlib.suppress(ImportError):
+        from hermes_cli.providers import custom_provider_slug
+        from hermes_cli.runtime_provider import _get_named_custom_provider, _resolves_to_custom
+        from hermes_cli.runtime_provider_custom import _shadowed_by_builtin
+        # Built-in providers and local-server aliases keep their own provider-wide identity.
+        if not _resolves_to_custom(label) and not _shadowed_by_builtin(label):
+            entry = _get_named_custom_provider(label, resolve_credentials=False)
+            if entry:
+                return custom_provider_slug(str(entry.get("name") or ""), str(entry.get("provider_key") or ""))
+    return label
 
 
 def _custom_health_base_url(provider: str, explicit_base_url: Optional[str] = None) -> str:
@@ -348,7 +378,8 @@ def claim_probe(identity: AuxiliaryRouteIdentity, *, ttl: float = _PROBE_CLAIM_S
         except (TypeError, ValueError):
             probe_until = 0.0
         if probe_until > now:
-            return False
+            # The request already holding the probe may re-check it; every other caller waits.
+            return bool(_REQUEST_PROBE_OWNER.get()) and record.get("probe_owner") == _probe_owner()
         record["probe_until"] = now + max(0.1, float(ttl))
         record["probe_owner"] = _probe_owner()
         state["routes"][raw_key] = record
@@ -377,6 +408,13 @@ def claim_notice(identity: AuxiliaryRouteIdentity, epoch: Optional[int] = None) 
         state["routes"][raw_key] = record
         _write_state(path, state)
         return True
+
+
+def last_reason(identity: AuxiliaryRouteIdentity) -> str:
+    """The reason of a route's latest mark, kept while its expired record still holds the recovery probe."""
+    with _locked_state() as (_path, state):
+        raw = state["routes"].get(_record_key(identity.as_key()))
+        return str(raw.get("reason") or "") if isinstance(raw, dict) else ""
 
 
 def clear_health_after_probe(identity: AuxiliaryRouteIdentity) -> bool:
@@ -422,6 +460,9 @@ _TRANSIENT_CANDIDATE_QUARANTINE_SECONDS = 60.0
 _CANDIDATE_QUARANTINE_TTL: dict[str, Optional[float]] = {
     "rate limit": _TRANSIENT_CANDIDATE_QUARANTINE_SECONDS,
     "connection error": _TRANSIENT_CANDIDATE_QUARANTINE_SECONDS,
+    # One slow or stalled request says nothing about the route's health. Without an entry it took
+    # the 10-minute payment hold, benching a shared proxy for every caller after a single timeout.
+    "request timed out": _TRANSIENT_CANDIDATE_QUARANTINE_SECONDS,
     "invalid provider response": _TRANSIENT_CANDIDATE_QUARANTINE_SECONDS,
     "provider overloaded": _TRANSIENT_CANDIDATE_QUARANTINE_SECONDS,
     "server error": _TRANSIENT_CANDIDATE_QUARANTINE_SECONDS,

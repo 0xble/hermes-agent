@@ -50,7 +50,7 @@ def _interrupt_agent_for_signal(agent, signum) -> None:
         pass  # never block signal handling
 
 
-def _run_kanban_goal_loop_q(cli: HermesCLI, first_response: str, run_turn=None, log=None) -> None:
+def _run_kanban_goal_loop_q(cli: HermesCLI, first_response: str, run_turn=None, log=None):
     """Drive a kanban goal_mode worker through ``goals.run_kanban_goal_loop`` after its first turn.
 
     ``run_turn`` defaults to the bare ``-Q`` turn (final answer only). The ``-q`` worker path
@@ -103,7 +103,7 @@ def _run_kanban_goal_loop_q(cli: HermesCLI, first_response: str, run_turn=None, 
         with _kbc.connect_closing() as c:
             _kb.block_task(c, task_id, reason=reason, expected_run_id=worker_run_id)
 
-    _run_loop(
+    return _run_loop(
         task_id=task_id, goal_text=goal_text, run_turn=run_turn or _quiet_turn,
         task_status_fn=_task_status, block_fn=_block,
         max_turns=task.goal_max_turns or _DEF_TURNS, first_response=first_response or "",
@@ -111,7 +111,7 @@ def _run_kanban_goal_loop_q(cli: HermesCLI, first_response: str, run_turn=None, 
     )
 
 
-def _run_kanban_goal_loop_chat(cli: HermesCLI, first_response: str) -> None:
+def _run_kanban_goal_loop_chat(cli: HermesCLI, first_response: str):
     """``-q`` worker variant: follow-up turns go through ``cli.chat`` (tool feed stays on stdout,
     which is the Kanban worker log) and judge verdicts are printed there too, so a goal_mode card's
     log reads like any other worker's instead of staying blank until the final answer."""
@@ -121,7 +121,7 @@ def _run_kanban_goal_loop_chat(cli: HermesCLI, first_response: str) -> None:
         logger.info("%s", msg)
         print(msg, flush=True)
 
-    _run_kanban_goal_loop_q(cli, first_response, run_turn=lambda p: cli.chat(p) or "", log=_log)
+    return _run_kanban_goal_loop_q(cli, first_response, run_turn=lambda p: cli.chat(p) or "", log=_log)
 
 
 def _sync_cli_session_id_from_agent(cli) -> None:
@@ -211,6 +211,7 @@ def _run_quiet_single_query(cli, effective_query, emitter=None):
     turn_report_path = take_turn_report_path()
     author_kwargs = {"turn_author": author} if author is not None and _accepts_keyword(cli.agent.run_conversation, "turn_author") else {}
     origin_kwargs = _quiet_query_origin_kwargs(cli.agent.run_conversation, author)
+    result = None
     with bind_quiet_session_key(getattr(cli, "session_id", "") or "default"):
         try:
             result = cli.agent.run_conversation(
@@ -327,7 +328,10 @@ def _run_quiet_single_query(cli, effective_query, emitter=None):
     # authority this process can no longer prove (round-3 finding).
     if os.environ.get("HERMES_KANBAN_GOAL_MODE") == "1" and _exit_code == 0:
         try:
-            _run_kanban_goal_loop_q(cli, response)
+            from hermes_cli.turn_exit import apply_goal_loop_outcome
+            loop_result = _run_kanban_goal_loop_q(cli, response)
+            result = apply_goal_loop_outcome(result, loop_result)
+            _exit_code = _single_query_exit_code(result)
         except Exception as _goal_exc:
             logger.debug("kanban goal loop failed: %s", _goal_exc)
 
@@ -593,7 +597,9 @@ def _run_single_query_mode(cli, query, image, quiet, oneshot, stream_json: bool 
         # otherwise continue under an authority this process can no longer prove.
         if os.environ.get("HERMES_KANBAN_GOAL_MODE") == "1" and _single_query_exit_code(cli._last_turn_result) == 0:
             try:
-                _run_kanban_goal_loop_chat(cli, response or "")
+                from hermes_cli.turn_exit import apply_goal_loop_outcome
+                loop_result = _run_kanban_goal_loop_chat(cli, response or "")
+                cli._last_turn_result = apply_goal_loop_outcome(cli._last_turn_result, loop_result)
             except Exception as _goal_exc:
                 logger.debug("kanban goal loop failed: %s", _goal_exc)
         cli._print_exit_summary(clear_screen=False)

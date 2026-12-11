@@ -67,17 +67,21 @@ def _claim_lease_row(conn, table: str, key_col: str, key: str, holder: str, now:
                      stale) -> tuple[bool, Optional[str]]:
     """Single-transaction lease claim: DELETE a stale holder's row (``stale(holder,
     expires_at)``), INSERT OR IGNORE ours, then SELECT to confirm ownership (INSERT OR
-    IGNORE gives no rowcount signal). Returns ``(acquired, reclaimed_holder)``."""
-    reclaimed_holder = None
+    IGNORE gives no rowcount signal). Returns ``(acquired, other_holder)``: the other
+    holder was reclaimed if acquired, or still holds the lease if not acquired."""
+    other_holder = None
     row = conn.execute(f"SELECT holder, expires_at FROM {table} WHERE {key_col} = ?", (key,)).fetchone()
-    if row is not None and stale(row["holder"], row["expires_at"]):
-        conn.execute(f"DELETE FROM {table} WHERE {key_col} = ? AND holder = ?", (key, row["holder"]))
-        reclaimed_holder = row["holder"]
+    if row is not None:
+        if stale(row["holder"], row["expires_at"]):
+            conn.execute(f"DELETE FROM {table} WHERE {key_col} = ? AND holder = ?", (key, row["holder"]))
+            other_holder = row["holder"]
+        elif row["holder"] != holder:
+            return False, row["holder"]
     conn.execute(
         f"INSERT OR IGNORE INTO {table} ({key_col}, holder, acquired_at, expires_at) VALUES (?, ?, ?, ?)",
         (key, holder, now, expires_at))
     owner = conn.execute(f"SELECT holder FROM {table} WHERE {key_col} = ?", (key,)).fetchone()
-    return owner is not None and owner["holder"] == holder, reclaimed_holder
+    return owner is not None and owner["holder"] == holder, other_holder
 
 
 # Defensive bound on the forward compression-chain walk; ``seen`` guards cycles.
@@ -684,7 +688,7 @@ class SessionCompressionMixin:
 
         try:
             acquired, reclaimed_holder = self._execute_write(_do, session_ids=(session_id,), skip_result=(True, None))
-            if reclaimed_holder:
+            if acquired and reclaimed_holder:
                 logger.warning("Reclaimed stale compression lock for session=%s (holder=%s)",
                                session_id, reclaimed_holder)
             return bool(acquired)
@@ -738,6 +742,7 @@ class SessionCompressionMixin:
 
     def try_acquire_session_turn_lease(
         self, session_id: str, holder: str, *, ttl_seconds: float = 300.0, patience_s: Optional[float] = None,
+        on_held=None,
     ) -> bool:
         """Atomically acquire the cross-process turn lease for a conversation (keyed by the
         lineage root). The walk, the INSERT, and reclaim of expired or dead-local-PID leases
@@ -758,20 +763,25 @@ class SessionCompressionMixin:
             return _claim_lease_row(
                 conn, "session_turn_leases", "conversation_id", conversation_id, holder, now, expires_at,
                 lambda h, e: float(e) <= now or _compression_lock_holder_process_is_dead(h),
-            )[0]
-        return bool(self._execute_write(_do, patience_s=patience_s, session_ids=(session_id,), skip_result=True))
+            )
+        acquired, other = self._execute_write(
+            _do, patience_s=patience_s, session_ids=(session_id,), skip_result=(True, None))
+        if not acquired and other is not None and on_held is not None:
+            on_held(other)
+        return acquired
 
     def acquire_session_turn_lease(
         self, session_id: str, holder: str, *, ttl_seconds: float = 300.0,
         wait_seconds: float = 1800.0, poll_interval_seconds: float = 1.0, on_wait=None,
         wait_notice_interval_seconds: float = 15.0, should_abort=None, acquire_patience_s: float = 0.5,
-        on_contended=None,
+        on_contended=None, on_held=None,
     ) -> bool:
         """Wait for a cross-process turn lease without holding a SQLite lock. ``on_wait(elapsed)`` is
         best-effort: called when another holder has the lease and about every
         ``wait_notice_interval_seconds`` after. A busy database is not a holder: the attempt is
         retried at once with a longer write patience, and ``on_contended()`` is called instead,
-        since the busy writer may be the holder's last flush. ``should_abort()`` True (e.g.
+        since the busy writer may be the holder's last flush. ``on_held(holder)`` reports the
+        blocker seen by the claim without doing a second read. ``should_abort()`` True (e.g.
         ``/stop``) returns False at once."""
         from hermes_state import classify_persistence_error
         deadline = time.monotonic() + max(0.0, float(wait_seconds))
@@ -779,6 +789,7 @@ class SessionCompressionMixin:
         wait_started = None
         last_notice_at = None
         notice_every = max(0.0, float(wait_notice_interval_seconds))
+        holder_callback = {"on_held": on_held} if on_held is not None else {}
         while True:
             if should_abort is not None:
                 try:
@@ -788,7 +799,7 @@ class SessionCompressionMixin:
                     logger.debug("session turn lease should_abort callback failed", exc_info=True)
             try:
                 if self.try_acquire_session_turn_lease(
-                    session_id, holder, ttl_seconds=ttl_seconds, patience_s=patience):
+                    session_id, holder, ttl_seconds=ttl_seconds, patience_s=patience, **holder_callback):
                     return True
             except sqlite3.Error as exc:
                 # Another writer's transaction outlasted the write patience. That is not a lease

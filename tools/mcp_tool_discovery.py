@@ -883,6 +883,30 @@ def is_mcp_tool_parallel_safe(tool_name: str) -> bool:
         return bool(server_name and _server_key(server_name) in _core._parallel_safe_servers)
 
 
+def is_mcp_tool_read_only(tool_name: str) -> bool:
+    """True when discovery recorded ``readOnlyHint=True`` for the MCP tool registered as
+    *tool_name* (matched case-insensitively). The registry name is lossy, so the raw server comes
+    from registration provenance and the raw tool from that server's recorded hints. Every
+    connection under that server name must record the tool as read-only; a connection with no hint
+    for it (a stale retained handler, a filtered tool list) or an unknown tool or server is
+    write-capable."""
+    folded = str(tool_name or "").strip().casefold()
+    if not folded.startswith(MCP_TOOL_NAME_PREFIX):
+        return False
+    from tools.mcp_tool_schema import mcp_prefixed_tool_name
+    with _core._lock:
+        servers = {server for name, server in _core._mcp_tool_server_names.items() if name.casefold() == folded}
+        connections = {key: hints for key, hints in _core._tool_read_only_hints.items() if _key_name(key) in servers}
+        if not servers or {_key_name(key) for key in connections} != servers:
+            return False
+        for key, hints in connections.items():
+            verdicts = [read_only is True for raw, read_only in hints.items()
+                        if mcp_prefixed_tool_name(_key_name(key), raw).casefold() == folded]
+            if not verdicts or not all(verdicts):
+                return False
+    return True
+
+
 def mcp_server_wants_caller_identity(server_name: str) -> bool:
     """True when the calling profile opted *server_name* into ``caller_identity``."""
     with _core._lock:

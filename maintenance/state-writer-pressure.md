@@ -4,6 +4,8 @@ Fork patch identity: `state-writer-pressure`.
 
 ## Required behavior
 
+Prefix reads of `state_meta` (`SessionDB.list_meta_prefix`, the ACP idle sweep, hosted-room bindings and viewer-close rearm) use a key range from `hermes_state_keys.prefix_range`, served by the primary-key index. A `LIKE 'prefix%'` cannot use that index, because LIKE is case-insensitive and the column is BINARY. On 2026-12-03, with about 390,000 state_meta rows, every outbox and heartbeat check scanned the whole table. Those scans filled the 8-connection read pool, overflow reads ran on the writer connection, and writes waited about 8 s. Proof: `tests/test_state_meta_prefix_index.py`.
+
 - A write that waited at least `WRITER_PRESSURE_WAIT_S` (10 s) for the in-process state.db writer
   marks the writer convoyed, whether it acquired the mutex or timed out.
   A short-budget retention or activity write yielding early does not count as a convoy.
@@ -21,7 +23,7 @@ Fork patch identity: `state-writer-pressure`.
   changes no gateway or platform state skips the profile and version lookup
   (`gateway_health.emit_runtime_status_transition`) and stamps its pid fields without resolving
   HERMES_HOME (`gateway.status._prepare_runtime_status_update`). The kanban dispatcher's `_pid_alive`
-  reads zombie state through `gateway.status._pid_exists` (psutil) instead of spawning `ps`.
+  reads zombie state through `gateway.status._pid_exists` (psutil) and spawns `ps` only without psutil.
 
 ## Alerts
 

@@ -16,6 +16,7 @@ import collections
 import concurrent.futures
 import contextlib
 from contextvars import ContextVar
+import inspect
 import itertools
 import json
 import logging
@@ -25,6 +26,7 @@ import re
 import sys
 import threading
 import time
+import uuid
 from datetime import datetime, timezone, UTC
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
@@ -1417,7 +1419,8 @@ class HindsightMemoryProvider(MemoryProvider):
         return item
 
     def _retain_batch(self, item: dict, *, bank_id: str, document_id: str | None = None,
-                      retain_async: bool | None = None, keep_pending: Callable[[Any], None] | None = None):
+                      retain_async: bool | None = None, keep_pending: Callable[[Any], None] | None = None,
+                      request_id: str | None = None):
         """Dispatch one item via aretain_batch (bank_id/document_id/retain_async are
         call-level args, never item keys)."""
         # A job queued while public keeps its public route after a later boundary.
@@ -1429,8 +1432,30 @@ class HindsightMemoryProvider(MemoryProvider):
         self._apply_bank_missions(bank_id)
         kwargs: dict[str, Any] = {"bank_id": bank_id, "items": [item], "document_id": document_id, "retain_async": retain_async}
         kwargs = {k: v for k, v in kwargs.items() if v is not None}
-        return self._run_hindsight_operation(lambda client: client.aretain_batch(**kwargs),
-                                             keep_pending=keep_pending)
+        # One id for the whole save, logged before the send so a cut-off dispatch is still
+        # traceable. The server echoes it on its timing and outcome lines. A retry of a send that
+        # may have landed keeps the same id: the server treats it as idempotent and returns the
+        # original operation instead of storing the item twice.
+        if retain_async:
+            from hindsight_client import Hindsight
+
+            if "operation_id" in inspect.signature(Hindsight.aretain_batch).parameters:
+                request_id = request_id or str(uuid.uuid4())
+                kwargs["operation_id"] = request_id
+        request_id = kwargs.get("operation_id")
+        started = time.monotonic()
+        logger.info("Hindsight retain dispatch: id=%s bank=%s async=%s", request_id or "-", bank_id, retain_async)
+        try:
+            resp = self._run_hindsight_operation(lambda client: client.aretain_batch(**kwargs),
+                                                 keep_pending=keep_pending)
+        except Exception:
+            logger.warning("Hindsight retain dispatch failed: id=%s bank=%s after=%.1fs",
+                           request_id or "-", bank_id, time.monotonic() - started)
+            raise
+        logger.info("Hindsight retain accepted: id=%s bank=%s after=%.1fs",
+                    request_id or "-", bank_id, time.monotonic() - started)
+        return resp
+
 
     def _make_turn_retain_job(self, turns: list[str], *, document_id: str, update_mode: str | None,
                               label: str, track_ops: bool = True) -> Callable[[], None]:
@@ -1449,6 +1474,9 @@ class HindsightMemoryProvider(MemoryProvider):
         lineage = (("session", self._session_id), ("parent", self._parent_session_id))
         tags = [f"{kind}:{sid}" for kind, sid in lineage if sid] or None
         bank_id, retain_async = self._bank_id, self._retain_async
+        # Retries rerun this closure. The next append to the same document is a
+        # different write and must not replay the earlier operation's result.
+        request_id = str(uuid.uuid4()) if retain_async else None
         # This item is a chat transcript, not an explicit hindsight_retain call.
         # Context is per item, so these instructions do not alter other bank uses.
         retain_context = (
@@ -1489,7 +1517,7 @@ class HindsightMemoryProvider(MemoryProvider):
             logger.debug("Hindsight %s: bank=%s, doc=%s, mode=%s, async=%s, content_len=%d, num_turns=%d",
                          label, bank_id, document_id, update_mode, retain_async, len(content), len(turns))
             resp = self._retain_batch(item, bank_id=bank_id, document_id=document_id, retain_async=retain_async,
-                                      keep_pending=in_flight.append)
+                                      keep_pending=in_flight.append, request_id=request_id)
             # Async retains are only *accepted* here; track the op id(s) so the
             # next-turn prefetch can wait for true server-side completion.
             if retain_async and track_ops:
@@ -1641,12 +1669,29 @@ class HindsightMemoryProvider(MemoryProvider):
             raise PrivateReadError("Private Hindsight read was not acknowledged.")
         return response.tool_result(text)
 
-    # tool name -> (required arg, handler, user-facing failure prefix)
+    # tool name -> (required arg, handler, user-facing failure prefix, timeout caveat)
+    # A timeout stops the client's wait, not the request (see _run_sync), so a write
+    # that timed out may still land and its message must not claim it failed.
     _TOOL_HANDLERS = {
-        "hindsight_retain": ("content", _tool_retain, "Failed to store memory"),
-        "hindsight_recall": ("query", _tool_recall, "Failed to search memory"),
-        "hindsight_reflect": ("query", _tool_reflect, "Failed to reflect"),
+        "hindsight_retain": ("content", _tool_retain, "Failed to store memory",
+                             " (the write may still finish on the server)"),
+        "hindsight_recall": ("query", _tool_recall, "Failed to search memory", ""),
+        "hindsight_reflect": ("query", _tool_reflect, "Failed to reflect", ""),
     }
+
+    def _tool_failure_reason(self, exc: Exception, timeout_caveat: str) -> str:
+        """Readable reason for a failed tool call. A bare ``TimeoutError()`` from the
+        client wait, or any other exception without a message, would otherwise
+        render as an empty reason."""
+        detail = str(exc).strip()
+        if isinstance(exc, TimeoutError):
+            if detail:
+                # Raised by the client itself (e.g. a socket timeout), not by our wait: keep its own words.
+                return f"timed out waiting for Hindsight: {detail}{timeout_caveat}"
+            # A bare TimeoutError is _run_sync's wait expiring at the configured limit.
+            limit = self._timeout if self._timeout is not None else _DEFAULT_TIMEOUT
+            return f"timed out after {limit:g}s waiting for Hindsight{timeout_caveat}"
+        return detail or type(exc).__name__
 
     def handle_tool_call(self, tool_name: str, args: dict, **kwargs) -> str:
         if self._mode == "disabled":
@@ -1657,7 +1702,7 @@ class HindsightMemoryProvider(MemoryProvider):
             return tool_error("Hindsight retain is disabled in cron context.")
         if tool_name not in self._TOOL_HANDLERS:
             return tool_error(f"Unknown tool: {tool_name}")
-        required, handler, failure = self._TOOL_HANDLERS[tool_name]
+        required, handler, failure, timeout_caveat = self._TOOL_HANDLERS[tool_name]
         if not args.get(required, ""):
             return tool_error(f"Missing required parameter: {required}")
         try:
@@ -1665,8 +1710,9 @@ class HindsightMemoryProvider(MemoryProvider):
             # already carries its dispatch-bound proof and must not be wrapped again.
             return handler(self, args)
         except Exception as e:
-            logger.warning("%s failed: %s", tool_name, e, exc_info=True)
-            return tool_error(f"{failure}: {e}")
+            reason = self._tool_failure_reason(e, timeout_caveat)
+            logger.warning("%s failed: %s", tool_name, reason, exc_info=True)
+            return tool_error(f"{failure}: {reason}")
 
     # -- session lifecycle -------------------------------------------------------
 

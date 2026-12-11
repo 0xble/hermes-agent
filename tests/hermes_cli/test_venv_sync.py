@@ -56,6 +56,39 @@ def _checkout(tmp_path: Path, name: str = "co") -> Path:
     return root
 
 
+def _stub_generation_collectors(monkeypatch, seen):
+    from pm import install_gc
+    from pm import operations
+    import pm.runtime as pm_runtime
+    from hermes_cli import runtime_state
+
+    def fake_collect_generations(project_root, *, min_age_seconds=86400):
+        seen["root"] = project_root
+        seen["min_age_seconds"] = min_age_seconds
+        return []
+
+    monkeypatch.setattr(runtime_state, "collect_generations", fake_collect_generations)
+    monkeypatch.setattr(pm_runtime, "collect_runtime_generations", lambda root: [])
+    monkeypatch.setattr(operations, "collect_environment_generations",
+                        lambda root, *, keep_previous=1: [])
+    monkeypatch.setattr(install_gc, "collect_install_orphans", lambda roots: [])
+
+
+def test_collect_superseded_generations_threads_the_age_bound(tmp_path, monkeypatch):
+    """The default keeps the one-day grace; a caller may narrow it (portable CI)."""
+    seen: dict = {}
+    _stub_generation_collectors(monkeypatch, seen)
+
+    venv_sync.collect_superseded_generations(tmp_path)
+
+    assert seen == {"root": tmp_path, "min_age_seconds": 86400}
+
+    venv_sync.collect_superseded_generations(tmp_path, include_test_environment=True,
+                                             min_generation_age_seconds=0)
+
+    assert seen == {"root": tmp_path, "min_age_seconds": 0}
+
+
 def _wire_pm(monkeypatch, *, current=False, error=None):
     import pm
 

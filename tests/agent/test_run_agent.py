@@ -1716,10 +1716,9 @@ class TestExecuteToolCalls:
 
 
 class TestRetryAfterCap:
-    """The loop honors provider cooldowns up to a 600-second ceiling.
-
-    This covers rate-limit headers (#26293) and retryable 5xx responses.
-    """
+    """The loop honors a transient error's cooldown up to the 60 s live cap. A longer Retry-After
+    on a rate limit or retryable 5xx gets the bounded class window instead (jittered, patched to
+    0.0 by the conftest fixture). Only a quota wall waits up to 600 s (#26293)."""
 
     @staticmethod
     def _retryable_error(status_code, headers, body=None):
@@ -1775,22 +1774,22 @@ class TestRetryAfterCap:
         agent.run_conversation("hello")
         return next(((m, s) for m, s in captured if status_marker in m), ("", ""))
 
-    def test_retry_after_under_cap_is_honored(self, agent):
-        # 300s > old 120s cap but < new 600s cap → used verbatim.
+    def test_long_retry_after_on_a_rate_limit_is_not_slept(self, agent):
+        # 300 s on a 429 rate limit is a ceiling, not a forecast: the 2-10 s window runs instead.
         error = self._retryable_error(429, {"retry-after": "300"})
         status, _ = self._drive_once(agent, error, "Waiting")
-        assert "Waiting 300.0s" in status
+        assert "Waiting 0.0s" in status
 
     @pytest.mark.parametrize(
         ("headers", "body", "expected_wait", "expected_surface"),
         [
-            # Long cooldowns (> 60s) surface immediately...
-            ({"Retry-After": "120"}, {}, "120.0", "emit"),
-            ({}, {"status": 524, "retry_after": 120}, "120.0", "emit"),
-            ({}, {"status": 524, "error": {"retry_after": 120}}, "120.0", "emit"),
-            # Above the 600s ceiling → capped, never used verbatim.
-            ({"Retry-After": "3600"}, {}, "600.0", "emit"),
-            # ...short cooldowns keep the buffered status line.
+            # Cooldowns over the 60 s live cap are ignored on a transient 5xx: the bounded
+            # class window runs instead, on the buffered status line.
+            ({"Retry-After": "120"}, {}, "0.0", "buffer"),
+            ({}, {"status": 524, "retry_after": 120}, "0.0", "buffer"),
+            ({}, {"status": 524, "error": {"retry_after": 120}}, "0.0", "buffer"),
+            ({"Retry-After": "3600"}, {}, "0.0", "buffer"),
+            # Short cooldowns are honored verbatim and stay buffered.
             ({"Retry-After": "30"}, {}, "30.0", "buffer"),
             # No cooldown on header or body → falls through to jittered
             # backoff (patched to 0.0 by the conftest fixture), no crash.
@@ -1800,15 +1799,15 @@ class TestRetryAfterCap:
             "header",
             "problem-detail-body",
             "nested-problem-detail-body",
-            "over-cap-is-capped",
+            "far-over-cap-is-ignored",
             "short-cooldown-is-buffered",
             "no-cooldown-falls-back",
         ),
     )
-    def test_retry_after_on_cloudflare_524_is_honored(
+    def test_retry_after_on_cloudflare_524_is_bounded(
         self, agent, headers, body, expected_wait, expected_surface
     ):
-        """A retryable 5xx must not bypass the provider's cooldown."""
+        """A retryable 5xx honors a short cooldown and never sleeps a long one on a live turn."""
         error = self._retryable_error(524, headers, body)
         status, surface = self._drive_once(agent, error, "Retrying in")
         assert f"Retrying in {expected_wait}s" in status

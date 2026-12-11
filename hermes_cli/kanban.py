@@ -336,6 +336,14 @@ def _cmd_assignees(args: argparse.Namespace) -> int:
 
 def _cmd_create(args: argparse.Namespace) -> int:
     from agent.delegation_context import is_dispatcher_owned_worker_context
+    from gateway.session_context import get_session_env
+    from hermes_cli.kanban_db_graph import persisted_session_id
+
+    # A dispatcher-owned worker creating a card inherits the creator task's durable origin
+    # via inherit_creator_origin; passing the worker's own transient session here would
+    # override that origin and detach the card from the originating chat.
+    creator_task_id = (os.environ.get("HERMES_KANBAN_TASK")
+                       if is_dispatcher_owned_worker_context() else None)
 
     body = args.body
     body_file = getattr(args, "body_file", None)
@@ -362,6 +370,12 @@ def _cmd_create(args: argparse.Namespace) -> int:
     if max_retries is not None and max_retries < 1:
         return _err(f"kanban: --max-retries must be >= 1 (got {max_retries}); "
                     "use 1 to trip on the first failure.", 2)
+    from hermes_cli.config import load_config_readonly
+    from hermes_cli.kanban_mapping import MappingError, required_mapping
+    try:
+        mapping = required_mapping(getattr(args, "mapping", None), load_config_readonly() or {})
+    except MappingError as exc:
+        return _err(f"kanban: --mapping: {exc}", 2)
     with kbc.connect_closing() as conn:
         task_id = kb.create_task(
             conn, title=args.title, body=body, assignee=args.assignee,
@@ -373,12 +387,21 @@ def _cmd_create(args: argparse.Namespace) -> int:
             max_runtime_seconds=max_runtime, skills=getattr(args, "skills", None) or None,
             max_retries=max_retries, model_override=getattr(args, "model_override", None),
             provider_override=getattr(args, "provider_override", None),
+            mapping=mapping,
             goal_mode=bool(getattr(args, "goal_mode", False)),
             goal_max_turns=getattr(args, "goal_max_turns", None),
             completion_contract=getattr(args, "completion_contract", None),
             initial_status=getattr(args, "initial_status", "running"),
-            creator_task_id=(os.environ.get("HERMES_KANBAN_TASK")
-                             if is_dispatcher_owned_worker_context() else None),
+            # A CLI add launched from a session (terminal tool, cron script, worker) carries
+            # that session's id; record it so the card's origin topic stays resolvable.
+            # get_session_env prefers the request-scoped ContextVar over the process-global
+            # env mirror, which a multi-session gateway last-writer-wins; a plain terminal
+            # subprocess has no binding and falls back to its bridged env. An
+            # unpersisted/synthetic id is dropped, and a worker-created card passes None so
+            # the creator task's durable origin wins.
+            session_id=(None if creator_task_id
+                        else persisted_session_id(get_session_env("HERMES_SESSION_ID", ""))),
+            creator_task_id=creator_task_id,
         )
         task = kb.get_task(conn, task_id)
     if getattr(args, "json", False):
@@ -401,12 +424,18 @@ def _cmd_swarm(args: argparse.Namespace) -> int:
         return _err(f"kanban swarm: {exc}", 2)
     if not workers:
         return _err("kanban swarm: at least one --worker is required", 2)
+    from hermes_cli.config import load_config_readonly
+    from hermes_cli.kanban_mapping import MappingError, required_mapping
+    try:
+        mapping = required_mapping(getattr(args, "mapping", None), load_config_readonly() or {})
+    except MappingError as exc:
+        return _err(f"kanban swarm: --mapping: {exc}", 2)
     with kbc.connect_closing() as conn:
         created = ks.create_swarm(
             conn, goal=args.goal, workers=workers, verifier_assignee=args.verifier,
             synthesizer_assignee=args.synthesizer, tenant=args.tenant,
             created_by=args.created_by or _profile_author(), priority=args.priority,
-            idempotency_key=getattr(args, "idempotency_key", None),
+            idempotency_key=getattr(args, "idempotency_key", None), mapping=mapping,
         )
     if getattr(args, "json", False):
         _print_json(created.as_dict())
@@ -585,9 +614,13 @@ def _cmd_set_model(args: argparse.Namespace) -> int:
     if model is not None and model.lower() in {"none", "-", "null", ""}:
         model = None
     provider = getattr(args, "provider", None)
+    reason = (getattr(args, "reason", None) or "").strip()
+    if model and not reason:
+        return _err("kanban: a pin needs --reason (1 line): it is a preference the launch check "
+                    "may set aside when the model is walled", 2)
     try:
         with kbc.connect_closing() as conn:
-            ok = kb.set_model_override(conn, args.task_id, model, provider=provider)
+            ok = kb.set_model_override(conn, args.task_id, model, provider=provider, reason=reason)
     except (ValueError, RuntimeError) as exc:
         return _err(f"kanban: {exc}", 2)
     if not ok:
@@ -597,6 +630,18 @@ def _cmd_set_model(args: argparse.Namespace) -> int:
         print(f"Set model override on {args.task_id}: {label} (applies on next dispatch)")
     else:
         print(f"Cleared model override on {args.task_id} (worker uses its profile default)")
+    return 0
+
+
+def _cmd_set_mapping(args: argparse.Namespace) -> int:
+    try:
+        with kbc.connect_closing() as conn:
+            ok = kb.set_mapping(conn, args.task_id, args.mapping)
+    except (ValueError, RuntimeError) as exc:
+        return _err(f"kanban: {exc}", 2)
+    if not ok:
+        return _err(f"no such task: {args.task_id}")
+    print(f"Set mapping on {args.task_id}: {args.mapping} (applies on next dispatch)")
     return 0
 
 
@@ -661,7 +706,7 @@ def _cmd_diagnostics(args: argparse.Namespace) -> int:
             ):
                 ready_since[r["task_id"]] = int(r["ts"] or 0)
         oldest_eligible = kba.oldest_eligible(admission, ready_since)
-        diag_config_for = lambda tid: ({**diag_config, "_admission": admission[tid]}  # noqa: E731
+        diag_config_for = lambda tid: ({**diag_config, "_admission": admission[tid]}
                                        if tid in admission else diag_config)
         # Either one-task mode or fleet mode.
         if getattr(args, "task", None):
@@ -991,10 +1036,25 @@ def _cmd_edit(args: argparse.Namespace) -> int:
     title = getattr(args, "title", None)
     body = getattr(args, "body", None)
     priority = getattr(args, "priority", None)
+    contract = getattr(args, "completion_contract", None)
     if result is None and (summary is not None or raw_metadata is not None):
         return _err("kanban edit: --summary and --metadata require --result", 2)
-    if all(value is None for value in (title, body, priority, result)):
-        return _err("kanban edit: provide --title, --body, --priority, or --result", 2)
+    if all(value is None for value in (title, body, priority, result, contract)):
+        return _err("kanban edit: provide --title, --body, --priority, --result, or --completion-contract", 2)
+    if contract is not None:
+        from hermes_cli.kanban_pr_acceptance import correct_contract
+        if any(value is not None for value in (title, body, priority, result)):
+            return _err("kanban edit: --completion-contract cannot be combined with other edit flags", 2)
+        try:
+            with kbc.connect_closing() as conn:
+                ok = correct_contract(conn, args.task_id, contract)
+        except ValueError as exc:
+            return _err(f"kanban edit: {exc}", 2)
+        return _ok_or_err(
+            ok,
+            f"cannot edit {args.task_id} (unknown id, or a done or archived card)",
+            f"Edited {args.task_id}",
+        )
     metadata, rc = _parse_metadata_flag(raw_metadata)
     if rc:
         return rc
@@ -1032,8 +1092,10 @@ def _cmd_block(args: argparse.Namespace) -> int:
             where = landed.status if landed else "blocked"
             if where == "todo":
                 return f"{tid} → todo (dependency wait){suffix}"
-            if kind == "dependency" and where == "blocked":
-                return f"Blocked {tid} as needs_input (no open parent to wait on){suffix}"
+            if kind == "dependency" and where == "scheduled":
+                return f"{tid} → scheduled (timed wait, no open parent; wakes automatically){suffix}"
+            if kind == "dependency" and where in ("blocked", "triage") and landed and landed.block_kind == "needs_input":
+                return f"{tid} → {where} as needs_input (waited 24 h with no open parent){suffix}"
             if where == "triage":
                 # Only a typed owner-input block carries a question for a human.
                 verdict = ("needs a human decision" if (landed.block_kind if landed else kind) == "needs_input"
@@ -1389,7 +1451,7 @@ def _cmd_decompose(args: argparse.Namespace) -> int:
 _HANDLERS = {
     "init": _cmd_init, "create": _cmd_create, "swarm": _cmd_swarm,
     "list": _cmd_list, "ls": _cmd_list, "show": _cmd_show,
-    "assign": _cmd_assign, "set-model": _cmd_set_model,
+    "assign": _cmd_assign, "set-model": _cmd_set_model, "set-mapping": _cmd_set_mapping,
     "reclaim": _cmd_reclaim, "reassign": _cmd_reassign,
     "diagnostics": _cmd_diagnostics, "diag": _cmd_diagnostics,
     "link": _cmd_link, "unlink": _cmd_unlink, "claim": _cmd_claim,

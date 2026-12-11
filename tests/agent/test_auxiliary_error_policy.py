@@ -657,7 +657,7 @@ def _candidate_outcome(first, refreshed):
 
 
 @pytest.mark.parametrize("retry_outcome,mark", [(ConnectionError("Connection refused"), ("connection error", 60)),
-                                                (TimeoutError("timed out"), ("request timed out", None))])
+                                                (TimeoutError("timed out"), ("request timed out", 60))])
 def test_failure_after_a_candidates_401_refresh_does_not_bench_the_refreshed_key(retry_outcome, mark):
     """401, refresh, then a transport failure: the candidate is held for that failure, not as a stale credential."""
     stale = _wire(lambda r: httpx.Response(401, json={"error": {"message": "bad key"}}, request=r), key="sk-old")

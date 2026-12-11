@@ -17,7 +17,7 @@ import sys
 import threading
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, UTC
 
 # fcntl is Unix-only; Windows uses msvcrt
@@ -1886,7 +1886,8 @@ def _blocked_config_result(job_id: str, job_name: str, _pf_reason: str) -> tuple
     return False, blocked_doc, "", f"{marker} {_pf_reason}"
 
 
-def _resolve_job_runtime(job: dict, job_id: str, jc: _CronJobConfig) -> tuple[dict, str]:
+def _resolve_job_runtime(job: dict, job_id: str, jc: _CronJobConfig, pin_fence: Any = None,
+                         mapping_chain: Optional[list] = None) -> tuple[dict, str]:
     """Resolve the runtime, walking the fallback chain on auth/transient-network errors. Returns
     ``(runtime, model)``; provider+model swap atomically (never swap only the provider while keeping
     a paid primary model). Provider precedence: per-job pin > cron.model_provider > persisted
@@ -1916,6 +1917,8 @@ def _resolve_job_runtime(job: dict, job_id: str, jc: _CronJobConfig) -> tuple[di
         chain = _job_fallback_chain(job, jc.cfg) or [] if (
             not _job_route_pinned(job) or owns_chain
         ) else []
+        if mapping_chain is not None:
+            chain = mapping_chain
         logger.warning(
             "Job '%s': primary provider resolve failed (%s: %s), %s",
             job_id, "auth" if is_auth else "transient network", resolve_exc,
@@ -1928,6 +1931,9 @@ def _resolve_job_runtime(job: dict, job_id: str, jc: _CronJobConfig) -> tuple[di
             fb_provider = str(entry.get("provider") or "").strip()
             fb_model = str(entry.get("model") or "").strip()
             if not fb_provider or not fb_model:
+                continue
+            if pin_fence is not None and not pin_fence.allows(fb_provider, fb_model):
+                logger.info("Job '%s': fallback %s/%s refused by the quota family fence", job_id, fb_provider, fb_model)
                 continue
             try:
                 from hermes_cli.fallback_config import effective_runtime_provider, fallback_entry_runtime_kwargs
@@ -2372,6 +2378,9 @@ class _CronRunScope:
         register_run_scoped_task(self.task_id)
         self._cron_session_var = _VAR_MAP["HERMES_CRON_SESSION"]
         self._cron_session_token = None
+        self._cron_job_id_var = _VAR_MAP["HERMES_CRON_JOB_ID"]
+        self._cron_job_id = job_id
+        self._cron_job_id_token = None
         self._non_dispatcher_token = None
         self._spend_token = None
 
@@ -2379,6 +2388,10 @@ class _CronRunScope:
         # Scope cron approval policy; exit() RESETS via token (pinning "" would suppress the legacy
         # os.environ fallback used by standalone entrypoints/tests).
         self._cron_session_token = self._cron_session_var.set("1")
+        # The run's own job id, exported to subprocess env with the other session vars. An
+        # agent's tools (and anything they spawn) can name their job directly instead of
+        # reconstructing it from the session title after the fact.
+        self._cron_job_id_token = self._cron_job_id_var.set(self._cron_job_id)
         # Mark NOT the kanban worker: a worker's cronjob(action="run") lands here with
         # HERMES_KANBAN_TASK in env, and an unrelated job could close the worker's task. Must be a
         # ContextVar, NOT an os.environ clear (env is shared with the worker heartbeat and
@@ -2397,6 +2410,8 @@ class _CronRunScope:
         clear_session_vars(self._ctx_tokens)  # also clears _SESSION_CWD
         if self._cron_session_token is not None:
             self._cron_session_var.reset(self._cron_session_token)
+        if self._cron_job_id_token is not None:
+            self._cron_job_id_var.reset(self._cron_job_id_token)
         if self._non_dispatcher_token is not None:
             exit_non_dispatcher_owned_context(self._non_dispatcher_token)
         if self._spend_token is not None:
@@ -2437,9 +2452,49 @@ class _CronAgentSetup:
     fallback_model: Any = None
     credential_pool: Any = None
     fallback_notice: Optional[str] = None
+    quota_pin: Any = None
+    quota_chain: Any = None
 
 
-def _resolve_cron_agent_setup(job: dict, job_id: str, job_name: str, jc) -> _CronAgentSetup:
+CRON_MAPPING = "automation"
+
+
+def _admit_cron_route(job: dict, job_id: str, jc: _CronJobConfig, setup: _CronAgentSetup,
+                      session_db: Any = None) -> _CronJobConfig:
+    """Session-start pace pick for one fire, before resolution walks any fallback chain. An unpinned job
+    runs the ``automation`` mapping when one is configured, and is paced among that mapping's band."""
+    from agent import quota_routing as qr
+    if not qr.enabled(jc.cfg) or _job_route_pinned(job):
+        return jc
+    from gateway.session_cron import current_execution
+    execution = current_execution()
+    owns_execution = execution is not None and execution[2] == job_id and bool(execution[3])
+    model_cfg = jc.model_cfg if isinstance(jc.model_cfg, dict) else {}
+    provider = jc.cron_default_provider or str(model_cfg.get("provider") or "")
+    from hermes_cli.kanban_mapping import mapping_names
+    chain = (qr.chain_for_mapping(CRON_MAPPING, jc.cfg, provider) if CRON_MAPPING in mapping_names(jc.cfg)
+             else qr.single_chain(provider, jc.model, jc.cfg))
+    key = (job_id, str(execution[3])) if owns_execution else ()
+    work = qr.Work(qr.Surface.CRON, key, chain.name or "cron", execution[1] if owns_execution else None, False,
+                   chain.routes, chain.band)
+    # The run's canonical owner store; without one the session starts on the chain's first entry.
+    admitted = qr.admit(work, jc.cfg, session_db)
+    setup.quota_pin = qr.agent_pin(admitted, jc.cfg, work.key)
+    route = qr.require_route(admitted)
+    if route is None:
+        return jc
+    if chain.name:
+        setup.quota_chain = chain.fallbacks(route)
+    from hermes_cli.model_alias_runtime import AliasRoute
+    # A replayed route the edited mapping no longer lists keeps none of another entry's endpoint or key.
+    index = chain.index_of(route)
+    entry = chain.entries[index] if index is not None else {}
+    selected = AliasRoute("", route.provider, route.model, route.reasoning_effort or "",
+                          str(entry.get("base_url") or ""), str(entry.get("api_key") or "")) if chain.name else jc.route
+    return replace(jc, model=route.model, cron_default_provider=route.provider, route=selected)
+
+
+def _resolve_cron_agent_setup(job: dict, job_id: str, job_name: str, jc, session_db: Any = None) -> _CronAgentSetup:
     """Resolve model/runtime/reasoning/pool for the run, in the original gate order: exfil guard ->
     preflight (may block) -> runtime (+ fallback chain) -> credential pool -> MCP."""
     _cfg = jc.cfg
@@ -2461,7 +2516,11 @@ def _resolve_cron_agent_setup(job: dict, job_id: str, job_name: str, jc) -> _Cro
     if setup.blocked is not None:
         return setup
 
-    setup.runtime, setup.model = _resolve_job_runtime(job, job_id, jc)
+    jc = _admit_cron_route(job, job_id, jc, setup, session_db)
+    from agent.quota_routing import Fence
+    pin = setup.quota_pin
+    fence = Fence(pin.route, jc.cfg) if pin is not None and pin.route is not None else None
+    setup.runtime, setup.model = _resolve_job_runtime(job, job_id, jc, fence, setup.quota_chain)
     setup.fallback_notice = setup.runtime.pop("_fallback_notice", None)
     setup.reasoning_config = _resolve_job_reasoning_config(
         job, _cfg if isinstance(_cfg, dict) else {}, str(setup.model),
@@ -2469,7 +2528,10 @@ def _resolve_cron_agent_setup(job: dict, job_id: str, job_name: str, jc) -> _Cro
     )
     # Mid-run provider ladder: same rule as resolution above. A pinned job cannot
     # borrow the global chain, but may use the explicitly declared cron chain.
-    setup.fallback_model = _job_fallback_chain(job, _cfg)
+    setup.fallback_model = setup.quota_chain if setup.quota_chain is not None else _job_fallback_chain(job, _cfg)
+    if setup.quota_pin is not None and setup.quota_pin.route is not None:
+        from agent.quota_routing import Fence
+        setup.fallback_model = Fence(setup.quota_pin.route, _cfg).filter(setup.fallback_model or [])
     setup.credential_pool = _load_credential_pool(setup.runtime, job_id)
     # MCP servers must be registered before AIAgent is constructed.
     _init_cron_mcp_tools(job_id)
@@ -2501,6 +2563,7 @@ def _construct_cron_agent(AIAgent, job: dict, _cfg: dict, setup: _CronAgentSetup
         prefill_messages=setup.prefill_messages,
         fallback_model=setup.fallback_model,
         model_pinned=_job_route_pinned(job),
+        quota_admission=setup.quota_pin,
         fallback_chain_owned=(
             cron_cfg.get("fallback_providers") is not None
         ),
@@ -2620,7 +2683,7 @@ def run_job(
         jc = _load_cron_job_config(job, job_id, job_name)
         _cfg = jc.cfg
         model = jc.model
-        setup = _resolve_cron_agent_setup(job, job_id, job_name, jc)
+        setup = _resolve_cron_agent_setup(job, job_id, job_name, jc, _session_db)
         if setup.blocked is not None:
             return _merge_script_failure(setup.blocked, script_error, job=job)
         model = setup.model

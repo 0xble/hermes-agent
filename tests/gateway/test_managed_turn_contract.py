@@ -113,6 +113,15 @@ def test_current_yolo_revocation_overrides_frozen_launch(tmp_path, monkeypatch):
 
 
 
+def test_only_a_dispatcher_admission_carries_the_card_marker(tmp_path, monkeypatch):
+    from gateway.session_managed_worker import _bootstrap
+    _, (authority, ref, row, policy, scope) = assignment(tmp_path, monkeypatch)
+    card = {'payload': {**row['payload'], 'kanban_card_v1': {'board': 'b', 'task_id': 't', 'run_id': 1}}}
+    marked = json.loads(_bootstrap(authority, ref, card, policy, scope)['policy']['request_json'])
+    operator = json.loads(_bootstrap(authority, ref, row, policy, scope)['policy']['request_json'])
+    assert marked['kanban_card_v1'] is True and 'kanban_card_v1' not in operator
+
+
 def test_committed_surface_crosses_the_bootstrap_validated_and_one_turn_only(tmp_path, monkeypatch):
     from agent.managed_worker import validate_bootstrap
     from gateway.session_kanban import run_worker_turns
@@ -150,6 +159,7 @@ async def test_stop_during_environment_preparation_prevents_bootstrap(tmp_path, 
         def __init__(self, process):
             self.stop = asyncio.Event()
             self.stop_cause = None
+            self.handed_off, self.detach_socket = False, None
         def interrupt(self):
             self.stop.set()
         async def next_frame(self, *args, **kwargs):

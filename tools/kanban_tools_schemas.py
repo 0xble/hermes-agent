@@ -171,7 +171,9 @@ KANBAN_BLOCK_SCHEMA = _schema(
         "Stop work on this task and route it according to WHY you're stuck. "
         "Set ``kind`` to say which: 'dependency' (waiting on another task — "
         "goes to todo and auto-resumes when that task finishes, no human "
-        "needed), 'needs_input' (you need a human decision/answer), "
+        "needed; with no open parent it is a timed wait that wakes by "
+        "itself, for your own PR, CI, review or merge queue), "
+        "'needs_input' (you need a human decision/answer), "
         "'capability' (a hard wall: no access, missing credentials, an action "
         "no agent can do), or 'transient' (a flaky failure that may clear). "
         "``reason`` is shown to the human on the board. If a task keeps "
@@ -192,7 +194,8 @@ KANBAN_BLOCK_SCHEMA = _schema(
             "description": (
                 "Why you're blocked. 'dependency' waits in todo and "
                 "resumes automatically when an incomplete parent finishes; "
-                "if no parent is open it is recorded as needs_input instead. "
+                "if no parent is open it parks scheduled and wakes by itself "
+                "(30 min, doubling to a 2 h cap; triage after 24 h). "
                 "The others surface to a human. Omit only if none apply."
             ),
         },
@@ -439,8 +442,9 @@ KANBAN_CREATE_SCHEMA = _schema(
                 "Defaults to HERMES_TENANT env if set."
         )),
         "priority": _prop("integer", (
-                "Dispatcher tiebreaker. Higher = picked sooner "
-                "when multiple ready tasks share an assignee."
+                "Priority level; higher runs sooner. P0 Critical 200, P1 Urgent 150, "
+                "P2 High 50, P3 Normal 0 (default), P4 Low -50. Only P0 and P1 may "
+                "spend the reserved model usage."
         )),
         "workspace_kind": {
             "type": "string",
@@ -448,7 +452,9 @@ KANBAN_CREATE_SCHEMA = _schema(
             "description": (
                 "Workspace flavor: 'scratch' (fresh tmp dir, "
                 "default), 'dir' (shared directory, requires "
-                "absolute workspace_path), 'worktree' (git worktree)."
+                "absolute workspace_path), 'worktree' (git worktree; "
+                "needs workspace_path=<absolute-repo-path>, a project, "
+                "or a board default_workdir, else creation is refused)."
             ),
         },
         "workspace_path": _prop("string", (
@@ -511,7 +517,7 @@ KANBAN_CREATE_SCHEMA = _schema(
                 "work. Defaults to false (classic single-shot worker)."
         )),
         "completion_contract": _prop("string", (
-            "Declare at creation: local-only (default), OWNER/REPO for PR publication, or an exact GitHub PR URL. "
+            "Declare at creation: local-only (default), a real org/repo for PR publication, or an exact GitHub PR URL. "
             "PR tasks cannot complete until repository-required exact-head CI passes. On publication pass metadata.published_pr."
         )),
         "goal_max_turns": _prop("integer", (
@@ -520,11 +526,19 @@ KANBAN_CREATE_SCHEMA = _schema(
                 "is blocked for review. Ignored unless goal_mode is "
                 "true. Defaults to the goal-engine default (20)."
         )),
+        "mapping": _prop("string", (
+                "Required whenever this profile configures delegation.backends.model_map.options. "
+                "The role whose model, reasoning effort and fallback chain run "
+                "this card (the same roles delegate_task's option picks). Pick the "
+                "role that fits the work; the dispatcher resolves it at each attempt, "
+                "so a mapping edit retargets the card. The live role list is in this "
+                "field's description when the tool is served."
+        )),
         "model": _prop("string", (
-                "Pin the dispatched worker to this model instead of "
-                "the assignee profile's configured model. Use the "
-                "exact model name the target provider expects. Omit "
-                "to use the profile default."
+                "Escape hatch only: pin the dispatched worker to this exact model "
+                "instead of the mapping's model (the mapping is still required and "
+                "still supplies the effort). Use the exact model name the target "
+                "provider expects."
         )),
         "provider": _prop("string", (
                 "Provider the 'model' belongs to (e.g. 'openrouter', "

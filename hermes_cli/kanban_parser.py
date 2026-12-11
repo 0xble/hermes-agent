@@ -82,7 +82,15 @@ _TASK_ID = _arg("task_id")
 _TASK_IDS = _arg("task_ids", nargs="+")
 _SLUG = _arg("slug")
 _TENANT = _arg("--tenant", help="Tenant namespace")
-_PRIORITY = _arg("--priority", type=int, default=0, help="Priority tiebreaker")
+def _priority(value: str) -> int:
+    """A level label (P0..P4) or its number; see kanban_launch_check.LEVEL_PRIORITY."""
+    from hermes_cli.kanban_launch_check import LEVEL_PRIORITY
+    label = value.strip().upper()
+    return LEVEL_PRIORITY[label] if label in LEVEL_PRIORITY else int(value)
+
+
+_PRIORITY_HELP = "Priority level: P0 (200), P1 (150), P2 (50), P3 (0), P4 (-50), or a number; higher runs sooner"
+_PRIORITY = _arg("--priority", type=_priority, default=0, help=_PRIORITY_HELP)
 _RECLAIM_REASON = _reason("Human-readable reason (recorded on the reclaimed event)")
 _NOTIFY_TARGET = (
     _arg("--platform", required=True),
@@ -196,8 +204,12 @@ _SPECS = [
                   f"first failure (no retries), --max-retries 3 allows two retries. Omit to use "
                   f"the dispatcher's kanban.failure_limit config (default "
                   f"{kb.DEFAULT_FAILURE_LIMIT})."),
+        _arg("--mapping", metavar="ROLE",
+             help="Required: the delegation.backends.model_map.options role whose model, reasoning "
+                  "effort and fallback chain run this card (resolved at each dispatch)."),
         _arg("--model", dest="model_override",
-             help="Pin the worker to this model without changing the profile's configured "
+             help="Escape hatch: pin the worker to this model instead of the mapping's model "
+                  "(--mapping is still required). Without changing the profile's configured "
                   "model. A model alias (a model_aliases name, or @name) runs the alias's "
                   "model, provider and reasoning effort; an unknown @name is refused. Combine "
                   "a raw model id with --provider when it belongs to another backend."),
@@ -205,7 +217,7 @@ _SPECS = [
              help="Provider the --model belongs to (passed as --provider <name> to "
                   "the worker). Requires --model."),
         _arg("--completion-contract", metavar="CONTRACT",
-             help="local-only (default), OWNER/REPO for publication, or exact GitHub PR URL; required CI gates done."),
+             help="local-only (default), a real org/repo for publication, or exact GitHub PR URL; required CI gates done."),
         _arg("--goal", action="store_true", dest="goal_mode",
              help="Run the worker in a goal loop: after each turn a judge checks the "
                   "response against the card title/body and, if not done, the worker "
@@ -230,6 +242,8 @@ _SPECS = [
         _PRIORITY,
         _arg("--created-by", help="Creator/anchor profile"),
         _arg("--idempotency-key", help="Dedup key for the root card"),
+        _arg("--mapping", metavar="ROLE",
+             help="Required: the delegation.backends.model_map.options role every swarm card runs on"),
         _json_flag(help="Emit JSON output"),
     ], help="Create a Kanban Swarm v1 graph (parallel workers → verifier → synthesizer)"),
     _cmd("list", [
@@ -257,7 +271,12 @@ _SPECS = [
         _arg("--provider",
              help="Provider the model belongs to (worker is spawned with "
                   "--provider <name>). Cleared together with the model."),
+        _arg("--reason", help="1-line reason for the pin, recorded on the card (required to set one)"),
     ], help="Set or clear a task's model/provider override (takes effect on the next dispatch)"),
+    _cmd("set-mapping", [
+        _TASK_ID,
+        _arg("mapping", help="delegation.backends.model_map.options role to run the card on"),
+    ], help="Retarget a task to another mapping (takes effect on the next dispatch)"),
     _cmd("reclaim", [_TASK_ID, _RECLAIM_REASON], help="Release an active worker claim on a running task"),
     _cmd("reassign", [
         _TASK_ID,
@@ -309,8 +328,11 @@ _SPECS = [
         _TASK_ID,
         _arg("--title", help="Replace the task title"),
         _arg("--body", help="Replace the task body"),
-        _arg("--priority", type=int, help="Replace the task priority"),
+        _arg("--priority", type=_priority, help=_PRIORITY_HELP),
         _arg("--result", help="Backfilled task result text for a done task"),
+        _arg("--completion-contract", metavar="CONTRACT",
+             help="Correct the completion contract of a card that is not done or archived "
+                  "(local-only, a real org/repo, or exact GitHub PR URL)."),
         *_STEP_HANDOFF,
     ], help="Edit task fields or recovery fields on an already-completed task"),
     _cmd("block", [

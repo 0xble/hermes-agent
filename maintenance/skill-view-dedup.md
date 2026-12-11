@@ -6,3 +6,12 @@
 - **Surfaces:** `tools/skills_tool.py`, `tools/skills_tool_dedup.py`, and `agent/conversation_compression_boundary.py`.
 - **Retirement:** Remove this patch and its focused tests when upstream deduplicates repeated skill views within a context generation.
 - **Rollback:** Revert the commits carrying `Fork-Patch: skill-view-dedupe`.
+
+## Fast repeat path and location-index refresh
+
+A same-session repeat of an unchanged skill file is answered from a fingerprint taken before the
+first view's read (`_note_fast_ctx`, `fast_skill_view_stub`), skipping resolve, read and render.
+The fingerprint covers the disabled set, SKILL.md, the linked file, the skill and support dirs and a
+30 s bucket. Inline-shell skills never take it, and the context-loss boundary clears it. The skill
+location index serves an expired-TTL, unchanged-signature index stale while one background thread
+rebuilds it, so no `skill_view` pays a synchronous rebuild.

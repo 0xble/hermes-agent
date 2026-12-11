@@ -708,17 +708,6 @@ def _get_config_path_value(data: dict[str, Any], dotted: tuple[str, ...]) -> Any
     return node
 
 
-def _set_config_path_value(data: dict[str, Any], dotted: tuple[str, ...], value: Any) -> None:
-    node = data
-    for key in dotted[:-1]:
-        child = node.get(key)
-        if not isinstance(child, dict):
-            child = {}
-            node[key] = child
-        node = child
-    node[dotted[-1]] = value
-
-
 def _count_cron_jobs(path: Path) -> Optional[int]:
     """Return the number of identifiable cron jobs stored in ``path``.
 

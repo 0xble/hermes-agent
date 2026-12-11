@@ -59,6 +59,20 @@ Preset-local cron fallback metadata and its unused route field are retired. Cron
 - An alias with its own endpoint or key owns the run's credential: the profile's key, key
   pointers and endpoint pins are dropped, the alias's literal `api_key` rides the private config
   secrets at its own path (`api_key_from`), and its `key_env` is re-read each turn.
+- Every Kanban card names a mapping, a `delegation.backends.model_map.options` role, when the
+  profile configures any (`kanban_create` `mapping`, `hermes kanban create --mapping`, swarm,
+  decompose children inherit the root's, dashboard). A missing or unknown name is refused with the
+  valid names; `model_map.redirects` maps a renamed role's old name. The owner resolves the
+  mapping at every dispatch to its model (an alias expands as above), provider, reasoning effort
+  and fallback chain, which the worker owns as a cross-model chain. A mapping the config no longer
+  defines blocks the card (`needs_input`). A card with no mapping and no model pin runs on
+  `kanban.default_mapping` and records a `mapping_defaulted` event. A raw `model_override` replaces
+  the mapping's model as an escape hatch. A mapped card is an explicit pin for quota routing.
+  Brian asked for this on 2026-12-06 (issue #6917). A profile with no roles runs an unpinned card
+  on the subagent route instead: `delegation.model` with its provider, effort and
+  `fallback_providers`, or the profile's route when `delegation.model` is unset. Brian moved card
+  workers off the main chain this way on 2026-12-09, when he dropped roles for 2 chains.
 
+Contract tests: `tests/hermes_cli/test_kanban_mapping.py`.
 Contract tests: `tests/hermes_cli/test_model_alias_migration.py`, `tests/tools/test_dynamic_model_aliases.py`.
 Contract tests: `tests/plugins/test_kanban_model_override.py`, `tests/gateway/test_session_kanban.py`.

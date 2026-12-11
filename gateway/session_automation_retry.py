@@ -1,4 +1,4 @@
-"""Retry proven pre-execution refusals in the existing durable automation FIFO.
+"""Retry proven pre-execution failures in the existing durable automation FIFO.
 
 A producer ACK commits input, not inference. Only the actual executor can prove a runtime
 refusal: admission must not resolve a model for notes or a separately configured worker.
@@ -33,7 +33,9 @@ async def defer_claimed_refusal(authority, ref, row, result):
     if not is_automation(row):
         return
     from gateway.session_runtime_workers import tracked_write
-    if not (isinstance(result, dict) and result.get('pre_execution_runtime_refusal')):
+    runtime_refusal = isinstance(result, dict) and result.get('pre_execution_runtime_refusal')
+    unseen = _unseen_delegation_result(row, result)
+    if not (runtime_refusal or unseen):
         # A claim does not prove execution. Keep the attempt count until the executor
         # succeeds, so repeated refusals grow the same admission's backoff.
         try:
@@ -47,7 +49,7 @@ async def defer_claimed_refusal(authority, ref, row, result):
                 'Retry clock of admission %s not cleared; the next settle sweeps it',
                 row['admission_id'], exc_info=True)
         return
-    if result.get('api_calls') or result.get('tools') or result.get('messages'):
+    if runtime_refusal and (result.get('api_calls') or result.get('tools') or result.get('messages')):
         raise AssertionError('only a proven pre-execution refusal may requeue an admission')
     if not await _commit_refusal(authority, ref, row):
         # A Stop this claim accepted ends the work: it settles interrupted, never retried later
@@ -55,7 +57,55 @@ async def defer_claimed_refusal(authority, ref, row, result):
         result.pop('failed', None)
         result.update(interrupted=True, completed=False)
         return
+    if unseen:
+        logging.getLogger(__name__).info('Requeued unseen delegation completion admission=%s', row['admission_id'])
     raise AutomationRuntimeDeferred()
+
+
+def _unseen_delegation_result(row, result):
+    """Retry the admitted input, not the producer event, which deduplicates to this row."""
+
+    # Only private automation envelopes reach this check. The request identity survives
+    # serialization even when the producer's optional routing metadata does not.
+    try:
+        identity = json.loads(row['request_id'])
+    except (KeyError, TypeError, ValueError):
+        return False
+    return (isinstance(identity, list) and len(identity) == 3
+            and identity[0] == 'async_delegation' and bool(identity[1]) and identity[2] == ''
+            and unseen_completion(result))
+
+
+def unseen_completion(result: object) -> bool:
+    """Prove no model call happened. Never replay a turn that may have run tools.
+
+    A tool runs only after a model call, so ``api_calls == 0`` is the proof. The result's
+    ``tools`` key is the agent's tool catalog, not the tools this turn ran: never read it here.
+    """
+    if not isinstance(result, dict) or result.get('api_calls') != 0 or not _turn_unexecuted(result):
+        return False
+    if result.get('interrupted'):
+        # User-turn preemption can produce a runtime placeholder, not a model answer.
+        # An explicit Stop, reset, or other interrupt is not a replay signal.
+        return result.get('interrupt_source') == 'gateway_user_turn_preemption'
+    return not str(result.get('final_response') or '').strip()
+
+
+def _turn_unexecuted(result: dict) -> bool:
+    """This turn's own messages hold no model output.
+
+    A live result's ``messages`` start with the prior transcript (``history_offset`` rows). A
+    lease wait aborted by preemption then appends this turn's input, flagged as never admitted
+    (``carry_unadmitted_user_message``). Anything else in the suffix is execution evidence. A
+    stored receipt is already cut to the suffix, so an empty list also passes.
+    """
+    from agent.session_persistence import _PERSIST_AFTER_ADMISSION_INTERRUPT
+    messages = result.get('messages') or []
+    offset = result.get('history_offset') or 0
+    if not isinstance(messages, list) or type(offset) is not int or not 0 <= offset <= len(messages):
+        return False
+    return all(isinstance(m, dict) and m.get('role') == 'user' and m.get(_PERSIST_AFTER_ADMISSION_INTERRUPT)
+               for m in messages[offset:])
 
 
 async def _commit_refusal(authority, ref, row):
@@ -164,34 +214,40 @@ def _clear_refusal(authority, row):
 async def claimable_head(authority, queued):
     """``(row, passing)``: the queued row the next claim validates and the ids it may pass.
 
-    Normally the FIFO head. Queued goal continuations yield to the first person's input
-    queued behind them: a burst of self-started continuations must not hold a typed message
-    for one turn each. An automation head waiting out a proven refusal's backoff yields the
-    same way: a refusal that persists (a broken model or credential route) must not hold
-    human turns behind it forever, and the human turn reports that failure itself. Later
-    automation rows keep their place behind the refused one.
+    Normally the FIFO head. A queued unattended turn (goal continuation, Kanban wake, relay,
+    cron or process notice) yields to the first person's input queued behind it: a synthetic
+    turn can run for many minutes, and neither its runtime nor a persistent automatic refusal
+    should hold a person behind it. Automation rows keep their relative order.
+
+    Two kinds keep their FIFO place because the person's turn depends on them running first:
+    a local completion written as a note (no model call, and the person's turn should see it),
+    and a plugin-injected turn, which a person's queued input already cuts short by ending its
+    background wait.
     """
     if not queued:
         return None, ()
     head = queued[0]
-    if await retry_ready(authority, head) and not _is_goal_continuation(head):
+    if await retry_ready(authority, head) and not _yields_to_person(head):
         return head, ()
-    from gateway.session_unattended_unknown import is_unattended
     for index, row in enumerate(queued[1:], 1):
-        if not is_unattended(row):
-            return row, tuple(item['admission_id'] for item in queued[:index])
+        if not _yields_to_person(row):
+            if _person_input(row):
+                return row, tuple(item['admission_id'] for item in queued[:index])
+            break
     return head, ()
 
 
-def _is_goal_continuation(row):
-    """An unattended self-started goal continuation (never one a person's input merged into)."""
+def _person_input(row):
     from gateway.session_unattended_unknown import is_unattended
-    payload = row['payload']
-    envelope = payload.get('native_text_v1') or payload.get('local_automation_v1') or {}
-    synthetic = envelope.get('synthetic')
-    metadata = synthetic.get('metadata') if isinstance(synthetic, dict) else None
-    return (isinstance(metadata, dict) and metadata.get('goal_continuation') is True
-            and is_unattended(row))
+    return not is_unattended(row)
+
+
+def _yields_to_person(row):
+    """An unattended row a person's later input may pass (see ``claimable_head``)."""
+    from gateway.run_plugin_injection import _plugin_admission
+    from gateway.session_completion_notes import noted_completion
+    from gateway.session_unattended_unknown import is_unattended
+    return is_unattended(row) and not noted_completion(row) and not _plugin_admission(row)
 
 
 async def retry_ready(authority, row):

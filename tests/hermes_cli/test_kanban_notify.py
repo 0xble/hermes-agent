@@ -187,6 +187,7 @@ def test_notify_sub_user_id_alt_persists_and_backfills_legacy_rows(kanban_home):
     assert subs[0]["user_id_alt"] == "union-id"
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("settled_kanban_wakes")
 async def test_notifier_notify_plus_wake_sends_and_wakes(kanban_home):
     """notify+wake delivers the passive message AND wakes the agent; a plain
     notify sub only sends. The agent is woken only for the notify+wake sub."""
@@ -355,6 +356,7 @@ async def test_notifier_notify_wake_does_not_wake_on_status_event(kanban_home):
     wake_mock.assert_not_awaited()
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("settled_kanban_wakes")
 async def test_notifier_wake_forwards_persisted_chat_type_and_user_id(kanban_home):
     """The active-wake call must carry the subscription's persisted chat_type and
     user_id so ``deliver_wake`` resolves the operator's real (e.g. group)
@@ -412,6 +414,7 @@ async def test_notifier_wake_forwards_persisted_chat_type_and_user_id(kanban_hom
     assert source.profile == "owner-profile"
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("settled_kanban_wakes")
 async def test_notifier_wake_only_skips_send_and_advances_cursor(kanban_home):
     """wake-only: NO passive send, the agent is woken exactly once, and the
     cursor advances so repeated ticks do not re-wake."""
@@ -451,14 +454,27 @@ async def test_notifier_wake_only_skips_send_and_advances_cursor(kanban_home):
         if tick_count >= 3:
             runner._running = False
 
+    import gateway.kanban_watchers as kw
+
+    collect_calls = 0
+    _orig_collect = kw._notifier_collect
+
+    def _counting_collect(*args, **kwargs):
+        nonlocal collect_calls
+        collect_calls += 1
+        return _orig_collect(*args, **kwargs)
+
     wake_mock = AsyncMock()
     with patch("gateway.run.asyncio.sleep", side_effect=_fast_sleep), \
-         patch("gateway.wake.deliver_wake", new=wake_mock):
+         patch("gateway.wake.deliver_wake", new=wake_mock), \
+         patch.object(kw, "_notifier_collect", new=_counting_collect):
         await asyncio.wait_for(
             runner._kanban_notifier_watcher(interval=1),
             timeout=10.0,
         )
 
+    # The dedup claim below only means something if the watcher polled twice.
+    assert collect_calls >= 2
     # wake-only never uses the passive transport...
     fake_adapter.send.assert_not_awaited()
     # ...and wakes the agent exactly once across several ticks (proves the

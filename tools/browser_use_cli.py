@@ -4,6 +4,7 @@ When browser.backend is "browser-use", the model gets ``browser_exec`` tool
 instead of default browser tools
 """
 
+import ast
 import contextlib
 import functools
 import importlib
@@ -902,6 +903,64 @@ def _no_code_error(code: str) -> Optional[str]:
     return None
 
 
+# Every browser-harness helper that cannot produce pixels, by name (see browser_harness/helpers.py).
+# Left out on purpose: capture_screenshot, raw cdp, drain_events (raw CDP events), upload_file (host
+# file into the page) and http_get (host network). Literal arguments only, see the grammar below.
+_PROTECTED_CARD_EXEC_CALLS = frozenset({
+    "print", "wait", "wait_for_load", "wait_for_network_idle", "wait_for_element", "page_info", "js",
+    "goto_url", "new_tab", "list_tabs", "current_tab", "activate_tab", "switch_tab", "close_tab",
+    "ensure_real_tab", "iframe_target", "fill_input", "type_text", "press_key", "dispatch_key",
+    "click_at_xy", "scroll",
+})
+
+
+def _protected_card_expr_allowed(node: ast.AST) -> bool:
+    """A tiny helper-call grammar, not a blacklist of screenshot spelling."""
+    if isinstance(node, ast.Constant):
+        return True
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+        return _protected_card_expr_allowed(node.operand)
+    if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
+        return False
+    if node.func.id not in _PROTECTED_CARD_EXEC_CALLS:
+        return False
+    return all(_protected_card_expr_allowed(arg) for arg in node.args) and all(
+        keyword.arg is not None and _protected_card_expr_allowed(keyword.value) for keyword in node.keywords
+    )
+
+
+def _protected_card_exec_allowed(code: str) -> bool:
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return False
+    return bool(tree.body) and all(
+        isinstance(statement, ast.Expr) and _protected_card_expr_allowed(statement.value)
+        for statement in tree.body
+    )
+
+
+def _protected_exec_refusal(code: str, task_id: Optional[str]):
+    """Keep protected-date exec refused; allow only non-pixel helper calls after card entry."""
+    from agent.redact import has_vault_date_components, has_vault_scoped_components
+    from tools import browser_tool as bt
+    from tools.registry import tool_error
+    key = bt._last_session_key(task_id or "default")
+    if has_vault_date_components(key):
+        from tools.browser_tool_vision import blocked_protected_date_pixels
+        return blocked_protected_date_pixels(task_id or "default")
+    if not has_vault_scoped_components(key) or _protected_card_exec_allowed(code):
+        return None
+    return tool_error(
+        "This page contains filled card data. browser_exec now accepts only direct calls to navigation, "
+        "tab, DOM/readback, wait and input helpers with literal arguments (for example js(...), "
+        "print(page_info()), click_at_xy(...), or wait_for_network_idle()). Screenshots, raw CDP, imports, "
+        "variables, attribute access and other Python are refused until the browser task ends. Use "
+        "browser_handoff if those helpers cannot finish the requested action.",
+        success=False,
+    )
+
+
 def browser_exec(code: str, session: str = "", timeout_s: int = _DEFAULT_TIMEOUT_S,
                  task_id: Optional[str] = None, local: bool = False):
     """Run Python code through the browser-use CLI, and return its output"""
@@ -909,10 +968,10 @@ def browser_exec(code: str, session: str = "", timeout_s: int = _DEFAULT_TIMEOUT
     from tools.registry import tool_error, tool_result
     if refusal := hosted_tool_refusal("browser_exec"):
         return tool_error(refusal)
-    # Full Python can capture and print image bytes without calling the named
-    # screenshot helper, so a code-text check cannot secure this path.
-    from tools.browser_tool_vision import blocked_protected_date_pixels
-    blocked_pixels = blocked_protected_date_pixels(task_id or "default")
+    # Full Python can capture and print image bytes without calling the named screenshot helper.
+    # Card sessions therefore switch to the restricted non-pixel grammar above; a screenshot-name
+    # blacklist would leave raw CDP, imports and other equivalent capture routes open.
+    blocked_pixels = _protected_exec_refusal(code, task_id)
     if blocked_pixels is not None:
         return blocked_pixels
     if not code or not code.strip():
@@ -934,6 +993,11 @@ def browser_exec(code: str, session: str = "", timeout_s: int = _DEFAULT_TIMEOUT
                           "Run `hermes update` to re-sync it.")
 
     env = _base_subprocess_env()
+    from agent.redact import has_vault_date_components, has_vault_scoped_components
+    from tools import browser_tool as bt
+    browser_key = bt._last_session_key(task_id or "default")
+    if has_vault_scoped_components(browser_key) and not has_vault_date_components(browser_key):
+        env.pop("BH_DEBUG_CLICKS", None)  # its optional click overlay captures a screenshot
     if session:
         if not _SESSION_RE.match(session):
             return tool_error(f"Invalid session name {session!r}: use 1-64 letters, digits, "

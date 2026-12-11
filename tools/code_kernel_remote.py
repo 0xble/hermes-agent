@@ -412,14 +412,16 @@ def _acquire_remote_kernel(env, env_type: str, owner: str, task_env_id: str,
                 _REGISTRY.detach(key, kernel, cap)
 
 
-def _run_remote_cell(kernel: RemoteKernel, code: str, timeout: int) -> tuple[str, dict[str, Any]]:
-    """Ship one cell request and poll for its result: (cell status, payload)."""
+def _run_remote_cell(kernel: RemoteKernel, code: str, timeout: int,
+                     env: dict[str, str | None] | None = None) -> tuple[str, dict[str, Any]]:
+    """Ship one cell request and poll for its result: (cell status, payload). *env* is the calling
+    session's identity overlay the runner applies before the cell (``run_cell``)."""
     kernel.cell_seq += 1
     seq = f"{kernel.cell_seq:06d}"
     q_cells, q_res = shlex.quote(f"{kernel.kernel_dir}/cells"), shlex.quote(f"cell_res_{seq}.json")
     # One round-trip: tmp write + rename publishes the request atomically.
     _remote_write(kernel.env, f"{kernel.kernel_dir}/cells/cell_req_{seq}.json",
-                  json.dumps({"id": seq, "code": code}, ensure_ascii=False), atomic=True, check=True)
+                  json.dumps({"id": seq, "code": code, "env": env or {}}, ensure_ascii=False), atomic=True, check=True)
     q_req = shlex.quote(f"{kernel.kernel_dir}/cells/cell_req_{seq}.json")
 
     def read_result() -> Optional[tuple[str, dict[str, Any]]]:
@@ -564,7 +566,8 @@ def _run_attached_cell(kernel: RemoteKernel, key: tuple, code: str, *, env, task
     rpc_thread.start()
     cell_status, cell_payload = "no-result", {}
     try:
-        cell_status, cell_payload = _run_remote_cell(kernel, code, timeout)
+        from tools.code_execution_env import session_identity_env
+        cell_status, cell_payload = _run_remote_cell(kernel, code, timeout, session_identity_env(session_id))
     finally:
         stop_event.set()
         rpc_thread.join(timeout=5)

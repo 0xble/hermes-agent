@@ -1509,7 +1509,7 @@ class SessionMessagesMixin(SessionMessageReactionsMixin, DisplayFoldMixin, Sessi
         mutable payload while the digest still fences a concurrent winner. ``_row_id`` is opt-in (gateway
         reactions); reasoning restored on assistant rows only; ``api_content`` VERBATIM (no sanitize/strip)
         so replay keeps the provider prompt cache byte-stable."""
-        from hermes_state import _strip_background_review_harness, _strip_stale_tool_call_markers
+        from hermes_state_common import _strip_background_review_harness, _strip_stale_tool_call_markers
         # Runtime import avoids the transcript_repair -> hermes_state_messages module cycle.
         from agent.transcript_repair import transcript_row_snapshot
         # Only the unaddressed live replay gets the digest: row-addressed loaders (include_row_ids) keep the
@@ -1831,7 +1831,7 @@ class SessionMessagesMixin(SessionMessageReactionsMixin, DisplayFoldMixin, Sessi
 
     def record_outbound_platform_message(
         self, session_id: str, platform_message_id: str, content: str,
-        message_uid: str | None = None,
+        message_uid: str | None = None, anchor: dict | None = None,
     ) -> bool:
         """Attach a successful transport send to its exact assistant transcript row.
 
@@ -1853,11 +1853,34 @@ class SessionMessagesMixin(SessionMessageReactionsMixin, DisplayFoldMixin, Sessi
                 return False
             if row[1] is not None:
                 return True  # The exact row already has its primary receipt; never overwrite it.
-            return bool(conn.execute(
+            bound = bool(conn.execute(
                 "UPDATE messages SET platform_message_id = ? WHERE id = ?",
                 (str(platform_message_id), row[0]),
             ).rowcount)
+            from gateway.reply_anchor import anchor_metadata
+            meta = anchor_metadata(anchor)
+            if bound and meta:  # Same row, same write: the name is stored only with its receipt.
+                conn.execute(
+                    f"UPDATE messages SET display_metadata = {_MERGE_DISPLAY_META} WHERE id = ?",
+                    (json.dumps(meta), row[0]))
+            return bound
         return self._execute_write(_write, session_id=session_id)
+
+    def reply_anchor_binding(self, name: str) -> dict[str, Any] | None:
+        """Binding for a reply anchor name, or None. Only a name held by exactly 1 visible row binds."""
+        from gateway.reply_anchor import is_reply_anchor
+        if not is_reply_anchor(name):
+            return None
+        rows = self._read_all(
+            "SELECT session_id, id, platform_message_id, "
+            f"{_sql_json_extract('display_metadata', '$.reply_anchor_chat')} AS chat_id FROM messages "
+            f"WHERE {_VISIBLE_MESSAGE_SQL} AND active = 1 AND role = 'assistant' AND platform_message_id IS NOT NULL "
+            f"AND {_sql_json_extract('display_metadata', '$.reply_anchor')} = ? LIMIT 2", (name,))
+        if len(rows) != 1 or not rows[0]["chat_id"]:
+            return None
+        row = rows[0]
+        return {"anchor": name, "session_id": row["session_id"], "message_row_id": row["id"],
+                "chat_id": row["chat_id"], "platform_message_id": row["platform_message_id"]}
 
     def has_platform_message_id(self, session_id: str, platform_message_id: str) -> bool:
         """True when *platform_message_id* exists (partial-index probe; the gateway's transient-failure dedupe).
@@ -1933,7 +1956,7 @@ class SessionMessagesMixin(SessionMessageReactionsMixin, DisplayFoldMixin, Sessi
         """Permanently clear bare tool-call marker content ("[memory]") left by pre-fix sessions
         (``_rows_to_conversation`` repairs it in memory; this stops the re-scan). Only ``content`` is touched.
         ``backup``: ``VACUUM INTO`` snapshot first (none when nothing changes)."""
-        from hermes_state import _STALE_TOOL_CALL_MARKER_RE
+        from hermes_state_common import _STALE_TOOL_CALL_MARKER_RE
         def _find_affected(conn) -> list[int]:
             cursor = conn.execute("SELECT id, content FROM messages "
                 "WHERE role = 'assistant' AND tool_calls IS NOT NULL AND tool_calls != ''")

@@ -609,6 +609,9 @@ async def _maybe_retry(authority, home, path, record):
             record.update(status='claimed', reply='')
             return
         record['retry'] = {'identity': identity, 'refused': exc.reason}
+        # A replay may have loaded a pending receipt after the admission
+        # settled. Publish the refusal and its terminal result together.
+        record.update(_delivery_result(authority, record))
         await write_receipt(home, record)
         return
     event = MessageEvent(text=record['message'], source=live.source, internal=True,

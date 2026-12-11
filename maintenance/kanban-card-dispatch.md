@@ -1,10 +1,18 @@
 # Kanban card dispatch hardening
 
 Fork patch identity: `kanban-card-dispatch`.
-Contract tests: `tests/hermes_cli/test_kanban_host_cap.py`, `tests/hermes_cli/test_kanban_infrastructure_worker_loss.py`, `tests/hermes_cli/test_kanban_managed_worker_loss.py`, `tests/hermes_cli/test_kanban_pre_execution_loss.py`, `tests/gateway/test_kanban_notifier.py`, `tests/gateway/test_kanban_result_exit.py`, `tests/hermes_cli/test_kanban_worker_argv_safe_path.py`, `tests/hermes_cli/test_kanban_specify.py`, `tests/hermes_cli/test_kanban_pr_acceptance.py`, `tests/hermes_cli/test_kanban_pr_acceptance_refusals.py`.
+Contract tests: `tests/hermes_cli/test_kanban_host_cap.py`, `tests/hermes_cli/kanban_db/test_worktree_anchor.py`, `tests/hermes_cli/test_kanban_infrastructure_worker_loss.py`, `tests/hermes_cli/test_kanban_managed_worker_loss.py`, `tests/hermes_cli/test_kanban_pre_execution_loss.py`, `tests/gateway/test_kanban_notifier.py`, `tests/gateway/test_kanban_result_exit.py`, `tests/hermes_cli/test_kanban_worker_argv_safe_path.py`, `tests/hermes_cli/test_kanban_specify.py`, `tests/hermes_cli/test_kanban_pr_acceptance.py`, `tests/hermes_cli/test_kanban_pr_acceptance_refusals.py`, `tests/gateway/test_kanban_dispatcher_cadence.py`, `tests/gateway/test_session_kanban_review_skill.py`.
 
 ## Required behavior
 
+- The embedded dispatcher keeps its 60 s cadence when the gateway loop's default thread pool
+  is saturated. Its reap, auto-decompose and tick hops run on a private single-thread executor,
+  because turn housekeeping can park every default worker on the state.db writer mutex and a hop
+  queued behind them waited minutes (reap gaps p90 387 s, max 1,167 s on 2026-12-04). Ticks run at
+  a fixed rate, so a tick's own duration counts toward the interval (an overrunning tick is
+  followed by the next at once). The boot delay sits inside the lock's
+  `finally`, so cancellation before the first tick still releases the dispatcher lock. With psutil present,
+  `_pid_alive` skips the macOS `ps` fork: `_pid_exists` already reports zombies dead.
 - Triage specification keeps plain `Done when:`, `Proof:` and `Workspace project:`
   lines and named approval/amendment blocks from the card body, including text
   beyond the prompt's length limit. A conflicting rewrite keeps the original
@@ -30,7 +38,7 @@ Contract tests: `tests/hermes_cli/test_kanban_host_cap.py`, `tests/hermes_cli/te
   cooldown spaces the next attempt. An unknown receipt, lost channel, or timed-out persistence
   acknowledgement is not startup proof. A matching bound interpreter's durable result can
   resolve an unknown receipt without inventing a successful run.
-- Worker exits reporting `gateway restarted or became unavailable` or `Kanban owner refused: storage_unavailable` use the existing storage-transient cooldown and 5-consecutive-retry limit. They do not trip or contribute to a systemic burst. A plain `Kanban execution unknown; retained by owner` stays charged and is not auto-replayed as infrastructure. Regression: `tests/hermes_cli/test_kanban_gateway_loss_infrastructure.py`.
+- A worker that exits reporting `gateway restarted or became unavailable` or `Kanban owner refused: storage_unavailable` uses the storage-transient cooldown and 5-consecutive-retry limit only when its run has no `owner_admitted`, `worker_bound`, `worker_result` or `worker_lost` event. The owner writes `owner_admitted` in the claim-check transaction before it submits, and the crash sweep releases the claim under the same board write lock, so a run without it never started. The text alone is never replay proof: an admitted turn the gateway lost prints the same words with `Do not resend the turn`, and it stays an ordinary charged crash, as does a plain `Kanban execution unknown; retained by owner`. Regression: `tests/hermes_cli/test_kanban_gateway_loss_infrastructure.py`.
 - A `completed` or `review_requested` wake carries the run's full summary (the task result for
   legacy rows), up to 16,000 characters with a pointer to `hermes kanban show` for the rest, and
   its guidance precedes the handoff. The event payload keeps its 400-character first line, which
@@ -65,9 +73,44 @@ Contract tests: `tests/hermes_cli/test_kanban_host_cap.py`, `tests/hermes_cli/te
   head, with a `merge_commit_sha` on that base branch. An open PR or missing merge evidence stays
   refused. A non-string `metadata.published_pr` is refused with a plain reason, not as an
   unavailable-evidence infrastructure error. Brian approved this on 2026-12-02 (issue #6328).
+- A worktree card with no `workspace_path`, no project repo and no board `default_workdir` is
+  refused before the insert, on every create path: `create_task` (CLI, `kanban_create`, dashboard,
+  swarm) and decomposed children, whose whole fan-out aborts. The message is the one spawn gives,
+  naming `--workspace worktree:<absolute-repo-path>`. Such cards used to be accepted and then fail
+  both spawn attempts hours later (4 cards on 2026-12-04 and 2026-12-05, Kanban card `t_ab5b3be2`).
+  Setting a board `default_workdir` is not the fix here, since one anchor would misroute cards for
+  other repos. Scratch and dir creation are unchanged. Regression:
+  `tests/hermes_cli/kanban_db/test_worktree_anchor.py`. Upstream report
+  NousResearch/hermes-agent#159047 (its PR #159048 closed unmerged).
+- `kanban.review_skill` (default `sdlc-review`) names the skill the review lane force-loads, at
+  both the dispatcher's review lane and the gateway Kanban policy. A profile that opts out of
+  bundled skills (`.no-bundled-skills`) has no `sdlc-review`, so every review run died at startup
+  with `kanban_skills_unavailable`. Brian chose on 2026-12-05 to load his own `review` skill
+  instead of turning bundled skills back on (Kanban card `t_d48c7e60`). Offered upstream; retire
+  when upstream ships an equivalent key.
+- With `kanban.launch_check.enabled`, a ready or review card launches only when 1 model on its
+  chain has usage its level may spend (`hermes_cli/kanban_launch_check.py`). Levels sit on the
+  numeric priority: P0 200, P1 150, P2 50, P3 0, P4 -50. P0 and P1 may spend the reserve, and their
+  turns send the `interactive` request class so CLIProxyAPI's floor admits them. P2 to P4 launch
+  only above the weekly reserve and the 5-hour share held back for chats. P4 launches only on
+  usage about to expire or at night. Usage comes from the shared cooldown store (429 resets,
+  overload pauses) and CLIProxyAPI's management auth-files. A card with no usable model parks
+  `scheduled` until the earliest reset with reason `launch_check`. It wakes when the 5-minute
+  recheck sees its pool back, when its priority is raised, or at the reset. A card waiting on
+  another lends it its higher priority in dispatch order and in the check. A walled pin waits for a
+  reset within 15 minutes, else it is released for the mapping chain. A pin needs a 1-line reason and
+  clears at completion. Brian asked for this on 2026-12-08 after 15,158 of 20,333 launches in 7
+  days ended rate-limited (Kanban card `t_eec61a5e`). Regression:
+  `tests/hermes_cli/kanban_db/test_launch_check.py`.
+- Reject literal template contracts on creation. An explicit CLI correction of a
+  non-terminal card records both values, and a concurrent completion must recheck
+  the contract before writing `done`. Upstream [placeholder fix](https://github.com/NousResearch/hermes-agent/pull/143909)
+  and [edit request](https://github.com/NousResearch/hermes-agent/issues/121391) are
+  separate efforts. Keep the fork behavior until both are covered upstream.
+  Regression: `tests/hermes_cli/test_kanban_completion_contract_fix.py`.
 
 ## Scope and retirement
 
 The source delta extends the existing `kanban.*` dispatch settings and dispatcher accounting. It
-adds no configuration keys, schema or services. Retire a bullet when upstream ships the same
+adds 2 configuration keys (`kanban.review_skill`, `kanban.launch_check`) and no schema or services. Retire a bullet when upstream ships the same
 behavior. Rollback is a source revert.

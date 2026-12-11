@@ -185,7 +185,10 @@ class SessionUsageMixin:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     return False
+                waited_from = time.monotonic()
                 self._token_queue_cond.wait(remaining)
+                from agent.turn_timing import add_wait
+                add_wait("token_flush", time.monotonic() - waited_from)
         if batch:
             return self._apply_claimed_batch(batch)
         return True

@@ -52,6 +52,7 @@ from agent.redact_vault_values import (  # re-exported: callers import these fro
     has_any_vault_date_components,
     has_vault_date_components,
     has_vault_scoped_components,
+    mark_vault_card_tab,
     mark_vault_protected_tab,
     redact_registered_vault_number,
     redact_registered_vault_snapshot,

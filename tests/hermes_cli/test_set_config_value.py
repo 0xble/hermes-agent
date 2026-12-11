@@ -118,6 +118,39 @@ class TestGatewayPlatformsPrefixRedirect:
         assert loaded == {"platforms": {"telegram": {"enabled": False}}}
 
 
+def test_model_set_does_not_claim_success_without_effective_readback(
+    _isolated_hermes_home, monkeypatch, capsys,
+):
+    from hermes_cli import config
+
+    config.set_config_value("model.default", "original-model")
+    capsys.readouterr()
+    # A backend which accepted the call without publishing the requested value.
+    monkeypatch.setattr(config, "_write_user_config", lambda *_: None)
+
+    with pytest.raises(SystemExit) as failure:
+        config.set_config_value("model.default", "requested-model")
+
+    assert failure.value.code == 1
+    output = capsys.readouterr()
+    assert "✓ Set" not in output.out
+    assert "could not verify" in output.err.lower()
+    assert config.load_config()["model"]["default"] == "original-model"
+
+
+@pytest.mark.parametrize(("key", "value", "loaded"), [
+    ("model.default", "{provider: p, model: m}", "m"),
+    ("model.provider", "2", "2"),
+])
+def test_model_set_verifies_against_the_loaded_canon(_isolated_hermes_home, capsys, key, value, loaded):
+    from hermes_cli import config
+
+    config.set_config_value(key, value)
+
+    assert "✓ Set" in capsys.readouterr().out
+    assert config.load_config()["model"][key.split(".", 1)[1]] == loaded
+
+
 class TestConfigYamlRouting:
     """Regular config keys should go to config.yaml, NOT .env."""
 

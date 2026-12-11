@@ -69,11 +69,16 @@ _CRON_AUTO_DELIVER_PLATFORM = ContextVar("HERMES_CRON_AUTO_DELIVER_PLATFORM", de
 _CRON_AUTO_DELIVER_CHAT_ID = ContextVar("HERMES_CRON_AUTO_DELIVER_CHAT_ID", default=_UNSET)
 _CRON_AUTO_DELIVER_THREAD_ID = ContextVar("HERMES_CRON_AUTO_DELIVER_THREAD_ID", default=_UNSET)
 
+# Job id of the cron run this context executes. _UNSET = not a cron run (or legacy env
+# fallback); a job id binds only for the run's own scope, so a terminal/tool subprocess
+# can attribute its session to the job instead of guessing from the session title.
+_CRON_JOB_ID = ContextVar("HERMES_CRON_JOB_ID", default=_UNSET)
+
 # Legacy env-var name -> ContextVar for get_session_env (_SESSION_ASYNC_DELIVERY deliberately
 # absent: it is a bool capability, read via async_delivery_supported).
 _VAR_MAP = {var.name: var for var in (
     *_SESSION_VARS, _CRON_AUTO_DELIVER_PLATFORM, _CRON_AUTO_DELIVER_CHAT_ID,
-    _CRON_AUTO_DELIVER_THREAD_ID,
+    _CRON_AUTO_DELIVER_THREAD_ID, _CRON_JOB_ID,
 )}
 
 
@@ -226,7 +231,7 @@ def source_route_metadata(source: Any, metadata: dict | None) -> dict | None:
     return {**(metadata or {}), **anchors} if anchors else metadata
 
 
-_TURN_ORIGINS = frozenset({"user", "relay", "process", "goal_loop", "cron", "unknown"})
+_TURN_ORIGINS = frozenset({"user", "relay", "process", "goal_loop", "cron", "kanban", "unknown"})
 
 
 def set_session_vars(
@@ -272,6 +277,16 @@ def normalize_turn_origin(value: object) -> str:
 def set_turn_origin(turn_origin: str) -> None:
     """Bind this task's turn provenance after ``set_session_vars``; unknown values default-deny."""
     _TURN_ORIGIN.set(normalize_turn_origin(turn_origin))
+
+
+@contextmanager
+def turn_origin_scope(turn_origin: str) -> Iterator[None]:
+    """Bind provenance around a worker turn without changing the surrounding session."""
+    token = _TURN_ORIGIN.set(normalize_turn_origin(turn_origin))
+    try:
+        yield
+    finally:
+        _TURN_ORIGIN.reset(token)
 
 
 def bound_turn_origin() -> str:

@@ -20,25 +20,33 @@ from tests.waiting import wait_until
 pytestmark = pytest.mark.platforms("posix")
 
 _OWNER = r'''
-import json, os, sys, threading, time
+import json, os, shlex, sys, threading, time
 from pathlib import Path
 root, role = Path(sys.argv[1]), sys.argv[2]
 from tools.process_registry import process_registry
 from tools.environments.local import LocalEnvironment
 if role.startswith("recovering"):
     process_registry.recover_from_checkpoint()
+
+def publish_pid(marker):
+    # Redirect creates an empty file before echo writes it. Publish by rename,
+    # as for the final owner receipt, so exists() means a PID is ready to read.
+    final = shlex.quote(str(marker))
+    pending = shlex.quote(str(marker.with_suffix(marker.suffix + ".tmp")))
+    return f"echo $! > {pending} && mv {pending} {final}"
+
 ids = {}
 for name, kwargs in (("job", {}), ("pty_job", {"use_pty": True}), ("persisted_job", {"persist_on_release": True})):
     marker = root / f"{role}.{name}"
     # A job that ignores SIGHUP (nohup'd servers): a PTY hangup alone does not stop it.
-    s = process_registry.spawn_local(f"trap '' HUP; sleep 120 & echo $! > {marker}; wait", cwd=str(root), **kwargs)
+    s = process_registry.spawn_local(f"trap '' HUP; sleep 120 & {publish_pid(marker)}; wait", cwd=str(root), **kwargs)
     wait_until = time.time() + 30
     while not marker.exists() and time.time() < wait_until:
         time.sleep(0.05)
     ids[name] = [s.pid, int(marker.read_text().strip())]
 env = LocalEnvironment(cwd=str(root), timeout=600)
 fg = root / f"{role}.fg"
-threading.Thread(target=env.execute, args=(f"sleep 120 & echo $! > {fg}; wait",), daemon=True).start()
+threading.Thread(target=env.execute, args=(f"sleep 120 & {publish_pid(fg)}; wait",), daemon=True).start()
 wait_until = time.time() + 30
 while not fg.exists() and time.time() < wait_until:
     time.sleep(0.05)

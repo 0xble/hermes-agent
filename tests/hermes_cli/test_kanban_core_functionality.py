@@ -1020,11 +1020,11 @@ def test_gateway_dispatcher_disables_corrupt_board_without_traceback(
             )
         raise sqlite3.DatabaseError("file is not a database")
 
-    async def _to_thread(fn, *args, **kwargs):
+    async def _to_thread(fn, *args, executor=None):
         # Two calls per tick (zombie reap + dispatch). Admission telemetry
         # travels with the dispatch result; there is no second queue scan.
         calls["to_thread"] += 1
-        result = fn(*args, **kwargs)
+        result = fn(*args)
         if calls["to_thread"] >= 4:
             runner._running = False
         return result
@@ -1033,7 +1033,7 @@ def test_gateway_dispatcher_disables_corrupt_board_without_traceback(
         return None
 
     monkeypatch.setattr(_kbc, "connect", _connect)
-    monkeypatch.setattr("gateway.run.asyncio.to_thread", _to_thread)
+    monkeypatch.setattr("gateway.kanban_watchers._to_thread_process_service", _to_thread)
     monkeypatch.setattr("gateway.run.asyncio.sleep", _sleep)
 
     with caplog.at_level(logging.ERROR, logger="gateway.run"):

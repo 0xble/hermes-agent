@@ -33,8 +33,9 @@ missing, unsupported, and conflicting labels remain missing without selection.
 Wrapping-label evidence excludes descendant widget state (button text and select
 options), so `Expiration month` remains classifiable when its trigger displays `MM`.
 
-The existing Camofox evaluate route discovers direct processor frames using an
-exact-origin allowlist. Opaque IDs bind the current merchant and processor
+The existing Camofox evaluate route discovers processor frames using an
+exact-origin allowlist (Stripe, Braintree, Adyen, Vantiv eProtect, Google
+Payments), including processor frames nested only inside processor frames. Opaque IDs bind the current merchant and processor
 documents, not iframe `src`; the mutation boundary checks origin and document
 identity and refuses navigation, detach, tab change, sandboxed/unapproved frames,
 tracing, redirects and insecure remote HTTP. No secret enters argv, plugin events,
@@ -42,6 +43,18 @@ traces, errors, or public receipts. The companion service is required for hosted
 fields: [Camofox PR54](https://github.com/0xble/camofox-browser/pull/54), merged
 as `58f1d0a9fcde563eaf7902de4afcc75b67005b07`. Source merge does not deploy it
 or prove capability availability in the running companion.
+
+`browser_vault action=type_field` writes one card field from a handle into a
+snapshot ref through Camofox `/type` `mode=protected`
+([Camofox PR80](https://github.com/0xble/camofox-browser/pull/80)): the top-level
+origin is pinned, the ref's document must be the merchant or an allowed processor
+behind merchant or processor frames only, native expiry selects resolve one
+matching option, and the reply is only whether the field holds the value. It
+takes the same payment confirmation, once per card and page while activity continues,
+and asks again after 10 minutes idle. It refuses a ref
+that is not a card field of that kind. Card fills, `type_field` and typed card
+numbers mark the browser session so screenshots and vision refuse until the task
+ends, because pixels cannot be masked.
 
 Vault entry stays the first route. Authorized typed entry is the fallback defined
 by the separate [agent secret-entry policy](agent-secret-entry.md); this patch
@@ -79,6 +92,8 @@ Contract tests: `tests/tools/test_browser_vault_manager_card.py`
   `tests/agent/test_vault_onepassword_cards.py`
   `tests/tools/test_browser_vault_frames.py`
   `tests/tools/test_browser_vault_payment_controls.py`
+  `tests/tools/test_browser_vault_type_field.py`
+  `tests/tools/test_browser_card_pixels.py`
   `tests/tools/test_browser_vault_checkout_live.py`
 
 Use `scripts/run_tests.sh`. The required `test_browser_vault_checkout_live.py`

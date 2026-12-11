@@ -264,6 +264,8 @@ Header values routinely carry credentials — Hermes never logs them. `extra_hea
 
 **`hermes_request_class`** — set to `true` only on a named provider entry that points to your CLIProxyAPI URL. Hermes then sends `X-Hermes-Request-Class: interactive` on primary human turns (including retries and tool follow-ups) and `X-Hermes-Request-Class: background` on unattended turns, delegated work, and known background inference such as standalone compression, titles, and goal judging. A human steer or redirect makes the rest of an unattended turn interactive; if carried over as a new turn, it is also interactive. In-turn compression, MoA slots, and inbound image analysis follow the parent turn’s class. Titles remain background even when started from a human turn. Unknown provenance is interactive. This is a scheduling hint, not authorization, and does not change Hermes' admission or retry policy. Leave it unset on all direct providers. Do not also set this header in `extra_headers` or `model.default_headers`.
 
+Managed Kanban workers keep their existing request class unless `kanban.background_request_class` is explicitly `true`. That option classifies their dispatcher turns, including in-place retries and goal continuations, as background on opted-in proxy routes. Leave it off until the proxy’s background pacing and deferral behavior is verified for Kanban. It does not apply to standalone Kanban dispatch.
+
 ```yaml
 providers:
   openai-proxy:

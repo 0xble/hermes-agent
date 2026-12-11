@@ -190,6 +190,35 @@ def test_second_protected_job_is_logged_and_uses_general_fifo(clock_home, monkey
         release.set()
 
 
+def test_every_minute_cron_expression_uses_reserved_worker(clock_home, monkeypatch):
+    script = jobs.create_job(
+        prompt=None, schedule="* * * * *", deliver="local", script="minute.sh", no_agent=True)
+    frequent = make_job("* * * * *")
+    ordinary = make_job("every 10m")
+    for item in (script, frequent, ordinary):
+        set_due(item, clock_home.now)
+    started = {}
+
+    def run(item, **kw):
+        started[item["id"]] = threading.current_thread().name
+        return True
+
+    monkeypatch.setattr(scheduler, "run_one_job", run)
+    assert scheduler.tick(sync=True) == 3
+    assert started[frequent["id"]].startswith("cron-reserved")
+    assert started[script["id"]].startswith("cron-script")
+    assert started[ordinary["id"]].startswith("cron-parallel")
+
+
+@pytest.mark.parametrize(("expr", "frequent"), [
+    ("* * * * *", True), ("*/2 * * * *", True), ("* 9-17 * * 1-5", True),
+    ("*/3 * * * *", False), ("0,1 18 6,10 1,2,3,6,7,9,11 *", False), ("not a cron", False),
+])
+def test_cron_reservation_uses_typical_cadence(clock_home, expr, frequent):
+    admission._frequent_cron_cache.clear()
+    assert admission._frequent_cron_expr(expr) is frequent
+
+
 @pytest.mark.parametrize("inactive", [
     {"enabled": False}, {"state": "paused"}, {"paused_at": "2030-01-01T00:00:00+00:00"},
     {"state": "completed"}, {"state": "error"},

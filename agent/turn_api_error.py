@@ -18,7 +18,9 @@ import time
 from typing import Any, Dict, Optional
 
 from agent.api_error_summary import is_provider_stream_parse_error
-from agent.error_classifier import RETRYABLE_CLIENT_REASONS, FailoverReason, classify_api_error
+from agent.attended_reset_wait import wait_out_short_reset
+from agent.error_classifier import RETRYABLE_CLIENT_REASONS, TRANSIENT_REASONS, FailoverReason, classify_api_error
+from agent.retry_budget import record_failed_attempt, retry_refused
 from agent.route_verdicts import route_visit
 from agent.turn_overflow import recover_from_overflow
 from agent.turn_recovery import (
@@ -198,6 +200,20 @@ def handle_api_error(
         logger.info("billing error from pooled proxy, retrying once on same route")
         return _verdict("continue")
 
+    # A retry-owner Kanban worker owns CPA's typed pre-send defer: no in-turn retry, rotation or
+    # fallback (another route would leave the admitted family). The run ends as a neutral requeue
+    # and the next claim resumes the durable checkpoint (agent/kanban_defer.py).
+    if getattr(agent, "_quota_retry_owner", None) is not None:
+        from agent.kanban_defer import typed_defer
+        defer = typed_defer(api_error)
+        if defer is not None:
+            logger.info("kanban turn deferred by CPA: %s (retry after %s)", defer["code"], defer["retry_after"])
+            return _verdict("return", {
+                "final_response": None, "messages": messages, "api_calls": api_call_count,
+                "completed": False, "failed": True, "error": f"deferred before send: {defer['code']}",
+                "failure_reason": "quota_deferred", "failure_retryable": False, "quota_defer": defer,
+            })
+
     if getattr(agent, "_turn_independent_attempt_active", False) is True:
         from agent.fallback_endpoint_domain import note_endpoint_failure
         note_endpoint_failure(agent, classified)
@@ -255,6 +271,10 @@ def handle_api_error(
         agent, classified, error_message=error_msg,
         declared_wait=provider_declared_wait_seconds(api_error, error_context),
     )
+    # Count this failure in the turn-wide outage ledger before any routing: an eager transport
+    # fallback below returns before the settle path, and its failures belong to the same outage.
+    from agent.turn_recovery_autorecover import record_transient_outage_attempt
+    record_transient_outage_attempt(agent, classified)
 
     _ce = route_classified_error(
         agent, api_error, classified, _retry, error_msg=error_msg, error_context=error_context,
@@ -311,7 +331,7 @@ def handle_api_error(
         conversation_history=conversation_history, approx_tokens=approx_tokens,
         retry_count=retry_count, max_retries=max_retries, compression_attempts=compression_attempts,
         api_call_count=api_call_count, current_turn_user_idx=current_turn_user_idx,
-        hold_noninteractive_transient=hold_noninteractive_transient,
+        hold_noninteractive_transient=hold_noninteractive_transient, outage_recorded=True,
     )
     active_system_prompt = _ue.active_system_prompt
     retry_count = _ue.retry_count
@@ -330,6 +350,19 @@ def exceeds_retry_wait_cap(agent: Any, api_error: Any) -> bool:
     from agent.retry_utils import provider_retry_after_seconds
     retry_after = provider_retry_after_seconds(api_error)
     return retry_after is not None and retry_after > cap
+
+
+def quota_reset_outlasts_retry_wait(api_error: Any, classified: Any) -> bool:
+    """True when a quota wall (a billing verdict, or a 429 naming a plan usage window) resets
+    later than one capped retry wait (``RETRY_AFTER_CAP_S``) can reach. Each retry would sleep the
+    full cap and meet the same wall, so the route is spent for this turn: move to the next chain
+    entry now, or end the turn naming the reset. A reset inside the cap is still waited out."""
+    from agent.retry_utils import RETRY_AFTER_CAP_S, provider_retry_after_seconds
+    from agent.turn_recovery import _usage_window_as_quota_wall
+    reason = getattr(getattr(classified, "reason", None), "value", None)
+    reason, reset_in = _usage_window_as_quota_wall(
+        api_error, classified, reason, provider_retry_after_seconds(api_error))
+    return reason == "billing" and reset_in is not None and reset_in > RETRY_AFTER_CAP_S
 
 
 # Gateway/capacity statuses a pending fallback may take over from after one short retry. Other
@@ -438,6 +471,7 @@ def settle_unrecovered_error(  # health: allow CC -- preserves the ordered recov
     active_system_prompt: Any, conversation_history: Any, approx_tokens: Any, retry_count: Any,
     max_retries: Any, compression_attempts: Any, api_call_count: Any, error_context: Any = None,
     current_turn_user_idx: Any = None, hold_noninteractive_transient: Optional[bool] = None,
+    outage_recorded: bool = False,
 ) -> UnrecoveredErrorVerdict:
     """Decide the fate of an API error that every recovery chain declined: local validation /
     non-retryable client errors (provider stale-credential self-heal first, then fallback, then a
@@ -446,7 +480,8 @@ def settle_unrecovered_error(  # health: allow CC -- preserves the ordered recov
     treated as non-retryable (#31273).
 
     ``hold_noninteractive_transient`` is the caller's once-per-error window decision; ``None``
-    (direct callers) computes it here."""
+    (direct callers) computes it here. ``outage_recorded`` likewise says the caller already
+    counted this failure in the turn-wide outage ledger."""
     from agent.conversation_loop import _arm_fallback_restart, _credential_refresh_profile
     from agent.provider_route_hooks import ask_on_error_path
     from agent.fallback_cooldown import (
@@ -467,6 +502,21 @@ def settle_unrecovered_error(  # health: allow CC -- preserves the ordered recov
                 agent, reason=classified.reason,
                 reset_at=error_context.get("reset_at") if isinstance(error_context, dict) else None,
             )
+
+    def _wait_out() -> Optional[UnrecoveredErrorVerdict]:
+        nonlocal active_system_prompt, retry_count, compression_attempts
+        w = wait_out_short_reset(
+            agent, api_error, classified, _retry, error_context=error_context, messages=messages,
+            conversation_history=conversation_history, api_call_count=api_call_count,
+            api_messages=api_messages, active_system_prompt=active_system_prompt)
+        if w is None:
+            return None
+        active_system_prompt = w.get("active_system_prompt", active_system_prompt)
+        if w["action"] == "continue":
+            retry_count = compression_attempts = 0
+        elif w["action"] == "return":
+            _settle_primary_exit()
+        return _verdict(w["action"], w.get("result"))
 
     if hold_noninteractive_transient is None:
         hold_noninteractive_transient = hold_noninteractive_transient_retry(
@@ -548,6 +598,9 @@ def settle_unrecovered_error(  # health: allow CC -- preserves the ordered recov
                 active_system_prompt = _arm_fallback_restart(agent, api_messages, active_system_prompt, _retry)
                 retry_count = compression_attempts = 0
                 return _verdict("break")
+        # A quota wall that reopens within the attended wait budget is waited out, not reported (#7049).
+        if classified.reason == FailoverReason.billing and (_w := _wait_out()) is not None:
+            return _w
         # Terminal from here: collapse the continuation trail once, before the persist.
         _notify_billing_exhausted(agent, classified)
         _settle_primary_exit()
@@ -560,12 +613,40 @@ def settle_unrecovered_error(  # health: allow CC -- preserves the ordered recov
         ))
 
     over_wait_cap = exceeds_retry_wait_cap(agent, api_error)
+    if not over_wait_cap and quota_reset_outlasts_retry_wait(api_error, classified):
+        logger.info("%sQuota wall resets past the retry wait cap: not waiting on this route", agent.log_prefix)
+        over_wait_cap = True
+    # Host-wide retry budget (gRPC A6 throttling): a failed retry charges this endpoint's shared
+    # bucket, and once it is spent no process on the host retries the endpoint, so an outage costs
+    # one attempt per turn instead of several. Same exit as ``over_wait_cap``.
+    record_failed_attempt(agent, classified, retry_count=retry_count)
+    if not over_wait_cap and retry_refused(agent, classified):
+        agent._buffer_diagnostic_status("⚠️ Provider is failing for every session — not retrying it now")
+        over_wait_cap = True
     if over_wait_cap:
         # The route owner would rather move on than sit out this cooldown: settle now as an
         # exhausted attempt so its own fallback runs in seconds instead of after the wait. The
         # transport rebuild, the auto-recovery ladder and the unattended same-provider hold
         # below would each restart or park the attempt, so all three are skipped too.
         max_retries = retry_count
+        hold_noninteractive_transient = False
+
+    # Turn-wide outage bound: count every transient failure from the first, across routes,
+    # retries, rebuilds and ladder cycles. Once spent, the current route gets no repeat attempt,
+    # rebuild or unattended hold (an untried fallback route still gets its one attempt) and the
+    # ladder declines, so an all-routes connect outage ends in minutes, not routes x retries x
+    # cycles x per-attempt timeout.
+    from agent.turn_recovery_autorecover import (
+        outage_bound_exceeded, outage_remaining_seconds, record_outage_attempt, recovery_totals,
+    )
+    outage_open = classified.reason in TRANSIENT_REASONS
+    bound_spent = False
+    if outage_open:
+        if not outage_recorded:
+            record_outage_attempt(agent)
+        bound_spent = outage_bound_exceeded(agent)
+    if bound_spent:
+        retry_count = max(retry_count, max_retries)
         hold_noninteractive_transient = False
 
     # Capacity/transport outages should not spend the provider's long Retry-After when another
@@ -606,12 +687,28 @@ def settle_unrecovered_error(  # health: allow CC -- preserves the ordered recov
         hold=hold_noninteractive_transient, over_wait_cap=over_wait_cap, error_message=error_msg,
     )
 
+    wait_time = 0.0
+    if retry_count < max_retries:
+        wait_time = compute_error_backoff(
+            agent, api_error, retry_count=retry_count, max_retries=max_retries,
+            is_rate_limited=is_rate_limited, is_zai_coding_overload=_is_zai_coding_overload,
+            base_url=_base, model=_model, retry_wait_cap=5.0 if fast_failover else None, classified=classified,
+        )
+        if hold_noninteractive_transient:
+            # Never back off past the window: the attempt after it ends must be the one that falls back.
+            wait_time = min(wait_time, noninteractive_transient_retry_remaining(agent))
+        if outage_open and wait_time >= outage_remaining_seconds(agent):
+            # The retry would start at or past the outage bound: settle as spent instead.
+            bound_spent = True
+            retry_count = max_retries
+
     if retry_count >= max_retries:
         # Before fallback, rebuild the primary client once per API call block for
         # transient transport errors (stale pool, TCP reset). Not after a spent unattended
         # window with a fallback pending: the route already had its recovery time.
         if (
-            not over_wait_cap and not skip_to_fallback and not fast_failover and not _retry.primary_recovery_attempted
+            not over_wait_cap and not skip_to_fallback and not fast_failover and not bound_spent
+            and not _retry.primary_recovery_attempted
             and agent._try_recover_primary_transport(api_error, retry_count=retry_count, max_retries=max_retries)
         ):
             _retry.primary_recovery_attempted = True
@@ -649,25 +746,24 @@ def settle_unrecovered_error(  # health: allow CC -- preserves the ordered recov
             elif _ladder["action"] == "return":
                 _settle_primary_exit()
             return _verdict(_ladder["action"], _ladder.get("result"))
+        # Last resort for a user-started chat: a briefly-out route comes back on its own (#7049).
+        if (_w := _wait_out()) is not None:
+            return _w
         _notify_billing_exhausted(agent, classified)
         _settle_primary_exit()
         _delivered = settle_delivered_partial(agent, messages, current_turn_user_idx)
+        _totals = {}
+        if outage_open:
+            _attempts, _wall_s = recovery_totals(agent)
+            _totals = {"recovery_attempts": int(_attempts), "recovery_wall_s": _wall_s}
         return _verdict("return", max_retries_exhausted_result(
             agent, api_error, classified, attempts=attempts_made, is_rate_limited=is_rate_limited,
             error_msg=error_msg, api_kwargs=api_kwargs, api_messages=api_messages,
             messages=messages, conversation_history=conversation_history,
             api_call_count=api_call_count, approx_tokens=approx_tokens, provider=_provider,
-            base_url=_base, model=_model, delivered=_delivered,
+            base_url=_base, model=_model, delivered=_delivered, **_totals,
         ))
 
-    wait_time = compute_error_backoff(
-        agent, api_error, retry_count=retry_count, max_retries=max_retries,
-        is_rate_limited=is_rate_limited, is_zai_coding_overload=_is_zai_coding_overload,
-        base_url=_base, model=_model, retry_wait_cap=5.0 if fast_failover else None,
-    )
-    if hold_noninteractive_transient:
-        # Never back off past the window: the attempt after it ends must be the one that falls back.
-        wait_time = min(wait_time, noninteractive_transient_retry_remaining(agent))
     # Same preserve-redirect rule as the invalid-response wait: a steering correction
     # must survive backoff, not die as "Operation interrupted".
     _interrupted = interruptible_backoff_sleep(

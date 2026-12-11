@@ -66,7 +66,6 @@ from hermes_cli.backup_restore import (
     _restore_destination_epoch,
     _restore_snapshot_entry,
     _safe_restore_db,
-    _set_config_path_value,
     _validate_backup_zip,
 )
 
@@ -1929,7 +1928,7 @@ def restore_cron_prompt_fields_if_degraded(
     empty prompt wearing its name.
 
     Mirrors the field-level pattern of
-    :func:`restore_config_model_settings_if_rewritten`: compare the live
+    :func:`find_config_model_settings_drift`: compare the live
     file against the pre-update snapshot taken minutes earlier by this same
     update run, and restore ONLY the ``prompt`` field of a live agent job
     whose id matches a snapshot job — never the whole record, never jobs the
@@ -2088,39 +2087,18 @@ def _read_raw_yaml_dict(path: Path) -> Optional[dict[str, Any]]:
     return data if isinstance(data, dict) else None
 
 
-def restore_config_model_settings_if_rewritten(
+def find_config_model_settings_drift(
     snapshot_id: str,
     hermes_home: Optional[Path] = None,
 ) -> Optional[dict[str, Any]]:
-    """Safety net for silent config.yaml model/MoA loss across ``hermes update``.
+    """Report model/MoA drift without overwriting newer settings.
 
-    Desktop update/repair cycles have been observed to rewrite user-set
-    ``model.provider``/``model.default`` and drop the ``moa:`` section
-    entirely (issue #64160; the macOS repair/relaunch variant rewrote a
-    pinned ``model.default`` to a transient composer pick). These keys are
-    consumed by the gateway and unattended cron jobs too, so a rewrite
-    silently changes paid inference behavior machine-wide.
-
-    Mirrors :func:`restore_cron_jobs_if_emptied`: compare the *current*
-    config against the pre-update snapshot taken minutes earlier by this
-    same update run, and restore only the protected keys — never the whole
-    file — when a value the user had set was changed or dropped. Everything
-    the update legitimately wrote (version stamps, new sections) is left in
-    place.
-
-    Args:
-        snapshot_id: The pre-update quick-snapshot id (from
-            :func:`create_quick_snapshot`).
-        hermes_home: Override for the Hermes home directory (tests/siblings).
-
-    Returns:
-        ``None`` when no action was taken (the common, healthy path). On a
-        successful restore, ``{"restored": True, "keys": [...],
-        "snapshot_id": ...}`` so the caller can warn the user.
+    A snapshot can reveal Desktop repair drift (#64160), but cannot tell
+    whether the change was a repair or a deliberate edit. Report only key names.
     """
     if not snapshot_id:
         return None
-    if not supports_file_tooling():  # Remote Config: never write a LOCAL snapshot's values to the plane
+    if not supports_file_tooling():  # Remote Config: a LOCAL snapshot does not describe the plane
         return None
 
     home = hermes_home or get_hermes_home()
@@ -2136,55 +2114,23 @@ def restore_config_model_settings_if_rewritten(
         # user should see rather than have papered over (matches the cron net).
         return None
 
-    restored_keys: list[str] = []
-    for dotted in _PROTECTED_CONFIG_PATHS:
-        snap_val = _get_config_path_value(snap, dotted)
-        if snap_val in (None, "", {}, []):
-            continue  # user never set it — nothing to protect
-        live_val = _get_config_path_value(live, dotted)
-        if live_val == snap_val:
-            continue
-        _set_config_path_value(live, dotted, snap_val)
-        restored_keys.append(".".join(dotted))
-
-    if not restored_keys:
-        return None
-
-    try:
-        from hermes_cli.config import atomic_config_write
-
-        atomic_config_write(live_path, live)
-    except (OSError, PermissionError) as exc:
-        logger.error(
-            "config.yaml model settings were rewritten during update but "
-            "auto-restore failed: %s",
-            exc,
-        )
-        return None
-
-    logger.warning(
-        "Restored user config value(s) %s from pre-update snapshot %s — "
-        "the update flow rewrote them (#64160)",
-        ", ".join(restored_keys),
-        snapshot_id,
-    )
-    return {"restored": True, "keys": restored_keys, "snapshot_id": snapshot_id}
+    changed_keys = [
+        ".".join(dotted)
+        for dotted in _PROTECTED_CONFIG_PATHS
+        if (snap_val := _get_config_path_value(snap, dotted)) not in (None, "", {}, [])
+        and _get_config_path_value(live, dotted) != snap_val
+    ]
+    return {"keys": changed_keys, "snapshot_id": snapshot_id} if changed_keys else None
 
 
-def restore_config_model_settings_all_profiles(
+def find_config_model_settings_drift_all_profiles(
     profile_snapshots: dict[str, str],
     invoking_home: Optional[Path] = None,
 ) -> list[dict[str, Any]]:
-    """Run the config model-settings safety net for every sibling profile.
-
-    Same contract as :func:`restore_cron_jobs_all_profiles`: each profile's
-    live ``config.yaml`` is compared against ITS OWN same-generation
-    pre-update snapshot. Returns one result dict per restored profile, each
-    with a ``profile`` key added. Never raises.
-    """
-    restored: list[dict[str, Any]] = []
+    """Compare each sibling config against its own pre-update snapshot."""
+    drifted: list[dict[str, Any]] = []
     if not profile_snapshots:
-        return restored
+        return drifted
     home = invoking_home or get_hermes_home()
     by_name = dict(_sibling_profile_homes(home))
     for name, snap_id in profile_snapshots.items():
@@ -2192,20 +2138,37 @@ def restore_config_model_settings_all_profiles(
         if profile_home is None:
             continue
         try:
-            result = restore_config_model_settings_if_rewritten(
+            result = find_config_model_settings_drift(
                 snap_id, hermes_home=profile_home
             )
-        except Exception as exc:
+        except OSError as exc:
             logger.debug(
-                "Config model-settings restore check for profile %s failed: %s",
+                "Config model-settings drift check for profile %s failed: %s",
                 name,
                 exc,
             )
             continue
         if result:
             result["profile"] = name
-            restored.append(result)
-    return restored
+            drifted.append(result)
+    return drifted
+
+
+def restore_config_model_settings_if_rewritten(
+    snapshot_id: str,
+    hermes_home: Optional[Path] = None,
+) -> Optional[dict[str, Any]]:
+    # Shim to stop the old updater doing work until relaunch. None, not the drift dict:
+    # an old updater prints "restored <keys>" for any truthy result.
+    return None
+
+
+def restore_config_model_settings_all_profiles(
+    profile_snapshots: dict[str, str],
+    invoking_home: Optional[Path] = None,
+) -> list[dict[str, Any]]:
+    # Shim to stop the old updater doing work until relaunch. Nothing was restored.
+    return []
 
 
 def restore_cron_jobs_all_profiles(
