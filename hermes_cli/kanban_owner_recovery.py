@@ -366,6 +366,11 @@ def apply_attempt_note(conn, task_id, pid, dead, *, exit_code=None) -> None:
             # bounded by the same streak cap as other host-transient losses. A bare EOF stays
             # charged: the pipe closing says nothing about whether the worker started.
             kanban_db_dispatch._mark_storage_transient(conn, task_id, dead, unstarted=True)
+        elif lost.get("reason") == "managed_worker_failed" and kanban_db_dispatch._OWNER_DEADLINE_RE.search(dead.error_text or ""):
+            # The turn ran, but its owner link outlived the retry deadline while the gateway stayed up
+            # (one stalled writer lock fails every live worker at once). The loss is the host's, so it is
+            # re-queued without a charge, bounded by the same streak cap.
+            kanban_db_dispatch._mark_storage_transient(conn, task_id, dead, owner_deadline=True)
     if not restart and _proven_startup_loss(conn, task_id, lost, dead):
         dead.infrastructure = True
         dead.event_payload["infrastructure"] = True
