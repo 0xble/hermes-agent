@@ -147,6 +147,53 @@ def test_a_journal_held_by_a_live_owner_is_skipped(tmp_path, monkeypatch):
         f.db.close()
 
 
+def test_an_entry_appended_after_the_scan_is_never_cleared_by_a_stale_delivered_verdict(fleet, tmp_path, monkeypatch):
+    from hermes_cli import sessions_reconcile_outboxes as mod
+    _, paths = fleet
+    real_scan = mod._scan_store
+
+    def scan_then_successor_appends(store, conn):
+        found = real_scan(store, conn)
+        journal = json.loads(paths['delivered'].read_text())  # a successor adopts and queues an unsent entry
+        journal['pending'].append({'sequence': journal['next_sequence'], 'operation': 'usage.main',
+                                   'payload': {'input_tokens': 7}})
+        journal['next_sequence'] += 1
+        paths['delivered'].write_text(json.dumps(journal))
+        return found
+
+    monkeypatch.setattr(mod, '_scan_store', scan_then_successor_appends)
+    report = _run(tmp_path, monkeypatch, apply=True, delivered_only=True)
+    assert report['applied'] == {}  # the fresh verdict is quarantine, which delivered-only never touches
+    appended = json.loads(paths['delivered'].read_text())
+    assert [e['sequence'] for e in appended['pending']] == [1, 2]
+
+    monkeypatch.setattr(mod, '_scan_store', real_scan)
+    again = _run(tmp_path, monkeypatch, apply=True)  # a full apply moves it, byte for byte, never wipes it
+    moved = list((tmp_path / 'worker-outbox-quarantine').glob('*/delivered/pending.json'))
+    assert again['applied'] == {'quarantine': 3} and json.loads(moved[0].read_text()) == appended
+
+
+def test_dry_run_never_creates_or_writes_a_lock_file(fleet, tmp_path, monkeypatch):
+    _, paths = fleet
+    lock = paths['delivered'].parent / 'owner.lock'
+    lock.unlink()
+    _run(tmp_path, monkeypatch)
+    assert not lock.exists()
+    report = _run(tmp_path, monkeypatch, apply=True, delivered_only=True)
+    assert report['applied'] == {'delivered': 1} and lock.exists()  # apply takes the lock it acts under
+
+
+def test_a_symlinked_owner_lock_is_never_followed_or_acted_on(fleet, tmp_path, monkeypatch):
+    _, paths = fleet
+    lock = paths['delivered'].parent / 'owner.lock'
+    lock.unlink()
+    lock.symlink_to(tmp_path / 'elsewhere')
+    before = paths['delivered'].read_bytes()
+    report = _run(tmp_path, monkeypatch, apply=True)
+    assert _verdicts(report)['delivered'] == 'in_use' and paths['delivered'].read_bytes() == before
+    assert not (tmp_path / 'elsewhere').exists()
+
+
 def test_a_missing_state_db_proves_nothing(tmp_path, monkeypatch):
     journal = outbox_dir(tmp_path, 'orphan') / 'pending.json'
     journal.parent.mkdir(parents=True)

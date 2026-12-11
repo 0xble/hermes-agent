@@ -32,13 +32,27 @@ QUARANTINE_DIRNAME = "worker-outbox-quarantine"
 _LIVE_STATUSES = ("registered", "running", "unknown")
 
 
-def _lock_probe(journal: Path):
-    """The journal's owner lock held non-blocking, ``None`` if a live owner has it, ``False`` if none exists."""
+def _lock_probe(journal: Path, *, create: bool = False):
+    """The journal's owner lock held non-blocking.
+
+    Returns the held handle, ``None`` when a live owner holds it (or the lock path is a symlink, which is
+    never followed), and ``False`` when no lock file exists and ``create`` is off. A report-only run never
+    creates or writes a lock file; ``create`` is for the apply path, which must hold the lock to act.
+    """
     from gateway.status import _try_acquire_file_lock
     lock_path = journal.parent / "owner.lock"
-    if lock_path.is_symlink() or not lock_path.exists():
-        return False
-    handle = lock_path.open("a+", encoding="utf-8")
+    if lock_path.is_symlink():
+        return None
+    if not create:
+        if not lock_path.exists():
+            return False
+        if os.name == "nt" and lock_path.stat().st_size == 0:
+            return False  # the Windows lock helper writes into an empty file, which a dry run must not do
+    try:
+        fd = os.open(lock_path, os.O_RDWR | (os.O_CREAT if create else 0) | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    except OSError:
+        return None
+    handle = os.fdopen(fd, "a+", encoding="utf-8")
     if _try_acquire_file_lock(handle):
         return handle
     handle.close()
@@ -99,21 +113,48 @@ def _scan_store(store, conn: sqlite3.Connection) -> list[dict[str, Any]]:
     return findings
 
 
-def _apply_finding(finding: dict, run_dir: Path, delivered_only: bool) -> str | None:
-    """Act on one finding under its owner lock; returns the verdict applied, else ``None``."""
+def _open_state(store) -> sqlite3.Connection:
+    from hermes_cli.sqlite_safe_read import connect_tracked
+    from hermes_state_holders import read_only_db_uri
+    conn = connect_tracked(read_only_db_uri(store.db_path), uri=True, timeout=5.0, tracking_path=store.db_path)
+    conn.execute("SELECT 1 FROM worker_receipts LIMIT 1")
+    return conn
+
+
+def _apply_finding(store, finding: dict, run_dir: Path, delivered_only: bool) -> str | None:
+    """Act on one finding under its owner lock; returns the verdict applied, else ``None``.
+
+    The scan verdict is only a plan: a successor may have adopted the journal and appended unsent entries
+    since. The journal is therefore re-read and re-proven against state.db while the lock is held, and the
+    fresh verdict, not the planned one, decides what happens. A cleared journal never held an unproven entry.
+    """
     verdict = finding["verdict"]
     if verdict not in ("delivered", "quarantine") or (delivered_only and verdict != "delivered"):
         return None
+    from agent.runtime_session_journal import encode_journal, read_journal
+    from agent.runtime_session_store import WorkerPersistenceError
     journal_path = Path(finding["path"])
-    lock = _lock_probe(journal_path)
+    lock = _lock_probe(journal_path, create=True)
     if lock is None:
         finding["verdict"], finding["reason"] = "in_use", "a live owner holds the journal lock"
         return None
     try:
-        if verdict == "delivered":
-            from agent.runtime_session_journal import encode_journal, read_journal
-            from utils import atomic_write_bytes
+        try:
             journal = read_journal(journal_path, 4 * 1024 * 1024)
+            conn = _open_state(store)
+            try:
+                verdict, reason = _classify(conn, journal) if journal["pending"] else ("settled", "no pending entries")
+            finally:
+                conn.close()
+        except (WorkerPersistenceError, KeyError, TypeError, OSError, sqlite3.Error) as exc:
+            finding["verdict"], finding["reason"] = "unreadable", f"could not re-prove under the lock: {exc}"
+            return None
+        finding.update(verdict=verdict, reason=reason, entries=[
+            {"sequence": e.get("sequence"), "operation": e.get("operation")} for e in journal["pending"]])
+        if verdict not in ("delivered", "quarantine") or (delivered_only and verdict != "delivered"):
+            return None
+        if verdict == "delivered":
+            from utils import atomic_write_bytes
             journal["pending"] = []
             atomic_write_bytes(journal_path, encode_journal(journal, 4 * 1024 * 1024),
                                tmp_prefix=".pending-", mode=0o600, fsync_dir=True)
@@ -127,8 +168,8 @@ def _apply_finding(finding: dict, run_dir: Path, delivered_only: bool) -> str | 
             lock.close()
 
 
-def _confirm_lock_free(findings: list[dict]) -> None:
-    """Dry-run view of the lock: a held journal is reported in_use, never actionable."""
+def _report_in_use(findings: list[dict]) -> None:
+    """Report-only view of the lock: a held journal is reported in_use. Never creates or writes a lock."""
     for finding in findings:
         if finding["verdict"] in ("delivered", "quarantine"):
             lock = _lock_probe(Path(finding["path"]))
@@ -139,8 +180,6 @@ def _confirm_lock_free(findings: list[dict]) -> None:
 
 
 def reconcile(stores, *, apply: bool = False, delivered_only: bool = False) -> dict[str, Any]:
-    from hermes_cli.sqlite_safe_read import connect_tracked
-    from hermes_state_holders import read_only_db_uri
     findings: list[dict] = []
     skipped: list[dict] = []
     applied: dict[str, int] = {}
@@ -149,9 +188,7 @@ def reconcile(stores, *, apply: bool = False, delivered_only: bool = False) -> d
         if not (store.home / OUTBOX_DIRNAME).is_dir():
             continue
         try:
-            conn = connect_tracked(read_only_db_uri(store.db_path), uri=True, timeout=5.0,
-                                   tracking_path=store.db_path)
-            conn.execute("SELECT 1 FROM worker_receipts LIMIT 1")
+            conn = _open_state(store)
         except sqlite3.Error as exc:
             skipped.append({"profile": store.profile, "verdict": "state_db_unavailable", "reason": str(exc)})
             continue
@@ -159,11 +196,11 @@ def reconcile(stores, *, apply: bool = False, delivered_only: bool = False) -> d
             found = _scan_store(store, conn)
         finally:
             conn.close()
-        _confirm_lock_free(found)
+        _report_in_use(found)
         run_dir = store.home / QUARANTINE_DIRNAME / run_stamp
         for finding in found:
             if apply:
-                done = _apply_finding(finding, run_dir, delivered_only)
+                done = _apply_finding(store, finding, run_dir, delivered_only)
                 if done:
                     applied[done] = applied.get(done, 0) + 1
                     finding["applied"] = True
