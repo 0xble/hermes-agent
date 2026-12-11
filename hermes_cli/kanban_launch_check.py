@@ -66,8 +66,6 @@ DEFAULTS: dict[str, Any] = {
     "expiring_hours": 12,
     # A pinned model cooling down for longer than this falls back to the card's mapping chain.
     "pin_wait_seconds": 900,
-    # A route whose background admission is full parks its cards this long, then re-checks.
-    "congestion_pause_seconds": 120,
     # Read of proxy state that wakes parks whose pool came back. Launches nothing.
     "recheck_seconds": 300,
     # A park with no known reset re-checks after this long at the latest.
@@ -391,95 +389,36 @@ class Verdict:
     routes: list[dict[str, Any]] = field(default_factory=list)
     release_pin: bool = False
     overload_only: bool = False
-    calls: Optional[dict[str, Any]] = None
-    """On launch, the route the worker will call first: the chain head unless a cooldown on it
-    makes the worker start on its fallback. Its admission keys count this tick's launches."""
-
-
-def _first_called(judged: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
-    """The route a fresh worker calls first. A worker leaves a route before its first call only
-    when a shared cooldown is armed on it (``is_active``: a future reset or a live probe lease)
-    or, for a chain head with a fallback, the cooldown state is unreadable; a full admission
-    domain or a held reserve is not seen until that call, so the worker waits there instead."""
-    return next((item for item in judged if not item.get("cooled")), None)
 
 
 def _route_verdict(route: ChainRoute, level: str, cfg: Mapping[str, Any], now: float,
-                   files: Optional[list[dict[str, Any]]], night: bool,
-                   pending: Optional[Mapping[str, int]] = None, *,
-                   head_with_fallback: bool = False) -> dict[str, Any]:
-    from agent.background_admission import route_full
-    from agent.shared_primary_cooldown import is_active, read_cooldown
-    out: dict[str, Any] = {"provider": route.provider, "base_url": route.base_url, "model": route.model,
-                           "usable": True}
+                   files: Optional[list[dict[str, Any]]], night: bool) -> dict[str, Any]:
+    from agent.shared_primary_cooldown import read_cooldown
+    out: dict[str, Any] = {"provider": route.provider, "model": route.model, "usable": True}
     try:
         record = read_cooldown((route.provider, route.base_url, route.model))
     except OSError:
-        if head_with_fallback:
-            # A worker that cannot read cooldown state starts on its fallback, so it never calls
-            # the head: the head cannot authorize a launch, and its unknown state is no wall.
-            out.update(usable=False, cooled=True, unknown=True, reset_at=None,
-                       why="cooldown state unreadable")
-            return out
-        # A worker reads no cooldown for a head without a fallback, and an unreadable read
-        # never skips a fallback route, so the worker calls this route: judge it as uncooled.
         record = None
-    if record and is_active(record):
-        # The worker adopts the same predicate at start: a future reset or a live probe lease.
-        held = [t for t in (_epoch(record.get("reset_at")), _epoch(record.get("probe_until")))
-                if t is not None and t > now]
-        out.update(usable=False, reset_at=max(held) if held else None,
-                   why=str(record.get("reason") or "cooldown"), cooled=True)
+    reset = _epoch((record or {}).get("reset_at"))
+    if record and reset is not None and reset > now:
+        out.update(usable=False, reset_at=reset, why=str(record.get("reason") or "cooldown"))
         return out
-    # A worker calling this route first waits at background admission when it is full and is
-    # requeued after a minute, whatever its usage. Like an overload this is a short pause on
-    # that model, not quota.
-    if route_full(route.provider, route.base_url, route.model, pending=pending):
-        out["full"] = True
-        out["full_until"] = now + float(cfg.get("congestion_pause_seconds") or 120)
     pool = pool_for_model(cfg, route.model)
     if pool and files is not None:
         verdict = judge_pool(files, pool, route.model, level, cfg, now, night=night)
         if not verdict.usable:
             out.update(usable=False, reset_at=verdict.reset_at, why=verdict.detail)
-            return out
-    elif level == "P4" and not night:
+        return out
+    if level == "P4" and not night:
         # No usage reading for this pool: nothing shows its usage is about to expire.
         out.update(usable=False, reset_at=None, why="P4 runs only on expiring usage or at night")
-        return out
-    if out.get("full"):
-        out.update(usable=False, why="congested", reset_at=out["full_until"])
     return out
 
 
-def _judge_chain(routes: list[ChainRoute], level: str, cfg: Mapping[str, Any], now: float,
-                 files: Optional[list[dict[str, Any]]], night: bool,
-                 pending: Optional[Mapping[str, int]]) -> list[dict[str, Any]]:
-    return [_route_verdict(r, level, cfg, now, files, night, pending,
-                           head_with_fallback=(i == 0 and len(routes) > 1))
-            for i, r in enumerate(routes)]
-
-
-def _congested(called: Optional[dict[str, Any]], level: str, judged: list[dict[str, Any]],
-               reason: str) -> Optional[Verdict]:
-    """A short overload-style pause when the route the worker calls first is at its admission
-    limit: a free later route does not help, since nothing moves the worker off a full domain.
-    Applies when another route is usable or the called route has usage itself; a called route
-    that is also walled leaves the decision to the walls."""
-    if called is None or not called.get("full"):
-        return None
-    if called.get("why") != "congested" and not any(item["usable"] for item in judged):
-        return None
-    return Verdict(False, level, called["full_until"], reason, judged, overload_only=True)
-
-
 def check(task: Any, config: Mapping[str, Any], *, priority: Optional[int] = None,
-          now: Optional[float] = None,
-          pending: Optional[Mapping[str, int]] = None) -> Verdict:
+          now: Optional[float] = None) -> Verdict:
     """The launch decision for ``task`` at its (effective) ``priority``. Never raises: an
-    unreadable chain launches, as before the check existed. ``pending`` counts workers this
-    dispatcher tick already launched per admission key (``Verdict.calls``), which hold no
-    permit yet."""
+    unreadable chain launches, as before the check existed."""
     now = time.time() if now is None else now
     cfg = settings(config)
     level = level_for(getattr(task, "priority", 0) if priority is None else priority)
@@ -493,15 +432,13 @@ def check(task: Any, config: Mapping[str, Any], *, priority: Optional[int] = Non
     night = is_night(cfg, now)
     needs_cpa = any(pool_for_model(cfg, r.model) for r in routes)
     files = read_cpa_files(cfg, now=now) if needs_cpa else None
-    judged = _judge_chain(routes, level, cfg, now, files, night, pending)
-    if routes[0].pinned and not judged[0]["usable"] and not judged[0].get("unknown"):
+    judged = [_route_verdict(r, level, cfg, now, files, night) for r in routes]
+    if routes[0].pinned and not judged[0]["usable"]:
         reset = judged[0].get("reset_at")
         wait = float(cfg.get("pin_wait_seconds") or 0)
         if reset is not None and reset - now <= wait:
-            # A pin that is only overloaded or at its admission limit is a short pause, not a wall.
             return Verdict(False, level, reset, f"pinned {routes[0].model} resets in "
-                           f"{int(reset - now)}s; waiting for it", judged,
-                           overload_only=judged[0].get("why") in ("overloaded", "congested"))
+                           f"{int(reset - now)}s; waiting for it", judged)
         # The pin is a preference, not a lock: a long wall falls back to the mapping chain.
         try:
             fallback = card_chain(task, config, use_pin=False)
@@ -509,34 +446,20 @@ def check(task: Any, config: Mapping[str, Any], *, priority: Optional[int] = Non
             logger.warning("kanban launch check: mapping chain unreadable for %s",
                            getattr(task, "id", "?"), exc_info=True)
             fallback = []
-        fallback_judged = _judge_chain(fallback, level, cfg, now, files, night, pending)
-        called = _first_called(fallback_judged)
-        paused = _congested(called, level, fallback_judged,
-                            f"pinned {routes[0].model} walled; {(called or {}).get('model')}: congested")
-        if paused is not None:
-            paused.routes = judged
-            return paused
+        fallback_judged = [_route_verdict(r, level, cfg, now, files, night) for r in fallback]
         if any(item["usable"] for item in fallback_judged):
             return Verdict(True, level, reason=f"pinned {routes[0].model} walled; "
-                           "falling back to the mapping chain", routes=judged, release_pin=True,
-                           calls=called)
+                           "falling back to the mapping chain", routes=judged, release_pin=True)
         resets = [item["reset_at"] for item in [judged[0], *fallback_judged] if item.get("reset_at")]
         return Verdict(False, level, min(resets) if resets else None,
                        f"pinned {routes[0].model} walled and the mapping chain has no usable model",
                        judged)
-    called = _first_called(judged)
-    paused = _congested(called, level, judged, f"{(called or {}).get('model')}: congested")
-    if paused is not None:
-        return paused
     if any(item["usable"] for item in judged):
         first = next(item for item in judged if item["usable"])
-        return Verdict(True, level, reason=f"{first['model']} has usage", routes=judged, calls=called)
+        return Verdict(True, level, reason=f"{first['model']} has usage", routes=judged)
     resets = [item["reset_at"] for item in judged if item.get("reset_at")]
     reset_at = min(resets) if resets else None
-    # Overload and admission congestion pause a model briefly; neither is a quota wall. A head
-    # the worker skips because its cooldown state is unreadable says nothing either way.
-    overload_only = all(item.get("why") in ("overloaded", "congested")
-                        for item in judged if not item.get("unknown"))
+    overload_only = all(item.get("why") == "overloaded" for item in judged)
     reason = "; ".join(f"{item['model']}: {item.get('why')}" for item in judged)
     return Verdict(False, level, reset_at, reason, judged, overload_only=overload_only)
 

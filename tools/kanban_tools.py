@@ -555,7 +555,6 @@ def _goal_gate(tool_name: str, task, tid: str, evidence: str) -> None:
 # for the explicit tool which carries a model-supplied note.
 _AUTO_HEARTBEAT_MIN_INTERVAL_SECONDS = 60.0
 _auto_heartbeat_last_attempt: float = 0.0
-_auto_heartbeat_last_note: str | None = None
 _auto_heartbeat_fence_warned = False
 
 
@@ -577,18 +576,14 @@ def register_current_worker_from_env() -> bool:
         return True
 
 
-def heartbeat_current_worker_from_env(note: str | None = None) -> bool:
+def heartbeat_current_worker_from_env() -> bool:
     """Claim extension + board heartbeat for the current worker; True iff both writes
     succeed. ``HERMES_KANBAN_RUN_ID`` pins the run row so a reclaimed stale run is not
-    heartbeated; ``HERMES_KANBAN_CLAIM_LOCK`` absent -> default claimer (local workers).
-    ``note`` names a wait the runtime cap reads (background admission), never model text."""
-    global _auto_heartbeat_last_attempt, _auto_heartbeat_last_note, _auto_heartbeat_fence_warned
+    heartbeated; ``HERMES_KANBAN_CLAIM_LOCK`` absent -> default claimer (local workers)."""
+    global _auto_heartbeat_last_attempt, _auto_heartbeat_fence_warned
     tid = os.environ.get("HERMES_KANBAN_TASK")
     now = time.monotonic()
-    # A changed note writes at once: the runtime cap reads the newest note, so a throttled
-    # change would leave the board naming the previous activity.
-    if not tid or (note == _auto_heartbeat_last_note
-                   and (now - _auto_heartbeat_last_attempt) < _AUTO_HEARTBEAT_MIN_INTERVAL_SECONDS):
+    if not tid or (now - _auto_heartbeat_last_attempt) < _AUTO_HEARTBEAT_MIN_INTERVAL_SECONDS:
         return False
     if _is_delegated_child_context():
         # An in-process delegate child's activity is not the worker's liveness; checked before
@@ -603,7 +598,7 @@ def heartbeat_current_worker_from_env(note: str | None = None) -> bool:
         from hermes_cli import kanban_db_dispatch as kbd
         with _board(None, quiet_close=True) as (kb, conn):
             ops = ((kb.heartbeat_claim, {"claimer": os.environ.get("HERMES_KANBAN_CLAIM_LOCK")}),
-                   (kbd.heartbeat_worker, {"note": note, "expected_run_id": _worker_run_id(tid)}))
+                   (kbd.heartbeat_worker, {"note": None, "expected_run_id": _worker_run_id(tid)}))
             succeeded = True
             for fn, kwargs in ops:
                 op = fn.__name__
@@ -626,10 +621,6 @@ def heartbeat_current_worker_from_env(note: str | None = None) -> bool:
                 except Exception:
                     logger.debug("auto-heartbeat: %s failed", op, exc_info=True)
                     succeeded = False
-        if succeeded:
-            # Remembered only once written: a failed write must not throttle the retry the
-            # runtime cap depends on.
-            _auto_heartbeat_last_note = note
         return succeeded
     except Exception:
         logger.debug("auto-heartbeat: bridge failed", exc_info=True)

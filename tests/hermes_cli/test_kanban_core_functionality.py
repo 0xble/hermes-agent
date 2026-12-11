@@ -312,28 +312,6 @@ def test_max_runtime_terminates_overrun_worker(kanban_home):
         _kb._pid_alive = original_alive
 
 
-@pytest.mark.parametrize("note,charged", [("waiting for background admission", False), (None, True)])
-def test_max_runtime_spent_waiting_for_admission_is_not_charged(kanban_home, monkeypatch, note, charged):
-    """A worker cut by its runtime cap while its last heartbeat was a background-admission wait
-    spent its clock on host capacity: the run settles without a failure."""
-    monkeypatch.setattr(kb, "_pid_alive", lambda pid: False)
-    with kbc.connect() as conn:
-        tid = kb.create_task(conn, title="waits", assignee="worker", max_runtime_seconds=1)
-        kb.claim_task(conn, tid)
-        kbd._set_worker_pid(conn, tid, os.getpid())
-        assert kbd.heartbeat_worker(conn, tid, note="working")
-        assert kbd.heartbeat_worker(conn, tid, note=note)
-        with kb.write_txn(conn):
-            conn.execute("UPDATE task_runs SET started_at = ? WHERE id = "
-                         "(SELECT current_run_id FROM tasks WHERE id = ?)", (int(time.time()) - 30, tid))
-        assert tid in kbd.enforce_max_runtime(conn, signal_fn=lambda *_a: None)
-        task = kb.get_task(conn, tid)
-        assert task is not None
-        assert task.status == "ready" and task.consecutive_failures == (1 if charged else 0)
-        event = next(e for e in kb.list_events(conn, tid) if e.kind == "timed_out")
-        assert (event.payload or {}).get("admission_wait", False) is (not charged)
-
-
 
 
 
