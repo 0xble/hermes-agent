@@ -433,6 +433,9 @@ def _reset_session_model_override(sid: str, session: dict) -> dict:
                 sid, session, f"{model} --provider {provider}" if provider else model,
                 confirm_expensive_model=True, pin_session_override=False, persist_override=False,
                 count_switch=False)
+        if agent is not None:  # the user's own reset lifts the billing-lane fence, switch or not
+            from agent.quota_routing import clear_fence
+            clear_fence(agent)
         _persist_live_session_runtime(session)
     _emit_session_info(sid, session)
     shown = model or getattr(agent, "model", "") or t("gateway.shared.unknown_value")
