@@ -816,7 +816,7 @@ def _resolve_profile_db(profile: str, handles: ExitStack):
         return None
     from hermes_cli import profiles as profiles_mod
     from hermes_constants import get_hermes_home, hermes_home_key
-    from persistence_assembly import open_persistence_reader
+    from persistence_assembly import open_persistence_reader  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
     canon = profiles_mod.normalize_profile_name(profile)
     profiles_mod.validate_profile_name(canon)
     target = profiles_mod.get_profile_dir(canon)
@@ -1074,9 +1074,9 @@ def session_search(query: str = "", role_filter: str | None = None, limit: int |
                    persistence=None, platform: str | None = None) -> str:
     """Run session search through the ``persistence`` handle, or a reader over ``db``'s file without one, closing
     stores opened here. Positional order is frozen for old callers; new parameters are appended after ``detail``."""
-    from hermes_constants import get_hermes_home
+    from hermes_constants import get_hermes_home  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
     from storage_user_copy import format_session_db_unavailable
-    from persistence_assembly import open_persistence_reader
+    from persistence_assembly import open_persistence_reader  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
     # A raw `@session:<profile>/<id>` link as session_id: ids never contain "/", so
     # split on it and adopt the embedded profile only when none was passed.
     if isinstance(session_id, str) and "/" in session_id:
@@ -1131,7 +1131,7 @@ def session_search(query: str = "", role_filter: str | None = None, limit: int |
 def check_session_search_requirements() -> bool:
     """Requires the SQLite state database."""
     try:
-        from persistence_assembly import profile_scope
+        from persistence_assembly import profile_scope  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
         return profile_scope().profile_dir.exists()
     except ImportError:
         return False

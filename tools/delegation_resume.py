@@ -77,7 +77,7 @@ class RetrySweepDeferred(list):
 
 def _ad():
     """Late import: the ledger connection helpers live with the async registry."""
-    import agent.subagents.background as async_delegation
+    import agent.subagents.background as async_delegation  # health: allow PLC0415 -- fork patch import kept lazy as in the pre-sync module; hoisting belongs to the tools/ import rework
 
     return async_delegation
 

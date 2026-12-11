@@ -1111,7 +1111,7 @@ class ToolRegistry:
             # exc_info already renders the exception, so keep the message copy bounded.
             logger.exception("Tool %s dispatch error: %s", name, _bound_error_text(str(e)))
             # Sanitize so framing tokens/CDATA/fences in exception text aren't structural noise.
-            from storage_user_copy import error_type_name
+            from storage_user_copy import error_type_name  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
             raw = f"Tool execution failed: {error_type_name(e)}: {e}"
             try:
                 from tools.results import _sanitize_tool_error

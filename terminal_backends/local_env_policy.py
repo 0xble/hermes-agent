@@ -156,7 +156,7 @@ def _build_adapter_secret_env() -> frozenset:
     names |= platform_manifest_secret_envs(source="bundled", strict=True)
     names.update(n.upper() for n in config_env_table_keys() if n.upper().endswith(PLATFORM_SECRET_ENV_SUFFIXES))
     # A platform that left core: its manifest secrets stay adapter secrets while the plugin is absent.
-    from hermes_cli.left_core_migration import LEFT_CORE
+    from hermes_cli.left_core_migration import LEFT_CORE  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
     names.update(name for feature in LEFT_CORE if feature.platform for name in feature.secret_env)
     return frozenset(names)
 
@@ -592,12 +592,12 @@ def _static_gate_env_prefixes() -> frozenset:
     """Built-in ``Platform`` values, platforms that left core (their ``LEFT_CORE`` row: gates owned while the
     plugin is absent, as when core shipped them) plus bundled platform plugins (directory names and manifest
     aliases) — fixed for the life of the process, so scanned once."""
-    from hermes_cli.left_core_migration import LEFT_CORE
+    from hermes_cli.left_core_migration import LEFT_CORE  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
     names = set(_EXTRA_GATE_ENV_PREFIXES) | {feature.platform for feature in LEFT_CORE if feature.platform}
     try:
         from gateway.config import Platform
         names.update(m.value for m in Platform.__members__.values())
-        from hermes_cli.left_core_migration import LEFT_CORE  # platforms that left core keep their gates
+        from hermes_cli.left_core_migration import LEFT_CORE  # platforms that left core keep their gates  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
         names.update(f.platform for f in LEFT_CORE if f.platform)
         bundled, aliases = Platform._scan_bundled_plugin_platforms()
         names.update(bundled)

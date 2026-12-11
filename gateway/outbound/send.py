@@ -274,8 +274,8 @@ def _send_only_pconfig(entry, pconfig):
     """The disabled/absent platform's own config, enabled, for a plugin whose policy sends while disabled
     and routes every send through its registered standalone sender (``all_sends``), when its
     ``is_connected`` sees credentials (config or the profile's env); else None."""
-    import dataclasses
-    from gateway.config import PlatformConfig
+    import dataclasses  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
+    from gateway.config import PlatformConfig  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
     policy = getattr(entry, "standalone_send", None)
     if not (policy is not None and policy.sends_while_disabled and policy.all_sends
             and entry.standalone_sender_fn is not None and entry.is_connected is not None):

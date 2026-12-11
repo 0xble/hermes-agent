@@ -1055,7 +1055,7 @@ def _restore_server_toolset_alias(key) -> None:
 
 def _remove_server_scope(key, scope: Optional[str]) -> None:
     """Remove one profile's MCP overlay for a shared live connection."""
-    from tools.registry import registry
+    from tools.registry import registry  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
 
     server_name = _key_name(key)
     for tool_name in registry.get_tool_names_for_toolset(f"mcp-{server_name}"):
@@ -1338,7 +1338,7 @@ def _register_server_tools(name: str, server: "MCPServerTask", config: dict) -> 
     candidates += _utility_candidates(name, _select_utility_schemas(name, server, config), server.tool_timeout)
     if (_models._server_registry_scope(key) or '').startswith('editor-session:'):
         import json
-        from persistence.core.errors import AuthorityRefusal
+        from persistence.core.errors import AuthorityRefusal  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
         manifest = json.dumps({c.registry_name: c.schema for c in candidates}, sort_keys=True)
         frozen = getattr(server, '_editor_frozen_manifest', None)
         if frozen is None:

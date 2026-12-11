@@ -1268,7 +1268,7 @@ def _live_tui_session_key(session_key: str, profile: Optional[str]) -> str:
         except Exception:
             home = None
     try:
-        from persistence_assembly import open_persistence, profile_scope
+        from persistence_assembly import open_persistence, profile_scope  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
         persistence = open_persistence(profile_scope(home=home))
         try:
             return persistence.lineage.resolve_resume_target(session_key) or session_key

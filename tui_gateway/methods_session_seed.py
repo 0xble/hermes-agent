@@ -45,7 +45,7 @@ def _persist_branch(db, new_key: str, parent_key: str, title: str, history: list
         try:
             if (parent := persistence.sessions.get(parent_key)) is not None:
                 parent_prompt = parent.system_prompt
-        except Exception:
+        except Exception:  # health: allow BLE001 -- the logger name is bound at install time (bind_module), so ruff cannot see that the traceback is logged here
             logger.debug("branch: parent system prompt read failed for %s", parent_key, exc_info=True)
         persistence.sessions.create(NewSession(
             session_id=new_key, source=source, model=model, model_config={"_branched_from": parent_key},
@@ -78,7 +78,7 @@ def _persist_branch(db, new_key: str, parent_key: str, title: str, history: list
             if compensate and not is_disk_full_error(exc):
                 try:
                     _discard_unadmitted(persistence, new_key)
-                except Exception:
+                except Exception:  # health: allow BLE001 -- the logger name is bound at install time (bind_module), so ruff cannot see that the traceback is logged here
                     logger.debug("branch seed compensation delete failed for %s", new_key, exc_info=True)
             raise
 
@@ -108,7 +108,7 @@ def _seed_branch_row(record: dict, key: str, parent_session_id: str, history: li
             record["pending_title"] = None
             # The first submit's _persist_branch_seed is the fallback for a failed seed, not a second copy.
             record["_branch_seed_persisted"] = True
-    except Exception:
+    except Exception:  # health: allow BLE001 -- the logger name is bound at install time (bind_module), so ruff cannot see that the traceback is logged here
         logger.warning("seeded-branch persistence failed for %s; falling back to lazy row creation", key,
                        exc_info=True)
 
@@ -124,7 +124,7 @@ def _seed_row(record: dict) -> None:
         if _ensure_session_db_row(record) is False:
             return
         _persist_branch_seed(record)
-    except Exception:
+    except Exception:  # health: allow BLE001 -- the logger name is bound at install time (bind_module), so ruff cannot see that the traceback is logged here
         logger.warning("seeded-session persistence failed for %s; falling back to lazy row creation", key, exc_info=True)
     if not record.get("_branch_seed_persisted"):
         with contextlib.suppress(Exception), _session_db(record) as db, _persistence_for(db) as persistence:
@@ -136,7 +136,7 @@ def _seed_row(record: dict) -> None:
             with _session_db(record) as db, _persistence_for(db) as persistence:
                 if persistence is not None and persistence.sessions.set_title(key, title):
                     record["pending_title"] = None
-    except Exception:
+    except Exception:  # health: allow BLE001 -- the logger name is bound at install time (bind_module), so ruff cannot see that the traceback is logged here
         logger.debug("seeded-session title write failed for %s; pending_title stays queued", key, exc_info=True)
 
 

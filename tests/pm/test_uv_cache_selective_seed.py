@@ -19,7 +19,7 @@ from pathlib import Path
 
 import pytest
 
-from pm import environment, packages, paths
+from pm import environment, packages, paths, uv_cache_merge
 from pm.environment import (
     BuildFailure,
     PythonEnvironment,
@@ -174,7 +174,7 @@ def test_sdist_scope_writes_no_marker_on_seedless_install(tmp_path, monkeypatch)
 
 def test_sdist_scope_publishes_archives_before_sdist_pointers_and_retries(tmp_path, monkeypatch):
     _, machine = _make_payload_cache(tmp_path, monkeypatch)
-    real_copy = packages._copy_seed_file
+    real_copy = uv_cache_merge._copy_seed_file
     failed_once: list[int] = []
 
     def fail_archive_copy(src, dst):
@@ -183,7 +183,7 @@ def test_sdist_scope_publishes_archives_before_sdist_pointers_and_retries(tmp_pa
             raise OSError("disk full")
         return real_copy(src, dst)
 
-    monkeypatch.setattr(packages, "_copy_seed_file", fail_archive_copy)
+    monkeypatch.setattr(uv_cache_merge, "_copy_seed_file", fail_archive_copy)
     packages.uv_cache_dir(scope="sdists")
 
     assert not (machine / "sdists-v10").exists(), "sdist pointers were published before their archive bucket"

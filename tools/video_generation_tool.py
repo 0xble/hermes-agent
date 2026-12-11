@@ -171,7 +171,7 @@ def _handle_video_generate(args: dict[str, Any], **_kw: Any) -> str:
     sources = ([image_url] if image_url else []) + (reference_image_urls or [])
     provider = _resolve_active_provider()
     if sources:
-        from tools.image_generation_tool import _fit_inline_budget, _inline_local_sources
+        from tools.image_generation_tool import _fit_inline_budget, _inline_local_sources  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
         try:
             inlined = _inline_local_sources(sources)
         except ValueError as exc:

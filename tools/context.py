@@ -377,8 +377,8 @@ def hosted_scope_refusal(tool_name: str) -> Optional[str]:
 def _home_elsewhere() -> bool:
     """Whether a plugin runs this process's profile elsewhere (the home a multi-profile host has
     bound for the caller). Kept per home, so asking at every hook event is cheap."""
-    from hermes_cli.profiles_run_elsewhere import home_runs_elsewhere
-    from hermes_constants import get_hermes_home
+    from hermes_cli.profiles_run_elsewhere import home_runs_elsewhere  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
+    from hermes_constants import get_hermes_home  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
     return home_runs_elsewhere(get_hermes_home())
 
 
@@ -397,8 +397,8 @@ def host_feature_refusal(feature: str, what: str) -> Optional[str]:
     if host_feature_enabled(feature):
         return None
     if not _hosted():
-        from hermes_cli.profiles_run_elsewhere import run_elsewhere_for_home
-        from hermes_constants import get_hermes_home
+        from hermes_cli.profiles_run_elsewhere import run_elsewhere_for_home  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
+        from hermes_constants import get_hermes_home  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
         if (elsewhere := run_elsewhere_for_home(get_hermes_home())) is not None:
             return elsewhere.message()
     return _message(what, f"it uses this host's {feature.replace('_', ' ')}")
@@ -417,8 +417,8 @@ def prompt_callback_accessors():
     (lazy: terminal_tool imports approval.gate at load, so a top-level import risks a cycle).
     Add a new per-thread prompt here — a callback missing from this table is silently absent on
     every parallel/timeout worker, so the tool believes nobody can answer."""
-    from agent.vault_backends import unlock as vault_unlock
-    from tools import terminal_tool as tt
+    from agent.vault_backends import unlock as vault_unlock  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
+    from tools import terminal_tool as tt  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
 
     return ((tt._get_approval_callback, tt.set_approval_callback),
             (tt._get_sudo_password_callback, tt.set_sudo_password_callback),

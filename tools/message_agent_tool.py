@@ -220,7 +220,7 @@ def _session_title(agent: Any) -> str:
     if title:
         return title
     with contextlib.suppress(Exception):
-        from agent.runtime_session_store import RuntimeSessionStore
+        from agent.runtime_session_store import RuntimeSessionStore  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
 
         persistence, sid = getattr(agent, "persistence", None), getattr(agent, "session_id", None)
         worker_store = getattr(agent, "_session_db", None)

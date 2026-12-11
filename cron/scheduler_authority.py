@@ -340,15 +340,40 @@ def _retire_deleted_job(state, params, journal):
     return True
 
 
+def _recovery_state(journal, record, params, allow_connect):
+    """The admission state a recovery pass observes: the recorded refusal, else the owning
+    gateway's ``recover`` answer. None leaves the journal for the next live owner."""
+    from gateway.session_cron import owner_for_home, operation
+    from hermes_constants import get_hermes_home
+    from hermes_cli.gateway_client import connect_gateway
+
+    if 'refusal' in record:
+        return {'status': 'terminal', 'result': record['refusal'], 'job': record['job']}
+    owner = owner_for_home(get_hermes_home())
+    if owner is None and not allow_connect:
+        return None
+
+    async def observe():
+        if owner is not None:
+            return await operation(owner[0], 'recover', params)
+        async with connect_gateway() as client:
+            return await client.rpc('cron.recover', **params)
+    try:
+        if owner is not None:
+            return asyncio.run_coroutine_threadsafe(observe(), owner[1]).result(timeout=20)
+        return asyncio.run(observe())
+    except Exception:
+        _reset_missing_reads(journal)
+        raise
+
+
 def reconcile_pending(*, allow_connect=True):
     """Observe prepared fires; never submit missing or interrupted work.
 
     With allow_connect=False, a headless tick leaves durable receipts for the next
     live owner instead of ensuring or spawning a gateway.
     """
-    from gateway.session_cron import owner_for_home, operation
     from hermes_constants import get_hermes_home
-    from hermes_cli.gateway_client import connect_gateway
     from cron.executions import FIRER_FINISHED_STATES, execution_owner_live, get_execution
     from cron.jobs import get_job
     from cron.scheduler import (_RunDelivery, _FireOwnership, _apply_agent_failure_marker,
@@ -387,25 +412,9 @@ def reconcile_pending(*, allow_connect=True):
             if (terminal_execution or booked_completion) and not pending_canonical:
                 retire_completed_journal(params['job_id'], params['request_id'])
                 continue
-            if 'refusal' in record:
-                state = {'status': 'terminal', 'result': record['refusal'], 'job': record['job']}
-            else:
-                owner = owner_for_home(get_hermes_home())
-                if owner is None and not allow_connect:
-                    continue
-                async def observe():
-                    if owner is not None:
-                        return await operation(owner[0], 'recover', params)
-                    async with connect_gateway() as client:
-                        return await client.rpc('cron.recover', **params)
-                try:
-                    if owner is not None:
-                        state = asyncio.run_coroutine_threadsafe(observe(), owner[1]).result(timeout=20)
-                    else:
-                        state = asyncio.run(observe())
-                except Exception:
-                    _reset_missing_reads(journal)
-                    raise
+            state = _recovery_state(journal, record, params, allow_connect)
+            if state is None:
+                continue
             if terminal_execution or booked_completion:
                 # The worker already booked output/delivery, but the replacement
                 # owner must import its captured result before deleting the only link.

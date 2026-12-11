@@ -31,7 +31,7 @@ _TERMINAL = frozenset({"settled", "failed", "cancelled", "ambiguous"})
 
 def _bot_chat_tip(home: Path) -> str | None:
     """Current Bot Chat tip id, or None when the profile has no store or no Bot Chat yet."""
-    from persistence_assembly import open_persistence_reader, profile_scope, store_exists
+    from persistence_assembly import open_persistence_reader, profile_scope, store_exists  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
 
     if not store_exists(profile_scope(home=home)):
         return None
@@ -47,7 +47,7 @@ def find_canonical_live_owner(profile_home: Path | str) -> dict[str, Any] | None
     authority's deliver door creates it on first delivery (main's ``--create-if-missing``),
     so a missing chat is not a refusal. None only when the profile has no store at all."""
     from hermes_cli.gateway_runtime import discover_gateway_endpoint
-    from persistence_assembly import profile_scope, store_exists
+    from persistence_assembly import profile_scope, store_exists  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
 
     home = Path(profile_home).resolve()
     discovery = discover_gateway_endpoint(home, timeout=5)

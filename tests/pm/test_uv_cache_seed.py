@@ -16,7 +16,7 @@ from pathlib import Path
 import pytest
 
 from hermes_constants import get_default_hermes_root
-from pm import packages
+from pm import packages, uv_cache_merge
 from pm import paths
 
 
@@ -99,7 +99,7 @@ def test_update_merges_the_new_payload_into_an_existing_seed(payload_cache, tmp_
 
 
 def test_partial_seed_is_retried_on_the_next_install(payload_cache, monkeypatch):
-    real_seed_tree = packages._seed_tree
+    real_seed_tree = uv_cache_merge._seed_tree
     attempts: list[int] = []
 
     def flaky(*args, **kwargs):
@@ -109,7 +109,7 @@ def test_partial_seed_is_retried_on_the_next_install(payload_cache, monkeypatch)
             raise OSError("no space left on device")
         return real_seed_tree(*args, **kwargs)
 
-    monkeypatch.setattr(packages, "_seed_tree", flaky)
+    monkeypatch.setattr(uv_cache_merge, "_seed_tree", flaky)
     packages.uv_cache_dir()
     assert not (payload_cache / ".seeded").is_file(), "a failed seed recorded completion"
 
@@ -125,7 +125,7 @@ def test_retry_finishes_a_seed_that_died_inside_a_directory(payload_cache, monke
     dist_info = paths.store_root().parent / "uv-cache" / "archive-v0" / "bucket" / "pkg-1.0.dist-info"
     dist_info.mkdir()
     (dist_info / "METADATA").write_text("Name: pkg\n", encoding="utf-8")
-    real_seed_tree = packages._seed_tree
+    real_seed_tree = uv_cache_merge._seed_tree
     interrupted: list[str] = []
 
     def dies_at_dist_info(src, dst, *args, **kwargs):
@@ -134,7 +134,7 @@ def test_retry_finishes_a_seed_that_died_inside_a_directory(payload_cache, monke
             raise OSError("copy interrupted")
         return real_seed_tree(src, dst, *args, **kwargs)
 
-    monkeypatch.setattr(packages, "_seed_tree", dies_at_dist_info)
+    monkeypatch.setattr(uv_cache_merge, "_seed_tree", dies_at_dist_info)
     packages.uv_cache_dir()
     bucket = payload_cache / "archive-v0" / "bucket"
     # Directory order is arbitrary: the interrupted bucket may or may not have
@@ -287,7 +287,7 @@ def test_seed_publishes_archives_before_the_links_into_them(payload_cache_with_w
         entries = list(listing(self))
         return iter(sorted(entries, key=lambda e: e.name, reverse=True) if self.name == "uv-cache" else entries)
 
-    copy_file = packages._copy_seed_file
+    copy_file = uv_cache_merge._copy_seed_file
 
     def archive_copy_fails(src, dst):
         if "archive-v0" in Path(src).parts:
@@ -295,7 +295,7 @@ def test_seed_publishes_archives_before_the_links_into_them(payload_cache_with_w
         return copy_file(src, dst)
 
     monkeypatch.setattr(Path, "iterdir", wheels_first)
-    monkeypatch.setattr(packages, "_copy_seed_file", archive_copy_fails)
+    monkeypatch.setattr(uv_cache_merge, "_copy_seed_file", archive_copy_fails)
 
     packages.uv_cache_dir()
 

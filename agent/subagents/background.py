@@ -231,26 +231,26 @@ def _get_executor(max_workers: int) -> ThreadPoolExecutor:
 
 
 def _scope():
-    from persistence_assembly import profile_scope
+    from persistence_assembly import profile_scope  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
     return profile_scope()
 
 
 def _ledger_exists():
-    from persistence_assembly import store_exists
+    from persistence_assembly import store_exists  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
     return store_exists(_scope())
 
 
 def _ledger_reader():
-    from persistence_assembly import open_persistence_reader
+    from persistence_assembly import open_persistence_reader  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
     return open_persistence_reader(_scope().profile_dir)
 
 
 def _ledger():
     """A handle on the ledger's store through the profile's registered writer."""
-    from agent.runtime_session_store import WorkerPersistenceError, is_worker_process
+    from agent.runtime_session_store import WorkerPersistenceError, is_worker_process  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
     if is_worker_process():
         raise WorkerPersistenceError("worker_delegation_ledger_unavailable")
-    from persistence_assembly import open_persistence
+    from persistence_assembly import open_persistence  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
     return open_persistence(_scope())
 
 
@@ -487,7 +487,7 @@ def _submit_record(record: dict[str, Any], max_async_children: int) -> Optional[
             result = run_with_notify_lease(lease, record["runner"]) or {}
             status = record["classify"](result)
         except Exception as exc:
-            from storage_user_copy import error_type_name
+            from storage_user_copy import error_type_name  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
             logger.exception(f"Async delegation{label} %s crashed", delegation_id)
             result = record["crash_result"](
                 f"{error_type_name(exc)}: {exc}", round(time.time() - record["dispatched_at"], 2)

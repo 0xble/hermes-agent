@@ -150,7 +150,7 @@ def record_unit_child(delegation_id: str, entry: dict[str, Any]) -> None:
     """Checkpoint one finished child on the running unit's own row. The terminal owner reconciles
     ``result_json`` before claiming completion; abandoned-unit recovery also replays it.
     Best-effort: a failed write costs recovery fidelity, never the live result."""
-    import agent.subagents.background as ad
+    import agent.subagents.background as ad  # health: allow PLC0415 -- fork patch import kept lazy as in the pre-sync module; hoisting belongs to the tools/ import rework
 
     entry = ad.redact_child_result(entry)
     if isinstance(entry.get("task_index"), int):
@@ -184,7 +184,7 @@ def record_child_finished(delegation_id: str, task_index: int, child_session_id:
     A terminal aggregate may precede this acknowledgment. Never change its outcome or delivery,
     and never synthesize prospective identity for legacy rows or a different native child.
     """
-    import agent.subagents.background as ad
+    import agent.subagents.background as ad  # health: allow PLC0415 -- fork patch import kept lazy as in the pre-sync module; hoisting belongs to the tools/ import rework
 
     if not delegation_id or not isinstance(child_session_id, str) or not child_session_id:
         return False
@@ -225,7 +225,7 @@ def record_unit_finished(record: dict[str, Any], done_future: Any) -> bool:
     is valid only after a witnessed driver start and that driver's closure.
     A placeholder, pre-start cancellation or legacy identity remains unknown.
     """
-    import agent.subagents.background as ad
+    import agent.subagents.background as ad  # health: allow PLC0415 -- fork patch import kept lazy as in the pre-sync module; hoisting belongs to the tools/ import rework
 
     from concurrent.futures import Future
 
@@ -266,7 +266,7 @@ def record_unit_finished(record: dict[str, Any], done_future: Any) -> bool:
 
 def replay_outbox_pending(conn, rows, target_queue, now: float) -> int:
     """Replay pending outbox events, preserving their event-specific delivery identity."""
-    import agent.subagents.background as ad
+    import agent.subagents.background as ad  # health: allow PLC0415 -- fork patch import kept lazy as in the pre-sync module; hoisting belongs to the tools/ import rework
 
     home, restored = ad.hermes_home_key(ad.get_hermes_home()), 0
     for event_id, payload, created_at, updated_at in rows:
@@ -322,7 +322,7 @@ def seal_execution(delegation_id: str, *, child_session_id: str) -> bool:
     Every connected unit must have finished child and enclosing-driver checkpoints.
     Outcome, delivery and claim states are neither proof nor changed here.
     """
-    import agent.subagents.background as ad
+    import agent.subagents.background as ad  # health: allow PLC0415 -- fork patch import kept lazy as in the pre-sync module; hoisting belongs to the tools/ import rework
 
     if not isinstance(child_session_id, str) or not child_session_id:
         return False

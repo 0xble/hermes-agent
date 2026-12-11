@@ -426,7 +426,7 @@ class SSHProcessMixin:
 
 def handle_process(args, **kw):
     from terminal_backends import process_registry as registry_module
-    from tools import process_manage_tool as source
+    from tools import process_manage_tool as source  # health: allow PLC0415 -- fork patch import kept lazy as in the pre-sync module; hoisting belongs to the tools/ import rework
     from tools.nodes import NodeError
 
     action = args.get("action", "")
@@ -480,7 +480,7 @@ def _resolve_process_node(args):
 
 
 def _lookup_process_session(source, action, session_id, node):
-    from terminal_backends import process_registry as registry_module
+    from terminal_backends import process_registry as registry_module  # health: allow PLC0415 -- fork patch import kept lazy as in the pre-sync module; hoisting belongs to the tools/ import rework
     from tools.nodes import NodeError
 
     if action not in {*source._SESSION_ACTIONS, "handoff"}:
@@ -514,7 +514,7 @@ def _list_processes(source, node, task_id):
 
 
 def _dispatch_process_action(source, action, session_id, args, kw, session):
-    from terminal_backends import process_registry as registry_module
+    from terminal_backends import process_registry as registry_module  # health: allow PLC0415 -- fork patch import kept lazy as in the pre-sync module; hoisting belongs to the tools/ import rework
     from tools.process_registry_wait_policy import apply_wait_poll_policy
 
     try:

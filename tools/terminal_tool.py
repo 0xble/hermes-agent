@@ -341,41 +341,6 @@ def clear_session_cwd(session_key: str) -> None:
         _session_cwd.pop(_qualify_task_key(session_key), None)
 
 
-def _sanitize_cwd_for_live_env(env: Any, new_cwd: str) -> Optional[str]:
-    """Cwd to write into a LIVE cached env, or None to leave it untouched.
-
-    On container backends a raw host path (a desktop/TUI session registering its
-    workspace, e.g. ``C:\\Users\\me`` or ``/Users/me/workspace``) cannot be the
-    in-sandbox workdir: every file-tools ``_exec`` wrapper does
-    ``builtin cd -- <env.cwd> || exit 126``, so a host cwd poisons all later
-    file operations with an unrelated ``cd:`` error. Prefix-shaped host paths
-    are already rejected on the creation paths. This write classifies the
-    directory mounted at ``/workspace`` as unusable before that prefix
-    heuristic, then remaps the match (or a child of it) to its container mount
-    instead of storing the host path. SSH maps the Hermes subprocess home onto
-    the peer's home, as environment creation already does. Other backends apply
-    the override verbatim (ACP project-root switching must keep working).
-    """
-    env_type = getattr(env, "env_type", None)
-    new_cwd = coerce_ssh_remote_cwd(new_cwd, env_type)
-    if not env_type or not _is_container_backend(env_type):
-        return new_cwd
-    host_mount = getattr(env, "host_cwd", None)
-    mounted = host_mount if isinstance(host_mount, str) and host_mount else None
-    # Mount equality before the prefix heuristic. /mnt and /srv are absolute,
-    # so the heuristic alone would write the host path through as env.cwd and
-    # every later file-tools exec would `cd` to it (exit 126).
-    if not _is_unusable_container_cwd(new_cwd, mounted_host=mounted):
-        return new_cwd
-    if mounted:
-        # The bind may sit at a fallback mount when /workspace is claimed.
-        container_mount = getattr(env, "host_cwd_mount", None) or "/workspace"
-        if _is_mounted_host_cwd(new_cwd, mounted):
-            return container_mount
-        translated = translate_mounted_host_path(new_cwd, mounted, container_mount)
-        if translated:
-            return translated
-    return None
 def register_task_env_overrides(task_id: str, overrides: dict[str, Any]):
     """Register per-task sandbox overrides (``docker_image``/``modal_image``/
     ``daytona_image`` or a plugin backend's ``<backend>_image``, ``env_type``,
@@ -1698,7 +1663,7 @@ def terminal_tool(
     from agent.incognito import is_incognito
     if is_incognito(session_id) and (background or persist_on_release or survive_restart or pty):
         return _error_json("Background and durable processes are unavailable in incognito mode.", status="error")
-    from hermes_cli.observability.shared_metrics_loop import record_terminal_backend as _record_terminal_backend_default
+    from hermes_cli.observability.shared_metrics_loop import record_terminal_backend as _record_terminal_backend_default  # health: allow PLC0415 -- fork patch import kept lazy as in the pre-sync module; hoisting belongs to the tools/ import rework
     if is_incognito(session_id):
         def _record_terminal_backend_impl(plan, result, **kwargs):
             return result
@@ -1900,6 +1865,7 @@ TERMINAL_SCHEMA = {
 
 
 from tools.node_execution import node_handler, node_schema
+from tools.terminal_tool_cwd import (_sanitize_cwd_for_live_env)
 TERMINAL_SCHEMA["parameters"]["properties"]["node"] = node_schema()
 
 

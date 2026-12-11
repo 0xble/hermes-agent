@@ -49,7 +49,7 @@ def _terminal_backend() -> str:
 
 
 def _plugin_streams(backend: str) -> bool:
-    from terminal_backends.config import _plugin_env_flag
+    from terminal_backends.config import _plugin_env_flag  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
     return _plugin_env_flag(backend, "supports_streams") is True
 
 

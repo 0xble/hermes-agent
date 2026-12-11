@@ -558,9 +558,9 @@ def _run_session_usage(job_id: str, execution_id: Optional[str]) -> dict[str, An
     if not execution_id:
         return {}
     from hermes_constants import get_hermes_home
-    from persistence.conversation.sessions import SessionWindow
-    from persistence.core.errors import PersistenceError
-    from persistence_assembly import open_persistence_reader
+    from persistence.conversation.sessions import SessionWindow  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
+    from persistence.core.errors import PersistenceError  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
+    from persistence_assembly import open_persistence_reader  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
     # A missing or locked state.db costs the notice its usage line, never the completion.
     try:
         with open_persistence_reader(get_hermes_home()) as reader:

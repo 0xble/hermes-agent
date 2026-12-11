@@ -145,7 +145,7 @@ def _execute_code_tool_names(enabled_tools: list[str], enabled_toolsets: Optiona
     description is built before Tool Search deferral, so it already lists them (#161857)."""
     if "tool_call" not in enabled_tools:
         return enabled_tools
-    from tools import deferral as ts
+    from tools import deferral as ts  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
     reachable = ts.scoped_deferrable_names(schemas.get_tool_definitions(
         enabled_toolsets=enabled_toolsets, disabled_toolsets=disabled_toolsets,
         quiet_mode=True, skip_tool_search_assembly=True) or [])
@@ -415,7 +415,7 @@ def _execute_tool(function_name: str, function_args: dict[str, Any], original_ar
         dispatch_kwargs["turn_origin"] = turn_origin
 
     def _dispatch(next_args: dict[str, Any]) -> Any:
-        from tools.connectors import dispatch_connector_call, is_connector_name
+        from tools.connectors import dispatch_connector_call, is_connector_name  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
         if is_connector_name(function_name):
             return dispatch_connector_call(function_name, next_args, ids.tool_call_id, ids.turn_id, ids.task_id)
         if registry.get_entry(function_name) is None and function_name.startswith("mcp__"):
@@ -600,7 +600,7 @@ def handle_function_call(
 
     except Exception as e:
         from agent.browser_output_egress import scrub_browser_result
-        from storage_user_copy import error_type_name
+        from storage_user_copy import error_type_name  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
         # Browser exceptions can quote page values: scrub before the model, hooks or logs see them.
         detail = scrub_browser_result(function_name, str(e), ids.task_id)
         error_msg = f"Error executing {function_name}: {detail}"

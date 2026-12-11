@@ -383,7 +383,7 @@ def test_frozen_gate_fails_when_the_agent_rewrites_its_test(tmp_path, monkeypatc
     assert not added.error, added.output
     assert mgr.state.gates[0].command == f'"{sys.executable}" tests/check.py'
     assert list(mgr.state.gates[0].frozen) == ["tests"]
-    mgr.state.gates[0].max_retries = 10  # one red per bypass attempt below
+    mgr._mutate_current(lambda st: setattr(st.gates[0], "max_retries", 10))  # one red per bypass attempt below
 
     with patch("hermes_cli.goals.judge_goal", return_value=("done", "ok", False, None, False)) as judge:
         assert mgr.evaluate_after_turn("turn 1")["verdict"] == "gate_failed"  # honest red

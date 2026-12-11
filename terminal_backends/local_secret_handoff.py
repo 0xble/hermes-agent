@@ -34,9 +34,9 @@ def profile_secret_names() -> tuple[str, ...]:
     secrets-only, so these are credentials whatever they are called (``PORTAL_CLIENT_SECRET``
     needs no naming convention). The bound scope under multiplex, else the active home's file;
     ``load_env_file`` is memoised on the file's bytes, so a call per command costs one read."""
-    from agent.secret_scope import current_secret_scope, load_env_file
-    from hermes_cli.env_loader import source_supplied_names
-    from hermes_constants import get_hermes_home
+    from agent.secret_scope import current_secret_scope, load_env_file  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
+    from hermes_cli.env_loader import source_supplied_names  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
+    from hermes_constants import get_hermes_home  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
 
     scope = current_secret_scope()
     names = set(scope) if scope is not None else set(load_env_file(get_hermes_home() / ".env"))

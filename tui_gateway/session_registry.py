@@ -356,7 +356,7 @@ def _start_agent_build(sid: str, session: dict) -> None:
             try:
                 from tui_gateway.entry import ensure_mcp_discovery_started
                 ensure_mcp_discovery_started()
-            except Exception:
+            except Exception:  # health: allow BLE001 -- the logger name is bound at install time (bind_module), so ruff cannot see that the traceback is logged here
                 logger.warning("MCP discovery startup failed", exc_info=True)
             try:
                 agent = _make_agent(sid, key, persistence=persistence, **_deferred_build_agent_kwargs(current, session_db))
@@ -633,7 +633,7 @@ def _finalize_superseded_runtimes(stale: list[tuple[str, dict]]) -> None:
     for old_sid, popped in stale:
         try:
             _teardown_popped_session(popped, end_reason="superseded_by_resume")
-        except Exception:
+        except Exception:  # health: allow BLE001 -- the logger name is bound at install time (bind_module), so ruff cannot see that the traceback is logged here
             logger.exception("superseded runtime teardown failed sid=%s", old_sid)
 
 
@@ -665,7 +665,7 @@ def _load_resume_transcript(persistence, stored_id: str, *, model_history_only: 
         prefix_fits = False
         logger.info("resume %s: compression lineage exceeds the resume limit (%s); hydrating the tip segment only",
                     stored_id, exc)
-    except Exception:
+    except Exception:  # health: allow BLE001 -- the logger name is bound at install time (bind_module), so ruff cannot see that the traceback is logged here
         logger.debug("resume lineage guard failed; loading full lineage", exc_info=True)
     if prefix_fits:
         resume = persistence.messages.read_resume_conversations(stored_id)
@@ -731,7 +731,7 @@ def _schedule_resume_hydration(sid: str, stored_id: str, db, *, close_db: bool =
             if close_db and hasattr(db, "close"):
                 try:
                     db.close()
-                except Exception:
+                except Exception:  # health: allow BLE001 -- the logger name is bound at install time (bind_module), so ruff cannot see that the traceback is logged here
                     logger.debug("failed to close resume db for %s", sid, exc_info=True)
             _release_persistence(persistence)
     threading.Thread(target=_run, daemon=True).start()
@@ -882,7 +882,7 @@ def _live_visible_history(session: dict, db, in_memory_fallback: list[dict]) -> 
                     key, ConversationRequest(view=TranscriptView.DISPLAY, include_lineage=True, include_row_ids=True))]
                 # See #92080.
                 return _reconcile_display_with_live(display, in_memory_fallback)
-            except Exception:
+            except Exception:  # health: allow BLE001 -- the logger name is bound at install time (bind_module), so ruff cannot see that the traceback is logged here
                 logger.debug("live display projection read failed", exc_info=True)
     return in_memory_fallback
 

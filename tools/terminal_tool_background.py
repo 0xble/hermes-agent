@@ -288,7 +288,7 @@ def _annotate_launch_hint(
 
 def _annotate_cwd_fallback(proc_session, result_data: dict, requested_cwd: str) -> None:
     """Report when the spawner substituted a fallback for a dead cwd."""
-    from terminal_backends.local import _msys_to_windows_path
+    from terminal_backends.local import _msys_to_windows_path  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
 
     used = getattr(proc_session, "cwd", None)
     if used and used not in (requested_cwd, _msys_to_windows_path(requested_cwd)):

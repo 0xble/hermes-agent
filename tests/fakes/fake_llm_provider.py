@@ -342,6 +342,24 @@ def _handler_for(server: FakeLLMServer) -> type[BaseHTTPRequestHandler]:
             self._respond(resp, bool(body.get("stream")), prompt_tokens, record)
 
         # response rendering
+        def _drop_mid_stream(self, resp: DropMidStream, record: dict[str, Any] | None) -> None:
+            if record is not None:
+                record["drop_served"] = False
+            self._start_sse()
+            self._sse(_chunk({"role": "assistant", "content": ""}))
+            self._sse(_chunk({"content": resp.text[: resp.after_chars]}))
+            if resp.before_drop is not None:
+                resp.before_drop(lambda: self._sse(_chunk({"content": ""})))
+            self.wfile.flush()
+            self.close_connection = True
+            # A successful buffered write alone does not prove the client stayed
+            # connected: TCP may accept it after a stale-killed reader sent FIN.
+            readable, _, _ = select.select([self.connection], [], [], 0)
+            if readable and not self.connection.recv(1, socket.MSG_PEEK):
+                return
+            if record is not None:
+                record["drop_served"] = True
+
         def _respond(self, resp: Response, stream: bool, prompt_tokens: int | None = None,
                      record: dict[str, Any] | None = None) -> None:
             if isinstance(resp, Error):
@@ -373,22 +391,7 @@ def _handler_for(server: FakeLLMServer) -> type[BaseHTTPRequestHandler]:
                 self.close_connection = True
                 return
             if isinstance(resp, DropMidStream):
-                if record is not None:
-                    record["drop_served"] = False
-                self._start_sse()
-                self._sse(_chunk({"role": "assistant", "content": ""}))
-                self._sse(_chunk({"content": resp.text[: resp.after_chars]}))
-                if resp.before_drop is not None:
-                    resp.before_drop(lambda: self._sse(_chunk({"content": ""})))
-                self.wfile.flush()
-                self.close_connection = True
-                # A successful buffered write alone does not prove the client stayed
-                # connected: TCP may accept it after a stale-killed reader sent FIN.
-                readable, _, _ = select.select([self.connection], [], [], 0)
-                if readable and not self.connection.recv(1, socket.MSG_PEEK):
-                    return
-                if record is not None:
-                    record["drop_served"] = True
+                self._drop_mid_stream(resp, record)
                 return
             message, finish, usage = _message_for(resp, server, prompt_tokens)
             # What the provider billed for this request, so usage/cost accounting can be checked

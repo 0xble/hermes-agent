@@ -43,9 +43,9 @@ class ProcessRegistry:
 
         One ``execute()`` per tick: the read command also reports the process
         status (see ``log_delta_command``). Sandboxes rate-limit exec starts."""
-        import shlex
-        import time
-        from terminal_backends.process_registry_env_log import fallback_exit_code, parse_log_delta_reply, unreachable_tick
+        import shlex  # health: allow PLC0415 -- fork patch import kept lazy as in the pre-sync module; hoisting belongs to the tools/ import rework
+        import time  # health: allow PLC0415 -- fork patch import kept lazy as in the pre-sync module; hoisting belongs to the tools/ import rework
+        from terminal_backends.process_registry_env_log import fallback_exit_code, parse_log_delta_reply, unreachable_tick  # health: allow PLC0415 -- fork patch import kept lazy as in the pre-sync module; hoisting belongs to the tools/ import rework
         registry = cast("ConcreteProcessRegistry", self)
         q = shlex.quote
         prev_output_bytes = 0  # byte offset already read from the log (bytes, not chars: the shell counts bytes)

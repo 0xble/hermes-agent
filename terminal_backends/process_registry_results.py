@@ -280,7 +280,7 @@ def _owns_result(owner: str, parent: str | None, *, db_path=None) -> bool:
         return False
     if owner == parent:
         return True
-    from persistence_assembly import open_persistence_reader, profile_scope
+    from persistence_assembly import open_persistence_reader, profile_scope  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
 
     # Pure lineage read on the hot path of every retained-result load; a writable open here
     # was one more writer handle per call inside the gateway (#100896).

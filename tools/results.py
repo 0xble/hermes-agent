@@ -325,8 +325,8 @@ def referenced_archive_refs(home) -> set | None:
     ``set()`` when no database exists (no sessions → nothing references anything), ``None``
     when the reference set is UNKNOWN (unreadable database/query) so callers fail closed
     and keep the files; a read-only handle is enough, the write path owns the locks."""
-    from persistence.core.errors import STORE_FAILURES
-    from persistence_assembly import open_persistence_reader
+    from persistence.core.errors import STORE_FAILURES  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
+    from persistence_assembly import open_persistence_reader  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
 
     db_path = home / "state.db"
     if not db_path.exists():
@@ -353,7 +353,7 @@ def cleanup_spillover_cache(max_age_hours: int | None = None) -> int:
     unlink SessionDB delete/prune performs, not with the age sweep."""
     age_hours = _spillover_retention_hours() if max_age_hours is None else max_age_hours
     cutoff = time.time() - (age_hours * 3600)
-    from hermes_constants import get_hermes_home
+    from hermes_constants import get_hermes_home  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
     home = get_hermes_home()
     return sum(_sweep_archive_dir(home / subdir, cutoff) for subdir in _ARCHIVE_SUBDIRS)
 
@@ -426,7 +426,7 @@ def _write_to_spillover(content: str, filename: str, subdir: str = SPILLOVER_SUB
     data = content.encode("utf-8", errors="replace")
     created = False
     try:
-        from hermes_constants import get_hermes_home
+        from hermes_constants import get_hermes_home  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
         spill_dir = get_hermes_home() / subdir
         spill_dir.mkdir(parents=True, exist_ok=True)
         path = spill_dir / filename
@@ -518,8 +518,8 @@ def _archive_backend() -> str | None:
     (host paths) or a backend that publishes the folder. None keeps every result whole: a plugin or unknown
     backend (nothing says it mounts the folder), a hosted scope (its own sandbox, no host cache), or an
     unresolvable policy (refusal scope). Decided on the backend: the prune holds no environment to probe."""
-    from terminal_backends.hosted_scope import hosted_scope
-    from terminal_backends.terminal_scope import TerminalPolicyUnavailable, terminal_env
+    from terminal_backends.hosted_scope import hosted_scope  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
+    from terminal_backends.terminal_scope import TerminalPolicyUnavailable, terminal_env  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
 
     if hosted_scope() is not None:
         return None
@@ -539,12 +539,12 @@ def _archive_stub_path(host_path: str) -> str:
     """Where the model's ``read_file`` finds the archive at *host_path*: the ``~/``-relative display path on
     the local backend, else the mounted/synced path (``/root/.hermes/...`` or ``~/.hermes/...``). Always
     ``/``-separated, so the reference scan finds ``cache/pruned/<name>`` in either form."""
-    from pathlib import Path, PurePath
+    from pathlib import Path, PurePath  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
 
-    from hermes_constants import display_hermes_home, get_hermes_home
+    from hermes_constants import display_hermes_home, get_hermes_home  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
 
     if _archive_backend() != "local":
-        from terminal_backends.credential_files import to_agent_visible_cache_path
+        from terminal_backends.credential_files import to_agent_visible_cache_path  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
 
         return to_agent_visible_cache_path(host_path)
     rel = Path(host_path).relative_to(get_hermes_home())
@@ -566,7 +566,7 @@ def write_pruned_original(content: str, session_id: str, tool_name: str, tool_ca
         ext = "json"
     except ValueError:
         ext = "txt"
-    from hermes_constants import get_hermes_home
+    from hermes_constants import get_hermes_home  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
     if _archive_backend() is None:
         return None
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
@@ -604,7 +604,7 @@ def _with_pointer(content: Any, display_path: str) -> Any:
     pointer = f"{ARCHIVE_POINTER_SEP}{display_path}"
     if isinstance(content, list):
         return [*content, {"type": "text", "text": pointer.strip(" —")}]
-    from agent.context_compressor_tail import _SKILL_SAFETY_SUFFIX
+    from agent.context_compressor_tail import _SKILL_SAFETY_SUFFIX  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
 
     head, sep, rule = str(content).partition(_SKILL_SAFETY_SUFFIX)
     return f"{head}{pointer}{sep}{rule}"
@@ -619,10 +619,10 @@ def _readback_archive_path(tool_name: str, tool_args: str) -> str | None:
     (a look-alike elsewhere, a missing file, a relative path, a sandboxed backend) takes the usual path."""
     if tool_name != "read_file":
         return None
-    from pathlib import Path, PurePath
+    from pathlib import Path, PurePath  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
 
-    from agent.context_compressor import _json_dict
-    from hermes_constants import display_hermes_home, get_hermes_home
+    from agent.context_compressor import _json_dict  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
+    from hermes_constants import display_hermes_home, get_hermes_home  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
 
     path = _json_dict(tool_args).get("path")
     if not isinstance(path, str) or not path or not _backend_reads_host_files():
@@ -644,7 +644,7 @@ def _calls_for_rows(messages: list[dict[str, Any]]) -> list[tuple[str, str]]:
     """``(tool_name, raw_arguments)`` of the call each row answers, by row index: the nearest PRECEDING assistant
     call with that id. A resumed history can repeat an id, and a whole-transcript map would hand an older result a
     later call's arguments (a later archive read-back would then skip saving that result's own original)."""
-    from agent.context_compressor import _tc_get
+    from agent.context_compressor import _tc_get  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
 
     seen: dict[str, tuple[str, str]] = {}
     out: list[tuple[str, str]] = []
@@ -732,7 +732,7 @@ def archive_list_for_summary(named: set[str], kept: list[dict[str, Any]]) -> str
     deterministic list to append to the committed summary; ``""`` when none. The generated summary may drop
     a pointer: this list keeps the model's recovery path, and the reference the retention sweep reads,
     whatever the summarizer wrote."""
-    from hermes_constants import get_hermes_home
+    from hermes_constants import get_hermes_home  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
 
     missing = named - pruned_archive_refs(kept)
     if not missing:

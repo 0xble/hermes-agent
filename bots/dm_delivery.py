@@ -804,7 +804,7 @@ def _persist_reply_when_done(proc_id: str, agent: Any) -> bool:
     completion; mirrors gateway.wake.persist_delegation_delivery). A sender that already read
     the outcome via process(action='wait'/'log') is not told twice. Returns False (nothing
     armed) when the sender has no session transcript or the process is not tracked here."""
-    from persistence.conversation.messages import NewMessage
+    from persistence.conversation.messages import NewMessage  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
     from terminal_backends.process_registry import process_registry
 
     persistence, session_id = getattr(agent, "persistence", None), getattr(agent, "session_id", None)

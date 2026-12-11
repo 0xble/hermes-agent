@@ -510,6 +510,7 @@ export function useGatewayBoot({
       probe: () => probeGatewayLiveness(gateway)
     })
 
+    // health: allow CC -- upstream v1.0.0 code, over the CC target on this base; the sync takes it unchanged
     const attemptReconnect = async (
       manual?: { profile: string; activationEpoch: number },
       source: ReconnectAttemptSource = 'backoff'

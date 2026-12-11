@@ -948,6 +948,7 @@ export function LocalFilePreview({ autoReloadKey = 0, onClose, onSelectRendered,
   useEffect(() => {
     let active = true
 
+    // health: allow CC -- upstream v1.0.0 code, over the CC target on this base; the sync takes it unchanged
     async function load() {
       if (blockedByTarget) {
         setState({ loading: false })

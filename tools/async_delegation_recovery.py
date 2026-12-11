@@ -23,9 +23,9 @@ def recover_abandoned_delegations() -> int:
     now, recovered = time.time(), 0
     # Each child of a dead owner keeps a resumable record (``delegate_tool_resumable``). Its git probes run here,
     # before the ledger's write lock is taken, so no other writer waits on them.
-    from persistence.sqlite.authority.subagents import recover_subagents
-    from agent.subagents.resumable import _limits, plan_recovery, recovered_records as stopped_records
-    from agent.subagents.resumable import subagent_recoveries
+    from persistence.sqlite.authority.subagents import recover_subagents  # health: allow PLC0415 -- fork patch import kept lazy as in the pre-sync module; hoisting belongs to the tools/ import rework
+    from agent.subagents.resumable import _limits, plan_recovery, recovered_records as stopped_records  # health: allow PLC0415 -- fork patch import kept lazy as in the pre-sync module; hoisting belongs to the tools/ import rework
+    from agent.subagents.resumable import subagent_recoveries  # health: allow PLC0415 -- fork patch import kept lazy as in the pre-sync module; hoisting belongs to the tools/ import rework
     plan = plan_recovery(_db_path(), alive)
     # ``{subagent_id: (record as stored, its resumable write)}``, built before the write lock is taken.
     stopped = stopped_records(plan)
@@ -168,7 +168,7 @@ def _continuable(conn, unit_id: str, recovered: dict[str, Any]) -> list[str]:
     """Every child of the async unit *unit_id* its parent can continue once this recovery lands: the ones it
     finishes (*recovered*), and the ones that recorded their own resumable stop before the owner exited; oldest
     first, a record whose TTL already passed left out (the recovery's limits pass retires it)."""
-    import time
+    import time  # health: allow PLC0415 -- fork patch import kept lazy as in the pre-sync module; hoisting belongs to the tools/ import rework
     now, rows = time.time(), {}
     for sid, created, expires in conn.execute(
             "SELECT subagent_id, created_at, expires_at FROM resumable_subagents WHERE state='resumable' AND COALESCE("
@@ -481,7 +481,7 @@ def mark_completion_delivered(delegation_id: str) -> bool:
 
 def claim_completion_delivery(delegation_id: str, claim_id: str) -> bool:
     """Claim one pending completion across competing consumers/processes."""
-    from agent.subagents.background import _DB_LOCK, _ledger, worker_ledger
+    from agent.subagents.background import _DB_LOCK, _ledger, worker_ledger  # health: allow PLC0415 -- fork patch import kept lazy as in the pre-sync module; hoisting belongs to the tools/ import rework
     if remote := worker_ledger():
         return remote.claim(delegation_id, claim_id)
     with _DB_LOCK, _ledger() as store:

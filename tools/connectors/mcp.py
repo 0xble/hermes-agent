@@ -84,9 +84,9 @@ class _McpBackend:
         """Flip ``enabled`` under the scope and lock the dashboard's toggle route uses
         (``PUT /api/mcp/servers/{name}/enabled``): the two read-modify-write paths run in one
         process, so an unserialised write here drops whichever landed first."""
-        from hermes_cli.config import load_config, save_config
-        from hermes_cli.web_routers._common import config_write_scope
-        from tools.mcp.models import write_mcp_server_enabled
+        from hermes_cli.config import load_config, save_config  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
+        from hermes_cli.web_routers._common import config_write_scope  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
+        from tools.mcp.models import write_mcp_server_enabled  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
 
         with config_write_scope(None):
             config = load_config()

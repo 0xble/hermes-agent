@@ -557,9 +557,9 @@ def _profile_child_env(
     base: Mapping[str, str] | None, target_home: str | Path | None, inherit_credentials: bool,
     own_profile: bool | None = None, template_env: dict[str, str] | None = None,
 ) -> dict[str, str]:
-    from agent.secret_scope import (
+    from agent.secret_scope import (  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
         UnscopedSecretError, build_profile_secret_scope, current_secret_scope, is_multiplex_active)
-    from hermes_constants import apply_scratch_tmp_env, get_hermes_home_override
+    from hermes_constants import apply_scratch_tmp_env, get_hermes_home_override  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
     env = dict(base) if base is not None else hermes_subprocess_env(inherit_credentials=inherit_credentials)
     if base is not None:
         strip_supervised_process_identity(env)
@@ -1748,7 +1748,7 @@ class LocalEnvironment(BaseEnvironment):
         after the parent was signalled (tools/AGENTS.md teardown order), and still when the
         group kill raised something that is not an ``OSError`` — a leaked transient unit
         outlives the command. See #70716. Ordinary cancellation also sweeps setsid escapees."""
-        from terminal_backends.environment_foreground import foreground_cleanup_in_progress
+        from terminal_backends.environment_foreground import foreground_cleanup_in_progress  # health: allow PLC0415 -- fork patch import kept lazy as in the pre-sync module; hoisting belongs to the tools/ import rework
         from tools.context import INTERRUPT_REASON_GATEWAY_SHUTDOWN, get_interrupt_reason
 
         shutdown = not _IS_WINDOWS and (foreground_cleanup_in_progress()

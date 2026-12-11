@@ -5394,6 +5394,53 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
         async with prefetched_delivery_scopes(self, event):
             await self._process_message_in_task(event, session_key)
 
+    def _drop_stale_deferred_command(self, event: MessageEvent, session_key: str) -> bool:
+        """True when ``event`` is a deferred command scheduled for another session or generation."""
+        deferred_session = getattr(event, "_deferred_session_key", None)
+        if deferred_session is None:
+            return False
+        current_generation = self._session_generations.get(session_key, 0)
+        if (deferred_session == session_key
+                and getattr(event, "_deferred_generation", None) == current_generation):
+            return False
+        logger.info("[%s] Dropping stale deferred command for session %s", self.name, session_key)
+        self._unresolved_deferred_map().pop(id(event), None)
+        current_task = asyncio.current_task()
+        if current_task is not None and self._session_tasks.get(session_key) is current_task:
+            self._cleanup_finished_session_task(session_key, self._active_sessions.get(session_key))
+        return True
+
+    async def _deliver_auto_tts(
+        self, event: MessageEvent, session_key: str, interrupt_event: asyncio.Event, extracted: Any,
+        text_content: str, media_files: Any, thread_metadata: Any, record_delivery: Any,
+    ) -> tuple[list, bool]:
+        """Synthesize and play the spoken copy ahead of the text; returns the played paths and
+        whether a TTS clip already carried the caption."""
+        _tts_paths, _tts_requested_path = [], None
+        _spoken_text = self._spoken_reply_text(extracted)
+        if self._wants_auto_tts(
+                event, session_key, interrupt_event, _spoken_text, media_files):
+            # This block runs after the handler's own scope and session vars ended, and a drain
+            # started outside ingress never had them: re-enter the private lane so the spoken
+            # copy of a private reply is staged in its interval, never in public temp.
+            from gateway.incognito import private_lane_scope
+            with private_lane_scope(session_key):
+                _tts_paths, _tts_requested_path = await self._synthesize_auto_tts(_spoken_text, event.source)
+        # TTS plays before text; generated files are removed afterwards.
+        _tts_caption_delivered = False
+        for _tts_index, _tts_path in enumerate(_tts_paths):
+            try:
+                _tts_caption_delivered |= await self._play_tts_file(
+                    event, text_content, _tts_path, _tts_index == 0, thread_metadata,
+                    record_delivery, session_key)
+            finally:
+                with contextlib.suppress(OSError):
+                    os.remove(_tts_path)
+        if not _tts_paths and _tts_requested_path is not None:
+            with contextlib.suppress(OSError):
+                os.remove(_tts_requested_path)
+        return _tts_paths, _tts_caption_delivered
+
     async def _process_message_in_task(self, event: MessageEvent, session_key: str) -> None:
         """Body of ``_process_message_background``."""
         current_task = asyncio.current_task()
@@ -5402,17 +5449,8 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
             # background task actually consumes so a merged pending-slot event can report its
             # terminal result back to the parked recovery observer.
             current_task._hermes_event = event
-        deferred_session = getattr(event, "_deferred_session_key", None)
-        if deferred_session is not None:
-            current_generation = self._session_generations.get(session_key, 0)
-            if (deferred_session != session_key
-                    or getattr(event, "_deferred_generation", None) != current_generation):
-                logger.info("[%s] Dropping stale deferred command for session %s", self.name, session_key)
-                self._unresolved_deferred_map().pop(id(event), None)
-                current_task = asyncio.current_task()
-                if current_task is not None and self._session_tasks.get(session_key) is current_task:
-                    self._cleanup_finished_session_task(session_key, self._active_sessions.get(session_key))
-                return
+        if self._drop_stale_deferred_command(event, session_key):
+            return
         delivery_attempted = delivery_succeeded = required_delivery_failed = False  # feeds the processing-complete hook
 
         def _record_delivery(result, *, required: bool = False):
@@ -5465,29 +5503,9 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
                 _final_thread_metadata = notice_metadata(
                     _mark_notify_metadata(_thread_metadata), platform=self.platform,
                     style=getattr(response, "notice_style", None))
-                _tts_paths, _tts_requested_path = [], None
-                _spoken_text = self._spoken_reply_text(extracted)
-                if self._wants_auto_tts(
-                        event, session_key, interrupt_event, _spoken_text, media_files):
-                    # This block runs after the handler's own scope and session vars ended, and a drain
-                    # started outside ingress never had them: re-enter the private lane so the spoken
-                    # copy of a private reply is staged in its interval, never in public temp.
-                    from gateway.incognito import private_lane_scope
-                    with private_lane_scope(session_key):
-                        _tts_paths, _tts_requested_path = await self._synthesize_auto_tts(_spoken_text, event.source)
-                # TTS plays before text; generated files are removed afterwards.
-                _tts_caption_delivered = False
-                for _tts_index, _tts_path in enumerate(_tts_paths):
-                    try:
-                        _tts_caption_delivered |= await self._play_tts_file(
-                            event, text_content, _tts_path, _tts_index == 0, _final_thread_metadata,
-                            _record_delivery, session_key)
-                    finally:
-                        with contextlib.suppress(OSError):
-                            os.remove(_tts_path)
-                if not _tts_paths and _tts_requested_path is not None:
-                    with contextlib.suppress(OSError):
-                        os.remove(_tts_requested_path)
+                _tts_paths, _tts_caption_delivered = await self._deliver_auto_tts(
+                    event, session_key, interrupt_event, extracted, text_content, media_files,
+                    _final_thread_metadata, _record_delivery)
                 # Suspend the typing refresh before the first delivery attempt, not just in
                 # the turn's finally (#117300): if the final send stalls (platform accepted it
                 # but the HTTP ack never returns), control never reaches the finally, and
@@ -5532,15 +5550,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
             # Clear the Event BEFORE the stop-typing await so concurrent inbound sees a live guard.
             await self._flush_text_debounce_now(session_key)
             # Deferred control mutations own the committed boundary before prompt text.
-            delay = 0.0
-            pending_event = self._pop_deferred_command(session_key)
-            if (pending_event is None and session_key in self._pending_messages
-                    and not (getattr(getattr(self, "gateway_runner", None), "_draining", False)
-                             and getattr(self._pending_messages[session_key], "_drain_deferred", False))):
-                pending_event = self._pending_messages[session_key]
-                delay = self._requeue_backoff_delay(session_key, pending_event, event)
-                if not delay:
-                    self._pending_messages.pop(session_key)
+            pending_event, delay = self._next_queued_event(session_key, event)
             if pending_event is not None:
                 logger.debug("[%s] Processing queued follow-up message", self.name)
                 self._clear_session_guard(session_key)
@@ -5590,6 +5600,20 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
             if self.gateway_runner is not None and self.platform == Platform.TELEGRAM:
                 from gateway.telegram_retire import advance
                 await advance(self.gateway_runner, event.source)
+
+    def _next_queued_event(self, session_key: str, event: MessageEvent) -> tuple[Optional[MessageEvent], float]:
+        """The follow-up this turn hands off to (a deferred command first, then the pending slot) and its
+        requeue back-off; a shutdown-deferred pending event stays parked."""
+        delay = 0.0
+        pending_event = self._pop_deferred_command(session_key)
+        if (pending_event is None and session_key in self._pending_messages
+                and not (getattr(getattr(self, "gateway_runner", None), "_draining", False)
+                         and getattr(self._pending_messages[session_key], "_drain_deferred", False))):
+            pending_event = self._pending_messages[session_key]
+            delay = self._requeue_backoff_delay(session_key, pending_event, event)
+            if not delay:
+                self._pending_messages.pop(session_key)
+        return pending_event, delay
 
     _REQUEUE_BACKOFF_INITIAL_SECONDS = 0.25
     # Kept at 1s: nothing wakes the back-off sleep, so a genuine message merged into the slot

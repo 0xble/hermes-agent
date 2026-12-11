@@ -1070,6 +1070,20 @@ _STREAM_DROP_MARKERS = (
 )
 
 
+def _print_stream_drop_guidance(agent: Any, status_code: Any, error_msg: str) -> bool:
+    """CLI guidance for an SSE stream drop; True when the error is one."""
+    is_stream_drop = not status_code and any(p in error_msg for p in _STREAM_DROP_MARKERS)
+    if is_stream_drop:
+        _vlines(
+            agent,
+            "   💡 The provider's stream connection keeps dropping. This often happens "
+            "when the model tries to write a very large file in a single tool call.",
+            "      Try asking the model to use execute_code with Python's open() for "
+            "large files, or to write the file in smaller sections.",
+        )
+    return is_stream_drop
+
+
 def max_retries_exhausted_result(
     agent: Any, api_error: Exception, classified: Any, *, attempts: int, is_rate_limited: bool,
     error_msg: str, api_kwargs: Any, api_messages: Any, messages: list[dict[str, Any]],
@@ -1132,18 +1146,7 @@ def max_retries_exhausted_result(
 
     # SSE stream-drop (e.g. "Network connection lost"): usually a proxy/CDN cutting a very
     # large tool call mid-response.
-    _is_stream_drop = (
-        not getattr(api_error, "status_code", None)
-        and any(p in error_msg for p in _STREAM_DROP_MARKERS)
-    )
-    if _is_stream_drop:
-        _vlines(
-            agent,
-            "   💡 The provider's stream connection keeps dropping. This often happens "
-            "when the model tries to write a very large file in a single tool call.",
-            "      Try asking the model to use execute_code with Python's open() for "
-            "large files, or to write the file in smaller sections.",
-        )
+    _is_stream_drop = _print_stream_drop_guidance(agent, getattr(api_error, "status_code", None), error_msg)
 
     # A known reasoning model hit a transport error before the first content token.
     # Distinct from _is_stream_drop; detection lives in agent.thinking_timeout_guidance.

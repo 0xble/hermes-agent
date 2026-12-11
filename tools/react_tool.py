@@ -60,7 +60,7 @@ def _react_gateway(platform, emoji: str) -> str:
 def _open_session_db():
     """Open the store of the profile owning this turn, or ``None``."""
     try:
-        from persistence_assembly import open_persistence, profile_scope
+        from persistence_assembly import open_persistence, profile_scope  # health: allow PLC0415 -- fork patch import kept lazy as in the pre-sync module; hoisting belongs to the tools/ import rework
         return open_persistence(profile_scope(), eager=True)
     except Exception:
         return None

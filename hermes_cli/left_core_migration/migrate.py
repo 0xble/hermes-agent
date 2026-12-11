@@ -313,7 +313,7 @@ def _pending(home: Path, *, say: Callable[[str], None], process_env: bool = Fals
         converting = not _scope_kept(config, feature)
         try:
             _record_migration(home, feature)
-        except Exception as exc:
+        except Exception as exc:  # health: allow BLE001 -- the failed record is reported to the user and the feature is skipped, never raised
             state = "kept-off" if kept_off else "present" if present else "absent"  # a new state is said anew
             _say_once(home, feature, f"unscoped-{state}", say, f"  ⚠ {feature.label} moved out of core into the "
                       f"'{feature.plugin}' plugin: its per-platform toolset selection could not be kept ({exc}). "

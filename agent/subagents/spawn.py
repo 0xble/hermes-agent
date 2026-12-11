@@ -133,7 +133,7 @@ def _open_child_session_db(parent_agent) -> Any:
     if parent_session_db is None:
         return None
     with _quiet("subagent: failed to open dedicated session store; child persistence disabled", exc_info=True):
-        from persistence_assembly import Persistence, open_persistence, profile_scope
+        from persistence_assembly import Persistence, open_persistence, profile_scope  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
         parent_persistence = getattr(parent_agent, "persistence", None)
         if isinstance(parent_session_db, Persistence):
             scope = parent_session_db.scope
@@ -149,7 +149,7 @@ def _open_child_session_db(parent_agent) -> Any:
 def _open_child_persistence(child_session_db) -> Any:
     """The storage interface handle of a dedicated child store, which is the store itself; None beside a worker
     child's owner-reserved store, which has no store of its own."""
-    from persistence_assembly import Persistence
+    from persistence_assembly import Persistence  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
     return child_session_db if isinstance(child_session_db, Persistence) else None
 
 

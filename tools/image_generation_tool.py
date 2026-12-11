@@ -389,7 +389,7 @@ _FAL_INLINE_BUDGET = 3_500_000
 def _inline_local_sources(sources: list) -> list:
     """Local paths become ``data:`` URLs through the guarded resolver (credential-read guard,
     image sniff) on every terminal backend; URLs and ``data:`` URLs pass through untouched."""
-    from tools.image_source import ImageResolutionError, resolve_local_source_to_data_url
+    from tools.image_source import ImageResolutionError, resolve_local_source_to_data_url  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
     try:
         return [run_async(resolve_local_source_to_data_url(s, None)) for s in sources]
     except ImageResolutionError as exc:

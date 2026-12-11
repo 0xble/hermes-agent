@@ -1,0 +1,305 @@
+"""SessionAuthority claim execution and drain: the pending-retry scheduler, the claimed-turn runner and the publish step, split out of session_authority and inherited by SessionAuthority."""
+
+from __future__ import annotations
+
+from dataclasses import asdict
+from functools import partial
+from gateway.session_contract import CANONICAL_GATEWAY_PROTOCOL
+from gateway.session_events import READ_THEN_LOCK_READS
+import asyncio
+import threading
+
+
+class SessionAuthorityDrainMixin:
+    def _publish_pending(self, ref):
+        from gateway.session_retirement import restore_retired
+        restore_retired(self, ref.session_id)  # input committed after its conversation retired
+        live = self.sessions[ref.session_id]
+        events = live.event_stream
+        from gateway.session_queue_hold import queue_held
+        from gateway.session_queued_controls import pending_rows
+        # The rows are read with no lock (``persistence.core.io_guard``), then published under it. A
+        # ticket orders the publishes: one whose read started before another's never paints over it.
+        with events.lock:
+            live.pending_ticket += 1
+            ticket = live.pending_ticket
+        for _ in range(READ_THEN_LOCK_READS):
+            fence = events.durable_watermark()
+            handle = self._handle(ref)
+            pending = [asdict(self._pending_receipt(row)) for row in pending_rows(self, ref)]
+            with events.lock:
+                if live.pending_published > ticket:
+                    break  # a read that started later already published newer state
+                if events.durable_watermark() != fence:
+                    continue  # a durable frame landed during the read: never publish a stale snapshot
+                live.pending_published = ticket
+                # Turns bump runtime_revision without any session.updated event, so
+                # this is the only place a viewer learns the CAS revision a later
+                # prepared mutation must present.
+                events.publish(ref.session_id, {
+                    'stored_session_id': ref.session_id, 'pending': pending, 'authority_epoch': self.epoch,
+                    'queue_held': queue_held(live, pending),
+                    'desktop_protocol': CANONICAL_GATEWAY_PROTOCOL,
+                    'running': handle.execution_state == 'running',
+                    'execution_generation': handle.execution_generation,
+                    'revision': handle.revision,
+                }, event_type='session.info')
+                break
+        else:
+            self._schedule_pending_retry(live, ref)
+        from gateway.session_bot_mailbox import wake_bot_receipts
+        wake_bot_receipts(self, ref.session_id)
+
+    def _schedule_pending_retry(self, live, ref, *, include_local_info=False):
+        """All reads of ``_publish_pending`` or ``publish_local_session_info`` were overtaken by durable
+        frames (e.g. rapid tool events): never paint a known-stale snapshot, and schedule one coalesced
+        single-flight fresh retry on the owner loop."""
+        import logging
+        logging.getLogger(__name__).warning(
+            'Snapshot publish for %s overtaken %d times; scheduling fresh publish',
+            ref.session_id, READ_THEN_LOCK_READS)
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = getattr(self, '_loop', None)
+        if loop is None or loop.is_closed() or getattr(self, '_stopping', False):
+            return
+        with live.event_stream.lock:
+            if getattr(self, '_stopping', False):
+                return
+            if include_local_info:
+                live.pending_retry_local_info = True
+            else:
+                live.pending_retry_pending = True
+            if live.pending_retry_scheduled or live.pending_retry_task is not None:
+                live.pending_retry_dirty = True
+                return
+            live.pending_retry_scheduled = True
+
+        def retry():
+            with live.event_stream.lock:
+                live.pending_retry_timer = None
+                live.pending_retry_scheduled = False
+                live.pending_retry_dirty = False
+                if getattr(self, '_stopping', False) or self.sessions.get(ref.session_id) is not live:
+                    live.pending_retry_pending = False
+                    live.pending_retry_local_info = False
+                    return
+                run_pending = live.pending_retry_pending
+                run_local = live.pending_retry_local_info
+                live.pending_retry_pending = False
+                live.pending_retry_local_info = False
+
+                async def _run_tracked():
+                    from gateway.session_runtime_workers import track_owner_thread, untrack_owner_thread
+                    done = loop.create_future()
+
+                    def _worker():
+                        try:
+                            if run_pending:
+                                self._publish_pending(ref)
+                            if run_local:
+                                from gateway.session_local import publish_local_session_info
+                                publish_local_session_info(self, ref, live=live)
+                        except BaseException as exc:  # health: allow BLE001 -- forwards worker exception to asyncio Future
+                            if not loop.is_closed():
+                                loop.call_soon_threadsafe(lambda e=exc: not done.done() and done.set_exception(e))
+                        else:
+                            if not loop.is_closed():
+                                loop.call_soon_threadsafe(lambda: not done.done() and done.set_result(None))
+
+                    import contextvars
+                    ctx = contextvars.copy_context()
+                    worker = threading.Thread(  # health: allow HX012 -- track_owner_thread requires thread before start; context copied explicitly
+                        target=ctx.run, args=(_worker,), name=f'pending-retry-{ref.session_id[:12]}', daemon=True)
+                    track_owner_thread(self, worker)
+                    try:
+                        worker.start()
+                    except BaseException:
+                        untrack_owner_thread(self, worker)
+                        raise
+                    await done
+
+                task = asyncio.create_task(_run_tracked())
+                live.pending_retry_task = task
+                self._pending_retry_tasks.add(task)
+
+            def _done(done_task):
+                self._pending_retry_tasks.discard(done_task)
+                rerun_local = False
+                rerun_pending = False
+                with live.event_stream.lock:
+                    if live.pending_retry_task is done_task:
+                        live.pending_retry_task = None
+                    if (not getattr(self, '_stopping', False)
+                            and live.pending_retry_dirty
+                            and self.sessions.get(ref.session_id) is live):
+                        live.pending_retry_dirty = False
+                        rerun_local = live.pending_retry_local_info
+                        rerun_pending = live.pending_retry_pending
+                if not done_task.cancelled() and done_task.exception() is not None:
+                    logging.getLogger(__name__).warning(
+                        'Pending snapshot retry failed for %s: %r', ref.session_id, done_task.exception())
+                if rerun_pending:
+                    self._schedule_pending_retry(live, ref)
+                elif rerun_local:
+                    self._schedule_pending_retry(live, ref, include_local_info=True)
+
+            task.add_done_callback(_done)
+
+        def _arm_timer():
+            with live.event_stream.lock:
+                if getattr(self, '_stopping', False) or self.sessions.get(ref.session_id) is not live:
+                    live.pending_retry_scheduled = False
+                    live.pending_retry_dirty = False
+                    live.pending_retry_pending = False
+                    live.pending_retry_local_info = False
+                    return
+                live.pending_retry_timer = loop.call_later(0.05, retry)
+
+        try:
+            loop.call_soon_threadsafe(_arm_timer)
+        except RuntimeError:
+            with live.event_stream.lock:
+                live.pending_retry_scheduled = False
+                live.pending_retry_dirty = False
+                live.pending_retry_pending = False
+                live.pending_retry_local_info = False
+
+    async def _execute_claimed(self, ref, live, row):
+        """Run the claimed admission: ``(response, outcome)``. The executing stamp clears the moment
+        execution returns. A lost managed worker may leave recovery to the next claim attempt
+        (``settled_unknown``); otherwise pause the FIFO and re-raise ManagedExecutionUnknown."""
+        from gateway.session_finite import execute_finite_admission
+        from gateway.session_automation_retry import AutomationRuntimeDeferred
+        from gateway.session_managed_worker import ManagedExecutionUnknown
+        try:
+            try:
+                from gateway.session_open import settled
+                await settled(ref)
+                review = getattr(live.review, '_background_review_run', None)
+                if review is not None and not review.request_done.is_set():
+                    # A cold /refine's review shares the session id, as the resident agent's does: cancel it
+                    # before the turn (its bounded wait runs off-loop).
+                    from agent.background_review import cancel_background_review_for_live_turn
+                    await asyncio.to_thread(cancel_background_review_for_live_turn, live.review)
+                return await execute_finite_admission(self, ref, row), 'completed'
+            finally:
+                with live.event_stream.lock:
+                    self.executing.pop(ref.session_id, None)
+        except AutomationRuntimeDeferred:
+            with live.event_stream.lock:
+                live.event_stream.execution = {}
+                live.event_stream.turn_segments = None
+            self.pending_stops.pop(ref.session_id, None)
+            self.pending_stop_causes.pop(ref.session_id, None)
+            self.pending_steers.pop(ref.session_id, None)
+            self.adopted.pop(ref.session_id, None)
+            self._publish_pending(ref)
+            return None, 'deferred'
+        except ManagedExecutionUnknown:
+            with live.event_stream.lock:
+                live.event_stream.execution = {}
+            self.pending_stops.pop(ref.session_id, None)
+            self.pending_stop_causes.pop(ref.session_id, None)
+            self.pending_steers.pop(ref.session_id, None)
+            self.pending_steer_human.pop(ref.session_id, None)
+            self.adopted.pop(ref.session_id, None)
+            # Eligible native turns retry the claim (not the execution) after delivery cleanup.
+            from gateway.session_lost_chat import eligible
+            if eligible(self, live, row):
+                from gateway.session_ingress import fire_post_delivery
+                await fire_post_delivery(self, row['admission_id'])
+                return None, 'settled_unknown'
+            # Existing automation-specific recovery (including Kanban and detached cron).
+            from gateway.session_unattended_unknown import settle_unattended_unknown
+            if await settle_unattended_unknown(self, ref):
+                return None, 'settled_unknown'
+            self._pause(ref, 'unknown_execution')
+            raise
+        except Exception:
+            import logging
+            logging.getLogger(__name__).exception('Admitted turn %s failed', row['admission_id'])
+            return 'The admitted turn failed.', 'failed'
+
+    async def _drain(self, ref):
+        live = self.sessions[ref.session_id]
+        while True:
+            claimed = await self._claim_with_retry(ref, live)
+            if claimed is None:
+                return
+            row, first = claimed
+            if row is False:
+                continue
+            if row is None and first is not None:
+                # A live worker (or a claim this drain does not own) blocks the head: the same
+                # pause episode, so its notice is not repeated for every message queued behind it.
+                self._pause(ref, 'session_busy')
+                return
+            # The FIFO is moving again (or empty): the next pause is a new episode.
+            live.pause_notified = False
+            if row is None:
+                from gateway.session_acp_lifecycle import end_idle_acp_session
+                # A write (idle check + stamp in one txn): off-loop. Input scheduled meanwhile set
+                # ``rescan`` on this still-live drain, which must claim it rather than exit.
+                from gateway.session_runtime_workers import tracked_write
+                await tracked_write(self, partial(end_idle_acp_session, self, ref.session_id))
+                if live.rescan:
+                    continue
+                from gateway.session_viewer_close import settle_viewer_close
+                await settle_viewer_close(self, ref.session_id)  # a close that arrived mid-turn
+                if live.rescan:
+                    continue
+                from gateway.session_retirement import retire_at_idle
+                await retire_at_idle(self, ref, live)
+                if live.rescan:
+                    continue  # a wake during retirement belongs to this still-running drain
+                return
+            if not await self._run_claimed(ref, live, row):
+                return
+
+    async def _run_claimed(self, ref, live, row):
+        """Execute and settle one claimed admission; False when the drain must stop after it."""
+        from gateway.session_managed_worker import ManagedExecutionUnknown
+        admission_id = row['admission_id']
+        from gateway.run_plugin_injection import admission_turn_scope
+        try:
+            with admission_turn_scope(self, ref, live, row):
+                response, outcome = await self._execute_claimed(ref, live, row)
+            if outcome in ('settled_unknown', 'deferred'):
+                self.deferred_resets.pop(live.route, None)  # no settlement follows, as below
+                return True
+            from gateway.session_settlement_recovery import requeue_shutdown_unstarted
+            if await requeue_shutdown_unstarted(self, ref, live, row):
+                return True  # the next claim refuses (runtime_draining) and pauses this FIFO
+            if admission_id in getattr(self, 'detached_resumes', {}):
+                # This claim is about to settle without its spared worker (a route that never
+                # reached execute_managed): end the worker instead of orphaning it.
+                from gateway.session_detached_workers import drop_unresumed
+                await drop_unresumed(self, row)
+        except BaseException as exc:
+            # No settlement follows (a lost managed worker, a cancelled drain): the turn is never
+            # replayed, so its deferred reset is dropped (the next turn re-detects the overflow),
+            # never left to fire after a later settled turn with a stale entry.
+            self.deferred_resets.pop(live.route, None)
+            from gateway.session_ingress import fire_post_delivery
+            await fire_post_delivery(self, admission_id)  # cancelled mid-turn: as an adapter task's finally
+            if isinstance(exc, ManagedExecutionUnknown):
+                return False
+            raise
+        from gateway.session_runtime_workers import track_mutation
+        from gateway.session_settlement_recovery import settle_and_deliver
+        delivery = track_mutation(self, settle_and_deliver(self, live, ref, row, response, outcome))
+        try:
+            advance = await asyncio.shield(delivery)
+        except asyncio.CancelledError:
+            # Keep this FIFO's drain live until the committed reply has been handed off.
+            # Cleanup itself is separately tracked and must not delay the next turn.
+            try:
+                await asyncio.shield(delivery)
+            except Exception:
+                import logging
+                logging.getLogger(__name__).exception(
+                    'Delivery of admission %s failed after its drain was cancelled', row['admission_id'])
+            raise
+        return advance

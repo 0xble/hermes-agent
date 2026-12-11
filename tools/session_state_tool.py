@@ -118,7 +118,7 @@ class _StateReader:
 
     def get_session(self, session_id: str) -> dict[str, Any] | None:
         """The stored row as read (only the columns this store has), or None."""
-        from persistence.sqlite.conversation._store.sessions import get_session
+        from persistence.sqlite.conversation._store.sessions import get_session  # health: allow PLC0415 -- fork patch import kept lazy as in the pre-sync module; hoisting belongs to the tools/ import rework
         return get_session(self._holder(), session_id)
 
     def store_owner(self) -> str:
@@ -292,7 +292,7 @@ def session_state_tool(args: dict, *, profile: str | None = None, **_kwargs: Any
     delivery_path = _delivery_db_path() if action == "inspect_delivery" else profile_path
     if not delivery_path.is_file():
         return json.dumps(_empty(action), separators=(",", ":"))
-    from persistence_assembly import open_persistence_reader
+    from persistence_assembly import open_persistence_reader  # health: allow PLC0415 -- fork patch import kept lazy as in the pre-sync module; hoisting belongs to the tools/ import rework
 
     try:
         with ExitStack() as opened:

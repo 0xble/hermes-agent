@@ -149,7 +149,7 @@ def _reopen_orphaned_parent(session_db: Any, session_id: str, store: Any = None)
             reopened = orphan_reopener(session_db, session_id)
         if reopened:
             logger.warning("compression recovery: reopened orphaned session=%s with no continuation", session_id)
-    except Exception as exc:
+    except Exception as exc:  # health: allow BLE001 -- best-effort recovery: a failed reopen is logged and never blocks the turn
         logger.warning("orphaned compression session reopen failed for %s: %s", session_id, exc)
 
 

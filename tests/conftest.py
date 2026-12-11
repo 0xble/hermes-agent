@@ -965,8 +965,8 @@ def scratch_prune_spawns(monkeypatch):
 # without this fixture.
 
 
-# The module that opens state.db keeps the guard knobs.
-_STATE_DB_GUARD_MODULES = ("persistence.sqlite._holder",)
+# The module that holds the live-database guard knobs.
+_STATE_DB_GUARD_MODULES = ("persistence.sqlite._holder_files",)
 
 
 @pytest.fixture(autouse=True)

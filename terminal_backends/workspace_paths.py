@@ -65,7 +65,7 @@ def _expand_sandbox_tilde(path: str, task_id: str = "default") -> str:
     if path != "~" and not path.startswith("~/"):
         raise ValueError(f"Cannot resolve {path!r} in the sandbox: '~user' paths are not supported. "
                          "Pass an absolute path.")
-    from terminal_backends.config import plugin_sandbox_home
+    from terminal_backends.config import plugin_sandbox_home  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
     env = _live_or_started_env(task_id)  # the caller's sandbox, as its own call would bring it up
     home = plugin_sandbox_home(env) if env is not None else None
     if home is None:
@@ -250,7 +250,7 @@ def _ssh_remote_anchor(task_id: str) -> str:
     from tools.terminal_tool import resolve_task_overrides, tool_session_cwd  # health: allow PLC0415 -- lazy like every tools.* import here
     if current_execution():
         return tool_session_cwd(task_id) or "~"
-    from terminal_backends.config import coerce_ssh_remote_cwd
+    from terminal_backends.config import coerce_ssh_remote_cwd  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
 
     for raw in (tool_session_cwd(task_id), resolve_task_overrides(task_id).get("cwd"), scope_terminal_cwd()):
         text = str(raw or "").strip()
@@ -371,7 +371,7 @@ def _container_default_cwd(task_id: str = "default") -> str | None:
             # call that follows would, and use the home THAT environment resolved. When it can't connect,
             # relative paths fall back to the process cwd below; the file operation itself then fails on
             # the same connection, so nothing is read or written on the host.
-            from terminal_backends.config import plugin_sandbox_home
+            from terminal_backends.config import plugin_sandbox_home  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
 
             env = _live_or_started_env(task_id)
             cwd = plugin_sandbox_home(env) if env is not None else None

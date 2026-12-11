@@ -304,21 +304,34 @@ class GoalContractCommandsMixin:
     # --- /goal gate quality gates ---------------------------------------
 
     @snapshot_control
-    def add_gate(self, command: str, *, timeout_seconds: Optional[int] = None, max_retries: Optional[int] = None) -> GoalGate:
-        """Append a quality-gate command; raises ``RuntimeError`` without ``has_goal()``."""
+    def add_gate(self, command: str, *, timeout_seconds: Optional[int] = None, max_retries: Optional[int] = None,
+                 freeze: Optional[list[str]] = None) -> GoalGate:
+        """Append a quality-gate command; raises ``RuntimeError`` without ``has_goal()``. ``freeze``
+        paths are hashed now, in the workspace the gate runs in; a later change fails the gate."""
         from hermes_cli.goals import (
-            DEFAULT_GATE_MAX_RETRIES, DEFAULT_GATE_TIMEOUT_SECONDS, GoalGate, _live_goal,
-            asdict,
+            DEFAULT_GATE_MAX_RETRIES, DEFAULT_GATE_TIMEOUT_SECONDS, GoalGate, _gate_workspace, _live_goal,
+            asdict, freeze_digest,
         )
 
         self._require_goal()
         command = (command or "").strip()
         if not command:
             raise ValueError("gate command is empty")
+        frozen: dict[str, str] = {}
+        if freeze:
+            cwd, refusal = _gate_workspace()
+            if refusal:
+                raise ValueError(f"cannot freeze: {refusal}")
+            for path in freeze:
+                try:
+                    frozen[path] = freeze_digest(path, cwd, adding=True)
+                except OSError as exc:
+                    raise ValueError(f"cannot freeze {path}: {exc}") from exc
         gate = GoalGate(
             command=command,
             timeout_seconds=int(timeout_seconds) if timeout_seconds else DEFAULT_GATE_TIMEOUT_SECONDS,
             max_retries=int(max_retries) if max_retries else DEFAULT_GATE_MAX_RETRIES,
+            frozen=frozen,
         )
 
         def _apply(state):
@@ -349,7 +362,8 @@ class GoalContractCommandsMixin:
                 status = " ✓ passing"
             elif g.last_exit_code is not None:
                 status = f" ✗ failing (exit {g.last_exit_code}, attempt {g.attempts}/{g.max_retries})"
-            lines.append(f"- {i}. $ {g.command}{status}")
+            lock = f" (frozen: {', '.join(g.frozen)})" if g.frozen else ""
+            lines.append(f"- {i}. $ {g.command}{lock}{status}")
         return "\n".join(lines)
 
     def _check_gates(self) -> Optional[dict[str, Any]]:
@@ -378,7 +392,22 @@ class GoalContractCommandsMixin:
                 f"/goal gate remove the gates, then /goal resume.",
             )
         for gate in state.gates:
-            passed, exit_code, tail = run_gate(gate, cwd=gate_cwd)
+            changed = gate.changed_frozen_paths(gate_cwd)
+            if changed:
+                # Not run: whatever it printed would be judging a test the agent rewrote.
+                passed, exit_code, tail = False, -1, (
+                    f"[gate not run: frozen path(s) changed since the gate was added: {', '.join(changed)}. "
+                    "Restore them exactly (for example `git checkout -- <path>`); this gate cannot pass "
+                    "while a file it freezes differs. Fix the code under test, not the check.]")
+            else:
+                passed, exit_code, tail = run_gate(gate, cwd=gate_cwd)
+                # Re-check after the run: catches a frozen file left changed by the time the
+                # command exits. A swap restored before exit is not caught (that needs a snapshot).
+                changed = gate.changed_frozen_paths(gate_cwd) if passed else []
+                if changed:
+                    passed, exit_code, tail = False, -1, (
+                        f"[gate result discarded: frozen path(s) changed while it ran: {', '.join(changed)}. "
+                        "Restore them exactly and stop anything that rewrites them.]")
             gate.last_exit_code = exit_code
             gate.last_output_tail = tail
             if passed:
@@ -386,14 +415,14 @@ class GoalContractCommandsMixin:
                 continue
 
             gate.attempts += 1
-
+            failure = f"frozen path(s) changed: {', '.join(changed)}" if changed else f"exit {exit_code}"
             if gate.attempts > gate.max_retries:
                 return self._pause_decision(
                     f"quality gate exhausted {gate.attempts - 1} retries: $ {gate.command}",
                     "gate_failed", f"gate exhausted retries: $ {gate.command}",
                     f"⏸ Goal paused — quality gate still failing after "
                     f"{gate.max_retries} retries: $ {gate.command} "
-                    f"(exit {exit_code}). Fix it manually or /goal gate remove it, "
+                    f"({failure}). Fix it manually or /goal gate remove it, "
                     f"then /goal resume.",
                 )
 
@@ -401,8 +430,8 @@ class GoalContractCommandsMixin:
             prompt = self._gate_failure_prompt(gate, exit_code, tail)
             return _decision(
                 "active", True, prompt, "gate_failed",
-                f"gate failed (exit {exit_code}): $ {gate.command}",
-                f"✗ Quality gate failed ({_goal_budget_label(state.turns_used, state.max_turns)} turns, "
+                f"gate failed ({failure}): $ {gate.command}",
+                f"✗ Quality gate failed ({failure}; {_goal_budget_label(state.turns_used, state.max_turns)} turns, "
                 f"attempt {gate.attempts}/{gate.max_retries}): $ {gate.command}",
             )
 

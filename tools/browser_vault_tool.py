@@ -128,7 +128,7 @@ def _check_vault_available() -> bool:
     browser_vault_save_login so the agent can offer to remember a login the first time it meets a
     form; hiding the tools until an item exists meant nobody ever discovered the feature."""
     from agent.browser_page_registry import list_providers
-    from tools.browser_tool_cdp import _get_cdp_override_raw
+    from tools.browser_tool_cdp import _get_cdp_override_raw  # health: allow PLC0415 -- fork patch import kept lazy as in the pre-sync module; hoisting belongs to the tools/ import rework
     from tools.browser_tool_install import check_browser_requirements
     from tools.browser_use_cli import is_browser_use_cli_mode
     # check_browser_requirements() is False by design in Browser Use mode (browser_exec replaces the
@@ -216,9 +216,9 @@ class _NativeCamofoxPage:
     name = "Camofox"
 
     def evaluate(self, task_id: str, expression: str, *, secret: bool):
-        from tools import browser_camofox as cf
-        from urllib.parse import urlsplit
-        import requests
+        from tools import browser_camofox as cf  # health: allow PLC0415 -- fork patch import kept lazy as in the pre-sync module; hoisting belongs to the tools/ import rework
+        from urllib.parse import urlsplit  # health: allow PLC0415 -- fork patch import kept lazy as in the pre-sync module; hoisting belongs to the tools/ import rework
+        import requests  # health: allow PLC0415 -- fork patch import kept lazy as in the pre-sync module; hoisting belongs to the tools/ import rework
 
         url = urlsplit(self.endpoint)
         if (url.username or url.password or url.query or url.fragment or not url.hostname
@@ -253,7 +253,7 @@ def _page_backend(task_id: str):
     (e.g. Camofox), else None."""
     from agent.browser_page_registry import backend_for_task
     from tools.browser_vault_preview import active_page
-    from tools import browser_camofox as cf
+    from tools import browser_camofox as cf  # health: allow PLC0415 -- fork patch import kept lazy as in the pre-sync module; hoisting belongs to the tools/ import rework
 
     preview = active_page()
     if preview is not None:
@@ -280,7 +280,7 @@ def _page_eval(backend: Any, task_id: str, expression: str, *, secret: bool) -> 
     try:
         result = backend.evaluate(task_id, expression, secret=secret)
     except _CamofoxTabGone:
-        from tools.browser_camofox import _STALE_TAB_ERROR
+        from tools.browser_camofox import _STALE_TAB_ERROR  # health: allow PLC0415 -- fork patch import kept lazy as in the pre-sync module; hoisting belongs to the tools/ import rework
 
         return {"success": False, "error_type": "eval_failed", "error": _STALE_TAB_ERROR}
     except Exception as exc:  # health: allow BLE001 -- plugin failure becomes a typed refusal
@@ -324,7 +324,7 @@ def _stamps_removed(task_id: str, nonce: str) -> Generator[None, None, None]:
     channel would act on a page the operation never inspected), so the old page keeps its stamps.
     It still runs while a human holds the Bot Desktop screen (see ``_fenced_page_op``).
     """
-    from agent.vault_login_classifier import build_unstamp_js
+    from agent.vault_login_classifier import build_unstamp_js  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
     try:
         yield
     finally:
@@ -395,7 +395,7 @@ def _eval_js(task_id: str, expression: str) -> dict[str, Any]:
 def _native_session(task_id: Optional[str]) -> tuple[str, dict[str, Any]]:
     """``(session key, session info)`` of the native browser session serving the task's last
     navigation (the maintained ``browser_tool`` owner), or ``(key, {})`` when there is none."""
-    from tools import browser_tool as bt
+    from tools import browser_tool as bt  # health: allow PLC0415 -- fork patch import kept lazy as in the pre-sync module; hoisting belongs to the tools/ import rework
 
     key = bt._last_session_key(task_id or "default")
     with bt._cleanup_lock:
@@ -513,10 +513,10 @@ def _human_lease_refusal(task_id: str) -> Optional[dict[str, Any]]:
     since must refuse before the credential lands in a page the human is now typing into. The outer
     epoch check only discards the result, and a fill is a side effect, not a result.
     """
-    from tools.browser_vault_preview import active_page
+    from tools.browser_vault_preview import active_page  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
     if active_page() is not None or not _bot_desktop_browser_session(task_id):
         return None
-    from bots.desktop import lease as _bd_lease
+    from bots.desktop import lease as _bd_lease  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
     try:
         _bd_lease.assert_agent_may_act()
     except _bd_lease.HumanHasControl as exc:
@@ -652,7 +652,7 @@ def _bound_page_origin(task_id: str, meta: Any, probe_kind: str) -> _CheckedPage
     page = _as_checked(_focus_bound_origin(task_id, origins, probe_kind)) or _current_page_check(task_id)
     if page is None:
         return _unreadable_page_refusal(task_id, "Could not determine the current page origin. Navigate to the login page first.")
-    from agent.vault_store import origin_matches_lookup
+    from agent.vault_store import origin_matches_lookup  # health: allow PLC0415 -- fork patch import kept lazy as in the pre-sync module; hoisting belongs to the tools/ import rework
 
     if not any(origin_matches_lookup(saved, page.origin, kind=meta.kind) for saved in allowed):
         hint = _origin_alias_hint(meta.id, page.origin) if meta.kind == "login" else ""
@@ -683,7 +683,7 @@ def _browser_account_refusal(backend, task_id: str) -> Optional[str]:
     from tools.browser_camofox import get_session_account, is_camofox_mode
     # The binding lives in the Camofox session map; it says nothing about a CDP/local browser that
     # would actually receive the fill, so a pinned backend fills only while Camofox is the browser.
-    from tools.browser_vault_preview import active_page
+    from tools.browser_vault_preview import active_page  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
 
     bound = get_session_account(task_id) if active_page() is None and is_camofox_mode() else None
     if bound == required:
@@ -935,14 +935,14 @@ def _fill_metadata(backend: Any, handle: str) -> tuple[Any, tuple[str, ...], Any
     raw_meta = backend.get_meta(handle) if backend is not None else None
     if raw_meta is None:
         return None, (), None
-    from agent.vault_origin_aliases import apply_origin_aliases
+    from agent.vault_origin_aliases import apply_origin_aliases  # health: allow PLC0415 -- fork patch import kept lazy as in the pre-sync module; hoisting belongs to the tools/ import rework
 
     return raw_meta, tuple(saved_origins(raw_meta)), apply_origin_aliases([raw_meta])[0]
 
 
 def _alias_only(meta: Any, saved: tuple[str, ...], page_origin: str) -> bool:
     """True when a login binds ``page_origin`` only through a ``vault.origin_aliases`` entry."""
-    from agent.vault_store import origin_matches_lookup
+    from agent.vault_store import origin_matches_lookup  # health: allow PLC0415 -- fork patch import kept lazy as in the pre-sync module; hoisting belongs to the tools/ import rework
 
     return meta.kind == "login" and not any(origin_matches_lookup(s, page_origin, kind="login") for s in saved)
 
@@ -957,8 +957,8 @@ def _discard_fill_metadata(backend: Any, handle: str) -> None:
 def _refresh_fill_metadata(backend: Any, handle: str) -> object:
     """Re-read a manager's per-fill metadata after a long prompt. ``FILL_METADATA_NOT_APPLICABLE`` when
     the backend keeps none; None (after discarding it) when it could not be revalidated."""
-    from agent.vault_backends.base import FILL_METADATA_NOT_APPLICABLE
-    from agent.vault_store import VaultItemMeta
+    from agent.vault_backends.base import FILL_METADATA_NOT_APPLICABLE  # health: allow PLC0415 -- fork patch import kept lazy as in the pre-sync module; hoisting belongs to the tools/ import rework
+    from agent.vault_store import VaultItemMeta  # health: allow PLC0415 -- fork patch import kept lazy as in the pre-sync module; hoisting belongs to the tools/ import rework
 
     refresh = getattr(backend, "refresh_fill_metadata", None)
     if not callable(refresh):
@@ -976,7 +976,7 @@ def _authorize_alias_code(task_id: str, handle: str, raw_meta: Any, origin: str,
                           saved: tuple[str, ...]) -> Optional[str]:
     """The alias-origin consent for minting a one-time code (the password fill's consent and refusal
     cache): None when the code may be entered on ``origin``, else the refusal to return."""
-    from agent.vault_origin_aliases import alias_domain_warning, alias_fill_confirmation_enabled
+    from agent.vault_origin_aliases import alias_domain_warning, alias_fill_confirmation_enabled  # health: allow PLC0415 -- fork patch import kept lazy as in the pre-sync module; hoisting belongs to the tools/ import rework
 
     alias_key = _alias_fill_key(task_id, handle, origin)
     decision = _alias_fill_decision(alias_key)
@@ -1062,10 +1062,10 @@ def _enter_code_on_page(backend: Any, handle: str, meta: Any, origin: str, effec
                         nonce: str, *, raw_meta: Any = None, remember: bool = True) -> str:
     """Inspect the page for its code field (stamping under ``nonce``) and write the code (minted, else
     asked of the user)."""
-    from agent.redact import register_vault_redaction_value
+    from agent.redact import register_vault_redaction_value  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
     # health: allow PLC0415 -- the vault store costs ~30 ms at tool discovery; only a vault call needs it
     from agent.vault_backends.unlock import VaultPromptUnavailable, can_prompt_here, get_code_prompt_callback
-    from agent.vault_login_classifier import (LoginControl, build_fill_js, build_inspection_js, build_otp_fills,
+    from agent.vault_login_classifier import (LoginControl, build_fill_js, build_inspection_js, build_otp_fills,  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
                                               classify_otp_controls)
 
     site = origin.split("://", 1)[-1]
@@ -1216,7 +1216,7 @@ def _authorized_fill(backend: Any, handle: str, raw_meta: Any, saved: tuple[str,
         return json.dumps(page)
     alias_only = _alias_only(meta, saved, page.origin)
     if alias_only:
-        from tools.browser_vault_aliases import authorize_login_alias
+        from tools.browser_vault_aliases import authorize_login_alias  # health: allow PLC0415 -- fork patch import kept lazy as in the pre-sync module; hoisting belongs to the tools/ import rework
 
         authorization = authorize_login_alias(handle, raw_meta, meta, page.origin, effective_task_id,
                                               lambda: _refresh_fill_metadata(backend, handle))
@@ -1255,7 +1255,7 @@ def _identifier_fill(classified: list, raw_controls: list[dict[str, Any]],
     """
     if not identifier:
         return []
-    from agent.vault_login_classifier import classify_otp_controls
+    from agent.vault_login_classifier import classify_otp_controls  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
 
     phone = identifier_type == "phone"
     anchor = password_fill[0]["index"] if password_fill else None
@@ -1279,7 +1279,7 @@ def _identifier_fill(classified: list, raw_controls: list[dict[str, Any]],
 def _single_unclassified_box(raw_controls: list[dict[str, Any]], form: Optional[int], taken: set) -> Optional[int]:
     """The index of the only text box in ``form`` outside ``taken`` that is neither excluded nor a code
     box, or None when there is none or more than one (ambiguous: fill nothing rather than guess)."""
-    from agent.vault_login_classifier import LoginControl, classify_otp_controls, is_excluded_login_control
+    from agent.vault_login_classifier import LoginControl, classify_otp_controls, is_excluded_login_control  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
 
     candidates = []
     for raw in raw_controls:
@@ -1320,14 +1320,14 @@ def _trusted_typing_fill(supervisor: Any, task_id: str, type_fills: list[dict[st
     Returns ``{"ok": True, "filled": n, "remembered": bool}`` or
     ``{"ok": False, "success": False, "error_type": ..., "error": ...}``.
     """
-    from agent.vault_login_classifier import (
+    from agent.vault_login_classifier import (  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
         build_clear_js,
         build_fill_js,
         build_fill_verify_js,
         build_focus_js,
         build_origin_check_js,
     )
-    from agent.vault_store import scrub_secret_from_text
+    from agent.vault_store import scrub_secret_from_text  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
 
     last = {"failure": None, "document": None}  # the latest script's refusal, and its document
 
@@ -1521,8 +1521,8 @@ def _js_write(task_id: str, fills: list[dict[str, Any]], page_origin: str, nonce
     Returns ``{"success": True, "remembered": bool}`` or a refusal dict ready to be serialised: the
     caller does not have to interpret anything. The stamps stay for the read-back. Every error string is scrubbed of the secret before it leaves.
     """
-    from agent.vault_login_classifier import build_fill_js
-    from agent.vault_store import scrub_secret_from_text
+    from agent.vault_login_classifier import build_fill_js  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
+    from agent.vault_store import scrub_secret_from_text  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
 
     fill_result = _eval_js_secret(task_id, build_fill_js(fills, expected_origin=page_origin, nonce=nonce,
                                                          remember=remember, retain_stamps=True))
@@ -1558,7 +1558,7 @@ def _read_back(task_id: str, fills: list[dict[str, Any]], nonce: str, page_origi
     write is the one that matters. Counts only — no value leaves the page. Each poll re-asserts
     ``page_origin`` in the page: a login that submits on input can land on the next page mid-poll.
     """
-    from agent.vault_login_classifier import build_fill_verify_js
+    from agent.vault_login_classifier import build_fill_verify_js  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
 
     expected = len(fills)
     started = time.monotonic()
@@ -1610,8 +1610,8 @@ def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, eff
     the backend's fill_context after the origin guard passed. ``with_identifier`` also writes the
     login's (non-secret) identifier. ``alias_meta`` (the raw item of an alias-only login) has the
     alias re-read before the secret is resolved and before it is written."""
-    from agent.redact import register_vault_redaction_value
-    from agent.vault_login_classifier import (
+    from agent.redact import register_vault_redaction_value  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
+    from agent.vault_login_classifier import (  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
         ClassifiedLoginControl,
         LoginControl,
         build_inspection_js,
@@ -1623,8 +1623,8 @@ def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, eff
         select_password_fill,
         select_protected_field_fills,
     )
-    from agent.vault_backends import UnlockRequired
-    from agent.vault_store import ADDRESS_FIELDS
+    from agent.vault_backends import UnlockRequired  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
+    from agent.vault_store import ADDRESS_FIELDS  # health: allow PLC0415 -- fork patch import kept lazy as in the pre-sync module; hoisting belongs to the tools/ import rework
 
     # ── Inspect + classify page controls ────────────────────────────────────
     inspect = _eval_js(browser_key, build_inspection_js(nonce))
@@ -1778,7 +1778,7 @@ def _register_protected_field(secret: dict[str, str], protected_tab: str, page_o
     """Register a birth date before it is written. Keyed by the pinned browser session key, the one
     every reader resolves (``_last_session_key``): a remapped task (e.g. a hybrid sidecar) must hit the
     same registry entry from snapshot, eval, CDP, exec and pixel guards as the fill itself wrote to."""
-    from agent.redact import mark_vault_protected_tab, register_vault_date_component, register_vault_redaction_value
+    from agent.redact import mark_vault_protected_tab, register_vault_date_component, register_vault_redaction_value  # health: allow PLC0415 -- fork patch import kept lazy as in the pre-sync module; hoisting belongs to the tools/ import rework
 
     for value in secret.values():
         register_vault_redaction_value(value)
@@ -1797,9 +1797,9 @@ def _write_protected_field(backend: Any, meta: Any, fills: list[dict[str, Any]],
     """Write a birth date with the shared fill script, which reads every part back itself (a month
     <select> is matched by its visible month, which a value read-back cannot judge). A partial date is
     a wrong date and reports failure."""
-    from agent.redact import register_vault_date_component, register_vault_redaction_value
-    from agent.vault_login_classifier import build_fill_js
-    from agent.vault_store import scrub_secret_from_text
+    from agent.redact import register_vault_date_component, register_vault_redaction_value  # health: allow PLC0415 -- fork patch import kept lazy as in the pre-sync module; hoisting belongs to the tools/ import rework
+    from agent.vault_login_classifier import build_fill_js  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
+    from agent.vault_store import scrub_secret_from_text  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
 
     result = _eval_js_secret(browser_key, build_fill_js(fills, expected_origin=page_origin, nonce=nonce))
     if not result.get("success"):
@@ -1836,15 +1836,15 @@ def _write_protected_field(backend: Any, meta: Any, fills: list[dict[str, Any]],
                     register_vault_date_component(option["token"], component, tab=browser_key, origin=page_origin)
             else:
                 register_vault_redaction_value(selected_value)
-    from tools.browser_vault_results import fill_result_reply
+    from tools.browser_vault_results import fill_result_reply  # health: allow PLC0415 -- fork patch import kept lazy as in the pre-sync module; hoisting belongs to the tools/ import rework
     return fill_result_reply(meta, backend.name, parsed, fills, page_origin)
 
 
 def _inspect_payment(task_id: str, page_origin: str, nonce: str) -> tuple[list[dict[str, Any]], Optional[str]] | str:
     """A stamped inspection of the checkout page and its authorized processor frames: ``(contexts,
     inspection error)``, or the receipt to return (no card-number target anywhere: ``no_payment_fields``)."""
-    from agent.vault_login_classifier import LoginControl, build_inspection_js, classify_checkout_control
-    from tools.browser_vault_payment import inspect_frames, receipt
+    from agent.vault_login_classifier import LoginControl, build_inspection_js, classify_checkout_control  # health: allow PLC0415 -- fork patch import kept lazy as in the pre-sync module; hoisting belongs to the tools/ import rework
+    from tools.browser_vault_payment import inspect_frames, receipt  # health: allow PLC0415 -- fork patch import kept lazy as in the pre-sync module; hoisting belongs to the tools/ import rework
 
     def failure() -> str:
         return json.dumps(receipt(set(), set(), error="Payment input inspection unavailable; rediscover the checkout."))
@@ -1891,11 +1891,11 @@ def _fill_payment(backend: Any, handle: str, meta: Any, page: _CheckedPage, effe
     inspected again with a fresh nonce inside the backend's fill_context and only that inspection's
     targets are written (the fill script also re-checks the origin at write time). A declined or
     unanswered prompt blocks further card prompts on this origin and approval session for a while."""
-    from agent.redact import register_vault_redaction_value
-    from agent.vault_backends import UnlockRequired
-    from agent.vault_backends.base import FILL_METADATA_TTL_SECONDS
-    from agent.vault_store import VaultItemMeta
-    from tools import browser_vault_payment as payment
+    from agent.redact import register_vault_redaction_value  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
+    from agent.vault_backends import UnlockRequired  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
+    from agent.vault_backends.base import FILL_METADATA_TTL_SECONDS  # health: allow PLC0415 -- fork patch import kept lazy as in the pre-sync module; hoisting belongs to the tools/ import rework
+    from agent.vault_store import VaultItemMeta  # health: allow PLC0415 -- fork patch import kept lazy as in the pre-sync module; hoisting belongs to the tools/ import rework
+    from tools import browser_vault_payment as payment  # health: allow PLC0415 -- fork patch import kept lazy as in the pre-sync module; hoisting belongs to the tools/ import rework
 
     retry_key = _payment_retry_key(effective_task_id, page.origin)
     if _payment_retry_blocked(retry_key):
@@ -1943,7 +1943,7 @@ def _fill_payment(backend: Any, handle: str, meta: Any, page: _CheckedPage, effe
             # to this browser session and origin. Registered before injection.
             payment.register_redaction(secret, _browser_key(effective_task_id), page.origin,
                                        register_vault_redaction_value)
-            from agent.redact import mark_vault_card_tab
+            from agent.redact import mark_vault_card_tab  # health: allow PLC0415 -- fork patch import kept lazy as in the pre-sync module; hoisting belongs to the tools/ import rework
             mark_vault_card_tab(_browser_key(effective_task_id), page.origin)
             if refusal := _browser_account_refusal(backend, effective_task_id):
                 return refusal  # re-checked at the write: the browser selection may have changed meanwhile
@@ -2117,7 +2117,7 @@ def _private_protected_field_refusal(task_id: str, browser_key: str) -> str | No
     from tools.browser_camofox import is_camofox_mode
     from tools.browser_tool_cdp import _get_cdp_override
     from tools.browser_tool_session import _shares_bot_desktop_browser
-    from tools.browser_vault_preview import active_page
+    from tools.browser_vault_preview import active_page  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
 
     key = browser_key if bt._last_session_key(task_id) == browser_key else None
     with bt._cleanup_lock:

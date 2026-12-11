@@ -301,7 +301,7 @@ def persist_agent_tool_names(agent) -> None:
     """Best-effort: write ``agent.tools`` to the session row (freeze pin) through the agent's storage
     interface, else through its store. The full definitions, keyed by the code that built them: another
     process or surface derives different bytes."""
-    from agent.agent_init_session import agent_interface
+    from agent.agent_init_session import agent_interface  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
 
     db = getattr(agent, "_session_db", None)
     session_id = getattr(agent, "session_id", None)
@@ -426,9 +426,9 @@ def _refresh_name_dependent_defs(merged: list, dropped: set, fresh: dict) -> lis
     not build is rewritten from its registry schema against the final names. Nothing dropped: bytes untouched."""
     if not dropped:
         return merged
-    from tools.schemas import _DYNAMIC_SCHEMA_REWRITERS
-    from tools.registry import registry
-    from tools.schema_sanitizer import sanitize_tool_schemas
+    from tools.schemas import _DYNAMIC_SCHEMA_REWRITERS  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
+    from tools.registry import registry  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
+    from tools.schema_sanitizer import sanitize_tool_schemas  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
     available = {_def_name(t) for t in merged}
 
     def _current(tool):

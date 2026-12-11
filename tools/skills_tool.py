@@ -179,8 +179,8 @@ def _skills_scan_signature(dirs_to_scan, disabled) -> tuple:
 
     The finished signature is also reused for ``_SCAN_POLL_S`` across lookups (see ``_SCAN_POLL``).
     """
-    from agent import skill_utils as _skill_utils
-    from utils import filesystem_poll_seconds
+    from agent import skill_utils as _skill_utils  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
+    from utils import filesystem_poll_seconds  # health: allow PLC0415 -- fork patch import kept lazy as in the pre-sync module; hoisting belongs to the tools/ import rework
     platform = getattr(getattr(_skill_utils, "sys", None), "platform", "")
     poll_key = (tuple(str(d) for d in dirs_to_scan), frozenset(disabled), platform)
     now = time.monotonic()

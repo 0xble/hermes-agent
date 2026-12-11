@@ -71,7 +71,7 @@ def _connect() -> sqlite3.Connection:
 def _initialize_schema(conn: sqlite3.Connection, *, identity: tuple[int, int] | None = None) -> None:
     from hermes_state_repair import apply_durability_barriers
     from persistence.sqlite._schema import reconcile_state_schema
-    from agent.subagents.background import _db_path
+    from agent.subagents.background import _db_path  # health: allow PLC0415 -- fork patch import kept lazy as in the pre-sync module; hoisting belongs to the tools/ import rework
     # Preserve the journal mode SessionDB configured on state.db: forcing WAL from
     # every short-lived connection collides with live transcript/FTS writers.
     apply_durability_barriers(conn)
