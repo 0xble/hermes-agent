@@ -32,6 +32,8 @@ before touching it, the same lock `RuntimeSessionStore` holds while a worker own
 
 ## Verification and lifecycle
 
+Contract tests: `tests/hermes_cli/test_sessions_reconcile_outboxes.py`.
+
 Regression: `scripts/run_tests.sh tests/hermes_cli/test_sessions_reconcile_outboxes.py`. RED on the
 unchanged baseline: all 5 cases failed with `ImportError` for the missing module.
 
