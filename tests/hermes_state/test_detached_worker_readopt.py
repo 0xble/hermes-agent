@@ -1,6 +1,7 @@
 """``gateway.detached_workers``: a restarted owner keeps the turn of a managed worker that outlived
 the previous owner, and only that one. Real SessionDB, real child processes."""
 from contextlib import closing
+import io
 import json
 import os
 import shutil
