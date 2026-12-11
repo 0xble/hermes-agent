@@ -137,6 +137,7 @@ class FakeLLMServer:
         api_key: str | list[str] | tuple[str, ...] | frozenset[str] | None = None,
         record_get: bool = False,
         prompt_tokens_fn: Callable[[dict[str, Any]], int] | None = None,
+        tag_record: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self._script: list[Response] = list(script) if isinstance(script, list) else []
         self._responder: Responder | None = script if callable(script) else None
@@ -151,6 +152,10 @@ class FakeLLMServer:
         # Optional: derive reported ``usage.prompt_tokens`` from each request body (so token-driven
         # logic such as compaction triggers sees a realistic, growing count instead of a constant).
         self.prompt_tokens_fn = prompt_tokens_fn
+        # Optional: stamp extra keys on a record BEFORE it is appended to ``requests``, so a
+        # reader on another thread never sees a recorded-but-unclassified request (a responder
+        # only runs after the append, and a ``Hang`` responder never returns).
+        self.tag_record = tag_record
         self.requests: list[dict[str, Any]] = []
         self._lock = threading.Lock()
         self._stop = threading.Event()
@@ -277,6 +282,8 @@ def _handler_for(server: FakeLLMServer) -> type[BaseHTTPRequestHandler]:
                 "body": body,
                 "t": time.time(),
             }
+            if server.tag_record is not None and kind == "main":
+                server.tag_record(record)
             with server._lock:
                 server.requests.append(record)
             accepted = server.accepted_api_keys
