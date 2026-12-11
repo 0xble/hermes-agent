@@ -847,3 +847,75 @@ async def test_a_turn_cancelled_while_its_socket_path_is_made_removes_the_fallba
     release.set()
     from tests.waiting import async_wait_until
     assert await async_wait_until(lambda: len(made) == 1 and not made[0].exists(), timeout=10)
+
+
+@pytest.mark.platforms("linux", "macos")
+@pytest.mark.asyncio
+async def test_a_stop_during_a_committing_reservation_fences_before_the_ack(tmp_path, monkeypatch):
+    """The reservation write is shielded, so cancelling the turn while it commits does not stop it:
+    the write itself must arm the Stop fence before the Stop's acknowledgment returns, not the
+    cancelled turn (whose abandon would unblock the ack with nothing durable behind it)."""
+    import asyncio
+    import threading
+    import gateway.session_detached_workers as detached
+    import gateway.session_managed_worker as managed
+    from gateway.session_managed_worker import ManagedWorker
+    from tests.gateway.test_session_authority_cancel_settlement import ACTOR, REF, _authority, _submit
+    from gateway import session_finite
+
+    db, authority = _authority(tmp_path, monkeypatch)
+    in_reserve, release = threading.Event(), threading.Event()
+    worker = ManagedWorker(SimpleNamespace(pid=os.getpid(), stdin=io.BytesIO(), stdout=None,
+                                           stderr=None, poll=lambda: None))
+
+    def reserve(authority, **_kwargs):
+        in_reserve.set()
+        assert release.wait(10)
+        return {'execution_id': 'e1', 'pid': os.getpid(), 'birth': 1.0}
+    fenced = []
+    monkeypatch.setattr(detached, 'detach_enabled', lambda policy: True)
+    monkeypatch.setattr(detached, 'socket_path', lambda home, execution_id: str(tmp_path / 'w.sock'))
+    monkeypatch.setattr(detached, 'fence_stop', lambda _db, execution_id, pid, birth: fenced.append(execution_id))
+    monkeypatch.setattr(managed, 'reserve_admission_worker', reserve)
+    monkeypatch.setattr('gateway.zero_cut_handover_drain.handover_runs_followups', lambda runner: False)
+
+    async def hello(*_args, **_kwargs):
+        return {'type': 'hello', 'pid': 1, 'birth': 1, 'ancestors': []}
+    worker.next_frame = hello
+    worker.close = lambda: None  # the fake handle is this very process: never signal it
+
+    async def no_text(_authority, _row, _policy):
+        return 'go', None
+
+    async def not_stopped(*_args):
+        return False
+
+    async def spawned(_authority, ref, _row, _policy):
+        authority.__dict__['_managed_workers'] = {ref.session_id: worker}
+        return worker, worker.process
+
+    async def lost(*_args):
+        return 'lost'
+    monkeypatch.setattr('gateway.session_context_refs.managed_turn_text', no_text)
+    monkeypatch.setattr(managed, '_stopped_before_spawn', not_stopped)
+    monkeypatch.setattr(managed, '_spawn_registered_worker', spawned)
+    monkeypatch.setattr(managed, '_turn_lost', lost)
+
+    async def execute(authority, ref, row):
+        return await managed.execute_managed(authority, ref, row, SimpleNamespace())
+    monkeypatch.setattr(session_finite, 'execute_finite_admission', execute)
+    with db:
+        await _submit(authority, 'turn')
+        assert await asyncio.to_thread(in_reserve.wait, 10)
+        interrupt = asyncio.create_task(authority.interrupt(ACTOR, REF, authority._handle(REF).execution_generation))
+        await asyncio.wait_for(worker.stop.wait(), 10)
+        # The reservation write is shielded, so the turn's cancellation does not stop it: the
+        # write must arm the fence before it returns. The old code arms it only after the await,
+        # which a cancellation never reaches, so the ack leaves and the record stays unfenced.
+        authority.sessions['s'].task.cancel()
+        await asyncio.sleep(0.2)
+        release.set()
+        await asyncio.wait_for(interrupt, 10)
+        assert fenced == ['e1'] and worker.on_stop is None
+        await asyncio.wait_for(authority.sessions['s'].task, 5)
+        worker.closed.set()
