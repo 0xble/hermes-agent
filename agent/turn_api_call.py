@@ -335,10 +335,22 @@ def nous_rate_limit_guard(
             pass  # Never let rate guard break the agent loop
 
     # Background work waits here while its quota domain is congested (agent/background_admission.py).
-    from agent.background_admission import admit_background_attempt
+    # A wait past the cap moves the turn to a later chain entry that can take it now (#7226).
+    from agent.background_admission import FAILED_OVER, admit_background_attempt
+
+    def _fail_over() -> bool:
+        # No reason: a local admission wait is not provider evidence, so no shared cooldown is armed.
+        return has_admissible_fallback(agent) and bool(agent._try_activate_fallback())
+
     throttled = admit_background_attempt(
         agent, messages=messages, conversation_history=conversation_history, api_call_count=api_call_count,
+        fail_over=_fail_over,
     )
+    if throttled is FAILED_OVER:
+        active_system_prompt = _arm_fallback_restart(agent, api_messages, active_system_prompt, _retry)
+        retry_count = 0
+        compression_attempts = 0
+        return _verdict("break")
     if throttled is not None:
         return _verdict("return", throttled)
     return _verdict("fallthrough")

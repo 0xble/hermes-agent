@@ -99,6 +99,37 @@ def test_dead_parent_ref_is_not_descendant():
 # ---------------------------------------------------------------------------
 
 
+def test_list_shows_an_admission_wait_and_the_routes_already_left(monkeypatch):
+    import tools.delegate_tool_registry as registry
+
+    monkeypatch.setattr(registry, "_now", lambda: 1042.0)
+    parent = _StubParent()
+    child = _StubChild(parent)
+    child._admission_wait = {"since": 1000.0, "route": "openai-codex/gpt-6.2-sol"}
+    child._admission_failovers = [
+        {"from_route": "custom/claude-sonnet-5-5", "to_route": "openai-codex/gpt-6.2-sol", "waited_s": 60}]
+    _register("sid-ctl-list-wait", child)
+    try:
+        entry = json.loads(_handle_control_action("list", None, None, parent))["subagents"][0]
+        assert entry["admission"] == {
+            "route": "openai-codex/gpt-6.2-sol", "waiting_s": 42,
+            "failovers": [{"from_route": "custom/claude-sonnet-5-5", "to_route": "openai-codex/gpt-6.2-sol",
+                           "waited_s": 60}],
+        }
+    finally:
+        _unregister_subagent("sid-ctl-list-wait")
+
+
+def test_list_omits_admission_for_a_child_that_never_waited():
+    parent = _StubParent()
+    _register("sid-ctl-list-nowait", _StubChild(parent))
+    try:
+        entry = json.loads(_handle_control_action("list", None, None, parent))["subagents"][0]
+        assert "admission" not in entry
+    finally:
+        _unregister_subagent("sid-ctl-list-nowait")
+
+
 def test_list_shows_only_own_children():
     parent = _StubParent()
     mine = _StubChild(parent)
