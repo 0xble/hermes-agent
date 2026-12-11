@@ -28,7 +28,9 @@ _TRUNCATED = '...[truncated]'
 
 def _cut(text, keep):
     # Read at most keep + 1 code points even for a multi-MB payload.
-    prefix = text[:keep + 1].encode('utf-8')
+    # Tool output can carry lone surrogates (surrogateescape reads); measuring must not raise and
+    # abort settlement, so they encode as '?'. Only the kept prefix is decoded back.
+    prefix = text[:keep + 1].encode('utf-8', errors='replace')
     if len(prefix) <= keep:
         return text
     return prefix[:keep - len(_TRUNCATED)].decode('utf-8', errors='ignore') + _TRUNCATED
@@ -162,14 +164,19 @@ def _bound_transcript(compact, stored_at):
 def _retry_outcome(compact, inner, summary_rows, total):
     """Last resort: every field except the transcript, which recovery and unknown-resolution read
     (cron_result, interrupt_message, error...), plus each compaction summary shortened."""
-    summary = [{'role': m['role'], 'content': _cut(m['content'], TOOL_CONTENT_FLOOR),
+    from agent.context_compressor import is_compaction_summary_message
+    # A tool-role row that carries a summary keeps its text as an assistant row: its calls are gone.
+    summary = [{'role': 'assistant' if m['role'] == 'tool' else m['role'],
+                'content': _cut(m['content'], TOOL_CONTENT_FLOOR),
                 **({'_compressed_summary': True} if m.get('_compressed_summary') else {})}
-               for m in summary_rows if m.get('role') in ('user', 'assistant', 'system')
-               and isinstance(m.get('content'), str)]
+               for m in summary_rows if isinstance(m.get('content'), str)
+               and (m.get('role') in ('user', 'assistant', 'system')
+                    or (m.get('role') == 'tool' and is_compaction_summary_message(m)))]
     minimal = {k: v for k, v in inner.items() if k != 'messages'}
     minimal['messages'] = summary
     minimal['_messages_dropped'] = total - len(summary)
-    return {'result': minimal, 'usage': compact.get('usage', {})}
+    # Keep sibling top-level fields (session_usage...) that settlement recovery republishes.
+    return {**{k: v for k, v in compact.items() if k != 'result'}, 'result': minimal}
 
 
 # Secondary expiry entries use the existing state_meta key index. Only new writes enqueue;
