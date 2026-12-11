@@ -28,5 +28,12 @@ this distinction comes from explicit runtime markers (`TimelineNotification`, go
 heartbeat continuation stamps or exact generated prefixes), not broad notification-like
 text that a user may type (including `/skill` arguments).
 
+A turn no person started also shows no typing indicator or 👀/✅ processing reactions on the local
+adapter path. `typing_refresh_wanted` and `sender_may_see_activity` ask the runner's typed
+`_quiet_turn_progress` classification (the one the proxy path gates `send_typing` on), decided once per
+event so the start and complete hooks agree. A person's turn, a restart resume of one, and an owed reply
+(`reply_expected is True`) stay attended. Never match message text. Tests:
+`tests/gateway/test_typing_indicator_authorization.py`.
+
 Contract tests: `tests/gateway/test_internal_failed_turn_recovery.py`,
   `tests/hermes_cli/test_cli_goal_interrupt.py::TestHealthyTurnStillRuns::test_failed_synthetic_continuation_is_requeued_without_judging`.
