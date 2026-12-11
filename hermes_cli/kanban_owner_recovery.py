@@ -344,6 +344,13 @@ def apply_attempt_note(conn, task_id, pid, dead, *, exit_code=None) -> None:
             # Keep the worker's last output that _classify_dead_worker appended.
             dead.error_text = (f"pid {pid} exited cleanly after its managed worker was lost."
                                + dead.error_text.removeprefix(_PROTOCOL_VIOLATION_ERROR))
+        if (lost.get("reason") == "managed_worker_failed"
+                and not _has_execution_event(conn, task_id, ("worker_bound", "worker_result"))):
+            # The worker lost its owner link before binding to the card (``worker.adopt`` behind a
+            # gateway handshake that timed out under load): no card code ran, so a retry is safe,
+            # bounded by the same streak cap as other host-transient losses. A bare EOF stays
+            # charged: the pipe closing says nothing about whether the worker started.
+            kanban_db_dispatch._mark_storage_transient(conn, task_id, dead, unstarted=True)
     if not restart and _proven_startup_loss(conn, task_id, lost, dead):
         dead.infrastructure = True
         dead.event_payload["infrastructure"] = True

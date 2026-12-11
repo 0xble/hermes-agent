@@ -101,6 +101,41 @@ def read_frame(stream):
     return frame
 
 
+class RawLines:
+    """``readline`` over a raw fd, with no ``BufferedReader`` lock.
+
+    The controls reader is a daemon thread parked in a stdin read. A buffered read holds the
+    stream's lock, so an interpreter exiting under it aborts (SIGABRT, ``_enter_buffered_busy``)
+    and the owner sees an EOF instead of the worker's real exit. ``os.read`` takes no lock.
+    """
+
+    def __init__(self, fd):
+        self.fd, self.pending = fd, b''
+
+    def readline(self, limit=-1):
+        while True:
+            end = self.pending.find(b'\n', 0, limit if limit > 0 else None)
+            if end >= 0:
+                end += 1
+            elif 0 < limit <= len(self.pending):
+                end = limit
+            if end >= 0:
+                line, self.pending = self.pending[:end], self.pending[end:]
+                return line
+            block = os.read(self.fd, 65536)
+            if not block:
+                line, self.pending = self.pending, b''
+                return line
+            self.pending += block
+
+
+_STDIN = None  # the one reader shared by bootstrap and controls, so buffered bytes are not lost
+
+
+def _stdin_stream():
+    return _STDIN if _STDIN is not None else sys.stdin.buffer
+
+
 def encode_frame(frame):
     data = json.dumps(frame, ensure_ascii=True, allow_nan=False, separators=(',', ':')).encode() + b'\n'
     if len(data) > MAX_FRAME:
@@ -269,7 +304,7 @@ class WorkerControls:
                 state['event'].set()
 
     def read(self):
-        stream = sys.stdin.buffer
+        stream = _stdin_stream()
         while True:
             try:
                 self._read_controls(stream)
@@ -646,6 +681,8 @@ def worker_error_reason(exc):
 
 
 def main():
+    global _STDIN
+    _STDIN = RawLines(sys.stdin.fileno())
     channel = WorkerChannel(os.fdopen(os.dup(sys.stdout.fileno()), 'wb', buffering=0))  # windows-footgun: ok — binary frames
     os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
     # This process's own stderr only, never the channel. The owner drains it into the profile's
@@ -656,7 +693,7 @@ def main():
     logger.propagate = False
     try:
         channel.send('hello', **hello())
-        frame = validate_bootstrap(read_frame(sys.stdin.buffer))
+        frame = validate_bootstrap(read_frame(_STDIN))
         if 'detach_v1' in frame:
             from agent.managed_worker_detach import DetachableChannel, detach_spec, identity
             channel = DetachableChannel(channel.stream, detach_spec(frame), identity(frame['scope']))
