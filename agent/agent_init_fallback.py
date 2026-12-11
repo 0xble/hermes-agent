@@ -27,8 +27,8 @@ def _pin_init_fallbacks(agent, fallback_model, model_pinned, fallback_chain_owne
         install(agent, quota_admission)  # the fence must exist before the chain below is filtered
     fence = getattr(agent, "_quota_fence", None)
     if fence is not None:
-        # A picker-admitted session keeps its family, model and included lane on every fallback.
-        agent._pinned_fallback_model = agent.model
+        # The mapping owns the fallback chain. The billing fence, not a model pin, guards each bind.
+        agent._pinned_fallback_model = None
         return fence.filter(_fallback_entries(fallback_model))
     allow_billing_fallback = bool(getattr(agent, "allow_billing_fallback", False))
     agent._pinned_fallback_model = agent.model if model_pinned and not fallback_chain_owned else None
