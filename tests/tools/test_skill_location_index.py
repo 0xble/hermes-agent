@@ -139,3 +139,30 @@ def test_clear_cache_discards_a_rebuild_started_before_it(roots, monkeypatch):
     monkeypatch.setattr(st, "_frontmatter_name", clear_mid_build)
     st._build_location_index(root, st._skills_scan_signature([root], set()))
     assert root not in st._SKILL_LOCATION_CACHE
+
+
+@pytest.mark.parametrize("exc", [RuntimeError, OSError, ImportError, ValueError])
+def test_refresh_lock_is_released_when_the_thread_cannot_start(roots, monkeypatch, exc):
+    import agent.memory_provider as mp
+    root, rs = roots
+    _skill(root, "cat/alpha")
+    assert locate_skill("alpha", None, rs)[2] is not None
+    monkeypatch.setattr(st, "_SKILLS_CACHE_TTL_SECONDS", 0.0)
+
+    def boom(*_a, **_k):
+        raise exc("spawn failed")
+
+    with monkeypatch.context() as m:
+        m.setattr(mp, "spawn_context_thread", boom)
+        assert locate_skill("alpha", None, rs)[2] is not None  # stale read still served
+    assert not st._SKILL_LOCATION_LOCK.locked()
+
+    built = []
+    real = st._build_location_index
+    monkeypatch.setattr(st, "_build_location_index", lambda *a: built.append(1) or real(*a))
+    assert locate_skill("alpha", None, rs)[2] is not None
+    for _ in range(100):
+        if built and not st._SKILL_LOCATION_LOCK.locked():
+            break
+        time.sleep(0.02)
+    assert built  # the next stale read scheduled a new rebuild
