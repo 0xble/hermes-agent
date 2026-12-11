@@ -5,6 +5,15 @@ import logging
 logger = logging.getLogger(__name__)
 
 
+def note_skipped_route(agent, provider, model, reason):
+    """Bounded, credential-free route history for a managed child's live status."""
+    skips = getattr(agent, "_quota_skipped_routes", None)
+    if isinstance(skips, tuple) and provider and model:
+        item = (provider, model, reason)
+        if item not in skips:
+            agent._quota_skipped_routes = (*skips[-31:], item)
+
+
 def note_fallback(agent, old_model, model, provider, reason):
     previous = fallback_attribution(agent)
     primary = getattr(agent, "_primary_runtime", None)

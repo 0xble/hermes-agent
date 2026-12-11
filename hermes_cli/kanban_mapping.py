@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from typing import Any, Mapping, Optional
+from typing import Any, Callable, Mapping, Optional, Sequence
 
 logger = logging.getLogger(__name__)
 
@@ -25,6 +25,31 @@ SETTINGS_PATH = "delegation.backends.model_map"
 
 class MappingError(ValueError):
     """A card names no mapping, or one the config does not define."""
+
+
+# The mapping lint (cost-ordered chains, quality bar) is owned by the model-config card. It plugs in here and
+# runs every time a mapping is resolved, so a mapping edited by hand that fails it blocks the session the
+# same way an unknown mapping does. A lint returns one message per finding, none when the mapping passes.
+MappingLint = Callable[[str, Mapping[str, Any], Mapping[str, Any]], Sequence[str]]
+_LINTS: list[MappingLint] = []
+
+
+def register_lint(lint: MappingLint) -> None:
+    if lint not in _LINTS:
+        _LINTS.append(lint)
+
+
+def unregister_lint(lint: MappingLint) -> None:
+    if lint in _LINTS:
+        _LINTS.remove(lint)
+
+
+def lint_mapping(name: str, config: Mapping[str, Any] | None) -> None:
+    """Raise ``MappingError`` when any registered lint rejects mapping ``name``."""
+    entry = mapping_options(config)[name]
+    findings = [finding for lint in tuple(_LINTS) for finding in lint(name, entry, config or {})]
+    if findings:
+        raise MappingError(f"mapping {name!r} fails the mapping lint ({SETTINGS_PATH}.options): " + "; ".join(findings))
 
 
 @dataclass(frozen=True)
@@ -115,6 +140,7 @@ def required_mapping(value: Any, config: Mapping[str, Any] | None) -> Optional[s
 
 def mapping_route(value: Any, config: Mapping[str, Any] | None) -> MappingRoute:
     name = canonical_mapping(value, config)
+    lint_mapping(name, config)
     return _route(name, mapping_options(config)[name], config)
 
 

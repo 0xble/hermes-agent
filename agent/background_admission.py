@@ -328,9 +328,14 @@ def admit_background_attempt(
     keys, labels = _route_domains(agent), _route_labels(agent)
     deadline = time.monotonic() + REQUEUE_AFTER_S if _fresh_kanban_turn(conversation_history, api_call_count) else None
     waited_since = last_touch = time.monotonic()
+    tracked = isinstance(getattr(agent, "_quota_skipped_routes", None), tuple)
+    if tracked:
+        agent._quota_wait_seconds = 0
     announced = False
     while is_background_turn(agent) and try_acquire(agent, keys, labels) is False:
         now = time.monotonic()
+        if tracked:
+            agent._quota_wait_seconds = int(now - waited_since)
         if not announced:
             announced = True
             logger.info("%sBackground admission: waiting for %s capacity", getattr(agent, "log_prefix", ""), labels[0])
