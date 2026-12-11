@@ -222,6 +222,10 @@ class ManagedWorker:
         self.on_stop: Callable[[], None] | None = None
         self._fence_lock = threading.Lock()
         self.fence_requested = False  # a Stop (not a system hand-off) asked for the fence
+        # Clear while a detach record may exist but ``on_stop`` is not armed yet (reservation to
+        # arming): a Stop acknowledged in that gap would find nothing to fence.
+        self.fence_armed = threading.Event()
+        self.fence_armed.set()
 
     def _write_controls(self):
         try:
@@ -244,9 +248,23 @@ class ManagedWorker:
             if fence is not None:
                 fence()
 
+    def expect_fence(self):
+        """A detach record is about to be reserved: a Stop acknowledged before ``arm_fence`` (or
+        ``abandon_fence``) waits for it instead of finding nothing to fence."""
+        self.fence_armed.clear()
+
+    def arm_fence(self, fence):
+        self.on_stop = fence
+        self.fence_armed.set()
+
+    def abandon_fence(self):
+        self.fence_armed.set()
+
     async def fenced(self):
         """Resolves once a latched Stop's durable fence has committed (nothing to wait on for a
         worker that is not detachable): an acknowledged Stop is then never lost to an owner crash."""
+        if self.fence_requested and not self.fence_armed.is_set():
+            await asyncio.to_thread(self.fence_armed.wait)
         if self.fence_requested and (self.on_stop is not None or self._fence_lock.locked()):
             await asyncio.to_thread(self.commit_fence)
 
@@ -910,26 +928,30 @@ async def execute_managed(authority, ref, row, policy):
         # Owned by the turn from here: the mkdtemp fallback dir is removed with the worker even when
         # the reservation, bootstrap or send below raises.
         worker.detach_socket = detach
+        if detach is not None:
+            worker.expect_fence()
         # psutil + BEGIN IMMEDIATE: off-loop and retirement-tracked, like admission and claim.
         from gateway.session_runtime_workers import tracked_write
         scope = await tracked_write(authority, partial(reserve_admission_worker, authority,
                     admission_id=row['admission_id'], process=process, principal_id=row['principal_id'], hello=hello,
                     worker_subject=owner_worker_subject(), detach_socket=detach))
         worker.worker = (scope['pid'], scope['birth'])
+        if detach is not None:
+            # The record is durable from here, so a Stop acknowledged from here on must fence it:
+            # armed before any further await, not after the bootstrap goes out.
+            from gateway.session_detached_workers import fence_stop
+            worker.arm_fence(partial(fence_stop, authority.db, scope['execution_id'], scope['pid'], scope['birth']))
         # The child reads nothing else until the exact reservation has committed.
         frame = await asyncio.to_thread(_bootstrap, authority, ref, row, policy, scope, text)
         if detach is not None:
             frame['detach_v1'] = {'socket': detach}
         worker.secrets.extend(v for v in (frame['api_key'], scope['secret']) if isinstance(v, str) and v)
-        if detach is not None:
-            # Armed before the bootstrap goes out, so a Stop acknowledged from here on waits on its fence.
-            from gateway.session_detached_workers import fence_stop
-            worker.on_stop = partial(fence_stop, authority.db, scope['execution_id'], scope['pid'], scope['birth'])
         await asyncio.to_thread(worker.send, frame)
         worker.detachable = detach is not None
         worker.writer.start()
         return await _pump(authority, ref, row, worker, process, scope)
     except (Exception, asyncio.CancelledError) as exc:  # health: allow BLE001 -- every loss settles unknown (or hands off)
+        worker.abandon_fence()
         return await _turn_lost(authority, ref, row, policy, worker, scope, exc)
     finally:
         workers.pop(ref.session_id, None)

@@ -606,6 +606,46 @@ async def test_a_stop_is_acknowledged_only_after_its_fence_committed(tmp_path, m
 
 
 @pytest.mark.platforms("linux", "macos")
+@pytest.mark.asyncio
+async def test_a_stop_during_the_reservation_gap_is_acknowledged_only_after_the_fence(tmp_path, monkeypatch):
+    """The detach record is durable before the worker's fence is armed (reservation, then bootstrap
+    awaits). A Stop acknowledged in that gap found no fence to commit and returned at once, so an
+    owner crash right after re-adopted the stopped turn: the ack must wait for the fence."""
+    import asyncio
+    import threading
+    from gateway.session_managed_worker import ManagedWorker
+    from tests.gateway.test_session_authority_cancel_settlement import ACTOR, REF, _authority, _submit
+    from gateway import session_finite
+
+    db, authority = _authority(tmp_path, monkeypatch)
+    fenced = threading.Event()
+    adopted, stopped = asyncio.Event(), asyncio.Event()
+    worker = ManagedWorker(SimpleNamespace(pid=os.getpid(), stdin=io.BytesIO(), stdout=None,
+                                           stderr=None, poll=lambda: None))
+    worker.expect_fence()  # reserved, fence not armed yet
+    worker_fence = fenced.set
+
+    async def execute(authority, ref, row):
+        authority.adopt_agent(ref.session_id, row['generation'], worker)
+        adopted.set()
+        await asyncio.wait_for(stopped.wait(), 15)
+        return 'done'
+    monkeypatch.setattr(session_finite, 'execute_finite_admission', execute)
+    with db:
+        await _submit(authority, 'turn')
+        await asyncio.wait_for(adopted.wait(), 5)
+        interrupt = asyncio.create_task(authority.interrupt(ACTOR, REF, authority._handle(REF).execution_generation))
+        await asyncio.wait_for(worker.stop.wait(), 10)
+        assert not interrupt.done()  # the Stop is latched but nothing durable backs it yet
+        worker.arm_fence(worker_fence)
+        await asyncio.wait_for(interrupt, 10)
+        assert fenced.is_set()
+        stopped.set()
+        await asyncio.wait_for(authority.sessions['s'].task, 5)
+        worker.closed.set()
+
+
+@pytest.mark.platforms("linux", "macos")
 def test_a_turn_that_fails_before_the_bootstrap_removes_its_fallback_socket_dir(tmp_path, monkeypatch):
     """``socket_path`` may create the ``hmw-`` mkdtemp directory before the worker records it; a
     reservation that raises afterwards must still remove it with the turn."""
@@ -628,6 +668,12 @@ def test_a_turn_that_fails_before_the_bootstrap_removes_its_fallback_socket_dir(
         def __init__(self, process):
             self.stop, self.stop_cause, self.handed_off, self.detach_socket = asyncio.Event(), None, False, None
             self.secrets = []
+
+        def expect_fence(self):
+            pass
+
+        def abandon_fence(self):
+            pass
 
         async def next_frame(self, *args, **kwargs):
             return {'type': 'hello', 'pid': 1, 'birth': 1, 'ancestors': []}
