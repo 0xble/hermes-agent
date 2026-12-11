@@ -61,7 +61,7 @@ def _bind_init_fallback(agent, provider, model, client):
     else:
         agent.provider = agent.requested_provider = provider
         agent.model = model
-        recompute_init_fallback_api_mode(agent, client)
+        recompute_init_fallback_api_mode(agent, client, {"provider": provider, "model": model})
     note_fallback(agent, previous_model, agent.model, provider, "credentials_unavailable")
     # Preserve construction-time attribution across the first turn reset so the
     # result names the original requested model and credential failure.

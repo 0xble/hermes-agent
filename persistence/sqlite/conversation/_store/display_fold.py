@@ -311,6 +311,22 @@ def _visible_display_index(holder: StoreHolder, conn, session_id: str) -> list[t
         return [rows[row_id] for row_id in sorted(rows)]
 
 
+def _rekey_removed_steers(holder: StoreHolder, conn, session_id: str) -> None:
+    """A removed steer row gets its identity again (its slot is never read): one stored before the steer
+    sidecar was keyed holds the prompt's identity, which the removed-row reads compare by."""
+    last_id = 0
+    while True:
+        rows = fold_rows(conn, _select_columns((*_DISPLAY_FOLD_COLUMNS, "active", "compacted"))
+                         + f" WHERE session_id = ? AND id > ? AND active = 0 AND compacted = 0 "
+                           f"AND display_kind = '{STEER_DISPLAY_KIND}' ORDER BY id LIMIT 1000",
+                         (session_id, last_id), (*_DISPLAY_FOLD_COLUMNS, "active", "compacted"))
+        if not rows:
+            return
+        last_id = rows[-1]["id"]
+        _apply_display_updates(conn, [(row["display_order"], identity, row["id"]) for row in rows
+                                      if (identity := _row_identity(holder, row)) != row["display_identity"]])
+
+
 @timed_write_phase("display_reconcile")
 def _reconcile_display_orders(holder: StoreHolder, conn, session_id: str,
                               plan: _FoldPlan | _AffectedFold | None = None) -> None:
@@ -326,6 +342,7 @@ def _reconcile_display_orders(holder: StoreHolder, conn, session_id: str,
     With a *plan* from :func:`_display_fold_plan`, rows the snapshot already recomputed
     are folded from narrow identity/order queries, and only new or changed rows have their
     payloads read and recomputed here. The result is the same fold as the full scan below."""
+    _rekey_removed_steers(holder, conn, session_id)
     if isinstance(plan, _AffectedFold):
         try:
             visible, identities = _affected_display_index(holder, conn, session_id, plan)

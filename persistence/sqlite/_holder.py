@@ -758,6 +758,21 @@ class StoreHolder:
             note_read_pool_exhausted(self.db_path)
         return None
 
+    def _return_read_conn(self, conn) -> None:
+        """Give back a connection from :meth:`_checkout_read_conn` (an independent reader's lease)."""
+        returned = False
+        with self._read_conns_lock:
+            if not self._read_conns_closed:
+                try:
+                    self._read_pool.put_nowait(conn)
+                    returned = True
+                except queue.Full:
+                    pass
+        if returned:
+            self._read_budget.notify_slot_returned()
+        else:
+            self._close_read_conn(conn)
+
     def _read_path_open(self) -> bool:
         """False once close() began or while a failed read open is backing off."""
         with self._read_conns_lock:

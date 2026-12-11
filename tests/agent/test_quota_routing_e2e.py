@@ -12,6 +12,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from types import SimpleNamespace
 
 import pytest
+from tests.fixtures.storage_holder import raw_holder
 
 from agent import quota_pacing as qp
 from agent import quota_routing as qr
@@ -263,7 +264,7 @@ def test_two_concurrent_starts_agree_on_route_and_execution_id_with_one_route_wr
     [t.join() for t in threads]
     assert len(writes) == 1
     assert results[0] == results[1]
-    assert db._read_one("SELECT COUNT(*) FROM quota_admissions WHERE admission_key=?", (key,))[0] == 1
+    assert raw_holder(db)._read_one("SELECT COUNT(*) FROM quota_admissions WHERE admission_key=?", (key,))[0] == 1
 
 
 def test_two_concurrent_admissions_reading_opposite_gaps_agree(db):
@@ -280,7 +281,7 @@ def test_two_concurrent_admissions_reading_opposite_gaps_agree(db):
     [t.join() for t in threads]
     assert results[0].route == results[1].route
     assert results[0].execution_id == results[1].execution_id
-    assert db._read_one("SELECT COUNT(*) FROM quota_admissions")[0] == 1
+    assert raw_holder(db)._read_one("SELECT COUNT(*) FROM quota_admissions")[0] == 1
 
 
 # ── burst control ──────────────────────────────────────────────────────────────────────────────
@@ -324,7 +325,7 @@ def test_a_burst_against_a_pool_with_no_cost_estimate_makes_no_paced_picks(db, s
     costs(sol=(1.0, 40), glm=(1.0, 5))  # glm: under 20 sessions, no usable estimate
     serve(pool("sol", 0), pool("glm", 60))
     assert _burst(db, "newpool", 90) == {"sol": 90}
-    assert db._read_one("SELECT COUNT(*) FROM quota_admissions WHERE reason LIKE 'pace:paced%'")[0] == 0
+    assert raw_holder(db)._read_one("SELECT COUNT(*) FROM quota_admissions WHERE reason LIKE 'pace:paced%'")[0] == 0
 
 
 def test_missing_cost_removes_first_pool_from_competition(db, serve):
@@ -463,7 +464,7 @@ def test_a_kanban_goal_loop_continues_the_cards_admission(db, serve):
     serve(pool("sol", 60), pool("claude", 0))
     agent = SimpleNamespace(session_id="card_s", _session_db=db, _quota_fence=qr.Fence(claim.route, CONFIG))
     _admit_goal_loop(agent, {"mapping": "coder", "board": "board", "task_id": "t_k", "run_id": 7})
-    rows = [tuple(r) for r in db._read_all("SELECT execution_id, family FROM quota_admissions")]
+    rows = [tuple(r) for r in raw_holder(db)._read_all("SELECT execution_id, family FROM quota_admissions")]
     assert rows == [(claim.execution_id, "claude")]
 
 
