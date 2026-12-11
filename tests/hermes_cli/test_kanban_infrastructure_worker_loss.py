@@ -68,6 +68,44 @@ def test_a_worker_lost_after_a_provider_wall_is_uncharged(board, provider_error)
     assert "gave_up" not in kinds
 
 
+def test_a_worker_that_lost_its_owner_before_binding_is_uncharged(board):
+    """``worker.adopt`` never reached the owner (a gateway handshake that timed out under load):
+    the interpreter bound nothing, so no card code ran and a retry is safe."""
+    run_id = board.running("t_unbound", claim_expires_in=900, heartbeat_age=30, worker_lost="managed_worker_failed")
+    board.conn.execute("UPDATE tasks SET consecutive_failures = 1 WHERE id = 't_unbound'")
+    board.conn.commit()
+    board.tick(failure_limit=2)
+    row, run = board.state("t_unbound"), board.run(run_id)
+    assert (row["status"], row["consecutive_failures"]) == ("ready", 1)
+    meta = json.loads(run["metadata"])
+    assert meta["infrastructure"] is True and meta["unstarted"] is True
+    assert kbd.check_respawn_guard(board.conn, "t_unbound") == "infrastructure_cooldown"
+
+
+def test_a_worker_lost_after_it_bound_is_still_charged(board):
+    run_id = board.running("t_bound", claim_expires_in=900, heartbeat_age=30, worker_lost="managed_worker_failed")
+    lock = board.state("t_bound")["claim_lock"]
+    with board.conn:
+        kb._append_event(board.conn, "t_bound", "worker_bound",
+                         {"pid": board.state("t_bound")["worker_pid"] + 1, "claim_lock": lock}, run_id=run_id)
+    board.tick(failure_limit=2)
+    row, run = board.state("t_bound"), board.run(run_id)
+    assert row["consecutive_failures"] == 1
+    assert "infrastructure" not in json.loads(run["metadata"])
+
+
+def test_unbound_worker_losses_past_the_retry_cap_are_charged(board):
+    for attempt in range(kbd.STORAGE_TRANSIENT_RETRY_LIMIT):
+        board.running("t_unbound_cap", claim_expires_in=900, heartbeat_age=30, worker_lost="managed_worker_failed")
+        board.tick()
+        assert board.state("t_unbound_cap")["consecutive_failures"] == 0, attempt
+        board.conn.execute("DELETE FROM tasks WHERE id = 't_unbound_cap'")
+        board.conn.commit()
+    board.running("t_unbound_cap", claim_expires_in=900, heartbeat_age=30, worker_lost="managed_worker_failed")
+    board.tick()
+    assert board.state("t_unbound_cap")["consecutive_failures"] == 1
+
+
 def test_one_card_lost_to_ambiguous_eof_is_charged(board):
     run_id = board.running("t_eof", claim_expires_in=900, heartbeat_age=30, worker_lost="EOFError")
     board.conn.execute("UPDATE tasks SET consecutive_failures = 2 WHERE id = 't_eof'")

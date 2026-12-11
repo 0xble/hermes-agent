@@ -142,8 +142,8 @@ def test_a_killed_managed_worker_is_disposed_of_within_one_tick(board):
     assert run["outcome"] == "crashed"
     assert "managed worker lost: managed_worker_failed" in run["error"]
     assert json.loads(run["metadata"])["attempt_note"] == "managed worker lost: managed_worker_failed"
-    assert row["consecutive_failures"] == 1
-    assert not json.loads(run["metadata"]).get("infrastructure")
+    assert row["consecutive_failures"] == 0              # never bound: no card code ran
+    assert json.loads(run["metadata"]).get("infrastructure") is True
     assert row["last_failure_error"]
 
 
@@ -169,11 +169,11 @@ def test_a_worker_lost_to_a_card_side_reason_blocks_the_card_at_the_failure_limi
     assert "gave_up" in kinds
 
 
-@pytest.mark.parametrize("reason, charged", [("invalid_worker_frame", 1), ("managed_worker_failed", 1)],
+@pytest.mark.parametrize("reason, charged", [("invalid_worker_frame", 1), ("managed_worker_failed", 0)],
                          ids=["card-side", "channel-lost"])
 def test_a_lost_worker_that_exited_cleanly_is_a_crash_not_a_protocol_violation(board, reason, charged):
     """rc=0 after a lost managed execution is not a protocol violation: the turn never ran.
-    A card-side loss charges the breaker once, a lost channel never."""
+    A card-side loss charges the breaker once, a channel lost before binding never."""
     run_id = board.running("t_clean", claim_expires_in=900, heartbeat_age=30, worker_lost=reason)
     # The worker's own exit trailer says rc=0 (the CLI's epilogue after a lost turn).
     log = kb.worker_log_path("t_clean")
@@ -297,7 +297,7 @@ async def test_the_owner_records_the_loss_on_the_board_and_one_tick_disposes_of_
     run = board.run(run_id)
     assert run["outcome"] == "crashed"
     assert "managed worker lost: managed_worker_failed" in run["error"]
-    assert board.state("t_owner")["consecutive_failures"] == 1  # lost channel, no startup proof
+    assert board.state("t_owner")["consecutive_failures"] == 0  # lost channel before binding: uncharged
 
 
 def test_a_loss_recorded_against_a_superseded_run_is_dropped(board):
