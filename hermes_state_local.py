@@ -1,5 +1,4 @@
 """Private local creation receipts in the canonical runtime transaction owner."""
-import hashlib
 import json
 import sqlite3
 import threading
@@ -8,22 +7,10 @@ from collections import OrderedDict
 
 from hermes_state_runtime import RuntimeStoreError, _epoch, _json
 
-from persistence.sqlite._state.local_receipt import CONFIG_PREFIX, decode_receipt as decode_receipt
+from persistence.sqlite._state.local_receipt import (
+    CONFIG_PREFIX as CONFIG_PREFIX, decode_receipt as decode_receipt, encode_receipt as encode_receipt)
 
 POLICY_PREFIX = 'gateway.local_policy.v1:'
-
-
-def encode_receipt(conn, receipt):
-    """The stored form of *receipt*: its frozen config moves to a shared content-addressed row."""
-    policy = receipt.get('policy')
-    config = policy.get('config_json') if isinstance(policy, dict) else None
-    if not isinstance(config, str):
-        return _json(receipt)
-    digest = hashlib.sha256(config.encode('utf-8')).hexdigest()
-    conn.execute('INSERT OR IGNORE INTO state_meta(key,value) VALUES(?,?)', (CONFIG_PREFIX + digest, config))
-    stored = {key: value for key, value in policy.items() if key != 'config_json'}
-    stored['config_ref'] = digest
-    return _json({**receipt, 'policy': stored})
 
 
 API_BINDING_PREFIX = 'gateway.api.binding.v1.'
@@ -93,7 +80,9 @@ def commit_local_session(db, *, epoch, receipt):
              _json(entry['origin']), started))
         conn.execute("INSERT INTO gateway_routing(scope,session_key,entry_json,updated_at) VALUES('',?,?,?)",
                      (route, _json(entry), started))
-        conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?)', (key, encoded))
+        # Shared form: the frozen config is stored once per distinct config and the row keeps a
+        # config_ref. decode_receipt restores the inline config for every reader.
+        conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?)', (key, encode_receipt(conn, receipt)))
         if on_create is not None:
             on_create.publish()  # before the row is visible, so no reader lazy-loads around it
         return receipt

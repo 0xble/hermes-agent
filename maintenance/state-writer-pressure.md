@@ -18,6 +18,12 @@ Prefix reads of `state_meta` (`SessionDB.list_meta_prefix`, the ACP idle sweep, 
 - A checkpoint that leaves `persistence.sqlite._holder._CHECKPOINT_LAG_WARN_PAGES` (262144, about 1 GiB at 4 KiB pages) frames
   behind logs one WARNING per minute with the read pool and search slots. PASSIVE can leave frames
   behind under an open read snapshot or concurrent writes. Pool occupancy alone does not prove a pin.
+- Gateway hot paths that run on the event loop or per worker stay in-process and cheap, because
+  every GIL holder delays the thread that holds the writer mutex. A runtime-status write that
+  changes no gateway or platform state skips the profile and version lookup
+  (`gateway_health.emit_runtime_status_transition`) and stamps its pid fields without resolving
+  HERMES_HOME (`gateway.status._prepare_runtime_status_update`). The kanban dispatcher's `_pid_alive`
+  reads zombie state through `gateway.status._pid_exists` (psutil) and spawns `ps` only without psutil.
 
 ## Alerts
 
@@ -31,6 +37,12 @@ On 2026-11-29 about 10 concurrent kanban workers plus cron queued on one writer.
 0.1 s while waits reached 31 s, and 25 `WriterMutexTimeout` errors killed workers between 4:25 PM and
 4:46 PM PT. `state.db-wal` grew from 2.2 GB to 4.36 GB over the same period.
 
+On 2026-12-03 a 15 s py-spy GIL sample of the live gateway held the GIL 72% of the time. The
+event-loop status writes spent 34 of the loop's 73 samples in the profile lookup, and the kanban
+`ps` probe was 5% of samples. State.db writes waited a 3.76 s median for the writer mutex.
+
 ## Verification
 
-Contract tests: `tests/hermes_cli/test_writer_pressure.py`.
+Contract tests: `tests/hermes_cli/test_writer_pressure.py`,
+  `tests/monitoring/test_gateway_health_transitions.py`,
+  `tests/hermes_cli/test_kanban_core_functionality.py::test_pid_alive_detects_macos_zombie_in_process`.

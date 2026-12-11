@@ -8,8 +8,9 @@ back into context. Two rules follow, both keyed on the same session marker the a
 delegation dispatcher already read (``HERMES_SINGLE_QUERY_SESSION``), so interactive sessions are untouched
 (``skill_manage`` itself stays offered: a one-shot may still author skills):
 
-* the ## Skills prompt drops the "record it / patch it / offer to save" coaching while still requiring
-  task-governing skills whose procedures, permissions, workflow, or user/project conventions apply;
+* the ## Skills prompt drops the "record it / patch it / offer to save" coaching and keeps the standard
+  "you MUST load a matching skill" instruction (a narrower "load only when it carries domain knowledge" wording
+  measurably under-triggered on the Claude route);
 * delegation is capped per session (``delegation.oneshot_max_children``): subagents each re-pay a cold
   system prompt and re-explore the repo, and the observed spawns were mostly "independent review of my own
   work" rather than parallel work.
@@ -50,15 +51,6 @@ def is_single_query_session() -> bool:
         import os
         get_session_env = os.environ.get
     return str(get_session_env("HERMES_SINGLE_QUERY_SESSION", "") or "") == "1"
-
-
-ONESHOT_SKILLS_LOAD_GUIDANCE = (
-    "## Skills\n"
-    "Scan the skills below and load one with skill_view(name) when it carries domain knowledge, "
-    "task-specific procedures, permissions, required workflow, or user/project conventions relevant "
-    "to THIS task, even if you already know the general process. Do not load unrelated skills merely "
-    "because they describe broadly useful process. Skill authorship remains available when it is the requested task.\n"
-)
 
 
 def agent_is_oneshot(agent: Any) -> bool:

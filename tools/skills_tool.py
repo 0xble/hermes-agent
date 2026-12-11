@@ -648,11 +648,16 @@ def _refresh_location_index_async(search_root: Path) -> None:
                 _build_location_index(search_root, _skills_scan_signature([search_root], set()))
         finally:
             _SKILL_LOCATION_LOCK.release()
+    started = False
     try:
         from agent.memory_provider import spawn_context_thread
         spawn_context_thread(run, name="skill-index-refresh").start()
-    except RuntimeError:  # cannot start a thread: release so a later view can retry
-        _SKILL_LOCATION_LOCK.release()
+        started = True
+    except Exception:  # best-effort refresh: never fail the caller's stale read
+        logger.debug("skill index refresh not started", exc_info=True)
+    finally:
+        if not started:  # the thread owns the release once running; otherwise a later view must be able to retry
+            _SKILL_LOCATION_LOCK.release()
 
 
 def _build_location_index(search_root: Path, signature: tuple) -> dict[str, list[tuple[Optional[Path], Path]]]:

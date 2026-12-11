@@ -1091,7 +1091,7 @@ def _prepare_runtime_status_update(
         # submit() copies again, so the previous snapshot can be handed out as-is.
         previous_payload = _runtime_status_state
         payload = copy.deepcopy(previous_payload)
-        current_record = _build_pid_record()
+        current_record = {"pid": (pid := os.getpid()), "kind": _GATEWAY_KIND, "argv": _record_argv(), "start_time": _get_process_start_time(pid)}  # no HERMES_HOME resolve
         payload.setdefault("platforms", {})
         if not isinstance(payload["platforms"], dict):
             payload["platforms"] = {}

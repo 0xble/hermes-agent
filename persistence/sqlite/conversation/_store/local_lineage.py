@@ -4,6 +4,7 @@
 import json
 from persistence.core.errors import AuthorityRefusal
 from persistence.core.canonical import canonical_json as _json
+from persistence.sqlite._state.local_receipt import encode_receipt
 from persistence.sqlite.conversation._store.local import POLICY_PREFIX
 import itertools
 
@@ -48,7 +49,7 @@ def _commit_local_target(conn, receipt, routed):
     """Store *receipt* and its route's entry *routed* and bump the logical revision, in one transaction."""
     conn.execute("UPDATE gateway_routing SET entry_json=? WHERE scope='' AND session_key=?",
                  (_json(routed), receipt['route']))
-    conn.execute('UPDATE state_meta SET value=? WHERE key=?', (_json(receipt), POLICY_PREFIX + receipt['session_id']))
+    conn.execute('UPDATE state_meta SET value=? WHERE key=?', (encode_receipt(conn, receipt), POLICY_PREFIX + receipt['session_id']))
     conn.execute('UPDATE sessions SET runtime_revision=runtime_revision+1 WHERE id=?', (receipt['session_id'],))
 
 

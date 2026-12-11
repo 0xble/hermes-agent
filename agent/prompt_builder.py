@@ -1394,24 +1394,25 @@ def _render_skills_index(
         if len(rows) > 1:
             index_lines.append(f"  {category}:")
         index_lines.extend(f"{indent}- {name}: {desc}" if desc else f"{indent}- {name}" for name, desc in rows.items())
-    from agent.oneshot_footprint import ONESHOT_SKILLS_LOAD_GUIDANCE, is_single_query_session
+    from agent.oneshot_footprint import is_single_query_session
+    # A one-shot keeps the full load instruction (a softer "only when relevant" variant made Claude skip
+    # skills whose descriptions plainly matched) and drops only the self-improvement coaching.
     if is_single_query_session():
-        return (
-            ONESHOT_SKILLS_LOAD_GUIDANCE
-            + "\n<available_skills>\n" + "\n".join(index_lines) + "\n</available_skills>"
-            + hidden_note
+        maintenance_guidance = ""
+    elif external_dirs_configured:
+        maintenance_guidance = (
+            "For locally owned skills, if a skill has issues, fix it with skill_manage(action='patch').\n"
+            "Skills from skills.external_dirs are read-only installs: do not change them with skill_manage; "
+            "change them at their source in the owning repository.\n"
+            "After difficult/iterative tasks, offer to save as a skill. If a skill you loaded was missing steps, "
+            "had wrong commands, or needed pitfalls you discovered, update it before finishing.\n"
         )
-    maintenance_guidance = (
-        "For locally owned skills, if a skill has issues, fix it with skill_manage(action='patch').\n"
-        "Skills from skills.external_dirs are read-only installs: do not change them with skill_manage; "
-        "change them at their source in the owning repository.\n"
-        "After difficult/iterative tasks, offer to save as a skill. If a skill you loaded was missing steps, "
-        "had wrong commands, or needed pitfalls you discovered, update it before finishing.\n"
-    ) if external_dirs_configured else (
-        "If a skill has issues, fix it with skill_manage(action='patch').\n"
-        "After difficult/iterative tasks, offer to save as a skill. If a skill you loaded was missing steps, "
-        "had wrong commands, or needed pitfalls you discovered, update it before finishing.\n"
-    )
+    else:
+        maintenance_guidance = (
+            "If a skill has issues, fix it with skill_manage(action='patch').\n"
+            "After difficult/iterative tasks, offer to save as a skill. If a skill you loaded was missing steps, "
+            "had wrong commands, or needed pitfalls you discovered, update it before finishing.\n"
+        )
     return (
         "## Skills\n"
         "Before replying, scan the skills below. If a skill matches or is even partially relevant to your "

@@ -66,6 +66,20 @@ def _command(drv, name: str) -> None:
                                                                 "length": len(name) + 1}])
 
 
+def _reset_notices(drv) -> int:
+    return sum("Session reset" in v.text for v in drv.visible(drv.user_id))
+
+
+def _new(drv) -> None:
+    """``/new``, returning once its "Session reset" notice is visible: the conversation has moved on.
+
+    A message sent earlier is queued for the old conversation and refused as ``admission_conflict``
+    when the reset lands, so it would never become a turn."""
+    seen = _reset_notices(drv)
+    _command(drv, "new")
+    wait_until(lambda: _reset_notices(drv) > seen, "the /new reset notice")
+
+
 def _photo_turns(director) -> list[str]:
     return [tok for tok, bs in director.requests.items() for b in bs if _CAPTION in json.dumps(b.get("messages", []))]
 
@@ -84,14 +98,14 @@ def test_new_during_a_running_turn_drops_buffered_photo(rig) -> None:
     drv.dm("slow [in:slow]")
     wait_until(lambda: director.turns.get("slow"), "the slow turn is running")
     buffered_at = _buffer_photo(drv)
-    _command(drv, "new")
+    _new(drv)
     _assert_photo_never_reaches_model(drv, director, buffered_at)
 
 
 def test_new_in_an_idle_chat_drops_buffered_photo(rig) -> None:
     drv, director, _gw = rig
     buffered_at = _buffer_photo(drv)  # nothing in flight: /new takes the idle dispatch path
-    _command(drv, "new")
+    _new(drv)
     _assert_photo_never_reaches_model(drv, director, buffered_at)
 
 

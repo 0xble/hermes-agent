@@ -2273,26 +2273,27 @@ def _bind_fallback_candidate(
 
     reservation_committed = False
     try:
-        from agent.route_binding import bind_route_entry
+        from agent.route_binding import try_bind_route_entry
         from agent.fallback_cooldown import mark_fallback_route
         from agent.fallback_notice import buffer_fallback_route_notice, resolved_route
         old_route = resolved_route(agent)
         agent._billing_fallback_attempt = reason == FailoverReason.billing
-        bound = bind_route_entry(agent, fb, fb_provider, fb_model)
+        bind = try_bind_route_entry(agent, fb, fb_provider, fb_model)
+        bound = bind.bound
         agent._billing_fallback_attempt = False
         if bound is None:
-            logger.warning("Fallback to %s failed: provider not configured", fb_provider)
-            from hermes_cli.fallback_config import same_fallback_model
-            pinned = getattr(agent, "_pinned_fallback_model", None)
-            pin_rejection = (
-                isinstance(pinned, str)
-                and pinned
-                and not same_fallback_model(pinned, fb_model)
-            )
-            from agent.fallback_attribution import note_skipped_route
-            note_skipped_route(agent, fb_provider, fb_model, "model pinned" if pin_rejection else "route unavailable")
-            if not pin_rejection:
+            if bind.refusal == "pinned":
+                # Policy, not a broken provider: a pinned session fails over only to its own model.
+                logger.info("Fallback to %s/%s skipped: session pinned to %s",
+                            fb_provider, fb_model, agent._pinned_fallback_model)
+            elif bind.refusal == "fenced":
+                pass  # recovery_allowed already logged the quota fence's refusal
+            else:
+                logger.warning("Fallback to %s failed: provider not configured", fb_provider)
                 unavailable.add(fb_key)
+            from agent.fallback_attribution import note_skipped_route
+            note_skipped_route(agent, fb_provider, fb_model,
+                               "model pinned" if bind.refusal == "pinned" else "route unavailable")
             _release_spare_lease(agent, reservation)
             return False
         old_model, old_provider = bound

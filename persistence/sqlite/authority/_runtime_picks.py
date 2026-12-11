@@ -6,7 +6,7 @@ import json
 
 from persistence.authority.runtime import parse_mutation
 from persistence.core.errors import AuthorityRefusal
-from persistence.sqlite._state.local_receipt import decode_receipt
+from persistence.sqlite._state.local_receipt import decode_receipt, encode_receipt
 
 from ._runtime import _epoch, _json, _sqlite_payload_json, _sqlite_text, replay_mutation_receipt
 
@@ -42,7 +42,7 @@ def _commit_policy(holder, conn, session_id, prepared):
     snapshot = validate_prepared(holder, conn, session_id, prepared)
     saved = snapshot['receipt']
     saved['policy'] = prepared['policy']
-    conn.execute('UPDATE state_meta SET value=? WHERE key=?', (_json(saved), POLICY_PREFIX + session_id))
+    conn.execute('UPDATE state_meta SET value=? WHERE key=?', (encode_receipt(conn, saved), POLICY_PREFIX + session_id))
     conn.execute('UPDATE sessions SET runtime_generation=runtime_generation+1 WHERE id=?', (session_id,))
     generation = conn.execute('SELECT runtime_generation FROM sessions WHERE id=?', (session_id,)).fetchone()[0]
     return snapshot, generation

@@ -19,7 +19,7 @@ from persistence.core.identity import SessionId
 from persistence.sqlite._schema_ddl import LOCAL_POLICY_GLOB_LITERAL, local_policy_target_expr
 from session_rules.legacy_local import not_client_labels
 from persistence.sqlite._state.keys import prefix_range
-from persistence.sqlite._state.local_receipt import decode_receipt
+from persistence.sqlite._state.local_receipt import decode_receipt, encode_receipt
 from session_rules.local_create import same_create_retry
 
 from ..gateway._local_lineage import hand_off_conversations, moved_receipts
@@ -86,7 +86,9 @@ def commit_local_session(holder, *, epoch, receipt, client_request, created_sour
              _json(entry['origin']), started, _row_project_id(policy)))
         conn.execute("INSERT INTO gateway_routing(scope,session_key,entry_json,updated_at) VALUES('',?,?,?)",
                      (route, _json(entry), started))
-        conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?)', (key, encoded))
+        # Shared form: the frozen config is stored once per distinct config and the row keeps a
+        # config_ref. decode_receipt restores the inline config for every reader.
+        conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?)', (key, encode_receipt(conn, receipt)))
         return receipt, True
     return holder._execute_write(write)
 

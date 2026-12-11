@@ -68,9 +68,7 @@ def test_camofox_vision_refuses_before_capture_after_card_fill():
     with patch.object(bt, "_last_session_key", side_effect=lambda t: t), \
          patch.object(browser_camofox, "_require_tab", return_value=(session, None)), \
          patch.object(browser_camofox, "_get_raw") as capture:
-        out = browser_camofox.camofox_vision.__wrapped__("what is here?", task_id="checkout") \
-            if hasattr(browser_camofox.camofox_vision, "__wrapped__") else \
-            browser_camofox.camofox_vision("what is here?", task_id="checkout")
+        out = browser_camofox.camofox_vision("what is here?", task_id="checkout")
     assert json.loads(out)["success"] is False
     capture.assert_not_called()
 

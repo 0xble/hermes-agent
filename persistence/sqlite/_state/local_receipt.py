@@ -1,6 +1,8 @@
 """Decode local receipts written before or after config deduplication."""
+import hashlib
 import json
 
+from persistence.core.canonical import canonical_json
 from persistence.core.errors import AuthorityRefusal
 
 CONFIG_PREFIX = "gateway.local_policy_config.v1:"
@@ -19,3 +21,17 @@ def decode_receipt(conn, raw):
     restored = {key: value for key, value in policy.items() if key != 'config_ref'}
     restored['config_json'] = row[0]
     return {**receipt, 'policy': restored}
+
+
+def encode_receipt(conn, receipt):
+    """The stored form of *receipt*: its frozen config moves to a shared content-addressed row.
+    A policy that already carries ``config_ref`` passes through, so a rewrite never adds an inline copy."""
+    policy = receipt.get('policy')
+    config = policy.get('config_json') if isinstance(policy, dict) else None
+    if not isinstance(config, str):
+        return canonical_json(receipt)
+    digest = hashlib.sha256(config.encode('utf-8')).hexdigest()
+    conn.execute('INSERT OR IGNORE INTO state_meta(key,value) VALUES(?,?)', (CONFIG_PREFIX + digest, config))
+    stored = {key: value for key, value in policy.items() if key != 'config_json'}
+    stored['config_ref'] = digest
+    return canonical_json({**receipt, 'policy': stored})

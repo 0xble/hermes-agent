@@ -989,8 +989,10 @@ class GatewayTurnExecutionMixin:
             if _pk:
                 _completed_turns.discard(_pk)
 
-        # Restart the typing indicator; the outer typing task may be stale.
-        if _clear_adapter:
+        # Restart the typing indicator; the outer typing task may be stale. A machine follow-up (cron,
+        # kanban, goal wake) drained behind a busy session stays quiet, like the idle-adapter start.
+        _followup_quiet = self._quiet_turn_progress(pending_event)
+        if _clear_adapter and _followup_quiet is not True:
             with suppress(Exception):
                 await _clear_adapter.send_typing(source.chat_id, metadata=typing_metadata_for_turn(
                     _clear_adapter, source.chat_id, next_message_id, _status_thread_metadata))
@@ -1063,7 +1065,7 @@ class GatewayTurnExecutionMixin:
                         _post_delivery_adapter=getattr(turn_ctx, "_post_delivery_adapter", None) or adapter,
                         persist_user_display_kind=next_display_kind,
                         reply_expected=next_reply_expected,
-                        quiet_progress=self._quiet_turn_progress(pending_event),
+                        quiet_progress=_followup_quiet,
                         persist_user_display_metadata={
                             **reply_expected_metadata(next_reply_expected), **diagnostic_metadata(pending_event),
                             **completion_blocker_metadata(pending_event),

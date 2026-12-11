@@ -917,7 +917,7 @@ def test_relapse_still_widens_the_recheck_when_an_activation_attempt_binds_nothi
     assert agent.model == "primary-model" and agent._uncooled_restored_at is not None
 
     # The primary fails again at once, and this walk of the chain binds nothing.
-    with patch("agent.route_binding.bind_route_entry", side_effect=RuntimeError("client could not be built")):
+    with patch("agent.route_binding.try_bind_route_entry", side_effect=RuntimeError("client could not be built")):
         assert not agent._try_activate_fallback(FailoverReason.server_error)
     assert agent.model == "primary-model" and not agent._provider_fallback_active
     assert agent._uncooled_restored_at is not None

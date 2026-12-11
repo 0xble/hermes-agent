@@ -304,13 +304,40 @@ def typing_metadata_for_turn(adapter: Any, chat_id: Any, anchor: Any, metadata: 
 
 def typing_refresh_wanted(adapter: Any, event: MessageEvent) -> bool:
     """Whether this turn should show a typing indicator at all: False when the adapter has it
-    disabled, when the event is a scheduled heartbeat (proactive work has nothing to say yet), and
-    when the authorization gate the message handler runs will drop the message (#149024)."""
+    disabled, when the event is a scheduled heartbeat (proactive work has nothing to say yet), when
+    the runner classifies the turn as a machine turn (``sender_may_see_activity``), and when the
+    authorization gate the message handler runs will drop the message (#149024)."""
     if not getattr(getattr(adapter, "config", None), "typing_indicator", True):
         return False
     if getattr(event, "_heartbeat_session_id", None):
         return False
     return sender_may_see_activity(adapter, event)
+
+
+def _runner_of(adapter: Any) -> Any:
+    runner = getattr(adapter, "gateway_runner", None)
+    if runner is None:
+        runner = getattr(getattr(adapter, "_message_handler", None), "__self__", None)
+    return runner
+
+
+def _machine_turn(adapter: Any, event: MessageEvent) -> bool:
+    """The runner's verdict that this turn is unattended, decided once per event so the start and
+    complete hooks agree even if a person is folded into the running turn (its ``reply_expected``
+    flips later). Only a literal ``True`` counts: a runner without the classifier, or a test
+    double's auto-attribute, keeps the activity."""
+    cached = getattr(event, "_activity_quiet", None)
+    if cached is not None:
+        return cached
+    classify = getattr(_runner_of(adapter), "_quiet_turn_progress", None)
+    quiet = False
+    if callable(classify):
+        try:
+            quiet = classify(event) is True
+        except Exception:
+            logger.debug("Quiet-turn classification failed; keeping typing/reactions", exc_info=True)
+    event._activity_quiet = quiet
+    return quiet
 
 
 def sender_may_see_activity(adapter: Any, event: Any) -> bool:
@@ -322,12 +349,19 @@ def sender_may_see_activity(adapter: Any, event: Any) -> bool:
     linked as a secondary device on the owner's own number — ``sendTyping`` went to an unauthorized
     contact as the owner, and only then was the message dropped (#149024). Internal events are
     admitted without an allowlist, and a missing runner or a raising verdict keeps the activity:
-    this probe must never be the reason a conversation loses its status bubble."""
-    if not isinstance(event, MessageEvent) or getattr(event, "internal", False):
+    this probe must never be the reason a conversation loses its status bubble.
+
+    A machine turn (cron, kanban, goal, background, relayed) shows none of that chrome either: the
+    runner's own typed classification (``_quiet_turn_progress``, the one the proxy path gates
+    ``send_typing`` on) decides, never the message text, so a person's turn and an owed reply
+    (``reply_expected``) keep it."""
+    if not isinstance(event, MessageEvent):
         return True
-    runner = getattr(adapter, "gateway_runner", None)
-    if runner is None:
-        runner = getattr(getattr(adapter, "_message_handler", None), "__self__", None)
+    if _machine_turn(adapter, event):
+        return False
+    if getattr(event, "internal", False):
+        return True
+    runner = _runner_of(adapter)
     check = getattr(runner, "_is_user_authorized_for_source", None)
     source = getattr(event, "source", None)
     if source is None or not callable(check):
