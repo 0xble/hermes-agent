@@ -6,6 +6,7 @@ date and card components, so browser egress and generic redaction share one stat
 
 from __future__ import annotations
 
+import functools
 import re
 import threading
 from typing import Any
@@ -21,6 +22,16 @@ from typing import Any
 # output with profile A's passwords (which would also confirm to B that the bytes exist), and
 # bounded per profile: a fill-heavy session evicts its oldest entries rather than growing forever.
 _VAULT_REDACTION_MAX_PER_PROFILE = 64
+# Registered values below these lengths (one-time codes, CVCs, select labels/values, short PINs)
+# mask only as standalone tokens, never inside a longer word, number or URL: a 3-digit CVC would
+# otherwise corrupt every permalink and order number that happens to contain it. Digits-only
+# values stop being "short" at the shortest PAN, which has its own separator-tolerant matcher.
+# Who registers short values: one-time codes (d9ca9c974d1e, call site now 5c4c661ae6c7) and the
+# card CVC (c8998c3957ff) are upstream; non-digit select labels/values of protected date fields
+# are fork-only (c3fd68c8441c), as are tab-scoped date and card parts. The unbounded
+# `str.replace` itself is upstream (cde0ad0edd20).
+_SHORT_VALUE_MAX = 8
+_SHORT_DIGITS_MAX = 13
 _VAULT_REDACTION_VALUES: dict = {}  # profile home → ordered {value: None}
 _VAULT_DATE_PARTS: dict = {}  # (profile home, tab key, origin) → ordered {(component, value)}
 _VAULT_CARD_PARTS: dict = {}  # same scope → separately bounded card metadata components
@@ -216,6 +227,28 @@ def clear_vault_redaction_values() -> None:
             _REDACTION_GENERATION += 1
 
 
+def _is_short_value(value: str) -> bool:
+    """A value too short to be recognisable inside other text: a one-time code, a CVC, a select
+    label or value, a short PIN. Passwords, API tokens and PANs (13+ digits) are not short."""
+    if value.isascii() and value.isdigit():
+        return len(value) < _SHORT_DIGITS_MAX
+    return len(value) < _SHORT_VALUE_MAX
+
+
+@functools.lru_cache(maxsize=32)
+def _short_values_pattern(values: tuple[str, ...]) -> re.Pattern[str]:
+    """One pass over *values* (longest first) that matches each only as a standalone token: an
+    alphanumeric neighbour on a side where the value itself ends in an alphanumeric means it is
+    part of a longer word or number (a Slack permalink, an order number) and is left alone. The
+    mask itself is an alternative so the pass never rewrites its own placeholder."""
+    alternatives = []
+    for value in values:
+        head = r"(?<![^\W_])" if value[0].isalnum() else ""
+        tail = r"(?![^\W_])" if value[-1].isalnum() else ""
+        alternatives.append(f"{head}{re.escape(value)}{tail}")
+    return re.compile("|".join([re.escape("«redacted-vault-secret»"), *alternatives]))
+
+
 def redact_registered_vault_values(text: str, *,
                                    tab: str | None = None, origin: str = "") -> str:
     """Redact exact vault values and date components on the owning tab and origin."""
@@ -225,7 +258,11 @@ def redact_registered_vault_values(text: str, *,
         bucket = _VAULT_REDACTION_VALUES.get(_vault_scope())
         values = sorted(bucket, key=len, reverse=True) if bucket else ()
     parts = _date_parts(tab, origin)
+    short_values = []
     for value in values:
+        if _is_short_value(value):
+            short_values.append(value)
+            continue
         if value.isascii() and value.isdigit() and 13 <= len(value) <= 19:
             # Checkout masks commonly insert spaces, NBSPs or dashes into a
             # registered PAN. Match only this known number, not arbitrary PANs.
@@ -233,6 +270,8 @@ def redact_registered_vault_values(text: str, *,
             text = re.sub(pattern, "«redacted-vault-secret»", text)
         if value in text:
             text = text.replace(value, "«redacted-vault-secret»")
+    if short_values:
+        text = _short_values_pattern(tuple(short_values)).sub("«redacted-vault-secret»", text)
     # Full expiries must be consumed before month/year components can split them.
     for field, value in parts:
         if field == "expiry" and (pattern := _expiry_pattern(value)) is not None:
