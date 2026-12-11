@@ -1166,7 +1166,6 @@ def _spawnable_profiles() -> list:
     return [] if spawnable is None else [name for name in list_profile_names() if spawnable(name)]
 
 
-@_kanban_handler("kanban_create")
 def _body_with_priority_reason(args: dict) -> Optional[str]:
     """``priority_reason`` is not a stored field: it becomes the body's first line, as the board's
     contract hook does when it is loaded (the hook consumes the argument first, so this never doubles)."""
@@ -1176,6 +1175,7 @@ def _body_with_priority_reason(args: dict) -> Optional[str]:
     return f"Priority reason: {' '.join(reason.split())}\n{body or ''}"
 
 
+@_kanban_handler("kanban_create")
 def _handle_create(args: dict, **kw) -> str:
     """Create a (child) task; orchestrator workers use this to fan out."""
     _reject_delegated_child_mutation("kanban_create")
