@@ -42,8 +42,10 @@ Contract tests: `tests/hermes_cli/test_kanban_host_cap.py`, `tests/hermes_cli/ka
   run, claim and bound interpreter. A submitter that times out waiting for a silent owner only
   qualifies if the dispatcher can prove the owner never admitted that run. The run is recorded
   `crashed` with `infrastructure`, `consecutive_failures` is untouched, and the normal infrastructure
-  cooldown spaces the next attempt. An unknown receipt, lost channel, or timed-out persistence
-  acknowledgement is not startup proof. A matching bound interpreter's durable result can
+  cooldown spaces the next attempt. A worker that lost its owner link (`managed_worker_failed`) before the owner recorded
+  `worker_bound` or `worker_result` for the run is uncharged infrastructure too (no card code ran),
+  bounded by the storage-transient retry streak. After binding, an unknown receipt, lost channel, or
+  timed-out persistence acknowledgement is not startup proof, and a bare `EOFError` is never proof. A matching bound interpreter's durable result can
   resolve an unknown receipt without inventing a successful run.
 - A worker that exits reporting `gateway restarted or became unavailable` or `Kanban owner refused: storage_unavailable` uses the storage-transient cooldown and 5-consecutive-retry limit only when its run has no `owner_admitted`, `worker_bound`, `worker_result` or `worker_lost` event. The owner writes `owner_admitted` in the claim-check transaction before it submits, and the crash sweep releases the claim under the same board write lock, so a run without it never started. The text alone is never replay proof: an admitted turn the gateway lost prints the same words with `Do not resend the turn`, and it stays an ordinary charged crash, as does a plain `Kanban execution unknown; retained by owner`. Regression: `tests/hermes_cli/test_kanban_gateway_loss_infrastructure.py`.
 - A `completed` or `review_requested` wake carries the run's full summary (the task result for
