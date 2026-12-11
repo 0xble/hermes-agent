@@ -15,6 +15,7 @@ import contextlib
 import logging
 import math
 import time
+import hermes_time
 from urllib.parse import urlsplit
 
 from agent.error_classifier import FailoverReason
@@ -76,7 +77,7 @@ def buffer_fallback_route_notice(agent, reason, shared_adoption, old_model, old_
             f"⚠️ Model fallback: {old_model} via {old_provider} could not respond "
             f"({trigger}); using {fb_model} via {fb_provider}.")
         if cooldown_seconds is not None:
-            remaining = max(0, math.ceil(agent._rate_limited_until - time.monotonic()))
+            remaining = max(0, math.ceil(agent._rate_limited_until - hermes_time.deadline_clock()))
             notice += f" Primary retry eligible in ~{remaining} s; recovery is not guaranteed."
     elif notice and trigger != fallback_reason_text(reason):
         # A shared-outage notice quotes the provider's words too, like the generic one.

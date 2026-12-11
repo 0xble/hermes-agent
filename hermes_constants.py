@@ -1247,15 +1247,13 @@ def apply_scratch_tmp_env(env: MutableMapping[str, str]) -> bool:
             return False
         scratch = str(scratch_path)
     else:
+        if user_temp:
+            return False  # an OS/user-selected TMPDIR stays authoritative; export_scratch_tmp_env prunes an existing scratch dir
         try:
             scratch = str(get_scratch_dir(_expand_hermes_home(home) if home else get_process_hermes_home()))
         except (RuntimeError, OSError):
             # No HERMES_HOME and no resolvable user home (a child env built from nothing on
             # Windows): there is no scratch dir to point at; the child keeps the OS default.
-            return False
-        if user_temp:
-            # An OS/user-selected TMPDIR must remain authoritative, but it must not disable
-            # maintenance of Hermes' own scratch tree on macOS where TMPDIR is exported by launchd.
             return False
     for key in SCRATCH_TMP_ENV_VARS:
         env[key] = scratch

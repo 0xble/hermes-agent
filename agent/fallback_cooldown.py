@@ -42,8 +42,8 @@ _NONINTERACTIVE_TRANSIENT_REASONS = frozenset({
 
 
 def _monotonic() -> float:
-    """Window clock; a module seam so tests can drive a fake clock without patching ``time``."""
-    return time.monotonic()
+    """Window clock (suspend-inclusive ``deadline_clock``); a module seam so tests can drive a fake clock."""
+    return hermes_time.deadline_clock()
 
 
 def noninteractive_transient_retry_window_seconds(agent) -> float:
@@ -280,7 +280,7 @@ def _fallback_chain_exhausted(agent, reason: FailoverReason | None, cooldown_arm
     fallback_throttled = reason in {FailoverReason.rate_limit, FailoverReason.billing} and getattr(agent, "_fallback_activated", False)
     if agent._fallback_chain and not cooldown_armed and not fallback_throttled:
         agent._rate_limited_until = max(
-            getattr(agent, "_rate_limited_until", 0) or 0, hermes_time.deadline_clock() + _FALLBACK_EXHAUSTED_COOLDOWN_S)
+            getattr(agent, "_rate_limited_until", 0) or 0, _monotonic() + _FALLBACK_EXHAUSTED_COOLDOWN_S)
         agent._fallback_episode_cooled = True
     # Exhaustion is not restoration: an active alias still owns its silent provenance.
     if not getattr(agent, "_provider_fallback_active", False):
@@ -403,7 +403,7 @@ def _arm_rate_limit_cooldown(
         from agent.shared_primary_cooldown import _backoff_window
         backoff_seconds = int(_backoff_window(backoff_count + 1))
         source = "exponential fallback"
-    agent._rate_limited_until = hermes_time.deadline_clock() + backoff_seconds
+    agent._rate_limited_until = _monotonic() + backoff_seconds
     agent._fallback_episode_cooled = True
     # The in-memory fields remain the hot-path cache, while this record is the source of truth
     # across gateway agent eviction, delegated children, cron workers and restarts.
@@ -437,7 +437,7 @@ def _arm_rate_limit_cooldown(
     if record:
         agent._shared_primary_cooldown_record = record
         backoff_seconds = max(0, math.ceil(float(record["reset_at"]) - time.time()))
-        agent._rate_limited_until = hermes_time.deadline_clock() + backoff_seconds
+        agent._rate_limited_until = _monotonic() + backoff_seconds
         agent._rate_limit_backoff_count = int(record.get("backoff_count", backoff_count + 1) or 0)
         source = "provider reset" if record.get("source") == "provider_reset" else "exponential fallback"
     logging.info(

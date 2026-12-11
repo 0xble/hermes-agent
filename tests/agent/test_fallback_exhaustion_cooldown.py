@@ -152,7 +152,7 @@ class TestExhaustionArmsCooldown:
         agent._rate_limited_until = 0
         frozen = 1_000.0
         with (
-            patch("agent.chat_completion_helpers.time.monotonic", return_value=frozen),
+            patch("hermes_time.deadline_clock", return_value=frozen),
             patch(
                 "agent.auxiliary_client.resolve_provider_client",
                 return_value=(_mock_client(), "resolved"),
@@ -207,7 +207,7 @@ class TestRateLimitBackoffEscalation:
 
     def _activate(self, agent, frozen):
         with (
-            patch("agent.chat_completion_helpers.time.monotonic", return_value=frozen),
+            patch("hermes_time.deadline_clock", return_value=frozen),
             patch(
                 "agent.auxiliary_client.resolve_provider_client",
                 return_value=(_mock_client(), "resolved"),
@@ -263,7 +263,7 @@ class TestRateLimitBackoffEscalation:
         _expire_shared_window(agent)
         assert agent._restore_primary_runtime() is True
         with (
-            patch("agent.chat_completion_helpers.time.monotonic", return_value=frozen),
+            patch("hermes_time.deadline_clock", return_value=frozen),
             patch(
                 "agent.auxiliary_client.resolve_provider_client",
                 return_value=(_mock_client(), "resolved"),
@@ -310,7 +310,7 @@ class TestRateLimitBackoffEscalation:
         agent._rate_limit_backoff_count = 0
         frozen = 1_000.0
         with (
-            patch("agent.fallback_cooldown.time.monotonic", return_value=frozen),
+            patch("hermes_time.deadline_clock", return_value=frozen),
             patch("agent.shared_primary_cooldown.arm_cooldown", side_effect=OSError("read-only state")),
         ):
             seconds = fallback_cooldown._arm_rate_limit_cooldown(
@@ -328,7 +328,7 @@ class TestRateLimitBackoffEscalation:
         frozen = 1_000.0
         three_days = 3 * 86_400
         with (
-            patch("agent.fallback_cooldown.time.monotonic", return_value=frozen),
+            patch("hermes_time.deadline_clock", return_value=frozen),
             patch("agent.shared_primary_cooldown.arm_cooldown", side_effect=OSError("read-only state")),
         ):
             seconds = fallback_cooldown._arm_rate_limit_cooldown(
@@ -344,7 +344,7 @@ class TestRateLimitBackoffEscalation:
         agent._rate_limit_backoff_count = 0
         frozen = 1_000.0
         with (
-            patch("agent.fallback_cooldown.time.monotonic", return_value=frozen),
+            patch("hermes_time.deadline_clock", return_value=frozen),
             patch("agent.shared_primary_cooldown.arm_cooldown", side_effect=OSError("read-only state")),
         ):
             seconds = fallback_cooldown._arm_rate_limit_cooldown(

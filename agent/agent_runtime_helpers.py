@@ -979,7 +979,7 @@ def _refresh_from_shared_cooldown(agent) -> str:
     if not is_active(record):
         return "expired"
     remaining = max(0, math.ceil(float(record.get("reset_at", 0)) - time.time()))
-    agent._rate_limited_until = time.monotonic() + remaining
+    agent._rate_limited_until = hermes_time.deadline_clock() + remaining
     agent._rate_limit_backoff_count = int(record.get("backoff_count", 0) or 0)
     return "active"
 
