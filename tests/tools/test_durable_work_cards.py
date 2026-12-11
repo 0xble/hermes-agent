@@ -32,6 +32,8 @@ def test_kanban_create_guidance_invites_any_session_to_start_durable_work():
     # The install's creation gates refuse these, so the description states them up front (#7201).
     for rule in ("`card:<key>`", "priority is a level", "P1 Urgent 150", "`Workspace project: ~/Workspace/projects/<slug>`", "`Workspace project: none`"):
         assert rule in text
+    # priority_reason is not a kanban_create parameter: the handler rejects unknown keys, so only the body line works.
+    assert "`Priority reason: ...`" in text and "priority_reason" not in text
 
 
 def test_tool_pin_is_keyed_by_the_running_commit(monkeypatch):

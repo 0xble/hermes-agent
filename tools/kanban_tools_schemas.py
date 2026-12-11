@@ -410,8 +410,8 @@ KANBAN_CREATE_SCHEMA = _schema(
         "The install's creation gates (kanban-task-bridge and projects plugins) refuse the call, and "
         "nothing is created, unless: idempotency_key is `card:<key>` (or `task:<task uuid>` to deliver an "
         "existing task); assignee is set; priority is a level (P0 Critical 200, P1 Urgent 150, P2 High 50, "
-        "P3 Normal 0, P4 Low -50), and P0 to P2 also carry a one-line reason (priority_reason, or a body "
-        "line `Priority reason: ...`); the body has `Done when:` and `Proof:` lines and a "
+        "P3 Normal 0, P4 Low -50), and P0 to P2 also carry a one-line reason in a body "
+        "line `Priority reason: ...`; the body has `Done when:` and `Proof:` lines and a "
         "`Workspace project: ~/Workspace/projects/<slug>` line (or `Workspace project: none`); and mapping "
         "is set on a profile with mappings configured."
     ),
