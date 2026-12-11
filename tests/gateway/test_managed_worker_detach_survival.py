@@ -293,3 +293,31 @@ def test_an_owner_loss_long_after_a_reattach_waits_for_the_next_owner(monkeypatc
     with pytest.raises(WorkerOwnerLinkLost):
         rpc('worker.persist', epoch=1)
     assert calls == [2] and rpc.channel.reattaches == 1
+
+
+@pytest.mark.platforms("linux", "macos")
+def test_a_second_reattach_inside_the_serve_window_extends_it(monkeypatch):
+    """A new owner that attaches while a persist is still retrying moves the window forward: the
+    persist outlives the first window and lands once the second owner serves."""
+    import types as _types
+    import agent.managed_worker_detach as detach
+    from agent.runtime_session_store import WorkerOwnerLinkLost
+    now = [0.0]
+    channel = _ServingChannel()
+    channel.reattached_at = 0.0
+    calls = []
+
+    def rpc(method, **params):
+        calls.append(now[0])
+        if now[0] == 6:
+            channel.reattached_at = now[0]  # the owner restarted again mid-window
+        if now[0] >= 14:
+            return {'ok': True}
+        raise WorkerOwnerLinkLost('owner_unavailable')
+
+    def sleep(seconds):
+        now[0] += seconds
+    monkeypatch.setattr(detach, 'REATTACH_SERVE_SECONDS', 10)
+    monkeypatch.setattr(detach, 'time', _types.SimpleNamespace(monotonic=lambda: now[0], sleep=sleep))
+    assert detach.DetachedRPC(rpc, channel)('worker.persist', epoch=1) == {'ok': True}
+    assert calls[-1] == 14

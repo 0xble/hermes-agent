@@ -919,7 +919,7 @@ async def execute_managed(authority, ref, row, policy):
         if worker.stop.is_set():
             # Stopped before the child could receive controls: hello raced the latch; never bootstrap.
             raise _ManagedWorkerStopped()
-        from gateway.session_detached_workers import detach_enabled, socket_path
+        from gateway.session_detached_workers import detach_enabled
         from gateway.zero_cut_handover_drain import handover_runs_followups
         # A slot that released a zero-cut handover already handed its workers to the successor; a
         # turn it starts now is its own to finish, never one the successor could reattach to.
@@ -928,8 +928,7 @@ async def execute_managed(authority, ref, row, policy):
             # Before the first await: the worker is already interruptible, so a Stop acknowledged
             # while the socket path is made or the record reserved waits for the fence.
             worker.expect_fence()
-        detach = (await asyncio.to_thread(socket_path, authority.profile_id, 'admission-worker:' + row['admission_id'])
-                  if detaches else None)
+        detach = await _make_socket_path(authority, row) if detaches else None
         # Owned by the turn from here: the mkdtemp fallback dir is removed with the worker even when
         # the reservation, bootstrap or send below raises.
         worker.detach_socket = detach
@@ -962,6 +961,20 @@ async def execute_managed(authority, ref, row, policy):
         if not worker.handed_off and worker.detach_socket:
             from gateway.session_detached_workers import cleanup_socket_dir
             cleanup_socket_dir(worker.detach_socket)
+
+
+async def _make_socket_path(authority, row):
+    """The worker's listener path, made off-loop. A turn lost while the thread is still making it
+    never receives the path, so the fallback ``mkdtemp`` directory is removed when the thread ends."""
+    from gateway.session_detached_workers import cleanup_socket_dir, socket_path
+    made = asyncio.ensure_future(asyncio.to_thread(socket_path, authority.profile_id,
+                                                   'admission-worker:' + row['admission_id']))
+    try:
+        return await asyncio.shield(made)
+    except BaseException:
+        made.add_done_callback(lambda done: (None if done.cancelled() or done.exception() is not None
+                                             else cleanup_socket_dir(done.result())))
+        raise
 
 
 def _closer(worker):

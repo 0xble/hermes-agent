@@ -245,13 +245,13 @@ class DetachedRPC:
                     raise
                 from agent.runtime_session_store import WorkerOwnerLinkLost
                 reattached_at = self.channel.reattached_at
-                if (deadline is None and reattached_at is not None
-                        and isinstance(exc, (WorkerOwnerLinkLost, TimeoutError))
+                if (reattached_at is not None and isinstance(exc, (WorkerOwnerLinkLost, TimeoutError))
                         and time.monotonic() < reattached_at + REATTACH_SERVE_SECONDS):
                     # The new owner attached recently: this call may precede its RPC endpoint
                     # serving, so no attachment shows up during it, yet the link failure is the
-                    # same serve window. A reattach long past is an ordinary owner loss.
-                    deadline = reattached_at + REATTACH_SERVE_SECONDS
+                    # same serve window. A later reattach inside the window moves it forward; a
+                    # reattach long past is an ordinary owner loss.
+                    deadline = max(deadline or 0.0, reattached_at + REATTACH_SERVE_SECONDS)
                 if deadline is not None and time.monotonic() < deadline:
                     # Inside the post-reattach window only a link still coming up is retried:
                     # the new owner's own refusal (a plain WorkerPersistenceError for

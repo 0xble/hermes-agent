@@ -817,3 +817,33 @@ async def test_a_stop_during_the_reattach_handshake_fences_the_spared_record(tmp
         release.set()
         await asyncio.wait_for(authority.sessions['s'].task, 5)
         assert 's' not in authority.detached_resuming
+
+
+@pytest.mark.platforms("linux", "macos")
+@pytest.mark.asyncio
+async def test_a_turn_cancelled_while_its_socket_path_is_made_removes_the_fallback_dir(tmp_path, monkeypatch):
+    """The mkdtemp fallback directory is created by a thread that cannot be cancelled: a turn lost
+    during that await never receives the path, so the directory is removed once the thread ends."""
+    import asyncio
+    import tempfile
+    import threading
+    from pathlib import Path
+    import gateway.session_detached_workers as detached
+    import gateway.session_managed_worker as managed
+    made, entered, release = [], threading.Event(), threading.Event()
+
+    def socket_path(_home, _execution_id):
+        entered.set()
+        assert release.wait(10)
+        directory = Path(tempfile.mkdtemp(prefix='hmw-', dir=tmp_path))
+        made.append(directory)
+        return str(directory / 'w.sock')
+    monkeypatch.setattr(detached, 'socket_path', socket_path)
+    task = asyncio.ensure_future(managed._make_socket_path(SimpleNamespace(profile_id='p'), {'admission_id': 'adm'}))
+    await asyncio.get_running_loop().run_in_executor(None, entered.wait, 10)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    release.set()
+    from tests.waiting import async_wait_until
+    assert await async_wait_until(lambda: len(made) == 1 and not made[0].exists(), timeout=10)
