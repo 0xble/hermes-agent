@@ -7,6 +7,7 @@ import errno
 import logging
 import os
 import queue
+import sqlite3
 import threading
 import time
 import weakref
