@@ -34,7 +34,7 @@ from gateway.platforms.typing_state import pause_typing_for_prompt, resume_typin
 from gateway.platforms.base_exec_approval import ea_default_reason_text
 from gateway.run_task_card_progress import TaskCardProgressMixin
 from gateway.run_turn_runner_progress import _ToolProgressLine, send_progress_text
-from gateway.run_turn_runner_receipts import _persisted_turn
+from gateway.run_turn_runner_receipts import _observed_turn_persist_message, _persisted_turn
 from gateway.turn_context import TurnContext, silence_retry_prompt
 from hermes_cli.config import cfg_get
 from hermes_cli.plugins_dispatch import stream_held
@@ -104,16 +104,6 @@ class _ExecApprovalDeclined(RuntimeError):
 
 from gateway.run_turn_runner_approval import TurnRunner as TurnRunnerApprovalMixin
 
-
-def _observed_turn_persist_message(run_message, override, live_text):
-    """Retain the clean native-image input when an observed group wraps its live view."""
-    if not isinstance(run_message, list):
-        return override if override is not None else live_text
-    first = run_message[0] if run_message else None
-    if (isinstance(override, str) and isinstance(first, dict) and first.get("type") == "text"
-            and isinstance(live_text, str) and str(first.get("text", "")).startswith(live_text)):
-        return [{**first, "text": override + first["text"][len(live_text):]}, *run_message[1:]]
-    return run_message
 
 class TurnRunner(TurnRunnerApprovalMixin, TurnSessionTitlesMixin, TaskCardProgressMixin, GatewayTurnProgressMixin, GatewaySessionAgentMixin):
     """Per-turn callbacks, with routing assignment supplied by gateway turn assembly."""

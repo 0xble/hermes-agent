@@ -2938,9 +2938,7 @@ class GatewayTurnMixin(
                         persist_user_display_kind=next_display_kind,
                         reply_expected=next_reply_expected,
                         persist_user_display_metadata={
-                            **reply_expected_metadata(next_reply_expected), **diagnostic_metadata(pending_event),
-                            **completion_blocker_metadata(pending_event),
-                        } or None,
+                            **reply_expected_metadata(next_reply_expected), **diagnostic_metadata(pending_event), **completion_blocker_metadata(pending_event)} or None,
                     )
                 from gateway.run import _should_clear_resume_pending_after_turn
                 for consumed_event in _consumed_events:
