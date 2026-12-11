@@ -134,6 +134,16 @@ Skips are not live execution proof; require seven executed cases against the
 qualified companion before runtime promotion.
 Neither matrix uses a user account or makes a charge.
 
+## Short registered values
+
+`redact_registered_vault_values` masks a registered value shorter than 8 characters
+(digits-only: shorter than 13, the shortest PAN) only as a standalone token, so a
+one-time code, CVC or select label never corrupts a longer number, word or URL.
+Longer secrets and PANs still mask anywhere. The unbounded replace and the
+one-time-code and CVC registrations are upstream; non-digit protected-date select
+labels/values and the tab/origin-scoped parts are fork-only. Retire the boundary
+rule when upstream ships an equivalent (`NousResearch/hermes-agent` #120655).
+
 ## Retirement and rollback
 
 Retire when the released upstream plus active Camofox service provide the full
