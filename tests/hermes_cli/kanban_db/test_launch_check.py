@@ -285,7 +285,28 @@ def test_unreadable_cooldown_state_moves_the_worker_to_its_fallback(kanban_home,
     config["model"] = {"default": "gpt-6.2-sol", "provider": "custom", "base_url": "http://127.0.0.1:9/v1"}
     config["fallback_providers"] = [{"provider": "custom", "model": "glm-5", "base_url": "http://127.0.0.1:8/v1"}]
     verdict = klc.check(_task(0), config, now=NOW)
-    assert verdict.launch is True and verdict.calls is None  # no route known to be called first
+    # The worker leaves the head; its fallback read swallows the error, so it calls glm-5.
+    assert verdict.launch is True and (verdict.calls or {}).get("model") == "glm-5"
+    _admission_limit("glm-5", 1, held=1, base_url="http://127.0.0.1:8/v1")
+    verdict = klc.check(_task(0), config, now=NOW)
+    assert (verdict.launch, verdict.overload_only) == (False, True)
+
+
+def test_unreadable_cooldown_on_a_lone_head_still_judges_its_admission(kanban_home, monkeypatch, cpa):
+    """With no fallback the worker calls its head even when cooldown state is unreadable, so a
+    full head pauses instead of launching a worker into its admission wait."""
+    from agent import shared_primary_cooldown as spc
+
+    def unreadable(_route):
+        raise OSError("locked")
+    monkeypatch.setattr(spc, "read_cooldown", unreadable)
+    config = _config()
+    config["model"] = {"default": "gpt-6.2-sol", "provider": "custom", "base_url": "http://127.0.0.1:9/v1"}
+    config["fallback_providers"] = []
+    _admission_limit("gpt-6.2-sol", 1, held=1)
+    verdict = klc.check(_task(0), config, now=NOW)
+    assert not verdict.routes[0].get("cooled")
+    assert (verdict.launch, verdict.overload_only) == (False, True)
 
 
 def test_admission_with_room_launches(kanban_home, cpa):

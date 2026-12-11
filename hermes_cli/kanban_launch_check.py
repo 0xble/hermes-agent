@@ -399,14 +399,15 @@ class Verdict:
 def _first_called(judged: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
     """The route a fresh worker calls first. A worker leaves a route before its first call only
     when a shared cooldown is armed on it (``is_active``: a future reset or a live probe lease)
-    or the cooldown state is unreadable; a full admission domain or a held reserve is not seen
-    until that call, so the worker waits there instead."""
+    or, for a chain head with a fallback, the cooldown state is unreadable; a full admission
+    domain or a held reserve is not seen until that call, so the worker waits there instead."""
     return next((item for item in judged if not item.get("cooled")), None)
 
 
 def _route_verdict(route: ChainRoute, level: str, cfg: Mapping[str, Any], now: float,
                    files: Optional[list[dict[str, Any]]], night: bool,
-                   pending: Optional[Mapping[str, int]] = None) -> dict[str, Any]:
+                   pending: Optional[Mapping[str, int]] = None, *,
+                   head_with_fallback: bool = False) -> dict[str, Any]:
     from agent.background_admission import route_full
     from agent.shared_primary_cooldown import is_active, read_cooldown
     out: dict[str, Any] = {"provider": route.provider, "base_url": route.base_url, "model": route.model,
@@ -414,10 +415,14 @@ def _route_verdict(route: ChainRoute, level: str, cfg: Mapping[str, Any], now: f
     try:
         record = read_cooldown((route.provider, route.base_url, route.model))
     except OSError:
-        # A worker that cannot read cooldown state starts on its fallback, so this route is not
-        # the one it calls first; its usage is unknown, so it still counts as usable.
-        out.update(cooled=True, why="cooldown state unreadable")
-        return out
+        if head_with_fallback:
+            # A worker that cannot read cooldown state starts on its fallback, so the head is
+            # not the route it calls first; its usage is unknown, so it still counts as usable.
+            out.update(cooled=True, why="cooldown state unreadable")
+            return out
+        # A worker reads no cooldown for a head without a fallback, and an unreadable read
+        # never skips a fallback route, so the worker calls this route: judge it as uncooled.
+        record = None
     if record and is_active(record):
         # The worker adopts the same predicate at start: a future reset or a live probe lease.
         held = [t for t in (_epoch(record.get("reset_at")), _epoch(record.get("probe_until")))
@@ -444,6 +449,14 @@ def _route_verdict(route: ChainRoute, level: str, cfg: Mapping[str, Any], now: f
     if out.get("full"):
         out.update(usable=False, why="congested", reset_at=out["full_until"])
     return out
+
+
+def _judge_chain(routes: list[ChainRoute], level: str, cfg: Mapping[str, Any], now: float,
+                 files: Optional[list[dict[str, Any]]], night: bool,
+                 pending: Optional[Mapping[str, int]]) -> list[dict[str, Any]]:
+    return [_route_verdict(r, level, cfg, now, files, night, pending,
+                           head_with_fallback=(i == 0 and len(routes) > 1))
+            for i, r in enumerate(routes)]
 
 
 def _congested(called: Optional[dict[str, Any]], level: str, judged: list[dict[str, Any]],
@@ -475,7 +488,7 @@ def check(task: Any, config: Mapping[str, Any], *, priority: Optional[int] = Non
     night = is_night(cfg, now)
     needs_cpa = any(pool_for_model(cfg, r.model) for r in routes)
     files = read_cpa_files(cfg, now=now) if needs_cpa else None
-    judged = [_route_verdict(r, level, cfg, now, files, night, pending) for r in routes]
+    judged = _judge_chain(routes, level, cfg, now, files, night, pending)
     if routes[0].pinned and not judged[0]["usable"]:
         reset = judged[0].get("reset_at")
         wait = float(cfg.get("pin_wait_seconds") or 0)
@@ -491,7 +504,7 @@ def check(task: Any, config: Mapping[str, Any], *, priority: Optional[int] = Non
             logger.warning("kanban launch check: mapping chain unreadable for %s",
                            getattr(task, "id", "?"), exc_info=True)
             fallback = []
-        fallback_judged = [_route_verdict(r, level, cfg, now, files, night, pending) for r in fallback]
+        fallback_judged = _judge_chain(fallback, level, cfg, now, files, night, pending)
         called = _first_called(fallback_judged)
         if any(item["usable"] for item in fallback_judged):
             paused = _congested(called, level, judged,

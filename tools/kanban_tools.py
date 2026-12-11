@@ -555,6 +555,7 @@ def _goal_gate(tool_name: str, task, tid: str, evidence: str) -> None:
 # for the explicit tool which carries a model-supplied note.
 _AUTO_HEARTBEAT_MIN_INTERVAL_SECONDS = 60.0
 _auto_heartbeat_last_attempt: float = 0.0
+_auto_heartbeat_last_note: str | None = None
 _auto_heartbeat_fence_warned = False
 
 
@@ -581,10 +582,13 @@ def heartbeat_current_worker_from_env(note: str | None = None) -> bool:
     succeed. ``HERMES_KANBAN_RUN_ID`` pins the run row so a reclaimed stale run is not
     heartbeated; ``HERMES_KANBAN_CLAIM_LOCK`` absent -> default claimer (local workers).
     ``note`` names a wait the runtime cap reads (background admission), never model text."""
-    global _auto_heartbeat_last_attempt, _auto_heartbeat_fence_warned
+    global _auto_heartbeat_last_attempt, _auto_heartbeat_last_note, _auto_heartbeat_fence_warned
     tid = os.environ.get("HERMES_KANBAN_TASK")
     now = time.monotonic()
-    if not tid or (now - _auto_heartbeat_last_attempt) < _AUTO_HEARTBEAT_MIN_INTERVAL_SECONDS:
+    # A changed note writes at once: the runtime cap reads the newest note, so a throttled
+    # change would leave the board naming the previous activity.
+    if not tid or (note == _auto_heartbeat_last_note
+                   and (now - _auto_heartbeat_last_attempt) < _AUTO_HEARTBEAT_MIN_INTERVAL_SECONDS):
         return False
     if _is_delegated_child_context():
         # An in-process delegate child's activity is not the worker's liveness; checked before
@@ -595,6 +599,7 @@ def heartbeat_current_worker_from_env(note: str | None = None) -> bool:
         # A cron run fired in-process from the worker is not the worker's liveness either.
         return False
     _auto_heartbeat_last_attempt = now
+    _auto_heartbeat_last_note = note
     try:
         from hermes_cli import kanban_db_dispatch as kbd
         with _board(None, quiet_close=True) as (kb, conn):
