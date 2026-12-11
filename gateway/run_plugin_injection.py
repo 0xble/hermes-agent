@@ -66,6 +66,15 @@ def _reaction_route_refusal(keyless, origin, plugin_home) -> Optional[str]:
     return "not_routed" if keyless or origin is not None else None
 
 
+def _relay_topic_route_refusal(await_dispatch, correlation_id) -> Optional[str]:
+    if not await_dispatch:
+        return "not_routed"
+    from gateway import session_relay_topic
+    if not session_relay_topic.correlation_valid(correlation_id):
+        return "invalid_correlation"
+    return None
+
+
 def admission_turn_scope(authority, ref, live, row):
     """The scope one claimed FIFO admission executes in. A plugin's message waits for the session's
     running background review and plugin forks instead of superseding them
@@ -244,10 +253,8 @@ class GatewayPluginInjectionMixin:
                 return refused("not_routed")
             target = f"origin={source.platform.value}/{source.chat_id}"
             if relay_topic:
-                if not await_dispatch:
-                    return refused("not_routed")
-                if not session_relay_topic.correlation_valid(correlation_id):
-                    return refused("invalid_correlation")
+                if (reason := _relay_topic_route_refusal(await_dispatch, correlation_id)):
+                    return refused(reason)
                 coro = session_relay_topic.dispatch(self, source, content, plugin_home)
             else:
                 if not self._plugin_origin_admissible(source, plugin_home=plugin_home, plugin_id=plugin_id):
