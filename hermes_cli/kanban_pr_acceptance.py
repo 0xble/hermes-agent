@@ -317,10 +317,13 @@ def _accept_merged_without_required_checks(receipt: dict, repo: str, number: int
 
 
 def _evaluate_commit(repo: str, sha: str, required: set, profile_home: str | None,
-                     run_filter=None) -> tuple[list, list]:
+                     run_filter=None, run_confirm=None) -> tuple[list, list]:
     """Classify every required context on exactly ``sha``: (classifications, check receipts).
 
-    ``run_filter`` keeps only the check runs it accepts, before the newest-per-app pick."""
+    ``run_filter`` is an identity filter: it keeps only the check runs it accepts, before the
+    newest-per-app pick, so a newer failed or unfinished run of the same identity still wins.
+    ``run_confirm`` is applied only to a selected check run that already classified as success;
+    a run it rejects counts as a failure."""
     pages = _api(f"repos/{repo}/commits/{sha}/check-runs?per_page=100&filter=latest",
                  paginate=True, profile_home=profile_home)
     runs = [run for page in pages for run in page["check_runs"]]
@@ -344,6 +347,9 @@ def _evaluate_commit(repo: str, sha: str, required: set, profile_home: str | Non
             is_run = "conclusion" in check
             outcome = check.get("conclusion") if is_run else check["state"]
             classification = _classify(check, sha, outcome, is_run)
+            if (classification == "success" and is_run and run_confirm is not None
+                    and not run_confirm(check)):
+                classification = "failure"
             outcomes.append(classification)
             checks.append({"name": context, "id": check["id"],
                 "url": check.get("html_url") or check.get("target_url"),
@@ -466,23 +472,30 @@ def _batch_proof(repo: str, number: int, landed: str, branch: str, required: set
         return {**fail, "detail": f"{where} tip {tip} does not contain {landed} on protected branch {branch}."}
     # Only the batch's own pull_request run counts. A later scheduled or push run of the same
     # workflow on the tip (the tip becomes main's head) must neither mask nor replace it.
-    outcomes, checks = _evaluate_commit(repo, tip, required, profile_home,
-                                        run_filter=lambda r: _batch_run(repo, r.get("html_url"), tip, ref, profile_home))
+    runs: dict = {}
+
+    def workflow_run(check: dict) -> dict:
+        match = re.fullmatch(rf"https://github\.com/{re.escape(repo)}/actions/runs/([0-9]+)/job/[0-9]+",
+                             check.get("html_url") or "")
+        if not match:
+            return {}
+        if match[1] not in runs:
+            runs[match[1]] = _api(f"repos/{repo}/actions/runs/{match[1]}", profile_home=profile_home)
+        return runs[match[1]]
+
+    def own_run(check: dict) -> bool:
+        run = workflow_run(check)
+        return (run.get("head_sha") == tip and run.get("head_branch") == ref
+                and run.get("event") == "pull_request")
+
+    outcomes, checks = _evaluate_commit(repo, tip, required, profile_home, run_filter=own_run,
+                                        run_confirm=lambda check: workflow_run(check).get("conclusion") == "success")
     result = {"sha": tip, "checks": checks, "batch_pr": batch.get("number"), "classification": _verdict(outcomes)}
     if result["classification"] != "success":
         return {**result, "detail": f"PR merged as {landed} inside {where} ({tip}), but its required checks are "
                                     f"{result['classification']} there."}
     return {**result, "detail": f"PR merged into {branch} as {landed}, inside {where} whose tip {tip} "
                                 "passed the required checks."}
-
-
-def _batch_run(repo: str, url: str | None, tip: str, ref: str, profile_home: str | None) -> bool:
-    match = re.fullmatch(rf"https://github\.com/{re.escape(repo)}/actions/runs/([0-9]+)/job/[0-9]+", url or "")
-    if not match:
-        return False
-    run = _api(f"repos/{repo}/actions/runs/{match[1]}", profile_home=profile_home)
-    return (run.get("head_sha") == tip and run.get("head_branch") == ref
-            and run.get("event") == "pull_request" and run.get("conclusion") == "success")
 
 
 def _classify(check: dict, sha: str, outcome: str | None, is_run: bool) -> str:

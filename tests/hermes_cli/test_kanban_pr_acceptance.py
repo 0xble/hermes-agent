@@ -577,6 +577,29 @@ def test_later_scheduled_run_on_the_batch_tip_does_not_mask_the_batch_run(nested
 
 
 @pytest.mark.platforms("posix")
+def test_newer_failed_batch_run_is_not_masked_by_an_older_green_run(nested):
+    """Both runs are the batch's own pull_request runs on the tip. The newest one wins, so a newer
+    failed or unfinished workflow run must block even though an older one succeeded."""
+    from hermes_cli.kanban_pr_acceptance import collect_acceptance
+
+    older = "https://github.com/acme/repo/actions/runs/700/job/1"
+    newer = "https://github.com/acme/repo/actions/runs/800/job/1"
+    nested["run_meta"]["700"] = {"head_sha": TIP, "head_branch": BATCH_REF, "event": "pull_request",
+                                 "conclusion": "success"}
+    nested["run_meta"]["800"] = {"head_sha": TIP, "head_branch": BATCH_REF, "event": "pull_request",
+                                 "conclusion": "failure"}
+    nested["runs"][TIP] = [("qualification", "success", QUEUE_APP, older),
+                           ("qualification", "success", QUEUE_APP, newer)]
+    assert not collect_acceptance("https://github.com/acme/repo/pull/7", None)["ok"]
+    nested["runs"][TIP] = [("qualification", "success", QUEUE_APP, older),
+                           ("qualification", "failure", QUEUE_APP, newer)]
+    assert not collect_acceptance("https://github.com/acme/repo/pull/7", None)["ok"]
+    nested["runs"][TIP] = [("qualification", "success", QUEUE_APP, older),
+                           ("qualification", None, QUEUE_APP, newer)]
+    assert not collect_acceptance("https://github.com/acme/repo/pull/7", None)["ok"]
+
+
+@pytest.mark.platforms("posix")
 def test_batch_beyond_the_first_pages_of_the_listing_is_found(nested):
     """A batch buried under hundreds of newer PRs is still found: the scan is bounded by the
     PR number, not by a recency window."""
