@@ -355,3 +355,73 @@ def test_terminal_scratch_parent_still_swept_after_last_child(
         assert ws.is_dir()  # live child still needs the handoff files
         assert kb.archive_task(conn, child)
     assert not ws.exists()
+
+
+# ---------------------------------------------------------------------------
+# Merged-but-unpushed-branch work (squash/rebase merge, branch never pushed or deleted)
+# ---------------------------------------------------------------------------
+
+
+def _commit_in(wt: Path, name: str) -> str:
+    (wt / name).write_text(name, encoding="utf-8")
+    _git("-C", str(wt), "add", name)
+    _git("-C", str(wt), "-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-m", name)
+    return _git("-C", str(wt), "rev-parse", "HEAD").strip()
+
+
+def _land_as_squash(repo: Path, wt: Path, name: str) -> None:
+    """Land the worktree's change on origin/main with a different SHA (squash-style)."""
+    _git("-C", str(repo), "checkout", "-q", "--detach")
+    _git("-C", str(repo), "checkout", "-q", "main") if _branch_exists(repo, "main") else None
+    (repo / name).write_text(name, encoding="utf-8")
+    _git("-C", str(repo), "add", name)
+    _git("-C", str(repo), "-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-m", f"squash {name}")
+    _git("-C", str(repo), "push", "origin", "HEAD")
+    _git("-C", str(repo), "fetch", "origin")
+
+
+def test_unpushed_but_patch_merged_worktree_removed(repo: Path) -> None:
+    wt = _make_worktree(repo, "t_squash0001")
+    _commit_in(wt, "feature.txt")
+    assert kbw._worktree_work_is_integrated(wt) is False
+    _land_as_squash(repo, wt, "feature.txt")
+    assert kbw._worktree_work_is_integrated(wt) is True
+    kbw._cleanup_worktree_workspace("t_squash0001", str(wt))
+    assert not wt.exists()
+    assert not _branch_exists(repo, "wt/t_squash0001")
+
+
+def test_unpushed_unmerged_worktree_preserved(repo: Path) -> None:
+    wt = _make_worktree(repo, "t_unmerged01")
+    _commit_in(wt, "only-here.txt")
+    kbw._cleanup_worktree_workspace("t_unmerged01", str(wt))
+    assert wt.exists()
+    assert _branch_exists(repo, "wt/t_unmerged01")
+
+
+def test_merged_head_proof_removes_clean_worktree(repo: Path) -> None:
+    wt = _make_worktree(repo, "t_prproof001")
+    head = _commit_in(wt, "work.txt")
+    kbw._cleanup_worktree_workspace("t_prproof001", str(wt), None, "0" * 40)
+    assert wt.exists()  # receipt for a different head proves nothing
+    kbw._cleanup_worktree_workspace("t_prproof001", str(wt), None, head)
+    assert not wt.exists()
+
+
+def test_dirty_worktree_preserved_even_when_merged(repo: Path) -> None:
+    wt = _make_worktree(repo, "t_dirtymerged")
+    head = _commit_in(wt, "work.txt")
+    (wt / "scratch.txt").write_text("wip", encoding="utf-8")
+    kbw._cleanup_worktree_workspace("t_dirtymerged", str(wt), None, head)
+    assert wt.exists()
+
+
+def test_accepted_merged_head_reads_latest_receipt(kanban_home: Path) -> None:
+    with kbc.connect_closing() as conn:
+        tid = kb.create_task(conn, title="x", assignee="default")
+        kb._append_event(conn, tid, "pr_acceptance", {"ok": True, "proof": "landed-commit", "head_sha": "a" * 40})
+        assert kbw._accepted_merged_head(conn, tid) == "a" * 40
+        kb._append_event(conn, tid, "pr_acceptance", {"ok": False, "head_sha": None})
+        assert kbw._accepted_merged_head(conn, tid) is None
+        kb._append_event(conn, tid, "pr_acceptance", {"ok": True, "proof": None, "head_sha": "b" * 40})
+        assert kbw._accepted_merged_head(conn, tid) is None  # open-PR success is not a merge proof

@@ -7,6 +7,7 @@ late-bound via ``_kb`` (import-cycle breaking) so monkeypatching
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import sqlite3
@@ -391,7 +392,9 @@ def _cleanup_workspace(conn: sqlite3.Connection, task_id: str) -> None:
         if kind == "worktree":
             _cleanup_worker_tmux(conn, task_id)
             if not _defer_shared_worktree_cleanup(conn, task_id, path):
-                _cleanup_worktree_workspace(task_id, path, row["branch_name"])
+                _cleanup_worktree_workspace(
+                    task_id, path, row["branch_name"], _accepted_merged_head(conn, task_id)
+                )
             _try_cleanup_parent_workspaces(conn, task_id)
             return
         wp = Path(path)
@@ -423,13 +426,63 @@ def _cleanup_workspace(conn: sqlite3.Connection, task_id: str) -> None:
         pass  # best-effort — never block completion
 
 
+_MERGED_PR_PROOFS = frozenset({"landed-commit", "queue-batch", "merged-no-required-checks"})
+
+
+def _accepted_merged_head(conn: sqlite3.Connection, task_id: str) -> Optional[str]:
+    """Head SHA of the task's PR when its latest ``pr_acceptance`` receipt proves
+    GitHub merged that exact head, else ``None``."""
+    try:
+        row = conn.execute(
+            "SELECT payload FROM task_events WHERE task_id = ? AND kind = 'pr_acceptance' "
+            "ORDER BY id DESC LIMIT 1",
+            (task_id,),
+        ).fetchone()
+        payload = json.loads(row[0]) if row and row[0] else {}
+        sha = payload.get("head_sha")
+        if payload.get("ok") is True and payload.get("proof") in _MERGED_PR_PROOFS and sha:
+            return str(sha)
+    except Exception:
+        pass
+    return None
+
+
+def _worktree_work_is_integrated(wp: Path, merged_head: Optional[str] = None) -> bool:
+    """Whether every commit in *wp* already landed on the remote default branch
+    although no remote-tracking ref holds it (squash/rebase merge, branch
+    deleted at merge). Proof is the merged PR's exact head, or no patch in HEAD
+    absent from ``origin/<default>`` (``git cherry``). Any doubt -> ``False``."""
+    try:
+        head = _git(wp, "rev-parse", "HEAD", timeout=15)
+        if head.returncode != 0:
+            return False
+        if merged_head and head.stdout.strip() == merged_head:
+            return True
+        base = ""
+        for ref in ("refs/remotes/origin/HEAD", "refs/remotes/origin/main", "refs/remotes/origin/master"):
+            probe = _git(wp, "rev-parse", "--verify", "--quiet", ref, timeout=15)
+            if probe.returncode == 0:
+                base = ref
+                break
+        if not base:
+            return False
+        cherry = _git(wp, "cherry", base, "HEAD", timeout=60)
+        if cherry.returncode != 0:
+            return False
+        return not any(line.startswith("+") for line in cherry.stdout.splitlines())
+    except Exception:
+        return False
+
+
 def _cleanup_worktree_workspace(
-    task_id: str, path: str, branch_name: Optional[str] = None
+    task_id: str, path: str, branch_name: Optional[str] = None,
+    merged_head: Optional[str] = None,
 ) -> None:
     """Remove a finished task's linked git worktree when it holds no work.
     Mirrors the CLI startup pruner (``cli._prune_stale_worktrees``): removal
-    requires a clean tree AND every commit reachable from a remote-tracking
-    ref; any doubt (dirty, unpushed, unresolvable repo, failing git) preserves
+    requires a clean tree AND every commit either reachable from a
+    remote-tracking ref or proven merged (:func:`_worktree_work_is_integrated`);
+    any doubt (dirty, unpushed, unresolvable repo, failing git) preserves
     it. The auto-generated ``wt/<task-id>`` branch is deleted with it; custom
     branches are kept. Best-effort."""
     try:
@@ -446,7 +499,10 @@ def _cleanup_worktree_workspace(
         repo_root = common.parent
         if _path_key(wp.resolve(strict=False)) == _path_key(repo_root.resolve(strict=False)):
             return  # never remove the main checkout
-        if _worktree_is_dirty(str(wp), str(repo_root)) or _worktree_has_unpushed_commits(str(wp)):
+        if _worktree_is_dirty(str(wp), str(repo_root)) or (
+            _worktree_has_unpushed_commits(str(wp))
+            and not _worktree_work_is_integrated(wp, merged_head)
+        ):
             _kb._log.info(
                 "Preserving worktree for task %s: dirty or unpushed work at %s",
                 task_id, wp,
@@ -522,7 +578,9 @@ def _try_cleanup_parent_workspaces(conn: sqlite3.Connection, task_id: str) -> No
             if row["workspace_kind"] == "worktree":
                 if _defer_shared_worktree_cleanup(conn, parent_id, ws_path):
                     continue
-                _cleanup_worktree_workspace(parent_id, ws_path, row["branch_name"])
+                _cleanup_worktree_workspace(
+                    parent_id, ws_path, row["branch_name"], _accepted_merged_head(conn, parent_id)
+                )
                 continue
             wp = Path(ws_path)
             if not wp.is_dir():
