@@ -56,6 +56,7 @@ class SessionIncognitoMixin:
             raise ValueError("Incognito boundary does not match the routing index")
 
     def incognito_enabled(self, session_key: str) -> bool:
+        self._ensure_loaded()  # first load reads state.db: do it before the in-memory lock is held
         with self._lock:
             self._ensure_loaded_locked()
             self._refuse_stale_incognito(session_key)

@@ -102,7 +102,7 @@ async def test_safe_disconnect_env_zero_awaits_disconnect_to_completion(bare_run
     adapter.disconnect = AsyncMock(side_effect=disconnect)
 
     with caplog.at_level(logging.WARNING, logger="gateway.run"):
-        await bare_runner._safe_adapter_disconnect(adapter, Platform.FEISHU)
+        await bare_runner._safe_adapter_disconnect(adapter, Platform.MATTERMOST)
 
     assert released.is_set()
     assert "Timed out" not in caplog.text

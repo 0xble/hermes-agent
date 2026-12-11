@@ -1543,34 +1543,27 @@ class SessionStore(
         self, session_key: str, override: Optional[dict[str, Any]], *, scope: Optional[str] = None,
     ) -> None:
         """Persist (or clear, with ``None``) the session's /reasoning pick."""
-        from dataclasses import replace
-
         cleaned = sanitize_reasoning_override(override)
         resolved_scope = scope if scope in ("session", "temporary") else "session"
-        with self._lock:
-            entry = self._entry_locked(session_key)
-            if entry is None or (
-                entry.reasoning_override == cleaned and
-                (cleaned is None or entry.reasoning_override_scope == resolved_scope)
-            ):
-                return
-            data, generation = self._snapshot_routing_locked()
-            entry = self._entries[session_key]
-            data[session_key] = replace(
-                entry, reasoning_override=cleaned,
-                reasoning_override_scope=resolved_scope if cleaned else "session",
-            ).to_dict()
-            self._persist_routing_data(data, generation)
+
+        def _apply(entry: SessionEntry):
+            if entry.reasoning_override == cleaned and (cleaned is None or entry.reasoning_override_scope == resolved_scope):
+                return False
             entry.reasoning_override = cleaned
             entry.reasoning_override_scope = resolved_scope if cleaned else "session"
 
+        # Row save runs after the store lock is released: storage I/O under it is forbidden.
+        self._update_entry_metadata(session_key, _apply)
+
     def get_reasoning_override(self, session_key: str) -> Optional[dict[str, Any]]:
         """Return the persisted /reasoning pick for *session_key*, if any."""
+        self._ensure_loaded()  # first load reads state.db: do it before the in-memory lock is held
         with self._lock:
             entry = self._entry_locked(session_key)
             return dict(entry.reasoning_override) if entry and entry.reasoning_override else None
 
     def get_reasoning_override_scope(self, session_key: str) -> str:
+        self._ensure_loaded()  # first load reads state.db: do it before the in-memory lock is held
         with self._lock:
             entry = self._entry_locked(session_key)
             return getattr(entry, "reasoning_override_scope", "session") if entry else "session"
