@@ -10,12 +10,13 @@ import importlib
 import json
 import logging
 import time
+import uuid
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict
 from typing import Any, Optional
 
-from tools import context as tool_context, schemas
+from tools import context as tool_context, deferral as ts_deferral, schemas
 from tools.arg_coercion import coerce_tool_args
 from tools.context import CallIds
 from tools.registry import registry, tool_error
@@ -61,7 +62,7 @@ def suppress_post_tool_call_hook(suppressed: bool = True):
 
 
 # Intercepted by the agent loop (need agent-level state); dispatch returns a stub error.
-_AGENT_LOOP_TOOLS = {"todo_list", "memory", "session_search", "delegate_task"}
+_AGENT_LOOP_TOOLS = {"todo_list", "memory", "session_search", "delegate_task", "compact_context"}
 
 
 # Legacy tool-name aliases accepted at every dispatch seam (old sessions/saved
@@ -180,6 +181,90 @@ def _resolve_parked_bridge_call(
     return None, (name, entries[0]["arguments"], True)
 
 
+def _validate_local_batch(ts, underlying_name, underlying_args, current_defs):
+    if (cap_error := ts.local_batch_cap_error(len(underlying_args["calls"]))) is not None:
+        return tool_error(cap_error), None
+    if (mix_error := ts.mixed_batch_error(underlying_args["calls"])) is not None:
+        return tool_error(mix_error), None
+    scoped = ts.scoped_deferrable_names(current_defs)
+    defer_tools = ts.load_config_readonly().effective_defer_tools
+    for index, entry in enumerate(underlying_args["calls"]):
+        name, where = entry["name"], f"calls[{index}]"
+        # Same guidance as the single-entry path: a directly-listed (core) tool gets
+        # not_deferrable_error ("call it directly"), never a tool_search round-trip.
+        if not ts.is_deferrable_tool_name(name, defer_tools):
+            return tool_error(f"{where}: {ts.not_deferrable_error(name)}"), None
+        if name not in scoped:
+            return tool_error(f"{where}: " + (ts.out_of_scope_reason(name)
+                              or f"'{name}' is not available in this session. "
+                              "Use tool_search to find tools you can call.")), None
+        probe_err = ts.validate_deferred_call_args(name, entry["arguments"])
+        if probe_err is not None:
+            return _prefix_batch_error(probe_err, where), None
+    return None, (underlying_name, underlying_args)
+
+
+def _prefix_batch_error(payload: str, where: str) -> str:
+    """Prefix a JSON tool_error payload's message with the failing batch entry."""
+    try:
+        body = json.loads(payload)
+    except (TypeError, ValueError):
+        return tool_error(f"{where}: {payload}")
+    if isinstance(body, dict) and isinstance(body.get("error"), str):
+        body["error"] = f"{where}: {body['error']}"
+        return json.dumps(body, ensure_ascii=False)
+    return payload
+
+
+def _dispatch_local_batch(calls, ids, *, user_task, enabled_tools, middleware_trace,
+                          enabled_toolsets, disabled_toolsets):
+    """Dispatch a direct local bridge batch one entry at a time.
+
+    The normal agent loop expands this shape before persistence. This path covers
+    callers that invoke the bridge directly and must not lose entries or bypass
+    each local tool's ordinary policy pipeline. The caller's skip flags describe
+    the tool_call wrapper, never an entry, so every entry runs its own pre_tool_call
+    hook and request/execution middleware (as dispatch_connector_batch does).
+    """
+    from tools.context import is_interrupted
+    from tools.connectors.gateway.merge import batch_entry_error
+    from tools.deferral import local_batch_cap_error
+
+    if (cap_error := local_batch_cap_error(len(calls))) is not None:
+        return tool_error(cap_error)
+    results = []
+    parent_id = ids.tool_call_id or f"tool_call-{uuid.uuid4().hex[:12]}"
+    for index, entry in enumerate(calls):
+        if is_interrupted():
+            # Check before every entry so /stop prevents unstarted local side effects.
+            results.extend({"index": later, "name": calls[later]["name"], "error": {
+                "code": "INTERRUPTED", "message": "Stopped by the user before this call was made."}}
+                for later in range(index, len(calls)))
+            break
+        child_ids = asdict(ids)
+        child_ids["tool_call_id"] = f"{parent_id}:{index}"
+        payload = handle_function_call(
+            entry["name"], entry["arguments"], **child_ids,
+            user_task=user_task, enabled_tools=enabled_tools,
+            skip_pre_tool_call_hook=False,
+            skip_tool_request_middleware=False,
+            skip_tool_execution_middleware=False,
+            tool_request_middleware_trace=list(middleware_trace),
+            enabled_toolsets=enabled_toolsets, disabled_toolsets=disabled_toolsets,
+        )
+        try:
+            value = json.loads(payload) if isinstance(payload, str) else payload
+        except (TypeError, ValueError):
+            value = payload
+        item = {"index": index, "name": entry["name"]}
+        if (error := batch_entry_error(value)) is not None:
+            item["error"] = error
+        else:
+            item["response"] = value
+        results.append(item)
+    return json.dumps({"results": results}, ensure_ascii=False)
+
+
 def _dispatch_bridge_tool(function_name: str, function_args: dict[str, Any],
                           enabled_toolsets: Optional[list[str]], disabled_toolsets: Optional[list[str]],
                           ids: Optional[CallIds] = None):
@@ -216,6 +301,8 @@ def _dispatch_bridge_tool(function_name: str, function_args: dict[str, Any],
         if parked := _resolve_parked_bridge_call(ts, args, enabled_toolsets, disabled_toolsets):
             return parked
         return tool_error(err or "tool_call could not be resolved"), None
+    if underlying_name == ts.LOCAL_BATCH_SENTINEL:
+        return _validate_local_batch(ts, underlying_name, underlying_args, current_defs)
     if underlying_name == ts.CONNECTOR_BATCH_SENTINEL:
         if not ts.connections_in_scope(current_defs):
             return tool_error("Connectors are not available in this session."), None
@@ -404,6 +491,9 @@ def handle_function_call(
     function_args = coerce_tool_args(function_name, function_args)
     if not isinstance(function_args, dict):
         function_args = {}
+    from agent.incognito import tool_refusal
+    if refusal := tool_refusal(function_name, function_args):
+        return tool_error(refusal)
     trace = list(tool_request_middleware_trace or [])
     function_name = _LEGACY_TOOL_ALIASES.get(function_name, function_name)
     ids = CallIds(task_id, session_id, tool_call_id, turn_id, api_request_id, conversation_id)
@@ -414,7 +504,9 @@ def handle_function_call(
         return tool_error(refusal)
 
     def _emit(result: Any, **extra: Any) -> Any:
-        """Emit post_tool_call with this call's identity fields; returns *result*."""
+        """Scrub browser output before hooks and return the exact scrubbed value."""
+        from agent.browser_output_egress import scrub_browser_result
+        result = scrub_browser_result(function_name, result, ids.task_id)
         _emit_post_tool_call_hook(function_name=function_name, function_args=function_args, result=result,
                                   **asdict(ids), middleware_trace=list(trace), **extra)
         return result
@@ -431,6 +523,12 @@ def handle_function_call(
         if underlying is None:
             return _emit(result, duration_ms=_elapsed_ms(start))
         from tools.connectors import CONNECTOR_BATCH_SENTINEL, dispatch_connector_batch
+        if underlying[0] == ts_deferral.LOCAL_BATCH_SENTINEL:
+            return _emit(_dispatch_local_batch(
+                underlying[1]["calls"], ids, user_task=user_task,
+                enabled_tools=enabled_tools, middleware_trace=trace,
+                enabled_toolsets=enabled_toolsets, disabled_toolsets=disabled_toolsets,
+            ), duration_ms=_elapsed_ms(start))
         if underlying[0] == CONNECTOR_BATCH_SENTINEL:
             return _emit(dispatch_connector_batch(
                 underlying[1]["calls"], ids, user_task=user_task,
@@ -495,12 +593,18 @@ def handle_function_call(
                                enabled_toolsets=enabled_toolsets, disabled_toolsets=disabled_toolsets,
                                validate_deferred_after_revival=_validate_deferred_after_revival.get())
         duration_ms = _elapsed_ms(start)
-        _emit(result, duration_ms=duration_ms)
-        return _apply_transform_tool_result_hook(function_name, function_args, result, duration_ms, ids)
+        result = _emit(result, duration_ms=duration_ms)
+        transformed = _apply_transform_tool_result_hook(function_name, function_args, result, duration_ms, ids)
+        from agent.browser_output_egress import scrub_browser_result
+        return scrub_browser_result(function_name, transformed, ids.task_id)
 
     except Exception as e:
+        from agent.browser_output_egress import scrub_browser_result
         from storage_user_copy import error_type_name
-        error_msg = f"Error executing {function_name}: {e!s}"
-        logger.exception(error_msg)
+        # Browser exceptions can quote page values: scrub before the model, hooks or logs see them.
+        detail = scrub_browser_result(function_name, str(e), ids.task_id)
+        error_msg = f"Error executing {function_name}: {detail}"
+        # A traceback repeats the raw message: omit it whenever scrubbing changed the text.
+        logger.error(error_msg, exc_info=detail == str(e))
         return _emit(tool_error(_sanitize_tool_error(error_msg)), duration_ms=_elapsed_ms(start),
-                     status="error", error_type=error_type_name(e), error_message=str(e))
+                     status="error", error_type=error_type_name(e), error_message=detail)
