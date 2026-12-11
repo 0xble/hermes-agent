@@ -34,12 +34,67 @@ def _prune_pair(original, replacement):
     return [before, after]
 
 
+# One receipt is capped at 4 MiB. A compaction hands the whole compacted transcript over, so a long
+# session outgrows it (a ~1M-token session was ~4.8 MB). Above STAGE_OVER_BYTES the row lists travel as
+# separate staged chunks and the atomic archive/publish receipt carries only a reference.
+STAGE_OVER_BYTES = 2 * 1024 * 1024
+STAGE_CHUNK_BYTES = 1024 * 1024
+STAGE_CHUNK_ROWS = 500
+
+
+def _encoded_size(value):
+    import json
+    return len(json.dumps(value, allow_nan=False).encode())
+
+
+def _stage_chunks(rows):
+    """Greedy chunks under the budget. A row over it travels alone, and the journal admits or refuses it."""
+    chunks, current, size = [], [], 0
+    for row in rows:
+        row_size = _encoded_size(row)
+        if current and (size + row_size > STAGE_CHUNK_BYTES or len(current) >= STAGE_CHUNK_ROWS):
+            chunks.append(current)
+            current, size = [], 0
+        current.append(row)
+        size += row_size
+    if current:
+        chunks.append(current)
+    return chunks
+
+
 class RuntimeSessionCompressionMixin:
     def _session(self, session_id):  # implemented by RuntimeSessionStore
         raise NotImplementedError
 
     def _apply(self, operation, payload, *, best_effort=False, patience_s=None):  # implemented by RuntimeSessionStore
         raise NotImplementedError
+
+    def _stage_oversized(self, payload):
+        """Return *payload* unchanged when one receipt can carry it, else with its row lists staged.
+
+        Each chunk is its own small receipt, so none can exceed the entry limit. They are inert until the
+        archive/publish receipt that names them commits, and that handler consumes them in its own
+        transaction: the compaction stays one atomic write. A chunk is not a mandatory write, so a refused
+        one (a single row over the limit) raises before anything is published or journaled, leaving the
+        transcript and the store as they were. The caller's split-failure path then reports it.
+        """
+        from hermes_state_worker_compression import STAGEABLE_FIELDS
+        if _encoded_size(payload) <= STAGE_OVER_BYTES:
+            return payload
+        import secrets
+        token, staged, out = secrets.token_hex(16), {}, dict(payload)
+        for field in STAGEABLE_FIELDS:
+            rows = payload.get(field)
+            if not isinstance(rows, list) or not rows:
+                continue
+            chunks = _stage_chunks(rows)
+            for index, chunk in enumerate(chunks):
+                self._apply('compression.stage', dict(token=token, field=field, index=index, rows=chunk),
+                            best_effort=True)
+            staged[field] = len(chunks)
+            out[field] = []
+        out['staged'] = {'token': token, 'fields': staged}
+        return out
 
     def _append_compression_messages(self, session_id, messages, compression_lock_holder,
                                      turn_lease_holder, turn_lease_ttl_seconds):
@@ -115,12 +170,17 @@ class RuntimeSessionCompressionMixin:
             {k: v for k, v in m.items()
              if k in HANDOFF_MESSAGE_FIELDS or k == '_db_persisted'}
             for m in held_for_cas if isinstance(m, dict)]
-        result = self._apply('compression.archive', dict(messages=_handoff_rows(compacted_messages),
+        payload = dict(
+            messages=_handoff_rows(compacted_messages),
             model_config_patch=model_config_patch, watermark=watermark, lock_holder=lock_holder,
             tail_count=tail_count, carried_messages=carried, covered_ids=covered_ids,
             unresolved_held=unresolved,
             held_messages=None if held_messages is None else _handoff_rows(held_messages),
-        held_for_cas=cas), best_effort=best_effort)
+            held_for_cas=cas)
+        # An optional prune stays refused when it is too big (its caller keeps the original transcript);
+        # only a compaction that must land is staged.
+        result = self._apply('compression.archive', payload if best_effort else self._stage_oversized(payload),
+                             best_effort=best_effort)
         if 'stale_held_history' in result:
             from agent.context_compressor import StaleHeldHistory
             raise StaleHeldHistory(result['stale_held_history'])
@@ -170,11 +230,12 @@ class RuntimeSessionCompressionMixin:
             compression_lock_holder=None, require_compression_lease=True, require_lease_refresh=False,
             lease_ttl_seconds=300.0, watermark=None, watermark_ceiling=None):
         self._session(parent_session_id)
-        result = self._apply('compression.publish', dict(child_session_id=child_session_id, source=source,
+        result = self._apply('compression.publish', self._stage_oversized(dict(
+            child_session_id=child_session_id, source=source,
             messages=_handoff_rows(messages), model=model, model_config=model_config, system_prompt=system_prompt,
             cwd=cwd, profile_name=profile_name, compression_lock_holder=compression_lock_holder,
             require_compression_lease=require_compression_lease, require_lease_refresh=require_lease_refresh,
-            lease_ttl_seconds=lease_ttl_seconds, watermark=watermark, watermark_ceiling=watermark_ceiling))
+            lease_ttl_seconds=lease_ttl_seconds, watermark=watermark, watermark_ceiling=watermark_ceiling)))
         from agent.runtime_session_store import apply_row_annotations
         apply_row_annotations(messages, result['annotations'])
         from hermes_state_identity import _newest_message_uid_rows

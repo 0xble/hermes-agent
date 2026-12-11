@@ -255,8 +255,67 @@ def _watermarks(payload):
             raise RuntimeStoreError('invalid_params')
 
 
+# Row lists a worker may stage in chunks when one receipt would exceed the 4 MiB entry cap.
+STAGEABLE_FIELDS = ('messages', 'held_messages', 'held_for_cas', 'carried_messages', 'unresolved_held')
+STAGE_PREFIX = 'worker.stage.v1.'
+_STAGE_TOKEN_CHARS = frozenset('0123456789abcdef')
+
+
+def _stage_key(conn, sid, token, field, index):
+    row = conn.execute("SELECT execution_id FROM worker_executions WHERE session_id=? "
+                       "AND status IN ('registered','running')", (sid,)).fetchone()
+    if row is None:
+        raise RuntimeStoreError('stale_generation')
+    return f"{STAGE_PREFIX}{row['execution_id']}/{token}/{field}/{index}"
+
+
+def _stage_token(value):
+    if not isinstance(value, str) or len(value) != 32 or set(value) - _STAGE_TOKEN_CHARS:
+        raise RuntimeStoreError('invalid_params')
+    return value
+
+
+def worker_stage(db, conn, sid, payload):
+    """Hold one chunk of a compaction's row list until the receipt that names it commits."""
+    _fields(payload, ('token', 'field', 'index', 'rows'))
+    token = _stage_token(payload['token'])
+    if payload['field'] not in STAGEABLE_FIELDS or type(payload['index']) is not int or not 0 <= payload['index'] < 100000:
+        raise RuntimeStoreError('invalid_params')
+    _handoff_messages(conn, sid, payload['rows'])
+    conn.execute('INSERT OR REPLACE INTO state_meta(key,value) VALUES(?,?)',
+                 (_stage_key(conn, sid, token, payload['field'], payload['index']),
+                  json.dumps(payload['rows'], allow_nan=False)))
+    return {'value': None}
+
+
+def unstage(conn, sid, payload):
+    """Rejoin staged chunks into *payload* and drop them, inside the consuming receipt's transaction."""
+    payload = dict(payload)
+    staged = payload.pop('staged', None)
+    if staged is None:
+        return payload
+    if not isinstance(staged, dict) or set(staged) != {'token', 'fields'} or not isinstance(staged['fields'], dict):
+        raise RuntimeStoreError('invalid_params')
+    token = _stage_token(staged['token'])
+    for field, count in staged['fields'].items():
+        # The staged field must travel empty, so a chunk is never merged with inline rows.
+        if field not in STAGEABLE_FIELDS or type(count) is not int or count < 1 or payload.get(field) != []:
+            raise RuntimeStoreError('invalid_params')
+        rows = []
+        for index in range(count):
+            key = _stage_key(conn, sid, token, field, index)
+            held = conn.execute('SELECT value FROM state_meta WHERE key=?', (key,)).fetchone()
+            if held is None:
+                raise RuntimeStoreError('invalid_params')
+            rows.extend(json.loads(held[0]))
+            conn.execute('DELETE FROM state_meta WHERE key=?', (key,))
+        payload[field] = rows
+    return payload
+
+
 def worker_archive(db, conn, sid, payload):
     from hermes_state_worker_context import SIDECAR_KEYS
+    payload = unstage(conn, sid, payload)
     _fields(payload, ('messages', 'model_config_patch', 'watermark', 'lock_holder', 'tail_count'),
             optional=('carried_messages', 'covered_ids', 'unresolved_held', 'held_messages', 'held_for_cas'))
     _handoff_messages(conn, sid, payload['messages'])
@@ -323,6 +382,7 @@ def _migrate_worker_automation(db, conn, parent, child):
 
 def worker_publish(db, conn, sid, payload):
     from hermes_state_sessions import _parse_model_config
+    payload = unstage(conn, sid, payload)
     _fields(payload, ('child_session_id', 'source', 'messages', 'model', 'model_config', 'system_prompt',
                       'cwd', 'profile_name', 'compression_lock_holder', 'require_compression_lease',
                       'require_lease_refresh', 'lease_ttl_seconds', 'watermark', 'watermark_ceiling'))
@@ -510,6 +570,7 @@ WORKER_COMPRESSION_HANDLERS = {
     'compression.reopen': worker_reopen,
     'compression.cleanup': worker_compression_cleanup,
     'compression.watermark': worker_watermark,
+    'compression.stage': worker_stage,
     'compression.archive': worker_archive,
     'compression.publish': worker_publish,
     'compression.context': worker_lineage_context,

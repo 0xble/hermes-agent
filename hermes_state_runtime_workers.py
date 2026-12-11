@@ -99,6 +99,9 @@ def compact_terminal_receipts(conn, execution_id):
     retire_child_executions(conn, execution_id)
     _compact(conn, execution_id)
     conn.execute('DELETE FROM state_meta WHERE key=?', (DETACHED_RECORD_PREFIX + execution_id,))
+    # Chunks a compaction staged but never consumed (it failed or the worker died) end with the execution.
+    stage_prefix = 'worker.stage.v1.' + execution_id + '/'
+    conn.execute('DELETE FROM state_meta WHERE substr(key,1,?)=?', (len(stage_prefix), stage_prefix))
     if CHILD_SEPARATOR in execution_id:
         # A child that finished itself (an early close: failed constructor, refused sibling) never
         # reaches _retire_children, which only selects live children: its row ends here.

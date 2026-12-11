@@ -1,0 +1,75 @@
+"""A compaction handoff larger than one worker receipt still lands atomically, and a refusal is loud but not sticky."""
+import json
+import os
+
+import pytest
+
+from agent.runtime_session_journal import OutboxCapacityError
+
+OVER_ENTRY_LIMIT = 4 * 1024 * 1024
+
+
+def _rows(count, size, role='assistant'):
+    # Random hex does not compress, so the journal cannot hide an oversized entry behind gzip.
+    return [{'role': role, 'content': os.urandom(size // 2).hex()} for _ in range(count)]
+
+
+def _stage_keys(db):
+    return [row[0] for row in db._read_all("SELECT key FROM state_meta WHERE key LIKE 'worker.stage.v1.%'")]
+
+
+def test_in_place_archive_over_the_entry_limit_commits_atomically(worker):
+    db, store = worker
+    store.append_messages_batch('owned', [{'role': 'user', 'content': 'old'}])
+    compacted = _rows(6, 900_000)
+    assert len(json.dumps(compacted).encode()) > OVER_ENTRY_LIMIT
+    assert store.archive_and_compact('owned', compacted, tail_count=0, model_config_patch=None) == 6
+    assert store.failure is None and store.journal['pending'] == []
+    assert [m['content'] for m in db.get_messages_as_conversation('owned')] == [m['content'] for m in compacted]
+    assert db._read_one("SELECT COUNT(*) FROM messages WHERE session_id='owned' AND compacted=1")[0] == 1
+    assert _stage_keys(db) == []
+    store.append_messages_batch('owned', [{'role': 'user', 'content': 'after'}])
+
+
+def test_rotation_over_the_entry_limit_publishes_the_whole_child(worker):
+    db, store = worker
+    store.append_messages_batch('owned', [{'role': 'user', 'content': 'before'}])
+    assert store.try_acquire_compression_lock('owned', 'holder')
+    compacted = _rows(6, 900_000)
+    store.publish_compression_child(parent_session_id='owned', child_session_id='child', source='cli',
+        messages=compacted, system_prompt='prefix', compression_lock_holder='holder')
+    assert store.scope['session_id'] == 'child' and store.failure is None
+    assert [m['content'] for m in db.get_messages_as_conversation('child')] == [m['content'] for m in compacted]
+    assert _stage_keys(db) == []
+
+
+def test_a_single_row_the_owner_cannot_take_is_refused_without_poisoning_the_store(worker):
+    db, store = worker
+    store.append_messages_batch('owned', [{'role': 'user', 'content': 'old'}])
+    with pytest.raises(OutboxCapacityError):
+        store.archive_and_compact('owned', _rows(1, OVER_ENTRY_LIMIT + 200_000), tail_count=0, model_config_patch=None)
+    assert store.failure is None and store.journal['pending'] == []
+    assert [m['content'] for m in db.get_messages_as_conversation('owned')] == ['old']
+    store.append_messages_batch('owned', [{'role': 'user', 'content': 'next turn'}])
+    assert db.get_messages_as_conversation('owned')[-1]['content'] == 'next turn'
+
+
+def test_a_missing_staged_chunk_is_refused_and_the_transcript_is_untouched(worker):
+    from hermes_state_runtime import RuntimeStoreError, mutate_worker_execution
+    db, store = worker
+    store.append_messages_batch('owned', [{'role': 'user', 'content': 'old'}])
+    payload = {'messages': [], 'model_config_patch': None, 'watermark': None, 'lock_holder': None,
+               'tail_count': 0, 'staged': {'token': 'a' * 32, 'fields': {'messages': 2}}}
+    with pytest.raises(RuntimeStoreError, match='invalid_params'):
+        mutate_worker_execution(db, **store.scope, sequence=store.journal['next_sequence'],
+                                operation='compression.archive', payload=payload)
+    assert [m['content'] for m in db.get_messages_as_conversation('owned')] == ['old']
+
+
+def test_chunks_staged_for_an_abandoned_compaction_are_dropped_when_the_execution_ends(worker):
+    db, store = worker
+    store.append_messages_batch('owned', [{'role': 'user', 'content': 'old'}])
+    store._apply('compression.stage', dict(token='b' * 32, field='messages', index=0, rows=_rows(1, 1_000)))
+    assert len(_stage_keys(db)) == 1
+    store.finish()
+    assert _stage_keys(db) == []
