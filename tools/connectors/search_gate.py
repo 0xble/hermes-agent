@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import threading
 import time
@@ -75,8 +76,16 @@ def _state() -> _ProfileState:
         return state
 
 
-def _mono_from_wall(wall: Optional[float]) -> Optional[float]:
-    return None if wall is None else time.monotonic() - (time.time() - wall)
+def _mono_from_wall(wall: Any) -> Optional[float]:
+    """A persisted wall-clock stamp as monotonic time; None when it is missing or implausible.
+
+    A non-numeric, non-finite or future stamp (a clock stepped backward, a hand-edited file)
+    would read as a negative age and hold the skip open forever, so it counts as unknown.
+    """
+    if isinstance(wall, bool) or not isinstance(wall, (int, float)) or not math.isfinite(wall):
+        return None
+    age = time.time() - wall
+    return time.monotonic() - age if age >= 0 else None
 
 
 def _wall_from_mono(mono: Optional[float]) -> Optional[float]:

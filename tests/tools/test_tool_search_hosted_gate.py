@@ -307,3 +307,29 @@ def test_unreadable_state_file_means_unknown(monkeypatch):
     _new_process()
     assert search_gate.skip_reason() is None
     assert search_gate.needs_count()
+
+
+@pytest.mark.parametrize("field", ["counted_at", "opened_at"])
+@pytest.mark.parametrize("stamp", ["1e309", "9999999999", '"soon"', "true"])
+def test_a_future_or_invalid_persisted_timestamp_is_ignored(field, stamp):
+    from pathlib import Path
+    from hermes_constants import get_hermes_home
+
+    path = search_gate._state_path(Path(get_hermes_home()))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    stamps = {"counted_at": str(time.time()), "opened_at": "null"}
+    stamps[field] = stamp
+    connected = "0" if field == "counted_at" else "null"
+    counted_at, opened_at = stamps["counted_at"], stamps["opened_at"]
+    path.write_text(
+        f'{{"connected": {connected}, "counted_at": {counted_at}, "opened_at": {opened_at}}}',
+        encoding="utf-8",
+    )
+    _new_process()
+    if field == "counted_at":
+        assert search_gate.skip_reason() is None
+        assert search_gate.needs_count()
+    else:
+        assert search_gate.skip_reason() is None
+        with search_gate._lock:
+            assert next(iter(search_gate._states.values())).opened_at is None
