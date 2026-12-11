@@ -52,9 +52,10 @@ from hermes_state_guard import (
     _STATE_DB_GUARD_BYPASS_ENV, _in_test_context, _is_production_state_db, _real_platform_state_root,
     _register_test_instance, _set_last_init_error, get_last_init_error,
 )
+import hermes_state_readpool as _readpool
 from hermes_state_readpool import (
-    _READ_POOL_MAX, _proc_fd_targets, _read_budget_for, checkout_loop_reader, close_loop_reader_if_closed,
-    note_read_pool_exhausted, return_loop_reader,
+    _READ_POOL_MAX, _fd_headroom_ok, _proc_fd_targets, _read_budget_for, checkout_loop_reader,
+    close_loop_reader_if_closed, note_read_pool_exhausted, return_loop_reader,
 )
 from hermes_state_sessions import SessionSessionsMixin
 from hermes_state_fts import SessionFtsSetupMixin
@@ -66,7 +67,7 @@ import hermes_state_holders as _state_holders
 import hermes_state_lockguard as _lockguard
 from hermes_state_lockowners import log_write_lock_holders
 from hermes_loop_guard import LoopGuardedLock, check as check_loop_thread, on_loop_thread
-from hermes_state_write import WriterMutexTimeout, triage_write_corruption, write_site, writer_mutex_until
+from hermes_state_write import WriterMutexTimeout, read_site, triage_write_corruption, write_site, writer_mutex_until
 from hermes_state_dbfile import (
     _chmod_pinned_inode, _connect_tracked_db, _fd_is_truly_unlinked, _is_operator_store_link,
     _prepare_connection_retirement,
@@ -328,73 +329,6 @@ def _secure_state_db_files(db_path: Path, *, create_main: bool = False) -> None:
         except FileNotFoundError:
             # SQLite's last holder can unlink a sidecar after the lstat.
             continue
-
-
-# Openings of the background-review harness prompts (agent/background_review.py).
-_REVIEW_HARNESS_PREFIXES = (
-    "Review the conversation above and update the skill library",
-    "Review the conversation above and consider saving to memory",
-)
-
-
-def _is_background_review_harness_message(msg: dict[str, Any]) -> bool:
-    """Persisted harness prompt (older builds wrote the forked curator's turns
-    into real sessions; replaying them hijacks the session)."""
-    if not isinstance(msg, dict) or msg.get("role") not in {"user", "system"}:
-        return False
-    content = msg.get("content")
-    return isinstance(content, str) and content.lstrip().startswith(_REVIEW_HARNESS_PREFIXES)
-
-
-def _strip_background_review_harness(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Drop harness messages and the curator-mode assistant reply that immediately followed each."""
-    if not messages:
-        return messages
-    out: list[dict[str, Any]] = []
-    skip_next_assistant = False
-    previous_was_harness = False
-    for msg in messages:
-        if _is_background_review_harness_message(msg):
-            # A consecutive harness prompt occupies the preceding prompt's
-            # immediate reply slot, so it must not arm another assistant skip.
-            skip_next_assistant = not previous_was_harness
-            previous_was_harness = True
-            continue
-        if skip_next_assistant:
-            skip_next_assistant = False
-            if isinstance(msg, dict) and msg.get("role") == "assistant":
-                previous_was_harness = False
-                continue  # the curator-mode reply to the harness prompt
-        previous_was_harness = False
-        out.append(msg)
-    return out
-
-
-# Matches a bare protocol/tool-name marker such as "[memory]" or "[skill_manage]".
-_STALE_TOOL_CALL_MARKER_RE = re.compile(r"^\[[A-Za-z_][A-Za-z0-9_.-]*\]$")
-
-
-def _is_stale_tool_call_marker_message(msg: dict[str, Any]) -> bool:
-    """Assistant tool-call turn whose content is a bare ``[marker]`` (an older
-    conversation_loop persisted a local template's marker as the final response)."""
-    if not isinstance(msg, dict) or msg.get("role") != "assistant" or not msg.get("tool_calls"):
-        return False
-    content = msg.get("content")
-    return isinstance(content, str) and bool(_STALE_TOOL_CALL_MARKER_RE.fullmatch(content.strip()))
-
-
-def _strip_stale_tool_call_markers(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Blank stale ``[marker]`` assistant content (replaying it teaches the model
-    to keep emitting it); tool_call/result pairing stays intact."""
-    repaired = 0
-    for msg in filter(_is_stale_tool_call_marker_message, messages):
-        msg["content"] = ""
-        repaired += 1
-    if repaired:
-        logger.info(
-            "Cleared %d stale tool-call marker message(s) while restoring session (#78148)", repaired,
-        )
-    return messages
 
 
 _SESSION_DB_CONSEQUENCE = "Sessions will not be saved until this is fixed."
@@ -698,6 +632,9 @@ class SessionDB(
         # never queue behind writer flushes on self._lock (see _read_ctx); unbounded
         # per-thread connections pinned fds for the process lifetime and hit EMFILE.
         self._read_pool: queue.LifoQueue[sqlite3.Connection] = queue.LifoQueue(maxsize=_READ_POOL_MAX)
+        # This thread's checked-out pooled reader and its nesting depth: a nested _read_ctx() reuses it
+        # instead of taking a second permit, which could otherwise wait on itself at the ceiling.
+        self._thread_read_conn = threading.local()
         # Permits bound PEAK descriptors (the pool bounds only the idle set), shared per
         # DATABASE PATH; ordinary reads degrade to the writer lock, searches queue separately.
         # One permit per live read connection, held from before the open in _get_read_conn() until after the
@@ -974,7 +911,7 @@ class SessionDB(
 
     # ── Read-path split ──
 
-    def _get_read_conn(self, *, independent: bool = False) -> Optional[sqlite3.Connection]:
+    def _get_read_conn(self, *, independent: bool = False, warn: bool = True) -> Optional[sqlite3.Connection]:
         """Open a fresh read-only connection, or None when unavailable (callers
         return it to self._read_pool). Ordinary reads retain their legacy non-WAL
         fallback. Independent searches always use mode=ro, even on read-only handles
@@ -993,7 +930,7 @@ class SessionDB(
         if not self._read_budget.acquire(self):
             if independent:
                 logger.debug("read pool at capacity (%d) for %s; search queued for a reader", _READ_POOL_MAX, self.db_path)
-            else:
+            elif warn:
                 note_read_pool_exhausted(self.db_path)
             return None
         conn = None  # bound before the try so the handlers can close a half-open one
@@ -1034,25 +971,49 @@ class SessionDB(
 
     def _checkout_read_conn(self, *, independent: bool = False) -> Optional[sqlite3.Connection]:
         """Borrow a read connection, opening on a miss; None when the read path is unavailable.
-        A pool hit costs no permit (the connection already holds one)."""
+        A pool hit costs no permit (the connection already holds one). Inside ``_read_ctx`` (which marks
+        the thread's lease ``wait``), a miss at the ceiling waits up to ``_READ_POOL_WAIT_S`` for a returned
+        slot before the caller degrades to the writer connection. Searches never wait here; their own
+        admission queue does."""
+        wait = getattr(self._thread_read_conn, "wait", False)
         if not independent and (not self._wal_active or self.read_only):
             return None
         if independent and self._read_conns_closed:
             raise sqlite3.OperationalError("session database closed during search")
+        generation = _readpool.slot_generation()
         try:
             return self._read_pool.get_nowait()
         except queue.Empty:
-            return self._get_read_conn(independent=True) if independent else self._get_read_conn()
+            pass
+        if independent:
+            return self._get_read_conn(independent=True)
+        conn = self._get_read_conn(warn=not wait)
+        if conn is not None or not wait:
+            return conn
+        conn = _readpool.wait_for_read_conn(self, generation)
+        if conn is not None:
+            return conn
+        if self._read_path_open():  # closed or backing off is not saturation
+            note_read_pool_exhausted(self.db_path)
+        return None
+
+    def _read_path_open(self) -> bool:
+        """False once close() began or while a failed read open is backing off."""
+        with self._read_conns_lock:
+            failed_at = self._read_open_failed_at
+            return not (self._read_conns_closed or (failed_at and time.monotonic() - failed_at < _READ_OPEN_RETRY_SECONDS))
 
     def _return_read_conn(self, conn) -> None:
+        returned = False
         with self._read_conns_lock:
             if not self._read_conns_closed:
-                try:
+                with suppress(queue.Full):
                     self._read_pool.put_nowait(conn)
-                    return
-                except queue.Full:
-                    pass
-        self._close_read_conn(conn)
+                    returned = True
+        if returned:
+            _readpool.notify_slot_returned()
+        else:
+            self._close_read_conn(conn)
 
     @contextmanager
     def _read_ctx(self, *, reopen: bool = True, resident_only: bool = False, pooled_only: bool = False) -> Iterator[sqlite3.Connection]:
@@ -1086,14 +1047,35 @@ class SessionDB(
         if pinned is not None:
             yield pinned
             return
-        conn = self._checkout_read_conn()
+        lease = self._thread_read_conn
+        held_writer = getattr(lease, "writer", None)
+        if held_writer is not None:  # nested read inside a degraded read: the writer lock is already ours
+            yield held_writer
+            return
+        active = getattr(lease, "conn", None)
+        if active is not None:  # nested read on this thread: same reader, no second permit
+            lease.depth += 1
+            try:
+                yield active
+            finally:
+                self._release_thread_read_conn()
+            return
+        on_loop = on_loop_thread()
+        # The event loop never waits for a slot (it has its own reader below); pooled_only callers
+        # asked not to degrade, so a wait would only delay their own fallback.
+        lease.wait = not (pooled_only or on_loop)
+        try:
+            conn = self._checkout_read_conn()
+        finally:
+            lease.wait = False
         if conn is not None:
+            lease.conn, lease.depth = conn, 1
             try:
                 yield conn
             finally:
-                self._return_read_conn(conn)
+                self._release_thread_read_conn()
             return
-        conn = checkout_loop_reader(self) if on_loop_thread() else None
+        conn = checkout_loop_reader(self) if on_loop else None
         if conn is not None:
             try:
                 yield conn
@@ -1103,23 +1085,43 @@ class SessionDB(
         if pooled_only:
             yield None
             return
+        site = read_site()
         with state_lock(self._lock, db_path=self.db_path):
-            if self._conn is None:  # close() raced a still-unwinding reader
-                if not reopen:
-                    raise sqlite3.ProgrammingError(f"SessionDB for {self.db_path} is closed")
-                self._reopen_after_close_locked(context="read")
-            conn = cast(sqlite3.Connection, self._conn)
-            if self._wal_active or self.read_only:  # WAL: no SHARED-lock wait; ro: opened with the read budget
-                yield conn
-                return
-            # DELETE-mode writer connection: wait out a sibling's commit like a pooled reader would.
-            previous_ms = conn.execute("PRAGMA busy_timeout").fetchone()[0]
-            conn.execute(f"PRAGMA busy_timeout={int(_READ_BUSY_TIMEOUT_S * 1000)}")
+            # Name this reader so a writer refused behind it logs the read site, not an untracked holder.
+            self._writer_owner = (threading.current_thread().name, site, time.monotonic())
             try:
-                yield conn
+                if self._conn is None:  # close() raced a still-unwinding reader
+                    if not reopen:
+                        raise sqlite3.ProgrammingError(f"SessionDB for {self.db_path} is closed")
+                    self._reopen_after_close_locked(context="read")
+                conn = cast(sqlite3.Connection, self._conn)
+                if self._wal_active or self.read_only:  # WAL: no SHARED-lock wait; ro: opened with the read budget
+                    lease.writer = conn
+                    try:
+                        yield conn
+                    finally:
+                        lease.writer = None
+                    return
+                # DELETE-mode writer connection: wait out a sibling's commit like a pooled reader would.
+                previous_ms = conn.execute("PRAGMA busy_timeout").fetchone()[0]
+                conn.execute(f"PRAGMA busy_timeout={int(_READ_BUSY_TIMEOUT_S * 1000)}")
+                lease.writer = conn
+                try:
+                    yield conn
+                finally:
+                    lease.writer = None
+                    with suppress(sqlite3.Error):
+                        conn.execute(f"PRAGMA busy_timeout={int(previous_ms)}")
             finally:
-                with suppress(sqlite3.Error):
-                    conn.execute(f"PRAGMA busy_timeout={int(previous_ms)}")
+                self._writer_owner = None
+
+    def _release_thread_read_conn(self) -> None:
+        """End one lease on this thread's pooled reader; the last one returns it, whatever the exit order."""
+        lease = self._thread_read_conn
+        lease.depth -= 1
+        if lease.depth <= 0:
+            conn, lease.conn, lease.depth = lease.conn, None, 0
+            self._return_read_conn(conn)
 
     def _reopen_after_close_locked(self, context: str = "write") -> None:
         """Reopen the writer after ``close()`` raced a live caller (a teardown owner
@@ -1784,6 +1786,7 @@ class SessionDB(
         # Closed flag first: an in-flight reader then closes its own connection.
         with self._read_conns_lock:
             self._read_conns_closed = True
+        _readpool.notify_slot_returned()  # overflow readers waiting on this handle give up now
         while self._evict_one_idle_read_conn():
             pass
         close_loop_reader_if_closed(self)  # a loop read in flight closes it on exit instead
