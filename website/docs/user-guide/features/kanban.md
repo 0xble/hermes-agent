@@ -61,10 +61,12 @@ Workers, and anything they spawn, are refused.
 CLI `show --json` and `kanban_show` expose the persisted contract.
 
 A contracted PR that is closed without merging is accepted only when a repository
-owner, member or collaborator comments that it "landed in", was "superseded by",
-"squashed into" or "replaced by" a merged PR in the same repository and base branch.
-That replacement must change every file the closed PR changed and pass acceptance
-itself. A cross-reference or a closed PR alone is not proof.
+owner, member or collaborator comments, at or after the close, that it "landed in",
+was "superseded by", "squashed into" or "replaced by" a merged PR in the same
+repository and base branch. A negated mention such as "not superseded by" does not
+count. That replacement must reference the closed PR in its title or body, change
+every file the closed PR changed, have its merge commit on the base branch, and pass
+acceptance itself. A cross-reference or a closed PR alone is not proof.
 
 The shared `complete_task` boundary covers worker tools, CLI, review approval and
 dashboard completion. It reads classic branch protection and active ruleset

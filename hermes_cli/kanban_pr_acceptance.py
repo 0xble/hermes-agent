@@ -218,7 +218,7 @@ def collect_acceptance(contract: str, published_pr: str | None,
         repo, number = match[1], int(match[2])
         receipt["pr_url"] = url
         owner, name = repo.split("/")
-        query = f'{{repository(owner:{json.dumps(owner)},name:{json.dumps(name)}){{pullRequest(number:{number:d}){{headRefOid baseRefName state\n            baseRef{{branchProtectionRule{{requiredStatusChecks{{context app{{databaseId}}}}}}}}}}}}}}'
+        query = f'{{repository(owner:{json.dumps(owner)},name:{json.dumps(name)}){{pullRequest(number:{number:d}){{headRefOid baseRefName state closedAt\n            baseRef{{branchProtectionRule{{requiredStatusChecks{{context app{{databaseId}}}}}}}}}}}}}}'
         repository = _api("graphql", query=query, profile_home=profile_home)["data"]["repository"]
         if repository is None:
             # A private repo the login cannot read resolves to null, not an error.
@@ -235,7 +235,7 @@ def collect_acceptance(contract: str, published_pr: str | None,
             if _superseding:
                 receipt.update(classification="stale", detail="A superseding PR cannot itself be a closed PR.")
                 return receipt
-            return _superseded_proof(receipt, repo, number, branch, assignee, profile_home)
+            return _superseded_proof(receipt, repo, number, branch, pr.get("closedAt"), assignee, profile_home)
         protection = (pr.get("baseRef") or {}).get("branchProtectionRule") or {}
         required = {(r["context"], (r.get("app") or {}).get("databaseId")) for r in protection.get("requiredStatusChecks", [])}
         rules = _api(f"repos/{repo}/rules/branches/{quote(branch, safe='')}?per_page=100",
@@ -277,29 +277,38 @@ def collect_acceptance(contract: str, published_pr: str | None,
         return receipt
 
 
-def _superseded_proof(receipt: dict, repo: str, number: int, branch: str, assignee: str | None,
-                      profile_home: str | None) -> dict:
+def _superseded_proof(receipt: dict, repo: str, number: int, branch: str, closed_at: str | None,
+                      assignee: str | None, profile_home: str | None) -> dict:
     """Accept a CLOSED PR only when a trusted, explicit landing comment names a merged
     same-repo replacement that passes ordinary acceptance. A mere cross-reference is not proof."""
+    receipt.update(classification="missing", superseded_by=None,
+                   detail=f"PR is closed without being merged and no trusted landing comment names a replacement in {repo}.")
+    if not isinstance(closed_at, str) or not closed_at:
+        return receipt
     pages = _api(f"repos/{repo}/issues/{number}/timeline?per_page=100", paginate=True, profile_home=profile_home)
     reference = re.compile(
         rf"\b(?:landed\s+in|superseded\s+by|squashed\s+into|replaced\s+by)\s+"
         rf"(?:https://github\.com/{re.escape(repo)}/pull/(\d+)|#(\d+))(?!\d)",
         re.IGNORECASE,
     )
+    negated = re.compile(r"(?:\bnot|\bnever|n't|\bno\s+longer)(?:\s+\w+)?\s*$", re.IGNORECASE)
     candidates = set()
     for page in pages:
         for event in page:
+            # A landing decision is made at or after the close; earlier discussion
+            # ("will be superseded by #N") is a plan, not proof the work landed.
+            # ISO-8601 UTC stamps from one API compare correctly as strings.
             if (event.get("event") != "commented"
-                    or event.get("author_association") not in {"OWNER", "MEMBER", "COLLABORATOR"}):
+                    or event.get("author_association") not in {"OWNER", "MEMBER", "COLLABORATOR"}
+                    or not isinstance(event.get("created_at"), str) or event["created_at"] < closed_at):
                 continue
             body = event.get("body")
             if not isinstance(body, str):
                 continue
             for match in reference.finditer(body):
-                candidates.add(int(match.group(1) or match.group(2)))
-    receipt.update(classification="missing", superseded_by=None,
-                   detail=f"PR is closed without being merged and no trusted landing comment names a replacement in {repo}.")
+                if not negated.search(body[:match.start()]):
+                    candidates.add(int(match.group(1) or match.group(2)))
+    mention = re.compile(rf"(?:#|github\.com/{re.escape(repo)}/pull/){number}(?!\d)", re.IGNORECASE)
     closed_files = None
     for other in sorted(candidates):
         try:
@@ -314,6 +323,17 @@ def _superseded_proof(receipt: dict, repo: str, number: int, branch: str, assign
         if (pull.get("merged") is not True or not isinstance(merge_sha, str)
                 or not re.fullmatch(r"[0-9a-f]{40}", merge_sha)
                 or (pull.get("base") or {}).get("ref") != branch):
+            continue
+        # The replacement must name this PR itself, so a comment cannot borrow an unrelated
+        # merged PR, and its merge commit must be on the base branch.
+        if not mention.search(f"{pull.get('title') or ''}\n{pull.get('body') or ''}"):
+            receipt.update(superseded_by=f"https://github.com/{repo}/pull/{other}",
+                           detail=f"PR closed unmerged; #{other} does not reference #{number}, "
+                                  "so it is not proof this work landed.")
+            continue
+        if not _contains(repo, merge_sha, quote(branch, safe=""), profile_home):
+            receipt.update(superseded_by=f"https://github.com/{repo}/pull/{other}",
+                           detail=f"PR closed unmerged; #{other}'s merge commit {merge_sha} is not on {branch}.")
             continue
         # Tie the replacement to this PR's work: it must change every file the closed PR
         # changed, so an unrelated green merged PR named in a comment proves nothing.

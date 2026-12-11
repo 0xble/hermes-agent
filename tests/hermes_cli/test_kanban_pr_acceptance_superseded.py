@@ -10,17 +10,23 @@ OLD_HEAD, NEW_HEAD, NEW_MERGE = "5" * 40, "6" * 40, "7" * 40
 REPO = "acme/repo"
 OLD_URL = f"https://github.com/{REPO}/pull/{OLD}"
 ISSUE = 1450
+CLOSED_AT = "2026-12-02T09:30:05Z"
 
 
 def _router(monkeypatch, *, old_state="CLOSED", timeline=None, new_merged=True,
             new_conclusion="success", new_state="MERGED", new_merge=NEW_MERGE, new_base="main",
-            new_files=("hermes_cli/kanban.py", "tests/test_kanban.py")):
+            new_files=("hermes_cli/kanban.py", "tests/test_kanban.py"),
+            new_body=f"Squashes #{OLD} and others.", merge_on_base=True, closed_at=CLOSED_AT):
     cross_reference = {"event": "cross-referenced", "source": {"issue": {
         "number": NEW, "pull_request": {"url": "u"}, "repository": {"full_name": REPO}}}}
     landed_comment = {"event": "commented", "author_association": "OWNER",
                       "body": f"Landed in https://github.com/{REPO}/pull/{NEW} "
                               f"(merge {NEW_MERGE}), which squashed this PR at its reviewed head."}
     timeline = [[cross_reference, landed_comment]] if timeline is None else timeline
+    for page in timeline:
+        for event in page:
+            if event.get("event") == "commented":
+                event.setdefault("created_at", CLOSED_AT)
     seen = []
 
     def api(endpoint, *, query=None, paginate=False, profile_home=None):
@@ -30,7 +36,7 @@ def _router(monkeypatch, *, old_state="CLOSED", timeline=None, new_merged=True,
             old = number == OLD
             return {"data": {"repository": {"pullRequest": {
                 "headRefOid": OLD_HEAD if old else NEW_HEAD, "baseRefName": "main",
-                "state": old_state if old else new_state,
+                "state": old_state if old else new_state, "closedAt": closed_at if old else None,
                 "baseRef": {"branchProtectionRule": {"requiredStatusChecks": [
                     {"context": "ci", "app": {"databaseId": 1}}]}}}}}}
         if "/timeline" in endpoint:
@@ -39,6 +45,8 @@ def _router(monkeypatch, *, old_state="CLOSED", timeline=None, new_merged=True,
         if "/rules/branches/" in endpoint or endpoint.endswith("/statuses?per_page=100"):
             return [[]]
         if "/compare/" in endpoint:
+            if endpoint.startswith(f"repos/{REPO}/compare/{NEW_MERGE}...") and not merge_on_base:
+                return {"status": "diverged", "behind_by": 1}
             return {"status": "ahead", "behind_by": 0}
         if "/check-runs" in endpoint:
             return [{"total_count": 1, "check_runs": [{
@@ -52,6 +60,7 @@ def _router(monkeypatch, *, old_state="CLOSED", timeline=None, new_merged=True,
             raise acc._GateAuthError(f"HTTP 404 on {endpoint}")
         if endpoint == f"repos/{REPO}/pulls/{NEW}":
             return {"head": {"sha": NEW_HEAD}, "base": {"ref": new_base}, "state": "closed",
+                    "title": "batch", "body": new_body,
                     "merged": new_merged, "merge_commit_sha": new_merge if new_merged else None}
         raise AssertionError(endpoint)
 
@@ -97,7 +106,19 @@ def test_trusted_landing_comment_alone_is_sufficient(monkeypatch):
     {"new_base": "develop"},
     {"new_conclusion": "failure"},
     {"new_files": ("docs/unrelated.md",)},
-])
+    {"new_body": "Unrelated work."},
+    {"new_body": f"Follows up #{OLD}0."},
+    {"merge_on_base": False},
+    {"closed_at": None},
+    {"timeline": [[{"event": "commented", "author_association": "OWNER",
+                    "body": f"Landed in #{NEW}", "created_at": "2026-12-01T00:00:00Z"}]]},
+    {"timeline": [[{"event": "commented", "author_association": "OWNER",
+                    "body": f"This was not superseded by #{NEW}; it was abandoned."}]]},
+    {"timeline": [[{"event": "commented", "author_association": "OWNER",
+                    "body": f"It isn't replaced by #{NEW}."}]]},
+], ids=["no-timeline", "other-repo-xref", "issue-xref", "unmerged", "no-merge-sha", "bad-merge-sha",
+        "other-base", "failing", "unrelated-files", "no-reference", "prefix-number", "merge-off-base",
+        "no-closed-at", "comment-before-close", "negated", "negated-contraction"])
 def test_closed_pr_without_a_verified_superseding_merge_stays_rejected(monkeypatch, fault):
     _router(monkeypatch, **fault)
     receipt = acc.collect_acceptance(OLD_URL, None)

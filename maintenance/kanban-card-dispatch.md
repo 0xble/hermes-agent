@@ -14,9 +14,10 @@ Contract tests: `tests/hermes_cli/test_kanban_host_cap.py`, `tests/hermes_cli/ka
   `finally`, so cancellation before the first tick still releases the dispatcher lock. With psutil present,
   `_pid_alive` skips the macOS `ps` fork: `_pid_exists` already reports zombies dead.
 - A PR-URL completion contract whose PR is CLOSED unmerged is accepted only when a trusted
-  repository owner, member or collaborator explicitly comments that it landed in, was superseded by,
-  or was squashed into a merged same-repo PR, and that replacement passes acceptance (never
-  chained). A cross-reference alone, closing alone, or an unmerged or failing superseder stays rejected.
+  repository owner, member or collaborator explicitly comments at or after the close that it landed
+  in, was superseded by, or was squashed into a merged same-repo PR (negated mentions skipped), and
+  that replacement references the closed PR, changes all its files, is on the base branch and passes
+  acceptance (never chained). A cross-reference alone, closing alone, or an unmerged or failing superseder stays rejected.
 - `kanban edit --completion-contract` refuses any process under a worker (`HERMES_KANBAN_TASK`
   set), and `kanban promote` moves a `triage` card to ready, so no one hand-edits the database.
 - Triage specification keeps plain `Done when:`, `Proof:` and `Workspace project:`
