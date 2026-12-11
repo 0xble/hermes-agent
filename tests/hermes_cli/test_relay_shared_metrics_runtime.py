@@ -2517,6 +2517,9 @@ def _finish_desktop_task(session_id: str, task_id: str) -> None:
     )
 
 
+_PARKED_FLUSH_DEADLOCK_GUARD_S = 60
+
+
 @pytest.fixture
 def parked_flush(direct_runtime, monkeypatch):
     """A flush that blocks like the real barrier does while another session's tool runs."""
@@ -2529,7 +2532,10 @@ def parked_flush(direct_runtime, monkeypatch):
     def parked() -> None:
         state.attempts += 1
         state.entered.set()
-        state.release.wait(3)
+        # The test releases the barrier explicitly. This bound only stops a hung test from
+        # leaking the worker: a short one self-releases on a loaded runner while task ends are
+        # still arriving, so each later end schedules its own pass (attempts 4 instead of 2).
+        state.release.wait(_PARKED_FLUSH_DEADLOCK_GUARD_S)
 
     direct_runtime.subscribers.flush = parked
     yield state
@@ -2541,7 +2547,7 @@ def test_task_ends_do_not_wait_on_the_process_wide_flush_barrier(parked_flush, t
     _finish_desktop_task("s1", "t1")
 
     # The turn thread is back while the barrier is still parked, so nothing is exported yet.
-    assert parked_flush.entered.wait(3)
+    assert parked_flush.entered.wait(_PARKED_FLUSH_DEADLOCK_GUARD_S)
     outbox = tmp_path / "hermes-home" / "telemetry" / "shared_metrics" / "outbox"
     assert list(outbox.glob("*.json")) == []
 
