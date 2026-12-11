@@ -15,6 +15,7 @@ def _home(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setattr(ad, "_db_path", lambda: tmp_path / "state.db")
     ad._reset_for_tests()
+    monkeypatch.setattr("tools.delegate_tool_auto_resume.enabled", lambda: True)
     yield
     ad._reset_for_tests()
 
@@ -54,3 +55,19 @@ def test_unpromised_failure_still_retries(is_batch):
     now = _failed_unit("deleg_plain", _timeout(), is_batch=is_batch)
     plan = dr.schedule_retry("deleg_plain", now=now)
     assert plan["retry_state"] == dr.RETRY_SCHEDULED
+
+
+@pytest.mark.parametrize("is_batch", [True, False])
+def test_lapsed_promise_still_retries(is_batch):
+    lapsed = {"at": time.time() - 60, "attempt": 1, "gives_up_at": time.time() - 1}
+    now = _failed_unit("deleg_lapsed", _timeout(auto_resume=lapsed), is_batch=is_batch)
+    plan = dr.schedule_retry("deleg_lapsed", now=now)
+    assert plan["retry_state"] == dr.RETRY_SCHEDULED
+
+
+def test_auto_resume_turned_off_still_retries():
+    import tools.delegate_tool_auto_resume as ar
+    now = _failed_unit("deleg_off", _timeout(auto_resume=PROMISE), is_batch=False)
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(ar, "enabled", lambda: False)
+        assert dr.schedule_retry("deleg_off", now=now)["retry_state"] == dr.RETRY_SCHEDULED
