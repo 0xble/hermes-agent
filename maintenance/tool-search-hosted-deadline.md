@@ -10,8 +10,10 @@ Fork patch identity: `tool-search-hosted-deadline`.
 
 `tools/connectors/search_gate.py` skips the real gateway leg in 2 cases:
 
-1. No hosted app is connected. The count comes from the connector list, is kept per profile for 5 min, and is refreshed by any `manage_connections` status read. Any hosted `manage_connections` action, and any app that finishes connecting, forgets it, so the next search reads it again. An unknown count never skips.
+1. No hosted app is connected. The count comes from the connector list, is fresh for 5 min, and is refreshed by any `manage_connections` status read. A zero count past those 5 min keeps skipping, for up to 1 h, while the search refreshes it in the background, so the expiry never costs a hosted round trip. Any hosted `manage_connections` action, and any app that finishes connecting, forgets it, so the next search reads it again. An unknown count never skips.
 2. The last real search returned `unreachable` or ran past the deadline. The search is skipped for 5 min and reports the unavailable hint. The first search after the cooldown probes again.
+
+The count and breaker are per profile and shared across its processes through `<profile>/cache/connectors/search_gate.json` (wall-clock times, atomic replace). Kanban workers and subagents are fresh processes, so without the file each one started cold and paid the hosted leg to relearn a zero count (7 of 10 calls on 2026-12-05). Each process re-reads the file when its mtime changes, so a connection change in one process reaches the others on their next search.
 
 Each search logs `tool_search stages_ms: catalog=.. hosted=.. rank=.. total_ms=.. hosted_failure=.. hosted_skip=..`. `hosted` is the extra wait after the local catalog was built.
 
