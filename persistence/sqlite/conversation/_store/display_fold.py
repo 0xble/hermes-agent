@@ -22,10 +22,13 @@ from hermes_state_write_metrics import add_write_rows, timed_write_phase, write_
 from persistence.sqlite._holder import StoreHolder
 from persistence.sqlite.conversation._store.identity import _GIL_HELD_HASH_CHUNK
 from persistence.sqlite.conversation._store.sql_common import _placeholders
-from session_rules.turns import STEER_DISPLAY_KIND
+from session_rules.turns import _INFLIGHT_TASK_REPLAY_HEADER, INFLIGHT_TASK_RESTATEMENT, STEER_DISPLAY_KIND
 
 logger = logging.getLogger("hermes_state")
 _Freshness = tuple[sqlite3.Connection, int, int]
+# The frame's ASCII lead: a JSON-encoded parts list stores the frame's em dash as ``\\u2014``.
+_REPLAY_FRAME_GATE = _INFLIGHT_TASK_REPLAY_HEADER.split(" \u2014", 1)[0]
+_REPLAY_FRAME_SCAN = len(_INFLIGHT_TASK_REPLAY_HEADER) + 200  # leading whitespace / a JSON list's first part
 _VISIBLE = " AND (active = 1 OR compacted = 1)"
 # ``api_content`` is read only for a steer row, whose words live in that sidecar (#132165).
 _STEER_SIDECAR_SQL = f"CASE WHEN display_kind = '{STEER_DISPLAY_KIND}' THEN api_content END"
@@ -398,21 +401,30 @@ def _resolve_display_identities(holder: StoreHolder, conn, visible, plan):
     for start in range(0, len(new_ids), 500):
         batch = new_ids[start:start + 500]
         stale.extend(row[0] for row in conn.execute(
-            f"SELECT id FROM messages WHERE id IN ({_placeholders(batch)}) "
-            "AND _compressed_summary = 1 AND message_uid IS NOT NULL", batch))
+            f"SELECT id FROM messages WHERE id IN ({_placeholders(batch)}) AND message_uid IS NOT NULL "
+            "AND (_compressed_summary = 1 OR (role = 'user' AND (instr(display_metadata, ?) > 0 "
+            "OR instr(substr(content, 1, ?), ?) > 0)))",
+            (*batch, INFLIGHT_TASK_RESTATEMENT, _REPLAY_FRAME_SCAN, _REPLAY_FRAME_GATE)))
     fresh: dict[int, bytes] = {}
     add_write_rows("display_stale", len(stale))
     with write_phase("display_stale_decode"):
         for row in _stale_payload_rows(conn, stale):
             identity = _row_identity(holder, row)
-            if row["message_uid"] and row["_compressed_summary"]:
-                original = conn.execute(
-                    _CARRIER_FOLD_COLUMNS_SQL + " WHERE session_id = "
-                    "(SELECT session_id FROM messages WHERE id = ?) AND message_uid = ? "
-                    "AND id < ?" + _VISIBLE + " ORDER BY id LIMIT 1",
-                    (row["id"], row["message_uid"], row["id"])).fetchone()
-                if original is not None:
-                    identity = _row_identity(holder, dict(zip(_CARRIER_FOLD_COLUMNS, original)))
+            if row["message_uid"]:
+                # The carrier rule: a summary carrier or a re-stated request is a copy of the first row
+                # holding the uid it repeats.
+                from persistence.sqlite.conversation._store import messages
+                uids = (row["message_uid"],) if row["_compressed_summary"] else messages._restated_uids(row)
+                first_by_uid = {}
+                for uid in uids:
+                    original = conn.execute(
+                        _CARRIER_FOLD_COLUMNS_SQL + " WHERE session_id = "
+                        "(SELECT session_id FROM messages WHERE id = ?) AND message_uid = ? "
+                        "AND id < ?" + _VISIBLE + " ORDER BY id LIMIT 1",
+                        (row["id"], uid, row["id"])).fetchone()
+                    if original is not None:
+                        first_by_uid[uid] = _row_identity(holder, dict(zip(_CARRIER_FOLD_COLUMNS, original)))
+                identity = messages._fold_summary_carrier(row, identity, first_by_uid)
             fresh[row["id"]] = identity
     return {row_id: fresh[row_id] if row_id in fresh else
             (plan[row_id][1] if row_id in plan else stored)

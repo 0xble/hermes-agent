@@ -10,7 +10,7 @@ from typing import Any, Optional
 from session_rules.turns import (
     _DB_PERSISTED_MARKER as _DB_PERSISTED_MARKER_KEY, MODEL_ONLY_DISPLAY_METADATA_KEY, split_user_originated_turn,
     sanitize_context, MESSAGE_UID, TOOL_CALL_UIDS, index_tool_call_uids, message_uid_or_none, resolve_tool_call_uid,
-    mint_uid, coalesce_tool_call_id, COMPRESSED_SUMMARY_METADATA_KEY, INFLIGHT_TASK_RESTATEMENT, _INFLIGHT_TASK_REPLAY_HEADER,
+    mint_uid, coalesce_tool_call_id, COMPRESSED_SUMMARY_METADATA_KEY, INFLIGHT_TASK_RESTATEMENT,
     restates_inflight_request, sidecar_steer_text, STEER_DISPLAY_KIND,
 )
 from persistence.sqlite._state.common import _ended_by_compression, _json_or
@@ -34,7 +34,8 @@ from persistence.sqlite.conversation._store.deletion import visible_session_sql
 # A retired session awaiting its paged reclaim is deleted: its remaining rows are never read back.
 _VISIBLE_MESSAGE_SQL = visible_session_sql("session_id")
 from persistence.sqlite.conversation._store.display_fold import (
-    _begin_display_fold, _display_fold_plan, _reconcile_display_orders, _seed_display_removals,
+    _REPLAY_FRAME_GATE, _REPLAY_FRAME_SCAN, _begin_display_fold, _display_fold_plan, _reconcile_display_orders,
+    _seed_display_removals,
 )
 from persistence.sqlite.conversation._store.identity import (
     _absorbed_uids_json, _carried_tail_slots as _uid_carried_tail_slots, _compaction_messages,
@@ -1182,10 +1183,6 @@ def _display_identity(key: tuple[Any, ...]) -> bytes:
     """Fixed-width durable identity for indexed display-generation lookup."""
     return display_identity(key)
 
-
-# The frame's ASCII lead: a JSON-encoded parts list stores the frame's em dash as ``\u2014``.
-_REPLAY_FRAME_GATE = _INFLIGHT_TASK_REPLAY_HEADER.split(" \u2014", 1)[0]
-_REPLAY_FRAME_SCAN = len(_INFLIGHT_TASK_REPLAY_HEADER) + 200  # leading whitespace / a JSON list's first part
 
 
 def _restated_uids(row) -> tuple[str, ...]:
