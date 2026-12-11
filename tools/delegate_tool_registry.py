@@ -304,10 +304,9 @@ def _live_route_status(record: dict[str, Any]) -> dict[str, Any]:
     skips = getattr(agent, "_quota_skipped_routes", None)
     if agent is None or not isinstance(skips, tuple):
         return {}
-    wait = getattr(agent, "_quota_wait_seconds", 0)
-    if not skips and wait < 120:
+    if not skips:
         return {}
-    return {"model": agent.model, "provider": agent.provider, "admission_wait_seconds": wait,
+    return {"model": agent.model, "provider": agent.provider,
             "skipped_routes": [{"provider": p, "model": m, "reason": r} for p, m, r in skips]}
 
 
