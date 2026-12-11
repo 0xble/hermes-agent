@@ -191,3 +191,164 @@ async def test_a_keyed_note_after_the_wake_reaches_the_woken_session(topic_gatew
     assert turns[1].text == "keyed" and turns[1].internal is True
     rows = _rows(authority, authority.logical_owner(first.session_id))
     assert all("provenance" not in row["payload"]["native_text_v1"] for row in rows)
+
+
+def _session_count(authority):
+    with authority.db._read_ctx() as conn:
+        return conn.execute("SELECT COUNT(*) FROM sessions").fetchone()[0]
+
+
+def _topic_key(runner, source):
+    return runner.session_store._generate_session_key(source)
+
+
+@pytest.mark.asyncio
+async def test_a_human_message_committing_mid_wake_wins_the_topic(topic_gateway, monkeypatch):
+    """The human turn commits after relay looked at the topic and before its note was admitted."""
+    from gateway.platforms.event import MessageEvent
+    runner, adapter, authority, relay, _desk, source, sent, turns = topic_gateway
+    original = authority.admit_automation
+    raced = []
+
+    async def human_first(*args, **kwargs):
+        if not raced:
+            raced.append(True)
+            await adapter.handle_message(MessageEvent(text="human", source=source, message_id="h1"))
+            await async_wait_until(lambda: len(turns) == 1, timeout=20, what="the human turn")
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(authority, "admit_automation", human_first)
+    result = await asyncio.to_thread(_inject, relay, "note", correlation_id="r1")
+    assert result.accepted
+    await async_wait_until(lambda: len(turns) == 2, timeout=20, what="the note's turn")
+    assert [event.text for event in turns] == ["human", "note"]
+    entry = runner.session_store.lookup_by_session_key(_topic_key(runner, source))
+    assert result.session_id == entry.session_id and _session_count(authority) == 1
+    rows = _rows(authority, authority.logical_owner(entry.session_id))
+    assert not [row for row in rows if row["payload"]["native_text_v1"].get("automation", {}).get("relay_topic")]
+    assert not [item for item in sent if item[3] == 0]  # the reply to the turn is not a post as Brian
+
+
+@pytest.mark.asyncio
+async def test_simultaneous_wakes_share_one_session(topic_gateway):
+    runner, _adapter, authority, relay, _desk, source, sent, turns = topic_gateway
+    first, second = await asyncio.gather(
+        asyncio.to_thread(_inject, relay, "one", correlation_id="r1"),
+        asyncio.to_thread(_inject, relay, "two", correlation_id="r2"))
+    assert first.accepted and second.accepted and first.session_id == second.session_id
+    assert _session_count(authority) == 1
+    await async_wait_until(lambda: len(turns) == 2, timeout=20, what="both notes")
+    assert sorted(event.text for event in turns) == ["one", "two"]
+    assert not [item for item in sent if item[3] == 0]
+
+
+@pytest.mark.asyncio
+async def test_a_retried_wake_is_admitted_once(topic_gateway):
+    runner, _adapter, authority, relay, _desk, source, _sent, turns = topic_gateway
+    first = await asyncio.to_thread(_inject, relay, "note", correlation_id="r1")
+    again = await asyncio.to_thread(_inject, relay, "note", correlation_id="r1")
+    assert first.accepted and again.accepted and first.admission_id == again.admission_id
+    await async_wait_until(lambda: len(turns) == 1, timeout=20, what="the note")
+    assert len(_rows(authority, authority.logical_owner(first.session_id))) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["queue_full", "stale_epoch", "unknown_execution"])
+async def test_a_declined_wake_settles_and_leaves_no_usable_route(topic_gateway, monkeypatch, reason):
+    from hermes_state_runtime import RuntimeStoreError
+    runner, _adapter, authority, relay, _desk, source, sent, turns = topic_gateway
+
+    async def refuse(*args, **kwargs):
+        raise RuntimeStoreError(reason)
+
+    monkeypatch.setattr(authority, "admit_automation", refuse)
+    result = await asyncio.to_thread(_inject, relay, "note", correlation_id="r1")
+    assert not result.accepted and result.settled and result.reason == reason
+    assert runner.session_store.lookup_by_session_key(_topic_key(runner, source)) is None
+    assert _session_count(authority) == 0 and not authority.sessions
+    assert turns == [] and sent == []
+
+    monkeypatch.undo()
+
+
+@pytest.mark.asyncio
+async def test_a_decline_after_the_route_was_touched_keeps_it(topic_gateway, monkeypatch):
+    from hermes_state_runtime import RuntimeStoreError
+    runner, _adapter, authority, relay, _desk, source, _sent, _turns = topic_gateway
+
+    async def touch_then_refuse(*args, **kwargs):
+        await runner.async_session_store.get_or_create_session(source)  # a message opened the route
+        raise RuntimeStoreError("queue_full")
+
+    monkeypatch.setattr(authority, "admit_automation", touch_then_refuse)
+    result = await asyncio.to_thread(_inject, relay, "note", correlation_id="r1")
+    assert not result.accepted and result.reason == "queue_full"
+    assert runner.session_store.lookup_by_session_key(_topic_key(runner, source)) is not None
+
+
+@pytest.mark.asyncio
+async def test_an_older_session_keeps_its_existing_route(topic_gateway):
+    runner, _adapter, authority, relay, _desk, source, sent, turns = topic_gateway
+    old = await runner.async_session_store.get_or_create_session(source)
+    authority.db.append_message(old.session_id, "user", "an older turn, before the ledger")
+    result = await asyncio.to_thread(_inject, relay, "note", correlation_id="r1")
+    entry = runner.session_store.lookup_by_session_key(_topic_key(runner, source))
+    assert entry.session_id == old.session_id and _session_count(authority) == 1
+    # The note reaches the topic's existing session on the ordinary keyed lane, not a relay envelope.
+    assert result.accepted and result.session_id == old.session_id
+    await async_wait_until(lambda: len(turns) == 1, timeout=20, what="the note")
+    assert turns[0].text == "note"
+    rows = _rows(authority, authority.logical_owner(old.session_id))
+    assert not [row for row in rows if row["payload"]["native_text_v1"].get("automation", {}).get("relay_topic")]
+    assert not [item for item in sent if item[3] == 0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("correlation_id", [None, "", "has space", "-leading", "x" * 201])
+async def test_a_wake_needs_a_valid_correlation_id(topic_gateway, correlation_id):
+    runner, _adapter, authority, relay, _desk, source, sent, turns = topic_gateway
+    result = await asyncio.to_thread(_inject, relay, "note", correlation_id=correlation_id)
+    assert not result.accepted and result.reason == "invalid_correlation"
+    assert runner.session_store.lookup_by_session_key(_topic_key(runner, source)) is None
+    assert _session_count(authority) == 0 and turns == [] and sent == []
+
+
+@pytest.mark.asyncio
+async def test_a_woken_topic_revalidates_after_restore(topic_gateway):
+    from copy import deepcopy
+    from hermes_state_runtime import RuntimeStoreError
+    from gateway.session_envelope import restore_native_source
+    from gateway.session_relay_topic import check_source
+    runner, adapter, authority, relay, _desk, source, _sent, turns = topic_gateway
+    first = await asyncio.to_thread(_inject, relay, "note", correlation_id="r1")
+    await async_wait_until(lambda: len(turns) == 1, timeout=20, what="the note")
+    entry = runner.session_store.lookup_by_session_key(_topic_key(runner, source))
+    payload = _rows(authority, authority.logical_owner(first.session_id))[0]["payload"]
+    envelope = payload["native_text_v1"]
+
+    restored = restore_native_source(payload, runner)
+    assert (restored.chat_id, restored.thread_id) == ("42", "7") and restored.message_id is None
+    assert check_source(runner, envelope, entry, adapter).thread_id == "7"
+
+    with pytest.raises(RuntimeStoreError) as refused:  # no runner: nothing to revalidate the topic against
+        restore_native_source(payload)
+    assert refused.value.reason == "permission_denied"
+
+    moved = deepcopy(payload)
+    moved["native_text_v1"]["source"]["thread_id"] = "8"
+    with pytest.raises(RuntimeStoreError) as conflict:  # the envelope names another topic
+        restore_native_source(moved, runner)
+    assert conflict.value.reason == "admission_conflict"
+
+    proven = {**envelope, "provenance": {"connector": "telegram"}}  # a relay envelope never carries proof
+    with pytest.raises(RuntimeStoreError) as denied:
+        check_source(runner, proven, entry, adapter)
+    assert denied.value.reason == "permission_denied"
+    with pytest.raises(RuntimeStoreError) as no_adapter:
+        check_source(runner, envelope, entry, None)
+    assert no_adapter.value.reason == "permission_denied"
+    elsewhere = deepcopy(envelope)
+    elsewhere["route"] = "agent:main:telegram:dm:42:9"
+    with pytest.raises(RuntimeStoreError) as rebound:
+        check_source(runner, elsewhere, entry, adapter)
+    assert rebound.value.reason == "permission_denied"

@@ -246,6 +246,8 @@ class GatewayPluginInjectionMixin:
             if relay_topic:
                 if not await_dispatch:
                     return refused("not_routed")
+                if not session_relay_topic.correlation_valid(correlation_id):
+                    return refused("invalid_correlation")
                 coro = session_relay_topic.dispatch(self, source, content, plugin_home)
             else:
                 if not self._plugin_origin_admissible(source, plugin_home=plugin_home, plugin_id=plugin_id):
@@ -431,14 +433,16 @@ class GatewayPluginInjectionMixin:
 
     async def _relay_topic_lane(self, authority, source: SessionSource, session_key: str, plugin_id: str) -> bool:
         """A session-relay note into a Telegram DM topic that a relay wake opened, before any human
-        turn there, stays on the relay topic lane instead of the pre-ledger bridge."""
+        turn there, stays on the relay topic lane. An older session with its own history keeps the
+        pre-ledger route it already has."""
         from gateway import session_relay_topic
         if plugin_id != session_relay_topic.PRODUCER or session_relay_topic._topic(source) is None:
             return False
-        from gateway.session_automation import committed_route_envelope
         from gateway.session_store_async import run_store_call
         entry = await self.async_session_store.lookup_by_session_key(session_key)
-        return entry is not None and await run_store_call(committed_route_envelope, authority, entry) is None
+        return (entry is not None
+                and await run_store_call(session_relay_topic.classify, authority, entry)
+                in session_relay_topic.WAKEABLE)
 
     async def _admit_plugin_injection(
         self, adapter, source: SessionSource, *, session_key: str, session_id: str, content: str,

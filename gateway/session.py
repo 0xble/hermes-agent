@@ -1673,6 +1673,19 @@ class SessionStore(
             self._save()
         return True
 
+    def release_untouched_route(self, session_key: str, session_id: str) -> bool:
+        """Drop *session_key*'s entry only while it still names *session_id* and nothing has touched
+        it since creation: a producer that opened an empty route and was refused takes it back. A
+        message's own ``get_or_create_session`` touches ``updated_at`` under this lock, so it either
+        keeps the route or finds it gone and opens its own. True = dropped."""
+        with self._lock:
+            entry = self._entry_locked(session_key)
+            if entry is None or entry.session_id != session_id or entry.updated_at != entry.created_at:
+                return False
+            self._entries.pop(session_key, None)
+            self._save()
+        return True
+
     def restore_route(self, entry: SessionEntry, *, expected_session_id: str) -> bool:
         """Undo a ``switch_session`` that could not complete: put *entry* (the route as it was, pins
         and overrides included) back while its key still names *expected_session_id*, and reopen the

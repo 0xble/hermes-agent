@@ -432,7 +432,9 @@ def restore_native_source(payload, runner=None):
     envelope = payload['native_text_v1']
     source = SessionSource.from_dict(envelope['source'])
     source.is_bot = envelope['source']['is_bot']
-    if envelope.get('automation', {}).get('relay_topic') is True and runner is not None:
+    if envelope.get('automation', {}).get('relay_topic') is True:
+        if runner is None:  # the topic's own route is the only authority for this source
+            raise RuntimeStoreError('permission_denied')
         from gateway.session_relay_topic import restore_source
         return restore_source(runner, source, envelope['route'])
     # Private descriptor requests a fresh check, never supplies the verdict.
