@@ -913,7 +913,7 @@ async def test_a_stop_during_a_committing_reservation_fences_before_the_ack(tmp_
         # write must arm the fence before it returns. The old code arms it only after the await,
         # which a cancellation never reaches, so the ack leaves and the record stays unfenced.
         authority.sessions['s'].task.cancel()
-        await asyncio.sleep(0.2)
+        await asyncio.wait_for(authority.sessions['s'].task, 10)  # the turn is lost while the write commits
         release.set()
         await asyncio.wait_for(interrupt, 10)
         assert fenced == ['e1'] and worker.on_stop is None
