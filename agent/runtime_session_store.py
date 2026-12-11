@@ -700,6 +700,11 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
             return
         self._apply('usage.auxiliary', dict(usage, task=task))
 
+    def admit_quota(self, request):
+        """The owner hosts ``quota_admissions``: it records (or replays) this execution's pace pick in the
+        receipt's transaction and answers with the stored row. The caller may sit on Relay's loop."""
+        return call_off_event_loop(self._apply, 'quota.admit', request)
+
     def flush_token_counts(self, timeout=5.0):
         with self.lock:
             if self.failure:

@@ -1083,6 +1083,18 @@ def _worker_turn(db, conn, session_id, payload, operation):
     return {'value': value}
 
 
+def _worker_quota_admit(db, conn, session_id, payload):
+    """``quota.admit``: the pace pick of the worker's own execution, recorded where ``quota_admissions`` lives.
+    A malformed request is answered with a refusal (the worker starts on its first entry), never an error
+    that would strand the worker's journal."""
+    from pathlib import Path
+    from agent import quota_routing as qr
+    try:
+        return qr.record_remote(conn, Path(db.db_path).resolve().parent, payload, session_id)
+    except ValueError:
+        return {'refused': 'invalid_request'}
+
+
 def _worker_usage(db, conn, session_id, payload, *, auxiliary=False):
     from hermes_state_usage import _MODEL_USAGE_FIELDS, _TOKEN_COUNTERS
     source = None
@@ -1159,6 +1171,7 @@ def mutate_worker_execution(db, *, epoch, execution_id, session_id, generation,
         'transcript.append': _worker_append,
         'transcript.append_one': worker_append_message,
         'execution.finish': _worker_finish,
+        'quota.admit': _worker_quota_admit,
         'usage.main': _worker_usage,
         'usage.auxiliary': lambda db, conn, sid, p: _worker_usage(db, conn, sid, p, auxiliary=True),
         **{name: (lambda db, conn, sid, p, op=name: _worker_turn(db, conn, sid, p, op))
