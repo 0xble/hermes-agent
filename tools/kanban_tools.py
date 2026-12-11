@@ -599,7 +599,6 @@ def heartbeat_current_worker_from_env(note: str | None = None) -> bool:
         # A cron run fired in-process from the worker is not the worker's liveness either.
         return False
     _auto_heartbeat_last_attempt = now
-    _auto_heartbeat_last_note = note
     try:
         from hermes_cli import kanban_db_dispatch as kbd
         with _board(None, quiet_close=True) as (kb, conn):
@@ -627,6 +626,10 @@ def heartbeat_current_worker_from_env(note: str | None = None) -> bool:
                 except Exception:
                     logger.debug("auto-heartbeat: %s failed", op, exc_info=True)
                     succeeded = False
+        if succeeded:
+            # Remembered only once written: a failed write must not throttle the retry the
+            # runtime cap depends on.
+            _auto_heartbeat_last_note = note
         return succeeded
     except Exception:
         logger.debug("auto-heartbeat: bridge failed", exc_info=True)

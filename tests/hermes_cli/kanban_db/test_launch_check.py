@@ -292,6 +292,27 @@ def test_unreadable_cooldown_state_moves_the_worker_to_its_fallback(kanban_home,
     assert (verdict.launch, verdict.overload_only) == (False, True)
 
 
+def test_unreadable_cooldown_head_does_not_launch_onto_a_walled_fallback(kanban_home, monkeypatch, cpa):
+    """The worker skips a head whose cooldown state it cannot read, so the head's unknown usage
+    must not authorize a launch onto the quota-walled fallback the worker actually calls."""
+    from agent import shared_primary_cooldown as spc
+
+    def unreadable(_route):
+        raise OSError("locked")
+    monkeypatch.setattr(spc, "read_cooldown", unreadable)
+    cpa["files"] = [_claude("a", week=1.0)]
+    config = _config()
+    config["model"] = {"default": "gpt-6.2-sol", "provider": "custom", "base_url": "http://127.0.0.1:9/v1"}
+    config["fallback_providers"] = [{"provider": "custom", "model": "claude-sonnet-5-5", "base_url": CPA}]
+    verdict = klc.check(_task(0), config, now=NOW)
+    assert (verdict.launch, verdict.overload_only) == (False, False)
+    assert verdict.reset_at == pytest.approx(NOW + 5 * 86400)
+    # With usage on the fallback the worker launches there.
+    cpa["files"] = [_claude("a", week=0.1)]
+    verdict = klc.check(_task(0), config, now=NOW)
+    assert verdict.launch is True and (verdict.calls or {}).get("model") == "claude-sonnet-5-5"
+
+
 def test_unreadable_cooldown_on_a_lone_head_still_judges_its_admission(kanban_home, monkeypatch, cpa):
     """With no fallback the worker calls its head even when cooldown state is unreadable, so a
     full head pauses instead of launching a worker into its admission wait."""

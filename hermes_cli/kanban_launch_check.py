@@ -416,9 +416,10 @@ def _route_verdict(route: ChainRoute, level: str, cfg: Mapping[str, Any], now: f
         record = read_cooldown((route.provider, route.base_url, route.model))
     except OSError:
         if head_with_fallback:
-            # A worker that cannot read cooldown state starts on its fallback, so the head is
-            # not the route it calls first; its usage is unknown, so it still counts as usable.
-            out.update(cooled=True, why="cooldown state unreadable")
+            # A worker that cannot read cooldown state starts on its fallback, so it never calls
+            # the head: the head cannot authorize a launch, and its unknown state is no wall.
+            out.update(usable=False, cooled=True, unknown=True, reset_at=None,
+                       why="cooldown state unreadable")
             return out
         # A worker reads no cooldown for a head without a fallback, and an unreadable read
         # never skips a fallback route, so the worker calls this route: judge it as uncooled.
@@ -462,8 +463,12 @@ def _judge_chain(routes: list[ChainRoute], level: str, cfg: Mapping[str, Any], n
 def _congested(called: Optional[dict[str, Any]], level: str, judged: list[dict[str, Any]],
                reason: str) -> Optional[Verdict]:
     """A short overload-style pause when the route the worker calls first is at its admission
-    limit: a free later route does not help, since nothing moves the worker off a full domain."""
+    limit: a free later route does not help, since nothing moves the worker off a full domain.
+    Applies when another route is usable or the called route has usage itself; a called route
+    that is also walled leaves the decision to the walls."""
     if called is None or not called.get("full"):
+        return None
+    if called.get("why") != "congested" and not any(item["usable"] for item in judged):
         return None
     return Verdict(False, level, called["full_until"], reason, judged, overload_only=True)
 
@@ -489,7 +494,7 @@ def check(task: Any, config: Mapping[str, Any], *, priority: Optional[int] = Non
     needs_cpa = any(pool_for_model(cfg, r.model) for r in routes)
     files = read_cpa_files(cfg, now=now) if needs_cpa else None
     judged = _judge_chain(routes, level, cfg, now, files, night, pending)
-    if routes[0].pinned and not judged[0]["usable"]:
+    if routes[0].pinned and not judged[0]["usable"] and not judged[0].get("unknown"):
         reset = judged[0].get("reset_at")
         wait = float(cfg.get("pin_wait_seconds") or 0)
         if reset is not None and reset - now <= wait:
@@ -506,11 +511,12 @@ def check(task: Any, config: Mapping[str, Any], *, priority: Optional[int] = Non
             fallback = []
         fallback_judged = _judge_chain(fallback, level, cfg, now, files, night, pending)
         called = _first_called(fallback_judged)
+        paused = _congested(called, level, fallback_judged,
+                            f"pinned {routes[0].model} walled; {(called or {}).get('model')}: congested")
+        if paused is not None:
+            paused.routes = judged
+            return paused
         if any(item["usable"] for item in fallback_judged):
-            paused = _congested(called, level, judged,
-                                f"pinned {routes[0].model} walled; {(called or {}).get('model')}: congested")
-            if paused is not None:
-                return paused
             return Verdict(True, level, reason=f"pinned {routes[0].model} walled; "
                            "falling back to the mapping chain", routes=judged, release_pin=True,
                            calls=called)
@@ -519,16 +525,18 @@ def check(task: Any, config: Mapping[str, Any], *, priority: Optional[int] = Non
                        f"pinned {routes[0].model} walled and the mapping chain has no usable model",
                        judged)
     called = _first_called(judged)
+    paused = _congested(called, level, judged, f"{(called or {}).get('model')}: congested")
+    if paused is not None:
+        return paused
     if any(item["usable"] for item in judged):
-        paused = _congested(called, level, judged, f"{(called or {}).get('model')}: congested")
-        if paused is not None:
-            return paused
         first = next(item for item in judged if item["usable"])
         return Verdict(True, level, reason=f"{first['model']} has usage", routes=judged, calls=called)
     resets = [item["reset_at"] for item in judged if item.get("reset_at")]
     reset_at = min(resets) if resets else None
-    # Overload and admission congestion pause a model briefly; neither is a quota wall.
-    overload_only = all(item.get("why") in ("overloaded", "congested") for item in judged)
+    # Overload and admission congestion pause a model briefly; neither is a quota wall. A head
+    # the worker skips because its cooldown state is unreadable says nothing either way.
+    overload_only = all(item.get("why") in ("overloaded", "congested")
+                        for item in judged if not item.get("unknown"))
     reason = "; ".join(f"{item['model']}: {item.get('why')}" for item in judged)
     return Verdict(False, level, reset_at, reason, judged, overload_only=overload_only)
 

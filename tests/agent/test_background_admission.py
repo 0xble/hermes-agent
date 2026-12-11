@@ -348,6 +348,35 @@ def test_a_changed_heartbeat_note_is_not_throttled(monkeypatch):
     assert writes == [ba.WAIT_ACTIVITY]
 
 
+def test_a_failed_heartbeat_write_does_not_throttle_the_retry(monkeypatch):
+    """The note is remembered only once written, so a failed write retries at the next touch."""
+    import time as _time
+    from tools import kanban_tools
+
+    results = [False, True]
+    writes = []
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_test")
+    monkeypatch.setattr(kanban_tools, "_is_delegated_child_context", lambda: False)
+    monkeypatch.setattr(kanban_tools, "_is_dispatcher_owned_worker", lambda: True)
+    monkeypatch.setattr(kanban_tools, "_auto_heartbeat_last_attempt", _time.monotonic())
+    monkeypatch.setattr(kanban_tools, "_auto_heartbeat_last_note", None)
+
+    class _Board:
+        def __enter__(self):
+            return (SimpleNamespace(heartbeat_claim=lambda conn, tid, **kw: True), None)
+
+        def __exit__(self, *exc):
+            return False
+    monkeypatch.setattr(kanban_tools, "_board", lambda *a, **k: _Board())
+    from hermes_cli import kanban_db_dispatch as kbd
+    monkeypatch.setattr(kbd, "heartbeat_worker",
+                        lambda conn, tid, note=None, **kw: writes.append(note) or results.pop(0))
+    monkeypatch.setattr(kanban_tools, "_worker_run_id", lambda tid: 1)
+    assert kanban_tools.heartbeat_current_worker_from_env(note=ba.WAIT_ACTIVITY) is False
+    assert kanban_tools.heartbeat_current_worker_from_env(note=ba.WAIT_ACTIVITY) is True
+    assert writes == [ba.WAIT_ACTIVITY, ba.WAIT_ACTIVITY]
+
+
 def test_a_throttled_fresh_kanban_run_is_requeued_without_a_call(monkeypatch):
     from hermes_cli.turn_exit import turn_exit_code
     from hermes_cli.kanban_db import KANBAN_RATE_LIMIT_EXIT_CODE
