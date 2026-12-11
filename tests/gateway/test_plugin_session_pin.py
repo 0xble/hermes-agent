@@ -163,6 +163,21 @@ async def test_reset_after_dispatch_before_admission_refuses(gateway, monkeypatc
 
 
 @pytest.mark.asyncio
+async def test_already_admitted_request_conflict_is_not_a_session_mismatch(gateway, monkeypatch):
+    from hermes_state_runtime import ADMITTED_REQUEST_CONFLICT, RuntimeStoreError
+
+    async def conflict(*args, **kwargs):
+        raise RuntimeStoreError("admission_conflict", **ADMITTED_REQUEST_CONFLICT)
+
+    monkeypatch.setattr(gateway["authority"], "admit_automation", conflict)
+    ctx = gateway["plugin"]("reaction-prompts")
+    result = await ctx.inject_message(PROMPT, session_key=gateway["key"], expected_session_id=gateway["sid"],
+                                      await_dispatch=True, correlation_id=_seen("e"))
+    assert result.reason != "session_mismatch"
+    assert not gateway["turns"]
+
+
+@pytest.mark.asyncio
 async def test_omitted_expected_session_keeps_todays_behavior(gateway):
     # The reaction producer still pins the key's current session when no ID is given.
     ctx = gateway["plugin"]("reaction-prompts")

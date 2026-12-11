@@ -450,7 +450,8 @@ class GatewayPluginInjectionMixin:
         the caller keeps the standalone adapter path; a refused admission is ``False``, logged.
         ``pinned``: *session_id* is the caller's expected conversation, so the authority's route-owner
         check refusing it (``admission_conflict``: the key was reset or resumed away) is reported as
-        ``session_mismatch``."""
+        ``session_mismatch``. A conflict on ``request_id`` (this identity was already admitted with another
+        payload) stays indeterminate."""
         from agent.incognito import is_incognito
         from hermes_cli.plugin_injection import active_delivery
         # The reaction producer names each reaction by its dedupe key (``seen:<sha256>``) as the
@@ -508,7 +509,8 @@ class GatewayPluginInjectionMixin:
             # shielded commit and must remain ambiguous rather than replayable.
             if delivery is not None and exc.reason in {"duplicate", "queue_full"}:
                 delivery.finish(False, exc.reason)
-            elif delivery is not None and pinned and exc.reason == "admission_conflict":
+            elif (delivery is not None and pinned and exc.reason == "admission_conflict"
+                  and exc.field != "request_id"):
                 delivery.finish(False, "session_mismatch")
             logger.warning("Plugin message injection refused by the session authority: plugin=%s session=%s "
                            "correlation=%s (%s)", plugin_id, session_key,
