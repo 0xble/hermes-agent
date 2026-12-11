@@ -144,21 +144,39 @@ def resolve_route_entry_client(entry: dict[str, Any], provider: str, model: str,
     return RouteEntryClient(client, model, api_mode_explicit, api_mode, choice if client is not None else None)
 
 
+class RouteBind(NamedTuple):
+    """``bound`` is ``bind_route_entry``'s result; ``refusal`` says why it is None."""
+
+    bound: Optional[tuple[str, str]]
+    # "pinned": the session's model pin refused a different model. "fenced": the quota fence refused
+    # the route. "no_client": the provider has no usable client. Only "no_client" is a broken route.
+    refusal: Optional[str] = None
+
+
 def bind_route_entry(agent: Any, entry: dict[str, Any], provider: str, model: str, *,
                      commit_pool_choice: bool = True, explicit_switch: bool = False) -> Optional[tuple[str, str]]:
     """Swap ``agent`` onto ``entry`` (a fallback-chain-shaped dict). Returns ``(old_model,
-    old_provider)``, or None when the provider has no usable client. Sets ``_fallback_activated``
-    so the next turn's ``restore_primary_runtime`` reverts it; raises on a failed swap.
-    ``commit_pool_choice=False`` leaves the pool's pick uncounted in ``agent._route_pool_choice``
-    for a caller that may still refuse the route (it calls ``.commit()`` once it keeps it)."""
+    old_provider)``, or None when the route was not bound (``try_bind_route_entry`` says why).
+    Sets ``_fallback_activated`` so the next turn's ``restore_primary_runtime`` reverts it; raises
+    on a failed swap. ``commit_pool_choice=False`` leaves the pool's pick uncounted in
+    ``agent._route_pool_choice`` for a caller that may still refuse the route (it calls
+    ``.commit()`` once it keeps it)."""
+    return try_bind_route_entry(agent, entry, provider, model, commit_pool_choice=commit_pool_choice,
+                                explicit_switch=explicit_switch).bound
+
+
+def try_bind_route_entry(agent: Any, entry: dict[str, Any], provider: str, model: str, *,
+                         commit_pool_choice: bool = True, explicit_switch: bool = False) -> RouteBind:
+    """``bind_route_entry`` plus the reason a route was not bound, so a policy refusal (model pin,
+    quota fence) is not reported or cached as an unconfigured provider."""
     from agent.quota_routing import recovery_allowed
     if not explicit_switch and not recovery_allowed(agent, provider, model):
-        return None
+        return RouteBind(None, "fenced")
     pinned = getattr(agent, "_pinned_fallback_model", None)
     if not explicit_switch and isinstance(pinned, str) and pinned:
         from hermes_cli.fallback_config import same_fallback_model
         if not same_fallback_model(pinned, model) and not getattr(agent, "_billing_fallback_attempt", False):
-            return None
+            return RouteBind(None, "pinned")
 
     from agent.chat_completion_helpers import (
         _fallback_api_mode_resolved, _rebind_fallback_credential_pool,
@@ -168,7 +186,7 @@ def bind_route_entry(agent: Any, entry: dict[str, Any], provider: str, model: st
     route = resolve_route_entry_client(entry, provider, model)
     client, model, api_mode_explicit, api_mode = route.client, route.model, route.api_mode_explicit, route.api_mode
     if client is None:
-        return None
+        return RouteBind(None, "no_client")
     if provider == "moa":
         # A MoA entry means the preset itself, exactly like ``provider: moa`` in config. The client
         # is the preset's aggregator and only proves the preset resolves; bind the facade with the
@@ -185,7 +203,7 @@ def bind_route_entry(agent: Any, entry: dict[str, Any], provider: str, model: st
     if not explicit_switch and not recovery_allowed(agent, provider, model):
         if client is not getattr(agent, "client", None):
             _close_failed_route_client(agent, client)
-        return None
+        return RouteBind(None, "fenced")
     if (
         not explicit_switch
         and isinstance(pinned, str)
@@ -195,7 +213,7 @@ def bind_route_entry(agent: Any, entry: dict[str, Any], provider: str, model: st
     ):
         if client is not getattr(agent, "client", None):
             _close_failed_route_client(agent, client)
-        return None
+        return RouteBind(None, "pinned")
 
     from agent.route_verdicts import reset_route_verdicts, save_primary_route_verdicts
     save_primary_route_verdicts(agent)  # before the swap: stamped with the endpoint that earned them
@@ -255,7 +273,7 @@ def bind_route_entry(agent: Any, entry: dict[str, Any], provider: str, model: st
     from time import monotonic
     agent._active_fallback_entry = entry
     agent._fallback_stay_started_at = monotonic()
-    return old_model, old_provider
+    return RouteBind((old_model, old_provider))
 
 
 def reinstall_runtime_snapshot(agent: Any, rt: dict[str, Any]) -> None:
