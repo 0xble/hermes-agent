@@ -4284,21 +4284,65 @@ def _failed_backend_skip(
     return _skip
 
 
+def _main_route_credentials(
+    main_provider: str, runtime_base_url: str, runtime_api_key: Any,
+) -> tuple[str, Optional[str], Any]:
+    """(provider, base_url, api_key) to hand ``resolve_provider_client`` so it rebuilds the main
+    runtime's own endpoint instead of re-selecting one from the bare provider name."""
+    resolved_provider = main_provider
+    explicit_base_url = runtime_base_url or None
+    explicit_api_key = None
+    if runtime_base_url and main_provider == "custom":
+        # Anonymous custom endpoint — pass through explicit base_url + api_key.
+        explicit_api_key = runtime_api_key or None
+    elif main_provider.startswith("custom:"):
+        # Named custom provider (custom_providers / providers dict entry).
+        _has_named_entry = False
+        with contextlib.suppress(ImportError):
+            from hermes_cli.runtime_provider import _get_named_custom_provider
+            _has_named_entry = _get_named_custom_provider(main_provider) is not None
+        if _has_named_entry:
+            # KEEP the full ``custom:<name>`` so the named arm honours the entry's api_mode
+            # (collapsing to "custom" strips /anthropic → 404s). base_url/api_key come from the entry.
+            explicit_base_url = None
+        elif runtime_base_url:
+            # Config-less named custom provider (live runtime only): anonymous custom arm + runtime key.
+            # See #34777.
+            resolved_provider = "custom"
+            explicit_api_key = runtime_api_key or None
+        elif runtime_api_key:
+            explicit_api_key = runtime_api_key
+    elif runtime_api_key:
+        # Pin aux to the main session's working key, not a re-selected (maybe exhausted) pool key.
+        explicit_api_key = runtime_api_key
+    return resolved_provider, explicit_base_url, explicit_api_key
+
+
 def _try_main_agent_model_fallback(
     failed_provider: str, task: str | None = None, reason: str = "error",
     failed_model: Optional[str] = None, failed_base_url: str = "", failure_scope: Any = None,
+    main_runtime: Optional[dict[str, Any]] = None,
 ) -> tuple[Optional[Any], Optional[str], str]:
     """Last-resort fallback to the main agent provider + model after the configured chain is exhausted.
     ``failed_model`` scoping per ``_failed_backend_skip``; same-URL custom endpoints serve many models,
-    so a hung aux model says nothing about the main model's health. Returns (client, model, label) or (None, None, "")."""
-    main_provider = (_read_main_provider() or "").strip()
-    main_model = (_read_main_model() or "").strip()
+    so a hung aux model says nothing about the main model's health. The client is built from the live
+    main runtime's endpoint and credentials, as the auto route builds it: a named custom provider runs
+    as bare ``custom`` with its endpoint only in ``base_url``, and re-resolving the bare name drops to
+    the API-key provider scan. Returns (client, model, label) or (None, None, "")."""
+    runtime = _normalize_main_runtime(main_runtime)
+    main_provider = (runtime.get("provider") or _read_main_provider() or "").strip()
+    main_model = (runtime.get("model") or _read_main_model() or "").strip()
+    runtime_base_url = str(runtime.get("base_url") or "")
+    runtime_api_key = runtime.get("api_key", "")
+    runtime_api_mode = str(runtime.get("api_mode") or "")
     if main_provider.lower() == "moa":
-        # MoA virtual provider: fall back to the preset's aggregator (the acting model).
+        # MoA virtual provider: fall back to the preset's aggregator (the acting model). The facade's
+        # endpoint and key belong to the virtual provider, not the aggregator.
         _agg_provider, _agg_model = _resolve_moa_aggregator(main_model)
         if not _agg_provider or not _agg_model:
             return None, None, ""
         main_provider, main_model = _agg_provider, _agg_model
+        runtime_base_url = runtime_api_key = runtime_api_mode = ""
     if not main_provider or not main_model or main_provider.lower() in {"auto", ""}:
         return None, None, ""
     if task == "vision" and (
@@ -4308,7 +4352,9 @@ def _try_main_agent_model_fallback(
         logger.info("Auxiliary vision: %s on %s — main agent provider %s accepts no image input, not falling back",
                     reason, failed_provider, main_provider)
         return None, None, ""
-    main_base_url = _custom_health_base_url(main_provider)
+    resolved_provider, explicit_base_url, explicit_api_key = _main_route_credentials(
+        main_provider, runtime_base_url, runtime_api_key)
+    main_base_url = _custom_health_base_url(main_provider, runtime_base_url or None)
     if _failed_backend_skip(
             failed_provider, failed_model, failed_base_url=failed_base_url,
             failure_scope=failure_scope)(main_provider, main_model, main_base_url):
@@ -4317,7 +4363,10 @@ def _try_main_agent_model_fallback(
     if _candidate_is_unhealthy(main_provider, task=task, base_url=main_base_url, model=health_model):
         return None, None, ""
     try:
-        client, resolved_model = resolve_provider_client(provider=main_provider, model=main_model)
+        client, resolved_model = resolve_provider_client(
+            provider=resolved_provider, model=main_model, explicit_base_url=explicit_base_url,
+            explicit_api_key=explicit_api_key, api_mode=runtime_api_mode or None,
+        )
     except Exception:
         client, resolved_model = None, None
     if client is None:
@@ -4592,33 +4641,9 @@ def _try_main_provider_route(
     """Step 1: route aux onto the main provider + main model; None if unusable."""
     if not (main_provider and main_model and main_provider not in {"auto", ""}):
         return None
-    resolved_provider = main_provider
-    explicit_base_url = runtime_base_url or None
-    health_base_url = _custom_health_base_url(main_provider, explicit_base_url)
-    explicit_api_key = None
-    if runtime_base_url and main_provider == "custom":
-        # Anonymous custom endpoint — pass through explicit base_url + api_key.
-        explicit_api_key = runtime_api_key or None
-    elif main_provider.startswith("custom:"):
-        # Named custom provider (custom_providers / providers dict entry).
-        _has_named_entry = False
-        with contextlib.suppress(ImportError):
-            from hermes_cli.runtime_provider import _get_named_custom_provider
-            _has_named_entry = _get_named_custom_provider(main_provider) is not None
-        if _has_named_entry:
-            # KEEP the full ``custom:<name>`` so the named arm honours the entry's api_mode
-            # (collapsing to "custom" strips /anthropic → 404s). base_url/api_key come from the entry.
-            explicit_base_url = None
-        elif runtime_base_url:
-            # Config-less named custom provider (live runtime only): anonymous custom arm + runtime key.
-            # See #34777.
-            resolved_provider = "custom"
-            explicit_api_key = runtime_api_key or None
-        elif runtime_api_key:
-            explicit_api_key = runtime_api_key
-    elif runtime_api_key:
-        # Pin aux to the main session's working key, not a re-selected (maybe exhausted) pool key.
-        explicit_api_key = runtime_api_key
+    health_base_url = _custom_health_base_url(main_provider, runtime_base_url or None)
+    resolved_provider, explicit_base_url, explicit_api_key = _main_route_credentials(
+        main_provider, runtime_base_url, runtime_api_key)
     # Skip if the main provider was recently 402'd (unhealthy TTL bounds the bypass).
     main_chain_label = _normalize_chain_label(resolved_provider)
     health_model = _normalize_resolved_model(main_model, resolved_provider) or main_model
@@ -8012,7 +8037,8 @@ def _ladder_provider_fallback(failure: aux_errors.Failure, route: _LadderRoute, 
     elif fb_client is None and not explicit_auth_with_task_chain :
         fb_client, fb_model, fb_label = _try_main_agent_model_fallback(
             resolved_provider, task, reason=reason, failed_model=_chain_failed_model,
-            failed_base_url=route.base_info, failure_scope=_chain_failure_scope)
+            failed_base_url=route.base_info, failure_scope=_chain_failure_scope,
+            main_runtime=route.main_runtime)
     # Ordered walk: a candidate that returns None was quarantined (dead credential or a capacity error such as
     # a quota 429), so re-walking the CONFIGURED chains first lands on the next entry, then discovery where the
     # selection policy allows it (#106367). The selectors pass over tried lanes, so an entry whose refresh moved
