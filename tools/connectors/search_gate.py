@@ -94,7 +94,7 @@ def _load_if_changed(state: _ProfileState) -> None:
         return
     state.disk_mtime = mtime
     try:
-        data = json.loads(state.path.read_text(encoding="utf-8"))
+        data = json.loads(state.path.read_text(encoding="utf-8-sig"))
         connected = data.get("connected")
         counted_at = _mono_from_wall(data.get("counted_at")) if connected is not None else None
         opened_at = _mono_from_wall(data.get("opened_at"))
