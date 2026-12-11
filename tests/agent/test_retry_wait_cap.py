@@ -86,7 +86,7 @@ def test_the_cap_comes_from_the_route_owner_only(tmp_path, monkeypatch):
     without a routing owner (ordinary delegation) keeps the uncapped retry policy."""
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     (tmp_path / "config.yaml").write_text("model:\n  default: anthropic/claude-sonnet-4.6\n", encoding="utf-8")
-    from tools import delegate_tool as dt
+    import agent.subagents.spawn as dt
     import agent.subagents.config as dtc
     monkeypatch.setattr(dt, "_load_config", lambda: {"max_retry_wait_seconds": 5})
     monkeypatch.setattr(dtc, "_load_config", dict)

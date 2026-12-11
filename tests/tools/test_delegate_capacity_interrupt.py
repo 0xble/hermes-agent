@@ -14,7 +14,7 @@ import pytest
 from agent.interrupt_control import InterruptControlMixin
 from agent.turn_context import _bind_interrupt_scope
 from agent.subagents import background as async_delegation
-from tools import delegate_tool_dispatch as dispatch_module
+import agent.subagents.batch as dispatch_module
 from agent.subagents.batch import _Batch, _dispatch_background
 from tools.context import is_interrupted, set_interrupt
 from terminal_backends.process_registry import process_registry

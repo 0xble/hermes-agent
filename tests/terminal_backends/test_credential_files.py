@@ -404,7 +404,7 @@ class TestCacheDirectoryMounts:
         home = tmp_path / ".hermes"
         home.mkdir()
         monkeypatch.setenv("HERMES_HOME", str(home))
-        monkeypatch.setattr("tools.credential_files._terminal_backend", lambda: "docker")
+        monkeypatch.setattr("terminal_backends.credential_files._terminal_backend", lambda: "docker")
         with incognito_scope(True, session_id="private-docker"):
             assert get_cache_directory_mounts() == []
         assert not (home / "cache").exists()

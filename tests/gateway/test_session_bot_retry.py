@@ -301,7 +301,7 @@ async def test_mailbox_file_lock_held_elsewhere_never_stalls_the_owner_loop(bot,
     and delivery on the owner's loop, and never across an admission await."""
     import sys
     import threading
-    import tools.bot_live_delivery as live_delivery
+    import bots.live_delivery as live_delivery
     from gateway.session_bot import deliver
     from hermes_cli.active_sessions import _FileLock
     from bots.live_delivery import _locked, _root

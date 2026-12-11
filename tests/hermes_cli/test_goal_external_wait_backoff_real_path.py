@@ -723,7 +723,7 @@ def test_real_delegation_no_progress_uses_sessiondb_evidence_and_lifts_early(
 ):
     """P2: real status evidence plus a live delegation parks for max(600s, rung), then lifts on return."""
     from hermes_cli import goals
-    from tools import async_delegation as delegation
+    import agent.subagents.background as delegation
 
     sid, db, manager = _new_goal()
     _record_terminal_turn(db, sid, "gh pr checks 302", "pending", 1)

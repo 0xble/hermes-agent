@@ -17,7 +17,7 @@ import pytest
 import hermes_loop_guard
 from persistence_assembly import open_persistence, profile_scope
 from tests.fixtures.storage_holder import raw_holder
-from tools import async_delegation
+import agent.subagents.background as async_delegation
 
 
 def _as_loop_thread(fn):

@@ -6,9 +6,9 @@ from unittest.mock import AsyncMock
 import pytest
 
 import model_tools
-from tools import mcp_tool
+import tools.mcp.connection as mcp_tool
 from tools.mcp_tool_registration import _register_server_tools
-from tools.mcp_tool_scope import _server_key
+from tools.mcp.models import _server_key
 from tools.registry import ToolRegistry, session_tool_scope
 
 

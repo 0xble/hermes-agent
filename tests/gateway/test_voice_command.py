@@ -898,7 +898,7 @@ class TestStreamTtsToSpeaker:
     def test_none_sentinel_flushes_buffer(self, monkeypatch):
         """None sentinel causes remaining buffer to be spoken."""
         from tools import tts_tool
-        from tools import voice_mode
+        import speech.voice.mode as voice_mode
         from speech.synthesis.speaker import stream_tts_to_speaker
 
         text_q = queue.Queue()

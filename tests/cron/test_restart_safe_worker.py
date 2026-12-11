@@ -100,7 +100,7 @@ def test_genuine_external_worker_crash_is_recovered_unknown(
 
 @pytest.mark.platforms("macos")
 def test_launchd_gateway_dispatches_cron_in_detached_session(monkeypatch):
-    from tools import process_registry
+    from terminal_backends import process_registry
 
     command = [sys.executable, "-m", "cron.scheduler"]
     monkeypatch.setattr("gateway.restart.launchd_service_label", lambda: "ai.hermes-test.cron")
@@ -130,7 +130,7 @@ def test_darwin_dispatch_detaches_only_the_supervised_launchd_gateways_cron(
     from functools import partial
 
     from gateway import restart
-    from tools import process_registry
+    from terminal_backends import process_registry
 
     command = [sys.executable, "-m", "cron.scheduler"]
     monkeypatch.setattr(process_registry.platform, "system", lambda: "Darwin")
@@ -531,13 +531,13 @@ def test_launch_external_worker_uses_restart_safe_scope_and_acknowledges(
 def test_degraded_worker_reaps_before_projecting_terminal_row(tmp_path, monkeypatch):
     """A degraded worker's terminal row does not return until its process exits."""
     from cron import scheduler
-    from tools.process_registry import GatewayChildDispatch
+    from terminal_backends.process_registry import GatewayChildDispatch
 
     job = {"id": "job-degraded", "execution_id": "exec-1", "prompt": "work"}
     monkeypatch.setattr(scheduler, "_get_hermes_home", lambda: tmp_path)
     key = scheduler._inflight_key(job["id"])
     monkeypatch.setattr(
-        "tools.process_registry.restart_safe_gateway_child_argv",
+        "terminal_backends.process_registry.restart_safe_gateway_child_argv",
         lambda command, **_kw: GatewayChildDispatch("degraded", command),
     )
     spawned, _payloads, _handoff, _get = _stub_external_worker_launch(scheduler, monkeypatch)
@@ -1184,14 +1184,14 @@ def test_launch_external_worker_pins_the_gateways_tree_on_pythonpath(
 
 def test_external_worker_keeps_loaded_tree_after_current_moves(tmp_path, monkeypatch):
     from cron import scheduler
-    from tools.process_registry import GatewayChildDispatch
+    from terminal_backends.process_registry import GatewayChildDispatch
     loaded = scheduler._LOADED_CODE_ROOT
     moved = tmp_path / "new-release" / "cron" / "scheduler.py"
     moved.parent.mkdir(parents=True)
     moved.touch()
     monkeypatch.setattr(scheduler, "__file__", str(moved))
     monkeypatch.setattr(scheduler, "_get_hermes_home", lambda: tmp_path)
-    monkeypatch.setattr("tools.process_registry.restart_safe_gateway_child_argv",
+    monkeypatch.setattr("terminal_backends.process_registry.restart_safe_gateway_child_argv",
                         lambda command, **_: GatewayChildDispatch("degraded", command))
     spawned, _payloads, _handoff, get = _stub_external_worker_launch(scheduler, monkeypatch)
     def terminal_execution(_execution_id):

@@ -22,7 +22,7 @@ def _reset(monkeypatch, tmp_path):
                         lambda home, slot, timeout: {"standby": False} if slot == "a" else None)
     gateway_slot.pin_gateway_slot({"gateway": {"zero_cut_handover": {"enabled": True}}})
     zcs.reset_for_tests()
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
     monkeypatch.setattr(process_registry, "restore_completions", lambda: 0)
     adopted = []
     monkeypatch.setattr(zcs, "_start_adopting", adopted.append)  # covered by its own tests below
@@ -34,7 +34,7 @@ def _reset(monkeypatch, tmp_path):
 @pytest.mark.asyncio
 async def test_standby_boot_leaves_delegation_ledger_and_promotion_replays_it(monkeypatch):
     from gateway.run import GatewayRunner
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
 
     replays = []
     monkeypatch.setattr(process_registry, "restore_completions", lambda: replays.append("launch") or 0)

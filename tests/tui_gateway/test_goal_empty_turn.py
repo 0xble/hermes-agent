@@ -98,7 +98,7 @@ def test_bot_chat_silence_reaches_real_goal_judge_and_loop_bookkeeping(server, t
     from hermes_cli import goals, loops
     from tests.hermes_cli.test_goal_external_wait_backoff_real_path import _stub_judge
     from tests.tui_gateway.test_goal_command import _turn_session
-    from tools.bot_mode_probe import BOT_CHAT_TITLE
+    from bots.roster_probe import BOT_CHAT_TITLE
 
     session_key = "bot-chat-silent-goal"
     goals.GoalManager(session_key).set("Wait for deployment health")

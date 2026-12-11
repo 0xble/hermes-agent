@@ -266,7 +266,7 @@ class GatewayNotificationsMixin:
         registry's ``restore_completions()`` covers only the launch profile's ``state.db``; a
         secondary's rows would otherwise never be replayed after a restart."""
         from agent.subagents.background import restore_undelivered_completions
-        from tools.process_registry import process_registry as _pr
+        from terminal_backends.process_registry import process_registry as _pr
         self._each_secondary_ledger(profile_homes, lambda: restore_undelivered_completions(_pr.completion_queue),
                                     "Restored")
 
@@ -277,7 +277,7 @@ class GatewayNotificationsMixin:
         owners that were already gone when the gateway started."""
         from gateway.run_notifications import _log_suppressed, logging
         from agent.subagents.background import sweep_orphaned_completions
-        from tools.process_registry import process_registry as _pr
+        from terminal_backends.process_registry import process_registry as _pr
         sweep = lambda: sweep_orphaned_completions(_pr.completion_queue)
         with _log_suppressed(logging.DEBUG, "Orphaned async completion sweep failed: %s"):
             if count := sweep():
@@ -562,7 +562,7 @@ class GatewayNotificationsMixin:
         from gateway.run_notifications import _log_suppressed, asyncio, logging, time
         await asyncio.sleep(3)  # let platforms finish connecting
         from agent.subagents.background import ORPHAN_SWEEP_INTERVAL_S
-        from tools.process_registry import process_registry as _pr
+        from terminal_backends.process_registry import process_registry as _pr
         last_orphan_sweep = None
         while self._running:
             with _log_suppressed(logging.DEBUG, "Async delegation watcher error: %s"):

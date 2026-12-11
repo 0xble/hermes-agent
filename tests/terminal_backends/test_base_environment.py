@@ -8,14 +8,13 @@ from concurrent.futures import ThreadPoolExecutor, wait
 import os
 import shutil
 from unittest.mock import MagicMock
-import os
 import threading
 
 import pytest
 
 from terminal_backends import sudo as terminal_tool_sudo
 from tools.environments import base_output
-import tools.environments.base as base_environment
+import terminal_backends.environment as base_environment
 from terminal_backends.environment import BaseEnvironment
 from terminal_backends.environment_output import _BoundedOutputCollector
 

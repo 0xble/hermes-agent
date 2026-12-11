@@ -56,8 +56,8 @@ class GatewayProcessNotificationsMixin:
     def _redacted_output_tail(session, limit: int) -> str:
         """Last ``limit`` chars of process output through the secret redactors (unconditional floor)."""
         from gateway.run import _redact_gateway_user_facing_secrets
-        from tools.ansi_strip import strip_ansi
-        from tools.process_registry import transform_process_output
+        from utils.text import strip_ansi
+        from terminal_backends.process_registry import transform_process_output
         new_output = strip_ansi(session.output_buffer[-limit:]) if session.output_buffer else ""
         if new_output:
             from agent.redact import redact_terminal_output
@@ -72,7 +72,7 @@ class GatewayProcessNotificationsMixin:
 
     async def _process_watcher_surface(self, watcher: dict, session, silent: bool, session_id: str) -> bool | None:
         """True renders; False waits for another tick; None ends this watcher."""
-        from tools.process_registry import process_registry
+        from terminal_backends.process_registry import process_registry
         from agent.completion_notices.rendering import acknowledge_survivor_notifications, should_surface_notification
         from tools.process_registry_survival import is_restart_safe
 
@@ -130,7 +130,7 @@ class GatewayProcessNotificationsMixin:
     ) -> bool:
         """Settle a plain notice; False retains ownership for the watcher's retry path."""
         from gateway.run_notifications import logger
-        from tools.process_registry import process_registry
+        from terminal_backends.process_registry import process_registry
         from agent.completion_notices.rendering import acknowledge_survivor_notifications
         from tools.process_registry_survival import is_restart_safe
 
@@ -207,7 +207,7 @@ class GatewayProcessNotificationsMixin:
             _COMPLETION_INJECTION_RETRY_MAX_DELAY, _MAX_COMPLETION_INJECTION_ATTEMPTS,
             Platform, asyncio, jittered_backoff, logger,
         )
-        from tools.process_registry import process_registry
+        from terminal_backends.process_registry import process_registry
         from agent.completion_notices.rendering import acknowledge_survivor_notifications, format_process_notification
         from tools.process_registry_survival import is_restart_safe
         session_id = watcher["session_id"]

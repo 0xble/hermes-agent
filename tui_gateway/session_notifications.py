@@ -967,13 +967,13 @@ def _notif_poll_ready(queue, session, parked):
     ready = [parked.pop(key) for key, evt in list(parked.items()) if _notif_retry_not_before(session, evt) <= now]
     timeout = min([0.5, *[max(0.0, _notif_retry_not_before(session, evt) - now) for evt in parked.values()]])
     # Keep the owner alive from the atomic dequeue through parked retry and routing.
-    from tools.process_registry_awaiting import take_ready
+    from agent.completion_notices.awaiting import take_ready
     events = take_ready(queue, 0.0 if ready else timeout)
     for evt in events:
         if _notif_retry_not_before(session, evt) > time.monotonic():
             key = _notification_event_dedup_key(evt)
             if previous := parked.get(key):
-                from tools.process_registry_awaiting import release
+                from agent.completion_notices.awaiting import release
                 release([previous])
             parked[key] = evt
         else:
@@ -983,7 +983,7 @@ def _notif_poll_ready(queue, session, parked):
 
 def _poll_bot_live_delivery_once(sid: str, session: dict) -> bool:
     """Run one durable envelope only after local FIFO/continuations yield the idle boundary."""
-    from tools.bot_live_delivery import claim_pending_delivery, complete_delivery, find_canonical_live_owner, has_mailbox
+    from bots.live_delivery import claim_pending_delivery, complete_delivery, find_canonical_live_owner, has_mailbox
 
     home = _session_home(session)
     # Most profiles never receive a delivery: without a mailbox there is nothing to claim, and the owner
@@ -1018,7 +1018,7 @@ def _poll_bot_live_delivery_once(sid: str, session: dict) -> bool:
         error = str(terminal.get("error") or "")
         reason = "cancelled" if status == "cancelled" else ""
         if status not in {"settled", "cancelled"}:
-            from tools.bot_failure_reasons import classify_agent_error
+            from bots.failure_reasons import classify_agent_error
             reason = classify_agent_error(error)
         # Let a failed write propagate: the turn must not retire its crash marker without its receipt.
         complete_delivery(home, delivery_id, status=status,

@@ -24,7 +24,7 @@ from tools.results import (
     FILE_MUTATING_TOOL_NAMES as _FILE_MUTATING_TOOLS,
     tool_may_have_side_effect,
 )
-from tools.ansi_strip import strip_unicode_tags
+from utils.text import strip_unicode_tags
 from approval.threat_patterns import scan_for_threats
 from session_rules.turns import _is_multimodal_tool_result, _is_text_part, _multimodal_text_summary
 

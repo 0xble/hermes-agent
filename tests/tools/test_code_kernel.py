@@ -114,7 +114,7 @@ class TestSessionStatePersistence(unittest.TestCase):
         from gateway.config import GatewayConfig, Platform
         from gateway.session import SessionSource, SessionStore
 
-        from tools.approval_context import reset_current_session_key, set_current_session_key
+        from approval.context import reset_current_session_key, set_current_session_key
 
         with tempfile.TemporaryDirectory(prefix="hermes-kernel-boundary-") as root:
             store = SessionStore(Path(root) / "sessions", GatewayConfig())
@@ -168,7 +168,7 @@ class TestSessionStatePersistence(unittest.TestCase):
         from agent.delegation_context import delegated_child_context
         from agent.incognito import incognito_scope, register_session
         from agent.incognito_private_dir import bind_private_session, discard_private_dir
-        from tools.approval_context import reset_current_session_key, set_current_session_key
+        from approval.context import reset_current_session_key, set_current_session_key
         from tools.code_kernel import shutdown_kernels_for_owners
 
         sid = "private-delegated-child"
@@ -565,7 +565,7 @@ class TestKernelOwnershipAndLifecycle(unittest.TestCase):
         self.assertIn("re-create variables", after["kernel"]["note"])
 
     def test_conversation_reset_drops_eviction_signal(self):
-        from tools.approval import clear_session
+        from approval.gate import clear_session
 
         with _kernel_config(max_session_kernels=1):
             self._run_as("conv-a", "x = 41", task_id="turn-a")
@@ -591,7 +591,7 @@ class TestKernelOwnershipAndLifecycle(unittest.TestCase):
     def test_reset_during_failing_recovery_call_does_not_restore_note(self):
         from unittest.mock import patch
 
-        from tools.approval import clear_session
+        from approval.gate import clear_session
 
         def _spawn_then_reset(*_args, **_kwargs):
             clear_session("conv-a")

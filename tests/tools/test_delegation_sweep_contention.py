@@ -2,7 +2,7 @@
 
 import sqlite3
 
-from tools import async_delegation as ad
+import agent.subagents.background as ad
 from tools import delegation_resume as dr
 
 

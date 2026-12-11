@@ -211,7 +211,7 @@ def test_reaction_turn_policy_classifies_every_tool_and_denies_the_rest():
     import json
     import model_tools  # registers every built-in tool
     from agent.inline_tool_executors import _RAW_INLINE_TOOL_EXECUTORS
-    from tools.hosted_tool_policy import (
+    from tools.context import (
         REACTION_TURN_ALLOWLIST, REACTION_TURN_DENYLIST, hosted_tool_refusal, reaction_origin_turn,
     )
     from tools.registry import registry
@@ -248,7 +248,7 @@ def test_reaction_identity_covers_rows_queued_before_the_policy():
 def test_reaction_reminders_stay_in_this_chat():
     import json
     import model_tools  # registers cronjob_manage
-    from tools.hosted_tool_policy import reaction_origin_turn
+    from tools.context import reaction_origin_turn
     from tools.registry import registry
 
     with reaction_origin_turn():
@@ -272,7 +272,7 @@ def test_reaction_reminders_stay_in_this_chat():
 @pytest.mark.parametrize(("plugin_id", "name"), [("goal-lifecycle", "goal_set"), ("loop-lifecycle", "loop_set")])
 def test_reaction_local_lifecycle_tool_uses_the_loaded_plugin(tmp_path, plugin_id, name):
     from hermes_cli.plugins import PluginManager, PluginManifest
-    from tools.hosted_tool_policy import reaction_origin_turn
+    from tools.context import reaction_origin_turn
     from tools.registry import registry
 
     def load(plugin_id):
@@ -301,7 +301,7 @@ def register(ctx):
 def test_reaction_patch_edits_but_never_deletes_or_moves(tmp_path):
     import json
     from tools.file_tools import patch_tool
-    from tools.hosted_tool_policy import reaction_origin_turn
+    from tools.context import reaction_origin_turn
 
     victim = tmp_path / "keep.txt"
     victim.write_text("x\n")
@@ -341,7 +341,7 @@ def test_reaction_provenance_comes_only_from_the_plugins_own_context(reaction_pl
 
 def test_reaction_memory_only_adds():
     import json
-    from tools.hosted_tool_policy import reaction_origin_turn
+    from tools.context import reaction_origin_turn
     from tools.memory_tool import memory_tool
 
     store = type("Store", (), {"read_only": False})()
@@ -358,7 +358,7 @@ def test_reaction_turn_refuses_provider_served_names_and_keeps_the_tool_list(tmp
     from types import SimpleNamespace
     from agent import tool_executor as te
     from tests.tools.test_hosted_deny_by_default import _call, _make_agent
-    from tools.hosted_tool_policy import reaction_origin_turn
+    from tools.context import reaction_origin_turn
 
     class Provider:
         reached = []
@@ -379,7 +379,7 @@ def test_reaction_turn_refuses_provider_served_names_and_keeps_the_tool_list(tmp
     assert provider.reached == [] and "emoji reaction" in messages[0]["content"]
 
     import model_tools
-    from tools.hosted_tool_policy import REACTION_TURN_DENYLIST
+    from tools.context import REACTION_TURN_DENYLIST
 
     def names():
         model_tools._tool_defs_cache.clear()  # a cold cache, as after a restart
@@ -394,7 +394,7 @@ def test_reaction_turn_refuses_provider_served_names_and_keeps_the_tool_list(tmp
 def test_reaction_turn_refuses_a_plugin_override_reusing_a_shipped_handler():
     import functools
     import model_tools  # registers write_file
-    from tools.hosted_tool_policy import reaction_origin_turn
+    from tools.context import reaction_origin_turn
     from tools.registry import ToolRegistry, registry
 
     shipped = registry.get_entry("write_file")
@@ -406,7 +406,7 @@ def test_reaction_turn_refuses_a_plugin_override_reusing_a_shipped_handler():
 
 
 def test_reaction_turn_refuses_a_plugin_override_of_an_allowed_tool():
-    from tools.hosted_tool_policy import reaction_origin_turn
+    from tools.context import reaction_origin_turn
     from tools.registry import ToolRegistry
 
     tools = ToolRegistry()

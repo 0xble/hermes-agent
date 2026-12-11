@@ -92,7 +92,7 @@ class GatewayNotificationOwnershipMixin:
         """Adopt a transferred process's live route into its watcher. A retiring topic moves the
         session key; a subagent handoff keeps the chat's key but moves the spawning session id to
         the parent. Returns True when the watcher's route changed."""
-        from tools.process_registry import _WATCHER_ROUTE_KEYS
+        from terminal_backends.process_registry import _WATCHER_ROUTE_KEYS
         session_key = str(getattr(session, "session_key", "") or "")
         parent_session_id = str(getattr(session, "parent_session_id", "") or "")
         handed_off = bool(getattr(session, "handoff_note", "")) and parent_session_id != watcher.get("parent_session_id")

@@ -781,7 +781,7 @@ def _gated_hosted_leg(queries: list[str], *, call: Optional[Any],
     from tools.connectors import search_gate
 
     if search_gate.needs_count():
-        from tools.daemon_pool import DaemonThreadPoolExecutor
+        from agent.daemon_pool import DaemonThreadPoolExecutor
 
         count_pool = DaemonThreadPoolExecutor(max_workers=1, thread_name_prefix="tool-search-count")
         try:
@@ -801,7 +801,7 @@ def _gated_hosted_leg(queries: list[str], *, call: Optional[Any],
 
 def _start_hosted_leg(queries: list[str], *, connector_search: Optional[Any],
                       call: Optional[Any], search_token: Optional[tuple[int, int]] = None) -> Optional[concurrent.futures.Future]:
-    from tools.daemon_pool import DaemonThreadPoolExecutor
+    from agent.daemon_pool import DaemonThreadPoolExecutor
 
     # Daemon workers keep a wedged hosted call from blocking interpreter exit, and submit()
     # carries the caller's ContextVars (profile scope, session) onto the worker.

@@ -62,7 +62,7 @@ signal.signal(signal.SIGTERM, signal.SIG_IGN)
 arm_client_lifetime()
 if sys.argv[2] == 'True':
     from tools.environments import base
-    from tools.environments.local import LocalEnvironment
+    from terminal_backends.local import LocalEnvironment
     assert base._enter_foreground_spawn()
     tool = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], start_new_session=True)
     base._leave_foreground_spawn(LocalEnvironment.__new__(LocalEnvironment), tool)

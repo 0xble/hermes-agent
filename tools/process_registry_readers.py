@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
-    from tools.process_registry import ProcessRegistry as ConcreteProcessRegistry, ProcessSession
+    from terminal_backends.process_registry import ProcessRegistry as ConcreteProcessRegistry, ProcessSession
 
 class ProcessRegistry:
     def _finish_reader(self, session, decoder, append, label, wait, exit_code) -> None:
@@ -16,7 +16,7 @@ class ProcessRegistry:
         daemon thread, so it must keep waiting rather than publish a false completion
         and discard the only ``Popen`` handle that can reap the child.
         """
-        from tools.process_registry import suppress, logger
+        from terminal_backends.process_registry import suppress, logger
         with suppress(Exception):
             tail = decoder.decode(b"", final=True)
             if tail:
@@ -95,7 +95,7 @@ class ProcessRegistry:
         stream's buffer lock, so another thread's close waits on it instead of raising into the read, and the
         reconcile publishing a finished session would hang the exiting one-shot (#142193). That reader
         releases the pipe itself when its read ends (as the PTY path below accepts); stdin closes here."""
-        from tools.process_registry import _IS_WINDOWS, suppress, threading
+        from terminal_backends.process_registry import _IS_WINDOWS, suppress, threading
         proc = session.process
         if proc is not None:
             reader = session._reader_thread if _IS_WINDOWS else None

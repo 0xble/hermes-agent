@@ -13,7 +13,7 @@ from agent.relay_guard import (
     child_parent_relay_error,
 )
 from gateway import session_context
-from tools import mcp_tool_handlers
+import tools.mcp.handlers as mcp_tool_handlers
 
 
 @pytest.fixture
@@ -301,8 +301,8 @@ def test_child_subprocess_env_names_parent_and_top_level_does_not(tmp_path, monk
 
 def test_child_spawn_surfaces_carry_parent_address(tmp_path, monkeypatch):
     from tools.code_execution_env import _scrub_child_env
-    from tools.environments.local import _make_run_env
-    from tools.process_registry import ProcessRegistry
+    from terminal_backends.local import _make_run_env
+    from terminal_backends.process_registry import ProcessRegistry
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.delenv(RELAY_PARENT_ADDRESS_ENV, raising=False)
@@ -323,7 +323,7 @@ def test_child_spawn_surfaces_carry_parent_address(tmp_path, monkeypatch):
 
 @pytest.mark.platforms("posix")
 def test_child_terminal_relay_to_parent_is_refused_for_every_shell_spelling(tmp_path, monkeypatch):
-    from tools.environments.local import LocalEnvironment
+    from terminal_backends.local import LocalEnvironment
 
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()

@@ -1460,7 +1460,7 @@ _HANDLER_FORWARDED_ARGS = (
 def _cronjob_handler(args, **kw):
     """Model-tool dispatch: resolves the one model-facing ``monitor`` field into the stored
     ``monitor_script``/``monitor_url`` pair (legacy field names still accepted)."""
-    from tools.hosted_tool_policy import reaction_cron_refusal
+    from tools.context import reaction_cron_refusal
     if refusal := reaction_cron_refusal(args):
         return tool_error(refusal)
     _mon_script, _mon_url = _split_monitor_arg(args.get("monitor"), args.get("monitor_script"), args.get("monitor_url"))

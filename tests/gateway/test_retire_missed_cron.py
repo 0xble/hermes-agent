@@ -14,7 +14,7 @@ async def test_inventory_retains_missed_cron_owner_decision(monkeypatch):
     completed = {**held, "id": "done", "state": "completed"}
     monkeypatch.setattr("cron.jobs.list_jobs", lambda **kwargs: [held, completed])
     monkeypatch.setattr("agent.subagents.background.retirement_inventory", lambda *args: [])
-    monkeypatch.setattr("tools.process_registry.process_registry.list_sessions", lambda **kwargs: [])
+    monkeypatch.setattr("terminal_backends.process_registry.process_registry.list_sessions", lambda **kwargs: [])
     monkeypatch.setattr(work, "locate_command", lambda _: SimpleNamespace(command=None))
     state_meta = SimpleNamespace(get=AsyncMock(return_value=None))
     runner = SimpleNamespace(persistence=SimpleNamespace(aio=SimpleNamespace(state_meta=state_meta)))

@@ -348,7 +348,7 @@ def test_dispatcher_leaves_shell_functions_and_aliases_to_the_shell(tmp_path, mo
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell semantics")
 def test_wrapped_command_keeps_shell_state_and_runs_in_slot(tmp_path, monkeypatch):
     """cd and exports around the semaphore command still reach the session shell."""
-    from tools.environments.local import LocalEnvironment
+    from terminal_backends.local import LocalEnvironment
 
     monkeypatch.delenv("SEMAPHORE_HELD", raising=False)
     monkeypatch.delenv("HERMES_SEMAPHORE", raising=False)
@@ -381,7 +381,7 @@ def test_background_wrapped_run_is_killable_and_releases_its_slot(tmp_path, monk
     real = Path.home() / ".local" / "bin" / "semaphore"
     if not os.access(real, os.X_OK):
         pytest.skip("semaphore helper not installed")
-    from tools.process_registry import ProcessRegistry
+    from terminal_backends.process_registry import ProcessRegistry
 
     monkeypatch.delenv("SEMAPHORE_HELD", raising=False)
     monkeypatch.delenv("HERMES_SEMAPHORE", raising=False)

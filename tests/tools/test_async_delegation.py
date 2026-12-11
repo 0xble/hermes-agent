@@ -842,7 +842,7 @@ def test_running_and_admitted_records_always_hold_a_future_under_injected_failur
 
 def test_queued_worker_preserves_parent_prompt_callbacks(monkeypatch):
     """A queued worker inherits the dispatching thread's approval callback."""
-    from tools import thread_context
+    import tools.context as thread_context
 
     class CallbackSlot:
         value: object | None = None

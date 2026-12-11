@@ -141,13 +141,13 @@ def _systemd_scope_wrap_if_supervised(argv: list) -> tuple[list, dict | None]:
         supervised = bool(os.environ.get("INVOCATION_ID"))
         if not supervised:
             try:
-                from tools.process_registry import _is_supervised_gateway_process
+                from terminal_backends.process_registry import _is_supervised_gateway_process
                 supervised = bool(_is_supervised_gateway_process())
             except Exception:
                 supervised = False
         if not supervised:
             return argv, None
-        from tools.process_registry import _systemd_run_user_scope_available, systemd_user_bus_env
+        from terminal_backends.process_registry import _systemd_run_user_scope_available, systemd_user_bus_env
         if not _systemd_run_user_scope_available():
             return argv, None
         import shutil

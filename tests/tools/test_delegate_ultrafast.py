@@ -6,7 +6,7 @@ import pytest
 import hermes_yaml as yaml
 import run_agent
 
-from tools import delegate_tool_config as config
+import agent.subagents.config as config
 
 PROXY = "http://127.0.0.1:8317/v1"
 

@@ -264,7 +264,7 @@ def _browser_cdp_private_guard(*, method: str, params: dict[str, Any], endpoint:
     is always refused. When private-network guarding is active, the actual CDP
     target must be verified before page-reading methods run.
     """
-    from tools.browser_session import is_local_sidecar_key
+    from browser.session import is_local_sidecar_key
     from tools.browser_url_policy import eval_ssrf_guard_active, literal_targets_metadata, url_blocked
     guard_active = eval_ssrf_guard_active() and not is_local_sidecar_key(task_id)
     guard = _METHOD_PARAM_GUARDS.get(method)

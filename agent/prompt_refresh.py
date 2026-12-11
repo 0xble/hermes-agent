@@ -91,7 +91,7 @@ def rebuild_for_refresh(agent: Any, system_message: Any, conversation_history: A
     from agent.agent_init_session import agent_interface
     from agent.prompt_builder import clear_skills_system_prompt_cache
     from agent.surface_switch import stage_surface_switch_note
-    from tools.mcp_tool_agent import refresh_agent_delegation_tool
+    from agent.tool_snapshot import refresh_agent_delegation_tool
     from hermes_cli.observability.shared_metrics_efficiency import record_cache_break
 
     logger.info("Operator requested a system prompt refresh (epoch %d) for session %s; rebuilding it "

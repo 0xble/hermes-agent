@@ -382,7 +382,7 @@ def sweep_orphaned_completions(target_queue, *, now: Optional[float] = None) -> 
     recover_abandoned_delegations()
     now = time.time() if now is None else now
     home = hermes_home_key(get_hermes_home())
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
     live = _queued_completion_ids(target_queue, process_registry.completion_queue)
     with _orphan_lock:
         offered = {delegation_id for key, delegation_id in _offered if key == home}

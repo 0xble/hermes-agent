@@ -418,7 +418,7 @@ def cleanup_vm(task_id: str, *, force_remove: bool = False):
                     selected.append(key)
     for key in selected:
         candidate = _unregister_env(key)
-        from tools.file_tools_paths import _ssh_home_failed_at
+        from terminal_backends.workspace_paths import _ssh_home_failed_at
         _ssh_home_failed_at.pop(key, None)
         if candidate is not None:
             _teardown_env(candidate, key, force_remove=force_remove, done_msg="Cleaned node scope: %s")

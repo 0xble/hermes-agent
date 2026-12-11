@@ -77,7 +77,7 @@ async def test_post_interrupt_kill_runs_off_event_loop(monkeypatch):
 @pytest.mark.asyncio
 async def test_graceful_kill_uses_parent_first_registry_path(monkeypatch):
     """An unbounded stop must not opt the registry into the bounded sweep."""
-    import tools.process_registry as _pr
+    import terminal_backends.process_registry as _pr
 
     observed = {}
 
@@ -96,7 +96,7 @@ def test_foreground_processes_are_killed_after_shared_deadline(monkeypatch):
     """The fast foreground-process sweep is unconditional after kill_all expires."""
     events = []
     _runner, _loop_thread = _make_phase_runner(monkeypatch, events)
-    import tools.environments.base as _base
+    import terminal_backends.environment as _base
 
     monkeypatch.setattr(_base, "kill_live_foreground_processes", lambda **_kw: events.append(("foreground", None)))
     stop_event = threading.Event()
@@ -314,7 +314,7 @@ async def test_nonrestart_cron_notice_survives_agent_outliving_grace(monkeypatch
     monkeypatch.setattr(
         "cron.scheduler.mark_running_jobs_interrupted", _first_caller_wins_mark("job-1", first_called),
     )
-    import tools.process_registry as _pr
+    import terminal_backends.process_registry as _pr
 
     def _kill_all(**_kwargs):
         # Production order: the detached post-interrupt mark starts before the sweep's own mark.
@@ -349,7 +349,7 @@ async def test_nonrestart_late_detached_mark_is_merged_before_notice(monkeypatch
         return ["job-late"]
 
     monkeypatch.setattr("cron.scheduler.mark_running_jobs_interrupted", _slow_first_mark)
-    import tools.process_registry as _pr
+    import terminal_backends.process_registry as _pr
 
     def _kill_all(**_kwargs):
         first_called.wait(timeout=1)
@@ -368,7 +368,7 @@ def test_graceful_sweep_keeps_term_wait_kill_for_foreground_processes(monkeypatc
     """An ordinary (unbounded) stop must not SIGKILL foreground trees without SIGTERM."""
     events = []
     _make_phase_runner(monkeypatch, events)
-    import tools.environments.base as _base
+    import terminal_backends.environment as _base
 
     calls = []
     monkeypatch.setattr(_base, "kill_live_foreground_processes", lambda **kw: calls.append(kw) or 0)
@@ -383,7 +383,7 @@ def test_bounded_sweep_hard_kills_foreground_processes(monkeypatch, bound):
     """The bounded restart sweep keeps the non-blocking hard foreground kill."""
     events = []
     _make_phase_runner(monkeypatch, events)
-    import tools.environments.base as _base
+    import terminal_backends.environment as _base
 
     calls = []
     monkeypatch.setattr(_base, "kill_live_foreground_processes", lambda **kw: calls.append(kw) or 0)
@@ -443,7 +443,7 @@ async def test_blocking_kill_sweep_is_detached_without_late_registry_cleanup(mon
     """A stuck kill worker cannot hold restart or mutate the registry after its deadline."""
     events: list[tuple[str, float]] = []
     runner, _loop_thread = _make_phase_runner(monkeypatch, events)
-    import tools.process_registry as _pr
+    import terminal_backends.process_registry as _pr
 
     def _blocking_kill_all(**kwargs):
         deadline = kwargs["deadline"]
@@ -472,7 +472,7 @@ async def test_blocking_kill_sweep_is_detached_without_late_registry_cleanup(mon
 @pytest.mark.skipif(os.name == "nt", reason="uses POSIX sleep")
 def test_real_kill_all_stop_event_kills_spawned_process():
     """The sweep's stop_event must not leak into kill_process()."""
-    from tools.process_registry import ProcessRegistry
+    from terminal_backends.process_registry import ProcessRegistry
 
     registry = ProcessRegistry()
     session = registry.spawn_local("exec sleep 30", task_id="shutdown-test", owner_task_id="shutdown-test")
@@ -493,15 +493,15 @@ def test_real_kill_all_stop_event_kills_spawned_process():
 @pytest.mark.skipif(os.name == "nt", reason="uses POSIX sleep")
 async def test_real_shutdown_kill_sweep_kills_spawned_process(monkeypatch):
     """The off-loop shutdown path must exercise the real registry kill path."""
-    import tools.process_registry as _pr
-    from tools.process_registry import ProcessRegistry
+    import terminal_backends.process_registry as _pr
+    from terminal_backends.process_registry import ProcessRegistry
 
     registry = ProcessRegistry()
     session = registry.spawn_local("exec sleep 30", task_id="shutdown-test", owner_task_id="shutdown-test")
     monkeypatch.setattr(_pr, "process_registry", registry)
     monkeypatch.setattr("cron.scheduler.mark_running_jobs_interrupted", lambda *a, **k: [])
     monkeypatch.setattr("agent.subagents.background.interrupt_all", lambda *a, **k: 0)
-    monkeypatch.setattr("tools.terminal_tool_lifecycle.cleanup_all_environments", lambda: None)
+    monkeypatch.setattr("terminal_backends.lifecycle.cleanup_all_environments", lambda: None)
     monkeypatch.setattr("tools.browser_tool_lifecycle.cleanup_all_browsers", lambda: None)
     try:
         await GatewayShutdownMixin._stop_kill_tool_subprocesses_off_loop("test", timeout=2.0)

@@ -764,7 +764,7 @@ def test_prompt_submit_rpc_marks_turn_as_user_turn(server, session, monkeypatch)
 @pytest.mark.parametrize("isolated", [False, True])
 @pytest.mark.parametrize("origin", ["hidden", "relay"])
 def test_queued_non_user_does_not_become_a_user_answer(server, session, monkeypatch, isolated, origin):
-    from tools.bot_relay import DeliveryAuthor
+    from bots.relay import DeliveryAuthor
 
     sid, _, record = session
     record["running"] = True

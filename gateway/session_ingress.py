@@ -756,7 +756,7 @@ async def _admission_scope(authority, ref, home, row, event, captured):
     turn (``session_producer_lifecycle``; a no-op for every other admission)."""
     from agent.runtime_scope import bind_turn, claim_fence
     from gateway.run_plugin_injection import reaction_admission
-    from tools.hosted_tool_policy import reaction_origin_turn
+    from tools.context import reaction_origin_turn
     if reaction_admission(row):
         # A reaction never runs gateway commands, including a row queued before the flag was
         # committed and one a restore rebuilt without it.

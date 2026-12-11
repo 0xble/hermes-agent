@@ -79,7 +79,7 @@ def test_state_cli_selected_home_owns_profile(monkeypatch, tmp_path, inherited_p
 
     from gateway.delivery_ledger import _initialize_schema
     from persistence.sqlite.gateway._routes import apply_telegram_topic_migration
-    from tools.environments.local import build_subprocess_env
+    from terminal_backends.local import build_subprocess_env
 
     root = tmp_path / ".hermes"
     home = root / "profiles" / "work"

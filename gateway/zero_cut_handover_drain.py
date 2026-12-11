@@ -78,7 +78,7 @@ def _queued_process_work_count(process_registry, sessions) -> int:
 def _handover_process_work_count() -> int:
     """Count non-restart-safe tool processes and their queued completion notices."""
     try:
-        from tools.process_registry import process_registry
+        from terminal_backends.process_registry import process_registry
 
         sessions = process_registry.list_sessions()
         active = any(entry.get("status") == "running" and not entry.get("survive_restart")

@@ -148,7 +148,7 @@ def _slack_redirect_target(
     is_slack_cdn_url: Callable[[str], bool],
 ) -> str:
     """Validate a Slack file redirect before the bearer token follows it."""
-    from tools.url_safety import redirect_target_from_response
+    from utils.url_safety import redirect_target_from_response
 
     target = redirect_target_from_response(response)
     if not target:

@@ -147,7 +147,7 @@ def session_identity_env(session_id: str | None = None) -> dict[str, str | None]
     caller. Only an unengaged process (plain CLI) falls back to its ``os.environ``; once the session
     context is engaged that mirror holds whichever concurrent turn wrote last, so an unbound name is
     unset, the same rule a ``terminal()`` child follows
-    (``tools.environments.local._inject_session_context_env``). With no session id at all, every
+    (``terminal_backends.local._inject_session_context_env``). With no session id at all, every
     name is unset so a reused kernel carries no partial identity and attribution fails closed."""
     try:
         from gateway.session_context import _UNSET, _bound_session_value, session_context_engaged

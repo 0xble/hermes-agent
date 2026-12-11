@@ -69,7 +69,7 @@ _ALIAS_FILL_CACHE_CAP = 256
 
 def _alias_fill_key(task_id: str, handle: str, origin: str) -> tuple[str, str, str, str]:
     from hermes_constants import hermes_home_key
-    from tools.approval_context import get_current_session_key
+    from approval.context import get_current_session_key
 
     session = get_current_session_key()
     return (hermes_home_key(), task_id if session == "default" else session, handle, origin)
@@ -97,7 +97,7 @@ def _record_alias_fill_decision(key: tuple[str, str, str, str], decision: str) -
 
 def _payment_retry_key(task_id: str, origin: str) -> tuple[str, str, str]:
     from hermes_constants import hermes_home_key
-    from tools.approval_context import get_current_session_key
+    from approval.context import get_current_session_key
 
     session = get_current_session_key()
     return (hermes_home_key(), task_id if session == "default" else session, origin)

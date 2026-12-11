@@ -36,7 +36,7 @@ class HandoffPending(RuntimeError):
 
 
 async def cli(runner, source, *args, timeout=30):
-    from tools.environments.local import served_profile_child_env
+    from terminal_backends.local import served_profile_child_env
     home = runner._resolve_profile_home_for_source(source)
     env = served_profile_child_env(target_home=home, inherit_credentials=True)
     session_id = await asyncio.to_thread(
@@ -99,7 +99,7 @@ async def _fyi_task_resolved(runner, source, task_id, origin_address, original_a
 async def inventory(runner, source, state) -> list[dict]:
     from cron.jobs import list_jobs, is_terminal_job
     from agent.subagents.background import retirement_inventory
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
 
     sid, key = state["session_id"], state["session_key"]
     items = []
@@ -426,7 +426,7 @@ def _handoff_definition(record):
 async def transfer(runner, source, state, item, dest):
     """Change the actual owner. Refuse conflicts rather than overwrite obligations."""
     from cron.jobs import get_job, update_job
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
     old_sid, new_sid = state["session_id"], dest["session_id"]
     kind = item["kind"]
     if kind == "cron":

@@ -112,7 +112,7 @@ def test_canonical_agent_survives_gateway_exit_without_replay(tmp_path, lose_wor
 from pathlib import Path
 from cron import scheduler
 from cron.jobs import create_job
-from tools import process_registry
+from terminal_backends import process_registry
 process_registry._is_supervised_gateway_process = lambda: True
 job = create_job(prompt='Run the requested inert tool once.', schedule='every 1h', deliver='local',
                  name='canonical survival fixture')

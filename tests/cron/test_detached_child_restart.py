@@ -21,7 +21,7 @@ def test_detached_child_restart_returns_failed_delegation(tmp_path, monkeypatch,
     from cron import detached_authority, scheduler
     from gateway import session_cron
     from tests.tools.test_delegate_output_schema import _StubChild, _StubParent
-    from tools import delegate_tool
+    import agent.subagents.spawn as delegate_tool
 
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
     from cron import executions

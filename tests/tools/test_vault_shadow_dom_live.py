@@ -21,7 +21,7 @@ from agent.vault_login_classifier import (
     build_unstamp_js,
 )
 from tools import browser_vault_tool as vault
-from tools.browser_supervisor import SUPERVISOR_REGISTRY
+from browser.supervisor import SUPERVISOR_REGISTRY
 from tools.browser_use_cli import _attach_vault_supervisor
 from tools.registry import registry
 

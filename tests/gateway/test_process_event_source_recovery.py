@@ -12,7 +12,7 @@ from gateway.config import GatewayConfig, Platform
 from gateway.run import GatewayRunner
 from gateway.session import SessionSource, SessionStore
 from tests.fixtures.storage_seed import seed_session
-from tools import process_registry as processes
+from terminal_backends import process_registry as processes
 
 
 @pytest.fixture

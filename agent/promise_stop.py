@@ -129,7 +129,7 @@ def _is_handle(name: str, arguments: dict, result: dict) -> bool:
                 and session_id and not result.get("error")):
             return False
         try:
-            from tools.process_registry import process_registry
+            from terminal_backends.process_registry import process_registry
             return not process_registry.is_completion_consumed(session_id)
         except Exception:
             logger.warning("Promise guard could not read process %s completion state", session_id, exc_info=True)
@@ -151,7 +151,7 @@ def _call_has_handle(call: dict, result: dict) -> bool:
         return _is_handle(name, _object(fn.get("arguments")), result)
     if name != "tool_call":
         return False
-    from tools.tool_search_validation import normalize_tool_call_entries
+    from tools.deferral import normalize_tool_call_entries
 
     entries, error = normalize_tool_call_entries(_object(fn.get("arguments")))
     if error:

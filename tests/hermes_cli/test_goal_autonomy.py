@@ -767,7 +767,7 @@ def test_a_bridged_read_only_command_with_string_arguments_records_no_breach(hom
 def mcp_hints(monkeypatch):
     """Discovery-time MCP metadata as the live registry records it: generated registry name ->
     raw server, and per-server raw tool -> readOnlyHint (here the real Slack and relay hints)."""
-    from tools import mcp_tool
+    import tools.mcp.connection as mcp_tool
     monkeypatch.setattr(mcp_tool, "_mcp_tool_server_names", {
         "mcp__slack__message_list": "slack", "mcp__slack__message_send": "slack",
         "mcp__relay__send": "relay", "mcp__relay__status": "relay"})
@@ -835,8 +835,8 @@ def test_a_read_only_hint_on_one_connection_does_not_cover_another(monkeypatch, 
     """Hints are kept per connection while provenance keeps only the server name, so a second
     connection with no read-only hint for the tool (a stale retained handler) keeps it write-capable."""
     from hermes_cli.goals_autonomy import acted_tool_names
-    from tools import mcp_tool
-    from tools.mcp_tool_discovery import is_mcp_tool_read_only
+    import tools.mcp.connection as mcp_tool
+    from tools.mcp.manager import is_mcp_tool_read_only
 
     tool = "mcp__slack__message_list"
     assert is_mcp_tool_read_only(tool)

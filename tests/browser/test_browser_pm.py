@@ -292,7 +292,7 @@ print(json.dumps({"success": True, "data": {
     monkeypatch.setattr(cloud, "_get_browser_engine", lambda: "auto")
     monkeypatch.setattr(cloud, "_is_headed_mode", lambda: False)
     monkeypatch.setattr(session, "_get_session_info", lambda task_id: {"session_name": "fixture", "cdp_url": None})
-    monkeypatch.setattr("tools.interrupt.is_interrupted", lambda: False)
+    monkeypatch.setattr("tools.context.is_interrupted", lambda: False)
 
     direct = session._run_browser_command("fixture", "get", ["url"])
     chrome = fallback._run_chrome_fallback_command("fixture", "get", ["url"], timeout=10)

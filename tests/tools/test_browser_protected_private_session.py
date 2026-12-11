@@ -88,7 +88,7 @@ def test_hybrid_task_fills_only_the_checked_local_browser(monkeypatch):
     """Regression: a hybrid task keeps its cloud supervisor under the bare task id while its
     private-URL local sidecar has its own key. The privacy check approves the sidecar, so focus,
     inspection, write and redaction must all target the sidecar, never the cloud supervisor."""
-    from tools.browser_supervisor import SUPERVISOR_REGISTRY
+    from browser.supervisor import SUPERVISOR_REGISTRY
     task = "hybrid-task"
     local_key = f"{task}{browser_tool._LOCAL_SUFFIX}"
     local = {"session_key": local_key, "owner_task_id": task, "session_name": "local-hybrid",
@@ -145,7 +145,7 @@ def test_hybrid_task_fills_only_the_checked_local_browser(monkeypatch):
 
 def test_protected_fill_refuses_when_selected_browser_changes_before_write(monkeypatch):
     """The browser pinned at the start of the fill must still be the task's selection at the write."""
-    from tools.browser_supervisor import SUPERVISOR_REGISTRY
+    from browser.supervisor import SUPERVISOR_REGISTRY
     task = "switch-task"
     local_key = f"{task}{browser_tool._LOCAL_SUFFIX}"
     local = {"session_key": local_key, "owner_task_id": task, "session_name": "local-switch",

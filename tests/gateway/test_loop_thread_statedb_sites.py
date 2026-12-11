@@ -157,7 +157,7 @@ async def test_topic_session_reasoning_pick_persists_off_the_loop(tmp_path, monk
 @pytest.mark.asyncio
 async def test_process_watcher_lookup_runs_off_the_loop(tmp_path, monkeypatch):
     import gateway.run as gateway_run
-    import tools.process_registry as pr_module
+    import terminal_backends.process_registry as pr_module
 
     (tmp_path / "config.yaml").write_text("display:\n  background_process_notifications: off\n",
                                           encoding="utf-8")
@@ -312,7 +312,7 @@ async def test_gateway_start_arms_the_guard_and_stop_disarms_it(monkeypatch, tmp
 @pytest.mark.asyncio
 @pytest.mark.parametrize("notify", [False, True])
 async def test_process_completion_acknowledgement_runs_off_the_loop(monkeypatch, tmp_path, notify):
-    import tools.process_registry as pr_module
+    import terminal_backends.process_registry as pr_module
     from tests.gateway.test_background_process_notifications import _build_runner, _FakeRegistry, _watcher_dict
 
     threads = []

@@ -2272,7 +2272,7 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
             )
 
         def _kill_foreground_processes() -> None:
-            from tools.environments.base import kill_live_foreground_processes
+            from terminal_backends.environment import kill_live_foreground_processes
             # Only the bounded sweep (deadline/stop_event) skips TERM-wait-KILL; an ordinary graceful
             # stop keeps the SIGTERM grace so foreground command trees can unwind cleanly.
             if deadline is not None or stop_event is not None:
@@ -2340,7 +2340,7 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
         # Fence restart-survivor pollers before agent-close/finalize drains can lose a
         # completion claimed into this gateway's in-memory queue.
         try:
-            from tools.process_registry import process_registry
+            from terminal_backends.process_registry import process_registry
             process_registry.stop_survivor_pollers()
         except Exception:
             logger.debug("Could not fence survivor pollers during shutdown", exc_info=True)
@@ -3084,7 +3084,7 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
         if self._stop_task is not None:
             await self._stop_task
             return
-        from tools.environments.local import process_exit_cleanup
+        from terminal_backends.local import process_exit_cleanup
         with process_exit_cleanup():
             self._stop_task = asyncio.create_task(GatewayRunner._stop_impl(self))
         await self._stop_task

@@ -10,13 +10,13 @@ from unittest.mock import MagicMock, Mock
 
 import pytest
 
-from tools import async_delegation as ad
+import agent.subagents.background as ad
 from tools import async_delegation_completion as execution_checkpoints
-from tools import delegate_tool
-from tools import delegate_tool_dispatch as dispatch
+import agent.subagents.spawn as delegate_tool
+import agent.subagents.batch as dispatch
 from tools import delegation_resume as dr
 from agent.subagents.registry import _handle_control_action
-from tools.process_registry import process_registry
+from terminal_backends.process_registry import process_registry
 from agent.completion_notices.rendering import format_process_notification
 from tests.tools.test_delegation_resume_children import _Parent, _batch_row
 

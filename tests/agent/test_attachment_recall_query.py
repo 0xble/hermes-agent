@@ -146,7 +146,7 @@ def test_untranscribed_voice_fallback_note_is_not_the_recall_query(monkeypatch):
     real_import = builtins.__import__
 
     def _no_stt(name, *args, **kwargs):
-        if name == "tools.transcription_tools":
+        if name == "speech.transcription.transcriber":
             raise ModuleNotFoundError(name)
         return real_import(name, *args, **kwargs)
 

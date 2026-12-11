@@ -332,7 +332,7 @@ def test_browser_vault_list_uses_aliases_for_origin_filter(monkeypatch):
 def test_alias_confirmation_prompt_names_full_origin_and_cross_domain_warning(monkeypatch):
     prompts = []
     monkeypatch.setattr(
-        "tools.approval_prompt.request_elicitation_consent",
+        "approval.prompt.request_elicitation_consent",
         lambda *args, **kwargs: prompts.append((args[0], args[1], kwargs)) or "accept",
     )
     assert vault._confirm_alias_fill("Synthetic login", "https://login.example.com:8443", ("https://gusto.com",)) == "accept"
@@ -347,7 +347,7 @@ def test_alias_confirmation_prompt_names_full_origin_and_cross_domain_warning(mo
 def test_alias_confirmation_prompt_omits_warning_for_matching_registrable_domain(monkeypatch):
     details = []
     monkeypatch.setattr(
-        "tools.approval_prompt.request_elicitation_consent",
+        "approval.prompt.request_elicitation_consent",
         lambda *args, **kwargs: details.append((args[0], args[1])) or "accept",
     )
     vault._confirm_alias_fill("Synthetic login", "https://app.gusto.com", ("https://login.gusto.com",))
@@ -373,7 +373,7 @@ def test_alias_warning_is_advisory_for_unlisted_public_suffixes(monkeypatch):
         assert alias_domain_warning(alias, (saved,)) is None
         prompts = []
         monkeypatch.setattr(
-            "tools.approval_prompt.request_elicitation_consent",
+            "approval.prompt.request_elicitation_consent",
             lambda *args, **kwargs: prompts.append((args[0], args[1])) or "accept",
         )
         vault._confirm_alias_fill("Synthetic login", alias, (saved,))

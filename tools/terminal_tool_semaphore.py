@@ -355,8 +355,8 @@ def _command_start(words: list[str]) -> tuple[int, Optional[int]]:
 
 def _simple_commands(command: str) -> list[list[tuple[int, str]]]:
     """Top-level simple commands as ``[(offset, raw_word), ...]``; heredoc bodies and redirections are skipped."""
-    from tools.self_repo_guard import _mask_heredocs
-    from tools.terminal_tool_sudo import _scan_shell
+    from approval.detection.self_repo_guard import _mask_heredocs
+    from terminal_backends.sudo import _scan_shell
 
     masked, _ = _mask_heredocs(command)  # same length: body characters become spaces
     segments: list[list[tuple[int, str]]] = [[]]

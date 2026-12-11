@@ -16,7 +16,7 @@ import hermes_logging
 from run_agent import AIAgent
 from tests.agent.test_incognito_auxiliary_health import _files
 from tests.tools.alias_route_fixtures import MEDIUM, PARENT_CHAIN, PINNED_CHAIN, VENICE, _authored, config_file
-from tools import delegate_tool as delegate
+import agent.subagents.spawn as delegate
 
 WORKER_SPARE = {"provider": "openrouter", "model": "worker-model", "reasoning_effort": "low"}
 

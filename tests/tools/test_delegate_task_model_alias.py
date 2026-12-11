@@ -10,7 +10,7 @@ from unittest.mock import patch
 import pytest
 
 from agent.delegation_provider import DelegationProvider
-from tools import delegate_tool_routes as routes
+import agent.subagents.routes as routes
 from agent.subagents.config import _child_reasoning
 
 ALIASES = {
@@ -159,7 +159,7 @@ def test_keyed_alias_without_a_url_keeps_its_own_key(cfg, monkeypatch):
     assert err is None and route.error is None
     assert (seen[0]["provider"], seen[0]["api_key"]) == ("openrouter", "alias-key") and "base_url" not in seen[0]
 
-    from tools import delegate_tool_config
+    import agent.subagents.config as delegate_tool_config
     calls = []
     monkeypatch.setattr("hermes_cli.runtime_provider.resolve_runtime_provider",
                         lambda **kw: calls.append(kw) or {"api_key": kw.get("explicit_api_key") or "env-key",

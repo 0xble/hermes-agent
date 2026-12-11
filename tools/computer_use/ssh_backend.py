@@ -20,7 +20,7 @@ from tools.nodes import Node
 class _SSHDriverSession(_CuaDriverSession):
     def __init__(self, node: Node):
         super().__init__(_AsyncBridge())
-        from tools.environments.local import served_profile_child_env, _sanitize_subprocess_env
+        from terminal_backends.local import served_profile_child_env, _sanitize_subprocess_env
         self.node = node
         # Resolve the served profile on the caller thread, not the async bridge thread.
         self._child_env = _sanitize_subprocess_env(served_profile_child_env())

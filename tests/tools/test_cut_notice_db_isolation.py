@@ -7,9 +7,9 @@ import time
 
 import pytest
 
-from tools import async_delegation as ad
+import agent.subagents.background as ad
 from tools import delegation_resume as dr
-from tools.process_registry import process_registry
+from terminal_backends.process_registry import process_registry
 from agent.completion_notices.rendering import _format_async_delegation, format_process_notification
 
 from tests.tools.test_delegation_recovery_admission import _cut_live_batch

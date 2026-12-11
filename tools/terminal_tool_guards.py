@@ -622,7 +622,7 @@ def gateway_lifecycle_block(
     # for remote workspaces only, and each miss consumes the walk's remote-read budget.
     # Use the environment object rather than the config label: a remote backend can be
     # paired with a stale or mocked ``env_type`` value.
-    from tools.environments.local import LocalEnvironment
+    from terminal_backends.local import LocalEnvironment
 
     read_remote_script = None
     if env is not None and not isinstance(env, LocalEnvironment):

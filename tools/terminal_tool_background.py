@@ -205,7 +205,7 @@ def handoff_process(session_id: str, args: dict, task_id: Optional[str]) -> dict
     parent was promised the result even if the child launched it silently) and a gateway watcher is armed when the
     process has none."""
     from gateway.session_context import async_delivery_supported, get_session_env
-    from tools.process_registry import process_registry, _MAX_HANDOFFS_PER_CHILD
+    from terminal_backends.process_registry import process_registry, _MAX_HANDOFFS_PER_CHILD
     from agent.subagents.registry import _active_subagents, _active_subagents_lock
     from tools.terminal_tool import _resolve_container_task_id
     with _active_subagents_lock:

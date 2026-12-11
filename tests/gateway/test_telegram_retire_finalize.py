@@ -44,8 +44,8 @@ def runtime(tmp_path, monkeypatch, request):
              "error": "closing failed", "reason": "", "target": "", "failed_at": time.time()}
     monkeypatch.setattr(work, "locate_command", lambda _: SimpleNamespace(command=()))
     from cron import jobs
-    from tools import async_delegation
-    from tools.process_registry import process_registry
+    import agent.subagents.background as async_delegation
+    from terminal_backends.process_registry import process_registry
     from hermes_cli import goals, loops
     monkeypatch.setattr(jobs, "list_jobs", lambda **_: [])
     monkeypatch.setattr(async_delegation, "retirement_inventory", lambda *_: [])
@@ -424,7 +424,7 @@ async def test_real_inbox_blocks_control_clear_until_work_settles(runtime, monke
 @pytest.mark.asyncio
 async def test_real_inventory_keeps_running_process_as_blocking_work(runtime, monkeypatch):
     r = runtime
-    from tools.process_registry import ProcessRegistry, ProcessSession, process_registry
+    from terminal_backends.process_registry import ProcessRegistry, ProcessSession, process_registry
     registry = ProcessRegistry()
     registry._running = {"proc-live": ProcessSession(id="proc-live", command="build", owner_task_id="old",
                                                        session_key=r.runner._session_key_for_source(r.source))}

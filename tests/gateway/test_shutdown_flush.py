@@ -426,7 +426,7 @@ def test_shutdown_does_not_replace_pending_user_interrupt(tmp_path, monkeypatch,
     from gateway.config import Platform
     from gateway.session import SessionSource
     from tests.agent.test_interrupt_issuer_attribution import _bare_agent
-    from tools.interrupt import set_interrupt
+    from tools.context import set_interrupt
 
     flush_dir = _make_flush_dir(tmp_path)
     monkeypatch.setattr("gateway.shutdown_flush._get_flush_dir", lambda: flush_dir)

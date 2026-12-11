@@ -22,8 +22,8 @@ def _rows(authority, sid):
 @pytest.mark.asyncio
 @pytest.mark.parametrize('kind', ['watch_match', 'watch_disabled', 'completion', 'heartbeat', 'async_delegation'])
 async def test_registry_producers_cross_real_admission(tmp_path, monkeypatch, kind):
-    from tools import async_delegation as ad
-    from tools import process_registry as pr
+    import agent.subagents.background as ad
+    from terminal_backends import process_registry as pr
     runner, authority, _adapter, _source, metadata = await _native_owner(tmp_path, monkeypatch, 'seed')
     registry = pr.ProcessRegistry()
     monkeypatch.setattr(pr, 'process_registry', registry)
@@ -69,7 +69,8 @@ async def test_registry_producers_cross_real_admission(tmp_path, monkeypatch, ki
 
 @pytest.mark.asyncio
 async def test_retry_producer_commits_claim_and_cancel_fence_survives_restore(tmp_path, monkeypatch):
-    from tools import async_delegation as ad, delegation_resume as dr
+    from tools import delegation_resume as dr
+    import agent.subagents.background as ad
     from hermes_cli.session_controls import RETRY_WAKE_METADATA_KEY, internal_wake_is_current
     runner, authority, _adapter, source, metadata = await _native_owner(tmp_path, monkeypatch, 'seed')
     monkeypatch.setattr(ad, '_db_path', lambda: tmp_path / 'delegations.db')
@@ -98,7 +99,8 @@ async def test_retry_producer_commits_claim_and_cancel_fence_survives_restore(tm
 
 @pytest.mark.asyncio
 async def test_boot_notice_producer_has_its_own_replay_identity(tmp_path, monkeypatch):
-    from tools import delegation_resume as dr, process_registry as pr
+    from tools import delegation_resume as dr
+    from terminal_backends import process_registry as pr
     runner, authority, _adapter, _source, metadata = await _native_owner(tmp_path, monkeypatch, 'seed')
     registry = pr.ProcessRegistry()
     monkeypatch.setattr(pr, 'process_registry', registry)

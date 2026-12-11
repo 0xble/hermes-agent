@@ -31,7 +31,7 @@ def runtime(tmp_path, monkeypatch):
     monkeypatch.setattr(work, "locate_command", lambda _: SimpleNamespace(command=()))
     from cron import jobs
     import agent.subagents.background as delegation
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
     monkeypatch.setattr(jobs, "list_jobs", lambda **_: [])
     monkeypatch.setattr(delegation, "retirement_inventory", lambda *_: [])
     monkeypatch.setattr(process_registry, "list_sessions", lambda **_: [])
@@ -44,7 +44,7 @@ async def test_inventory_exact_routes_all_native_stores(runtime, monkeypatch):
     r = runtime
     from cron import jobs
     import agent.subagents.background as delegation
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
     r.db.state_meta.set("goal:old", json.dumps({"status": "active", "goal": "Maintain Service"}))
     r.db.state_meta.set("loop:old", json.dumps({"status": "paused", "prompt": "Watch Service"}))
     monkeypatch.setattr(jobs, "list_jobs", lambda **_: [
@@ -56,7 +56,7 @@ async def test_inventory_exact_routes_all_native_stores(runtime, monkeypatch):
     ])
     # Use the real registry filter: list_sessions(session_key=...) never returns
     # another topic, and its public records intentionally omit session_key.
-    from tools.process_registry import ProcessRegistry, ProcessSession
+    from terminal_backends.process_registry import ProcessRegistry, ProcessSession
     registry = ProcessRegistry()
     registry._running = {
         "proc1": ProcessSession(id="proc1", command="build", owner_task_id="old", session_key="old-key"),
@@ -154,7 +154,7 @@ async def test_obvious_owner_moves_and_unknown_owner_gets_one_internal_preparati
 @pytest.mark.parametrize("kind", ["process", "cron"])
 async def test_unchanged_live_work_does_not_repeat_preparation(runtime, monkeypatch, kind):
     from cron import jobs
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
 
     r = runtime
     samples = iter(range(3))
@@ -644,7 +644,7 @@ def test_handoff_key_is_bounded_stable_and_keeps_distinct_original_bindings():
 
 
 def test_live_process_transfer_updates_watcher_and_checkpoint(monkeypatch):
-    from tools.process_registry import ProcessRegistry, ProcessSession
+    from terminal_backends.process_registry import ProcessRegistry, ProcessSession
     registry = ProcessRegistry()
     session = ProcessSession(id="proc-retire", command="build", task_id="session:old-key",
                              owner_task_id="old", session_key="old-key", parent_session_id="old")
@@ -665,8 +665,8 @@ def test_live_process_transfer_updates_watcher_and_checkpoint(monkeypatch):
 async def test_process_watcher_delivers_only_to_transferred_topic(monkeypatch):
     from contextlib import nullcontext
     from tests.gateway.restart_test_helpers import make_restart_runner
-    import tools.process_registry as registry_module
-    from tools.process_registry import ProcessRegistry, ProcessSession
+    import terminal_backends.process_registry as registry_module
+    from terminal_backends.process_registry import ProcessRegistry, ProcessSession
 
     registry = ProcessRegistry()
     session = ProcessSession(
@@ -701,7 +701,7 @@ async def test_process_watcher_delivers_only_to_transferred_topic(monkeypatch):
 async def test_queued_batch_regroups_transferred_sibling_and_retries_only_new_route(tmp_path, monkeypatch):
     from contextlib import nullcontext
     from tests.gateway.restart_test_helpers import make_restart_runner
-    from tools import async_delegation as delegation
+    import agent.subagents.background as delegation
 
     old_key = "agent:main:telegram:dm:101:17"
     new_key = "agent:main:telegram:dm:101:18"
@@ -732,7 +732,7 @@ async def test_queued_batch_regroups_transferred_sibling_and_retries_only_new_ro
 
 
 def test_retirement_ignores_completed_delegation_without_a_completion_event(tmp_path, monkeypatch):
-    from tools import async_delegation as delegation
+    import agent.subagents.background as delegation
 
     monkeypatch.setattr(delegation, "_db_path", lambda: tmp_path / "state.db")
     with delegation._transaction() as conn:
@@ -755,7 +755,7 @@ def test_retirement_ignores_completed_delegation_without_a_completion_event(tmp_
 
 
 def test_durable_delegation_handoff_and_queued_snapshot_refresh(tmp_path, monkeypatch):
-    from tools import async_delegation as delegation
+    import agent.subagents.background as delegation
     monkeypatch.setattr(delegation, "_db_path", lambda: tmp_path / "state.db")
     with delegation._transaction() as conn:
         conn.execute("""INSERT INTO async_delegations
@@ -780,8 +780,8 @@ def test_durable_delegation_handoff_and_queued_snapshot_refresh(tmp_path, monkey
 @pytest.mark.asyncio
 @pytest.mark.parametrize("gone", ["exited", "pruned"])
 async def test_process_that_finished_after_its_handoff_settles(runtime, monkeypatch, gone):
-    from tools.process_registry import ProcessRegistry, ProcessSession
-    import tools.process_registry as registry_module
+    from terminal_backends.process_registry import ProcessRegistry, ProcessSession
+    import terminal_backends.process_registry as registry_module
     r = runtime
     registry = ProcessRegistry()
     session = ProcessSession(id="proc-done", command="build", task_id="session:old-key",
@@ -798,8 +798,8 @@ async def test_process_that_finished_after_its_handoff_settles(runtime, monkeypa
 
 @pytest.mark.asyncio
 async def test_running_process_owned_elsewhere_still_refuses(runtime, monkeypatch):
-    from tools.process_registry import ProcessRegistry, ProcessSession
-    import tools.process_registry as registry_module
+    from terminal_backends.process_registry import ProcessRegistry, ProcessSession
+    import terminal_backends.process_registry as registry_module
     r = runtime
     registry = ProcessRegistry()
     registry._running["proc-x"] = ProcessSession(id="proc-x", command="build", task_id="t", owner_task_id="someone-else",

@@ -7,8 +7,9 @@ from unittest.mock import Mock
 
 import pytest
 
-from tools import process_registry, terminal_tool
-from tools.environments.local import LocalEnvironment
+from tools import terminal_tool
+from terminal_backends import process_registry
+from terminal_backends.local import LocalEnvironment
 
 
 @pytest.mark.platforms("posix")

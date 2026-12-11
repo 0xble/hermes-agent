@@ -233,7 +233,7 @@ def test_private_turn_sync_omits_interval_cache_files(interval):
 
 def test_sync_omits_interval_paths_from_any_producer(interval, monkeypatch, tmp_path):
     """Defense in depth: an interval path handed in by any enumerator is dropped."""
-    from tools import credential_files
+    from terminal_backends import credential_files
 
     private_file = interval / "cache" / "secret.bin"
     public_file = tmp_path / "public" / "ordinary.txt"
@@ -255,7 +255,7 @@ def test_sync_omits_interval_paths_from_any_producer(interval, monkeypatch, tmp_
 
 
 def test_private_sync_fails_closed_when_private_root_cannot_resolve(interval, monkeypatch, tmp_path):
-    from tools import credential_files
+    from terminal_backends import credential_files
 
     public_file = tmp_path / "public.txt"
     public_file.write_text("public", encoding="utf-8")

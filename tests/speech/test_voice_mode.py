@@ -693,7 +693,7 @@ class TestPlayBeep:
 
         # macOS routes output through afplay to avoid a CoreAudio media-library
         # prompt; this test covers the sounddevice branch on every platform.
-        monkeypatch.setattr("tools.voice_mode._sounddevice_output_allowed", lambda: True)
+        monkeypatch.setattr("speech.voice.mode._sounddevice_output_allowed", lambda: True)
 
         # play_beep uses polling (get_stream) + sd.stop() instead of sd.wait()
         mock_stream = MagicMock()

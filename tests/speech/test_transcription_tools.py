@@ -516,7 +516,7 @@ class TestTranscribeLocalExtended:
         }
 
         with patch("speech.transcription.transcriber._HAS_FASTER_WHISPER", True), \
-             patch("tools.transcription_tools._load_local_whisper_model", mock_model_loader), \
+             patch("speech.transcription.transcriber._load_local_whisper_model", mock_model_loader), \
              patch("speech.transcription.transcriber._local_model", None), \
              patch("speech.transcription.transcriber._local_model_name", None), \
              patch("speech.transcription.transcriber._load_stt_config", return_value=fake_config):

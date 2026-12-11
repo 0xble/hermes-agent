@@ -1075,7 +1075,7 @@ class ToolRegistry:
         entry = self.get_entry(name, scope=scope)
         if not entry:
             return tool_error(f"Unknown tool: {name}")
-        from tools.hosted_tool_policy import reaction_turn_active, reaction_turn_refusal
+        from tools.context import reaction_turn_active, reaction_turn_refusal
         if (reaction_turn_active() and not self.is_shipped_registration(entry)
                 and not self._is_reaction_lifecycle_entry(entry, args)):
             return tool_error(reaction_turn_refusal(f"{name} (not the built-in implementation)"))

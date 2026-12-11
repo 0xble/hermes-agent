@@ -58,7 +58,7 @@ async def test_voice_queued_behind_running_turn_echoes_before_it_finishes_and_is
         assert release_stt.wait(timeout=10)
         return {'success': True, 'transcript': 'queued hello', 'provider': 'fixture'}
 
-    monkeypatch.setattr('tools.transcription_tools.transcribe_audio', transcribe_audio)
+    monkeypatch.setattr('speech.transcription.transcriber.transcribe_audio', transcribe_audio)
 
     first_running, release_first = asyncio.Event(), asyncio.Event()
     prepared = {}

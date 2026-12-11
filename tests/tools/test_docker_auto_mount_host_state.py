@@ -6,7 +6,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from tools import credential_files
+from terminal_backends import credential_files
 from tools.environments import docker as docker_env
 
 
@@ -154,7 +154,7 @@ def test_disabled_rejects_container_with_automatic_cache_bind(monkeypatch, daemo
 def test_config_defaults_and_backend_default_are_enabled(monkeypatch):
     from hermes_cli.config import DEFAULT_CONFIG
     from tools.terminal_tool import _get_env_config
-    from tools.terminal_tool_backends import _container_config_from_config
+    from terminal_backends.backends import _container_config_from_config
 
     monkeypatch.delenv("TERMINAL_DOCKER_AUTO_MOUNT_HOST_STATE", raising=False)
     assert DEFAULT_CONFIG["terminal"]["docker_auto_mount_host_state"] is True
@@ -166,8 +166,8 @@ def test_config_defaults_and_backend_default_are_enabled(monkeypatch):
 def test_config_false_reaches_docker_constructor(monkeypatch, daemon, bridge):
     from hermes_cli.config import apply_terminal_config_to_env, load_config_readonly
     from tools import terminal_tool
-    from tools.terminal_tool_backends import _build_docker_env, _container_config_from_config
-    from tools.terminal_scope import install_and_reset_profile_terminal_scope
+    from terminal_backends.backends import _build_docker_env, _container_config_from_config
+    from terminal_backends.terminal_scope import install_and_reset_profile_terminal_scope
 
     getters = _getters(monkeypatch)
     _, commands, home = daemon

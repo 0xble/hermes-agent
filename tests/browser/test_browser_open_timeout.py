@@ -119,7 +119,7 @@ class TestCommandTimeoutRecovery:
         monkeypatch.setattr("tools.browser_tool_install._merge_browser_path", lambda value: value)
         monkeypatch.setattr(bt_session, "_popen_agent_browser", lambda *_args, **_kwargs: process)
         monkeypatch.setattr(bt_session, "_read_command_output", lambda proc: ("", ""))
-        monkeypatch.setattr("tools.interrupt.is_interrupted", lambda: False)
+        monkeypatch.setattr("tools.context.is_interrupted", lambda: False)
 
         bt_session._run_browser_command(task_id, "click", ["@e1"], timeout=1)
 

@@ -8,8 +8,8 @@ import time
 
 import pytest
 
-import tools.process_registry as module
-from tools.process_registry import ProcessRegistry, ProcessSession
+import terminal_backends.process_registry as module
+from terminal_backends.process_registry import ProcessRegistry, ProcessSession
 
 
 def _running(registry: ProcessRegistry, sid: str, output: str = "") -> ProcessSession:
@@ -270,7 +270,7 @@ def test_public_timeout_output_is_the_owners_masked_view(registry, monkeypatch):
 
 @pytest.mark.parametrize("outcome", ["exited", "interrupt", "yield"])
 def test_public_wait_uses_owner_view_on_exit_or_release(registry, monkeypatch, outcome):
-    from tools import interrupt
+    import tools.context as interrupt
 
     _hook(monkeypatch, lambda out, task: out.replace("acct-77731", "[hidden]") if task == "task" else out)
     session = _running(registry, "proc_owner_outcome", output="user acct-77731\n")

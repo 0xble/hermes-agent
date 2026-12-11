@@ -55,7 +55,7 @@ async def voice_lane(tmp_path, monkeypatch):
         return 'done'
 
     monkeypatch.setattr(adapter, 'send', send)
-    monkeypatch.setattr('tools.transcription_tools.transcribe_audio', transcribe)
+    monkeypatch.setattr('speech.transcription.transcriber.transcribe_audio', transcribe)
     monkeypatch.setattr(runner, '_handle_message_with_agent', turn)
     authority = await initialize_session_authority(runner, profile_id='default', instance_id='owner')
     runner._wire_adapter_handlers(adapter)

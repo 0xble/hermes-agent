@@ -188,7 +188,7 @@ def _allows_terminal(names: list[str], cfg: Optional[dict]) -> bool:
 
 def _configured_enabled_mcp_server_names(cfg: Optional[dict]) -> set[str]:
     """Read only native MCP declarations; portable plugin discovery is intentionally excluded."""
-    from tools.mcp_tool_common import mcp_server_enabled
+    from tools.mcp.models import mcp_server_enabled
     servers = (cfg or {}).get("mcp_servers") or {}
     return {
         str(name) for name, server_cfg in servers.items()

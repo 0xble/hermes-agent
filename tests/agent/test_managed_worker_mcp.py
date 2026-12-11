@@ -11,11 +11,11 @@ from tests.waiting import wait_until
 
 def test_kanban_worker_registers_warm_tools_and_finishes_cold_discovery_later(monkeypatch, caplog):
     from agent.managed_worker import discover_profile_mcp
-    from tools import mcp_schema_cache as cache
-    from tools import mcp_tool as core
-    from tools import mcp_tool_discovery as discovery
-    from tools import mcp_tool_loop as loop
-    from tools.mcp_tool_lifecycle import shutdown_mcp_servers
+    import tools.mcp.schema as cache
+    import tools.mcp.connection as core
+    import tools.mcp.manager as discovery
+    import tools.mcp.runtime as loop
+    from tools.mcp.runtime import shutdown_mcp_servers
     from tools.mcp_tool_registration import _existing_tool_names
 
     warm, slow, excluded = 'worker-warm-test', 'worker-slow-test', 'worker-excluded-test'
@@ -78,7 +78,7 @@ def test_kanban_worker_registers_warm_tools_and_finishes_cold_discovery_later(mo
 
 def test_kanban_discovery_timeout_is_not_fatal(monkeypatch, caplog):
     from agent.managed_worker import MCP_DISCOVERY_TIMEOUT, discover_profile_mcp, worker_error_reason
-    from tools import mcp_tool_discovery as discovery
+    import tools.mcp.manager as discovery
 
     def timeout(*args, **kwargs):
         raise TimeoutError('slow test server')
@@ -97,9 +97,9 @@ def test_kanban_discovery_timeout_is_not_fatal(monkeypatch, caplog):
 
 @pytest.mark.asyncio
 async def test_cold_worker_reuses_schema_written_by_lock_owner(monkeypatch, tmp_path):
-    from tools import mcp_schema_cache as cache
-    from tools import mcp_tool_discovery as discovery
-    from tools import mcp_tool_loop as loop
+    import tools.mcp.schema as cache
+    import tools.mcp.manager as discovery
+    import tools.mcp.runtime as loop
 
     name = 'cold_worker_test'
     config = {'command': 'fixture', 'lazy': True}

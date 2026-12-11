@@ -6,7 +6,7 @@ import subprocess
 
 import pytest
 
-from tools.environments.base import BaseEnvironment
+from terminal_backends.environment import BaseEnvironment
 from terminal_backends.environment_session_env import _split_cwd_marker
 
 

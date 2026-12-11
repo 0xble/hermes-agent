@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from agent import shared_primary_cooldown as spc
-from tools import async_delegation as ad
+import agent.subagents.background as ad
 from tools import delegation_resume as dr
 
 PRIMARY = ("openai", "https://primary.invalid/v1", "gpt-primary")

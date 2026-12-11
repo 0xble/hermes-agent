@@ -12,13 +12,13 @@ from unittest.mock import patch
 import psutil
 import pytest
 
-from tools.process_registry import ProcessRegistry, ProcessSession
+from terminal_backends.process_registry import ProcessRegistry, ProcessSession
 
 
 @pytest.fixture
 def registry():
-    with patch("tools.process_registry._checkpoint_path", return_value=None), \
-         patch("tools.process_registry.save_completed_result"), \
+    with patch("terminal_backends.process_registry._checkpoint_path", return_value=None), \
+         patch("terminal_backends.process_registry.save_completed_result"), \
          patch.object(ProcessRegistry, "_write_checkpoint"):
         yield ProcessRegistry()
 
@@ -130,8 +130,8 @@ def test_pending_scope_stop_cannot_starve_active_term(registry, monkeypatch, fin
             release_stop.wait(timeout=max(0.0, deadline - time.monotonic()))
             return False
 
-        monkeypatch.setattr("tools.process_registry.os.killpg", observe_signal)
-        monkeypatch.setattr("tools.process_registry._stop_systemd_unit", spend_budget)
+        monkeypatch.setattr("terminal_backends.process_registry.os.killpg", observe_signal)
+        monkeypatch.setattr("terminal_backends.process_registry._stop_systemd_unit", spend_budget)
         deadline = time.monotonic() + 2.0
         try:
             registry.kill_all(deadline=deadline)

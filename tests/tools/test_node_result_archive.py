@@ -10,7 +10,7 @@ pytest_plugins = ("tests.agent.test_run_agent", "tests.tools.test_named_node_exe
 from tests.agent.test_run_agent import agent as _agent
 from tests.tools.test_named_node_execution import call, peers as _peers
 from tools.budget_config import BudgetConfig
-from tools.tool_result_storage import extract_persisted_path
+from tools.results import extract_persisted_path
 
 pytestmark = pytest.mark.platforms("posix")
 
@@ -39,7 +39,7 @@ def budget(mode):
 @pytest.fixture
 def archive_transport(peers, monkeypatch):
     # These peers have separate namespaces, not the controller's spillover mount.
-    monkeypatch.setattr("tools.tool_result_storage._sandbox_visible_spillover_path", lambda *args: None)
+    monkeypatch.setattr("tools.results._sandbox_visible_spillover_path", lambda *args: None)
     from terminal_backends.ssh import SSHEnvironment
 
     roots = peers[0]
@@ -158,7 +158,7 @@ def test_remote_archive_failure_does_not_publish_controller_path(archive_transpo
 
 
 def test_process_handle_uses_original_environment_after_registry_default_changes(archive_transport, agent):
-    from tools import process_registry as pr
+    from terminal_backends import process_registry as pr
 
     *_, registry, home = archive_transport
     spawned = call("terminal", {"node": "macstudio", "command": command("process"), "background": True})
@@ -215,7 +215,7 @@ def test_multimodal_archive_keeps_images_and_producing_node(archive_transport, a
 @pytest.mark.parametrize("mode", ["result", "aggregate"])
 def test_archive_destination_does_not_leak_between_sessions(archive_transport, agent, mode):
     import model_tools
-    from tools.approval_context import set_current_session_key, reset_current_session_key
+    from approval.context import set_current_session_key, reset_current_session_key
 
     *_, home = archive_transport
     dispatch = model_tools.handle_function_call

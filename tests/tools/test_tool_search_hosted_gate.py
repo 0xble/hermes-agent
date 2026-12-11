@@ -6,7 +6,7 @@ import time
 
 import pytest
 
-from tools import tool_search as ts
+import tools.deferral as ts
 from tools.connectors import search_gate
 
 MANAGE = {"type": "function", "function": {"name": "manage_connections", "description": "x",

@@ -15,7 +15,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from tools import delegate_tool_config as config
+import agent.subagents.config as config
 
 XHIGH = {"enabled": True, "effort": "xhigh"}
 HIGH = {"enabled": True, "effort": "high"}

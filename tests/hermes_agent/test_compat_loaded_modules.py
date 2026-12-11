@@ -88,9 +88,9 @@ def test_a_package_that_moved_whole_keeps_its_loaded_modules_and_finds_its_new_o
 
 
 def test_a_process_whose_table_predates_the_move_reads_the_rows_from_the_tree(monkeypatch):
-    held = types.ModuleType("tools.browser_session")
+    held = types.ModuleType("browser.session")
     held.OPEN_SESSIONS = {"task": "ws://127.0.0.1:9222"}
-    monkeypatch.setitem(sys.modules, "tools.browser_session", held)
+    monkeypatch.setitem(sys.modules, "browser.session", held)
     for name in [n for n in sys.modules if n == "browser" or n.startswith("browser.")]:
         monkeypatch.delitem(sys.modules, name)
     with mock.patch.dict(MOVES):

@@ -1829,5 +1829,5 @@ class LocalEnvironment(BaseEnvironment):
                 os.unlink(f)
         if (handoff := getattr(self, "_secret_handoff", None)) is not None:
             handoff.forget()
-        from tools.environments.base import _forget_task_snapshots
+        from terminal_backends.environment import _forget_task_snapshots
         _forget_task_snapshots(self._snapshot_path[:-3])

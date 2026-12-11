@@ -13,7 +13,7 @@ import pytest
 
 from gateway import session_context
 from gateway.session_context import scoped_current_session_id, scoped_session_key
-from tools.approval_context import reset_current_session_key, set_current_session_key
+from approval.context import reset_current_session_key, set_current_session_key
 from tools import code_kernel_remote
 from tools.code_execution_env import _scrub_child_env, session_identity_env
 from tools.code_execution_tool import execute_code

@@ -17,8 +17,8 @@ def test_lease_loss_signals_shutdown_before_bounded_registry_cleanup(monkeypatch
         kill=lambda pid, sig: events.append(("signal", sig))))
     monkeypatch.setattr(client_lifetime.signal, "getsignal", lambda sig: lambda *_: None)
     registry = SimpleNamespace(kill_all=lambda **kw: events.append(("registry", kw["source"])))
-    monkeypatch.setitem(sys.modules, "tools.process_registry", SimpleNamespace(process_registry=registry))
-    monkeypatch.delitem(sys.modules, "tools.environments.base", raising=False)
+    monkeypatch.setitem(sys.modules, "terminal_backends.process_registry", SimpleNamespace(process_registry=registry))
+    monkeypatch.delitem(sys.modules, "terminal_backends.environment", raising=False)
     client_lifetime._watch_client(io.BytesIO())
     assert events == [("signal", signal.SIGTERM), ("registry", "gateway_shutdown")]
     timer.start.assert_called_once()

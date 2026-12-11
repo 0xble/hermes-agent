@@ -196,7 +196,7 @@ def test_poller_holds_session_between_dequeue_and_routing(server, registry, deta
 
 
 def test_parked_retry_and_duplicate_keep_one_owner_hold(server, registry, detached, monkeypatch):
-    from tools.process_registry_awaiting import release
+    from agent.completion_notices.awaiting import release
 
     sid, session, _ = detached
     event = {"type": "completion", "session_id": "parked-process",

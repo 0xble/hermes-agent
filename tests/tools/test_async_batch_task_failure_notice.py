@@ -12,7 +12,7 @@ from unittest.mock import patch
 import pytest
 
 from agent.subagents import background as ad
-from tools.process_registry import process_registry
+from terminal_backends.process_registry import process_registry
 from agent.completion_notices.rendering import format_process_notification
 
 
@@ -90,7 +90,7 @@ def test_real_dispatched_multi_child_terminal_notice_uses_persisted_retry_row(re
             conn.execute("UPDATE async_delegations SET retry_attempt=?, retry_root_started_at=? WHERE delegation_id=?",
                          (retry_attempt, ad._records[delegation_id]["dispatched_at"] - root_age, delegation_id))
         q = queue.Queue()
-        with patch("tools.process_registry.process_registry") as reg:
+        with patch("terminal_backends.process_registry.process_registry") as reg:
             reg.completion_queue = q
             ad.push_task_failure_notice(delegation_id, entry, n_tasks=2)
             assert q.qsize() == 1
@@ -108,7 +108,7 @@ def test_real_dispatched_scalar_notice_uses_persisted_classifier_and_budget(retr
             conn.execute("UPDATE async_delegations SET retry_attempt=?, retry_root_started_at=? WHERE delegation_id=?",
                          (retry_attempt, ad._records[delegation_id]["dispatched_at"] - root_age, delegation_id))
         q = queue.Queue()
-        with patch("tools.process_registry.process_registry") as reg:
+        with patch("terminal_backends.process_registry.process_registry") as reg:
             reg.completion_queue = q
             ad.push_task_failure_notice(delegation_id, entry, n_tasks=1)
             assert q.qsize() == int(notice)
@@ -119,7 +119,7 @@ def test_real_dispatched_scalar_notice_uses_persisted_classifier_and_budget(retr
 def test_each_terminal_child_with_the_same_failure_reason_gets_a_durable_notice(reason):
     q = queue.Queue()
     with _real_running_batch(["a", "b"]) as (delegation_id, _release), \
-            patch("tools.process_registry.process_registry") as reg:
+            patch("terminal_backends.process_registry.process_registry") as reg:
         reg.completion_queue = q
         for index in range(2):
             entry = {"task_index": index, "status": "failed", "failure_reason": reason, "error": reason}
@@ -160,7 +160,7 @@ def test_failure_notice_is_durable_and_does_not_claim_the_terminal_row(tmp_path,
     record = _record()
     ad._persist_dispatch(record)
     with patch.object(ad, "_records", {"deleg_x": record}), \
-         patch("tools.process_registry.process_registry") as reg:
+         patch("terminal_backends.process_registry.process_registry") as reg:
         reg.completion_queue = queue.Queue()
         ad.push_task_failure_notice("deleg_x", {"task_index": 1, "status": "error", "error": "401"}, n_tasks=3)
         notice = reg.completion_queue.get_nowait()

@@ -533,7 +533,7 @@ async def test_queued_voice_note_behind_machine_turn_is_transcribed_once_after_d
         calls.append(path)
         return {'success': True, 'transcript': 'queued words', 'provider': 'fake'}
 
-    monkeypatch.setattr('tools.transcription_tools.transcribe_audio', transcribe_audio)
+    monkeypatch.setattr('speech.transcription.transcriber.transcribe_audio', transcribe_audio)
     _HANDED_OFF.clear()
     runner, authority, source, agent, sent, turn = await _setup(
         tmp_path, monkeypatch, 'queue', run_drain=True,

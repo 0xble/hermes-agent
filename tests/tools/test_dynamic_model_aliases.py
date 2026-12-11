@@ -6,7 +6,7 @@ import pytest
 
 from agent.delegation_provider import DelegationProvider
 from hermes_cli.model_alias_runtime import ModelAliasError, resolve_model_alias
-from tools import delegate_tool_routes as routes
+import agent.subagents.routes as routes
 
 
 def test_alias_resolution_reuses_upstream_labels_and_fails_closed():

@@ -185,7 +185,7 @@ class TestClassification:
         """A malformed registry entry (non-string toolset) stays visible instead of raising."""
         from types import SimpleNamespace
         from tools.registry import registry
-        from tools.tool_search import classify_tools, is_deferrable_tool_name
+        from tools.deferral import classify_tools, is_deferrable_tool_name
 
         name = "xx_malformed_toolset_tool"
         malformed = SimpleNamespace(name=name, toolset=123, eager=False)
@@ -219,7 +219,7 @@ class TestPluginEagerRegistration:
         registry.deregister(name)
 
     def test_eager_plugin_tool_is_visible_and_not_deferred(self):
-        from tools.tool_search import ToolSearchConfig, assemble_tool_defs, classify_tools, is_deferrable_tool_name
+        from tools.deferral import ToolSearchConfig, assemble_tool_defs, classify_tools, is_deferrable_tool_name
 
         name = "plugin_eager_visible"
         tool_def = self._register(name, eager=True)
@@ -238,7 +238,7 @@ class TestPluginEagerRegistration:
             self._cleanup(name)
 
     def test_non_eager_plugin_tool_still_defers(self):
-        from tools.tool_search import ToolSearchConfig, assemble_tool_defs, classify_tools, is_deferrable_tool_name
+        from tools.deferral import ToolSearchConfig, assemble_tool_defs, classify_tools, is_deferrable_tool_name
 
         name = "plugin_deferred_default"
         tool_def = self._register(name)
@@ -257,7 +257,7 @@ class TestPluginEagerRegistration:
             self._cleanup(name)
 
     def test_explicit_defer_list_overrides_eager(self):
-        from tools.tool_search import ToolSearchConfig, assemble_tool_defs, classify_tools, is_deferrable_tool_name
+        from tools.deferral import ToolSearchConfig, assemble_tool_defs, classify_tools, is_deferrable_tool_name
 
         name = "plugin_eager_explicitly_deferred"
         tool_def = self._register(name, eager=True)
@@ -274,7 +274,7 @@ class TestPluginEagerRegistration:
             self._cleanup(name)
 
     def test_eager_tool_describe_and_call_require_direct_invocation(self):
-        from tools.tool_search import dispatch_tool_describe, resolve_underlying_call
+        from tools.deferral import dispatch_tool_describe, resolve_underlying_call
 
         name = "plugin_eager_direct_door"
         tool_def = self._register(name, eager=True)

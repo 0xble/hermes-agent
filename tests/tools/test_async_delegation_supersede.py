@@ -13,8 +13,8 @@ from unittest.mock import MagicMock
 import pytest
 
 from hermes_cli import plugins
-from tools import async_delegation as ad
-from tools.process_registry import process_registry
+import agent.subagents.background as ad
+from terminal_backends.process_registry import process_registry
 
 
 @pytest.fixture(autouse=True)

@@ -126,7 +126,7 @@ def _load_config_passthrough() -> frozenset[str]:
             "GHSA-rhgp-j443-p4rf."
         )))
     except Exception as e:
-        logger.debug("Could not read tools.env_passthrough from config: %s", e)
+        logger.debug("Could not read terminal_backends.env_passthrough from config: %s", e)
     _config_passthrough[home_key] = frozenset(result)
     return _config_passthrough[home_key]
 

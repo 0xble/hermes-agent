@@ -9,7 +9,7 @@ from unittest.mock import Mock
 import pytest
 
 from cli import HermesCLI
-from tools.process_registry import ProcessRegistry, ProcessSession
+from terminal_backends.process_registry import ProcessRegistry, ProcessSession
 from agent.completion_notices.rendering import (
     PROCESS_COMPLETE_DISPLAY_KIND, ProcessNotificationBatch, format_process_notification,
     process_completion_display_text)
@@ -27,7 +27,7 @@ def _event(sid, exit_code, command="cd /tmp && bash long-build.sh"):
 @pytest.mark.parametrize("mode", ["concise", "off"])
 def test_cli_survivor_batch_renders_after_drain(tmp_path, monkeypatch, mode):
     home = tmp_path / "home"
-    monkeypatch.setattr("tools.process_registry.get_hermes_home", lambda: home)
+    monkeypatch.setattr("terminal_backends.process_registry.get_hermes_home", lambda: home)
     registry = ProcessRegistry()
     session = ProcessSession(
         id="proc_cli_survivor", command="make test", task_id="display-session",
@@ -37,7 +37,7 @@ def test_cli_survivor_batch_renders_after_drain(tmp_path, monkeypatch, mode):
     registry._running[session.id] = session
     event = _event(session.id, 3, command="make test")
     registry.completion_queue.put(event)
-    monkeypatch.setattr("tools.process_registry.process_registry", registry)
+    monkeypatch.setattr("terminal_backends.process_registry.process_registry", registry)
     monkeypatch.setattr("cli.CLI_CONFIG", {"display": {"background_process_notifications": mode}})
     monkeypatch.setattr("agent.subagents.background.claim_event_delivery", lambda *a: "claimed")
     monkeypatch.setattr("agent.subagents.background.complete_event_delivery", lambda *a: None)

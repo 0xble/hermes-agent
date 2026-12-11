@@ -109,9 +109,10 @@ def test_finished_child_checkpoint_arrives_after_timeout_without_rewriting_outco
     import sqlite3
     import time
     from contextlib import closing
-    from tools import async_delegation as ad, delegate_tool_child_run as child_run
+    import agent.subagents.background as ad
+    import agent.subagents.child_run as child_run
     from agent.subagents.batch import _Batch, _dispatch_unit
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     ad._reset_for_tests()

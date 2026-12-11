@@ -18,7 +18,7 @@ def _run(env, command):
 
 
 def test_functions_and_aliases_survive_later_commands(tmp_path):
-    from tools.environments.local import LocalEnvironment
+    from terminal_backends.local import LocalEnvironment
 
     env = LocalEnvironment(cwd=str(tmp_path), timeout=30)
     try:
@@ -47,7 +47,7 @@ def test_init_file_functions_survive_later_commands(tmp_path, monkeypatch):
 
 
 def test_private_helpers_stay_out_of_the_snapshot(tmp_path):
-    from tools.environments.local import LocalEnvironment
+    from terminal_backends.local import LocalEnvironment
 
     env = LocalEnvironment(cwd=str(tmp_path), timeout=30)
     try:

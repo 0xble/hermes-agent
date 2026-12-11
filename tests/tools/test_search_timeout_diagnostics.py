@@ -7,7 +7,7 @@ from unittest.mock import Mock
 import pytest
 
 from tools import file_operations_search
-from tools.environments.local import LocalEnvironment
+from terminal_backends.local import LocalEnvironment
 from tools.file_operations import ShellFileOperations
 
 

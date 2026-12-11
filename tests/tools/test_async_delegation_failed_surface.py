@@ -18,7 +18,7 @@ from agent.subagents import background as ad
 @pytest.fixture(autouse=True)
 def home(tmp_path, monkeypatch):
     from queue import Queue
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
 
     ad._reset_for_tests()
     monkeypatch.setattr(process_registry, "completion_queue", Queue())

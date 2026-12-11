@@ -102,7 +102,7 @@ class ProcessCheckpointMixin:
         return not pid and not survivor and pid_scope != "ssh"
 
     def _recover_nonhost_entry(self, entry, unresolved) -> int:
-        from tools.process_registry import _WATCHER_ROUTE_KEYS
+        from terminal_backends.process_registry import _WATCHER_ROUTE_KEYS
         if entry.get("pid_scope") != "ssh":
             logger.info("Skipping recovery for non-host process: %s (pid=%s, scope=%s)",
                         entry.get("command", "unknown")[:60], entry.get("pid"), entry.get("pid_scope"))

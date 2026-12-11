@@ -135,8 +135,8 @@ def caller_view(session, buffer: str) -> str:
     """The public result pipeline over the whole retained buffer, in its order: ANSI strip, the
     owner's output hook, redaction. Callers cut their tail from this, never before it."""
     from agent.redact import redact_terminal_output
-    from tools.ansi_strip import strip_ansi
-    from tools.process_registry import transform_process_output
+    from utils.text import strip_ansi
+    from terminal_backends.process_registry import transform_process_output
 
     return redact_terminal_output(transform_process_output(
         strip_ansi(buffer), command=session.command, returncode=None,

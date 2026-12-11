@@ -37,7 +37,7 @@ def dns(monkeypatch):
         except OSError:
             raise socket.gaierror(f"no fixture for {host}")
 
-    monkeypatch.setattr("tools.url_safety._getaddrinfo", lambda host, port=None: fake(host))
+    monkeypatch.setattr("utils.url_safety._getaddrinfo", lambda host, port=None: fake(host))
     monkeypatch.delenv("HERMES_ALLOW_PRIVATE_URLS", raising=False)
     for var in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"):
         monkeypatch.delenv(var, raising=False)
@@ -131,7 +131,7 @@ class TestRefusals:
 
     def test_connect_time_guard_is_strict_even_when_private_urls_are_allowed(self, dns, monkeypatch):
         """A DNS answer that turns private between pre-flight and connect is still refused at dial time."""
-        from tools.url_safety import SSRFConnectionBlocked, _resolved_http_connect_ips
+        from utils.url_safety import SSRFConnectionBlocked, _resolved_http_connect_ips
         monkeypatch.setenv("HERMES_ALLOW_PRIVATE_URLS", "true")
         dns["rebind.example"] = "10.9.9.9"
         with pytest.raises(SSRFConnectionBlocked):

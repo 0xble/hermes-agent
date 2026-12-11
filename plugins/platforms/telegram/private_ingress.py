@@ -73,7 +73,7 @@ def _callback_session_key(adapter, update):
     if parts[0] == "cl":
         key = getattr(adapter, "_clarify_state", {}).get(parts[1])
         if not isinstance(key, str):
-            from tools import clarify_gateway
+            from approval import clarify_gateway
             lookup = getattr(clarify_gateway, "get_session_key", None)
             key = lookup(parts[1]) if callable(lookup) else None
     elif parts[0] == "sc":

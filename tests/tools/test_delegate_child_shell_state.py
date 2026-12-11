@@ -46,8 +46,8 @@ def _sh(command: str, task_id: str, *, child: bool) -> str:
 
 def test_reused_task_id_ignores_old_global_snapshot_and_cleanup_removes_scoped_snapshot(child_env, monkeypatch):
     """A task id alone must not select state left by another environment/process."""
-    from tools.environments.base import shell_state_scope
-    from tools.environments.local import LocalEnvironment
+    from terminal_backends.environment import shell_state_scope
+    from terminal_backends.local import LocalEnvironment
 
     monkeypatch.setenv("TMPDIR", str(child_env))
     task_id = "reused-task-id"

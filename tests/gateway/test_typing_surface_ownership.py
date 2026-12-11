@@ -43,8 +43,8 @@ async def test_telegram_approval_button_resumes_its_topic(monkeypatch):
     a.pause_typing_for_chat("123", metadata={"thread_id": "22"})
     a._callback_authorized = AsyncMock(return_value=True)
     a._edit_md_quiet = AsyncMock()
-    monkeypatch.setattr("tools.approval.resolve_gateway_approval", lambda *args: 1)
-    monkeypatch.setattr("tools.approval.resolve_gateway_approval_card", lambda *args, **kwargs: 1)
+    monkeypatch.setattr("approval.gate.resolve_gateway_approval", lambda *args: 1)
+    monkeypatch.setattr("approval.gate.resolve_gateway_approval_card", lambda *args, **kwargs: 1)
     query = SimpleNamespace(from_user=SimpleNamespace(first_name="Tester", id=1),
                             answer=AsyncMock(),
                             message=SimpleNamespace(chat_id=123, message_id=7, message_thread_id=11,

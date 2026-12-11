@@ -107,7 +107,7 @@ def test_cron_run_scope_binds_the_job_id_to_the_run(monkeypatch):
         assert get_session_env("HERMES_CRON_JOB_ID") == "fleet-checker"
         # A terminal/tool child env names the job, so attribution never depends on the title.
         env = {"PATH": "/usr/bin"}
-        from tools.environments.local import _inject_session_context_env
+        from terminal_backends.local import _inject_session_context_env
 
         _inject_session_context_env(env)
         assert env["HERMES_CRON_JOB_ID"] == "fleet-checker"

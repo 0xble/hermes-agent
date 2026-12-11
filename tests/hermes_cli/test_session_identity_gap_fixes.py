@@ -6,7 +6,7 @@ from unittest import mock
 from hermes_cli import config as hermes_config
 from hermes_cli import kanban_db
 from hermes_cli.kanban_db_graph import persisted_session_id
-from tools.environments.local import strip_session_context_env
+from terminal_backends.local import strip_session_context_env
 
 
 def test_persisted_session_id_never_raises_on_unexpected_error(monkeypatch):

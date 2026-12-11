@@ -8,8 +8,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from tools import async_delegation as ad
-from tools import delegate_tool_registry as registry
+import agent.subagents.background as ad
+import agent.subagents.registry as registry
 from tools import delegation_resume as dr
 from agent.subagents.child_run import _SchemaOutcome, _build_result_entry
 from tests.tools.test_delegation_retry import T0, _dispatch, _ledger, _rate_limited, _row, _terminal

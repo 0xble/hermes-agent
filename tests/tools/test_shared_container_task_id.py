@@ -365,7 +365,7 @@ def test_cron_run_does_not_see_another_runs_exports(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
     monkeypatch.delenv("HERMES_SESSION_KEY", raising=False)
     monkeypatch.setenv("TERMINAL_ENV", "local")
-    from tools.terminal_tool_lifecycle import cleanup_vm
+    from terminal_backends.lifecycle import cleanup_vm
 
     runs = _cron_run_scope("job-a", "run-leak"), _cron_run_scope("job-b", "run-leak")
     first, second = (run.task_id for run in runs)

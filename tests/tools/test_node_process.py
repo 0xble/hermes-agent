@@ -11,7 +11,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from tools import process_registry as pr
+from terminal_backends import process_registry as pr
 from tools.nodes import Node
 from agent.completion_notices.rendering import format_process_notification
 from tools.process_registry_ssh import binding_record
@@ -238,7 +238,7 @@ def test_recovery_preserves_connection_and_owner_without_current_nodes(spawn, re
 def test_recovered_offline_handle_keeps_unknown_outcome_and_archive_owner(spawn, monkeypatch, node, action):
     from model_tools import handle_function_call
     from tools.environments import ssh
-    from tools.environments.base import EnvironmentConnectionError
+    from terminal_backends.environment import EnvironmentConnectionError
     from tools.node_execution import collect_result_environment, UnavailableResultEnvironment
 
     original = spawn()

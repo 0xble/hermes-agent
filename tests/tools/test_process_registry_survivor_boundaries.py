@@ -7,12 +7,12 @@ from unittest.mock import Mock
 
 import pytest
 
-from tools.process_registry import ProcessRegistry, ProcessSession
+from terminal_backends.process_registry import ProcessRegistry, ProcessSession
 
 
 def _checkpoint(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-    monkeypatch.setattr("tools.process_registry._checkpoint_path", lambda _p=tmp_path / "processes.json": _p)
+    monkeypatch.setattr("terminal_backends.process_registry._checkpoint_path", lambda _p=tmp_path / "processes.json": _p)
 
 
 @pytest.mark.platforms("posix")
@@ -49,7 +49,7 @@ def test_concurrent_exit_collection_cannot_reingest_log(tmp_path, monkeypatch):
     registry._running[session.id] = session
     streamed = []
     registry.on_output = lambda session, text: streamed.append(text)
-    monkeypatch.setattr("tools.process_registry.WATCH_MIN_INTERVAL_SECONDS", 0)
+    monkeypatch.setattr("terminal_backends.process_registry.WATCH_MIN_INTERVAL_SECONDS", 0)
     entered, release, collected = threading.Event(), threading.Event(), threading.Event()
     original_open = Path.open
     first = True

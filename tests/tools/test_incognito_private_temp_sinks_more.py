@@ -20,10 +20,10 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 import tools.transcription_audio as transcription_audio
-import tools.transcription_cloud as transcription_cloud
+import speech.transcription.cloud as transcription_cloud
 import tools.transcription_command as transcription_command
 import tools.transcription_local as transcription_local
-import tools.transcription_tools as transcription_tools
+import speech.transcription.transcriber as transcription_tools
 import tools.tts_command_provider as tts_command_provider
 import tools.tts_tool_delivery as tts_tool_delivery
 import tools.tts_tool_speaker as tts_tool_speaker
@@ -373,7 +373,7 @@ def speaker(monkeypatch):
         seen["requested"] = output_path
         return json.dumps({"success": True, "file_path": output_path})
 
-    monkeypatch.setattr("tools.voice_mode.play_audio_file", play)
+    monkeypatch.setattr("speech.voice.mode.play_audio_file", play)
     monkeypatch.setattr(tts_tool_speaker, "_origin", lambda: SimpleNamespace(text_to_speech_tool=fake_tts))
     return seen
 

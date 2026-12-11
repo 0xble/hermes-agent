@@ -10,8 +10,8 @@ import time
 import pytest
 
 from tools import terminal_tool, terminal_tool_semaphore as semaphore
-from tools.environments.local import LocalEnvironment
-from tools.process_registry import process_registry
+from terminal_backends.local import LocalEnvironment
+from terminal_backends.process_registry import process_registry
 from tests.waiting import wait_until
 
 pytestmark = pytest.mark.platforms("posix")

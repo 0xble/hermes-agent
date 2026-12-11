@@ -178,7 +178,7 @@ def _child_overrides(cfg, parent):
     """End-to-end inherit path: the credential bundle carries only the explicit key, and the parent merge happens
     at child build (``_resolve_child_request_overrides``), which also strips parent fast-tier fields unless
     ``delegation.inherit_service_tier`` opts in."""
-    from tools import delegate_tool_config as config
+    import agent.subagents.config as config
 
     creds = _resolve_delegation_credentials(cfg, parent)
     with patch.object(config, "_cfg", return_value={}):

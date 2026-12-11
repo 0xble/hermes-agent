@@ -23,7 +23,7 @@ import time
 
 import pytest
 
-from tools import async_delegation as ad
+import agent.subagents.background as ad
 from tools import delegation_resume as dr
 from agent.subagents.spawn import _handle_control_action, delegate_task
 
@@ -427,7 +427,7 @@ def test_resume_routes_through_delegate_task_entrypoint():
 def test_real_single_task_dispatch_keeps_scalar_recovery_shape(monkeypatch):
     """A production one-goal background dispatch must remain resumable as scalar work."""
     import threading
-    from tools import async_delegation as ad
+    import agent.subagents.background as ad
 
     started = threading.Event()
     release = threading.Event()

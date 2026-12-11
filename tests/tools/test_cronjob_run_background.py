@@ -302,7 +302,7 @@ class TestSyncFallbacks:
         inline fallback then ran the same execution a second time when the
         occupied slot was released.
         """
-        from tools import async_delegation as ad
+        import agent.subagents.background as ad
         from cron import executions
 
         ad._reset_for_tests()

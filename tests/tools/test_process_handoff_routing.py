@@ -18,7 +18,8 @@ import pytest
 
 from gateway.session_context import scoped_current_session_id, set_session_vars, clear_session_vars
 from tests.waiting import async_wait_until
-from tools import delegate_tool, process_registry as processes
+import agent.subagents.spawn as delegate_tool
+from terminal_backends import process_registry as processes
 from terminal_backends.process_registry_wait import completion_reaches_session
 from tools.registry import registry as tools
 from tools.terminal_tool import terminal_tool  # imported to register the real terminal handler
@@ -111,7 +112,7 @@ def test_handoff_survives_child_cleanup_and_transfers_completion(
     tmp_path, monkeypatch, handoff_runtime, notify, nested, consume,
 ):
     import gateway.run as gateway_run
-    from tools.process_registry import _checkpoint_path
+    from terminal_backends.process_registry import _checkpoint_path
 
     reg = handoff_runtime
     monkeypatch.setattr(gateway_run, "_gateway_runner_ref", lambda: None)

@@ -115,7 +115,7 @@ async def test_lifted_goal_barrier_drives_real_native_admission(native_chat):
 
 @pytest.mark.asyncio
 async def test_watch_match_drives_real_process_notice_admission(native_chat):
-    from tools.process_registry import ProcessRegistry, ProcessSession
+    from terminal_backends.process_registry import ProcessRegistry, ProcessSession
     runner, _adapter, authority, source, sent, turns = native_chat
     key = runner._session_key_for_source(source)
     entry = runner.session_store.lookup_by_session_key(key)

@@ -997,7 +997,7 @@ async def test_startup_records_one_boot_and_preserves_breaker_verdict(tmp_path, 
     runner._send_session_db_warning_notifications = AsyncMock()
     monkeypatch.setattr("gateway.run._restart_notification_pending", lambda: False)
     monkeypatch.setattr("gateway.run._planned_restart_notification_pending", lambda: False)
-    monkeypatch.setattr("tools.process_registry.process_registry.pending_watchers", [])
+    monkeypatch.setattr("terminal_backends.process_registry.process_registry.pending_watchers", [])
     # Use the real persisted breaker, not a mocked check that misses duplicate budget spending.
     import time
     now = time.time()

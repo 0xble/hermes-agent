@@ -1356,7 +1356,7 @@ class TestMultiplexProfileWebhookAuthentication:
         from pathlib import Path
 
         from agent.secret_scope import set_multiplex_active
-        from tools.env_passthrough import clear_env_passthrough, register_env_passthrough
+        from terminal_backends.env_passthrough import clear_env_passthrough, register_env_passthrough
 
         monkeypatch.setattr(Path, "home", lambda: tmp_path)
         home = tmp_path / ".hermes"

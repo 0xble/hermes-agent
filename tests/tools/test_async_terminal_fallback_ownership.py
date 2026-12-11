@@ -7,8 +7,8 @@ from contextlib import contextmanager
 
 import pytest
 
-from tools import async_delegation as ad
-from tools.process_registry import process_registry
+import agent.subagents.background as ad
+from terminal_backends.process_registry import process_registry
 
 
 def _record(delegation_id="deleg_race", *, session_key="synthetic-parent", parent_session_id="root"):

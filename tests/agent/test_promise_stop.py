@@ -184,7 +184,7 @@ def test_withdrawn_promise_keeps_the_real_results():
 
 
 def test_consumed_background_completion_is_not_a_wake(monkeypatch):
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
     handle = ("terminal", {}, {"session_id": "proc_consumed", "notify_on_complete": True})
     monkeypatch.setattr(process_registry, "is_completion_consumed", lambda sid: sid == "proc_consumed")
     assert _gate(_agent(), _turn(handle), IO_DEC3_PROMISE).continue_turn

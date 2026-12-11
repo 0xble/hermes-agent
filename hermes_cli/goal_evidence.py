@@ -146,7 +146,7 @@ def _called_tool_names(tool: str, arguments: str) -> list[str]:
     """
     if tool != "tool_call":
         return [tool]
-    from tools.tool_search_validation import normalize_tool_call_entries
+    from tools.deferral import normalize_tool_call_entries
 
     try:
         data = json.loads(arguments)

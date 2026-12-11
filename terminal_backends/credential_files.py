@@ -363,7 +363,7 @@ def _remap_cache_path(path: str, container_base: str, src: str, dst: str, join: 
 
 
 def _docker_cache_mounts_disabled() -> bool:
-    from tools.terminal_scope import terminal_env
+    from terminal_backends.terminal_scope import terminal_env
 
     return (_terminal_backend() == "docker" and
             terminal_env("TERMINAL_DOCKER_AUTO_MOUNT_HOST_STATE", "true").lower() not in {"true", "1", "yes"})

@@ -1079,7 +1079,7 @@ def test_slow_ledger_transaction_does_not_block_the_event_loop(monkeypatch, isol
 
     from hermes_cli import sqlite_util
     from tests.loop_progress import LoopProgressProbe
-    from tools import async_delegation
+    import agent.subagents.background as async_delegation
 
     events = [_distinct_async_event(f"deleg_slow_{i}") for i in range(2)]
     for event in events:
@@ -1120,7 +1120,7 @@ def test_cancelled_claim_refunds_during_executor_shutdown(monkeypatch, siblings)
     import threading
 
     from gateway.run_notifications_ledger import claim_off_loop, claim_siblings_off_loop
-    from tools import async_delegation
+    import agent.subagents.background as async_delegation
 
     events = [_distinct_async_event(f"deleg_shutdown_{i}") for i in range(2 if siblings else 1)]
     for event in events:
@@ -1176,7 +1176,7 @@ def test_cancelled_finished_claim_refunds_after_executor_shutdown(monkeypatch):
     import threading
 
     from gateway.run_notifications_ledger import claim_off_loop
-    from tools import async_delegation
+    import agent.subagents.background as async_delegation
 
     event = _distinct_async_event("deleg_finished_shutdown")
     _persist_pending_completion(event)
@@ -1226,7 +1226,7 @@ def test_cancelled_sibling_claim_releases_its_lease(monkeypatch, isolated_regist
     cancelled (shutdown): the row stays immediately claimable instead of waiting out the lease."""
     import threading
 
-    from tools import async_delegation
+    import agent.subagents.background as async_delegation
 
     events = [_distinct_async_event(f"deleg_cancel_{i}") for i in range(2)]
     for event in events:
@@ -1264,7 +1264,7 @@ def test_cancelled_primary_claim_is_refunded_not_released(monkeypatch, isolated_
     exactly once; releasing it as a failed delivery would spend the budget on every restart."""
     import threading
 
-    from tools import async_delegation
+    import agent.subagents.background as async_delegation
 
     event = _distinct_async_event("deleg_cancel_primary")
     _persist_pending_completion(event)
@@ -1360,7 +1360,7 @@ def test_gateway_main_path_acknowledges_exact_outbox_event_and_restart_does_not_
     monkeypatch, isolated_registry, event_kind,
 ):
     """Gateway admission settles the outbox event, not the delegation lifecycle row."""
-    from tools import async_delegation
+    import agent.subagents.background as async_delegation
 
     event = _async_event(f"deleg_outbox_{event_kind}")
     if event_kind == "task_failure":
@@ -1478,7 +1478,7 @@ def test_unresolvable_async_event_is_consumed_once_and_dropped(
     with caplog.at_level("WARNING", logger="gateway.run"):
         asyncio.run(runner._async_delegation_watcher(interval=0))
 
-    from tools import async_delegation
+    import agent.subagents.background as async_delegation
 
     adapter.handle_message.assert_not_awaited()
     assert isolated.empty()
@@ -1493,7 +1493,7 @@ def test_unresolvable_async_drop_settles_off_the_event_loop(
     """The terminal drop settle writes state.db, so it must run in a worker thread."""
     import threading
 
-    from tools import async_delegation
+    import agent.subagents.background as async_delegation
 
     isolated = queue.Queue()
     monkeypatch.setattr(isolated_registry, "completion_queue", isolated)
@@ -1540,7 +1540,7 @@ def test_resolvable_async_event_without_adapter_remains_retryable(
 
     asyncio.run(runner._async_delegation_watcher(interval=0))
 
-    from tools import async_delegation
+    import agent.subagents.background as async_delegation
 
     assert not isolated.empty()
     row = async_delegation.get_durable_delegation("deleg_transient_route")
@@ -1602,7 +1602,7 @@ def test_routed_async_event_with_unresolved_source_remains_retryable(
 
     asyncio.run(runner._async_delegation_watcher(interval=0))
 
-    from tools import async_delegation
+    import agent.subagents.background as async_delegation
 
     adapter.handle_message.assert_not_awaited()
     assert [isolated.get_nowait()["delegation_id"]] == ["deleg_unresolved_source"]
@@ -1615,7 +1615,7 @@ def test_routed_async_event_with_unresolved_source_remains_retryable(
 @pytest.mark.parametrize("event_kind", ["lifecycle", "task_failure", "terminal_fallback"])
 async def test_terminal_drop_sql_failure_retries_exact_event(monkeypatch, isolated_registry, route, event_kind):
     """A real SQL rejection is not a terminal receipt, and must preserve the queue copy."""
-    from tools import async_delegation as ad
+    import agent.subagents.background as ad
 
     evt = _async_event("drop_sql_failure")
     if route == "route-free":
@@ -1664,7 +1664,7 @@ async def test_terminal_drop_sql_failure_retries_exact_event(monkeypatch, isolat
 @pytest.mark.parametrize("failure", ["drop-sql", "claim-sql"])
 async def test_mixed_group_retains_only_unsettled_real_delivery(monkeypatch, isolated_registry, failure):
     """Settled siblings leave the mutable retry group even when another drop cannot finish."""
-    from tools import async_delegation as ad
+    import agent.subagents.background as ad
 
     unsettled, delivered, settled = [_async_event(name) for name in ("unsettled", "delivered", "settled")]
     unsettled["session_key"] = settled["session_key"] = ""
@@ -1698,7 +1698,7 @@ async def test_mixed_group_retains_only_unsettled_real_delivery(monkeypatch, iso
     ("platform", "telegram"), ("chat_id", "123"), ("user_id", "456"),
 ])
 def test_partial_route_hints_are_not_terminal(monkeypatch, isolated_registry, field, value):
-    from tools import async_delegation as ad
+    import agent.subagents.background as ad
 
     evt = _async_event("partial_route")
     evt["session_key"] = ""
@@ -1714,7 +1714,7 @@ def test_partial_route_hints_are_not_terminal(monkeypatch, isolated_registry, fi
 
 
 def test_route_free_outbox_siblings_drop_exact_rows_without_restart_replay(monkeypatch, isolated_registry):
-    from tools import async_delegation as ad
+    import agent.subagents.background as ad
 
     lifecycle = _async_event("route_free_outbox")
     lifecycle["session_key"] = ""
@@ -1791,7 +1791,7 @@ async def test_failed_batch_injection_still_releases_delivered_sibling_claims(is
 def test_sibling_claim_failure_refunds_prior_partial_claims(monkeypatch):
     """A later claim error must not strand claims already taken in the same worker hop."""
     from gateway import run_notifications_ledger as ledger
-    from tools import async_delegation
+    import agent.subagents.background as async_delegation
 
     events = [_async_event("deleg_partial_0"), _async_event("deleg_partial_1")]
     refunded = []
@@ -1822,7 +1822,7 @@ def test_sibling_claim_failure_refunds_prior_partial_claims(monkeypatch):
 
 def test_cancelled_primary_delivery_refunds_all_claimed_batch_rows(monkeypatch, isolated_registry):
     """Cancellation after sibling and primary claims are held refunds every row without spending attempts."""
-    from tools import async_delegation
+    import agent.subagents.background as async_delegation
 
     events = [_distinct_async_event(f"deleg_cancel_batch_{i}") for i in range(2)]
     for event in events:
@@ -1860,7 +1860,7 @@ def test_cancelled_primary_delivery_refunds_all_claimed_batch_rows(monkeypatch, 
 
 def test_lost_primary_claim_refunds_requeued_batch_siblings(monkeypatch, isolated_registry):
     """Ledger-backed: siblings requeued because the primary lost its claim keep their attempts."""
-    from tools import async_delegation
+    import agent.subagents.background as async_delegation
 
     events = [_distinct_async_event(f"deleg_lost_primary_{i}") for i in range(2)]
     for event in events:
@@ -1888,7 +1888,7 @@ def test_unadmitted_delivery_unpublishes_its_admission_claim(monkeypatch, isolat
     transport failure, cancellation mid-injection) must still forget them once its refund settles,
     or a later owner retry could reopen a row this delivery no longer holds."""
     from gateway.wake import WakeNotAccepted
-    from tools import async_delegation
+    import agent.subagents.background as async_delegation
 
     event = _distinct_async_event(f"deleg_unpublish_{outcome}")
     _persist_pending_completion(event)

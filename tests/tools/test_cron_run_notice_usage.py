@@ -20,8 +20,8 @@ from agent.completion_notices.rendering import format_process_notification
 
 @pytest.fixture()
 def owner(tmp_path, monkeypatch):
-    from tools import async_delegation as ad
-    from tools.process_registry import process_registry
+    import agent.subagents.background as ad
+    from terminal_backends.process_registry import process_registry
 
     ad._reset_for_tests()
     monkeypatch.setattr(process_registry, "completion_queue", Queue())

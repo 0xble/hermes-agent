@@ -13,7 +13,7 @@ import pytest
 
 from gateway.session_context import clear_session_vars, set_session_vars
 from tools import terminal_tool as tt
-from tools.terminal_tool_lifecycle import cleanup_vm, get_active_env
+from terminal_backends.lifecycle import cleanup_vm, get_active_env
 
 
 @pytest.mark.platforms("linux", "macos")

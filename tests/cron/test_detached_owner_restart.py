@@ -23,7 +23,7 @@ def detached_worker(tmp_path, monkeypatch):
     from cron import detached_authority, scheduler
     from gateway import session_cron
     from hermes_cli import gateway_runtime
-    from tools import async_delegation_worker
+    import agent.subagents.worker_ledger as async_delegation_worker
 
     clock = SimpleNamespace(now=0.0, until=0.0, waits=[], sent=[], stores=[], fault=None)
 
@@ -157,7 +157,7 @@ def test_detached_receipt_replay_is_exactly_once(tmp_path, monkeypatch, fault):
     from persistence_assembly import open_persistence, profile_scope
     from tests.fakes.runtime_owner import begin_runtime_epoch
     from tests.fixtures.storage_seed import seed_session
-    from tools import async_delegation_worker
+    import agent.subagents.worker_ledger as async_delegation_worker
 
     db = open_persistence(profile_scope(home=tmp_path))
     seed_session(db, 's', 'cli')

@@ -10,10 +10,10 @@ import pytest
 
 from gateway.run_shutdown import GatewayShutdownMixin
 from tests.gateway.restart_test_helpers import make_restart_runner
-from tools import async_delegation as ad
+import agent.subagents.background as ad
 from agent.subagents.registry import _handle_control_action
 from tools.delegation_resume import is_trusted_restart_cut
-from tools.process_registry import process_registry
+from terminal_backends.process_registry import process_registry
 from agent.completion_notices.rendering import _format_async_delegation
 
 
@@ -35,9 +35,9 @@ async def test_real_shutdown_offers_resume_for_every_lifecycle_cut_except_user_s
     monkeypatch.setattr(ad, "_db_path", lambda: tmp_path / "state.db")
     monkeypatch.setattr(process_registry, "completion_queue", queue.Queue())
     monkeypatch.setattr(process_registry, "kill_all", lambda **_kwargs: 0)
-    monkeypatch.setattr("tools.environments.base.kill_live_foreground_processes", lambda **_kwargs: 0)
+    monkeypatch.setattr("terminal_backends.environment.kill_live_foreground_processes", lambda **_kwargs: 0)
     monkeypatch.setattr("cron.scheduler.mark_running_jobs_interrupted", lambda *_args, **_kwargs: [])
-    monkeypatch.setattr("tools.terminal_tool_lifecycle.cleanup_all_environments", lambda: None)
+    monkeypatch.setattr("terminal_backends.lifecycle.cleanup_all_environments", lambda: None)
     monkeypatch.setattr("tools.browser_tool_lifecycle.cleanup_all_browsers", lambda: None)
     monkeypatch.setattr("agent.auxiliary_client.shutdown_cached_clients", lambda: None)
     monkeypatch.setattr(GatewayShutdownMixin, "_mark_running_sessions_resume_pending", AsyncMock(return_value=[]))

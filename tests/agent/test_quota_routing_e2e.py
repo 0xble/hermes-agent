@@ -275,7 +275,8 @@ def _parent(db, fence_route=None, key=("board", "t_1", "1")):
 
 
 def _delegation(monkeypatch):
-    from tools import delegate_tool_quota, delegate_tool_routes
+    from tools import delegate_tool_quota
+    import agent.subagents.routes as delegate_tool_routes
     monkeypatch.setattr(delegate_tool_routes, "_full_config", lambda: CONFIG)
     monkeypatch.setattr("agent.runtime_session_store.is_worker_process", lambda: False)
     resolved = []

@@ -70,7 +70,7 @@ def isolated_boundary():
 
 
 def test_scope_nesting_and_thread_bound_context():
-    from tools.thread_context import propagate_context_to_thread as ctx_bound
+    from tools.context import propagate_context_to_thread as ctx_bound
 
     results = []
     assert not is_incognito()

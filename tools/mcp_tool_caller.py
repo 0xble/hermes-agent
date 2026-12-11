@@ -16,7 +16,7 @@ import threading
 import time
 from typing import Optional
 
-logger = logging.getLogger("tools.mcp_tool")
+logger = logging.getLogger("tools.mcp.connection")
 
 CALLER_META_KEY = "hermes/caller"
 _SUBAGENT_SOURCE = "subagent"

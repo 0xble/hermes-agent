@@ -21,7 +21,10 @@ import pytest
 from gateway import session_context
 from gateway.session_context import clear_session_vars, set_session_vars
 from agent.delegation_context import delegated_child_context
-from tools import mcp_tool, mcp_tool_discovery, mcp_tool_handlers, mcp_tool_loop
+import tools.mcp.connection as mcp_tool
+import tools.mcp.manager as mcp_tool_discovery
+import tools.mcp.handlers as mcp_tool_handlers
+import tools.mcp.runtime as mcp_tool_loop
 from tools import mcp_tool_caller as caller
 
 CALLER = "hermes/caller"
@@ -187,7 +190,7 @@ def test_caller_identity_config_is_validated_like_other_booleans(monkeypatch, ca
          patch.dict(mcp_tool._server_scope_keys, {}), \
          patch.dict(mcp_tool._server_connect_errors, {}), \
          patch.object(mcp_tool, "_parallel_safe_servers", set()), \
-         caplog.at_level(logging.WARNING, logger="tools.mcp_tool"):
+         caplog.at_level(logging.WARNING, logger="tools.mcp.connection"):
         mcp_tool_discovery._select_new_servers({"relay": config})
         assert mcp_tool_discovery.mcp_server_wants_caller_identity("relay") is opted_in
     assert ("boolean-ish" in caplog.text) is (value == "sometimes")
@@ -202,7 +205,7 @@ def test_real_stdio_server_reads_identity_from_request_meta(home, missing_cron_r
     calling turn, and a model-supplied ``_meta`` argument does not displace it."""
     if not hasattr(_mcp_server_mod, "MCPServer"):
         pytest.skip("requires mcp >= 2.0 (MCPServer)")
-    from tools.mcp_tool_lifecycle import shutdown_mcp_servers
+    from tools.mcp.runtime import shutdown_mcp_servers
     from tools.registry import registry
 
     if not missing_cron_row:

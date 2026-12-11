@@ -785,7 +785,7 @@ class GatewayStartupMixin(GatewayStartupHandoffMixin, GatewayStartupSecretsMixin
         from tools.delegation_resume import build_auto_resume_notice, list_boot_candidates
         if not getattr(self.config, "auto_resume_on_boot", True):
             return 0
-        from tools.process_registry import process_registry
+        from terminal_backends.process_registry import process_registry
         from hermes_cli.profiles import get_active_profile_name
         scheduled = 0
 

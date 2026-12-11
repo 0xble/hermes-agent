@@ -171,7 +171,7 @@ class TestDetectAudioEnvironmentTermuxFallback:
         monkeypatch.setattr("hermes_constants.is_container", lambda: containerized)
         monkeypatch.delenv("PULSE_SERVER", raising=False)
         monkeypatch.delenv("PIPEWIRE_REMOTE", raising=False)
-        monkeypatch.setattr("tools.voice_mode._pulse_socket_reachable", lambda: False)
+        monkeypatch.setattr("speech.voice.mode._pulse_socket_reachable", lambda: False)
 
         # No sounddevice — we go down the Termux:API branch.
         monkeypatch.setattr(

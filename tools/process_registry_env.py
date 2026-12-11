@@ -7,14 +7,14 @@ import time
 from typing import Any, TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from tools.process_registry import ProcessSession
+    from terminal_backends.process_registry import ProcessSession
 
 
 class EnvironmentProcessMixin:
     def _kill_nonhost_targets(self, targets, kill_one) -> int:
         if any(session.pid_scope == "ssh" for session in targets):
             from concurrent.futures import ThreadPoolExecutor
-            from tools.process_registry import _SWEEP_MAX_WORKERS
+            from terminal_backends.process_registry import _SWEEP_MAX_WORKERS
             with ThreadPoolExecutor(max_workers=min(_SWEEP_MAX_WORKERS, len(targets)), thread_name_prefix="process-kill") as pool:
                 return sum(bool(future.result()) for future in [pool.submit(kill_one, s) for s in targets])
         # Opaque registry-only records retain the legacy serial kill contract.

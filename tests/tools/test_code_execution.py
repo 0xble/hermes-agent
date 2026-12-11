@@ -137,7 +137,7 @@ class TestHermesToolsGeneration(unittest.TestCase):
 
 class TestExecuteCodeRemoteTempDir(unittest.TestCase):
     def test_execute_code_refuses_remote_backend_in_incognito(self):
-        with patch("tools.terminal_scope.enforce_no_refusal"), \
+        with patch("terminal_backends.terminal_scope.enforce_no_refusal"), \
              patch("agent.deadline.run_bounded_sync",
                    return_value=SimpleNamespace(timed_out=False, value=False)), \
              patch("tools.code_execution_tool._load_config", return_value={"timeout": 30}), \

@@ -503,7 +503,7 @@ def dispatch_refusal(agent, function_name: str) -> Optional[str]:
     """Why the current scope may not run ``function_name`` for ``agent``, or ``None``. In a
     reaction turn a memory provider or context engine serving the name runs instead of the
     classified built-in, so it is refused too."""
-    from tools.hosted_tool_policy import hosted_tool_refusal, reaction_turn_active, reaction_turn_refusal
+    from tools.context import hosted_tool_refusal, reaction_turn_active, reaction_turn_refusal
     refusal = hosted_tool_refusal(function_name)
     if refusal is None and reaction_turn_active() and (
             is_memory_provider_tool(agent, function_name) or is_context_engine_tool(agent, function_name)):

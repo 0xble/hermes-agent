@@ -6,8 +6,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from tools import delegate_tool as delegate
-from tools import delegate_tool_routes as routes
+import agent.subagents.spawn as delegate
+import agent.subagents.routes as routes
 from tests.tools.alias_route_fixtures import (
     HIGH,
     SOL,

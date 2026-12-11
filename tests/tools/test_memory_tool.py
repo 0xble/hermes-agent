@@ -1069,7 +1069,7 @@ class TestBackgroundReviewDeleteGate:
     ):
         from contextlib import contextmanager
         from tools.memory_transactions import register_memory_transaction_observer
-        from tools.write_approval import MEMORY, get_pending
+        from approval.write_approval import MEMORY, get_pending
 
         monkeypatch.setenv("HERMES_HOME", str(tmp_path))
         (tmp_path / "config.yaml").write_text("memory:\n  background_review_allow_delete: true\n")
@@ -1120,7 +1120,7 @@ class TestBackgroundReviewDeleteGate:
         from contextlib import contextmanager
         import tools.memory_tool as mt
         from tools.memory_transactions import register_memory_transaction_observer
-        from tools.write_approval import MEMORY, get_pending
+        from approval.write_approval import MEMORY, get_pending
 
         monkeypatch.setenv("HERMES_HOME", str(tmp_path))
         (tmp_path / "config.yaml").write_text("memory:\n  background_review_allow_delete: true\n")

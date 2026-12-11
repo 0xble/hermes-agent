@@ -7,7 +7,7 @@ import time
 
 import pytest
 
-from tools import async_delegation as ad
+import agent.subagents.background as ad
 from tools import delegation_resume as dr
 from agent.subagents.registry import _handle_control_action
 

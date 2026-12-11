@@ -1669,7 +1669,7 @@ def _process_outcome(session_id: str) -> Optional[dict[str, Any]]:
     except Exception:
         pass
     try:
-        from tools.process_registry import process_registry
+        from terminal_backends.process_registry import process_registry
 
         session = process_registry.get(session_id)
         if session is not None and session.id == session_id:
@@ -1701,7 +1701,7 @@ def _completion_notice_pending(session_id: str) -> bool:
     completion turn has not had time to run. A process killed by a previous gateway is absent from
     the live registry, so it never defers."""
     try:
-        from tools.process_registry import process_registry
+        from terminal_backends.process_registry import process_registry
 
         with process_registry._lock:
             session = process_registry._finished.get(session_id)

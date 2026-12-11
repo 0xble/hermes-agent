@@ -44,7 +44,7 @@ def hermes_home(tmp_path, monkeypatch):
     home.mkdir()
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setenv("HERMES_HOME", str(home))
-    import tools.process_registry as pr_module
+    import terminal_backends.process_registry as pr_module
 
     monkeypatch.setattr(pr_module, "_checkpoint_path", lambda _p=home / "processes.json": _p)
     monkeypatch.setattr(pr_module, "process_registry", pr_module.ProcessRegistry())
@@ -471,7 +471,7 @@ def _completion(session_id, *, exit_code=0, started_at=1.0):
 
 
 def _persist_pending(event):
-    from tools import async_delegation
+    import agent.subagents.background as async_delegation
 
     async_delegation._persist_dispatch({
         "delegation_id": event["delegation_id"], "session_key": event["session_key"],
@@ -557,7 +557,7 @@ async def test_window_zero_keeps_only_same_tick_fan_in(hermes_home):
 @pytest.mark.asyncio
 async def test_watcher_holds_routine_delegation_results_and_delivers_one_turn(hermes_home, monkeypatch):
     import gateway.run_notifications as notifications
-    import tools.process_registry as pr_module
+    import terminal_backends.process_registry as pr_module
 
     q = queue.Queue()
     monkeypatch.setattr(pr_module.process_registry, "completion_queue", q)
@@ -637,7 +637,7 @@ async def test_watcher_holds_routine_delegation_results_and_delivers_one_turn(he
     adapter.handle_message.assert_awaited_once()
     text = adapter.handle_message.await_args.args[0].text
     assert "2 background subagent delegations" in text and "deleg_a" in text and "deleg_b" in text
-    from tools import async_delegation
+    import agent.subagents.background as async_delegation
 
     for delegation_id in ("deleg_a", "deleg_b"):
         assert async_delegation.get_durable_delegation(delegation_id)["delivery_state"] == "delivered"
@@ -668,7 +668,7 @@ async def test_shutdown_releases_held_completion_instead_of_dropping_it(hermes_h
 
 @pytest.mark.asyncio
 async def test_shutdown_requeues_held_delegations(hermes_home, monkeypatch):
-    import tools.process_registry as pr_module
+    import terminal_backends.process_registry as pr_module
 
     q = queue.Queue()
     monkeypatch.setattr(pr_module.process_registry, "completion_queue", q)
@@ -707,8 +707,8 @@ async def test_task_failure_notice_releases_held_delegation_results_now(hermes_h
 
 @pytest.mark.asyncio
 async def test_completion_of_goal_awaited_pid_is_prompt(hermes_home):
-    import tools.process_registry as pr_module
-    from tools.process_registry import ProcessSession
+    import terminal_backends.process_registry as pr_module
+    from terminal_backends.process_registry import ProcessSession
 
     runner, adapter = _fan_in_runner(window=3600, last_turn_age=0.0)
     session = ProcessSession(id="proc_pid", command="build", task_id="t", started_at=1.0,
@@ -727,8 +727,8 @@ async def test_completion_of_goal_awaited_pid_is_prompt(hermes_home):
 async def test_busy_turn_receipt_is_sent_while_the_wake_is_held(hermes_home, monkeypatch):
     """#112033: a process finishing during its launching turn gets the chat receipt immediately,
     even though the agent wake is held for fan-in."""
-    import tools.process_registry as pr_module
-    from tools.process_registry import ProcessSession
+    import terminal_backends.process_registry as pr_module
+    from terminal_backends.process_registry import ProcessSession
 
     runner, adapter = _fan_in_runner(window=3600, last_turn_age=0.0)
     adapter._active_sessions[ROUTE["session_key"]] = asyncio.Event()  # launching turn still running
@@ -832,7 +832,7 @@ async def test_window_is_read_from_the_owning_profile_config(hermes_home):
 
 @pytest.mark.asyncio
 async def test_result_consumed_with_process_tool_while_held_does_not_wake(hermes_home):
-    import tools.process_registry as pr_module
+    import terminal_backends.process_registry as pr_module
 
     runner, adapter = _fan_in_runner(window=0.4, last_turn_age=0.0)
     held = asyncio.create_task(runner._enqueue_process_completion_notification("done", _completion("proc_read")))
@@ -844,7 +844,7 @@ async def test_result_consumed_with_process_tool_while_held_does_not_wake(hermes
 
 @pytest.mark.asyncio
 async def test_delegation_result_during_drain_stays_pending_in_its_ledger(hermes_home):
-    from tools import async_delegation
+    import agent.subagents.background as async_delegation
 
     runner, adapter = _fan_in_runner(window=0, last_turn_age=None)
     runner._draining = True

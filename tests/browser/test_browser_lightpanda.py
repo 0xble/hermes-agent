@@ -345,7 +345,7 @@ class TestEngineOverride:
                  __enter__=MagicMock(return_value=MagicMock(read=MagicMock(return_value='{"success": true, "data": {}}'))),
                  __exit__=MagicMock(return_value=False),
              ))), \
-             patch("tools.interrupt.is_interrupted", return_value=False), \
+             patch("tools.context.is_interrupted", return_value=False), \
              patch("tools.browser_tool_lifecycle._write_owner_pid"):
             bt_session._run_browser_command("task1", "snapshot", [], _engine_override="auto")
 
@@ -395,7 +395,7 @@ class TestEngineOverride:
                  __enter__=MagicMock(return_value=MagicMock(read=MagicMock(return_value=mock_stdout))),
                  __exit__=MagicMock(return_value=False),
              ))), \
-             patch("tools.interrupt.is_interrupted", return_value=False), \
+             patch("tools.context.is_interrupted", return_value=False), \
              patch("tools.browser_tool_session._needs_chromium_sandbox_bypass", return_value=True), \
              patch("tools.browser_tool_lifecycle._write_owner_pid"), \
              patch.dict(os.environ, {}, clear=False):
@@ -456,7 +456,7 @@ class TestEngineOverride:
                  __enter__=MagicMock(return_value=MagicMock(read=MagicMock(return_value=mock_stdout))),
                  __exit__=MagicMock(return_value=False),
              ))), \
-             patch("tools.interrupt.is_interrupted", return_value=False), \
+             patch("tools.context.is_interrupted", return_value=False), \
              patch("tools.browser_tool_lifecycle._write_owner_pid"):
             bt_session._run_browser_command("task::local", "snapshot", [])
 

@@ -412,7 +412,7 @@ class SSHProcessMixin:
                 **process_provenance(session)}
 
     def _recover_ssh(self, entry):
-        from tools.process_registry import ProcessSession, _CHECKPOINT_FIELDS, _CHECKPOINT_DEFAULTS
+        from terminal_backends.process_registry import ProcessSession, _CHECKPOINT_FIELDS, _CHECKPOINT_DEFAULTS
         fields = {key: entry.get(key, _CHECKPOINT_DEFAULTS[key]) for key in _CHECKPOINT_FIELDS}
         fields["ssh_binding"] = restore_binding(fields["ssh_binding"])
         if fields["ssh_binding"] is None:
@@ -469,7 +469,7 @@ def _resolve_process_node(args):
     # original connection is part of the handle, including after recovery.
     if "node" not in args:
         return None
-    from tools.terminal_scope import enforce_no_refusal, TerminalPolicyUnavailable
+    from terminal_backends.terminal_scope import enforce_no_refusal, TerminalPolicyUnavailable
     try:
         enforce_no_refusal()
     except TerminalPolicyUnavailable as exc:
@@ -492,7 +492,7 @@ def _lookup_process_session(source, action, session_id, node):
         from hermes_constants import get_hermes_home
         if session.ssh_binding.profile_home != str(get_hermes_home()):
             raise NodeError("Process handle belongs to a different profile")
-        from tools.terminal_scope import enforce_no_refusal, TerminalPolicyUnavailable
+        from terminal_backends.terminal_scope import enforce_no_refusal, TerminalPolicyUnavailable
         try:
             enforce_no_refusal()
         except TerminalPolicyUnavailable as exc:

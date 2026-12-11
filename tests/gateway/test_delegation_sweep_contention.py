@@ -8,7 +8,7 @@ import time
 import pytest
 
 from gateway.run import GatewayRunner
-from tools import async_delegation as ad
+import agent.subagents.background as ad
 from tools import delegation_resume as dr
 
 

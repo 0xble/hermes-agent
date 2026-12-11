@@ -77,7 +77,7 @@ class RetrySweepDeferred(list):
 
 def _ad():
     """Late import: the ledger connection helpers live with the async registry."""
-    from tools import async_delegation
+    import agent.subagents.background as async_delegation
 
     return async_delegation
 

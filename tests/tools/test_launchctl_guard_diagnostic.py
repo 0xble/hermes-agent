@@ -63,8 +63,8 @@ def test_local_ci_gate_missing_relative_references_do_not_spend_remote_budget(tm
     Those misses are local filesystem results, not remote backend reads. They must not exhaust the
     remote-read budget and turn an otherwise benign gate into a lifecycle-guard refusal.
     """
-    from tools import process_registry
-    from tools.environments.local import LocalEnvironment
+    from terminal_backends import process_registry
+    from terminal_backends.local import LocalEnvironment
 
     monkeypatch.setattr(process_registry, "_is_supervised_gateway_process", lambda: True)
     wrapper = tmp_path / "ci-gate-like"

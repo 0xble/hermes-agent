@@ -95,7 +95,7 @@ def _run_fill(page_url, decision="accept", focused=None, controls=_CONTROLS, aft
          patch.object(browser_vault_tool, "_eval_js", side_effect=fake_eval), \
          patch.object(browser_vault_tool, "_eval_js_secret", side_effect=fake_eval_secret), \
          patch("tools.browser_vault_payment.inspect_frames", return_value=([], None)), \
-         patch("tools.approval_prompt.request_elicitation_consent", side_effect=consent):
+         patch("approval.prompt.request_elicitation_consent", side_effect=consent):
         raw = browser_vault_tool.browser_vault_fill("mg:card")
     _run_fill.focus_calls = focus_calls
     _run_fill.order = order
@@ -279,8 +279,8 @@ def test_card_prompt_refusal_blocks_retries_on_same_origin_but_not_other_origin(
          patch.object(vault, "_eval_js", side_effect=evaluate), \
          patch.object(vault, "_eval_js_secret", side_effect=write), \
          patch.object(vault, "_focus_bound_origin", return_value=None), \
-         patch("tools.approval_context.get_current_session_key", return_value="retry-session"), \
-         patch("tools.approval_prompt.request_elicitation_consent", side_effect=consent):
+         patch("approval.context.get_current_session_key", return_value="retry-session"), \
+         patch("approval.prompt.request_elicitation_consent", side_effect=consent):
         first = json.loads(vault.browser_vault_fill("mg:card", task_id="task-a"))
         second = json.loads(vault.browser_vault_fill("mg:card", task_id="task-a"))
         page["url"] = "https://else.test/pay"
@@ -294,12 +294,12 @@ def test_card_prompt_refusal_blocks_retries_on_same_origin_but_not_other_origin(
 
 def test_card_retry_guard_expires_and_is_session_scoped():
     from tools import browser_vault_tool as vault
-    with patch("tools.approval_context.get_current_session_key", return_value="session-one"), \
+    with patch("approval.context.get_current_session_key", return_value="session-one"), \
          patch.object(vault.time, "monotonic", return_value=1000):
         key = vault._payment_retry_key("task", "https://shop.test")
         vault._payment_retry_blocked(key, refuse=True)
         assert vault._payment_retry_blocked(key)
-    with patch("tools.approval_context.get_current_session_key", return_value="session-two"):
+    with patch("approval.context.get_current_session_key", return_value="session-two"):
         assert not vault._payment_retry_blocked(vault._payment_retry_key("task", "https://shop.test"))
     with patch.object(vault.time, "monotonic", return_value=1601):
         assert not vault._payment_retry_blocked(key)
@@ -395,7 +395,7 @@ def test_local_card_without_origin_is_still_refused(store):
     from tools import browser_vault_tool
     meta = store.add_item(kind="payment", label="Visa", secret=_CARD)
     with patch("agent.vault_store.get_vault_store", return_value=store), \
-         patch("tools.approval_prompt.request_elicitation_consent", return_value="accept") as consent:
+         patch("approval.prompt.request_elicitation_consent", return_value="accept") as consent:
         out = json.loads(browser_vault_tool.browser_vault_fill(meta.id))
     assert out["error_type"] == "no_origin"
     consent.assert_not_called()

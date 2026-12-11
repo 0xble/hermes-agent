@@ -129,7 +129,7 @@ def test_conversion_never_changes_what_runs_or_how_it_is_approved(command):
 
 def test_delayed_reader_keeps_the_spawning_tests_home(tmp_path, monkeypatch):
     """An earlier test's reader must not checkpoint into the next test's home."""
-    from tools.process_registry import ProcessRegistry
+    from terminal_backends.process_registry import ProcessRegistry
 
     home = tmp_path / "hh"
     next_home = tmp_path / "next-test-home"

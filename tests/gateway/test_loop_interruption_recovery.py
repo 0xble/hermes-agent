@@ -309,7 +309,7 @@ async def test_public_new_retires_goal_and_claim_without_carryover(control_home)
 
 @pytest.mark.asyncio
 async def test_due_loop_cannot_answer_live_human_clarification(control_home):
-    from tools import clarify_gateway
+    from approval import clarify_gateway
 
     runner, adapter, source, entry = native_runner(control_home)
     create_loop(entry, source)
@@ -850,7 +850,7 @@ async def test_interrupted_effectful_loop_command_is_skipped_not_refunded(contro
 @pytest.mark.asyncio
 @pytest.mark.parametrize("race", ["owner_before_claim", "owner_after_claim", "wake_already_admitted"])
 async def test_loop_wake_never_answers_clarification_registered_after_claim(control_home, race):
-    from tools import clarify_gateway
+    from approval import clarify_gateway
 
     runner, adapter, source, entry = native_runner(control_home)
     create_loop(entry, source)

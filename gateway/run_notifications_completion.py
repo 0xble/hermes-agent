@@ -475,7 +475,7 @@ class GatewayNotificationsMixin:
             self._detach_batch_flush(tasks, releases, key, current_task, release)
             # The agent may have read a held result with process(wait/log) during the window: that
             # consumed it, so it no longer wakes anyone (the watcher's own pre-enqueue rule).
-            from tools.process_registry import process_registry
+            from terminal_backends.process_registry import process_registry
             consumed = [e for e in entries if process_registry.is_completion_consumed(str(e[1].get("session_id") or ""))]
             if consumed:
                 self._settle_batch_waiters(consumed, None)
@@ -601,7 +601,7 @@ class GatewayNotificationsMixin:
 
     @staticmethod
     def _requeue_completion_events(events: list[dict]) -> None:
-        from tools.process_registry import process_registry
+        from terminal_backends.process_registry import process_registry
         for evt in events:
             process_registry.completion_queue.put(evt)
 

@@ -1,6 +1,6 @@
 import pytest
 
-from tools import async_delegation as ad
+import agent.subagents.background as ad
 from agent.subagents.child_run import _SchemaOutcome, _build_result_entry, _signal_child_stop
 from agent.completion_notices.rendering import format_process_notification
 

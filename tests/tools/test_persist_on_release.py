@@ -110,7 +110,7 @@ def test_agent_close_owned_loop_skips_handed_off_sessions(registry, monkeypatch)
     from types import SimpleNamespace
 
     from agent.client_lifecycle import ClientLifecycleMixin
-    import tools.process_registry as registry_module
+    import terminal_backends.process_registry as registry_module
 
     handed = _make_session(sid="proc_handed", task_id="parent-turn")
     volatile = _make_session(sid="proc_volatile", task_id="turn-1")
@@ -140,7 +140,7 @@ def test_agent_close_owned_loop_skips_survive_restart_sessions(registry, monkeyp
     from types import SimpleNamespace
 
     from agent.client_lifecycle import ClientLifecycleMixin
-    import tools.process_registry as registry_module
+    import terminal_backends.process_registry as registry_module
 
     survivor = _make_session(sid="proc_survivor", task_id="turn-1", survive=True)
     volatile = _make_session(sid="proc_volatile", task_id="turn-1")
@@ -226,7 +226,7 @@ def test_persist_on_release_local_spawn_is_file_backed_and_readable_after_readop
     once that gateway exits the next write raises BrokenPipeError and the re-adopted job
     dies. Its stdout/stderr go to a file-backed log that a successor can still read."""
     import json
-    import tools.process_registry as registry_module
+    import terminal_backends.process_registry as registry_module
 
     home = tmp_path / "home"
     monkeypatch.setattr(registry_module, "get_hermes_home", lambda: home)

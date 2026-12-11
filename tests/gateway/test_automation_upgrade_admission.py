@@ -26,7 +26,7 @@ def list_session_admissions(authority, *, session_id, pending_only=True):
 async def upgraded_chat(tmp_path, monkeypatch, request):
     from plugins.platforms.discord.adapter import DiscordAdapter
     from plugins.platforms.telegram.adapter import TelegramAdapter
-    from tools.process_registry import ProcessRegistry, ProcessSession
+    from terminal_backends.process_registry import ProcessRegistry, ProcessSession
 
     platform = Platform(request.param)
     monkeypatch.setenv(f'{platform.value.upper()}_ALLOWED_USERS', '42')

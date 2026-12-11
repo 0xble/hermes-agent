@@ -202,7 +202,7 @@ async def test_unclean_startup_abort_does_not_write_clean_receipt(tmp_path, monk
 
     next_runner._recover_unclean_sessions = recover_unclean
     monkeypatch.setattr(
-        "tools.process_registry.process_registry.recover_from_checkpoint", lambda: 0,
+        "terminal_backends.process_registry.process_registry.recover_from_checkpoint", lambda: 0,
     )
     monkeypatch.setattr(next_runner, "_recover_secondary_process_checkpoints", lambda _registry: 0)
     await next_runner._start_recover_previous_run()

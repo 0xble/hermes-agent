@@ -117,7 +117,7 @@ def test_escalated_kill_of_sigterm_ignoring_child_reports_killed(tmp_path, monke
     The reader may observe the SIGKILL first and own finalization. The kill then returns
     without waiting for the reader's receipt IO, so the move to ``_finished`` is published
     by the owner's completion event, not by ``kill_process`` returning."""
-    from tools import process_registry as registry_module
+    from terminal_backends import process_registry as registry_module
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setattr(ProcessRegistry, "_daemon_term_grace_seconds", staticmethod(lambda: 0.2))

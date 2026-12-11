@@ -75,7 +75,7 @@ def test_another_process_install_shows_on_the_next_command(tmp_path, monkeypatch
 
 
 def test_terminal_run_envs_share_one_composition(tmp_path, monkeypatch):
-    from tools.environments.local import _user_tools_first
+    from terminal_backends.local import _user_tools_first
 
     monkeypatch.setenv("HERMES_RUNTIME_DIR", str(tmp_path / "runtime"))
     # Freeze just before a 30s bucket. A real monotonic read can roll the

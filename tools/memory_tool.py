@@ -253,7 +253,7 @@ def memory_tool(action: str | None = None, target: str = "memory", content: str 
     or batch (``operations``, atomic against the final budget). ``new_text``
     aliases ``content``."""
     from agent.incognito import is_incognito
-    from tools.hosted_tool_policy import reaction_memory_refusal
+    from tools.context import reaction_memory_refusal
     if refusal := reaction_memory_refusal(action, operations):
         return tool_error(refusal, success=False)
     if is_incognito() or getattr(store, "read_only", False) is True:

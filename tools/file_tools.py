@@ -28,7 +28,7 @@ from tools.file_operations_common import (
 from tools import file_state
 from hermes_platform.host import facts
 from agent.redact import _is_secret_file_arg, redact_sensitive_text
-from tools import file_tools_paths
+import terminal_backends.workspace_paths as file_tools_paths
 import binascii
 from pathlib import Path, PurePath, PurePosixPath
 from typing import Any, Optional

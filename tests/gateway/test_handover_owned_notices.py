@@ -111,7 +111,7 @@ async def test_released_owner_delivers_followup_and_result_once(monkeypatch, kin
                                   'watch_overflow_released'])
 async def test_advisory_watch_queue_settles_during_handover(monkeypatch, kind):
     import queue
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
 
     executed = []
     runner, adapter, authority, source = await owned_route(monkeypatch, executed)
@@ -221,7 +221,7 @@ async def test_delegation_notice_remains_owned_across_preflight(monkeypatch, kin
 async def test_watch_notice_remains_owned_while_route_resolution_yields(monkeypatch):
     import queue
     import threading
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
 
     executed = []
     runner, adapter, authority, source = await owned_route(monkeypatch, executed)

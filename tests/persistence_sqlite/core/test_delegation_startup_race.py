@@ -169,7 +169,7 @@ def test_ledger_startup_lock_failure_leaves_no_database(tmp_path, monkeypatch, m
 @pytest.mark.platforms("posix")  # chmod(0) denies reads only under POSIX permissions
 def test_ledger_rechecks_invalid_header_after_permission_repair(tmp_path, monkeypatch):
     import os
-    from tools import async_delegation as ledger
+    import agent.subagents.background as ledger
 
     if os.geteuid() == 0:
         pytest.skip("root bypasses POSIX permission checks")
@@ -231,7 +231,7 @@ def test_failed_first_ledger_open_can_be_retried(tmp_path, monkeypatch, module, 
 @pytest.mark.parametrize("origin", ["existing", "replacement", "initialized"])
 def test_failed_ledger_open_preserves_unowned_or_nonempty_files(tmp_path, monkeypatch, origin):
     import hermes_state as hs
-    from tools import async_delegation as ledger
+    import agent.subagents.background as ledger
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     path = tmp_path / "state.db"
@@ -274,7 +274,7 @@ def test_failed_ledger_open_preserves_unowned_or_nonempty_files(tmp_path, monkey
 @pytest.mark.platforms("any")
 def test_failed_first_ledger_open_retains_nonempty_sidecars(tmp_path, monkeypatch):
     import hermes_state as hs
-    from tools import async_delegation as ledger
+    import agent.subagents.background as ledger
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     path = tmp_path / "state.db"
@@ -295,7 +295,7 @@ def test_failed_first_ledger_open_retains_nonempty_sidecars(tmp_path, monkeypatc
 def _process_ledger_first_open(home, connected, release):
     import os
     from pathlib import Path
-    from tools import async_delegation as ledger
+    import agent.subagents.background as ledger
 
     os.environ["HERMES_HOME"] = home
     original = ledger._initialize_schema

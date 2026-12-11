@@ -34,7 +34,7 @@ _CHROMIUM_MISSING_HINT = f"Chromium browser is missing. Install it with: {_CHROM
 
 # THE Chromium startup flags for a host where its sandbox cannot work; agent-browser gets them through
 # AGENT_BROWSER_ARGS and the Bot Desktop dock's Browser icon (same binary, same profile) through
-# ``tools.bot_desktop.browser.dock_argv`` — one list, or the human's click dies while the agent's works.
+# ``browser.desktop_profile.dock_argv`` — one list, or the human's click dies while the agent's works.
 CHROMIUM_SANDBOX_BYPASS_ARGS = ("--no-sandbox", "--disable-dev-shm-usage")
 
 
@@ -192,7 +192,7 @@ def _daemon_idle_timeout_seconds() -> int:
     daemon's own timer must not decide (it cannot see the lease); the lease-aware Python janitor owns that
     browser's lifetime, and a crashed hermes leaves it to the orphan reaper (#110064)."""
     if _cloud._is_headed_mode():
-        from tools.bot_desktop.runtime import published_env
+        from bots.desktop.runtime import published_env
         if published_env().get("DISPLAY"):
             return _SHARED_HEADED_DAEMON_IDLE_SECONDS
     return _bt.BROWSER_SESSION_INACTIVITY_TIMEOUT
@@ -213,7 +213,7 @@ def _ensure_screen_for_headed_chromium() -> None:
     about to be spawned for a real browser action, so a fresh headless profile gets its screen first. Headless
     browsing, Lightpanda and the env-only callers of ``_build_browser_env`` never bring one up."""
     if _cloud._is_headed_mode():
-        from tools.bot_desktop.runtime import ensure_started_for_tool
+        from bots.desktop.runtime import ensure_started_for_tool
         ensure_started_for_tool()
 
 
@@ -742,7 +742,7 @@ def _browser_command_preflight() -> dict[str, Any]:
     except RuntimeError as e:
         return {"success": False, "error": f"The browser cannot run here: {e}"}
     if where == placement.TERMINAL:
-        from tools.interrupt import is_interrupted
+        from tools.context import is_interrupted
         if is_interrupted():
             return {"success": False, "error": "Interrupted"}
         return {"browser_cmd": _SANDBOX_AGENT_BROWSER}  # resolved inside the sandbox, not on this host
@@ -763,7 +763,7 @@ def _browser_command_preflight() -> dict[str, Any]:
         _bt.logger.warning("browser command blocked: %s", hint)
         return {"success": False, "error": hint}
 
-    from tools.interrupt import is_interrupted
+    from tools.context import is_interrupted
     if is_interrupted():
         return {"success": False, "error": "Interrupted"}
     return {"browser_cmd": browser_cmd}
