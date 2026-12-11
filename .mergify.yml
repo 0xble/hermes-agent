@@ -32,7 +32,7 @@ queue_rules:
       - base = main
       - -draft
       - check-success = pr-checks
-      - check-success = landing/reviewed-gated
+      - check-success = @brianle-review/landing/reviewed-gated
     merge_conditions:
       - check-success = qualification
 
@@ -47,4 +47,4 @@ merge_protections_settings:
     - base = main
     - -draft
     - check-success = pr-checks
-    - check-success = landing/reviewed-gated
+    - check-success = @brianle-review/landing/reviewed-gated
