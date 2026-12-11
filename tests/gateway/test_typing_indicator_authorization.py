@@ -18,6 +18,7 @@ import pytest
 from gateway.config import Platform, PlatformConfig
 from gateway.platforms.base import BasePlatformAdapter
 from gateway.platforms.event import MessageEvent, MessageType
+from gateway.run_goals import GatewayGoalsMixin
 from gateway.session import SessionSource, build_session_key
 
 _OWNER = "signal-owner-uuid"
@@ -263,6 +264,93 @@ async def test_probe_reads_the_scope_the_handler_authorizes_under():
     adapter = _reacting_adapter(_LaunchScopedRunner())
 
     await _drive_turn(adapter, _event(user_id=_OWNER))
+
+    assert adapter._keep_typing.await_count == 1
+    assert adapter.hook_calls == ["start", "complete"]
+
+
+class _ClassifyingRunner(_StubRunner, GatewayGoalsMixin):
+    """The real typed turn-origin classification the proxy path's ``quiet_activity`` gates on."""
+
+    def __init__(self):
+        _StubRunner.__init__(self, authorized=True)
+
+
+def _origin_event(*, internal=False, allow_control=True, reply_expected=None, resume_human=False,
+                  heartbeat=None):
+    event = _event(internal=internal)
+    event.allow_gateway_control = allow_control
+    event.reply_expected = reply_expected
+    if resume_human:
+        event._resume_human = True
+    if heartbeat:
+        event._heartbeat_session_id = heartbeat
+    return event
+
+
+# (event kwargs, shows typing + processing chrome)
+_ORIGINS = {
+    "person": (dict(), True),
+    "restart_resume_of_a_persons_turn": (dict(internal=True, allow_control=False, resume_human=True), True),
+    "owed_reply_on_a_machine_turn": (dict(internal=True, allow_control=False, reply_expected=True), True),
+    "internal_notice": (dict(internal=True), False),
+    "cron_or_kanban_wake": (dict(internal=True, allow_control=False), False),
+    "relayed_message": (dict(allow_control=False), False),
+    "synthetic_with_reply_expected_false": (dict(internal=True, allow_control=False, reply_expected=False), False),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("origin", _ORIGINS)
+async def test_machine_turns_show_no_typing_or_processing_chrome(origin):
+    """Attended turns and owed replies keep typing and 👀/✅; synthetic turns show none of it."""
+    kwargs, shown = _ORIGINS[origin]
+    adapter = _reacting_adapter(_ClassifyingRunner())
+    adapter.stop_typing = AsyncMock()
+
+    await _drive_turn(adapter, _origin_event(**kwargs))
+
+    assert adapter._keep_typing.await_count == (1 if shown else 0)
+    assert adapter.hook_calls == (["start", "complete"] if shown else [])
+    assert (adapter.stop_typing.await_count >= 1) is shown
+    assert adapter._message_handler.await_count == 1  # the turn itself still runs
+
+
+@pytest.mark.asyncio
+async def test_scheduled_heartbeat_stays_quiet():
+    adapter = _reacting_adapter(_ClassifyingRunner())
+
+    await _drive_turn(adapter, _origin_event(heartbeat="hb-1"))
+
+    assert adapter._keep_typing.await_count == 0
+
+
+@pytest.mark.asyncio
+async def test_turn_origin_is_decided_once_per_event():
+    """A person folded into a running machine turn later flips ``reply_expected``; the turn's start and
+    complete hooks must still agree (no ✅ without its 👀)."""
+    adapter = _reacting_adapter(_ClassifyingRunner())
+    event = _origin_event(internal=True, allow_control=False)
+
+    async def _turn(current):
+        current.reply_expected = True  # a person's message is absorbed mid-turn
+
+    adapter._message_handler = AsyncMock(side_effect=_turn)
+    await _drive_turn(adapter, event)
+
+    assert adapter._keep_typing.await_count == 0
+    assert adapter.hook_calls == []
+
+
+@pytest.mark.asyncio
+async def test_classifier_error_keeps_typing():
+    class _Broken(_StubRunner):
+        def _quiet_turn_progress(self, event):
+            raise RuntimeError("classifier unavailable")
+
+    adapter = _reacting_adapter(_Broken(authorized=True))
+
+    await _drive_turn(adapter, _event(internal=True))
 
     assert adapter._keep_typing.await_count == 1
     assert adapter.hook_calls == ["start", "complete"]
