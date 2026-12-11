@@ -882,10 +882,12 @@ def launchd_install(force: bool = False, *, start_now: bool = True, force_unit_p
         except RuntimeError as exc:
             raise GatewayInstallError(f"Could not install gateway launchd service: {exc}") from exc
         return
-    return _install_launchd_definition(force, start_now=start_now, force_unit_path=force_unit_path)
+    return _install_launchd_definition(force, start_now=start_now, force_unit_path=force_unit_path,
+                                       enable_on_startup=enable_on_startup)
 
 
-def _install_launchd_definition(force: bool, *, start_now: bool, force_unit_path: bool):
+def _install_launchd_definition(force: bool, *, start_now: bool, force_unit_path: bool,
+                                enable_on_startup: bool = False):
     if start_now:
         from hermes_cli.gateway_guardian import set_intent
         set_intent(_gw().get_hermes_home(), stopped=False)

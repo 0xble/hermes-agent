@@ -35,7 +35,7 @@ def test_restart_heals_a_world_readable_pointer_left_by_an_older_gateway(tmp_pat
         server = GatewayControlServer(home)
         assert await server.start()
         try:
-            discovered = _socket_path(home)
+            discovered = resolve_private_socket_path(home)
             assert discovered == server._bind_path
             assert pointer.stat().st_mode & 0o777 == 0o600
         finally:
@@ -59,7 +59,7 @@ def test_a_client_polling_during_pointer_publication_never_sees_an_invalid_point
             return
         state["armed"] = False  # discovery's own syscalls must not recurse
         try:
-            seen.append(_socket_path(home))
+            seen.append(resolve_private_socket_path(home))
         except FileNotFoundError:
             seen.append(None)
         except DiscoveryError as exc:
@@ -76,7 +76,7 @@ def test_a_client_polling_during_pointer_publication_never_sees_an_invalid_point
         finally:
             state["armed"] = False
         try:
-            assert _socket_path(home) == server._bind_path
+            assert resolve_private_socket_path(home) == server._bind_path
             assert None in seen and set(seen) <= {None, server._bind_path}, seen
         finally:
             await server.stop()
@@ -175,7 +175,7 @@ def test_long_home_survives_a_squatted_shared_fallback_socket(tmp_path, monkeypa
         server = GatewayControlServer(home, verb_handlers={"identify": lambda: {"pid": 1}})
         assert await server.start()
         try:
-            discovered = _socket_path(home)
+            discovered = resolve_private_socket_path(home)
             assert discovered.parent != squatted.parent
             assert discovered.parent.stat().st_mode & 0o077 == 0
             assert squatted.read_text() == "not yours"

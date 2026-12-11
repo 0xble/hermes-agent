@@ -9,24 +9,11 @@ import pytest
 from hermes_cli.nous_account import NousPortalAccountInfo, NousToolAccessInfo
 from hermes_cli.nous_subscription import NousSubscriptionFeatures
 from hermes_cli.tools_config import (
-    _DEFAULT_OFF_TOOLSETS,
-    _RECENTLY_SHIPPED_TOOLSETS,
-    _apply_toolset_change,
-    _checklist_toolset_keys,
-    _get_platform_tools,
-    _platform_default_toolset,
-    _run_post_setup,
-    _save_platform_tools,
-    _toolset_has_keys,
-    CONFIGURABLE_TOOLSETS,
-    TOOL_CATEGORIES,
-    _visible_providers,
-    tools_command,
-)
-from hermes_cli.tools_config import (
-    _apply_toolset_change, _checklist_toolset_keys, _run_post_setup, _save_platform_tools, _toolset_has_keys,
-    TOOL_CATEGORIES, _visible_providers, tools_command)
-from tools.toolsets import _DEFAULT_OFF_TOOLSETS, _RECENTLY_SHIPPED_TOOLSETS, _get_platform_tools, CONFIGURABLE_TOOLSETS
+    _apply_toolset_change, _checklist_toolset_keys, _run_post_setup,
+    _save_platform_tools, _toolset_has_keys, TOOL_CATEGORIES, _visible_providers, tools_command)
+from tools.toolsets import (
+    _DEFAULT_OFF_TOOLSETS, _RECENTLY_SHIPPED_TOOLSETS, _get_platform_tools, _platform_default_toolset,
+    CONFIGURABLE_TOOLSETS)
 
 
 

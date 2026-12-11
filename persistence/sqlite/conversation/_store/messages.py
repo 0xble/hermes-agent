@@ -1298,54 +1298,6 @@ def _dedupe_display_generations(holder: StoreHolder, rows, *, drop_removed: bool
     return [seen[key] for key in keys]
 
 
-def _reconcile_display_orders(holder: StoreHolder, conn, session_id: str) -> None:
-    """Re-fold split display generations by the recomputed display key.
-
-    A compaction generation that computed the display identity differently (or cloned
-    without inheriting it) leaves one logical message in two ``display_order`` groups,
-    and ``GROUP BY display_order`` then projects it twice (#122167). Folding by the same
-    recomputed key :meth:`_dedupe_display_generations` uses keeps every display projection
-    on one definition of a logical message; the live copy wins its group via the read
-    path's :func:`display_copy_order_sql`. Writes only on drift.
-
-    A removed steer row gets its identity again too (its slot is never read): one stored before the
-    steer sidecar was keyed holds the prompt's identity, which the removed-row reads compare by."""
-    first_id: dict[bytes, int] = {}
-    uid_identity: dict[str, bytes] = {}  # message_uid -> its first copy's identity (the carrier rule)
-    last_id = 0
-    while True:
-        rows = conn.execute(
-            "SELECT id, role, content, timestamp, tool_call_id, tool_calls, tool_name, api_content, "
-            "display_kind, display_metadata, display_order, display_identity, message_uid, absorbed_message_uids, "
-            "_compressed_summary, active, compacted "
-            "FROM messages INDEXED BY idx_messages_session_id "
-            f"WHERE session_id = ? AND id > ? AND (active = 1 OR compacted = 1 OR display_kind = '{STEER_DISPLAY_KIND}') "
-            "ORDER BY id LIMIT 1000",
-            (session_id, last_id))
-        batch_start = last_id
-        updates = []
-        for row in rows:
-            last_id = row["id"]
-            if not row["active"] and not row["compacted"]:
-                identity = _display_identity(_display_dedupe_key(holder, row))
-                if identity != row["display_identity"]:
-                    updates.append((row["display_order"], identity, last_id))
-                continue
-            identity = _fold_summary_carrier(
-                row, _display_identity(_display_dedupe_key(holder, row)), uid_identity)
-            # A row already holding this identity keeps its stored slot (an in-place prune changes a
-            # row's content, not its place); otherwise the slot is the identity's first row.
-            kept = row["display_order"] if row["display_identity"] == identity else None
-            order = first_id.setdefault(identity, last_id if kept is None else kept)
-            if order != row["display_order"] or identity != row["display_identity"]:
-                updates.append((order, identity, last_id))
-        rows.close()
-        if last_id == batch_start:
-            break
-        conn.executemany(
-            "UPDATE messages SET display_order = ?, display_identity = ? WHERE id = ?", updates)
-
-
 def _ensure_display_order(holder: StoreHolder, session_id: str) -> bool:
     """Backfill one legacy session once, preserving the pre-index display identity exactly."""
     with holder._read_ctx() as conn:

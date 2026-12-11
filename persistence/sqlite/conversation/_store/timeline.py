@@ -18,7 +18,6 @@ from persistence.sqlite.conversation._store.messages import (
 from persistence.sqlite.conversation._store.messages_sql import (
     _DISPLAY_ACTIVE_CLAUSE, DISPLAY_VISIBLE_SQL, _lineage_rows_sql,
 )
-from hermes_state_deletion import visible_session_sql
 from persistence.sqlite.conversation._store.sql_common import _placeholders
 from persistence.sqlite.conversation._store.tool_preview import (
     build_tool_preview_select, fetch_rows_by_ids_with_preview,

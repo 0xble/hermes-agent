@@ -39,11 +39,10 @@ from agent.route_verdicts import route_visit
 from agent.turn_failure_routes import exhausted_route_labels, fallback_chain_path
 from agent.turn_retry_state import TurnRetryState
 from agent.notice_style import ContextNotice
-from agent.error_classifier import CONTEXT_PRESSURE_REASONS, FailoverReason, classify_api_error
+from agent.error_classifier import CONTEXT_PRESSURE_REASONS
 from agent.error_surface import auth_kind
 from agent.turn_failure_copy import (
-    _NONRETRYABLE_LABELS, _REASON_EXTRA_LINES, CONTENT_POLICY_NEXT_STEPS, content_policy_copy, exhausted_copy, limit_reset_copy, nonretryable_copy,
-    provider_label_for, site_copy, stamp_failure,
+    _NONRETRYABLE_LABELS, _REASON_EXTRA_LINES,
 )
 from agent.turn_recovery_codex import (
     _codex_soft_failure_error, _is_codex_token_expired, _is_xai_bad_credentials_403, _recover_stale_codex_reasoning,

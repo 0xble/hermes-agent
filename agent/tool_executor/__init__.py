@@ -61,9 +61,7 @@ from agent.tool_result_destination import result_destination_batch, remember_res
 from agent import plugin_live_notes, session_worktrees
 from agent import turn_tool_tally
 from agent.inline_tool_executors import (
-    INLINE_TOOL_EXECUTORS, InlineToolContext, apply_transform_tool_result,
-    emit_on_tool_start, emit_terminal_post_tool_call, is_context_engine_tool,
-    is_memory_provider_tool, resolve_invoke_tool_executor, tool_hook_ids,
+    emit_on_tool_start, resolve_invoke_tool_executor,
 )
 from terminal_backends.lifecycle import get_active_env
 from tools.context import propagate_context_to_thread

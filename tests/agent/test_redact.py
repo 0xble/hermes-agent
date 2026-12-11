@@ -14,7 +14,6 @@ from agent.redact import (
     redact_sensitive_text,
     redact_terminal_output,
 )
-from agent.redact import mask_secret, redact_sensitive_text, RedactingFormatter
 
 
 @pytest.fixture(autouse=True)

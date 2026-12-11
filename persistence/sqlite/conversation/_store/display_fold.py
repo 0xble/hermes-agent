@@ -22,15 +22,26 @@ from hermes_state_write_metrics import add_write_rows, timed_write_phase, write_
 from persistence.sqlite._holder import StoreHolder
 from persistence.sqlite.conversation._store.identity import _GIL_HELD_HASH_CHUNK
 from persistence.sqlite.conversation._store.sql_common import _placeholders
+from session_rules.turns import STEER_DISPLAY_KIND
 
 logger = logging.getLogger("hermes_state")
 _Freshness = tuple[sqlite3.Connection, int, int]
 _VISIBLE = " AND (active = 1 OR compacted = 1)"
+# ``api_content`` is read only for a steer row, whose words live in that sidecar (#132165).
+_STEER_SIDECAR_SQL = f"CASE WHEN display_kind = '{STEER_DISPLAY_KIND}' THEN api_content END"
 _DISPLAY_FOLD_COLUMNS = ("id", "role", "content", "timestamp", "tool_call_id", "tool_calls", "tool_name",
-                         "display_kind", "display_metadata", "display_order", "display_identity")
-_DISPLAY_FOLD_COLUMNS_SQL = f"SELECT {', '.join(_DISPLAY_FOLD_COLUMNS)} FROM messages"
+                         "display_kind", "display_metadata", "display_order", "display_identity", "api_content")
 _CARRIER_FOLD_COLUMNS = (*_DISPLAY_FOLD_COLUMNS, "message_uid", "_compressed_summary")
-_CARRIER_FOLD_COLUMNS_SQL = f"SELECT {', '.join(_CARRIER_FOLD_COLUMNS)} FROM messages"
+
+
+def _select_columns(columns: tuple[str, ...]) -> str:
+    return "SELECT " + ", ".join(
+        f"{_STEER_SIDECAR_SQL} AS api_content" if column == "api_content" else column for column in columns
+    ) + " FROM messages"
+
+
+_DISPLAY_FOLD_COLUMNS_SQL = _select_columns(_DISPLAY_FOLD_COLUMNS)
+_CARRIER_FOLD_COLUMNS_SQL = _select_columns(_CARRIER_FOLD_COLUMNS)
 
 
 def _canonical_identity(holder: StoreHolder, row, uid_identity: dict) -> bytes:
@@ -131,7 +142,9 @@ def _display_prefix_signature(conn, session_id: str, anchor: int) -> bytes | Non
 
 _PAYLOAD_PAGE_BYTES = 1024 * 1024
 _PAYLOAD_SIZE_SQL = " + ".join(
-    f"COALESCE(length(CAST(m.{column} AS BLOB)), 0)" for column in _CARRIER_FOLD_COLUMNS)
+    f"COALESCE(length(CAST(m.{column} AS BLOB)), 0)" for column in _CARRIER_FOLD_COLUMNS
+    if column != "api_content") + (
+    f" + COALESCE(length(CAST(CASE WHEN m.display_kind = '{STEER_DISPLAY_KIND}' THEN m.api_content END AS BLOB)), 0)")
 
 
 def _payload_page(conn, where_sql, params, *, by_session=True):
