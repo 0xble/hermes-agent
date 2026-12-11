@@ -107,7 +107,7 @@ _TOOL_MODULES: tuple[str, ...] = (
     "tools.preview_tool",
     "tools.process_manage_tool",
     "tools.project_tools",
-    "tools.react_to_message_tool",
+    "tools.react_tool",
     "tools.read_terminal_tool",
     "tools.read_window_tool",
     "tools.session_search_tool",
