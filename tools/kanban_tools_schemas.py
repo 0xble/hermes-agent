@@ -403,7 +403,7 @@ KANBAN_CREATE_SCHEMA = _schema(
         "card on the same work (a dispatched worker checks its own card's children with kanban_show "
         "instead) and continue it, and `tasks query '<key words> is:open'` for an "
         "open task it delivers (put its #number in the title; key the card idempotency_key "
-        "\"task:<that task's uuid>\" only when it delivers the whole task, else omit the key). "
+        "\"task:<that task's uuid>\" only when it delivers the whole task, otherwise `card:<key>`). "
         "Orchestrator workers also use it to fan out — decompose work into child tasks with specific "
         "assignees, link them into a pipeline, then complete your own task. The dispatcher picks up "
         "the new tasks on its next tick and spawns the assigned profiles. "
@@ -484,6 +484,10 @@ KANBAN_CREATE_SCHEMA = _schema(
                 "Required. `card:<key>` for new work, or `task:<task uuid>` when the card "
                 "delivers that whole existing task. If a non-archived task with this key already "
                 "exists, return that task's id instead of creating a duplicate."
+        )),
+        "priority_reason": _prop("string", (
+                "One non-empty line saying what is broken and the harm, required when priority is "
+                "P0, P1 or P2. Not stored as a field: it is prefixed to the body."
         )),
         "max_runtime_seconds": _prop("integer", (
                 "Per-task runtime cap. When exceeded, the "

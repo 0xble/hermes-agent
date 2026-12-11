@@ -353,6 +353,16 @@ def test_retry_notice_tells_the_parent_to_keep_the_routing():
     assert "option, model and reasoning_effort" not in dr.build_retry_notice(dr.retry_status(_scheduled_batch("deleg_notice_plain")))
 
 
+def test_single_task_retry_notice_with_routing_points_at_the_tasks_list_not_the_bare_goal():
+    did = _dispatch_single("deleg_notice_single_routed", {"0": {"option": "frontier"}})
+    with ad._DB_LOCK, ad._transaction() as conn:
+        conn.execute("UPDATE async_delegations SET retry_state='scheduled', retry_reason='timeout', retry_due_at=?, "
+                     "retry_root=?, retry_root_started_at=? WHERE delegation_id=?", (time.time(), did, time.time(), did))
+    notice = dr.build_retry_notice(dr.retry_status(did))
+    assert "delegate_task(tasks=<returned tasks list>)" in notice
+    assert "returned goal" not in notice
+
+
 def _dispatch_single(did, task_routing):
     ad._persist_dispatch({
         "delegation_id": did, "goal": "only goal", "goals": ["only goal"], "is_batch": True, "context": "ctx",

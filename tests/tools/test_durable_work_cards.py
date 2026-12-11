@@ -26,7 +26,7 @@ def test_kanban_create_guidance_invites_any_session_to_start_durable_work():
     # Check for existing work first, and key to a task only when the card delivers all of it
     # (2026-11-29: a card was created without a check and keyed task:vps-preswitch-qa-20261129).
     assert "First check for existing work" in text and "kanban_list" in text and "is:open" in text
-    assert "task:<that task's uuid>" in text and "else omit the key" in text
+    assert "task:<that task's uuid>" in text and "otherwise `card:<key>`" in text
     assert "Done when:" in text and "Proof:" in text
     assert "Orchestrator workers also use it" in text
 

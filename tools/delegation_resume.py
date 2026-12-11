@@ -1541,10 +1541,15 @@ def build_retry_notice(record: dict[str, Any]) -> str:
     attempt = record["retry_attempt"] + 1
     reprompt = record["retry_notices"] >= 1
     task = record.get("task") or {}
-    spawn = ("then call delegate_task(tasks=<returned tasks list>), preserving each child's context verbatim. "
-             "Do not rerun completed children. " if _goal_count(task) > 1 else
-             "then call delegate_task with the returned goal and pass 'recovery_context' verbatim as context. ")
-    if any(_task_routing(task, i) for i in range(_goal_count(task))):
+    routed = any(_task_routing(task, i) for i in range(_goal_count(task)))
+    if _goal_count(task) > 1:
+        spawn = ("then call delegate_task(tasks=<returned tasks list>), preserving each child's context verbatim. "
+                 "Do not rerun completed children. ")
+    elif routed:
+        spawn = ("then call delegate_task(tasks=<returned tasks list>) as returned, preserving its context verbatim. ")
+    else:
+        spawn = "then call delegate_task with the returned goal and pass 'recovery_context' verbatim as context. "
+    if routed:
         spawn += ("Keep each task's option, model and reasoning_effort exactly as returned (the returned tasks list "
                   "carries them); dropping them reruns the work on the default route. ")
     # The first dispatch, not this attempt: what a waiting user has actually sat through.
