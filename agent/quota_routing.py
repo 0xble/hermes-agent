@@ -310,12 +310,13 @@ def _record_in(conn: Any, key: str, surface: Surface, session_id: str, select: C
     if chosen is None:
         raise ValueError("cannot record an empty route")
     execution_id = "hx_" + uuid.uuid4().hex
+    decided_at = time.time()  # the admission is the row's first use, so the 24 hours run from it
     conn.execute(
         "INSERT OR REPLACE INTO quota_admissions (admission_key, surface, session_id, family, provider, model, "
-        "lane, reason, decided_at, reading_observed_at, reset_at, execution_id, outcome, reasoning_effort) "
-        "VALUES (?,?,?,?,?,?,?,?,?,NULL,NULL,?,'active',?)",
+        "lane, reason, decided_at, reading_observed_at, reset_at, execution_id, outcome, reasoning_effort, "
+        "last_used_at) VALUES (?,?,?,?,?,?,?,?,?,NULL,NULL,?,'active',?,?)",
         (key, surface.value, session_id, chosen.family, chosen.provider, chosen.model, chosen.lane.value,
-         decision.reason, time.time(), execution_id, chosen.reasoning_effort))
+         decision.reason, decided_at, execution_id, chosen.reasoning_effort, decided_at))
     return Stored(chosen, execution_id, decision.reason)
 
 
@@ -347,8 +348,9 @@ def _lineage_ids(db: Any, session_id: str) -> list[str]:
 
 
 def lookup(db: Any, key: str, session_id: Optional[str], *, now: Optional[float] = None) -> Optional[dict[str, Any]]:
-    """The live record for ``key``. A record past 24h is abandoned and ignored. A session id (or its
-    compression lineage) already bound to another key raises ``ForeignOwner``."""
+    """The live record for ``key``, stamped as used. A different key's record unused for 24h is abandoned;
+    this one never is. A session id (or its compression lineage) already bound to another key raises
+    ``ForeignOwner``."""
     if db is None:
         raise StoreDown("no state store")
     now = time.time() if now is None else now
@@ -526,7 +528,14 @@ def record_remote(conn: Any, home: Path, request: Mapping[str, Any], session_id:
             "reused": not stored.fresh}
 
 
-def admitted_from_wire(result: Mapping[str, Any]) -> Admitted:
+def admitted_from_owner(result: Mapping[str, Any], work: Work) -> Admitted:
+    """The owner's answer to ``admission_request``. A refused or malformed answer leaves the first entry,
+    exactly as a down store does."""
+    if result.get("refused") == "foreign_owner":
+        return Admitted(work.default, "foreign_owner", None)
+    if "route" not in result:
+        logger.warning("quota admission via the owner refused for %s: %s", work.key, result.get("refused"))
+        return Admitted(work.default, "store_down", None)
     return Admitted(_route_from_wire(result["route"]), str(result["reason"]), str(result["execution_id"]),
                     reused=result.get("reused") is True)
 
@@ -541,12 +550,7 @@ def _admit_via_owner(db: Any, work: Work, config: Mapping[str, Any], read_pools:
         logger.warning("quota admission via the owner failed for %s; starting on the first entry", work.key,
                        exc_info=True)
         return Admitted(work.default, "store_down", None)
-    if result.get("refused") == "foreign_owner":
-        return Admitted(work.default, "foreign_owner", None)
-    if "route" not in result:
-        logger.warning("quota admission via the owner refused for %s: %s", work.key, result.get("refused"))
-        return Admitted(work.default, "store_down", None)
-    return admitted_from_wire(result)
+    return admitted_from_owner(result, work)
 
 
 @dataclass(frozen=True, slots=True)

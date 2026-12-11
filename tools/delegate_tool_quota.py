@@ -117,7 +117,7 @@ def _admit_worker_child(work: qr.Work, config: Mapping[str, Any], db: Any, paren
     store = reserve_child_store(db, qr.admission_request(work, config))
     if store.quota_admission is None:
         return qr.Admitted(work.default, "store_down", None), store
-    return qr.admitted_from_wire(store.quota_admission), store
+    return qr.admitted_from_owner(store.quota_admission, work), store
 
 
 def resume_pin(spec: Mapping[str, Any], parent_agent: Any, route: Any = None) -> tuple[qr.AgentPin, Any]:
