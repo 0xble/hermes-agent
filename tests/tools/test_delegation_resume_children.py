@@ -23,7 +23,7 @@ def _ledger(tmp_path, monkeypatch):
     yield
 
 
-def _batch_row(did="deleg_batch_resume"):
+def _batch_row(did="deleg_batch_resume", task_routing=None):
     record = {
         "delegation_id": did,
         "goal": "3 parallel subagents: first; second; third",
@@ -31,6 +31,7 @@ def _batch_row(did="deleg_batch_resume"):
         "is_batch": True,
         "task_indexes": [0, 1, 2],
         "task_transcripts": {"1": "/tmp/second.txt"},
+        **({"task_routing": task_routing} if task_routing else {}),
         "context": "shared context",
         "toolsets": None,
         "role": "leaf",
@@ -316,3 +317,52 @@ def test_retry_notice_states_the_wait_since_first_dispatch_and_asks_for_a_new_ti
     notice = dr.build_retry_notice(dr.retry_status(did))
     assert "first dispatched 86 min ago" in notice
     assert "give them a new check-in time in 1 line" in notice
+
+
+_ROUTING = {"1": {"option": "frontier", "reasoning_effort": "high"}, "2": {"model": "glm"}}
+
+
+def test_batch_resume_returns_each_childs_original_routing():
+    """2026-12-08: a frontier delegation was retried on the default route because resume dropped the choice."""
+    did = _batch_row("deleg_batch_routing", task_routing=_ROUTING)
+    tasks = json.loads(_handle_control_action("resume", did, None, _Parent()))["tasks"]
+    assert [(t["goal"], t.get("option"), t.get("model"), t.get("reasoning_effort")) for t in tasks] == [
+        ("second", "frontier", None, "high"), ("third", None, "glm", None)]
+
+
+def test_scalar_resume_returns_a_ready_tasks_list_when_the_task_had_a_route_choice():
+    did = _dispatch_single("deleg_single_routing", {"0": {"option": "frontier", "model": "glm", "reasoning_effort": "low"}})
+    payload = json.loads(_handle_control_action("resume", did, None, _Parent()))
+    assert payload["tasks"] == [{"goal": "only goal", "context": payload["recovery_context"],
+                                 "option": "frontier", "model": "glm", "reasoning_effort": "low"}]
+    assert "reasoning_effort" in payload["note"]
+
+
+def test_scalar_resume_without_a_route_choice_keeps_the_goal_and_context_shape():
+    did = _dispatch_single("deleg_single_default", None)
+    assert "tasks" not in json.loads(_handle_control_action("resume", did, None, _Parent()))
+
+
+def test_retry_notice_tells_the_parent_to_keep_the_routing():
+    did = _scheduled_batch("deleg_notice_routing")
+    with ad._DB_LOCK, ad._transaction() as conn:
+        task = json.loads(conn.execute("SELECT task_json FROM async_delegations WHERE delegation_id=?", (did,)).fetchone()[0])
+        task["task_routing"] = _ROUTING
+        conn.execute("UPDATE async_delegations SET task_json=? WHERE delegation_id=?", (json.dumps(task), did))
+    assert "option, model and reasoning_effort" in dr.build_retry_notice(dr.retry_status(did))
+    assert "option, model and reasoning_effort" not in dr.build_retry_notice(dr.retry_status(_scheduled_batch("deleg_notice_plain")))
+
+
+def _dispatch_single(did, task_routing):
+    ad._persist_dispatch({
+        "delegation_id": did, "goal": "only goal", "goals": ["only goal"], "is_batch": True, "context": "ctx",
+        "toolsets": None, "role": "leaf", "model": "m", "session_key": "telegram:dm:1", "origin_ui_session_id": "",
+        "origin_session_id": "sess-owner", "parent_session_id": "sess-owner", "dispatched_at": time.time() - 60,
+        **({"task_routing": task_routing} if task_routing else {}),
+    })
+    now = time.time()
+    with ad._DB_LOCK, ad._transaction() as conn:
+        conn.execute("UPDATE async_delegations SET retry_state='none', state='interrupted', completed_at=?, "
+                     "updated_at=?, result_json=?, event_json=? WHERE delegation_id=?",
+                     (now, now, json.dumps({"results": []}), json.dumps({"status": "interrupted"}), did))
+    return did

@@ -155,6 +155,28 @@ def _claim_batch_children(conn, record: dict[str, Any], claim: str) -> list[int]
     return claimed
 
 
+#: Per-task route choices a replacement must repeat. Without them it runs on the default route.
+RECOVERY_ROUTING_KEYS = ("option", "model", "reasoning_effort")
+
+
+def _task_routing(task: dict[str, Any], index: int) -> dict[str, str]:
+    routing = task.get("task_routing")
+    entry = routing.get(str(index), routing.get(index)) if isinstance(routing, dict) else None
+    return {k: entry[k] for k in RECOVERY_ROUTING_KEYS if isinstance(entry, dict) and entry.get(k)}
+
+
+def recovery_tasks(record: dict[str, Any]) -> list[dict[str, str]]:
+    """The ready ``tasks`` list for a resume: each unfinished child of a fan-out, else the one task
+    when it carried a route choice. Empty when nothing needs more than the goal and brief."""
+    if record.get("recovery_tasks"):
+        return record["recovery_tasks"]
+    task = record.get("task") or {}
+    routing = _task_routing(task, 0)
+    if not routing:
+        return []
+    return [{"goal": str(task.get("goal") or ""), "context": build_recovery_instruction(record), **routing}]
+
+
 def _batch_recovery_tasks(record: dict[str, Any], indexes: Optional[list[int]] = None) -> list[dict[str, str]]:
     """Build normal delegate_task task payloads for claimed unfinished children."""
     task = record.get("task") or {}
@@ -194,7 +216,7 @@ def _batch_recovery_tasks(record: dict[str, Any], indexes: Optional[list[int]] =
             lines += ["", "THIS CHILD'S PRIOR TRANSCRIPT TAIL:", str(tail)]
         if result.get("git_state_hint"):
             lines += ["", f"OWNER GIT STATE AT CUT: {result['git_state_hint']}"]
-        tasks.append({"goal": str(child["goal"] or ""), "context": "\n".join(lines)})
+        tasks.append({"goal": str(child["goal"] or ""), "context": "\n".join(lines), **_task_routing(task, index)})
     return tasks
 
 
@@ -1518,9 +1540,13 @@ def build_retry_notice(record: dict[str, Any]) -> str:
     did = record["delegation_id"]
     attempt = record["retry_attempt"] + 1
     reprompt = record["retry_notices"] >= 1
+    task = record.get("task") or {}
     spawn = ("then call delegate_task(tasks=<returned tasks list>), preserving each child's context verbatim. "
-             "Do not rerun completed children. " if _goal_count(record.get("task") or {}) > 1 else
+             "Do not rerun completed children. " if _goal_count(task) > 1 else
              "then call delegate_task with the returned goal and pass 'recovery_context' verbatim as context. ")
+    if any(_task_routing(task, i) for i in range(_goal_count(task))):
+        spawn += ("Keep each task's option, model and reasoning_effort exactly as returned (the returned tasks list "
+                  "carries them); dropping them reruns the work on the default route. ")
     # The first dispatch, not this attempt: what a waiting user has actually sat through.
     waited = int(max(0.0, time.time() - float(record.get("retry_root_started_at") or record["dispatched_at"])) // 60)
     return (
