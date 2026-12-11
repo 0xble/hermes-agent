@@ -6,6 +6,7 @@ Worker receipt reads additionally require the original private adoption proof.
 """
 import hmac
 import json
+import time
 
 from hermes_state_runtime import ADMITTED_REQUEST_CONFLICT, RuntimeStoreError, _epoch, _json, _row, _secret_digest, _text, admission_fingerprint
 
@@ -13,6 +14,187 @@ RESULT_PREFIX = 'gateway.admission.result.v1.'
 ADMISSION_PREFIX = 'gateway.terminal_admission.v1.'
 IDENTITY_PREFIX = 'gateway.terminal_identity.v1.'
 WORKER_PREFIX = 'gateway.terminal_worker.v1.'
+
+
+# Stored-row budget. The transcript is replay context, not the reply: exact retry, recovery and the
+# API read final_response, usage and persisted_turn, so a runaway tool payload is shed, not stored.
+# The API chain path also replays the stored transcript, so the cap only shortens payloads and never
+# splits a tool call from its result.
+MESSAGE_CONTENT_CAP = 32 * 1024
+TOOL_CONTENT_FLOOR = 4 * 1024
+RESULT_ROW_CAP = 256 * 1024
+_TRUNCATED = '...[truncated]'
+
+
+def _cut(text, keep):
+    # Read at most keep + 1 code points even for a multi-MB payload.
+    # Tool output can carry lone surrogates (surrogateescape reads); measuring must not raise and
+    # abort settlement, so they encode as '?'. Only the kept prefix is decoded back.
+    prefix = text[:keep + 1].encode('utf-8', errors='replace')
+    if len(prefix) <= keep:
+        return text
+    return prefix[:keep - len(_TRUNCATED)].decode('utf-8', errors='ignore') + _TRUNCATED
+
+
+def cap_result(result, *, content_cap=MESSAGE_CONTENT_CAP, roles=None, reasoning_cap=MESSAGE_CONTENT_CAP):
+    """Shorten every over-long message ``content`` (only roles in *roles* when given) and the
+    ``last_reasoning`` string of a ``{'result': ..., 'usage': ...}`` row, including results already
+    marked as a turn suffix. No message is removed, so every tool call keeps its result. The
+    closing assistant message that carries ``final_response`` is never shortened: encode_result
+    stores it once by reference, so the exact reply survives in chained Responses history.
+
+    compact_result skips its suffix trim whenever ``_messages_are_turn_suffix`` is set, and it sets
+    that flag itself, so a cap behind that check would never run. This one always runs.
+    """
+    value = result.get('result')
+    if not isinstance(value, dict):
+        return result
+    changes = {}
+    reasoning = value.get('last_reasoning')
+    if isinstance(reasoning, str):
+        changes['last_reasoning'] = _cut(reasoning, reasoning_cap)
+    messages = value.get('messages')
+    if isinstance(messages, list):
+        reply = _reply_index(value)
+        capped, changed = [], False
+        for index, message in enumerate(messages):
+            content = message.get('content') if isinstance(message, dict) else None
+            if (index != reply and isinstance(content, str) and (roles is None or message.get('role') in roles)
+                    and (short := _cut(content, content_cap)) != content):
+                message = dict(message, content=short)
+                changed = True
+            capped.append(message)
+        if changed:
+            changes['messages'] = capped
+    return dict(result, result=dict(value, **changes)) if changes else result
+
+
+def _reply_index(value):
+    """Index of the closing assistant message whose content is exactly ``final_response``."""
+    reply, messages = value.get('final_response'), value.get('messages')
+    if not (isinstance(reply, str) and reply and isinstance(messages, list)):
+        return None
+    last = next((i for i in range(len(messages) - 1, -1, -1) if isinstance(messages[i], dict)
+                 and messages[i].get('role') == 'assistant'), None)
+    return last if last is not None and messages[last].get('content') == reply else None
+
+
+def _row_bytes(value, stored_at):
+    return len(_json({**value, 'stored_at': stored_at}).encode('utf-8'))
+
+
+def stored_result(result, *, user_message, stored_at):
+    """The row a terminal admission stores: compacted, capped and stamped with its write time.
+
+    Keep the exact final reply in its canonical field. Shed oversized transcript payloads,
+    then whole call groups, retaining the compaction summary of a compressed transcript.
+    """
+    compact = cap_result(compact_result(result, user_message=user_message))
+    value = encode_result(compact)
+    if _row_bytes(value, stored_at) <= RESULT_ROW_CAP:
+        return {**value, 'stored_at': stored_at}
+    # Tighten tool output only, on top of the general cap already applied to every message.
+    compact = cap_result(compact, content_cap=TOOL_CONTENT_FLOOR, roles={'tool'})
+    value = encode_result(compact)
+    if _row_bytes(value, stored_at) <= RESULT_ROW_CAP or not isinstance(compact.get('result'), dict):
+        return {**value, 'stored_at': stored_at}
+    return _bound_transcript(compact, stored_at)
+
+
+def _role(message):
+    return message.get('role') if isinstance(message, dict) else None
+
+
+def _call_group(messages, index):
+    """Indexes of the whole tool-call group containing *index*: the assistant row that made the
+    calls and every tool result answering it. A row outside any group is its own group."""
+    start = index
+    while _role(messages[start]) == 'tool' and start > 0:
+        start -= 1
+    if not (_role(messages[start]) == 'assistant' and messages[start].get('tool_calls')):
+        return {index}
+    end = start + 1
+    while end < len(messages) and _role(messages[end]) == 'tool':
+        end += 1
+    return set(range(start, end))
+
+
+def _summary_rows(messages):
+    """Indexes the row cap never drops from a compressed transcript: its leading system/user run
+    and every compaction summary row. The compressor may place the summary as an assistant row
+    after the protected head or merge it into a tail row of any role, so a summary carried by a
+    call group pins that whole group."""
+    from agent.context_compressor import is_compaction_summary_message
+    pinned = set()
+    for index, message in enumerate(messages):
+        if _role(message) not in ('system', 'user'):
+            break
+        pinned.add(index)
+    for index, message in enumerate(messages):
+        if isinstance(message, dict) and is_compaction_summary_message(message):
+            pinned |= _call_group(messages, index)
+    return pinned
+
+
+def _bound_transcript(compact, stored_at):
+    inner = compact['result']
+    # The Responses chain can rebuild the user message from the request. Shed its optional
+    # decorated copy before dropping tool-call groups. Keep the summary for compressed turns.
+    inner = dict(inner)
+    inner.pop('_turn_user_row', None)
+    messages = list(inner.get('messages') or [])
+    pinned = _summary_rows(messages) if inner.get('_compressed') else set()
+    order = [i for i in range(len(messages)) if i not in pinned]
+    value = encode_result(dict(compact, result=inner))
+    dropped = 0
+    while order and _row_bytes(value, stored_at) > RESULT_ROW_CAP:
+        # Drop the oldest half of the unpinned rows, extended so no tool result outlives its call.
+        cut = max(1, len(order) // 2)
+        while cut < len(order) and isinstance(messages[order[cut]], dict) and messages[order[cut]].get('role') == 'tool':
+            cut += 1
+        order, dropped = order[cut:], dropped + cut
+        keep = pinned.union(order)
+        inner = dict(inner, messages=[m for i, m in enumerate(messages) if i in keep], _messages_dropped=dropped)
+        value = encode_result(dict(compact, result=inner))
+    if _row_bytes(value, stored_at) > RESULT_ROW_CAP:
+        value = _retry_outcome(compact, inner, [messages[i] for i in sorted(pinned)], len(messages))
+    return {**value, 'stored_at': stored_at}
+
+
+def _retry_outcome(compact, inner, summary_rows, total):
+    """Last resort: every field except the transcript, which recovery and unknown-resolution read
+    (cron_result, interrupt_message, error...), plus each compaction summary shortened."""
+    from agent.context_compressor import is_compaction_summary_message
+    # A tool-role row that carries a summary keeps its text as an assistant row: its calls are gone.
+    summary = [{'role': 'assistant' if m['role'] == 'tool' else m['role'],
+                'content': _cut(m['content'], TOOL_CONTENT_FLOOR),
+                **({'_compressed_summary': True} if m.get('_compressed_summary') else {})}
+               for m in summary_rows if isinstance(m.get('content'), str)
+               and (m.get('role') in ('user', 'assistant', 'system')
+                    or (m.get('role') == 'tool' and is_compaction_summary_message(m)))]
+    minimal = {k: v for k, v in inner.items() if k != 'messages'}
+    minimal['messages'] = summary
+    minimal['_messages_dropped'] = total - len(summary)
+    # Keep sibling top-level fields (session_usage...) that settlement recovery republishes.
+    return {**{k: v for k, v in compact.items() if k != 'result'}, 'result': minimal}
+
+
+# Secondary expiry entries use the existing state_meta key index. Only new writes enqueue;
+# neither a schema migration nor a scan of historical result values is necessary.
+RESULT_AGE_PREFIX = 'gateway.admission.result_age.v1.'
+
+
+def result_age_key(stored_at, admission_id):
+    return f'{RESULT_AGE_PREFIX}{int(stored_at):016d}:{admission_id}'
+
+
+def write_result(conn, admission_id, result, *, user_message):
+    stamp = time.time()
+    value = stored_result(result, user_message=user_message, stored_at=stamp)
+    conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
+                 (RESULT_PREFIX + admission_id, _json(value)))
+    conn.execute("INSERT OR IGNORE INTO state_meta(key,value) VALUES(?, 'null')",
+                 (result_age_key(stamp, admission_id),))
 
 
 def compact_result(result, *, user_message=None):

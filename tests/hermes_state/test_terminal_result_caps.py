@@ -1,0 +1,354 @@
+"""Terminal admission results are capped at write time and stripped after the retry horizon.
+
+A terminal result keeps what admission and recovery read (``final_response``, ``usage``,
+``persisted_turn``) instead of the full cumulative transcript. ``stored_at`` starts the 7-day
+clock. Rows written before it are left for the held backfill.
+"""
+import json
+import time
+
+import pytest
+
+import hermes_cli.maintenance_window
+import hermes_state_runtime as rt
+from gateway.session_results import admission_result, retain_result
+from hermes_state import SessionDB
+from hermes_state_mutation_retirement import (
+    RETRY_HORIZON_S,
+    strip_expired_results,
+)
+from hermes_state_terminal import (
+    MESSAGE_CONTENT_CAP,
+    RESULT_PREFIX,
+    RESULT_ROW_CAP,
+    result_age_key,
+    load_result,
+    stored_result,
+)
+from tests.fakes.runtime_owner import begin_runtime_epoch as _begin_owned_runtime_epoch
+
+REPLY = 'the exact reply'
+
+
+def _result(messages, **extra):
+    return {'result': {'final_response': REPLY, 'messages': messages, **extra},
+            'usage': {'tokens_in': 1, 'tokens_out': 2}}
+
+
+def _tool_messages(count, size):
+    messages = [{'role': 'user', 'content': 'q'}]
+    for n in range(count):
+        messages.append({'role': 'assistant', 'content': '', 'tool_calls': [{'id': f'c{n}', 'type': 'function'}]})
+        messages.append({'role': 'tool', 'tool_call_id': f'c{n}', 'content': 'x' * size})
+    messages.append({'role': 'assistant', 'content': REPLY})
+    return messages
+
+
+def _row_size(value):
+    return len(json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode('utf-8'))
+
+
+def test_tool_content_is_capped_even_when_the_result_is_marked_a_turn_suffix():
+    value = stored_result(_result(_tool_messages(1, 200_000), _compressed=True, _messages_are_turn_suffix=True),
+                          user_message='q', stored_at=100.0)
+    tool = next(m for m in value['result']['messages'] if m['role'] == 'tool')
+    assert len(tool['content']) <= MESSAGE_CONTENT_CAP + 64
+    assert 'truncated' in tool['content']
+    assert value['result']['final_response'] == REPLY
+    assert value['stored_at'] == 100.0
+
+
+def test_multibyte_tool_content_and_an_oversized_user_row_are_bounded():
+    value = stored_result(_result([{'role': 'tool', 'content': '界' * 30_000}],
+                                  _messages_are_turn_suffix=True,
+                                  _turn_user_row={'role': 'user', 'api_content': 'x' * RESULT_ROW_CAP}),
+                          user_message='q', stored_at=100.0)
+    assert _row_size(value) <= RESULT_ROW_CAP
+    for message in value['result']['messages']:
+        assert len(message['content'].encode('utf-8')) <= MESSAGE_CONTENT_CAP
+
+
+def test_the_row_cap_drops_transcript_but_keeps_the_reply_usage_and_persisted_turn():
+    value = stored_result(_result(_tool_messages(200, 100_000), _messages_are_turn_suffix=True,
+                                  persisted_turn={'session_id': 's1', 'turn_id': 3}),
+                          user_message='q', stored_at=100.0)
+    assert _row_size(value) <= RESULT_ROW_CAP
+    decoded = load_result(json.dumps(value))
+    assert decoded['result']['final_response'] == REPLY
+    assert decoded['result']['persisted_turn'] == {'session_id': 's1', 'turn_id': 3}
+    assert decoded['usage'] == {'tokens_in': 1, 'tokens_out': 2}
+    assert decoded['result']['_messages_dropped'] > 0
+    _assert_every_tool_has_its_call(decoded['result']['messages'])
+
+
+def test_a_reply_that_alone_exceeds_the_cap_is_never_truncated():
+    # Exact retry serves final_response byte-exactly inside the horizon. The cap only sheds transcript.
+    big = 'r' * (RESULT_ROW_CAP * 2)
+    value = stored_result({'result': {'final_response': big, 'messages': [
+        {'role': 'user', 'content': 'q'}, {'role': 'assistant', 'content': big}],
+        '_messages_are_turn_suffix': True}, 'usage': {}}, user_message='q', stored_at=100.0)
+    assert load_result(json.dumps(value))['result']['final_response'] == big
+    assert load_result(json.dumps(value))['result']['messages'] == []
+
+
+def _assert_every_tool_has_its_call(messages):
+    calls = {c['id'] for m in messages if m.get('role') == 'assistant' for c in m.get('tool_calls') or []}
+    assert all(m['tool_call_id'] in calls for m in messages if m.get('role') == 'tool')
+
+
+def test_a_row_over_the_cap_first_shrinks_tool_outputs_and_keeps_every_message():
+    value = stored_result(_result(_tool_messages(40, 100_000), _messages_are_turn_suffix=True),
+                          user_message='q', stored_at=100.0)
+    assert _row_size(value) <= RESULT_ROW_CAP
+    assert '_messages_dropped' not in value['result']
+    assert len(value['result']['messages']) == 82
+
+
+def test_a_compression_snapshot_is_shortened_never_cut_from_the_front():
+    snapshot = [{'role': 'user', 'content': 'SUMMARY-OF-REWRITTEN-PREFIX'}] + _tool_messages(200, 100_000)[1:]
+    value = stored_result(_result(snapshot, _compressed=True, _messages_are_turn_suffix=True),
+                          user_message='q', stored_at=100.0)
+    messages = load_result(json.dumps(value))['result']['messages']
+    assert messages[0]['content'] == 'SUMMARY-OF-REWRITTEN-PREFIX'
+    assert _row_size(value) <= RESULT_ROW_CAP
+    _assert_every_tool_has_its_call(messages)
+
+
+def test_the_chained_responses_history_stays_valid_after_the_cap():
+    from gateway.platforms.api_server import APIServerAdapter
+    value = stored_result(_result(_tool_messages(200, 100_000), _messages_are_turn_suffix=True),
+                          user_message='q', stored_at=100.0)
+    decoded = load_result(json.dumps(value))
+    history = APIServerAdapter._build_response_conversation_history([], 'q', decoded['result'], REPLY)
+    _assert_every_tool_has_its_call(history)
+    assert history[-1]['content'] == REPLY
+
+
+def _settle(db, epoch, sid, aid, messages):
+    db.create_session(sid, source='api_server')
+    rt.admit_session_input(db, epoch=epoch, principal_id='api', session_id=sid, request_id=aid,
+                           payload={'text': 'input'})
+    row = rt.claim_session_input(db, epoch=epoch, session_id=sid)
+    retain_result(db, epoch=epoch, row=row, result=_result(messages, _messages_are_turn_suffix=True))
+    return row['admission_id']
+
+
+def _raw(db, admission_id):
+    with db._read_ctx() as conn:
+        return json.loads(conn.execute('SELECT value FROM state_meta WHERE key=?',
+                                       (RESULT_PREFIX + admission_id,)).fetchone()[0])
+
+
+def _put(db, admission_id, value):
+    db._execute_write(lambda conn: conn.execute('UPDATE state_meta SET value=? WHERE key=?',
+                                                (json.dumps(value), RESULT_PREFIX + admission_id)))
+
+
+def _age(db, admission_id, seconds):
+    value = _raw(db, admission_id)
+    old_key = result_age_key(value['stored_at'], admission_id)
+    value['stored_at'] = time.time() - seconds
+    _put(db, admission_id, value)
+    new_key = result_age_key(value['stored_at'], admission_id)
+    assert db._execute_write(lambda conn: conn.execute(
+        'UPDATE state_meta SET key=? WHERE key=?', (new_key, old_key)).rowcount) == 1
+
+
+def _strip(db, limit=50):
+    return db._execute_write(lambda conn: strip_expired_results(conn, limit=limit))
+
+
+def test_settlement_stamps_stored_at_and_serves_the_reply(tmp_path):
+    with SessionDB(tmp_path / 'state.db') as db:
+        epoch = _begin_owned_runtime_epoch(db, instance_id='owner')
+        aid = _settle(db, epoch, 's1', 'a1', _tool_messages(1, 50))
+        assert abs(_raw(db, aid)['stored_at'] - time.time()) < 60
+        assert admission_result(db, aid)['result']['final_response'] == REPLY
+
+
+def test_strip_removes_only_expired_transcripts_and_keeps_the_reply(tmp_path):
+    with SessionDB(tmp_path / 'state.db') as db:
+        epoch = _begin_owned_runtime_epoch(db, instance_id='owner')
+        old = _settle(db, epoch, 's-old', 'a-old', _tool_messages(2, 100))
+        _age(db, old, RETRY_HORIZON_S + 60)
+        new = _settle(db, epoch, 's-new', 'a-new', _tool_messages(2, 100))
+        legacy = _settle(db, epoch, 's-legacy', 'a-legacy', _tool_messages(2, 100))
+        value = _raw(db, legacy)
+        del value['stored_at']  # written before the stamp existed: the held backfill owns it
+        _put(db, legacy, value)
+
+        assert _strip(db) == (1, True)
+
+        stripped = _raw(db, old)
+        assert stripped['result']['messages'] == []
+        assert '_turn_user_row' not in stripped['result']
+        assert stripped['stored_at']
+        assert admission_result(db, old)['result']['final_response'] == REPLY
+        assert admission_result(db, old)['usage'] == {'tokens_in': 1, 'tokens_out': 2}
+        assert _raw(db, new)['result']['messages']
+        assert _raw(db, legacy)['result']['messages']
+        assert _strip(db) == (0, True)
+
+
+def test_strip_is_batched_and_resumes_with_the_next_due_entry(tmp_path):
+    with SessionDB(tmp_path / 'state.db') as db:
+        epoch = _begin_owned_runtime_epoch(db, instance_id='owner')
+        ids = [_settle(db, epoch, f's-{n}', f'a-{n}', _tool_messages(1, 50)) for n in range(3)]
+        for aid in ids:
+            _age(db, aid, RETRY_HORIZON_S + 60)
+
+        assert _strip(db, limit=1) == (1, False)
+        total, done = 1, False
+        while not done:
+            stripped, done = _strip(db, limit=1)
+            total += stripped
+        assert total == 3
+        assert all(_raw(db, aid)['result']['messages'] == [] for aid in ids)
+
+
+@pytest.mark.parametrize('window_open', [False, True])
+def test_the_prune_pass_strips_live_results_only_inside_the_deletion_window(tmp_path, monkeypatch, window_open):
+    monkeypatch.setattr(hermes_cli.maintenance_window, 'deletion_window_open', lambda: window_open)
+    with SessionDB(tmp_path / 'state.db') as db:
+        epoch = _begin_owned_runtime_epoch(db, instance_id='owner')
+        aid = _settle(db, epoch, 's-old', 'a-old', _tool_messages(1, 100))
+        _age(db, aid, RETRY_HORIZON_S + 60)
+
+        db.prune_sessions(older_than_days=None, within_deletion_window=window_open)
+
+        assert (_raw(db, aid)['result']['messages'] == []) is window_open
+
+
+def test_a_new_row_over_the_cap_is_still_stripped(tmp_path):
+    with SessionDB(tmp_path / 'state.db') as db:
+        epoch = _begin_owned_runtime_epoch(db, instance_id='owner')
+        aid = _settle(db, epoch, 's-big', 'a-big', _tool_messages(1, 50))
+        value = _raw(db, aid)
+        value['result']['final_response'] = value['result']['messages'][-1]['content'] = 'r' * (RESULT_ROW_CAP + 1)
+        _put(db, aid, value)
+        _age(db, aid, RETRY_HORIZON_S + 60)
+        assert _strip(db) == (1, True)
+        assert _raw(db, aid)['result']['messages'] == []
+        assert len(_raw(db, aid)['result']['final_response']) == RESULT_ROW_CAP + 1
+
+
+def test_an_old_multi_megabyte_row_is_passed_over_unread(tmp_path):
+    with SessionDB(tmp_path / 'state.db') as db:
+        epoch = _begin_owned_runtime_epoch(db, instance_id='owner')
+        aid = _settle(db, epoch, 's-old', 'a-old', _tool_messages(1, 50))
+        value = _raw(db, aid)
+        db._execute_write(lambda conn: conn.execute('DELETE FROM state_meta WHERE key=?',
+                             (result_age_key(value.pop('stored_at'), aid),)))
+        value['result']['messages'][1]['content'] = 'x' * (3 * 1024**2)
+        _put(db, aid, value)
+        assert _strip(db) == (0, True)
+        assert _raw(db, aid)['result']['messages']
+
+
+def test_a_late_settling_turn_does_not_block_expiry(tmp_path):
+    with SessionDB(tmp_path / 'state.db') as db:
+        epoch = _begin_owned_runtime_epoch(db, instance_id='owner')
+        db.create_session('s-slow', source='api_server')
+        rt.admit_session_input(db, epoch=epoch, principal_id='api', session_id='s-slow', request_id='slow',
+                               payload={'text': 'input'})
+        slow = rt.claim_session_input(db, epoch=epoch, session_id='s-slow')  # started, settles last
+        later = _settle(db, epoch, 's-later', 'later', _tool_messages(1, 50))
+        _age(db, later, RETRY_HORIZON_S + 60)
+        assert _strip(db) == (1, True)  # a slow or abandoned turn cannot hold back other sessions
+        retain_result(db, epoch=epoch, row=slow, result=_result(_tool_messages(1, 50), _messages_are_turn_suffix=True))
+        _age(db, slow['admission_id'], RETRY_HORIZON_S + 60)
+        assert _strip(db) == (1, True)
+
+
+def test_window_closing_at_writer_acquisition_leaves_work_for_tomorrow(tmp_path, monkeypatch):
+    from hermes_state_mutation_retirement import strip_expired_results_paced
+    with SessionDB(tmp_path / 'state.db') as db:
+        epoch = _begin_owned_runtime_epoch(db, instance_id='owner')
+        aid = _settle(db, epoch, 's1', 'a1', _tool_messages(1, 50))
+        _age(db, aid, RETRY_HORIZON_S + 60)
+        checks = iter((True, False))
+        assert strip_expired_results_paced(db, window_open=lambda: next(checks)) == 0
+        assert _raw(db, aid)['result']['messages']
+        assert _strip(db) == (1, True)
+
+
+def test_a_long_cron_answer_keeps_every_recovery_field_when_the_transcript_is_shed():
+    # A cron settlement stores the answer twice (final_response and cron_result[2]); an answer
+    # past half the row cap forces the last-resort outcome, which must keep what recovery reads.
+    answer = 'a' * (RESULT_ROW_CAP // 2 + 1024)
+    cron_result = [True, 'out', answer, None]
+    value = stored_result({'result': {
+        'final_response': answer, 'messages': _tool_messages(20, 100_000)[:-1] + [{'role': 'assistant', 'content': answer}],
+        'cron_result': cron_result, 'cron_job_flags': {'quota_hold': True}, 'completed': True, 'failed': False,
+        'interrupted': True, 'interrupt_message': 'Gateway restarting', '_messages_are_turn_suffix': True,
+    }, 'usage': {}}, user_message='q', stored_at=100.0)
+    decoded = load_result(json.dumps(value))['result']
+    assert decoded['final_response'] == answer
+    assert decoded['cron_result'] == cron_result
+    assert decoded['cron_job_flags'] == {'quota_hold': True}
+    assert decoded['interrupt_message'] == 'Gateway restarting'
+
+
+def test_the_compressor_assistant_summary_after_a_protected_head_survives_the_row_cap():
+    # protect_first_n leaves a head ending in an assistant row, so _summary_placement writes the
+    # summary as an assistant row behind it, not as a leading user row.
+    head = [{'role': 'system', 'content': 'sys'}, {'role': 'user', 'content': 'first ask'},
+            {'role': 'assistant', 'content': 'first answer'}]
+    summary = {'role': 'assistant', 'content': 'SUMMARY-OF-REWRITTEN-PREFIX', '_compressed_summary': True}
+    snapshot = head + [summary] + _tool_messages(200, 100_000)
+    value = stored_result(_result(snapshot, _compressed=True, _messages_are_turn_suffix=True),
+                          user_message='q', stored_at=100.0)
+    messages = load_result(json.dumps(value))['result']['messages']
+    assert _row_size(value) <= RESULT_ROW_CAP
+    assert any(m.get('content') == 'SUMMARY-OF-REWRITTEN-PREFIX' for m in messages)
+    assert value['result']['_messages_dropped'] > 0
+    _assert_every_tool_has_its_call(messages)
+
+
+def test_a_summary_merged_into_a_tool_calling_row_keeps_its_call_group():
+    merged = {'role': 'assistant', 'content': 'prior\n\nSUMMARY', '_compressed_summary': True,
+              'tool_calls': [{'id': 'm0', 'type': 'function'}]}
+    snapshot = [{'role': 'user', 'content': 'q'}, merged, {'role': 'tool', 'tool_call_id': 'm0', 'content': 'r'}] \
+        + _tool_messages(200, 100_000)[1:]
+    value = stored_result(_result(snapshot, _compressed=True, _messages_are_turn_suffix=True),
+                          user_message='q', stored_at=100.0)
+    messages = load_result(json.dumps(value))['result']['messages']
+    assert _row_size(value) <= RESULT_ROW_CAP
+    assert messages[1]['content'] == 'prior\n\nSUMMARY'
+    assert messages[2] == {'role': 'tool', 'tool_call_id': 'm0', 'content': 'r'}
+    _assert_every_tool_has_its_call(messages)
+
+
+def test_the_tool_pass_keeps_the_general_cap_on_assistant_and_user_rows():
+    # The first pass is over the row cap, so tool output is tightened. Non-tool rows must stay
+    # within MESSAGE_CONTENT_CAP, except the closing reply, which is kept by reference.
+    messages = [{'role': 'user', 'content': 'u' * 100_000},
+                {'role': 'assistant', 'content': 'n' * 100_000}] + _tool_messages(30, 100_000)[1:]
+    value = stored_result(_result(messages, _messages_are_turn_suffix=True), user_message='q', stored_at=100.0)
+    assert _row_size(value) <= RESULT_ROW_CAP
+    assert '_messages_dropped' not in value['result']
+    for message in value['result']['messages']:
+        if isinstance(message.get('content'), str):
+            assert len(message['content'].encode('utf-8')) <= MESSAGE_CONTENT_CAP
+    assert load_result(json.dumps(value))['result']['messages'][-1]['content'] == REPLY
+
+
+def test_lone_surrogates_in_tool_output_do_not_abort_the_row():
+    # surrogateescape reads put U+DC80.. in tool output; capping must not raise, or settlement rolls back.
+    messages = _tool_messages(2, 50)
+    messages[2]['content'] = 'a\udc80b' * 20_000
+    value = stored_result(_result(messages, _messages_are_turn_suffix=True), user_message='q', stored_at=100.0)
+    assert value['result']['final_response'] == REPLY
+    assert len(json.dumps(value, ensure_ascii=False).encode('utf-8', errors='replace')) < RESULT_ROW_CAP
+
+
+def test_the_last_resort_row_keeps_session_usage_and_a_tool_row_summary():
+    merged = {'role': 'tool', 'tool_call_id': 'm0', 'content': 'TOOL-ROW-SUMMARY', '_compressed_summary': True}
+    snapshot = [{'role': 'user', 'content': 'q'}, merged] + _tool_messages(200, 100_000)[1:]
+    row = _result(snapshot, _compressed=True, _messages_are_turn_suffix=True, cron_result=[True, 'o', 'a' * 140_000, None],
+                  cron_job_flags={'pad': 'b' * 140_000})
+    row['session_usage'] = {'total': 7}
+    value = stored_result(row, user_message='q', stored_at=100.0)
+    assert value['session_usage'] == {'total': 7}
+    assert any(m.get('content') == 'TOOL-ROW-SUMMARY' for m in value['result']['messages'])
+    assert not any(m.get('role') == 'tool' for m in value['result']['messages'])
