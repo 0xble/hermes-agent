@@ -990,21 +990,9 @@ class SessionDB(
         conn = self._get_read_conn(warn=not wait)
         if conn is not None or not wait:
             return conn
-        deadline = time.monotonic() + _readpool._READ_POOL_WAIT_S
-        while self._read_path_open() and _fd_headroom_ok():
-            notified = _readpool.wait_for_slot_since(generation, deadline - time.monotonic())
-            generation = _readpool.slot_generation()
-            if not self._read_path_open():
-                return None
-            try:
-                return self._read_pool.get_nowait()
-            except queue.Empty:
-                pass
-            conn = self._get_read_conn(warn=False)
-            if conn is not None:
-                return conn
-            if not notified or time.monotonic() >= deadline:
-                break
+        conn = _readpool.wait_for_read_conn(self, generation)
+        if conn is not None:
+            return conn
         if self._read_path_open():  # closed or backing off is not saturation
             note_read_pool_exhausted(self.db_path)
         return None
@@ -1060,6 +1048,10 @@ class SessionDB(
             yield pinned
             return
         lease = self._thread_read_conn
+        held_writer = getattr(lease, "writer", None)
+        if held_writer is not None:  # nested read inside a degraded read: the writer lock is already ours
+            yield held_writer
+            return
         active = getattr(lease, "conn", None)
         if active is not None:  # nested read on this thread: same reader, no second permit
             lease.depth += 1
@@ -1104,14 +1096,20 @@ class SessionDB(
                     self._reopen_after_close_locked(context="read")
                 conn = cast(sqlite3.Connection, self._conn)
                 if self._wal_active or self.read_only:  # WAL: no SHARED-lock wait; ro: opened with the read budget
-                    yield conn
+                    lease.writer = conn
+                    try:
+                        yield conn
+                    finally:
+                        lease.writer = None
                     return
                 # DELETE-mode writer connection: wait out a sibling's commit like a pooled reader would.
                 previous_ms = conn.execute("PRAGMA busy_timeout").fetchone()[0]
                 conn.execute(f"PRAGMA busy_timeout={int(_READ_BUSY_TIMEOUT_S * 1000)}")
+                lease.writer = conn
                 try:
                     yield conn
                 finally:
+                    lease.writer = None
                     with suppress(sqlite3.Error):
                         conn.execute(f"PRAGMA busy_timeout={int(previous_ms)}")
             finally:

@@ -174,3 +174,48 @@ def test_a_slot_returned_before_the_wait_is_not_lost():
     seen = readpool.slot_generation()
     readpool.notify_slot_returned()
     assert readpool.wait_for_slot_since(seen, 0.0) is True
+
+
+def test_nested_read_inside_a_degraded_read_reuses_the_writer_instead_of_deadlocking(db, monkeypatch):
+    held = _hold_every_reader(db)
+    monkeypatch.setattr(readpool, "_READ_POOL_WAIT_S", 0.05)
+    result = []
+
+    def outer_then_nested():
+        with db._read_ctx() as outer:
+            with db._read_ctx() as inner:
+                result.append(inner is outer)
+
+    worker = threading.Thread(target=outer_then_nested, daemon=True)
+    worker.start()
+    worker.join(timeout=5.0)
+    try:
+        assert not worker.is_alive(), "nested read on the degraded path hung on the writer lock"
+        assert result == [True]
+    finally:
+        for conn in held:
+            db._return_read_conn(conn)
+
+
+def test_a_slot_returned_during_the_last_attempt_is_retried_after_the_deadline(db, monkeypatch):
+    held = _hold_every_reader(db)
+    spare = held.pop()
+    monkeypatch.setattr(readpool, "_READ_POOL_WAIT_S", 0.0)
+    generation = readpool.slot_generation()
+    db._return_read_conn(spare)  # returned after the caller captured ``generation``, past the deadline
+    try:
+        conn = readpool.wait_for_read_conn(db, generation)
+        assert conn is not None
+        db._return_read_conn(conn)
+    finally:
+        for conn in held:
+            db._return_read_conn(conn)
+
+
+def test_refused_process_permit_does_not_wake_its_own_waiter(db, monkeypatch):
+    budget = db._read_budget
+    monkeypatch.setattr(budget, "_acquire_process_permit", lambda: False)
+    monkeypatch.setattr(readpool, "_fd_headroom_ok", lambda: True)
+    before = readpool.slot_generation()
+    assert budget.acquire(db) is False
+    assert readpool.slot_generation() == before

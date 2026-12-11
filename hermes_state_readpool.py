@@ -6,6 +6,7 @@ their permit and are reclaimable across peers on the same path."""
 import errno
 import logging
 import os
+import queue
 import threading
 import time
 import weakref
@@ -245,8 +246,9 @@ class _PathReadBudget:
             return False
         if self._acquire_process_permit():
             return True
+        # No wakeup here: nothing became free (the path permit was free before this attempt), and
+        # notifying would wake this caller's own overflow wait into a spin.
         self.permits.release()
-        notify_slot_returned()
         return False
 
     def release(self) -> None:
@@ -384,3 +386,31 @@ def close_loop_reader_if_closed(db: "SessionDB") -> None:
     if conn is not None:
         db._close_conn_logged(conn, "loop reader")
 
+
+
+def wait_for_read_conn(db: "SessionDB", generation: int) -> "Optional[sqlite3.Connection]":
+    """Wait up to ``_READ_POOL_WAIT_S`` for a pooled reader or permit after a miss; None on timeout.
+    ``generation`` was read before the caller's last attempt, and each loop re-reads it before its own
+    attempt, so a slot returned mid-attempt is retried (one zero-timeout grace pass past the deadline)
+    instead of dropped."""
+    deadline = time.monotonic() + _READ_POOL_WAIT_S
+    grace_used = False
+    while db._read_path_open() and _fd_headroom_ok():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            if grace_used:
+                break
+            grace_used = True
+        if not wait_for_slot_since(generation, max(remaining, 0.0)):
+            break
+        generation = slot_generation()
+        if not db._read_path_open():
+            return None
+        try:
+            return db._read_pool.get_nowait()
+        except queue.Empty:
+            pass
+        conn = db._get_read_conn(warn=False)
+        if conn is not None:
+            return conn
+    return None
