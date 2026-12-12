@@ -328,6 +328,20 @@ def test_measure_in_blobless_clone_fetches_snapshot_blobs_in_one_pack(tmp_path):
     assert _pack_count(clone) - before == 1
 
 
+def test_batch_measures_the_same_bytes_as_individual_reads(tmp_path):
+    repo, _ = _repo(tmp_path)
+    files = {f"pkg/space {i}.py": f"X = {i}\n" for i in range(257)}
+    files["pkg/empty.py"] = ""
+    files["pkg/bom.py"] = "\ufefftext = 'café'\n"
+    head = _commit(repo, files)
+    (repo / "pkg/bom.py").write_text("dirty", encoding="utf-8")
+    actual = gitio.read_files(repo, head, list(files))
+    assert actual == {p: text.removeprefix("\ufeff") for p, text in files.items()}
+    for path in ("pkg/space 256.py", "pkg/empty.py", "pkg/bom.py"):
+        assert actual[path] == gitio.read_file(repo, head, path)
+    assert gitio.read_files(repo, None, ["pkg/bom.py"]) == {"pkg/bom.py": "dirty"}
+
+
 def test_prefetch_hydrates_exactly_the_requested_paths(tmp_path):
     """Nested dirs and glob characters are literal paths; unrequested siblings stay absent."""
     wanted = ["pkg/sub/deep/a.py", "pkg/[x]*.py", "pkg/sp ace.py"]

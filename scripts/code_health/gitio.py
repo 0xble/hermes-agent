@@ -6,6 +6,7 @@ through the same functions so base and head are measured identically.
 
 from __future__ import annotations
 
+import io
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -218,6 +219,34 @@ def read_file(repo: Path, tree: str | None, path: str) -> str | None:
         return None
     # Same decoding as the working-tree read: a BOM must not make the two sides disagree.
     return proc.stdout.decode("utf-8-sig", errors="replace")
+
+
+def read_files(repo: Path, tree: str | None, paths: list[str]) -> dict[str, str]:
+    """Read the same blobs as read_file, without a subprocess for every source file."""
+    if tree is None:
+        return {p: text for p in paths if (text := read_file(repo, tree, p)) is not None}
+    contents: dict[str, str] = {}
+    for offset in range(0, len(paths), 256):
+        batch = paths[offset:offset + 256]
+        queries = b"".join(f"{tree}:{path}\0".encode() for path in batch)
+        proc = subprocess.run(["git", "cat-file", "--batch", "-z"], cwd=repo, input=queries,
+                              capture_output=True, timeout=120, check=False)
+        if proc.returncode:
+            # Older Git installations lack NUL-delimited batch input.
+            contents.update({p: text for p in batch if (text := read_file(repo, tree, p)) is not None})
+            continue
+        stream = io.BytesIO(proc.stdout)
+        for path in batch:
+            header = stream.readline().split()
+            if len(header) != 3 or header[1] != b"blob":
+                raise ValueError(f"Expected a source blob at {tree}:{path}")
+            data = stream.read(int(header[2]))
+            if stream.read(1) != b"\n":
+                raise ValueError(f"Truncated source blob at {tree}:{path}")
+            contents[path] = data.decode("utf-8-sig", errors="replace")
+        if stream.read(1):
+            raise ValueError("Unexpected trailing data from git cat-file")
+    return contents
 
 
 def tracked_files(repo: Path, tree: str | None) -> list[str]:
