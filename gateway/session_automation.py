@@ -462,6 +462,11 @@ def automation_notification_metadata(metadata):
         if not isinstance(blocker, str) or not blocker:
             raise RuntimeStoreError('invalid_params')
         stamp['background_completion_blocker'] = blocker
+        key = metadata.get('background_completion_blocker_key')
+        if key is not None:
+            if not isinstance(key, str) or not key:
+                raise RuntimeStoreError('invalid_params')
+            stamp['background_completion_blocker_key'] = key
     return stamp
 
 
@@ -505,7 +510,7 @@ _AUTOMATION_METADATA = frozenset({'gateway_session_key', 'gateway_session_id', '
     'turn_author', 'notification_origin', 'original_trigger_message_id', 'notification_category',
     'display_kind', 'display_text', 'gateway_proven_session_id', 'gateway_completion_ids', 'heartbeat_tick',
     'delegation_retry_notice', 'completion_wakes_parent', 'completion_resumes_parent', 'requester_user_id',
-    'background_completion_blocker'})
+    'background_completion_blocker', 'background_completion_blocker_key'})
 
 
 def admission_display(payload):
