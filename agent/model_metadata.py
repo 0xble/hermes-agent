@@ -304,7 +304,7 @@ DEFAULT_CONTEXT_LENGTHS = {
     "claude": 200000,  # catch-all for older Claude models
     # OpenAI direct-API windows (Codex OAuth has its own caps). 5.4-nano/-mini are 400k, not 1.05M;
     # gpt-5.3-codex-spark is OAuth-only and listed so "gpt-5" (400k) doesn't win.
-    "gpt-6.2-astra": 1050000, "gpt-6.2-sol": 1050000,
+    "gpt-6.3-astra": 1050000, "gpt-6.2-astra": 1050000, "gpt-6.2-sol": 1050000,  # 6.3: OpenRouter + Nous Portal live 2026-12-11
     "gpt-6-astra": 1050000,  # also matches -pro (verified live on OpenRouter)
     "gpt-6.1-sol": 1050000, "gpt-6.1-terra": 1050000,  # Sol -pro too; both live on OpenRouter (Terra also Nous Portal, 2026-10-26)
     "gpt-6-sol": 1050000, "gpt-6-luna": 1050000,  # -pro too (OpenRouter live 2026-09-22)

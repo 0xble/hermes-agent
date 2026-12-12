@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updated_at": "2026-11-19T11:17:17Z",
+  "updated_at": "2026-12-12T14:07:15Z",
   "metadata": {
     "source": "hermes-agent repo",
     "docs": "https://hermes-agent.nousresearch.com/docs/reference/model-catalog"
@@ -58,6 +58,10 @@
         },
         {
           "id": "anthropic/claude-haiku-4.5",
+          "description": ""
+        },
+        {
+          "id": "openai/gpt-6.3-astra",
           "description": ""
         },
         {
@@ -366,6 +370,9 @@
         },
         {
           "id": "anthropic/claude-haiku-4.5"
+        },
+        {
+          "id": "openai/gpt-6.3-astra"
         },
         {
           "id": "openai/gpt-6.2-astra"
