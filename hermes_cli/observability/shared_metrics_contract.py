@@ -172,7 +172,7 @@ BRIDGE_TOOL_NAMES = frozenset({"tool_call", "tool_describe", "tool_search"})
 # core for their catalog plugins. v4 only adds values, and rows older releases saved with these names must still
 # package; recording maps through the live sets (tool_metric_name, toolset_metric_name).
 RETIRED_TOOL_NAMES = frozenset({
-    "react_to_message", "setup_choose", "start_chat",
+    "compact_context", "react_to_message", "setup_choose", "start_chat",
     "browser_back", "browser_click", "browser_console", "browser_get_images", "browser_navigate",
     "browser_press", "browser_scroll", "browser_snapshot", "browser_type", "browser_vision",
     "browser_vault_enter_code", "browser_vault_fill", "browser_vault_list", "browser_vault_save_login",
@@ -180,7 +180,7 @@ RETIRED_TOOL_NAMES = frozenset({
     "spotify_albums", "spotify_devices", "spotify_library", "spotify_playback", "spotify_playlists",
     "spotify_queue", "spotify_search", "yb_query_group_info", "yb_query_group_members", "yb_search_sticker",
     "yb_send_dm", "yb_send_sticker"})
-RETIRED_TOOLSET_NAMES = frozenset({"hermes-yuanbao", "setup", "spotify", "start_chat", "yuanbao"})
+RETIRED_TOOLSET_NAMES = frozenset({"compression", "hermes-yuanbao", "setup", "spotify", "start_chat", "yuanbao"})
 _LIVE_TOOL_NAMES = BUILTIN_TOOL_NAMES | BRIDGE_TOOL_NAMES | {"connector", "mcp", "plugin", "unknown"}
 TOOL_NAMES = _LIVE_TOOL_NAMES | RETIRED_TOOL_NAMES
 TOOL_ERROR_CLASSES = frozenset({

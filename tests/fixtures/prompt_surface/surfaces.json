@@ -5,7 +5,7 @@
       "stable": 1829,
       "volatile": 1268
     },
-    "tool_tokens": 14963,
+    "tool_tokens": 14616,
     "tools": [
       "browser_back",
       "browser_cdp",
@@ -27,7 +27,6 @@
       "browser_vault_list",
       "browser_vision",
       "clarify",
-      "compact_context",
       "delegate_task",
       "execute_code",
       "memory",
@@ -53,7 +52,7 @@
       "stable": 1225,
       "volatile": 1268
     },
-    "tool_tokens": 14963,
+    "tool_tokens": 14616,
     "tools": [
       "browser_back",
       "browser_cdp",
@@ -75,7 +74,6 @@
       "browser_vault_list",
       "browser_vision",
       "clarify",
-      "compact_context",
       "delegate_task",
       "execute_code",
       "memory",
@@ -101,7 +99,7 @@
       "stable": 1646,
       "volatile": 1267
     },
-    "tool_tokens": 14963,
+    "tool_tokens": 14616,
     "tools": [
       "browser_back",
       "browser_cdp",
@@ -123,7 +121,6 @@
       "browser_vault_list",
       "browser_vision",
       "clarify",
-      "compact_context",
       "delegate_task",
       "execute_code",
       "memory",
@@ -149,7 +146,7 @@
       "stable": 2392,
       "volatile": 1265
     },
-    "tool_tokens": 15118,
+    "tool_tokens": 14772,
     "tools": [
       "browser_back",
       "browser_cdp",
@@ -171,7 +168,6 @@
       "browser_vault_list",
       "browser_vision",
       "clarify",
-      "compact_context",
       "delegate_task",
       "execute_code",
       "memory",
@@ -197,7 +193,7 @@
       "stable": 1225,
       "volatile": 1268
     },
-    "tool_tokens": 14963,
+    "tool_tokens": 14616,
     "tools": [
       "browser_back",
       "browser_cdp",
@@ -219,7 +215,6 @@
       "browser_vault_list",
       "browser_vision",
       "clarify",
-      "compact_context",
       "delegate_task",
       "execute_code",
       "memory",
@@ -245,7 +240,7 @@
       "stable": 1228,
       "volatile": 1269
     },
-    "tool_tokens": 14963,
+    "tool_tokens": 14616,
     "tools": [
       "browser_back",
       "browser_cdp",
@@ -267,7 +262,6 @@
       "browser_vault_list",
       "browser_vision",
       "clarify",
-      "compact_context",
       "delegate_task",
       "execute_code",
       "memory",
@@ -293,7 +287,7 @@
       "stable": 1495,
       "volatile": 1269
     },
-    "tool_tokens": 15235,
+    "tool_tokens": 14888,
     "tools": [
       "browser_back",
       "browser_cdp",
@@ -315,7 +309,6 @@
       "browser_vault_list",
       "browser_vision",
       "clarify",
-      "compact_context",
       "delegate_task",
       "execute_code",
       "memory",
@@ -341,7 +334,7 @@
       "stable": 1244,
       "volatile": 1269
     },
-    "tool_tokens": 15424,
+    "tool_tokens": 15077,
     "tools": [
       "browser_back",
       "browser_cdp",
@@ -363,7 +356,6 @@
       "browser_vault_list",
       "browser_vision",
       "clarify",
-      "compact_context",
       "delegate_task",
       "execute_code",
       "memory",
@@ -390,7 +382,7 @@
       "stable": 1388,
       "volatile": 1270
     },
-    "tool_tokens": 15462,
+    "tool_tokens": 15115,
     "tools": [
       "browser_back",
       "browser_cdp",
@@ -412,7 +404,6 @@
       "browser_vault_list",
       "browser_vision",
       "clarify",
-      "compact_context",
       "delegate_task",
       "execute_code",
       "memory",
