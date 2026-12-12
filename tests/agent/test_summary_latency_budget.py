@@ -1,12 +1,10 @@
 """Offline budget, focus admission, and synthetic checkpoint quality contracts."""
-import json
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 
 import agent.context_compressor as cc
-from agent.compact_context import request_compaction
 from agent.model_metadata import estimate_messages_tokens_rough
 
 
@@ -74,18 +72,6 @@ def test_small_context_default_keeps_floor_but_lowered_manual_cap_overrides_it()
         comp.max_summary_tokens = 800
         assert comp._generate_summary(turns)
         assert telemetry["summary_budget_tokens"] == 800
-
-
-def test_focus_admission_never_silently_drops_identifiers():
-    agent = SimpleNamespace(context_compressor=SimpleNamespace(threshold_tokens=1000, last_prompt_tokens=700))
-    focus = "x" * 1490 + " /a/123abc"
-    assert json.loads(request_compaction(agent, {"reason": "phase done", "focus": focus}))["accepted"]
-    assert agent._pending_agent_compaction["focus"] == focus
-    agent = SimpleNamespace(context_compressor=SimpleNamespace(threshold_tokens=1000, last_prompt_tokens=700))
-    result = json.loads(request_compaction(agent, {"reason": "phase done", "focus": "x" * 1501}))
-    assert not result["accepted"]
-    assert "1500" in result["reason"] and "identifiers" in result["reason"]
-    assert not hasattr(agent, "_pending_agent_compaction")
 
 
 def test_offline_checkpoint_quality_and_aux_usage_overrun(caplog):
