@@ -403,7 +403,6 @@ class TestContentStructuredArbitration:
         import tools.tool_result_storage as trs
         from tools.budget_config import DEFAULT_BUDGET, DEFAULT_MCP_RESULT_SIZE_CHARS
         monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
-        monkeypatch.setattr(trs, "_spillover_pruned_homes", set())
         handler = _mcp_handlers._make_tool_handler("test-server", "my-tool", 30.0, native_images=True)
         row = "| FY2027E | Revenue | 630.7 |\n"
 
