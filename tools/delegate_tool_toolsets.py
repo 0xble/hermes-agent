@@ -75,6 +75,46 @@ def _blocked_toolsets_for_role(role: str) -> list[str]:
         name for name, defn in TOOLSETS.items() if defn.get("tools") and set(defn.get("tools", ())).issubset(blocked_names)
     )
 
+def _grants_browser_tools(toolsets: List[str], disabled: List[str]) -> bool:
+    """True when the child's toolsets resolve to any ``browser_*`` tool after the deny list."""
+    resolved: set[str] = set()
+    for name in toolsets:
+        if name in TOOLSETS:
+            resolved.update(resolve_toolset(name, include_registry=False))
+    for name in disabled:
+        if name in TOOLSETS:
+            resolved.difference_update(resolve_toolset(name, include_registry=False))
+    return any(tool.startswith("browser_") for tool in resolved)
+
+
+def gate_browser_on_vision(
+    child_toolsets: List[str], child_disabled: List[str], requested: Optional[List[str]], *,
+    provider: str, model: str, requested_provider: str = "",
+) -> tuple[List[str], List[str]]:
+    """Keep browser work on vision-capable children.
+
+    Card and protected-date entry refuse screenshots, so a browser child that cannot see pixels
+    has no way to check the page and stalls. A model the catalog or config marks as not vision
+    capable (unknown stays allowed) either fails the spawn loudly when the browser was asked for
+    by name, or loses the inherited browser toolset.
+    """
+    if not _grants_browser_tools(child_toolsets, child_disabled):
+        return child_toolsets, child_disabled
+    from agent.image_routing import _lookup_supports_vision
+    from hermes_cli.config import load_config_readonly
+
+    if _lookup_supports_vision(provider, model, load_config_readonly(),
+                               requested_provider=requested_provider, allow_network=False) is not False:
+        return child_toolsets, child_disabled
+    if requested and "browser" in requested:
+        raise ValueError(
+            f"Subagent model {model!r} cannot see images, and delegated browser work needs a vision-capable "
+            "model: card and protected-field entry refuse screenshots, so a text-only browser subagent stalls. "
+            "Pick a vision-capable model for this task, or do the browser step in this session.")
+    logger.info("delegate_task: dropped the inherited browser toolset for text-only child model %s", model)
+    return [t for t in child_toolsets if t != "browser"], list(dict.fromkeys([*child_disabled, "browser"]))
+
+
 def _resolve_child_toolsets(
     parent_agent, toolsets: Optional[list[str]], effective_role: str
 ) -> tuple[list[str], list[str]]:

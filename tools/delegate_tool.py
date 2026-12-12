@@ -57,6 +57,7 @@ from tools.delegate_tool_tasks import (
 from tools.delegate_tool_tuning import pin_child_service_tier
 from tools.delegate_tool_toolsets import (
     DELEGATE_BLOCKED_TOOLS, _expand_parent_toolsets, _resolve_child_toolsets, _strip_blocked_tools,
+    gate_browser_on_vision,
 )
 from tools.delegate_tool_results import (
     _apply_summary_budget, _build_child_preserving_parent_tools, _run_child_lifecycle, _summarize_tool_arguments,
@@ -302,6 +303,9 @@ def _build_child_agent(
                 f"provider '{rt['provider']}' or a different endpoint (the parent switched since), so its "
                 "conversation cannot continue on the same backend. Spawn a new task instead."
             )
+        child_toolsets, child_disabled_toolsets = gate_browser_on_vision(
+            child_toolsets, child_disabled_toolsets, toolsets, provider=str(rt.get("provider") or ""),
+            model=str(rt.get("model") or ""), requested_provider=str(rt.get("requested_provider") or ""))
         child_route = dict(child_model=rt.get("model"), child_provider=rt.get("provider"),
                            child_base_url=rt.get("base_url"), child_api_key=rt.get("api_key"))
         rt["service_tier"] = override_service_tier or _resolve_child_service_tier(
