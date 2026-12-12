@@ -106,6 +106,39 @@ def test_unbound_worker_losses_past_the_retry_cap_are_charged(board):
     assert board.state("t_unbound_cap")["consecutive_failures"] == 1
 
 
+_DEADLINE_OUTPUT = ("Session: local-abc \u26a0\ufe0f No reply: the Hermes gateway restarted or became unavailable "
+                    "during this turn and did not return before the retry deadline. Pending worker writes "
+                    "remain in the local journal for explicit retry or authenticated adoption. Do not resend the turn.")
+
+
+def _bound_run(board, tid, output):
+    run_id = board.running(tid, claim_expires_in=900, heartbeat_age=30, worker_lost="managed_worker_failed")
+    lock = board.state(tid)["claim_lock"]
+    with board.conn:
+        kb._append_event(board.conn, tid, "worker_bound",
+                         {"pid": board.state(tid)["worker_pid"] + 1, "claim_lock": lock}, run_id=run_id)
+    log = kb.worker_log_path(tid)
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text(output + "\n", encoding="utf-8")
+    return run_id
+
+
+def test_a_bound_worker_whose_owner_never_answered_in_time_is_uncharged(board):
+    """The gateway stayed up but stalled past the worker's retry deadline: the host's loss, not the card's."""
+    run_id = _bound_run(board, "t_deadline", _DEADLINE_OUTPUT)
+    board.tick()
+    row, run = board.state("t_deadline"), board.run(run_id)
+    assert (row["status"], row["consecutive_failures"]) == ("ready", 0)
+    meta = json.loads(run["metadata"])
+    assert meta["infrastructure"] is True and meta["owner_deadline"] is True
+
+
+def test_a_bound_worker_loss_without_the_deadline_text_is_still_charged(board):
+    _bound_run(board, "t_plain_bound", "something else broke")
+    board.tick()
+    assert board.state("t_plain_bound")["consecutive_failures"] == 1
+
+
 def test_one_card_lost_to_ambiguous_eof_is_charged(board):
     run_id = board.running("t_eof", claim_expires_in=900, heartbeat_age=30, worker_lost="EOFError")
     board.conn.execute("UPDATE tasks SET consecutive_failures = 2 WHERE id = 't_eof'")
