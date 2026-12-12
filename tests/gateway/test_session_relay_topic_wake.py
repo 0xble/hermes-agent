@@ -651,3 +651,100 @@ async def test_a_decline_removes_a_route_whose_row_was_never_written(topic_gatew
     assert not result.accepted and result.settled and result.reason == "queue_full"
     assert runner.session_store.lookup_by_session_key(_topic_key(runner, source)) is None
     assert turns == [] and sent == []
+
+
+def _keyed(relay, key, text, correlation_id):
+    return relay.inject_message(text, session_key=key, await_dispatch=True,
+                                correlation_id=correlation_id).result(timeout=20)
+
+
+@pytest.mark.asyncio
+async def test_a_keyed_note_after_a_named_human_won_the_wake_route_is_admitted(topic_gateway):
+    """The wake's route stores a nameless origin; the human who then wrote there carries Telegram's
+    names. A note injected by session key is compared with that committed source, not the stored one."""
+    from gateway.platforms.event import MessageEvent
+    from gateway.run_plugin_injection import _plugin_admission
+    _runner, adapter, authority, relay, _desk, _source, sent, turns = topic_gateway
+    first = await asyncio.to_thread(_inject, relay, "first", correlation_id=CORR1)
+    await async_wait_until(lambda: len(turns) == 1, timeout=20, what="the wake")
+    await adapter.handle_message(MessageEvent(text="human", source=_named_source(adapter), message_id="h1"))
+    await async_wait_until(lambda: len(turns) == 2, timeout=20, what="the human turn")
+    result = await asyncio.to_thread(_keyed, relay, first.session_key, "keyed", CORR2)
+    assert result.accepted and result.reason == "adopted", result
+    await async_wait_until(lambda: len(turns) == 3, timeout=20, what="the keyed note")
+    rows = _rows(authority, authority.logical_owner(result.session_id))
+    assert _plugin_admission(next(row for row in rows if row["admission_id"] == result.admission_id))
+    assert not [item for item in sent if item[3] == 0]
+
+
+@pytest.mark.asyncio
+async def test_a_named_human_who_opened_the_route_but_not_yet_committed_does_not_refuse_the_wake(topic_gateway):
+    """The human's route open lands before the wake looks (an EMPTY route with names), their turn
+    commits after: the nameless origin is the same route, so the wake is admitted, not refused."""
+    runner, adapter, authority, relay, _desk, _source, sent, turns = topic_gateway
+    named = _named_source(adapter)
+    await asyncio.to_thread(runner.session_store.get_or_create_session, named)
+    result = await asyncio.to_thread(_inject, relay, "note", correlation_id=CORR1)
+    assert result.accepted and result.reason == "adopted", result
+    await async_wait_until(lambda: len(turns) == 1, timeout=20, what="the note")
+    assert _session_count(authority) == 1
+    assert len(_relay_rows(authority, result.session_id)) == 1
+    assert not [item for item in sent if item[3] == 0]
+
+
+@pytest.mark.asyncio
+async def test_a_wake_retried_by_session_key_is_admitted_once(topic_gateway):
+    """The wake's receipt was lost and relay now resolves the topic to its session key: the same
+    correlation and text are the same admission, so one turn runs."""
+    _runner, _adapter, authority, relay, _desk, _source, _sent, turns = topic_gateway
+    first = await asyncio.to_thread(_inject, relay, "note", correlation_id=CORR1)
+    await async_wait_until(lambda: len(turns) == 1, timeout=20, what="the wake")
+    again = await asyncio.to_thread(_keyed, relay, first.session_key, "note", CORR1)
+    assert again.accepted and again.admission_id == first.admission_id, again
+    other = await asyncio.to_thread(_keyed, relay, first.session_key, "other text", CORR1)
+    assert not other.accepted and other.settled and other.reason == "admission_conflict"
+    assert len(_rows(authority, authority.logical_owner(first.session_id))) == 1
+    assert [event.text for event in turns] == ["note"]
+
+
+@pytest.mark.asyncio
+async def test_a_wake_refused_while_the_writer_is_locked_still_reclaims_its_route(topic_gateway, monkeypatch):
+    """The authority's automation write raises the raw sqlite lock error (no ledger patience): the
+    delivery settles as refused, and the empty route goes back once the writer clears."""
+    import sqlite3
+    runner, _adapter, authority, relay, _desk, source, sent, turns = topic_gateway
+    locked = sqlite3.OperationalError("database is locked")
+
+    async def refuse(*args, **kwargs):
+        raise locked
+
+    original = authority.db.discard_unused_session
+    attempts = []
+
+    def discard_when_writable(session_id):
+        attempts.append(session_id)
+        if len(attempts) == 1:
+            raise locked
+        return original(session_id)
+
+    monkeypatch.setattr(authority, "admit_automation", refuse)
+    monkeypatch.setattr(authority.db, "discard_unused_session", discard_when_writable)
+    result = await asyncio.to_thread(_inject, relay, "note", correlation_id=CORR1)
+    assert not result.accepted and result.settled and result.reason == "storage_busy", result
+    await async_wait_until(lambda: runner.session_store.lookup_by_session_key(_topic_key(runner, source)) is None,
+                           timeout=20, what="the reclaimed route")
+    assert len(attempts) == 2 and turns == [] and sent == []
+
+
+@pytest.mark.asyncio
+async def test_an_unrelated_storage_error_leaves_the_delivery_indeterminate(topic_gateway, monkeypatch):
+    import sqlite3
+    runner, _adapter, authority, relay, _desk, source, _sent, _turns = topic_gateway
+
+    async def fail(*args, **kwargs):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(authority, "admit_automation", fail)
+    result = await asyncio.to_thread(_inject, relay, "note", correlation_id=CORR1)
+    assert not result.accepted and not result.settled
+    assert runner.session_store.lookup_by_session_key(_topic_key(runner, source)) is not None

@@ -474,7 +474,7 @@ class GatewayPluginInjectionMixin:
 
     async def _admit_plugin_injection(
         self, adapter, source: SessionSource, *, session_key: str, session_id: str, content: str,
-        plugin_id: str, pinned: bool = False, identity: Optional[str] = None,
+        plugin_id: str, pinned: bool = False,
     ) -> Optional[bool]:
         """Under a session authority, commit the plugin turn into the session's durable FIFO as a
         trusted producer admission (the heartbeat / completion seam) instead of running it on the
@@ -506,9 +506,16 @@ class GatewayPluginInjectionMixin:
         from hermes_state_runtime import RuntimeStoreError
         components = [_PLUGIN_PRODUCER, plugin_id, session_key, _REACTION_TAG, reaction_id] if reaction \
             else [_PLUGIN_PRODUCER, plugin_id, session_key, uuid.uuid4().hex]
-        # A caller that already owns the delivery's identity (a relay wake falling back to this lane)
-        # keeps it, so a retry is recognised instead of admitted as a new note.
-        identity = identity or json.dumps(components, separators=(",", ":"))
+        identity = json.dumps(components, separators=(",", ":"))
+        from gateway import session_relay_topic
+        if plugin_id == session_relay_topic.PRODUCER:
+            # A session-relay note into a Telegram DM topic keeps the wake's identity and the
+            # committed human turn's names, whichever route resolved it here.
+            source, relay_identity, settled = await session_relay_topic.keyed_route(
+                self, authority, delivery, session_key, session_id, content, source)
+            if settled is not None:
+                return settled
+            identity = relay_identity or identity
 
         event = MessageEvent(
             text=content, message_type=MessageType.TEXT, source=source, internal=True,
@@ -559,11 +566,9 @@ class GatewayPluginInjectionMixin:
 
     async def _dispatch_plugin_message_injection(
         self, *, session_key: str, content: str, plugin_id: str, plugin_home: Optional[Path] = None,
-        expected_session_id: Optional[str] = None, identity: Optional[str] = None,
-        source: Optional[SessionSource] = None,
+        expected_session_id: Optional[str] = None,
     ) -> bool:
-        """Route a plugin-triggered turn through the session's live adapter. *source* replaces the
-        stored origin for a caller that revalidated the route's committed source itself."""
+        """Route a plugin-triggered turn through the session's live adapter."""
         if not self._plugin_injection_accepting():
             from hermes_cli.plugin_injection import active_delivery
             if delivery := active_delivery():
@@ -588,7 +593,7 @@ class GatewayPluginInjectionMixin:
             entry = current_entry
 
         from gateway.session_identity import replace_source
-        source = replace_source(source or self._restored_source(entry))
+        source = replace_source(self._restored_source(entry))
         if source.platform == Platform.LOCAL:
             return await self._dispatch_plugin_local_injection(
                 source, entry, content=content, plugin_id=plugin_id, plugin_home=plugin_home,
@@ -618,8 +623,7 @@ class GatewayPluginInjectionMixin:
             async with self._plugin_injection_scope(source):
                 admitted = await self._admit_plugin_injection(
                     adapter, source, session_key=session_key, session_id=entry.session_id,
-                    content=content, plugin_id=plugin_id, pinned=expected_session_id is not None,
-                    identity=identity)
+                    content=content, plugin_id=plugin_id, pinned=expected_session_id is not None)
                 if admitted is not None:
                     return admitted
                 # True only on the adapter's admission receipt: a busy queue can refuse the event
