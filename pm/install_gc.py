@@ -33,6 +33,9 @@ LEGACY_INSTALL_GRACE_SECONDS = 3 * 24 * 60 * 60
 # A recorded install holding a generation created before leases existed cannot prove it is
 # unused: a reader may hold it without a lease. That case keeps the long, month-scale window.
 UNLEASEABLE_INSTALL_GRACE_SECONDS = 30 * 24 * 60 * 60
+# An install whose checkout still exists but has not been used for this long is a parked
+# worktree's cache. Without this bound installs grow with every worktree ever created.
+IDLE_INSTALL_GRACE_SECONDS = 7 * 24 * 60 * 60
 # An install is renamed to this prefix (outside the 16-hex key space) before it is deleted.
 _CONDEMNED_PREFIX = ".gc-"
 
@@ -148,14 +151,31 @@ def _has_unleaseable_generation(state: Path) -> bool:
         return True
 
 
+def _inside_releases(project_root: Path) -> bool:
+    releases = installs_root().parent / "releases"
+    try:
+        return releases.resolve() in project_root.resolve().parents
+    except OSError:
+        return True
+
+
 def _eligible(state: Path, record, known_keys: set[str],
               now: float, grace_seconds: float, legacy_grace_seconds: float,
-              unleaseable_grace_seconds: float = UNLEASEABLE_INSTALL_GRACE_SECONDS) -> bool:
+              unleaseable_grace_seconds: float = UNLEASEABLE_INSTALL_GRACE_SECONDS,
+              idle_grace_seconds: float = IDLE_INSTALL_GRACE_SECONDS) -> bool:
     if record is _INVALID_RECORD:
         return False
     if record is not None:
         project_root, last_used = record
-        if project_root.is_dir() or now - last_used < grace_seconds:
+        if project_root.is_dir() and _inside_releases(project_root):
+            # A release can serve for days without refreshing its record; its lifetime is
+            # owned by ``immutable_releases.retain``, and the install goes when the release does.
+            return False
+        # A checkout that still exists keeps its install only while it is used: every run
+        # refreshes the record, so a week of silence means a parked worktree whose
+        # environment is a pure cache (the worst case of collecting it is one rebuild).
+        grace = idle_grace_seconds if project_root.is_dir() else grace_seconds
+        if now - last_used < grace:
             return False
         # A pre-lease generation cannot prove no reader holds it: keep the long window.
         if _has_unleaseable_generation(state):

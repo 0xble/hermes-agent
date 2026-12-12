@@ -45,7 +45,37 @@ def test_live_checkout_keeps_install(monkeypatch, tmp_path):
     checkout.mkdir()
     state = home / "installs" / install_key(checkout)
     record_install_use(checkout)
-    _age(state / "install.json", time.time() - 8 * 24 * 60 * 60)
+    _age(state / "install.json", time.time() - 2 * 24 * 60 * 60)
+
+    assert collect_install_orphans(now=time.time()) == []
+    assert state.is_dir()
+
+
+def test_idle_checkout_install_is_collected_but_a_recent_one_is_kept(monkeypatch, tmp_path):
+    import time
+
+    home = _setup(monkeypatch, tmp_path)
+    idle, active = tmp_path / "idle", tmp_path / "active"
+    for checkout in (idle, active):
+        checkout.mkdir()
+        record_install_use(checkout)
+    idle_state, active_state = (home / "installs" / install_key(p) for p in (idle, active))
+    _age(idle_state / "install.json", time.time() - 8 * 24 * 60 * 60)
+    _age(active_state / "install.json", time.time() - 2 * 24 * 60 * 60)
+
+    assert collect_install_orphans(now=time.time()) == [idle_state]
+    assert active_state.is_dir()
+
+
+def test_idle_install_of_a_live_release_is_kept(monkeypatch, tmp_path):
+    import time
+
+    home = _setup(monkeypatch, tmp_path)
+    release = home / "releases" / ("a" * 40)
+    release.mkdir(parents=True)
+    state = home / "installs" / install_key(release)
+    record_install_use(release)
+    _age(state / "install.json", time.time() - 30 * 24 * 60 * 60)
 
     assert collect_install_orphans(now=time.time()) == []
     assert state.is_dir()
