@@ -12,6 +12,9 @@ from hermes_state_write import WriterMutexTimeout, note_writer_pressure
 from hermes_state_write_metrics import add_write_rows, current_write_metrics
 
 MAX_BATCH = 32
+# Stop adding members once a batch has held the writer mutex this long. Members are I/O-bound
+# on a large store, so an unbounded batch starves every other writer for seconds.
+HOLD_BUDGET_S = 1.0
 # Members faster than this stay out of the slow-write line, which names the rest.
 SLOW_MEMBER_S = 1.0
 # These operations can hold the mutex for seconds even without peers.
@@ -164,9 +167,21 @@ def _definitive_refusal(exc: BaseException | None) -> bool:
     return isinstance(exc, (RuntimeStoreError, WriterMutexTimeout))
 
 
-def _execute_members(conn, batch: list[_Member]) -> None:
-    add_write_rows('receipt_batch', len(batch))
-    for member in batch:
+def _execute_members(conn, batch: list[_Member]) -> list[_Member]:
+    """Run members until the hold budget is spent. Returns the members left for a later batch.
+
+    Each member is I/O-bound on a large store, so one batch of many can hold the writer mutex
+    for seconds while every other writer waits. Past the budget the rest are cut from ``batch``
+    (they never ran) and the caller requeues them behind this commit."""
+    started = time.monotonic()
+    for index, member in enumerate(batch):
+        now = time.monotonic()
+        # A member past its own patience stays: a drained receipt must never report a timeout.
+        if index and now - started >= HOLD_BUDGET_S and all(now < m.deadline for m in batch[index:]):
+            deferred = batch[index:]
+            del batch[index:]
+            add_write_rows('receipt_batch', len(batch))
+            return deferred
         if member.error is not None:
             continue  # Refused at admission, before SQLite saw this member.
         conn.execute(f'SAVEPOINT {_SAVEPOINT}')
@@ -182,6 +197,8 @@ def _execute_members(conn, batch: list[_Member]) -> None:
         finally:
             _note_slow_member(member, time.monotonic() - member_started, time.thread_time() - member_cpu)
         conn.execute(f'RELEASE {_SAVEPOINT}')
+    add_write_rows('receipt_batch', len(batch))
+    return []
 
 
 def _note_slow_member(member: _Member, wall_s: float, cpu_s: float) -> None:
@@ -212,12 +229,13 @@ def _retry_member(member: _Member) -> None:
 def _lead(db, queue: _Queue, leader: _Member) -> None:
     from hermes_state_runtime import RuntimeStoreError
     batch: list[_Member] = []
+    deferred: list[_Member] = []
     callback_finished = False
     skipped = object()
 
     def write(conn):
         nonlocal callback_finished
-        _execute_members(conn, batch)
+        deferred[:] = _execute_members(conn, batch)
         callback_finished = True
 
     # Keep the batch identity for retry/injection hooks, while preserving the
@@ -257,13 +275,15 @@ def _lead(db, queue: _Queue, leader: _Member) -> None:
                 member.error = RuntimeStoreError('storage_unavailable')
         raise
     finally:
-        _handoff(queue, batch, leader)
+        _handoff(queue, batch, leader, deferred)
 
 
-def _handoff(queue: _Queue, batch: list[_Member], leader: _Member) -> None:
+def _handoff(queue: _Queue, batch: list[_Member], leader: _Member, deferred: list[_Member]) -> None:
     with queue.lock:
         if leader in queue.pending:
             queue.pending.remove(leader)
+        # Members cut by the hold budget never ran. They go first so the next leader keeps order.
+        queue.pending[:0] = [m for m in deferred if m not in queue.pending]
         successor = queue.pending[0] if queue.pending else None
         if successor is None:
             queue.leading = False

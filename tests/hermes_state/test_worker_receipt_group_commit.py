@@ -540,3 +540,17 @@ def test_a_receipt_already_committing_never_reports_a_timeout(store, monkeypatch
     assert errors == [None] * 3 and results == [{'value': None}] * 3
     for scope in scopes:
         assert db.get_session(scope['session_id'])['last_activity_at'] == 6
+
+
+def test_batch_stops_adding_members_once_hold_budget_is_spent(store, monkeypatch):
+    """One batch must not hold the writer mutex across every queued member. Past the budget the
+    rest are deferred to a later commit, and every receipt is still acknowledged exactly once."""
+    db, epoch = store
+    monkeypatch.setattr(batching, 'HOLD_BUDGET_S', 0.0, raising=False)
+    scopes = [_worker(db, epoch, f'h{i}') for i in range(BURST)]
+    commits = _commits(db)
+    results, errors = _burst(db, [_receipt(db, scope, 1, _activity(50 + i)) for i, scope in enumerate(scopes)])
+    assert errors == [None] * BURST and results == [{'value': None}] * BURST
+    assert commits() == BURST  # budget 0: the leader's own receipt only, each deferred member leads next
+    for i, scope in enumerate(scopes):
+        assert db.get_session(scope['session_id'])['last_activity_at'] == 50 + i
