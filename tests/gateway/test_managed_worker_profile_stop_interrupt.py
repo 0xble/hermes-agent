@@ -32,7 +32,7 @@ def test_profile_stop_reaches_an_adopted_managed_worker_once(caplog):
     authority = _authority_with_adopted(worker)
     assert stop_authority_turns(authority, in_process=True) == 1
     assert stop_authority_turns(authority, in_process=True) == 1
-    assert _queued(worker) == [{'type': 'stop'}]
+    assert _queued(worker) == [{'type': 'stop', 'source': 'system'}]
     assert authority.pending_stops == {}
     assert 'Stop interrupt' not in caplog.text
 

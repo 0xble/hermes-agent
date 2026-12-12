@@ -357,10 +357,10 @@ class ManagedWorker:
         stop cause (never overwriting one already latched, whose cause won) and the same Stop control
         ``interrupt_managed`` sends goes out.
 
-        A control that cannot be queued is not a failure of the stop: ``managed_worker_lost`` means
-        the turn already ended, and ``worker_control_backpressure`` latched Stop first, so the owner's
-        read loop escalates on that latch. Raising either would abort a graceful profile restart —
-        the drain has no handler for it.
+        ``control``'s refusals reach the caller: a user's Stop on a worker whose pipe failed mid-turn
+        (``managed_worker_lost``) or whose queue is full (``worker_control_backpressure``) must not read
+        as accepted. The profile stop never lands here for an adopted worker: ``_stop_managed_worker``
+        sends it the registered-worker Stop and treats both refusals as stopped.
 
         A handed-off worker (``gateway.detached_workers``) belongs to the next owner: a system stop
         (this owner's shutdown, its watchdog) leaves it running. A person's Stop cannot reach it as a
@@ -376,10 +376,7 @@ class ManagedWorker:
             return True
         if message is not None and self.stop_cause is None and not self.stop.is_set():
             self.stop_cause = message
-        try:
-            self.control({'type': 'stop'})
-        except AuthorityRefusal as exc:
-            logger.debug('managed Stop not queued (%s); the latch escalates it', exc.reason)
+        self.control({'type': 'stop'})
         return True
 
     def _end_handed_off(self):

@@ -16,22 +16,26 @@ from agent import title_generator as tg
 from agent.title_generator import auto_title_session, wait_for_title_upgrades
 from gateway.config import Platform
 from gateway.run_turn_runner import TurnRunner
-from hermes_state import SessionDB
+from tests.fixtures.storage_seed import seed_session
+from tests.gateway.fixtures.storage_handles import storage_handle
 
 OPENER = "debug the login crash in the auth service"
 
 
 @pytest.fixture
 def db(tmp_path):
-    database = SessionDB(tmp_path / "state.db")
-    yield database
+    handle = storage_handle(tmp_path)
+    yield handle
     wait_for_title_upgrades(timeout=5)
-    database.close()
+
+
+def _source(db, session_id):
+    return db.sessions.get_title_source(session_id).value
 
 
 def _session(db, session_id):
-    db.create_session(session_id=session_id, source="telegram")
-    tg.apply_instant_title(db, session_id, OPENER)
+    seed_session(db, session_id, "telegram")
+    tg.apply_instant_title(db, session_id, OPENER, persistence=db)
 
 
 def _drain(timeout=5.0):
@@ -51,13 +55,13 @@ def test_failed_title_settles_the_topic_once_and_stays_derived(db, monkeypatch):
     _session(db, "failed-once")
     callback = Mock()
     with patch.object(tg, "generate_title", return_value=None):
-        auto_title_session(db, "failed-once", OPENER, title_callback=callback)
-        auto_title_session(db, "failed-once", OPENER, title_callback=callback)
+        auto_title_session(db, "failed-once", OPENER, title_callback=callback, persistence=db)
+        auto_title_session(db, "failed-once", OPENER, title_callback=callback, persistence=db)
 
-    assert db.get_session_title_source("failed-once") == "derived"
+    assert _source(db, "failed-once") == "derived"
     settled = [c for c in callback.call_args_list if c.kwargs.get("fallback")]
     assert len(settled) == 1
-    assert settled[0].args == (db.get_session_title("failed-once"), "derived")
+    assert settled[0].args == (db.sessions.get_title("failed-once"), "derived")
 
 
 def test_failed_title_gets_exactly_the_bounded_later_retries(db, monkeypatch):
@@ -65,11 +69,11 @@ def test_failed_title_gets_exactly_the_bounded_later_retries(db, monkeypatch):
     _session(db, "bounded")
     generate = Mock(return_value=None)
     with patch.object(tg, "generate_title", generate):
-        auto_title_session(db, "bounded", OPENER)
+        auto_title_session(db, "bounded", OPENER, persistence=db)
         _drain()
 
     assert generate.call_count == 3  # the opening attempt + 2 later retries, then it stops
-    assert db.get_session_title_source("bounded") == "derived"
+    assert _source(db, "bounded") == "derived"
 
 
 def test_later_retry_lands_the_model_title_after_the_turn_window_closed(db, monkeypatch):
@@ -78,11 +82,11 @@ def test_later_retry_lands_the_model_title_after_the_turn_window_closed(db, monk
     callback = Mock()
     history = [{"role": "user", "content": f"turn {n} about the auth crash"} for n in range(5)]
     with patch.object(tg, "generate_title", side_effect=[None, "Login Crash Debugging"]):
-        auto_title_session(db, "recovers", OPENER, title_callback=callback, conversation_history=history[:1])
+        auto_title_session(db, "recovers", OPENER, title_callback=callback, conversation_history=history[:1], persistence=db)
         _drain()
 
-    assert db.get_session_title("recovers") == "Login Crash Debugging"
-    assert db.get_session_title_source("recovers") == "llm"
+    assert db.sessions.get_title("recovers") == "Login Crash Debugging"
+    assert _source(db, "recovers") == "llm"
     assert callback.call_args_list[-1].args == ("Login Crash Debugging", "llm")
 
 
@@ -91,15 +95,15 @@ def test_later_retry_stops_when_the_user_names_the_topic(db, monkeypatch):
     _session(db, "manual")
 
     def user_renames_during_the_wait(_seconds):
-        db.set_session_title("manual", "My Manual Title")
+        db.sessions.set_title("manual", "My Manual Title")
 
     monkeypatch.setattr(tg.time, "sleep", user_renames_during_the_wait)
     generate = Mock(return_value=None)
     with patch.object(tg, "generate_title", generate):
-        auto_title_session(db, "manual", OPENER)
+        auto_title_session(db, "manual", OPENER, persistence=db)
         _drain()
 
-    assert db.get_session_title("manual") == "My Manual Title"
+    assert db.sessions.get_title("manual") == "My Manual Title"
     assert generate.call_count == 1
 
 
@@ -108,13 +112,13 @@ def test_abstention_and_skipped_requests_are_not_failures(db, monkeypatch):
     _session(db, "abstain")
     callback = Mock()
     with patch.object(tg, "generate_title", return_value=""):
-        auto_title_session(db, "abstain", OPENER, title_callback=callback, conversation_history=[{"role": "user", "content": OPENER}])
+        auto_title_session(db, "abstain", OPENER, title_callback=callback, conversation_history=[{"role": "user", "content": OPENER}], persistence=db)
     _drain()
     assert not [c for c in callback.call_args_list if c.kwargs.get("fallback")]
 
     _session(db, "switched")
     with patch.object(tg, "generate_title", return_value=None) as generate:
-        auto_title_session(db, "switched", OPENER, title_callback=callback, runtime_validator=lambda: False)
+        auto_title_session(db, "switched", OPENER, title_callback=callback, runtime_validator=lambda: False, persistence=db)
     _drain()
     assert generate.call_count == 1 and not [c for c in callback.call_args_list if c.kwargs.get("fallback")]
 
@@ -124,7 +128,7 @@ def test_two_argument_callbacks_never_see_the_settle_notification(db, monkeypatc
     _session(db, "legacy")
     seen = []
     with patch.object(tg, "generate_title", return_value=None):
-        auto_title_session(db, "legacy", OPENER, title_callback=lambda title, source: seen.append((title, source)))
+        auto_title_session(db, "legacy", OPENER, title_callback=lambda title, source: seen.append((title, source)), persistence=db)
     assert seen == []
 
 

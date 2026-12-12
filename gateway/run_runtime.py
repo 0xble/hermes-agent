@@ -417,7 +417,7 @@ def stop_authority_turns(authority, *, in_process=False, reason=None):
             authority.pending_stops[sid] = generation
         elif managed is not None and isinstance(agent, managed.ManagedWorker):
             # Still adopted after execute_managed dropped it from _managed_workers (settlement pending).
-            _stop_managed_worker(agent, reason)
+            _stop_managed_worker(agent, reason or 'Profile stopping')
         else:
             closed = getattr(agent, 'closed', None)
             if isinstance(closed, threading.Event) and closed.is_set():

@@ -1302,20 +1302,22 @@ def _every_model_failed(title: Optional[str], fallback_only: bool, validator: Op
         return True
 
 
-def _current_title(session_db, session_id: str) -> Optional[str]:
+def _current_title(session_db, session_id: str, *, persistence=None) -> Optional[str]:
     with suppress(Exception):
+        if persistence is not None:
+            return persistence.sessions.get_title(session_id) or None
         return session_db.get_session_title(session_id) or None
     return None
 
 
 def _settle_failed_title(
     session_db, session_id: str, user_message: str, title: str, title_callback: Optional[TitleCallback],
-    retry_kwargs: dict, *, model_failed: bool, source: str,
+    retry_kwargs: dict, *, model_failed: bool, source: str, persistence=None,
 ) -> None:
     """Every title model failed and the derived title stands: tell the consumer once so it can settle
     the topic (keyword icon included) instead of waiting for a model title that may never come, and
     schedule the bounded later retries. A no-op unless the derived title stands after a model failure."""
-    if not (model_failed and source == "derived") or _has_upgraded_title(session_db, session_id):
+    if not (model_failed and source == "derived") or _has_upgraded_title(session_db, session_id, persistence=persistence):
         return
     state = _failed_title_state(session_id)
     with _FAILED_TITLES_LOCK:
@@ -1326,18 +1328,30 @@ def _settle_failed_title(
             delay = _LATER_RETRY_DELAYS[state.retries_started]
             state.pending = True
     if announce:
-        shown = _current_title(session_db, session_id) or title
+        shown = _current_title(session_db, session_id, persistence=persistence) or title
         _notify_title(title_callback, shown, "derived", "Auto-title fallback", display_title=shown, fallback=True)
     if delay is None:
         return
 
+    # The retry sleeps for minutes, past the upgrade thread that handed it its handle: it writes through its
+    # own reference, released when it ends.
+    hold = None
+    if persistence is not None:
+        from persistence_assembly import open_persistence
+        hold = open_persistence(persistence.scope)
+        retry_kwargs = {**retry_kwargs, "persistence": hold}
+
     def retry_later() -> None:
-        time.sleep(delay)
-        with _FAILED_TITLES_LOCK:
-            state.pending = False
-            state.retries_started += 1
-        logger.info("Retrying failed title: session=%s attempt=%d", session_id, state.retries_started)
-        auto_title_session(session_db, session_id, user_message, later_retry=True, **retry_kwargs)
+        try:
+            time.sleep(delay)
+            with _FAILED_TITLES_LOCK:
+                state.pending = False
+                state.retries_started += 1
+            logger.info("Retrying failed title: session=%s attempt=%d", session_id, state.retries_started)
+            auto_title_session(session_db, session_id, user_message, later_retry=True, **retry_kwargs)
+        finally:
+            if hold is not None:
+                hold.close()
 
     from agent.memory_provider import spawn_context_thread
     # Not an upgrade thread: shutdown and tests join those, and this one sleeps for minutes.
@@ -1483,8 +1497,8 @@ def auto_title_session(  # health: allow CC -- carried verbatim from the v0.23.5
             session_db, session_id, user_message, title, title_callback,
             dict(main_runtime=main_runtime, title_callback=title_callback, runtime_validator=runtime_validator,
                  icon_context=icon_context, title_preview=title_preview,
-                 conversation_history=conversation_history, title_style=title_style),
-            model_failed=model_failed, source=source,
+                 conversation_history=conversation_history, title_style=title_style, persistence=persistence),
+            model_failed=model_failed, source=source, persistence=persistence,
         )
     except Exception as e:
         # WARNING so operators see it in agent.log; names the likely cause.
