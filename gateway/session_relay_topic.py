@@ -111,12 +111,16 @@ def _release_unadmitted(authority, key, session_id):
     return True
 
 
-def _committed(authority, key, identity):
-    """The admission this wake's identity already holds, if the failure followed its commit."""
+def _committed(authority, key, identity, text):
+    """The admission this wake's identity already holds for this very note, if the failure followed
+    its commit. A retry that reuses the correlation ID with other text holds nothing: the stored
+    note is not the one the producer is asking to have admitted."""
     with authority.db._read_ctx() as conn:
-        row = conn.execute('SELECT admission_id FROM session_admissions WHERE principal_id=? AND request_id=?',
+        row = conn.execute('SELECT admission_id, payload_json FROM session_admissions WHERE principal_id=? AND request_id=?',
                            ('automation:' + key, identity)).fetchone()
-    return row[0] if row else None
+    if row is None or json.loads(row[1]).get('text') != text:
+        return None
+    return row[0]
 
 
 def _authorized(runner, source, adapter):
@@ -181,7 +185,7 @@ async def _admit(runner, authority, adapter, source, key, entry, content, plugin
             return await _keyed_lane(runner, key, content, plugin_home, entry)
         # A refusal settles the delivery, unless the failure followed the commit: then it is adopted.
         # The route this wake created goes back only while nothing was admitted or touched there.
-        if admission := await run_store_call(_committed, authority, key, identity):
+        if admission := await run_store_call(_committed, authority, key, identity, content):
             delivery.finish(True, 'adopted', admission_id=admission)
             return True
         delivery.finish(False, getattr(exc, 'reason', 'storage_busy'))

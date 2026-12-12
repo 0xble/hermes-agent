@@ -254,6 +254,19 @@ async def test_a_retried_wake_is_admitted_once(topic_gateway):
 
 
 @pytest.mark.asyncio
+async def test_a_retry_with_other_text_is_refused_not_adopted(topic_gateway):
+    runner, _adapter, authority, relay, _desk, source, _sent, turns = topic_gateway
+    first = await asyncio.to_thread(_inject, relay, "note", correlation_id=CORR1)
+    changed = await asyncio.to_thread(_inject, relay, "other note", correlation_id=CORR1)
+    assert first.accepted and not changed.accepted and changed.settled
+    assert changed.reason == "admission_conflict" and changed.admission_id != first.admission_id
+    await async_wait_until(lambda: len(turns) == 1, timeout=20, what="the first note")
+    assert [event.text for event in turns] == ["note"]
+    assert len(_rows(authority, authority.logical_owner(first.session_id))) == 1
+    assert runner.session_store.lookup_by_session_key(_topic_key(runner, source)).session_id == first.session_id
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("reason", ["queue_full", "stale_epoch", "unknown_execution"])
 async def test_a_declined_wake_settles_and_leaves_no_usable_route(topic_gateway, monkeypatch, reason):
     from hermes_state_runtime import RuntimeStoreError
