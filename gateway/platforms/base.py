@@ -4481,11 +4481,33 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
             return False
         return True
 
+    def _resolved_command_name(self, event: MessageEvent, *, routed_profile: bool = False) -> tuple[Optional[str], bool]:
+        """The event's command name after expanding a configured quick-command alias, and whether
+        an alias was expanded. ``routed_profile`` resolves against the event's routed profile
+        (``event.source.profile``), as the runner does when it executes the command, instead of
+        the receiving adapter's owner profile."""
+        cmd = event.get_command()
+        resolve_quick_alias = getattr(self.gateway_runner, "_quick_command_alias_text", None)
+        if callable(resolve_quick_alias):
+            alias_text = resolve_quick_alias(
+                event, profile_name=None if routed_profile else getattr(self, "_owner_profile", None))
+            alias_parts = alias_text.lstrip("/").split(maxsplit=1) if isinstance(alias_text, str) else []
+            if alias_parts:
+                # Parsed like ``MessageEvent.get_command``, which the runner applies to the expansion:
+                # case-folded, without a ``@bot`` qualifier.
+                return alias_parts[0].lower().split("@", 1)[0], True
+        return cmd, False
+
     def _idle_session_command_task(self, event: MessageEvent) -> Optional["asyncio.Task"]:
         """The still-running session task that ``event`` started when it is an idle /stop, /new or
-        /reset (an accepted event of one of those commands), else None."""
+        /reset (an accepted event of one of those commands, typed or via a quick-command alias, as
+        the runner expands aliases against the routed profile before it fences the route), else
+        None."""
         from hermes_cli.commands import is_interrupt_then_dispatch
-        if event._gateway_accepted is not True or not is_interrupt_then_dispatch(event.get_command()):
+        if event._gateway_accepted is not True:
+            return None
+        cmd, _ = self._resolved_command_name(event, routed_profile=True)
+        if not cmd or not is_interrupt_then_dispatch(cmd):
             return None
         task = self._session_tasks.get(self._event_session_key(event))
         if task is not None and getattr(task, "_hermes_event", None) is event and not task.done():
@@ -4679,17 +4701,9 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
         # Event.wait); never via _process_message_background, whose cleanup races the running task (#4926).
         src = event.source
         self._canonicalize(src)  # identity FIRST (direct callers may skip handle_message)
-        cmd = event.get_command()
         # Resolve a configured quick-command alias BEFORE the bypass test: an alias for /steer is
         # otherwise unrecognised here and queued as ordinary user text (fork patch).
-        is_quick_alias = False
-        resolve_quick_alias = getattr(self.gateway_runner, "_quick_command_alias_text", None)
-        if callable(resolve_quick_alias):
-            alias_text = resolve_quick_alias(event, profile_name=getattr(self, "_owner_profile", None))
-            alias_parts = alias_text.lstrip("/").split(maxsplit=1) if isinstance(alias_text, str) else []
-            if alias_parts:
-                cmd = alias_parts[0]
-                is_quick_alias = True
+        cmd, is_quick_alias = self._resolved_command_name(event)
         from hermes_cli.commands import (is_interrupt_then_dispatch, should_bypass_active_session)
         # An alias targeting /stop, /new or /reset stays on ordinary busy semantics: the handoff
         # path below is not authorization-aware for aliases, so it must not run the cancellation

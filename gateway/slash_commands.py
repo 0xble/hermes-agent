@@ -481,7 +481,10 @@ class GatewaySlashCommandsMixin(
         source = event.source
         session_entry = await self.async_session_store.get_or_create_session(source)
         session_key = session_entry.session_key
-        await self._hm_stop_owner_turn(session_key)  # also between turns, before the next claim (N53)
+        try:
+            await self._hm_stop_owner_turn(session_key)  # also between turns, before the next claim (N53)
+        finally:
+            event.mark_route_fenced()  # the adapter's chat lane may take the next update
 
         async def _source_for_key(key: str) -> SessionSource:
             """Recover the delivery source that owns a sibling run.
