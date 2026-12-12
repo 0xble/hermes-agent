@@ -51,6 +51,9 @@ def turn_request_class(agent: Any) -> str:
         return "interactive"
     if fork == "background_review" or getattr(agent, "is_subagent", False) or getattr(agent, "_delegate_depth", 0):
         return "background"
+    if getattr(agent, "_turn_attended", False) is True:
+        # A person is in this topic now; pacing any of its turns delays what they wait for.
+        return "interactive"
     origin = getattr(agent, "_turn_provenance", None)
     if origin == "kanban" and getattr(agent, "_kanban_card_level", None) in _RESERVE_CARD_LEVELS:
         # A P0 or P1 card may spend the reserve; the proxy floors only background traffic.

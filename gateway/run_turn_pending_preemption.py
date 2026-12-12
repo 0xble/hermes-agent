@@ -61,9 +61,8 @@ async def _send_queued_ack(runner: Any, event: Any, quick_key: str) -> None:
 
 async def preempt_machine_holder(runner: Any, event: Any, quick_key: str, holder: Any, timeout: float) -> None:
     """Yield an internal lease holder, waiting (bounded by ``timeout``) for publication."""
-    from gateway.meeting_lane import busy_input_mode
     from gateway.run import _AGENT_PENDING_SENTINEL
-    if not _eligible_machine_waiter(runner, event, holder) or await busy_input_mode(runner, event, quick_key) == "steer":
+    if not _eligible_machine_waiter(runner, event, holder):
         return
 
     def live_agent() -> Any:
@@ -168,6 +167,24 @@ async def _authority_preemption(
     preempted = outcome("interrupt")
     preempted.machine_preempted = True  # type: ignore[attr-defined]
     await runner._busy_interrupt_and_ack(event, quick_key, adapter, state, agent, preempted)
+
+
+def schedule_busy_turn_preemption(
+    runner: Any, event: Any, source: Any, quick_key: str, state: Any, turn: Any, generation: int,
+    running_agent: Any,
+) -> None:
+    """Cut the machine turn from the in-process busy path, as one tracked background task.
+
+    That path writes the adapter's pending slot synchronously and never crosses the authority's
+    commit hook, so unlike ``schedule_authority_machine_preemption`` it must not wait for one.
+    """
+    task = asyncio.create_task(_authority_preemption(
+        runner, event, source, quick_key, state, turn, generation, running_agent, turn.running_event()))
+    retain = getattr(runner, "_retain_background_task", None)
+    if callable(retain):
+        retain(task)
+    else:
+        task.add_done_callback(lambda done: done.cancelled() or done.exception())
 
 
 def schedule_authority_machine_preemption(

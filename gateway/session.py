@@ -1463,7 +1463,8 @@ class SessionStore(
             entry = self._entry_locked(session_key)
             return getattr(entry, "reasoning_override_scope", "session") if entry else "session"
 
-    def get_last_user_activity_at(self, session_key: str, *, refresh: bool = False) -> Optional[datetime]:
+    def get_last_user_activity_at(self, session_key: str, *, refresh: bool = False,
+                                  expected_session_id: Optional[str] = None) -> Optional[datetime]:
         # A successor gateway can receive replies while this process still owns the turn.
         # Read outside the store lock, then recheck the live session and activity below.
         durable = None
@@ -1476,6 +1477,11 @@ class SessionStore(
                 logger.debug("attended activity refresh failed for %s", session_key, exc_info=True)
         with self._lock:
             entry = self._entry_locked(session_key)
+            if expected_session_id is not None and (
+                entry is None or entry.session_id != expected_session_id
+                or (durable is not None and durable.session_id != expected_session_id)
+            ):
+                return None
             if (
                 entry is not None and durable is not None and durable.session_id == entry.session_id
                 and durable.last_user_activity_at is not None

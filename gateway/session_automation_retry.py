@@ -211,7 +211,7 @@ def _clear_refusal(authority, row):
     authority.db._execute_write(write)
 
 
-async def claimable_head(authority, queued):
+async def claimable_head(authority, queued, *, held=frozenset()):
     """``(row, passing)``: the queued row the next claim validates and the ids it may pass.
 
     Normally the FIFO head. A queued unattended turn (goal continuation, Kanban wake, relay,
@@ -223,17 +223,25 @@ async def claimable_head(authority, queued):
     a local completion written as a note (no model call, and the person's turn should see it),
     and a plugin-injected turn, which a person's queued input already cuts short by ending its
     background wait.
+
+    Under an attended hold (``held``) a held head also yields to the first later row that is
+    not held and whose refusal backoff has expired, so an eligible completion is not stuck
+    behind a held relay. Order among the rows that pass is still FIFO.
     """
     if not queued:
         return None, ()
     head = queued[0]
-    if await retry_ready(authority, head) and not _yields_to_person(head):
+    if head['admission_id'] not in held and await retry_ready(authority, head) and not _yields_to_person(head):
         return head, ()
     for index, row in enumerate(queued[1:], 1):
         if not _yields_to_person(row):
             if _person_input(row):
                 return row, tuple(item['admission_id'] for item in queued[:index])
             break
+    if head['admission_id'] in held:
+        for index, row in enumerate(queued[1:], 1):
+            if row['admission_id'] not in held and await retry_ready(authority, row):
+                return row, tuple(item['admission_id'] for item in queued[:index])
     return head, ()
 
 

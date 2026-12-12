@@ -562,3 +562,32 @@ def test_notices_must_be_a_boolean():
     assert parse_attended_config(_SILENT).notices is False
     assert parse_attended_config({"model": {"attended": {"model": "opus"}}}).notices is True
     assert parse_attended_config({"model": {"attended": {"model": "opus", "notices": "no"}}}).notices is True
+
+
+@pytest.mark.parametrize(("minutes_ago", "expected"), [
+    (20, True), (None, False), (31, False),
+], ids=["recent-message", "no-message", "idle"])
+def test_request_boundary_marks_topic_attended_from_genuine_activity(minutes_ago, expected):
+    """Every request in a topic a person is attending is interactive; the hook reads real state."""
+    import time as _time
+
+    turn, runner, _ = _runner(None)
+    turn._ctx.user_config = {}
+    stamp = None if minutes_ago is None else _time.time() - minutes_ago * 60
+    runner._load_attended_activity_stamp = lambda _key, *, refresh=False, **_kw: stamp if refresh else None
+    agent = SimpleNamespace(model="opus", _turn_attended=None)
+
+    with patch("gateway.run._load_gateway_config", return_value={}):
+        turn._apply_attended_before_api_call(agent)
+
+    assert agent._turn_attended is expected
+
+
+def test_request_boundary_never_marks_a_subagent_attended():
+    turn, runner, _ = _runner(None)
+    runner._load_attended_activity_stamp = lambda _key: __import__("time").time()
+    agent = SimpleNamespace(model="opus", is_subagent=True, _turn_attended=False)
+
+    turn._apply_attended_before_api_call(agent)
+
+    assert agent._turn_attended is False

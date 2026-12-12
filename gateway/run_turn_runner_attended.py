@@ -1,5 +1,10 @@
-"""Which turns the attended-model request-boundary switch must leave alone."""
+"""Attended-state checks at the request boundary: which turns the model switch leaves alone,
+and whether a person is attending the topic right now."""
 from __future__ import annotations
+
+import logging
+
+logger = logging.getLogger(__name__)
 
 
 def attended_switch_exempt(runner, ctx, agent) -> bool:
@@ -16,3 +21,25 @@ def attended_switch_exempt(runner, ctx, agent) -> bool:
     if getattr(agent, "is_subagent", False) or getattr(agent, "_is_auxiliary", False):
         return True
     return ctx.session_key in (getattr(runner, "_bulk_reset_pending_sessions", set()) or set())
+
+
+def topic_attended(runner, session_key, *, session_id=None) -> bool:
+    """Recent human activity is independent of the attended model and manual pins."""
+    from gateway.attended_model import is_active
+    if not session_key:
+        return False
+    return is_active(
+        runner._load_attended_activity_stamp(session_key, refresh=True, expected_session_id=session_id),
+        now=None, idle_revert_minutes=30,
+    )
+
+
+def mark_topic_attended(runner, ctx, agent, *, commit: bool) -> None:
+    """Refresh the main turn's request class after preflight, not during route preparation."""
+    if not commit or getattr(agent, "is_subagent", False) or getattr(agent, "_is_auxiliary", False):
+        return
+    agent._turn_attended = False
+    try:
+        agent._turn_attended = topic_attended(runner, ctx.session_key, session_id=getattr(ctx, "session_id", None))
+    except Exception:
+        logger.debug("attended topic check failed", exc_info=True)

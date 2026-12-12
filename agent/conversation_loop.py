@@ -1924,6 +1924,7 @@ def run_conversation(
     # Reset both on reused agents; steering alters scheduling without changing the turn origin.
     agent._turn_provenance = turn_origin
     agent._turn_user_intervened = pending_human_steer
+    agent._turn_attended = False  # the gateway's per-request hook sets it for this turn
     # Images attached natively to this user turn stay visible to vision_analyze for the turn, so
     # it does not embed the same pixels a second time into the same request (#76411).
     with bind_aux_request_turn(agent), native_turn_images(user_message):
