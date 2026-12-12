@@ -69,6 +69,10 @@ def _redact_telegram_error_text(error: object, proxy_url: str | None = None) -> 
         return "<telegram error redacted>"
 
 
+# Upper bound on holding a chat's update lane for an idle /stop, /new or /reset to finish.
+_SESSION_COMMAND_SETTLE_TIMEOUT = 10.0
+
+
 def _consume_abandoned_task(task: asyncio.Task) -> None:
     """Observe a detached task's terminal exception to avoid noisy loop logs."""
     try:
@@ -3690,11 +3694,27 @@ class TelegramAdapter(TelegramDailyQuotaMixin, TelegramProgressMixin, TelegramCo
         try:
             await apply_root_dm_topic_transfer(self, event)
             await super().handle_message(event)
+            await self._settle_session_reset_command(event)
         finally:
             # The base adapter marks queued/held/duplicate events accepted only after handoff;
             # a preparation failure before that leaves the update claim retryable.
             if getattr(event, "_gateway_accepted", False):
                 self._accept_update()
+
+    async def _settle_session_reset_command(self, event: MessageEvent) -> None:
+        """Hold the chat's update lane until an idle /stop, /new or /reset has run its route fence.
+
+        An idle command is handed to a background session task, so ``handle_message`` returns before
+        the runner fences the route. The chat's next update (same lane) would then capture its route
+        epoch first and be cancelled by that fence. Waiting for the command's own task restores
+        arrival order. A busy command already ran inline, and other chats' lanes are unaffected.
+        """
+        from hermes_cli.commands import is_interrupt_then_dispatch
+        if event._gateway_accepted is not True or not is_interrupt_then_dispatch(event.get_command()):
+            return
+        task = self._session_tasks.get(self._event_session_key(event))
+        if task is not None and getattr(task, "_hermes_event", None) is event and not task.done():
+            await asyncio.wait({task}, timeout=_SESSION_COMMAND_SETTLE_TIMEOUT)
 
     async def _process_message_background(self, event: MessageEvent, session_key: str) -> None:
         # Label this turn's Bot API calls for the daily call counter (chat_budget.py). Bound here,
