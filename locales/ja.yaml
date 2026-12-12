@@ -224,7 +224,7 @@ gateway:
     choice_normal: "normal — 標準処理"
     choice_auto: "auto — 各ターンの最初の数秒間だけ高速"
     choice_cold: "cold — セッションの最初のターンのみ高速"
-    choice_ultrafast: "ultrafast — OpenAI Ultrafast、料金 6 倍"
+    choice_ultrafast: "ultrafast — OpenAI Ultrafast"
     ultrafast_not_supported: "⚡ このアカウントまたはルートでは `{model}` の Ultrafast は利用できません。"
   footer:
     status: "📎 ランタイムフッター: **{state}**\nフィールド: `{fields}`\nプラットフォーム: `{platform}`"

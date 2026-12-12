@@ -224,7 +224,7 @@ gateway:
     choice_normal: "normal — стандартна обробка"
     choice_auto: "auto — швидко в перші секунди кожного ходу"
     choice_cold: "cold — швидко лише на першому ході сесії"
-    choice_ultrafast: "ultrafast — OpenAI Ultrafast, ціна ×6"
+    choice_ultrafast: "ultrafast — OpenAI Ultrafast"
     ultrafast_not_supported: "⚡ Ultrafast недоступний для `{model}` у цьому обліковому записі або маршруті."
   footer:
     status: "📎 Нижній колонтитул середовища: **{state}**\nПоля: `{fields}`\nПлатформа: `{platform}`"

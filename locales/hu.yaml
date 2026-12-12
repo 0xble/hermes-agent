@@ -227,7 +227,7 @@ gateway:
     choice_normal: "normal — normál feldolgozás"
     choice_auto: "auto — gyors minden kör első másodperceiben"
     choice_cold: "cold — gyors csak a munkamenet első körében"
-    choice_ultrafast: "ultrafast — OpenAI Ultrafast, hatszoros ár"
+    choice_ultrafast: "ultrafast — OpenAI Ultrafast"
     ultrafast_not_supported: "⚡ Az Ultrafast nem érhető el a(z) `{model}` modellhez ezen a fiókon vagy útvonalon."
   footer:
     status: "📎 Futási idejű lábléc: **{state}**\nMezők: `{fields}`\nPlatform: `{platform}`"

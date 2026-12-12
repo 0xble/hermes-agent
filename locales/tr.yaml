@@ -224,7 +224,7 @@ gateway:
     choice_normal: "normal — standart işleme"
     choice_auto: "auto — her turun ilk saniyelerinde hızlı"
     choice_cold: "cold — yalnızca oturumun ilk turunda hızlı"
-    choice_ultrafast: "ultrafast — OpenAI Ultrafast, 6 kat fiyat"
+    choice_ultrafast: "ultrafast — OpenAI Ultrafast"
     ultrafast_not_supported: "⚡ Ultrafast bu hesapta veya rotada `{model}` için kullanılamıyor."
   footer:
     status: "📎 Çalışma zamanı altbilgisi: **{state}**\nAlanlar: `{fields}`\nPlatform: `{platform}`"

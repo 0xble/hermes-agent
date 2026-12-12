@@ -428,6 +428,10 @@ def _sanitize_astra_request_kwargs(kwargs: dict[str, Any], model: Any, base_url:
             extra_body["reasoning"] = dict(extra_body["reasoning"])
         # A summary-only override must not invent an effort that then overrides the selected one.
         _sanitize_astra_fields(extra_body, fill_effort=False)
+        # The SDK replaces the whole typed ``reasoning`` object with extra_body's, so carry the selected
+        # fields (effort) into a summary-only override; the override's own fields still win.
+        if isinstance(extra_body.get("reasoning"), dict) and isinstance(kwargs.get("reasoning"), dict):
+            extra_body["reasoning"] = {**kwargs["reasoning"], **extra_body["reasoning"]}
         kwargs["extra_body"] = extra_body
 
 

@@ -224,7 +224,7 @@ gateway:
     choice_normal: "normal — Standardverarbeitung"
     choice_auto: "auto — schnell in den ersten Sekunden jedes Zugs"
     choice_cold: "cold — schnell nur im ersten Zug einer Sitzung"
-    choice_ultrafast: "ultrafast — OpenAI Ultrafast, 6-facher Preis"
+    choice_ultrafast: "ultrafast — OpenAI Ultrafast"
     ultrafast_not_supported: "⚡ Ultrafast ist für `{model}` mit diesem Konto oder dieser Route nicht verfügbar."
   footer:
     status: "📎 Laufzeit-Fußzeile: **{state}**\nFelder: `{fields}`\nPlattform: `{platform}`"

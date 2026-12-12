@@ -224,7 +224,7 @@ gateway:
     choice_normal: "normal — gnáthphróiseáil"
     choice_auto: "auto — tapa do na chéad soicindí de gach seal"
     choice_cold: "cold — tapa don chéad seal de sheisiún amháin"
-    choice_ultrafast: "ultrafast — OpenAI Ultrafast, praghas x6"
+    choice_ultrafast: "ultrafast — OpenAI Ultrafast"
     ultrafast_not_supported: "⚡ Níl Ultrafast ar fáil do `{model}` ar an gcuntas nó ar an mbealach seo."
   footer:
     status: "📎 Buntásc rite: **{state}**\nRéimsí: `{fields}`\nArdán: `{platform}`"

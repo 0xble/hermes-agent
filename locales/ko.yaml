@@ -224,7 +224,7 @@ gateway:
     choice_normal: "normal — 표준 처리"
     choice_auto: "auto — 매 턴의 처음 몇 초 동안 빠름"
     choice_cold: "cold — 세션의 첫 턴에만 빠름"
-    choice_ultrafast: "ultrafast — OpenAI Ultrafast, 가격 6배"
+    choice_ultrafast: "ultrafast — OpenAI Ultrafast"
     ultrafast_not_supported: "⚡ 이 계정 또는 경로에서는 `{model}`에 Ultrafast를 사용할 수 없습니다."
   footer:
     status: "📎 런타임 푸터: **{state}**\n필드: `{fields}`\n플랫폼: `{platform}`"

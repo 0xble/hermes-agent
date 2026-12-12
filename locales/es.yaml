@@ -224,7 +224,7 @@ gateway:
     choice_normal: "normal — procesamiento estándar"
     choice_auto: "auto — rápido en los primeros segundos de cada turno"
     choice_cold: "cold — rápido solo en el primer turno de una sesión"
-    choice_ultrafast: "ultrafast — OpenAI Ultrafast, precio x6"
+    choice_ultrafast: "ultrafast — OpenAI Ultrafast"
     ultrafast_not_supported: "⚡ Ultrafast no está disponible para `{model}` en esta cuenta o ruta."
   footer:
     status: "📎 Pie de ejecución: **{state}**\nCampos: `{fields}`\nPlataforma: `{platform}`"

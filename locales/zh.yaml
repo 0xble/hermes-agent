@@ -224,7 +224,7 @@ gateway:
     choice_normal: "normal — 标准处理"
     choice_auto: "auto — 每轮的前几秒快速"
     choice_cold: "cold — 仅会话的第一轮快速"
-    choice_ultrafast: "ultrafast — OpenAI Ultrafast，6 倍价格"
+    choice_ultrafast: "ultrafast — OpenAI Ultrafast"
     ultrafast_not_supported: "⚡ 此账户或路由无法为 `{model}` 使用 Ultrafast。"
   footer:
     status: "📎 运行时页脚：**{state}**\n字段：`{fields}`\n平台：`{platform}`"

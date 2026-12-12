@@ -424,7 +424,10 @@ def test_gpt62_summary_only_extra_body_reasoning_does_not_invent_effort():
     )
 
     assert kwargs["reasoning"]["effort"] == "high"
-    assert "effort" not in kwargs["extra_body"]["reasoning"]
+    # extra_body replaces the typed object on the wire, so it must carry both fields.
+    wire_reasoning = kwargs["extra_body"]["reasoning"]
+    assert wire_reasoning["effort"] == "high"
+    assert wire_reasoning["summary"] == "auto"
 
 
 def test_gpt62_official_residency_hosts_get_standard_sanitization():
