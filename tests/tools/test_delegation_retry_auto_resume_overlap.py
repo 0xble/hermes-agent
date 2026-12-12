@@ -88,3 +88,47 @@ def test_a_mixed_unit_with_an_unpromised_failure_still_retries():
         body["results"].append({**_timeout(), "task_index": 1, "subagent_id": "sa-1-bbbb2222"})
         conn.execute("UPDATE async_delegations SET result_json=? WHERE delegation_id='deleg_mixed'", (json.dumps(body),))
     assert dr.schedule_retry("deleg_mixed", now=now)["retry_state"] == dr.RETRY_SCHEDULED
+
+
+def _two_goal_unit(did, second, *, state="error"):
+    now = time.time()
+    ad._persist_dispatch({
+        "delegation_id": did, "goal": "g0", "goals": ["g0", "g1"], "is_batch": True, "context": "c", "toolsets": None,
+        "role": "leaf", "model": "m", "session_key": "agent:main:telegram:dm:1", "origin_ui_session_id": "",
+        "origin_session_id": "", "parent_session_id": "sess-owner", "dispatched_at": now - 600})
+    ok = {"task_index": 0, "status": "completed", "summary": "done", "subagent_id": "sa-0-aaaa1111"}
+    body = {"results": [ok, second], "error": None}
+    with ad._DB_LOCK, ad._transaction() as conn:
+        conn.execute("UPDATE async_delegations SET state=?, completed_at=?, updated_at=?, event_json='{}', "
+                     "result_json=?, delivery_state='delivered' WHERE delegation_id=?",
+                     (state, now, now, json.dumps(body), did))
+    return now
+
+
+@pytest.mark.parametrize("state", ["error", "interrupted"])
+def test_a_finished_sibling_beside_a_promised_child_gets_no_second_recovery(state):
+    # One child finished, the other waits on its promised auto-resume: neither a notice nor a re-dispatch claim.
+    second = {**_timeout(auto_resume=PROMISE), "task_index": 1, "subagent_id": "sa-1-bbbb2222"}
+    now = _two_goal_unit("deleg_sibling", second, state=state)
+    assert dr.schedule_retry("deleg_sibling", now=now) is None
+    assert dr.retry_status("deleg_sibling")["retry_state"] == dr.RETRY_NONE
+
+
+def test_a_lost_owner_batch_claims_only_the_unpromised_child():
+    # Child 1 is scheduler-owned, child 2 has no promise: only child 2 may be re-dispatched.
+    now = time.time()
+    ad._persist_dispatch({
+        "delegation_id": "deleg_lost", "goal": "g0", "goals": ["g0", "g1", "g2"], "is_batch": True, "context": "c",
+        "toolsets": None, "role": "leaf", "model": "m", "session_key": "agent:main:telegram:dm:1",
+        "origin_ui_session_id": "", "origin_session_id": "", "parent_session_id": "sess-owner",
+        "dispatched_at": now - 600})
+    results = [{"task_index": 0, "status": "completed", "summary": "done"},
+               {**_timeout(auto_resume=PROMISE), "task_index": 1, "subagent_id": "sa-1-bbbb2222"}]
+    with ad._DB_LOCK, ad._transaction() as conn:
+        conn.execute("UPDATE async_delegations SET state='interrupted', completed_at=?, updated_at=?, event_json='{}', "
+                     "result_json=?, delivery_state='delivered' WHERE delegation_id='deleg_lost'",
+                     (now, now, json.dumps({"results": results, "error": None})))
+    assert dr.schedule_retry("deleg_lost", now=now)["retry_state"] == dr.RETRY_SCHEDULED
+    record, reason = dr.claim_retry_dispatch("deleg_lost")
+    assert reason is None
+    assert [t["goal"] for t in record["recovery_tasks"]] == ["g2"]
