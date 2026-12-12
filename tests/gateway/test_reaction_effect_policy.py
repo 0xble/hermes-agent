@@ -209,7 +209,7 @@ async def test_queued_reaction_does_not_confirm_exact_draft(monkeypatch, reactio
 
 def test_reaction_turn_policy_classifies_every_tool_and_denies_the_rest():
     import json
-    import model_tools  # registers every built-in tool
+    import tools.schemas  # registers every built-in tool
     from agent.inline_tool_executors import _RAW_INLINE_TOOL_EXECUTORS
     from tools.context import (
         REACTION_TURN_ALLOWLIST, REACTION_TURN_DENYLIST, hosted_tool_refusal, reaction_origin_turn,
@@ -247,7 +247,7 @@ def test_reaction_identity_covers_rows_queued_before_the_policy():
 
 def test_reaction_reminders_stay_in_this_chat():
     import json
-    import model_tools  # registers cronjob_manage
+    import tools.schemas  # registers cronjob_manage
     from tools.context import reaction_origin_turn
     from tools.registry import registry
 
@@ -300,7 +300,7 @@ def register(ctx):
 
 def test_reaction_patch_edits_but_never_deletes_or_moves(tmp_path):
     import json
-    from tools.file_tools import patch_tool
+    from tools.builtin.files import patch_tool
     from tools.context import reaction_origin_turn
 
     victim = tmp_path / "keep.txt"
@@ -378,12 +378,12 @@ def test_reaction_turn_refuses_provider_served_names_and_keeps_the_tool_list(tmp
                                          messages, "task")
     assert provider.reached == [] and "emoji reaction" in messages[0]["content"]
 
-    import model_tools
+    from tools.schemas import _clear_tool_defs_cache, get_tool_definitions
     from tools.context import REACTION_TURN_DENYLIST
 
     def names():
-        model_tools._tool_defs_cache.clear()  # a cold cache, as after a restart
-        return {t["function"]["name"] for t in model_tools.get_tool_definitions(quiet_mode=True)}
+        _clear_tool_defs_cache()  # a cold cache, as after a restart
+        return {t["function"]["name"] for t in get_tool_definitions(quiet_mode=True)}
     with reaction_origin_turn():
         during = names()
     base = names()
@@ -393,7 +393,7 @@ def test_reaction_turn_refuses_provider_served_names_and_keeps_the_tool_list(tmp
 
 def test_reaction_turn_refuses_a_plugin_override_reusing_a_shipped_handler():
     import functools
-    import model_tools  # registers write_file
+    import tools.schemas  # registers write_file
     from tools.context import reaction_origin_turn
     from tools.registry import ToolRegistry, registry
 
