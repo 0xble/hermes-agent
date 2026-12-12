@@ -1103,3 +1103,83 @@ class TestNoAgentOwnerDelivery:
             ct.update_job = ct_update
         assert refused["success"] is False and "user_delivery_reason" in refused["error"]
         assert not get_job(job_id).get("no_agent")
+
+
+class TestRemoveRefusesReferencedJobs:
+    """A paused job that an enabled job's prompt still names must survive ``remove``."""
+
+    @pytest.fixture(autouse=True)
+    def _setup_cron_dir(self, tmp_path, monkeypatch):
+        monkeypatch.setattr("cron.jobs.CRON_DIR", tmp_path / "cron")
+        monkeypatch.setattr("cron.jobs.JOBS_FILE", tmp_path / "cron" / "jobs.json")
+        monkeypatch.setattr("cron.jobs.OUTPUT_DIR", tmp_path / "cron" / "output")
+
+    def _make(self, name, prompt="Run the report"):
+        return json.loads(cronjob(action="create", prompt=prompt, schedule="every 1h", name=name))["job_id"]
+
+    def test_paused_job_named_by_enabled_prompt_is_refused(self):
+        from cron.jobs import get_job
+        owner = self._make("weekly-owner")
+        self._make("daily-user", prompt=f"Read the contract from job {owner} before running")
+        cronjob(action="pause", job_id=owner)
+
+        refused = json.loads(cronjob(action="remove", job_id=owner))
+        assert refused["success"] is False
+        assert "daily-user" in refused["error"] and "allow_referenced" in refused["error"]
+        assert get_job(owner) is not None
+
+    def test_backticked_name_reference_is_refused(self):
+        owner = self._make("weekly-owner")
+        self._make("daily-user", prompt="Defer to `weekly-owner` for the shared rules")
+        assert json.loads(cronjob(action="remove", job_id=owner))["success"] is False
+
+    def test_unreferenced_job_and_disabled_referrer_do_not_block(self):
+        from cron.jobs import get_job
+        owner = self._make("weekly-owner")
+        referrer = self._make("daily-user", prompt=f"Read job {owner}")
+        cronjob(action="pause", job_id=referrer)
+        lone = self._make("lone-job", prompt="Nothing refers here")
+
+        assert json.loads(cronjob(action="remove", job_id=owner))["success"] is True
+        assert json.loads(cronjob(action="remove", job_id=lone))["success"] is True
+        assert get_job(owner) is None and get_job(lone) is None
+
+    def test_id_match_needs_a_whole_token(self):
+        owner = self._make("weekly-owner")
+        self._make("daily-user", prompt=f"Run x{owner}y and nothing else")
+        assert json.loads(cronjob(action="remove", job_id=owner))["success"] is True
+
+    def test_allow_referenced_overrides(self):
+        from cron.jobs import get_job
+        owner = self._make("weekly-owner")
+        self._make("daily-user", prompt=f"Read job {owner}")
+        assert json.loads(cronjob(action="remove", job_id=owner, allow_referenced=True))["success"] is True
+        assert get_job(owner) is None
+
+    def test_registered_handler_forwards_allow_referenced(self):
+        from tools.cronjob_tools import CRONJOB_SCHEMA
+        from tools.registry import registry
+        assert "allow_referenced" in CRONJOB_SCHEMA["parameters"]["properties"]
+        owner = self._make("weekly-owner")
+        self._make("daily-user", prompt=f"Read job {owner}")
+
+        def dispatch(args):
+            raw = registry.dispatch("cronjob_manage", args)
+            return json.loads(raw) if isinstance(raw, str) else raw
+
+        assert dispatch({"action": "remove", "job_id": owner})["success"] is False
+        assert dispatch({"action": "remove", "job_id": owner, "allow_referenced": True})["success"] is True
+
+    def test_cli_flag_reaches_the_tool(self, monkeypatch):
+        import argparse
+        from hermes_cli import cron as cli_cron
+        from hermes_cli.subcommands.cron import build_cron_parser
+
+        seen = []
+        monkeypatch.setattr(cli_cron, "_cron_api", lambda **kw: seen.append(kw) or {"success": True, "removed_job": {"name": "x"}})
+        root = argparse.ArgumentParser()
+        build_cron_parser(root.add_subparsers(dest="command"), cmd_cron=lambda a: 0)
+        for argv, expected in ((["cron", "remove", "abc"], False), (["cron", "remove", "abc", "--allow-referenced"], True)):
+            args = root.parse_args(argv)
+            assert cli_cron._CRON_SUBCOMMANDS["remove"](args) == 0
+            assert seen[-1] == {"action": "remove", "job_id": "abc", "allow_referenced": expected}
