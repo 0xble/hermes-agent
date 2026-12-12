@@ -1360,8 +1360,8 @@ def create_task(
                             {"reason": "parent_not_done", "parent": gating[0]},
                         )
                 # ACK-edge: the originating channel hears a child BLOCK, not just the fan-in.
-                inherit_creator_origin(conn, task_id, creator_task_id, created_at=now)
-                _inherit_notify_subs(conn, task_id, parents, created_at=now)
+                inherit_creator_origin(conn, task_id, creator_task_id)
+                _inherit_notify_subs(conn, task_id, parents)
             return task_id
         except sqlite3.IntegrityError:
             if attempt == 1:

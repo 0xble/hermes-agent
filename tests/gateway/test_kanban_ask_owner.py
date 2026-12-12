@@ -144,3 +144,36 @@ def test_a_completion_still_wakes_every_subscriber(board, monkeypatch):
     assert set(wakes) == set(THREADS)
     assert all("shipped" in text for text in wakes.values())
     assert SILENT in wakes["202"] and SILENT in wakes["303"]
+
+
+def test_inherited_subscriptions_keep_the_parents_age_order(board):
+    """The oldest parent subscription owns the child even when its key sorts last."""
+    conn = kbc.connect()
+    try:
+        parent = _ticket_with_subscribers(("900", "100"))
+        conn.execute(
+            "UPDATE kanban_notify_subs SET created_at = CASE thread_id WHEN '900' THEN 1000 ELSE 2000 END "
+            "WHERE task_id = ?", (parent,),
+        )
+        child = kb.create_task(conn, title="child", assignee="worker", parents=[parent])
+        assert kbn.ask_owner_key(conn, child) == ("telegram", "chat-1", "900")
+    finally:
+        conn.close()
+
+
+def test_the_creating_topic_outranks_inherited_subscriptions(board):
+    conn = kbc.connect()
+    try:
+        parent = _ticket_with_subscribers(("100", "200"))
+        child = kb.create_task(conn, title="child", assignee="worker", parents=[parent])
+        kbn.add_notify_sub(
+            conn, task_id=child, platform="telegram", chat_id="chat-1", thread_id="777",
+            delivery_mode="wake",
+        )
+        kbn.claim_ask_owner(conn, task_id=child, platform="telegram", chat_id="chat-1", thread_id="777")
+        assert kbn.ask_owner_key(conn, child) == ("telegram", "chat-1", "777")
+        # An inherited row that is also the creating topic is promoted the same way.
+        kbn.claim_ask_owner(conn, task_id=child, platform="telegram", chat_id="chat-1", thread_id="200")
+        assert kbn.ask_owner_key(conn, child) == ("telegram", "chat-1", "200")
+    finally:
+        conn.close()
