@@ -1002,9 +1002,8 @@ async def _resume_managed(authority, ref, row, policy, record):
     over its socket and take the rest of its frames; a failed reattach is the ordinary loss."""
     from gateway.session_detached_workers import kill_recorded, reattach, resume_scope
     scope, worker = resume_scope(authority, record), None
-    # The record is durable but no worker answers a Stop until the handshake returns: ``interrupt``
-    # fences this record itself for a Stop acknowledged in between.
-    authority.detached_resuming[ref.session_id] = record
+    # ``resume_live_workers`` armed ``detached_resuming`` for this record: no worker answers a Stop
+    # until the handshake returns, so ``interrupt`` fences the record itself until then.
     try:
         worker = await reattach(authority, ref, row, record, ManagedWorker)
         authority.adopt_agent(ref.session_id, row['generation'], worker)

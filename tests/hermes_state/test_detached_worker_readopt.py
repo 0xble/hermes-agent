@@ -499,7 +499,7 @@ def test_a_claim_that_settles_without_its_spared_worker_ends_it(tmp_path):
     row, child, _scope = _reserve(tmp_path, db, detach=True)
     try:
         _epoch, spared = _restart(tmp_path, db)
-        authority = SimpleNamespace(db=db, detached_resumes={row['admission_id']: spared[0]})
+        authority = SimpleNamespace(db=db, detached_resumes={row['admission_id']: spared[0]}, detached_resuming={})
         asyncio.run(drop_unresumed(authority, row))
         assert authority.detached_resumes == {}
         deadline = time.monotonic() + 5
@@ -546,7 +546,7 @@ def test_one_record_that_cannot_resume_never_strands_the_rest(tmp_path, monkeypa
     monkeypatch.setattr(detached, 'get_session_admission', admission)
     monkeypatch.setattr(detached, '_resume', resume)
     monkeypatch.setattr(detached, 'lose_recorded', lose)
-    authority = SimpleNamespace(db=None, profile_id='p', sessions={'s': healthy})
+    authority = SimpleNamespace(db=None, profile_id='p', sessions={'s': healthy}, detached_resuming={})
     survivor = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], start_new_session=True)
     try:
         async def run():
@@ -807,6 +807,7 @@ async def test_a_stop_during_the_reattach_handshake_fences_the_spared_record(tmp
     monkeypatch.setattr(managed, '_turn_lost', lost)
 
     async def execute(authority, ref, row):
+        authority.detached_resuming[ref.session_id] = record  # armed by resume_live_workers
         return await managed._resume_managed(authority, ref, row, SimpleNamespace(), record)
     monkeypatch.setattr(session_finite, 'execute_finite_admission', execute)
     with db:
@@ -919,3 +920,51 @@ async def test_a_stop_during_a_committing_reservation_fences_before_the_ack(tmp_
         assert fenced == ['e1'] and worker.on_stop is None
         await asyncio.wait_for(authority.sessions['s'].task, 5)
         worker.closed.set()
+
+
+@pytest.mark.platforms("linux", "macos")
+def test_a_spared_record_is_fenceable_from_the_moment_its_resume_is_scheduled(tmp_path, monkeypatch):
+    """The window a Stop can be acknowledged in opens when ``resume_live_workers`` schedules the
+    drain, not when the handshake starts: the session already reads 'running' from its started
+    admission, so the record must be armed for ``interrupt`` to fence before then."""
+    import asyncio
+    import gateway.session_detached_workers as detached
+    record = {'admission_id': 'a', 'execution_id': 'e-a', 'session_id': 's', 'generation': 1, 'pid': 1,
+              'birth': 1.0, 'socket': str(tmp_path / 'a.sock')}
+    live, armed = SimpleNamespace(task=None), []
+    authority = SimpleNamespace(db=None, profile_id='p', sessions={'s': live}, detached_resuming={})
+    monkeypatch.setattr(detached, 'get_session_admission', lambda _db, *, admission_id: {'target_session_id': 's'})
+
+    async def resume(authority, _ref, _live, _row):
+        armed.append(dict(authority.detached_resuming))
+    monkeypatch.setattr(detached, '_resume', resume)
+
+    async def run():
+        await detached.resume_live_workers(authority, [record])
+        await live.task
+    asyncio.run(run())
+    assert armed == [{'s': record}]
+
+
+@pytest.mark.platforms("linux", "macos")
+def test_a_cancelled_boot_loses_the_records_it_has_not_resumed(tmp_path, monkeypatch):
+    """A cancellation is not an ``Exception``: without its own arm, it strands every record after
+    the one it interrupts, running their tools with no owner."""
+    import asyncio
+    import gateway.session_detached_workers as detached
+    records = [{'admission_id': name, 'execution_id': 'e-' + name, 'session_id': 's-' + name, 'generation': 1,
+                'pid': 1, 'birth': 1.0, 'socket': str(tmp_path / (name + '.sock'))} for name in ('first', 'second')]
+    lost = []
+    authority = SimpleNamespace(db=None, profile_id='p', sessions={}, detached_resuming={})
+
+    async def resume_record(_authority, record):
+        if record['admission_id'] == 'first':
+            raise asyncio.CancelledError
+
+    async def lose(_authority, row, _record):
+        lost.append(row['admission_id'])
+    monkeypatch.setattr(detached, '_resume_record', resume_record)
+    monkeypatch.setattr(detached, 'lose_recorded', lose)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(detached.resume_live_workers(authority, records))
+    assert lost == ['first', 'second']
