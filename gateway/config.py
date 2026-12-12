@@ -265,6 +265,7 @@ def _getenv_str(name: str, default: str = "") -> str:
 
 _Platform__bundled_plugin_names: Optional[set] = None  # cached outside the enum: never a member
 _Platform__bundled_plugin_aliases: Optional[dict] = None  # manifest ``name:`` (lower) -> directory name
+_Platform__bundled_plugin_root: Optional[Path] = None  # bundled dir the two caches above were scanned from
 
 
 def _bundled_platform_manifest_name(plugin_dir: Path) -> Optional[str]:
@@ -315,12 +316,10 @@ class Platform(Enum):
         value = value.strip().lower()
         if value in cls._value2member_map_:
             return cls._value2member_map_[value]
-        global _Platform__bundled_plugin_names, _Platform__bundled_plugin_aliases
-        if _Platform__bundled_plugin_names is None:
-            _Platform__bundled_plugin_names, _Platform__bundled_plugin_aliases = cls._scan_bundled_plugin_platforms()
-        registered = value in _Platform__bundled_plugin_names
+        names, aliases = cls._scan_bundled_plugin_platforms()
+        registered = value in names
         if not registered:
-            alias = _Platform__bundled_plugin_aliases.get(value)
+            alias = aliases.get(value)
             if alias is not None:
                 # A bundled platform whose plugin.yaml ``name:`` differs from its directory (e.g. dir
                 # "a2a", name "a2a-platform") is configured under the manifest name — ``plugins
@@ -347,15 +346,18 @@ class Platform(Enum):
         manifest ``name:`` keys that differ from their directory (alias -> directory name). Aliases
         never shadow a directory name, so the directory stays the canonical platform value.
 
-        Cached for the process: the bundled tree is fixed, and every gateway config load asks, so an
-        uncached scan parses every bundled manifest per load (cron home-channel lookups load config
-        once per platform)."""
-        global _Platform__bundled_plugin_names, _Platform__bundled_plugin_aliases
-        if _Platform__bundled_plugin_names is not None and _Platform__bundled_plugin_aliases is not None:
-            return _Platform__bundled_plugin_names, _Platform__bundled_plugin_aliases
+        Cached per bundled directory: the tree under one root is fixed, and every gateway config load
+        asks, so an uncached scan parses every bundled manifest per load (cron home-channel lookups
+        load config once per platform). A different root (``HERMES_BUNDLED_PLUGINS``, a patched
+        ``get_bundled_plugins_dir``) rescans instead of serving another root's platforms."""
+        global _Platform__bundled_plugin_names, _Platform__bundled_plugin_aliases, _Platform__bundled_plugin_root
         try:
             from hermes_cli.plugins import get_bundled_plugins_dir
-            platforms_dir = get_bundled_plugins_dir() / "platforms"
+            root = get_bundled_plugins_dir()
+            cached_names, cached_aliases = _Platform__bundled_plugin_names, _Platform__bundled_plugin_aliases
+            if cached_names is not None and cached_aliases is not None and _Platform__bundled_plugin_root == root:
+                return cached_names, cached_aliases
+            platforms_dir = root / "platforms"
             dirs = [
                 child for child in (platforms_dir.iterdir() if platforms_dir.is_dir() else ())
                 if child.is_dir() and (child / "__init__.py").exists()
@@ -368,6 +370,7 @@ class Platform(Enum):
                 if manifest_name and manifest_name not in names and manifest_name not in aliases:
                     aliases[manifest_name] = child.name.lower()
             _Platform__bundled_plugin_names, _Platform__bundled_plugin_aliases = names, aliases
+            _Platform__bundled_plugin_root = root
             return names, aliases
         except Exception:
             return set(), {}

@@ -82,12 +82,34 @@ class TestPlatformEnumDynamic:
 
         monkeypatch.setattr(gc, "_Platform__bundled_plugin_names", None)
         monkeypatch.setattr(gc, "_Platform__bundled_plugin_aliases", None)
+        monkeypatch.setattr(gc, "_Platform__bundled_plugin_root", None)
         first = gc.Platform._scan_bundled_plugin_platforms()
         monkeypatch.setattr(
             gc, "_bundled_platform_manifest_name",
             lambda child: pytest.fail("a second scan re-read a bundled manifest"),
         )
         assert gc.Platform._scan_bundled_plugin_platforms() == first
+
+    def test_bundled_manifest_scan_follows_the_bundled_directory(self, monkeypatch, tmp_path):
+        """The cache is keyed by the effective bundled dir, so a patched plugin tree is neither served
+        the checkout's platforms nor allowed to leave its own (empty) result behind for later tests."""
+        import gateway.config as gc
+        import hermes_cli.plugins as plugins_mod
+
+        real_root = plugins_mod.get_bundled_plugins_dir()
+        monkeypatch.setattr(gc, "_Platform__bundled_plugin_names", None)
+        monkeypatch.setattr(gc, "_Platform__bundled_plugin_aliases", None)
+        monkeypatch.setattr(gc, "_Platform__bundled_plugin_root", None)
+        checkout_names, _ = gc.Platform._scan_bundled_plugin_platforms()
+        assert checkout_names
+
+        empty = tmp_path / "bundled"
+        empty.mkdir()
+        monkeypatch.setattr(plugins_mod, "get_bundled_plugins_dir", lambda: empty)
+        assert gc.Platform._scan_bundled_plugin_platforms() == (set(), {})
+
+        monkeypatch.setattr(plugins_mod, "get_bundled_plugins_dir", lambda: real_root)
+        assert gc.Platform._scan_bundled_plugin_platforms()[0] == checkout_names
 
     def test_alias_never_shadows_a_directory_name(self):
         """An alias equal to another directory's name is dropped; directory names stay canonical."""
