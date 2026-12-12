@@ -43,6 +43,8 @@ _STATUS_CAUSE = {"timeout": "timed out", "interrupted": "was interrupted", "canc
                  "stalled": "stalled", "unknown": "ended with an unknown outcome"}
 _DEFAULT_CAUSE = "crashed"
 _OK_STATUSES = frozenset({"completed", "success"})
+# A child promised an automatic resume is pending, not failed (see tools.delegate_tool_auto_resume).
+_NOT_FAILED = _OK_STATUSES | {"waiting_to_resume"}
 
 
 @dataclass(frozen=True)
@@ -75,7 +77,7 @@ def _cause_of(entry: dict) -> str:
 def delegation_failure(evt: dict) -> DelegationFailure | None:
     """Summarize a failed ``async_delegation`` event, or None when no child failed."""
     entries = [r for r in (evt.get("results") or []) if isinstance(r, dict)]
-    failed: list[dict] = [r for r in entries if str(r.get("status") or "completed").lower() not in _OK_STATUSES]
+    failed: list[dict] = [r for r in entries if str(r.get("status") or "completed").lower() not in _NOT_FAILED]
     if not failed:
         if str(evt.get("status") or "completed").lower() in _OK_STATUSES:
             return None

@@ -128,3 +128,23 @@ def test_retry_will_run_only_for_a_plan_hermes_executes(state, cut, expected, mo
     monkeypatch.setattr(delegation_resume, "is_trusted_restart_cut", lambda reason: reason == "gateway_restart")
     assert delegation_resume.retry_will_run({"retry_state": state, "cut_reason": cut}) is expected
     assert delegation_resume.retry_will_run(None) is False
+
+
+def test_a_child_waiting_to_resume_is_not_a_failure(runner):
+    evt = _evt(1)
+    evt["goals"] = ["Alpha job", "Beta job"]
+    evt["results"] = [{"task_index": 0, "status": "waiting_to_resume"},
+                      {"task_index": 1, "status": "error", "failure_reason": "overloaded"}]
+    assert _wake(runner, evt) == ('I couldn\'t finish the follow-up: delegated work "Beta job" '
+                                  'failed because the provider was overloaded.')
+    assert notice.delegation_failure({**evt, "status": "completed",
+                                      "results": [{"task_index": 0, "status": "completed"},
+                                                  {"task_index": 1, "status": "waiting_to_resume"}]}) is None
+
+
+def test_a_scalar_completion_carries_its_typed_failure_reason():
+    from tools.async_delegation import completion_event
+    record = {"delegation_id": "deleg_s", "goal": GOAL, "dispatched_at": 1.0, "completed_at": 2.0}
+    evt, _, _ = completion_event(record, {"status": "error", "error": "429", "failure_reason": "rate_limit"}, "failed")
+    failure = notice.delegation_failure(evt)
+    assert failure is not None and failure.cause == "hit a provider rate limit"
