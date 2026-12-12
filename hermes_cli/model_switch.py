@@ -1131,6 +1131,8 @@ def _apply_direct_alias_endpoint(st: _Switch, da: DirectAlias) -> None:
     from hermes_cli.runtime_provider import resolve_runtime_provider
     alias_key = direct_alias_api_key(da)
     same_host = _may_reuse_session_credential(st.base_url, da.base_url)
+    if not same_host:
+        st.validation_headers = {}  # the provider's headers belong to the origin they were configured for
     if alias_key:
         st.base_url, st.api_key = da.base_url, alias_key
     elif st.api_key and st.api_key != "no-key-required" and same_host:
@@ -1650,6 +1652,9 @@ def _validate_switch(st: _Switch) -> Optional[ModelSwitchResult]:
 
     if st.target_provider.strip().lower() == "ollama":
         headers = {} if st.suppress_ollama_headers else (st.validation_headers or _get_ollama_request_headers())
+    elif st.alias_endpoint_applied:
+        # The alias retargeted the probe: a provider entry's headers belong to its own origin.
+        headers = st.validation_headers
     else:
         headers = st.validation_headers or (
             _extra_headers_from_config(st.user_providers.get(st.target_provider))

@@ -798,3 +798,62 @@ def test_a_definitive_miss_is_not_lost_to_the_slow_diagnostic_listing(conn, monk
         assert time.monotonic() - started < 3
     finally:
         stall.set()
+
+
+# ── review rework 6 ─────────────────────────────────────────────────────────────────────────────
+
+class _Recording(_Listing):
+    ids = ("p-only",)
+    seen: list = []
+
+    def do_GET(self):
+        type(self).seen.append({k.lower(): v for k, v in self.headers.items()})
+        super().do_GET()
+
+
+@pytest.fixture
+def recording_port():
+    handler = type("_RecordingListing", (_Recording,), {"seen": []})
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield server.server_address[1], handler.seen
+    server.shutdown()
+    server.server_close()
+
+
+def test_a_provider_header_never_follows_an_alias_to_another_origin(board, conn, listing_port, recording_port):
+    """The alias's own host is probed with the alias's credential only, never ``providers.<label>`` headers."""
+    from hermes_cli import kanban_pin_check as kpc
+
+    port, seen = recording_port
+    text = ("model:\n  default: m-good\n  provider: fake\n"
+            f"providers:\n  fake:\n    base_url: http://127.0.0.1:{listing_port}/v1\n    api_mode: chat_completions\n"
+            "    extra_headers:\n      X-Tenant-Secret: s3cret\n"
+            f"model_aliases:\n  far:\n    model: p-only\n    provider: fake\n    base_url: http://127.0.0.1:{port}/v1\n")
+    for home in (board, board / "profiles" / "a"):
+        (home / "config.yaml").write_text(text)
+    assert kpc.resolve_pin("@far", None, assignee="a").status == "ok"
+    assert seen and all("x-tenant-secret" not in headers for headers in seen)
+
+
+def test_an_unreachable_responses_endpoint_is_unchecked_not_rejected():
+    from hermes_cli import models_validate
+
+    verdict = models_validate.validate_requested_model(
+        "any-model", "custom", base_url=f"http://127.0.0.1:{_closed_port()}/v1", api_mode="codex_responses")
+    assert verdict["accepted"] is False and verdict.get("unchecked") is True
+
+
+def test_an_alias_with_an_unregistered_provider_label_is_checked_at_its_own_endpoint(board, conn, listing_port,
+                                                                                       profile_port):
+    """A URL-bearing alias launches as ``custom`` on its own URL whatever descriptive label it carries."""
+    from hermes_cli import kanban_pin_check as kpc
+
+    mine = board / "profiles" / "a" / "config.yaml"
+    mine.write_text(mine.read_text() + (
+        "model_aliases:\n"
+        f"  loose:\n    model: p-only\n    provider: my-gpu-box\n    base_url: http://127.0.0.1:{profile_port}/v1\n"
+        f"  gone:\n    model: nope\n    provider: my-gpu-box\n    base_url: http://127.0.0.1:{profile_port}/v1\n"))
+    assert kpc.resolve_pin("@loose", None, assignee="a").status == "ok"
+    res = kpc.resolve_pin("@gone", None, assignee="a")
+    assert res.status == "unresolved" and "p-only" in res.serves

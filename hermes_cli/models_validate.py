@@ -405,7 +405,9 @@ def _validate_custom(req: _Request) -> dict[str, Any]:
         message += f"`{req.requested}` was not saved; the endpoint should expose `/models` for verification."
     if probe.get("suggested_base_url"):
         message += f"\n  If this server expects `/v1`, try base URL: `{probe.get('suggested_base_url')}`"
-    return _verdict(accepted, True, False, message)
+    verdict = _verdict(accepted, True, False, message)
+    # Nothing read from the endpoint: a refusal here is "could not check", never "the model is absent".
+    return verdict if accepted else {**verdict, "unchecked": True}
 
 
 def _static_catalog(normalized: str) -> list[str]:

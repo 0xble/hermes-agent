@@ -121,7 +121,7 @@ def _refusal(provider: str, detail: str, result: Any) -> Resolution:
     return Resolution("unresolved", provider, detail, probe=result)
 
 
-def _switch(model: str, provider: str, config: Mapping[str, Any]) -> Resolution:
+def _switch(model: str, provider: str, config: Mapping[str, Any], *, endpoint: tuple[str, str] = ("", "")) -> Resolution:
     from hermes_cli import model_switch
     from hermes_cli.model_alias_runtime import resolve_default_route
     from hermes_cli.providers import resolve_provider_full
@@ -135,8 +135,9 @@ def _switch(model: str, provider: str, config: Mapping[str, Any]) -> Resolution:
     launch = provider or (base.provider if resolve_provider_full(base.provider, users, customs) else "")
     # ``alias_config``: aliases come from this profile's snapshot, never the process-global table a
     # live /model switch resolves against.
+    # ``endpoint``: a URL-bearing alias launches as bare ``custom`` on its own URL and credential.
     result = model_switch.switch_model(
-        model, base.provider, base.model, base.base_url, explicit_provider=launch,
+        model, base.provider, base.model, endpoint[0] or base.base_url, endpoint[1], explicit_provider=launch,
         user_providers=users, custom_providers=customs, alias_config=dict(config))
     target = provider or result.target_provider or base.provider
     soft = (result.target_provider or target) in _SOFT_MISS_PROVIDERS
@@ -182,10 +183,16 @@ def _profile_scope(home: Optional[str]):
         yield
 
 
+def _is_provider(label: str, config: Mapping[str, Any]) -> bool:
+    from hermes_cli.providers import resolve_provider_full
+
+    return resolve_provider_full(label, config.get("providers"), config.get("custom_providers")) is not None
+
+
 def _alias_resolution(stored: str, config: Mapping[str, Any]) -> Resolution:
     """A card pinned to ``@alias`` runs the alias's live route, or blocks when the config dropped it."""
     from hermes_cli.model_alias_runtime import alias_names, resolve_model_alias, unknown_alias_message
-    from hermes_cli.model_switch import _load_direct_aliases
+    from hermes_cli.model_switch import _load_direct_aliases, direct_alias_api_key
 
     names = alias_names(config)
     key = stored[1:].lower()
@@ -196,8 +203,13 @@ def _alias_resolution(stored: str, config: Mapping[str, Any]) -> Resolution:
     # own endpoint: two aliases may serve one model id at different hosts, and a lookup by id would
     # pick the first. (``route.provider`` is the normalized form, ``custom`` for a URL-bearing alias.)
     declared = _load_direct_aliases(config).get(key)
-    label = declared.provider if declared is not None and declared.base_url else route.provider
-    res = _switch(key, label, config)
+    if declared is not None and declared.base_url and not _is_provider(declared.provider, config):
+        # The label is only descriptive: the worker runs the alias's model on its own URL.
+        res = _switch(declared.model, "custom", config,
+                      endpoint=(declared.base_url, direct_alias_api_key(declared)))
+    else:
+        label = declared.provider if declared is not None and declared.base_url else route.provider
+        res = _switch(key, label, config)
     if res.status == "unresolved":
         res = dataclasses.replace(
             res, detail=f"Alias {stored} points at {route.model} on {route.provider or 'the default provider'}. "
