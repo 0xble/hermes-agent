@@ -48,6 +48,7 @@ from typing import Any, Generator, Optional
 from agent.vault_login_classifier import _QUERY_ALL_JS, build_form_probe_js
 from agent.vault_store import normalize_origin
 from tools.browser_vault_context import plugin_errors_as_refusal, saved_origins, snapshot_refusal, write_backend_code
+from tools.browser_vault_results import fill_result_reply, partial_login
 from tools.browser_vault_type_field import browser_vault_type_field
 
 logger = logging.getLogger(__name__)
@@ -1236,6 +1237,20 @@ def _authorized_fill(backend: Any, handle: str, raw_meta: Any, saved: tuple[str,
                                     remember=remember, alias_meta=raw_meta if alias_only else None, browser_key=browser_key)
 
 
+def _unfilled_identifier_fields(classified: list, fills: list[dict[str, Any]], expected: bool) -> tuple[str, ...]:
+    """Identifier controls beside the password that this fill leaves empty (``username`` when the
+    caller expected one filled and the page has none), so the reply can name them instead of
+    reporting a bare success while the username box is empty."""
+    ids = ("username", "email", "tel")
+    if any(f["token"] in ids for f in fills):
+        return ()
+    anchor = next((f["index"] for f in fills if f["token"] == "current-password"), None)
+    form = next((c.control.form_index for c in classified if c.control.index == anchor), None)
+    empty = sorted({c.token for c in classified
+                    if c.token in ids and c.control.empty and (anchor is None or c.control.form_index == form)})
+    return tuple(empty) or (("username",) if expected else ())
+
+
 def _identifier_fill(classified: list, raw_controls: list[dict[str, Any]],
                      password_fill: list[dict[str, Any]], identifier: str,
                      identifier_type: Optional[str] = None) -> list[dict[str, Any]]:
@@ -1597,6 +1612,12 @@ def _read_back(task_id: str, fills: list[dict[str, Any]], nonce: str, page_origi
         if now - held_since >= _FILL_VERIFY_STABLE_S:
             break
     if landed < expected:
+        if landed and any(f["token"] == "current-password" for f in fills):
+            absent = verified.get("missing", [])
+            if isinstance(absent, list):
+                missing = sorted({f["token"] for f in fills if f["index"] in absent})
+                if missing:
+                    return partial_login(landed, missing)
         return {"success": False, "error_type": "fill_reverted", "filled_fields": 0,
                 "error": (f"The page did not keep the value: {reverted} of {expected} field(s) reverted "
                           "or were re-rendered. Nothing is filled.")}
@@ -1768,7 +1789,15 @@ def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, eff
         # exactly when one was targeted.
         out["identifier_filled"] = bool(identifier_fill)
         out["remembered"] = bool(written.get("remembered"))
-        out["next"] = _login_next(meta, identifier_filled=bool(identifier_fill))
+        required = with_identifier and bool(meta.identifier)
+        unmatched = _unfilled_identifier_fields(classified, fills, required)
+        out["next"] = _login_next(meta, identifier_filled=bool(identifier_fill) or not with_identifier)
+        if unmatched and required:
+            out.update(partial_login(landed, list(unmatched)))
+        elif unmatched:
+            out["empty_fields"] = list(unmatched)
+            out["next"] = ("The " + " / ".join(unmatched) + " box is still empty. Type the identifier, then "
+                           + out["next"][0].lower() + out["next"][1:])
     else:
         out["fields"] = sorted(f["token"] for f in fills)  # which controls were targeted, never the values
     return json.dumps(out)
@@ -1836,7 +1865,6 @@ def _write_protected_field(backend: Any, meta: Any, fills: list[dict[str, Any]],
                     register_vault_date_component(option["token"], component, tab=browser_key, origin=page_origin)
             else:
                 register_vault_redaction_value(selected_value)
-    from tools.browser_vault_results import fill_result_reply  # health: allow PLC0415 -- fork patch import kept lazy as in the pre-sync module; hoisting belongs to the tools/ import rework
     return fill_result_reply(meta, backend.name, parsed, fills, page_origin)
 
 

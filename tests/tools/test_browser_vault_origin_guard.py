@@ -259,7 +259,7 @@ def test_a_browser_the_vault_cannot_read_is_named_instead_of_asking_for_the_open
 
     store, backend, _ = vault
     meta = _login(store, otp=False)
-    with patch("browser.session.session_for_task", return_value=session), \
+    with patch.object(browser_vault_tool, "_native_session", return_value=("t", session)), \
             patch.object(browser_vault_tool, "_ensure_supervisor", return_value=supervisor):
         filled = json.loads(browser_vault_tool.browser_vault_fill(meta.id, task_id="t"))
         saved = json.loads(browser_vault_tool.browser_vault_save_login(task_id="t"))
@@ -275,7 +275,7 @@ def test_with_no_browser_open_yet_the_vault_asks_for_the_login_page(vault):
 
     store, backend, _ = vault
     meta = _login(store, otp=False)
-    with patch("browser.session.session_for_task", return_value={}), \
+    with patch.object(browser_vault_tool, "_native_session", return_value=("t", {})), \
             patch.object(browser_vault_tool, "_ensure_supervisor", return_value=None):
         outs = [json.loads(op()) for op in (lambda: browser_vault_tool.browser_vault_fill(meta.id, task_id="t"),
                                             lambda: browser_vault_tool.browser_vault_save_login(task_id="t"),

@@ -433,7 +433,7 @@ class TestBrowserVaultTools:
                           return_value="https://example.com:8443"), \
              patch.object(browser_vault_tool, "_eval_js", side_effect=fake_eval), \
              patch.object(browser_vault_tool, "_eval_js_secret", side_effect=fake_eval_secret):
-            out = json.loads(browser_vault_tool.browser_vault_fill(meta.id))
+            out = json.loads(browser_vault_tool.browser_vault_fill(meta.id, with_identifier=False))
 
         assert out["success"] is True
         assert out["origin"] == "https://example.com:8443"
@@ -1241,7 +1241,8 @@ class TestBrowserVaultTools:
              patch.object(browser_vault_tool, "_eval_js", side_effect=fake_eval), \
              patch.object(browser_vault_tool, "_eval_js_secret", side_effect=fake_eval_secret):
             out = json.loads(browser_vault_tool.browser_vault_fill(meta.id))
-        assert out["success"] is True and out["filled_fields"] == 1, out
+        assert out["success"] is False and out["filled_fields"] == 1, out
+        assert out["error_type"] == "partial_fill" and out["missing_fields"] == ["username"]
         assert any("s3cret-pw" in e for e in secret_exprs)
         assert not any("user@example.com" in e or '"index": 0' in e for e in secret_exprs)
 
@@ -1285,7 +1286,9 @@ class TestBrowserVaultTools:
              patch.object(browser_vault_tool, "_eval_js", side_effect=fake_eval), \
              patch.object(browser_vault_tool, "_eval_js_secret", side_effect=fake_eval_secret):
             out = json.loads(browser_vault_tool.browser_vault_fill(meta.id))
-        assert out["success"] is True, out
+        assert out["success"] is (expected is not None), out
+        if expected is None:
+            assert out["error_type"] == "partial_fill" and out["missing_fields"] == ["username"]
         written = {i for i in (0, 2) if any(f'"index": {i}' in e and "user@example.com" in e for e in secret_exprs)}
         assert written == ({expected} if expected is not None else set()), (written, out)
         assert out["filled_fields"] == (1 if expected is None else 2)
@@ -1396,7 +1399,9 @@ class TestBrowserVaultTools:
              patch.object(browser_vault_tool, "_eval_js", side_effect=fake_eval), \
              patch.object(browser_vault_tool, "_eval_js_secret", side_effect=fake_eval_secret):
             out = json.loads(browser_vault_tool.browser_vault_fill(meta.id))
-        assert out["success"] is True and out["identifier_filled"] is filled, out
+        assert out["success"] is filled and out["identifier_filled"] is filled, out
+        if not filled:
+            assert out["error_type"] == "partial_fill" and out["missing_fields"] == ["username"]
         assert out["filled_fields"] == (2 if filled else 1)
         asks = "type the identifier" in out["next"].lower()
         assert asks is not filled, out["next"]
@@ -1635,7 +1640,7 @@ class TestBrowserVaultTools:
             with patch("agent.vault_store.get_vault_store", return_value=store), \
                  patch.object(browser_vault_tool, "_eval_js", side_effect=fake_eval), \
                  patch.object(browser_vault_tool, "_eval_js_secret", side_effect=fake_eval_secret):
-                out = json.loads(browser_vault_tool.browser_vault_fill(meta.id))
+                out = json.loads(browser_vault_tool.browser_vault_fill(meta.id, with_identifier=False))
             assert out["success"] is True
 
             # Simulate a browser_cdp Runtime.evaluate sibling read echoing

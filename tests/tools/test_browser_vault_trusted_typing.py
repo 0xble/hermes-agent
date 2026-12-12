@@ -423,7 +423,7 @@ def test_the_password_is_never_sent_as_a_keystroke(tmp_path, mangled):
 
 def test_a_password_only_step_types_nothing(tmp_path):
     sup = _Supervisor([_PW])
-    out = _fill(sup, tmp_path)
+    out = _fill(sup, tmp_path, with_identifier=False)
     assert out["success"] is True and sup.typed == []
 
 

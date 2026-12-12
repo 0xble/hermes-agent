@@ -86,7 +86,7 @@ def test_locked_manager_is_reported_not_prompted_when_headless(fake_bw, monkeypa
             assert listed["items"] == []
             assert listed["locked"] == [{"backend": "bitwarden", "display_name": "Bitwarden",
                                          "unlock": "unavailable_in_this_session"}]
-            filled = json.loads(browser_vault_fill("bw:abc", task_id="t"))
+            filled = json.loads(browser_vault_fill("bw:abc", task_id="t", with_identifier=False))
             assert filled["success"] is False and filled["error_type"] == "unlock_unavailable"
     finally:
         unlock_mod.set_unlock_prompt_callback(None)
@@ -115,7 +115,7 @@ def test_unlock_uses_vendor_passwordenv_contract_then_fill_routes_by_prefix(fake
              patch("tools.browser_vault_tool._eval_js_secret", side_effect=lambda task_id, expr: {
                  "success": True, "result": json.dumps(
                      {"landed": 1, "reverted": 0, "missing": []} if "reverted" in expr else {"filled": 1})}) as secret_eval:
-            out = json.loads(browser_vault_fill("bw:abc", task_id="t"))
+            out = json.loads(browser_vault_fill("bw:abc", task_id="t", with_identifier=False))
             out.pop("next")
             assert out == {"success": True, "filled_fields": 1, "backend": "bitwarden", "kind": "login",
                            "origin": "https://example.com", "identifier_filled": False, "remembered": False}

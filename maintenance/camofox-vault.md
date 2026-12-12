@@ -96,6 +96,10 @@ profile, routing, consent and vault boundaries without the fork bridge.
 - Vault fills support 1Password Connect and secret-safe Camofox login fills: TOTP codes are minted from Connect
   one-time-password fields, automatic 2FA is announced only when a code can really be minted, an unusable OTP field
   never hides a usable one, and upstream multi-origin metadata is preserved for Connect.
+- Report the fields left empty after the page readback. A missing requested identifier
+  makes a login partial. Explicit password-only fills can succeed with a named empty
+  identifier. Keep the returned field names free of values. The regression is
+  `tests/tools/test_browser_vault_login_missing_fields.py`.
 - Login forms inside open shadow roots (web-component inputs) are discovered and filled.
 - Service-account `op item get` passes `--vault`; the Connect read path stays ahead of the
   CLI selector.
