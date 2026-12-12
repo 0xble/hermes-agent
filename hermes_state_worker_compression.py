@@ -260,6 +260,10 @@ STAGEABLE_FIELDS = ('messages', 'held_messages', 'held_for_cas', 'carried_messag
 # Staged fields the archive validates as closed handoff rows; the rest only need to be dicts.
 HANDOFF_PROJECTED_FIELDS = ('messages', 'held_messages')
 STAGE_PREFIX = 'worker.stage.v1.'
+# One handoff is rebuilt in the owner's memory inside a write transaction, so its staged bytes and
+# chunk count are bounded before any row is decoded. Well above the ~5 MB a ~1M-token session needs.
+MAX_STAGED_BYTES = 32 * 1024 * 1024
+MAX_STAGED_CHUNKS = 128
 _STAGE_TOKEN_CHARS = frozenset('0123456789abcdef')
 
 
@@ -286,7 +290,7 @@ def _stage_token(value):
 
 def worker_stage(db, conn, sid, payload):
     """Hold one chunk of a compaction's row list until the receipt that names it commits."""
-    _fields(payload, ('token', 'field', 'index', 'rows'))
+    _fields(payload, ('token', 'field', 'index', 'rows', 'owners'))
     token = _stage_token(payload['token'])
     if payload['field'] not in STAGEABLE_FIELDS or type(payload['index']) is not int or not 0 <= payload['index'] < 100000:
         raise RuntimeStoreError('invalid_params')
@@ -312,17 +316,28 @@ def unstage(conn, sid, payload):
     if not isinstance(staged, dict) or set(staged) != {'token', 'fields'} or not isinstance(staged['fields'], dict):
         raise RuntimeStoreError('invalid_params')
     token = _stage_token(staged['token'])
+    keys = {}
     for field, count in staged['fields'].items():
         # The staged field must travel empty, so a chunk is never merged with inline rows.
         if field not in STAGEABLE_FIELDS or type(count) is not int or count < 1 or payload.get(field) != []:
             raise RuntimeStoreError('invalid_params')
-        rows = []
-        for index in range(count):
-            key = _stage_key(conn, sid, token, field, index)
-            held = conn.execute('SELECT value FROM state_meta WHERE key=?', (key,)).fetchone()
+        keys[field] = [_stage_key(conn, sid, token, field, index) for index in range(min(count, MAX_STAGED_CHUNKS + 1))]
+    if sum(len(chunk_keys) for chunk_keys in keys.values()) > MAX_STAGED_CHUNKS:
+        raise RuntimeStoreError('invalid_params')
+    # Size every chunk without decoding it, so an over-budget reference is refused before it is materialized.
+    total = 0
+    for chunk_keys in keys.values():
+        for key in chunk_keys:
+            held = conn.execute('SELECT length(value) FROM state_meta WHERE key=?', (key,)).fetchone()
             if held is None:
                 raise RuntimeStoreError('invalid_params')
-            rows.extend(json.loads(held[0]))
+            total += held[0]
+            if total > MAX_STAGED_BYTES:
+                raise RuntimeStoreError('invalid_params')
+    for field, chunk_keys in keys.items():
+        rows = []
+        for key in chunk_keys:
+            rows.extend(json.loads(conn.execute('SELECT value FROM state_meta WHERE key=?', (key,)).fetchone()[0]))
             conn.execute('DELETE FROM state_meta WHERE key=?', (key,))
         payload[field] = rows
     return payload

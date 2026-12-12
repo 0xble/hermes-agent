@@ -66,6 +66,12 @@ def worker_owners(session_id, operation, payload):
         _identity(payload.get('child_session_id'))
     if operation in {'session.create', 'compression.publish'} and payload.get('model_config') is not None:
         owners += _optional_owners(payload['model_config'], _PROVENANCE_FIELDS)
+    if operation == 'compression.stage':
+        # A staged chunk carries the owners of the receipt that will consume it.
+        named = payload.get('owners')
+        if not isinstance(named, list) or len(named) > 16:
+            _refuse('invalid_params')
+        owners += tuple(_identity(owner) for owner in named)
     if operation == 'delegation.complete':
         owners += _optional_owners(payload.get('event'), _ROUTE_FIELDS)
     return owners

@@ -171,7 +171,10 @@ Above 2 MiB the row lists (`messages`, `held_messages`, `held_for_cas`, `carried
 `unresolved_held`) travel as `compression.stage` receipts of at most 1 MiB or 500 rows. The
 archive or publish receipt carries a `staged` reference and empty lists. The owner rejoins
 the chunks and deletes them inside that receipt's transaction, so the compaction stays one
-atomic write. A missing chunk is `invalid_params` and leaves the transcript untouched. Chunks
+atomic write. Every chunk names the owners its consuming receipt will touch (a publish's child
+and `model_config` provenance), so a private owner is refused before any transcript byte is
+journaled or staged. A missing chunk, or a reference over 128 chunks or 32 MiB, is
+`invalid_params`, checked by length before any chunk is decoded, and consumes nothing. Chunks
 are `state_meta` rows keyed by execution id and are dropped when the execution ends. A single
 row over the limit is still refused with `outbox_full` before anything is published, and
 latches the store like any mandatory capacity rejection. Optional prunes (`best_effort`) are not staged, so they keep their
@@ -180,5 +183,10 @@ keep-the-original refusal.
 Contract tests: `tests/hermes_state/test_runtime_worker_compression_staging.py`. RED on the
 unchanged baseline: 4 of 5 failed. GREEN: 267 tests across the worker, privacy, compression
 and worker-capacity suites passed. Retire this section with the patch when the baseline
-chunks or references oversized compaction handoffs. Rolling back is safe: a stage row left
-behind is inert and is removed when its execution ends.
+chunks or references oversized compaction handoffs. Before rolling back, let in-flight
+compactions finish (or end their executions): the baseline has no `compression.stage` handler and
+cannot replay a pending stage or a staged publish. A stage row left behind is inert, holds a copy of
+the transcript in `state_meta`, and is removed only by the patched code when its execution ends.
+After a rollback, find leftovers read-only with
+`sqlite3 -readonly state.db "SELECT key, length(value) FROM state_meta WHERE key LIKE 'worker.stage.v1.%'"`
+and delete them once their execution is terminal.

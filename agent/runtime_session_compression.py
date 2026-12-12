@@ -69,7 +69,7 @@ class RuntimeSessionCompressionMixin:
     def _apply(self, operation, payload, *, best_effort=False, patience_s=None):  # implemented by RuntimeSessionStore
         raise NotImplementedError
 
-    def _stage_oversized(self, payload):
+    def _stage_oversized(self, operation, payload):
         """Return *payload* unchanged when one receipt can carry it, else with its row lists staged.
 
         Each chunk is its own small receipt, so none can exceed the entry limit. They are inert until the
@@ -83,6 +83,10 @@ class RuntimeSessionCompressionMixin:
         if _encoded_size(payload) <= STAGE_OVER_BYTES:
             return payload
         import secrets
+        # Every chunk names the owners its consuming receipt will touch (a publish's child and model_config
+        # provenance), so a private owner is refused before any transcript byte is journaled or staged.
+        from hermes_state_runtime_privacy import worker_owners
+        owners = sorted(set(worker_owners(self.scope['session_id'], operation, payload)))
         token, staged, out = secrets.token_hex(16), {}, dict(payload)
         for field in STAGEABLE_FIELDS:
             rows = payload.get(field)
@@ -90,7 +94,7 @@ class RuntimeSessionCompressionMixin:
                 continue
             chunks = _stage_chunks(rows)
             for index, chunk in enumerate(chunks):
-                self._apply('compression.stage', dict(token=token, field=field, index=index, rows=chunk))
+                self._apply('compression.stage', dict(token=token, field=field, index=index, rows=chunk, owners=owners))
             staged[field] = len(chunks)
             out[field] = []
         out['staged'] = {'token': token, 'fields': staged}
@@ -179,7 +183,7 @@ class RuntimeSessionCompressionMixin:
             held_for_cas=cas)
         # An optional prune stays refused when it is too big (its caller keeps the original transcript);
         # only a compaction that must land is staged.
-        result = self._apply('compression.archive', payload if best_effort else self._stage_oversized(payload),
+        result = self._apply('compression.archive', payload if best_effort else self._stage_oversized('compression.archive', payload),
                              best_effort=best_effort)
         if 'stale_held_history' in result:
             from agent.context_compressor import StaleHeldHistory
@@ -230,7 +234,7 @@ class RuntimeSessionCompressionMixin:
             compression_lock_holder=None, require_compression_lease=True, require_lease_refresh=False,
             lease_ttl_seconds=300.0, watermark=None, watermark_ceiling=None):
         self._session(parent_session_id)
-        result = self._apply('compression.publish', self._stage_oversized(dict(
+        result = self._apply('compression.publish', self._stage_oversized('compression.publish', dict(
             child_session_id=child_session_id, source=source,
             messages=_handoff_rows(messages), model=model, model_config=model_config, system_prompt=system_prompt,
             cwd=cwd, profile_name=profile_name, compression_lock_holder=compression_lock_holder,
