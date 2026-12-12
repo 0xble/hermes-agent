@@ -1050,11 +1050,11 @@ def _parse_snapshot_images(snapshot: str) -> list[dict[str, str]]:
     return images
 
 
-def _fetch_snapshot(session: dict[str, Any]) -> tuple[str, int]:
+def _fetch_snapshot(session: dict[str, Any], scope: Optional[str] = None) -> tuple[str, int]:
     """``(snapshot_text, refs_count)`` truncated like the main browser tool (line boundaries,
-    full tree stored to cache/web, read_file pointer appended). Lazy import: ``browser_tool``
-    imports this module."""
-    from tools.browser_tool_snapshot import _truncate_snapshot
+    full tree stored to cache/web, read_file pointer appended). ``scope`` narrows the redacted
+    tree to one subtree first. Lazy import: ``browser_tool`` imports this module."""
+    from tools.browser_tool_snapshot import _truncate_snapshot, count_refs, scope_snapshot
     from tools.browser_tool import get_browser_snapshot_threshold
     data = _snapshot_data(session)
     from agent.redact import has_vault_scoped_components, redact_registered_vault_snapshot
@@ -1064,10 +1064,14 @@ def _fetch_snapshot(session: dict[str, Any]) -> tuple[str, int]:
         from tools.browser_vault_tool import _current_page_origin
         origin = _current_page_origin(task) or ""
     snapshot = redact_registered_vault_snapshot(data.get("snapshot", ""), tab=task, origin=origin)
+    refs_count = data.get("refsCount", 0)
+    if scope:
+        snapshot = scope_snapshot(snapshot, scope)
+        refs_count = count_refs(snapshot)
     threshold = get_browser_snapshot_threshold()
     if len(snapshot) > threshold:
         snapshot = _truncate_snapshot(snapshot, max_chars=threshold)
-    return snapshot, data.get("refsCount", 0)
+    return snapshot, refs_count
 
 
 def _navigate_tab(task_id: Optional[str], browser_url: str, account: Optional[str] = None) -> tuple[dict[str, Any], dict]:
@@ -1295,11 +1299,17 @@ def _tab_action(task_id: Optional[str], guard_action: Optional[str], suffix: str
 
 
 @task_pinned
-def camofox_snapshot(full: bool = False, task_id: Optional[str] = None, user_task: Optional[str] = None) -> str:
-    """Accessibility tree snapshot. ``user_task`` is deprecated and ignored —
-    oversized snapshots always truncate-and-store (no LLM summarization)."""
+def camofox_snapshot(full: bool = False, task_id: Optional[str] = None, user_task: Optional[str] = None,
+                     scope: Optional[str] = None) -> str:
+    """Accessibility tree snapshot, optionally narrowed to ``scope`` (a ref or role selector).
+    ``user_task`` is deprecated and ignored — oversized snapshots always truncate-and-store
+    (no LLM summarization)."""
     def body(session):
-        snapshot, refs_count = _fetch_snapshot(session)
+        from tools.browser_tool_snapshot import SnapshotScopeError
+        try:
+            snapshot, refs_count = _fetch_snapshot(session, scope)
+        except SnapshotScopeError as exc:
+            return tool_error(str(exc), success=False)
         return json.dumps({"success": True, "snapshot": snapshot, "element_count": refs_count})
     return _with_tab(task_id, "read a page snapshot", body)
 
