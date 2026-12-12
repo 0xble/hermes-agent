@@ -83,6 +83,14 @@ def has_mutation_receipt(db, principal_id, session_id, request_id):
 _TRANSCRIPT_FIELDS = frozenset({'messages', 'last_reasoning', 'tools', '_turn_user_row'})
 
 
+def _transcript_stripped(value):
+    """*value* (a decoded result row) without the transcript copies a turn result carries."""
+    result = value.get('result')
+    if isinstance(result, dict):
+        value['result'] = {**{k: v for k, v in result.items() if k not in _TRANSCRIPT_FIELDS}, 'messages': []}
+    return value
+
+
 def _compact_result(conn, admission_id):
     """A retired result keeps the exact-retry outcome (final response, flags, usage/accounting)
     but not the transcript copies a turn result carries (cumulative ``messages``, reasoning, the
@@ -91,11 +99,71 @@ def _compact_result(conn, admission_id):
     saved = conn.execute('SELECT value FROM state_meta WHERE key=?', (RESULT_PREFIX + admission_id,)).fetchone()
     if saved is None:
         return
-    value = load_result(saved[0])
-    result = value.get('result')
-    if isinstance(result, dict):
-        value['result'] = {**{k: v for k, v in result.items() if k not in _TRANSCRIPT_FIELDS}, 'messages': []}
+    value = _transcript_stripped(load_result(saved[0]))
+    value.pop('stored_at', None)  # a tombstone ages by its own retired_at
     conn.execute('UPDATE state_meta SET value=? WHERE key=?', (_json(encode_result(value)), RESULT_PREFIX + admission_id))
+
+
+def strip_expired_results(conn, limit=50):
+    """Drain due keys in settlement-time order without touching unindexed legacy rows."""
+    from hermes_state_terminal import RESULT_AGE_PREFIX, RESULT_PREFIX, encode_result, load_result, result_age_key
+    # Exclusive floor: a row in the cutoff second can wait for the next pass, never expire early.
+    cutoff = time.time() - RETRY_HORIZON_S
+    due = conn.execute('SELECT key FROM state_meta WHERE key >= ? AND key < ? ORDER BY key LIMIT ?',
+                       (RESULT_AGE_PREFIX, result_age_key(cutoff, ''), limit)).fetchall()
+    stripped = 0
+    for (marker,) in due:
+        _, aid = marker[len(RESULT_AGE_PREFIX):].split(':', 1)
+        key = RESULT_PREFIX + aid
+        row = conn.execute('SELECT value FROM state_meta WHERE key=?', (key,)).fetchone()
+        if row:
+            value = load_result(row[0])
+            stamp = value.get('stored_at')  # absent on retired/legacy results
+            if isinstance(stamp, (float, int)) and marker == result_age_key(stamp, aid) and stamp < cutoff:
+                conn.execute('UPDATE state_meta SET value=? WHERE key=?',
+                             (_json(encode_result(_transcript_stripped(value))), key))
+                stripped += 1
+        conn.execute('DELETE FROM state_meta WHERE key=?', (marker,))  # only the ephemeral age entry
+    return stripped, len(due) < limit
+
+
+def strip_expired_results_paced(db, *, window_open):
+    """Run :func:`strip_expired_results` to completion through the prune budget.
+
+    Only a pass inside ``maintenance.deletion_window`` calls this. Each batch is its own short
+    transaction sized by ``PrunePacer`` (held time sets the next size and a fairness pause), run
+    through ``run_prune_write`` so a foreground writer wins, and the loop ends as soon as
+    *window_open()* is False, leaving the remaining age entries for the next night.
+    """
+    from hermes_state_prune_budget import run_prune_write
+    from hermes_state_prune_pacing import PrunePacer
+    pacer, total = PrunePacer(max_size=50), 0
+    while window_open():
+        limit = [pacer.size]
+        started = time.monotonic()
+
+        def attempt():
+            def batch(conn):
+                # Recheck once the writer is held: a retry after contention can land past the window.
+                if not window_open():
+                    return None
+                return strip_expired_results(conn, limit=limit[0])
+            return db._execute_write(batch, skip_result=None)
+
+        def shrink():
+            changed = pacer.shrink()
+            limit[0] = pacer.size
+            return changed
+
+        outcome = run_prune_write(attempt, shrink=shrink, label='expired result transcripts', skip_result=None)
+        if outcome is None:
+            break
+        stripped, done = outcome
+        total += stripped
+        if done:
+            break
+        pacer.pause(time.monotonic() - started)
+    return total
 
 
 def retire_terminal_receipts(conn, session_ids):

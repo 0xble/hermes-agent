@@ -604,6 +604,11 @@ class SessionMaintenanceMixin:
                     break
         from hermes_state_media import collect_retired_media_bounded
         collect_retired_media_bounded(self)
+        if within_deletion_window and deletion_window_open():
+            # Live sessions' results too: strip transcripts past the retry horizon. Runs after the
+            # session deletes, only inside the window, through the same budget and pacer.
+            from hermes_state_mutation_retirement import strip_expired_results_paced
+            strip_expired_results_paced(self, window_open=deletion_window_open)
         return removed_count
 
     def maybe_auto_archive(
