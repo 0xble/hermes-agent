@@ -56,6 +56,14 @@ def _queue_declined_followup(runner, data, path, reason, source, adapter, recove
     return True
 
 
+def _followup_claimed_here(runner, path):
+    """True when this process already queued the spool, or its one retry is waiting to dispatch."""
+    if str(path) in getattr(runner, "_recovered_followup_retrying", ()):
+        return True
+    return any(getattr(event, "_hermes_recovery_spool", None) == path
+               for event in getattr(runner, "_startup_restore_queue", ()))
+
+
 def _defer_followup(runner, eligible, platform, key, session_id, data, path, *,
                     breaker_tripped=False, reconnect_recovery=False, recovered_events=None):
     # A queued message is a future turn; appending it to the interrupted transcript
@@ -70,9 +78,8 @@ def _defer_followup(runner, eligible, platform, key, session_id, data, path, *,
         return False
     if breaker_tripped and not hasattr(runner.session_store, "_lock"):
         return False
-    if any(getattr(event, "_hermes_recovery_spool", None) == path
-           for event in getattr(runner, "_startup_restore_queue", ())):
-        return OTHER_PLATFORM_PENDING  # claimed by this process already
+    if _followup_claimed_here(runner, path):
+        return OTHER_PLATFORM_PENDING
     store = runner.session_store
     with store._lock:
         store._ensure_loaded_locked()
