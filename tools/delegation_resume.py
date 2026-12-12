@@ -124,12 +124,15 @@ def _batch_recovery_candidates(record: dict[str, Any]) -> list[dict[str, Any]]:
     result = record.get("result") or {}
     recorded = {entry.get("task_index"): entry for entry in result.get("results") or []
                 if isinstance(entry, dict) and isinstance(entry.get("task_index"), int)}
+    from tools.delegate_tool_auto_resume import waiting_on_resume
     candidates = []
     for index in indexes:
         entry = recorded.get(index) or {}
         status = str(entry.get("status") or "unknown").lower()
         if status in {"completed", "success", "succeeded"}:
             continue
+        if waiting_on_resume(entry):
+            continue  # the auto-resume scheduler owns this child; a second recovery would duplicate it
         candidates.append({
             "task_index": index,
             "goal": goals[index] if 0 <= index < len(goals) else task.get("goal", ""),
@@ -786,6 +789,13 @@ def classify_outcome(record: dict[str, Any]) -> tuple[str, str]:
     if not (record["parent_session_id"] or record["origin_session_id"]):
         return RETRY_NONE, "stateless origin"  # cron/one-shot: no chat owns a recovery
     results = _child_results(record)
+    from tools.delegate_tool_auto_resume import waiting_on_resume
+    if all(waiting_on_resume(r) for r in results or [record["result"]]):
+        # Every child's stop promised an automatic resume (delegate_tool_auto_resume). The scheduler owes the parent
+        # one report per promised child, the resumed run's result or one give-up failure (its own ledger row), whether
+        # the promise lapses, is turned off or never starts. That is the one recovery: a retry notice here would make
+        # the parent re-dispatch the same work beside it.
+        return RETRY_NONE, "automatic resume pending"
     failed = [r for r in results if r.get("status") not in _OK_STATUSES]
     if state == "completed" and not failed:
         return RETRY_NONE, REASON_COMPLETED
@@ -808,8 +818,11 @@ def classify_outcome(record: dict[str, Any]) -> tuple[str, str]:
     if _goal_count(task) > 1 or task.get("task_indexes"):
         # Lost-owner/cut batches go through the same retry claim as scalar work;
         # the claim returns state-verifying briefs only for unfinished indexes.
-        if state in RESUMABLE_STATES and _batch_recovery_candidates(record):
+        candidates = _batch_recovery_candidates(record)
+        if state in RESUMABLE_STATES and candidates:
             return "retry", state
+        if failed and not candidates and all(waiting_on_resume(r) for r in failed):
+            return RETRY_NONE, "automatic resume pending"  # only scheduler-owned children are left unfinished
         done = len(results) - len(failed)
         return RETRY_TERMINAL, f"{len(failed) or 'some'} of {_goal_count(task)} parallel tasks did not finish ({done} done); needs review"
     if state in _LOST_OWNER_STATES or (failed and all(r.get("status") == "interrupted" for r in failed)):
