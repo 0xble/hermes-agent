@@ -442,7 +442,10 @@ def _accepted_merged_head(conn: sqlite3.Connection, task_id: str) -> Optional[st
         sha = payload.get("head_sha")
         if payload.get("ok") is True and payload.get("proof") in _MERGED_PR_PROOFS and sha:
             return str(sha)
-    except Exception:
+    except (sqlite3.Error, ValueError, TypeError, AttributeError):
+        # sqlite read failure, non-JSON payload, or a non-dict payload. Proof
+        # is optional: any doubt means "no merged head", which preserves the
+        # worktree. The callers already guard completion against everything.
         _kb._log.debug("pr_acceptance receipt unreadable for task %s", task_id, exc_info=True)
     return None
 
@@ -470,7 +473,9 @@ def _worktree_work_is_integrated(wp: Path, merged_head: Optional[str] = None) ->
         if cherry.returncode != 0:
             return False
         return not any(line.startswith("+") for line in cherry.stdout.splitlines())
-    except Exception:
+    except (OSError, subprocess.SubprocessError):
+        # git missing/unexecutable, a timeout, or an unreadable worktree.
+        # Proof is required to remove, so any doubt preserves the worktree.
         _kb._log.debug("merge proof unavailable for worktree %s", wp, exc_info=True)
         return False
 
