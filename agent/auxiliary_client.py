@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- Codex auxiliary adapter carries the served service_tier and developer-instruction seam at the existing request path
 """Shared auxiliary client router for side tasks (compression, search, vision, ...).
 
 Text auto chain: main provider+model → OpenRouter → Nous Portal → custom endpoint →
