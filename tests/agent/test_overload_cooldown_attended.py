@@ -29,6 +29,7 @@ import pytest
 
 from agent import shared_primary_cooldown as spc
 from agent.error_classifier import FailoverReason
+from hermes_time import deadline_clock
 from tests.agent import _shared_cooldown_stub as harness
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -181,7 +182,7 @@ def test_in_memory_ladder_shares_the_record_cap():
         platform="cli", _rate_limit_backoff_count=10, _rate_limited_until=0,
     )
     with patch("agent.shared_primary_cooldown.arm_cooldown", side_effect=OSError("read-only state dir")):
-        before = time.monotonic()
+        before = deadline_clock()
         armed = _arm_rate_limit_cooldown(agent, FailoverReason.rate_limit)
     assert armed == _CAP
     assert agent._rate_limited_until == pytest.approx(before + _CAP, abs=1)
