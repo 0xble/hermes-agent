@@ -1166,6 +1166,15 @@ def _spawnable_profiles() -> list:
     return [] if spawnable is None else [name for name in list_profile_names() if spawnable(name)]
 
 
+def _body_with_priority_reason(args: dict) -> Optional[str]:
+    """``priority_reason`` is not a stored field: it becomes the body's first line, as the board's
+    contract hook does when it is loaded (the hook consumes the argument first, so this never doubles)."""
+    body, reason = args.get("body"), args.get("priority_reason")
+    if not isinstance(reason, str) or not reason.strip():
+        return body
+    return f"Priority reason: {' '.join(reason.split())}\n{body or ''}"
+
+
 @_kanban_handler("kanban_create")
 def _handle_create(args: dict, **kw) -> str:
     """Create a (child) task; orchestrator workers use this to fan out."""
@@ -1213,7 +1222,7 @@ def _handle_create(args: dict, **kw) -> str:
             if self_task is not None and self_task.project_id:
                 project_id, project_source_task_id = self_task.project_id, self_task.id
         new_tid = kb.create_task(
-            conn, title=_redact(str(title).strip()), body=_redact_opt(args.get("body")),
+            conn, title=_redact(str(title).strip()), body=_redact_opt(_body_with_priority_reason(args)),
             assignee=str(assignee),
             parents=tuple(parents), tenant=args.get("tenant") or os.environ.get("HERMES_TENANT"),
             priority=_opt_int(args.get("priority"), 0),
