@@ -13,11 +13,13 @@ from types import ModuleType
 from typing import Any, Callable, TypeVar
 
 from agent.message_metadata import CANONICAL_ROW, DB_ROW_SNAPSHOT
-from hermes_state_write_metrics import WriteMetrics, current_write_metrics
+from hermes_state_write_metrics import WriteMetrics, current_write_metrics, gc_pause_total
 from hermes_state_publication import publication_is_active, record_publication_write
 from hermes_state_write_stalls import current_observation, observe_safely
 
 
+# GC time inside one hold is named in the slow-write line only when it could matter.
+GC_NOTE_S = 0.05
 T = TypeVar("T")
 _ROW_STATE_KEYS = ("_row_id", DB_ROW_SNAPSHOT, "timestamp")
 
@@ -121,6 +123,7 @@ def settle_write_transaction(
     outcome = "rollback_failed"
     metrics = WriteMetrics()
     metrics_token = current_write_metrics.set(metrics)
+    gc_started = gc_pause_total()
     try:
         observe_safely(observation.phase, "callback")
         try:
@@ -160,6 +163,8 @@ def settle_write_transaction(
     finally:
         current_write_metrics.reset(metrics_token)
         held_s = clock.monotonic() - started
+        if (gc_s := gc_pause_total() - gc_started) >= GC_NOTE_S:
+            metrics.add_time("gc_pause", gc_s)
         if cursors is not None:
             conn.publication_cursors = None
         # Prefer the attempt-local logical row ledger, which excludes trigger and FTS

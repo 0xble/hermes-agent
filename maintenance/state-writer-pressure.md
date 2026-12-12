@@ -40,9 +40,15 @@ On 2026-11-29 about 10 concurrent kanban workers plus cron queued on one writer.
 On 2026-12-03 a 15 s py-spy GIL sample of the live gateway held the GIL 72% of the time. The
 event-loop status writes spent 34 of the loop's 73 samples in the profile lookup, and the kanban
 `ps` probe was 5% of samples. State.db writes waited a 3.76 s median for the writer mutex.
+- A slow-write line (`held the write lock`) names the receipt group-commit members that took 1 s or
+  more (`member[<operation>]=` wall, `_cpu=` thread CPU) and the garbage-collector pause inside the hold
+  (`gc_pause=`, shown from 50 ms). Held seconds with near-zero CPU mean the holder was starved of the GIL,
+  not busy. On 2026-12-11 two holds of 56 s and 149.8 s ran at 0.2 s CPU, and neither member nor
+  collector time was logged. Proof: `tests/hermes_state/test_write_hold_attribution.py`.
 
 ## Verification
 
 Contract tests: `tests/hermes_cli/test_writer_pressure.py`,
+  `tests/hermes_state/test_write_hold_attribution.py`,
   `tests/monitoring/test_gateway_health_transitions.py`,
   `tests/hermes_cli/test_kanban_core_functionality.py::test_pid_alive_detects_macos_zombie_in_process`.
