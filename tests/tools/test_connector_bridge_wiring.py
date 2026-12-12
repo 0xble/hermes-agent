@@ -90,7 +90,8 @@ def test_resolve_multi_local_batch_returns_lossless_local_sentinel():
 
 
 def test_direct_local_batch_dispatches_every_entry_in_order(monkeypatch):
-    import model_tools
+    import tools.calls as calls_module
+    from tools.context import CallIds
 
     calls = []
 
@@ -100,9 +101,9 @@ def test_direct_local_batch_dispatches_every_entry_in_order(monkeypatch):
                     or kwargs["skip_tool_execution_middleware"])
         return json.dumps({"response": name})
 
-    monkeypatch.setattr("tools.calls.handle_function_call", fake_handle)
-    ids = model_tools._CallIds(task_id="task", tool_call_id="parent")
-    result = json.loads(model_tools._dispatch_local_batch(
+    monkeypatch.setattr(calls_module, "handle_function_call", fake_handle)
+    ids = CallIds(task_id="task", tool_call_id="parent")
+    result = json.loads(calls_module._dispatch_local_batch(
         [{"name": "first_local", "arguments": {"n": 1}},
          {"name": "second_local", "arguments": {"n": 2}}],
         ids, user_task=None, enabled_tools=None, middleware_trace=[],

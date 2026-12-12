@@ -193,24 +193,24 @@ def test_other_session_is_never_masked():
     assert scrub_browser_result("browser_console", json.dumps({"value": 4}), "unrelated") == json.dumps({"value": 4})
 
 
-def test_model_tools_dispatcher_scrubs_before_hooks_and_after_plugin_transform():
-    import model_tools
+def test_tool_call_dispatcher_scrubs_before_hooks_and_after_plugin_transform():
+    import tools.calls as calls_module
     observed = []
-    with patch.object(model_tools, "_execute_tool", return_value=json.dumps({"result": "4"})), \
-         patch.object(model_tools, "_emit_post_tool_call_hook", side_effect=lambda **kw: observed.append(kw["result"])), \
-         patch.object(model_tools, "_apply_transform_tool_result_hook", return_value=json.dumps({"result": "4"})):
-        result = model_tools.handle_function_call("browser_console", {"expression": "4"}, task_id="journey",
+    with patch.object(calls_module, "_execute_tool", return_value=json.dumps({"result": "4"})), \
+         patch.object(calls_module, "_emit_post_tool_call_hook", side_effect=lambda **kw: observed.append(kw["result"])), \
+         patch.object(calls_module, "_apply_transform_tool_result_hook", return_value=json.dumps({"result": "4"})):
+        result = calls_module.handle_function_call("browser_console", {"expression": "4"}, task_id="journey",
                                                   skip_pre_tool_call_hook=True, skip_tool_request_middleware=True)
     assert MASK in result and MASK in observed[0]
 
 
-def test_model_tools_dispatcher_scrubs_browser_exception_before_hooks_and_logs(caplog):
-    import model_tools
+def test_tool_call_dispatcher_scrubs_browser_exception_before_hooks_and_logs(caplog):
+    import tools.calls as calls_module
     hooks = []
     raw = f"page script failed near value={SECRET}"
-    with patch.object(model_tools, "_execute_tool", side_effect=RuntimeError(raw)), \
-         patch.object(model_tools, "_emit_post_tool_call_hook", side_effect=lambda **kw: hooks.append(kw)):
-        result = model_tools.handle_function_call("browser_console", {"expression": "x"}, task_id="journey",
+    with patch.object(calls_module, "_execute_tool", side_effect=RuntimeError(raw)), \
+         patch.object(calls_module, "_emit_post_tool_call_hook", side_effect=lambda **kw: hooks.append(kw)):
+        result = calls_module.handle_function_call("browser_console", {"expression": "x"}, task_id="journey",
                                                   skip_pre_tool_call_hook=True, skip_tool_request_middleware=True)
     assert hooks[0]["status"] == "error"
     for surface in (result, hooks[0]["result"], hooks[0]["error_message"], caplog.text):
