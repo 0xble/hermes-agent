@@ -71,6 +71,11 @@ class GatewaySessionWatchersMixin(GatewayAutoResumeMixin):
         prune_ts = getattr(self, "_last_session_store_prune_ts", 0.0)  # tests may omit
         if time.time() - prune_ts > _SESSION_STORE_PRUNE_INTERVAL:
             try:
+                if n := await self.async_session_store.prune_ended_cron_routes():
+                    logger.info("SessionStore prune: dropped %d finished cron routes", n)
+            except Exception:
+                logger.warning("Cron route prune failed", exc_info=True)
+            try:
                 max_age = int(getattr(self.config, "session_store_max_age_days", 0) or 0)
                 if max_age > 0 and (n := await self.async_session_store.prune_old_entries(max_age)):
                     logger.info("SessionStore prune: dropped %d stale entries", n)

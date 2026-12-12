@@ -718,6 +718,51 @@ class SessionLifecycleMixin:
         return self._update_entry(session_key, _apply)
 
 
+    def prune_ended_cron_routes(self) -> int:
+        """Drop the routes of cron runs whose rows have ended; returns the count dropped.
+
+        Every cron fire mints its own local session and route, and nothing addresses that route
+        once its row has ended. The load-time prune only runs at startup, so between restarts the
+        index grew by one entry per run. A sweep rather than a run-end hook: a run whose worker
+        outlived ``run_job`` ends its row later, from the worker's own callback. Same predicate as
+        the load-time prune: the row exists in the key's store and has an ``end_reason``. The
+        receipt rebuilds the route if a viewer restores the session (``_restore_local_entry``)."""
+        from gateway.session_persistence import _is_cron_run_route
+        with self._lock:
+            self._ensure_loaded_locked()
+            candidates = [(key, entry.session_id) for key, entry in self._entries.items()
+                          if _is_cron_run_route(entry) and not entry.active_turn_token]
+        ended = [(key, sid) for key, sid in candidates if self._row_has_ended(key, sid)]
+        if not ended:
+            return 0
+        with self._lock:
+            removed = []
+            for key, sid in ended:
+                entry = self._entries.get(key)
+                # Recheck under the lock: a reroute repoints the entry in place, and a turn or a
+                # background process may have claimed the route during the DB reads.
+                if (entry is None or entry.session_id != sid or entry.active_turn_token
+                        or self._has_active_processes_safe(key, context="cron route prune")):
+                    continue
+                del self._entries[key]
+                removed.append(key)
+        if removed:
+            self._save_entries()
+            self._strip_mirror_keys(removed)
+        return len(removed)
+
+    def _row_has_ended(self, session_key: str, session_id: str) -> bool:
+        """The key's store holds *session_id*'s row and it has ended; any doubt keeps the route."""
+        db = self._db_for_key(session_key)
+        if db is None:
+            return False
+        try:
+            row = db.get_session(session_id)
+        except Exception:  # health: allow BLE001 -- a failed lookup keeps the route; the next sweep retries
+            logger.debug("cron route prune: lookup failed for %s", session_id, exc_info=True)
+            return False
+        return row is not None and row.get("end_reason") is not None
+
     def prune_old_entries(self, max_age_days: int) -> int:
         """Drop routing entries idle (by ``updated_at``) for more than max_age_days; suspended
         entries and entries with active background processes are kept. Only the key -> session_id
