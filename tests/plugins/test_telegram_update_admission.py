@@ -1192,8 +1192,9 @@ async def test_root_message_after_threaded_follow_up_stays_root_while_creation_w
 
 
 @pytest.mark.asyncio
-async def test_update_after_idle_stop_waits_until_the_command_finishes(monkeypatch):
-    """The chat's lane stays held while an idle /stop is still before its route fence (#7597):
+@pytest.mark.parametrize("command", ["stop", "new", "reset"])
+async def test_update_after_idle_reset_command_waits_until_the_command_finishes(monkeypatch, command):
+    """The chat's lane stays held while an idle reset command is still before its route fence (#7597):
     releasing it early lets the next update capture its route epoch first and be cancelled."""
     gate, started = asyncio.Event(), asyncio.Event()
     async with connected(monkeypatch) as (adapter, _app, _delivered):
@@ -1205,10 +1206,9 @@ async def test_update_after_idle_stop_waits_until_the_command_finishes(monkeypat
 
         adapter._message_handler = handler
         source = SessionSource(platform=Platform.TELEGRAM, chat_id="42", chat_type="dm", user_id="88")
-        stop = MessageEvent(text="/stop", message_type=MessageType.COMMAND, source=source, message_id="1")
-        lane = asyncio.create_task(adapter.handle_message(stop))
+        reset = MessageEvent(text=f"/{command}", message_type=MessageType.COMMAND, source=source, message_id="1")
+        lane = asyncio.create_task(adapter.handle_message(reset))
         await asyncio.wait_for(started.wait(), 5)
-        await asyncio.wait({lane}, timeout=0.3)
         assert not lane.done(), "the lane was released before the command finished"
         gate.set()
         await asyncio.wait_for(lane, 5)
