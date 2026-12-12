@@ -213,6 +213,24 @@ def record_first_reply(
     return stamp
 
 
+def pending_reply_identity(kind: str) -> dict[str, Any] | None:
+    """The inbound a durable text send answers, while that input still has no first reply."""
+    receipt = current_receipt()
+    if kind != "send" or receipt is None or receipt.replied:
+        return None
+    return dict(receipt.identity)
+
+
+def record_recovered_reply(payload: dict[str, Any], result: Any) -> None:
+    """A redelivered text counts as the first reply of the input it answers, at redelivery time."""
+    identity, text = payload.get("_reply_identity"), payload.get("content")
+    if isinstance(identity, dict) and isinstance(text, str):
+        try:
+            record_first_reply(ReplyReceipt(identity, log_dir=None), text, result)
+        except Exception:
+            logger.debug("Could not record recovered first reply", exc_info=True)
+
+
 def record_transport_reply(text: str, *, chat_id: str, thread_id: Any = None) -> float | None:
     """Only adapters call this, immediately after an actual API confirmation."""
     receipt, kind = current_receipt(), _delivery_kind.get()

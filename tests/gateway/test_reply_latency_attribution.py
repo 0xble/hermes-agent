@@ -94,3 +94,39 @@ async def test_outbox_sweep_cannot_borrow_scheduling_turn_receipt(caplog, tmp_pa
     adapter._bot.send_message.assert_awaited_once()
     assert not [r for r in records(caplog) if r["event"] == "first_reply"]
     assert receipt.last_delivery_at is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("already_replied", [False, True])
+async def test_outbox_redelivery_is_first_reply_of_the_input_it_answers(caplog, tmp_path, already_replied):
+    """A reply deferred by a Telegram send outage still answers its input once redelivered."""
+    from gateway import outbox
+    from gateway.platforms.base import SendResult
+
+    caplog.set_level("INFO", logger="gateway.reply_latency")
+    adapter = _telegram("never")
+    bind_agent_start(event(adapter, "inbound", "77"))
+    receipt = current_receipt()
+    receipt.replied = already_replied
+    outbox.bind_turn(tmp_path, "turn-1")
+    try:
+        async def deferred(_payload):
+            return SendResult(success=False, error="flood", retry_after=0.0)
+
+        with delivery_scope(receipt, "text_send"):
+            result = await outbox.deliver(adapter, "send", {"chat_id": "chat", "content": "late reply"}, deferred)
+    finally:
+        outbox.clear_turn()
+    assert result.deferred
+    assert not [r for r in records(caplog) if r["event"] == "first_reply"]
+
+    store = outbox.Outbox(tmp_path)
+    assert await outbox.recover(store, adapter, startup=False) == (1, 0)
+    adapter._bot.send_message.assert_awaited_once()
+    replies = [r for r in records(caplog) if r["event"] == "first_reply"]
+    if already_replied:
+        assert not replies
+        return
+    assert [(r["message_id"], r["chat_id"], r["thread_id"], r["turn_id"]) for r in replies] == [
+        (receipt.identity["message_id"], "chat", "77", receipt.identity["turn_id"])]
+    assert not receipt.replied  # the redelivery never touches the dead turn's live receipt
