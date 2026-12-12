@@ -30,8 +30,8 @@ socket.getaddrinfo = resolve
 from agent.models_dev import _start_background_refresh_models_dev
 _start_background_refresh_models_dev()
 assert entered.wait(10), "catalog warmer did not enter DNS"
-import model_tools
-assemble = model_tools._apply_dynamic_schemas
+import tools.schemas
+assemble = tools.schemas._apply_dynamic_schemas
 def observed_assembly(tool_defs):
     print("TOOL_SCHEMA_ASSEMBLING", sorted(td["function"]["name"] for td in tool_defs), flush=True)
     result = assemble(tool_defs)
@@ -39,7 +39,7 @@ def observed_assembly(tool_defs):
     if {"terminal", "vision_analyze", "browser_exec"} <= names:
         print("TOOL_SCHEMA_READY terminal vision_analyze browser_exec", flush=True)
     return result
-model_tools._apply_dynamic_schemas = observed_assembly
+tools.schemas._apply_dynamic_schemas = observed_assembly
 runpy.run_module("gateway.run", run_name="__main__")
 '''
 
