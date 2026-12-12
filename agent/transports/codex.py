@@ -418,6 +418,18 @@ def _sanitize_astra_request_kwargs(kwargs: dict[str, Any], model: Any, base_url:
     stripped on every route by ``build_kwargs``)."""
     if not _is_official_openai_responses_route(model, base_url):
         return
+    _sanitize_astra_fields(kwargs)
+    # The SDK merges extra_body after the typed fields, so it can re-add rejected values.
+    extra_body = kwargs.get("extra_body")
+    if isinstance(extra_body, dict):
+        extra_body = dict(extra_body)
+        if isinstance(extra_body.get("reasoning"), dict):
+            extra_body["reasoning"] = dict(extra_body["reasoning"])
+        _sanitize_astra_fields(extra_body)
+        kwargs["extra_body"] = extra_body
+
+
+def _sanitize_astra_fields(kwargs: dict[str, Any]) -> None:
     reasoning = kwargs.get("reasoning")
     if isinstance(reasoning, dict):
         requested = str(reasoning.get("effort") or "").strip().lower()
@@ -851,7 +863,7 @@ class ResponsesApiTransport(ProviderTransport):
                     "(use request_overrides={'extra_body': ...} for wire-only fields)."
                 )
 
-        _sanitize_astra_request_kwargs(kwargs, model, params.get("base_url"))
+        _sanitize_astra_request_kwargs(kwargs, wire_model, params.get("base_url"))
 
         _bound_prompt_cache_key_field(kwargs)
 

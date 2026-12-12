@@ -343,3 +343,28 @@ def test_codex_auxiliary_moves_system_prompt_to_developer_item_for_gpt62_plus():
 
     assert kw_61["instructions"] == "Summarize the transcript accurately."
     assert all(item.get("role") != "developer" for item in kw_61["input"])
+
+
+def test_gpt62_official_sanitizer_uses_wire_model_and_cleans_extra_body():
+    from agent.transports.codex import ResponsesApiTransport
+
+    transport = ResponsesApiTransport()
+    kwargs = transport.build_kwargs(
+        model="gpt-6-sol",
+        messages=[{"role": "system", "content": "Sys"}, {"role": "user", "content": "Hi"}],
+        tools=[],
+        request_overrides={
+            "model": "gpt-6.2-sol",
+            "extra_body": {"temperature": 0.2, "reasoning": {"effort": "none"}, "keep": 1},
+        },
+        provider="openai",
+        base_url="https://api.openai.com/v1",
+        reasoning_config={"effort": "none"},
+    )
+
+    assert kwargs["model"] == "gpt-6.2-sol"
+    assert kwargs["reasoning"]["effort"] != "none"
+    extra = kwargs["extra_body"]
+    assert "temperature" not in extra
+    assert extra["reasoning"]["effort"] != "none"
+    assert extra["keep"] == 1
