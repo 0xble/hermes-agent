@@ -360,8 +360,10 @@ class _Collector:
         task = self.kb.get_task(conn, sub["task_id"])
         logger.debug("kanban notifier: claimed %d event(s) for %s on board %s cursor %s→%s",
                      len(events), sub["task_id"], slug, old_cursor, cursor)
+        owner = _kbn().ask_owner_key(conn, sub["task_id"])
+        asker = owner is None or owner == (sub["platform"], sub["chat_id"], sub.get("thread_id") or "")
         return {"sub": sub, "old_cursor": old_cursor, "cursor": cursor, "events": events, "task": task, "board": slug,
-                "summaries": _run_summaries(self.kb, conn, events)}
+                "summaries": _run_summaries(self.kb, conn, events), "asker": asker}
 
     def _open_board(self, slug: str, connections: contextlib.ExitStack) -> Optional[tuple]:
         """Open one subscribed board for the read and claim passes of this tick."""
@@ -723,6 +725,7 @@ class _KanbanNotification:
             task_id=sub["task_id"], body=body, handoff=self.wake_handoff or "",
             quiet=(sub.get("delivery_mode") or "") == "wake",
             diagnostic=self.wake_diagnostic, kinds=frozenset(self.wake_kinds),
+            asker=bool(self.d.get("asker", True)),
         )
         self.synth = _render_wake([self.wake_part])
 
@@ -1000,12 +1003,17 @@ class _WakePart:
     quiet: bool
     diagnostic: bool
     kinds: frozenset
+    # Only the ticket's ask owner (see ``ask_owner_key``) may put a question to the user.
+    asker: bool = True
 
 
 def _render_wake_once(parts: list) -> str:
     """Render a wake without applying the batched self-post size limit."""
     guidance = t("gateway.kanban.wake.guidance")
-    if all(p.quiet for p in parts):
+    any_asker = any(p.asker for p in parts)
+    if not any_asker:
+        guidance += " " + t("gateway.kanban.wake.not_asker_guidance")
+    elif all(p.quiet for p in parts):
         # Wake-only: the user saw no status line, so the agent decides what they see.
         guidance += " " + t("gateway.kanban.wake.quiet_guidance")
     if len(parts) == 1:
@@ -1017,6 +1025,8 @@ def _render_wake_once(parts: list) -> str:
     cards = []
     for part in parts:
         card = part.body
+        if any_asker and not part.asker:
+            card += "\n" + t("gateway.kanban.wake.not_asker_card")
         if part.handoff:
             card += "\n" + t("gateway.kanban.wake.handoff", summary=part.handoff)
         cards.append(card)

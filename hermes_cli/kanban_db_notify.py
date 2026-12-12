@@ -203,6 +203,23 @@ def list_notify_subs(
     return out
 
 
+def ask_owner_key(conn: sqlite3.Connection, task_id: str) -> Optional[tuple]:
+    """``(platform, chat_id, thread_id)`` of the one subscription that may ask the user about ``task_id``.
+
+    The oldest subscription that wakes an agent (the creating topic, since it subscribes at
+    creation), so every other topic stays silent about a blocker. Derived from the rows
+    themselves: when the owner unsubscribes, the next-oldest becomes owner. ``None`` when no
+    subscription wakes an agent.
+    """
+    row = conn.execute(
+        "SELECT platform, chat_id, thread_id FROM kanban_notify_subs "
+        "WHERE task_id = ? AND delivery_mode IN ('notify+wake', 'wake') "
+        "ORDER BY created_at, rowid LIMIT 1",
+        (task_id,),
+    ).fetchone()
+    return None if row is None else (row["platform"], row["chat_id"], row["thread_id"] or "")
+
+
 def count_notify_subs(
     db_path: Optional[Path] = None,
     *,
