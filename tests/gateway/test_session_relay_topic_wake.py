@@ -288,6 +288,49 @@ async def test_a_decline_after_the_route_was_touched_keeps_it(topic_gateway, mon
 
 
 @pytest.mark.asyncio
+async def test_a_decline_does_not_reclaim_a_route_an_admission_reached_first(topic_gateway, monkeypatch):
+    """An admission (a keyed note, a human turn) commits between the refused wake's last look and its
+    reclamation: the route and the row now belong to that admission and must survive."""
+    from hermes_state_runtime import RuntimeStoreError, admit_session_input
+    runner, _adapter, authority, relay, _desk, source, _sent, _turns = topic_gateway
+    key = _topic_key(runner, source)
+
+    async def refuse(*args, **kwargs):
+        raise RuntimeStoreError("queue_full")
+
+    store = runner.session_store
+    original = store.release_untouched_route
+
+    def admission_lands_first(route, session_id, **kwargs):
+        admit_session_input(authority.db, epoch=authority.epoch, principal_id="automation:" + route,
+                            session_id=session_id, request_id="other", payload={"text": "other"})
+        return original(route, session_id, **kwargs)
+
+    monkeypatch.setattr(authority, "admit_automation", refuse)
+    monkeypatch.setattr(store, "release_untouched_route", admission_lands_first)
+    result = await asyncio.to_thread(_inject, relay, "note", correlation_id=CORR1)
+    assert not result.accepted and result.reason == "queue_full"
+    entry = runner.session_store.lookup_by_session_key(key)
+    assert entry is not None and authority.db.get_session(entry.session_id) is not None
+    assert _rows(authority, authority.logical_owner(entry.session_id))
+
+
+def test_discard_unused_session_keeps_any_row_that_was_used(tmp_path):
+    from contextlib import closing
+    from hermes_state import SessionDB
+    with closing(SessionDB(db_path=tmp_path / "state.db")) as db:
+        db.create_session("empty", source="telegram")
+        db.create_session("talked", source="telegram")
+        db.append_message("talked", "user", "hi")
+        db.create_session("parent", source="telegram")
+        db.create_session("child", source="telegram", parent_session_id="parent")
+        assert db.discard_unused_session("empty") is True and db.get_session("empty") is None
+        assert db.discard_unused_session("talked") is False and db.get_session("talked") is not None
+        assert db.discard_unused_session("parent") is False and db.get_session("parent") is not None
+        assert db.discard_unused_session("missing") is False
+
+
+@pytest.mark.asyncio
 async def test_an_older_session_keeps_its_existing_route(topic_gateway):
     runner, _adapter, authority, relay, _desk, source, sent, turns = topic_gateway
     old = await runner.async_session_store.get_or_create_session(source)

@@ -100,18 +100,14 @@ def human_first(owner):
 
 def _release_unadmitted(authority, key, session_id):
     """Take back a route this wake created when its admission was refused, so no empty session is
-    left for the topic. Nothing is released once any admission or any touch of the route exists."""
-    from hermes_state_runtime import latest_session_admission
-
-    owner = authority.logical_owner(session_id)
-    if latest_session_admission(authority.db, session_id=owner, accept=lambda payload: True) is not None:
-        return False
+    left for the topic. The route check and the row removal share the store lock and the row's own
+    write transaction: an admission that committed first keeps both, one that comes after finds the
+    row gone and is refused instead of landing on a dropped route."""
     store = authority.runner.session_store
-    if not store.release_untouched_route(key, session_id):
+    if not store.release_untouched_route(key, session_id,
+                                         reclaim=lambda: authority.db.discard_unused_session(session_id)):
         return False
-    # The row the refused admission created, while it still holds nothing.
-    authority.db.delete_session_if_empty(session_id)
-    authority.sessions.pop(owner, None)
+    authority.sessions.pop(authority.logical_owner(session_id), None)
     return True
 
 
