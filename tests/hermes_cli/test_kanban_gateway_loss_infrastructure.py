@@ -65,10 +65,28 @@ def test_a_burst_of_gateway_losses_leaves_every_card_ready_and_uncharged(board, 
         assert _gave_up(board, tid) is None
 
 
-@TEXTS
-def test_an_admitted_turn_lost_to_the_gateway_is_never_replayed(board, text):
-    """The full do-not-resend output after admission stays a charged crash with no infrastructure cooldown."""
-    run_id = _admitted_crash(board, "t_admitted", text)
+def test_an_admitted_turn_lost_to_a_gateway_deadline_is_uncharged_and_bounded(board):
+    """The gateway stayed up but did not answer inside the worker's retry deadline (a stalled writer lock
+    fails every live worker at once). The loss is the host's: re-queued behind the infrastructure cooldown,
+    bounded by the same streak cap, never replayed past it."""
+    for attempt in range(kbd.STORAGE_TRANSIENT_RETRY_LIMIT):
+        run_id = _admitted_crash(board, "t_admitted", GATEWAY_LOSS)
+        board.tick(failure_limit=5)
+        row, run = board.state("t_admitted"), board.run(run_id)
+        assert (run["outcome"], row["consecutive_failures"]) == ("crashed", 0), attempt
+        meta = json.loads(run["metadata"])
+        assert meta["infrastructure"] is True and meta["owner_deadline"] is True
+        assert kbd.check_respawn_guard(board.conn, "t_admitted") == "infrastructure_cooldown"
+        board.conn.execute("DELETE FROM tasks WHERE id = 't_admitted'")
+        board.conn.commit()
+    _admitted_crash(board, "t_admitted", GATEWAY_LOSS)
+    board.tick(failure_limit=5)
+    assert board.state("t_admitted")["consecutive_failures"] == 1
+
+
+def test_an_admitted_turn_refused_by_storage_is_never_replayed(board):
+    """Only the deadline wording is the host's. An owner refusal after admission stays a charged crash."""
+    run_id = _admitted_crash(board, "t_admitted", STORAGE_REFUSED)
     board.tick(failure_limit=5)
     row, run = board.state("t_admitted"), board.run(run_id)
     assert run["outcome"] == "crashed"
@@ -78,11 +96,12 @@ def test_an_admitted_turn_lost_to_the_gateway_is_never_replayed(board, text):
     assert kbd.check_respawn_guard(board.conn, "t_admitted") != "infrastructure_cooldown"
 
 
-def test_a_burst_of_admitted_gateway_losses_still_trips_sticky(board):
+def test_a_burst_of_admitted_gateway_deadline_losses_leaves_every_card_ready(board):
     for n in range(3):
         _admitted_crash(board, f"t_adm{n}", GATEWAY_LOSS)
-    board.tick()
-    assert all(_gave_up(board, f"t_adm{n}") for n in range(3))
+    result = board.tick()
+    assert result.auto_blocked == []
+    assert not any(_gave_up(board, f"t_adm{n}") for n in range(3))
 
 
 def test_a_burst_of_plain_unknown_outcomes_still_trips_sticky(board):

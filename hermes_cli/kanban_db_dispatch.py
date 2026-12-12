@@ -952,6 +952,10 @@ _STORAGE_TRANSIENT_RE = re.compile(
 # resend the turn", and its effects are unknown. Proof is the board, see ``_owner_never_admitted``.
 _OWNER_UNAVAILABLE_RE = re.compile(
     r"gateway restarted or became unavailable|Kanban owner refused: storage_unavailable", re.IGNORECASE)
+# The worker's own report that the gateway never answered within the owner-restart deadline, while the
+# gateway was still up (a stalled event loop or writer lock, not a restart). Said of the host, not the card.
+_OWNER_DEADLINE_RE = re.compile(
+    r"gateway restarted or became unavailable[^.]*did not return before the retry deadline", re.IGNORECASE)
 # Consecutive uncharged storage retries per card before the next one is charged like any crash,
 # so a permanently broken database ends in a block instead of an endless loop.
 STORAGE_TRANSIENT_RETRY_LIMIT = 5
@@ -995,15 +999,17 @@ def _storage_transient_streak(conn: sqlite3.Connection, task_id: str) -> int:
 
 
 def _mark_storage_transient(conn: sqlite3.Connection, task_id: str, dead: _DeadWorker,
-                            *, provider_wall: bool = False, unstarted: bool = False) -> None:
+                            *, provider_wall: bool = False, unstarted: bool = False,
+                            owner_deadline: bool = False) -> None:
     """Book a transient state.db, pre-admission owner, or exhausted provider-route failure as
     infrastructure while the card's streak is under :data:`STORAGE_TRANSIENT_RETRY_LIMIT`; past it
     the crash is charged. An admitted attempt the owner lost stays an ordinary crash unless its last
     output proves a provider wall (``provider_wall``) or the board proves the turn never started
-    (``unstarted``), which bounds the retry the same way."""
+    (``unstarted``), or the worker reports the gateway never answered within the retry deadline
+    (``owner_deadline``), which bounds the retry the same way."""
     if dead.event_kind != "crashed" or dead.rate_limited or dead.terminal_provider or dead.owner_restart:
         return
-    if not (provider_wall or unstarted) and not (_is_storage_transient(dead.error_text) or (
+    if not (provider_wall or unstarted or owner_deadline) and not (_is_storage_transient(dead.error_text) or (
             _OWNER_UNAVAILABLE_RE.search(dead.error_text or "") and _owner_never_admitted(conn, task_id))):
         return
     dead.storage_transient = True
@@ -1012,6 +1018,8 @@ def _mark_storage_transient(conn: sqlite3.Connection, task_id: str, dead: _DeadW
         dead.event_payload["provider_wall"] = True
     if unstarted:
         dead.event_payload["unstarted"] = True
+    if owner_deadline:
+        dead.event_payload["owner_deadline"] = True
     if _storage_transient_streak(conn, task_id) < STORAGE_TRANSIENT_RETRY_LIMIT:
         dead.infrastructure = True
         dead.event_payload["infrastructure"] = True
