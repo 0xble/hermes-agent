@@ -806,7 +806,8 @@ async def test_an_origin_wake_and_a_keyed_retry_overlapping_admit_the_note_once(
             owner = authority.logical_owner(runner.session_store.lookup_by_session_key(key).session_id)
             twin.append(admit_session_input(
                 authority.db, epoch=authority.epoch, principal_id="automation:" + key, session_id=owner,
-                request_id=_keyed_identity(key, active_delivery()), payload={"text": "note"})["admission_id"])
+                request_id=_keyed_identity(key, active_delivery()),
+                payload={"text": "note", "native_text_v1": {"automation": {"relay_topic": True}}})["admission_id"])
         return await original(*args, **kwargs)
 
     monkeypatch.setattr(authority, "admit_automation", keyed_retry_commits_first)
