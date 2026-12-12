@@ -654,13 +654,15 @@ def refuse_waiting_duplicates(task_list: list[dict[str, Any]], routes: list[Any]
 # Pruning keeps every ledger row a child still answers to: a waiting child's row (a silent unit is 'delivered', the
 # first kind the count cap deletes, and the give-up failure (:func:`_give_up`) is routed through it), the row of a
 # child whose automatic resume is claimed (the resumed run's own dispatch prunes in that window), and the earlier
-# units of a child now running again (its old ids still resolve to it, :func:`successor_of`).
+# units of a child whose automatic resume is claimed, running, or owed another attempt (its old ids still resolve
+# to it, :func:`successor_of`, for as long as the scheduler may still continue it).
 KEEP_WAITING_UNITS_SQL = (
     " AND delegation_id NOT IN (SELECT json_extract(record_json, '$.unit_id') FROM resumable_subagents WHERE "
     f"state IN ('resumable','expired','claimed') AND {OWED_SQL} AND json_extract(record_json, '$.unit_id') IS NOT NULL)"
     " AND delegation_id NOT IN (SELECT prior.value FROM resumable_subagents, "
     "json_each(resumable_subagents.record_json, '$.prior_unit_ids') AS prior "
-    "WHERE resumable_subagents.state IN ('claimed','running'))")
+    f"WHERE resumable_subagents.state IN ('claimed','running') "
+    f"OR (resumable_subagents.state IN ('resumable','expired') AND {OWED_SQL}))")
 
 
 def successor_of(parent_agent: Any, delegation_id: str) -> Optional[dict[str, Any]]:
@@ -687,9 +689,13 @@ def successor_of(parent_agent: Any, delegation_id: str) -> Optional[dict[str, An
             status, note = "waiting_to_resume", (f"Subagent {sid} is {waiting_text({'at': r.get('next_attempt_at') if r.get('resume_mode') == AUTO_AT else None, 'attempt': int(r.get('auto_attempts') or 0) + 1})}. ")
         elif state == "claimed" and r.get("auto_claim"):
             status, note = "resuming", f"Subagent {sid} is being resumed automatically right now. "
+        elif resumed and state == "claimed":  # the parent's own continue holds the claim: never "lost" either
+            status, note = "resuming", f"Subagent {sid} is claimed to continue right now. "
         elif state == "running" and resumed:
             status, note = "running", f"Subagent {sid} was resumed automatically as delegation {live} and is running. "
-        elif resumed and delegation_id in (r.get("prior_unit_ids") or ()):
+        elif resumed and state not in ("claimed", "running"):
+            # Every id this row matched (its subagent id, its live unit id and its earlier unit ids) refers to
+            # this child, so none of them may read as lost work once its automatic run has stopped.
             status, note = "finished", f"Subagent {sid} was resumed automatically as delegation {live} and has stopped. "
         else:
             continue

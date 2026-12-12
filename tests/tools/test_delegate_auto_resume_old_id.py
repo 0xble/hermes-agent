@@ -9,7 +9,7 @@ import json
 import threading
 from unittest.mock import patch
 
-from tests.tools.test_delegate_auto_resume import _enable, _repo, _scheduler
+from tests.tools.test_delegate_auto_resume import _AlwaysLimited, _enable, _repo, _scheduler, _settled
 from tests.tools.test_delegate_auto_resume_silent import _events, _silent_stop
 from tests.tools.test_delegate_continue import _completion, _parent, _ScriptedModel
 from tests.tools.test_delegate_resumable import _db_rows
@@ -116,6 +116,51 @@ def test_resume_by_the_old_id_names_the_live_child_not_no_durable_record(tmp_pat
     _prune_everything_ordinary(monkeypatch)
     after = _resume(parent, unit)
     assert after["status"] == "resumed_finished" and after["resumed_as"] == live_unit, after
+
+
+def test_pruning_keeps_every_earlier_id_while_a_resumed_child_waits_on_another_automatic_resume(tmp_path,
+                                                                                              monkeypatch):
+    """A resumed run that stops again and is promised one more automatic resume is waiting, not finished: the
+    earlier unit ids it answers to must survive the ordinary cap for as long as it waits."""
+    from tools.delegate_tool_auto_resume import tick
+
+    _enable()
+    parent, dispatched = _parent(), []
+    sid, unit = _silent_stop(tmp_path, parent)
+
+    with patch("run_agent.AIAgent", side_effect=_AlwaysLimited()):  # the resumed run hits the limit again
+        assert tick(_scheduler(parent, dispatched), capacity=3) == [sid]
+        again = dispatched[0]
+        _settled(again)
+
+    state, _pinned, record = _db_rows(parent)[sid]
+    assert (state, record.get("auto_promised")) == ("resumable", True), (state, record)
+    assert unit in (record.get("prior_unit_ids") or ()), record
+    _prune_everything_ordinary(monkeypatch)
+    assert {unit, again} <= _unit_rows()  # both the earlier id and the id it stopped under are kept
+
+
+def test_a_stopped_automatic_run_answers_by_its_subagent_id_and_live_id(tmp_path, monkeypatch):
+    """Once the automatic run stops, every id the child answered to still names where its work went."""
+    from tools.delegate_tool_auto_resume import tick
+
+    _enable()
+    parent, dispatched = _parent(), []
+    sid, unit = _silent_stop(tmp_path, parent)
+
+    held = _Held()
+    with patch("run_agent.AIAgent", side_effect=held):
+        assert tick(_scheduler(parent, dispatched), capacity=3) == [sid]
+        assert held.started.wait(20)
+        live_unit = dispatched[0]
+        held.release.set()
+        _completion(live_unit)
+
+    _prune_everything_ordinary(monkeypatch)
+    for old in (unit, sid, live_unit):
+        out = _resume(parent, old)
+        assert out["status"] == "resumed_finished" and out["resumed_as"] == live_unit, (old, out)
+        assert "No durable record" not in json.dumps(out), out
 
 
 def test_an_id_that_never_resumed_still_says_no_durable_record_with_the_way_to_check(tmp_path):
