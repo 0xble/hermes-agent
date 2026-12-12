@@ -73,6 +73,8 @@ def _defer_followup(runner, eligible, platform, key, session_id, data, path, *,
     if any(getattr(event, "_hermes_recovery_spool", None) == path
            for event in getattr(runner, "_startup_restore_queue", ())):
         return OTHER_PLATFORM_PENDING  # claimed by this process already
+    if str(path) in getattr(runner, "_recovered_followup_retrying", ()):
+        return OTHER_PLATFORM_PENDING  # its one retry is waiting to dispatch
     store = runner.session_store
     with store._lock:
         store._ensure_loaded_locked()

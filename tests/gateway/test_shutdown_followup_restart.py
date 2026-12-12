@@ -22,6 +22,16 @@ from tests.gateway.restart_test_helpers import RestartTestAdapter, make_restart_
 from tests.waiting import async_wait_until
 
 
+async def _settle_background(runner, adapter=None):
+    """Await background tasks until none remain: a retry schedules its own dispatch work."""
+    for _ in range(10):
+        pending = list(runner._background_tasks) + list(getattr(adapter, "_background_tasks", ()))
+        if not pending:
+            return
+        await asyncio.gather(*pending)
+        await asyncio.sleep(0)
+
+
 def _setup(tmp_path, monkeypatch):
     monkeypatch.setattr("gateway.run_restart_recovery._FOLLOWUP_RETRY_DELAY_S", 0)
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
@@ -181,7 +191,7 @@ async def test_restored_followup_accepted_without_turn_gets_note_and_skipped_out
     adapter.handle_message = accept_but_drop
     with caplog.at_level("INFO", logger="gateway.run"):
         await runner._drain_startup_restore_queue()
-        await asyncio.gather(*list(runner._background_tasks))
+        await _settle_background(runner)
     assert len(adapter.sent) == 1
     assert "follow-up" in adapter.sent[0]
     outcomes = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Restart recovery outcome:")]
@@ -214,11 +224,52 @@ async def test_restored_followup_accepted_without_turn_retries_once_silently(tmp
     adapter.handle_message = drop_first_then_run
     with caplog.at_level("INFO", logger="gateway.run"):
         await runner._drain_startup_restore_queue()
-        await asyncio.gather(*list(runner._background_tasks))
+        await _settle_background(runner)
     assert len(attempts) == 2
     assert adapter.sent == []
     outcomes = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Restart recovery outcome:")]
     assert outcomes == [f"Restart recovery outcome: session={entry.session_key} outcome=resumed"]
+
+
+@pytest.mark.asyncio
+async def test_rebuilt_followup_for_same_spool_does_not_earn_a_second_retry(tmp_path, monkeypatch):
+    """A reconnect scan can rebuild the same spool into a fresh event; the retry stays one-shot."""
+    runner, adapter, entry, source = _setup(tmp_path, monkeypatch)
+    spool = tmp_path / "pending_messages" / "same.json"
+    attempts = []
+
+    async def refuse(event):
+        attempts.append(event)
+        event._gateway_accepted = False
+
+    adapter.handle_message = refuse
+    for _ in range(2):
+        event = MessageEvent(text="saved question", source=source, user_id=source.user_id)
+        event._hermes_recovery_spool = spool
+        await runner._finish_recovered_followup(event, entry.session_key, "not-admitted")
+        await _settle_background(runner)
+    assert len(attempts) == 1  # the first call retried once, the rebuilt event got the note path
+
+
+@pytest.mark.asyncio
+async def test_dispatch_failed_retry_does_not_block_a_waiting_drain(tmp_path, monkeypatch):
+    runner, adapter, entry, source = _setup(tmp_path, monkeypatch)
+    monkeypatch.setattr("gateway.run_restart_recovery._FOLLOWUP_RETRY_DELAY_S", 30)
+    event = MessageEvent(text="saved question", source=source, user_id=source.user_id)
+    event._hermes_recovery_session_key = entry.session_key
+
+    async def boom(event):
+        raise RuntimeError("adapter down")
+
+    adapter.handle_message = boom
+    runner._startup_restore_queue = [event]
+    try:
+        await asyncio.wait_for(runner._drain_startup_restore_queue(wait=True), timeout=5)
+        assert runner._background_tasks  # the delayed retry runs on its own, not inside the drain
+    finally:
+        for task in list(runner._background_tasks):
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
 
 @pytest.mark.asyncio
@@ -836,7 +887,7 @@ async def test_restored_followup_notice_is_sent_inside_its_profile_scope(tmp_pat
 
     runner._deliver_platform_notice = deliver_text
     event = MessageEvent(text="saved question", source=source, user_id=source.user_id)
-    event._hermes_recovery_retried = True  # the notice is what a second failure earns
+    runner._recovered_followup_retried = {str(id(event))}  # the notice is what a second failure earns
     await runner._finish_recovered_followup(event, entry.session_key, "accepted-without-turn")
     assert entered == [profile_home]
     assert seen == [[profile_home]]

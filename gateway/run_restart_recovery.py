@@ -291,20 +291,40 @@ class RestartRecoveryMixin:
             logger.warning("Restored follow-up recovery note failed for %s", session_key, exc_info=True)
             return False
 
-    async def _finish_recovered_followup(self, event, session_key: str, reason: str) -> None:
-        """A future turn can outlive its predecessor's marker; its refusal still needs a note."""
-
-        declined = getattr(event, "_hermes_recovered_declined", False) is True
-        if (not declined and reason in _RETRYABLE_FOLLOWUP_REASONS
-                and not getattr(event, "_hermes_recovery_retried", False)):
-            # The spool is still intact and admission is idempotent on its recovery id, so one
-            # automatic retry costs nothing. Only a second failure is worth telling the person.
-            event._hermes_recovery_retried = True
-            logger.info("Restart recovery retrying follow-up: session=%s after=%s", session_key, reason)
+    async def _retry_recovered_followup(self, event, session_key: str, retry_marker: str) -> None:
+        try:
             await asyncio.sleep(_FOLLOWUP_RETRY_DELAY_S)
             # The retry's own observer (or its dispatch-failure path) now owns every outcome,
             # including the single note a second failure earns.
             await self._dispatch_startup_restore_event(event, session_key)
+        finally:
+            getattr(self, "_recovered_followup_retrying", set()).discard(retry_marker)
+
+    async def _finish_recovered_followup(self, event, session_key: str, reason: str) -> None:
+        """A future turn can outlive its predecessor's marker; its refusal still needs a note."""
+
+        declined = getattr(event, "_hermes_recovered_declined", False) is True
+        retry_marker = str(getattr(event, "_hermes_recovery_spool", None) or id(event))
+        retried = getattr(self, "_recovered_followup_retried", None)
+        if retried is None:
+            retried = self._recovered_followup_retried = set()
+        if (not declined and reason in _RETRYABLE_FOLLOWUP_REASONS and retry_marker not in retried):
+            # The spool is still intact and admission is idempotent on its recovery id, so one
+            # automatic retry costs nothing. Only a second failure is worth telling the person.
+            # The one-shot state is keyed by spool on the runner, not on the event: a reconnect
+            # scan that rebuilds the same spool into a fresh event must not earn another retry.
+            retried.add(retry_marker)
+            inflight = getattr(self, "_recovered_followup_retrying", None)
+            if inflight is None:
+                inflight = self._recovered_followup_retrying = set()
+            inflight.add(retry_marker)
+            logger.info("Restart recovery retrying follow-up: session=%s after=%s", session_key, reason)
+            # Delay independently of the caller: a waiting startup or reconnect drain must not
+            # sit through the sleep on the dispatch-failed path.
+            task = self._retain_background_task(asyncio.create_task(
+                self._retry_recovered_followup(event, session_key, retry_marker)))
+            task.add_done_callback(self._late_failure_callback(
+                "background recovered follow-up retry failed", level=logging.DEBUG))
             return
         # A declined input never ran, so the predecessor's interruption note does not cover it.
         noted = False if declined else self._interruption_note_delivered(session_key)
