@@ -1083,14 +1083,18 @@ def _worker_turn(db, conn, session_id, payload, operation):
     return {'value': value}
 
 
-def _worker_quota_admit(db, conn, session_id, payload):
+def _worker_quota_admit(db, conn, session_id, payload, execution_id):
     """``quota.admit``: the pace pick of the worker's own execution, recorded where ``quota_admissions`` lives.
-    A malformed request is answered with a refusal (the worker starts on its first entry), never an error
-    that would strand the worker's journal."""
+    The key is bound to the verified assignment before it is read or created. A malformed or unbound request
+    is answered with a refusal (the worker starts on its first entry), never an error that would strand the
+    worker's journal."""
     from pathlib import Path
     from agent import quota_routing as qr
+    from hermes_state_runtime_workers import quota_key_bound
     try:
-        return qr.record_remote(conn, Path(db.db_path).resolve().parent, payload, session_id)
+        return qr.record_remote(conn, Path(db.db_path).resolve().parent, payload, session_id,
+                                may_create=lambda surface, key: quota_key_bound(
+                                    conn, surface, key, execution_id=execution_id, session_id=session_id))
     except ValueError:
         return {'refused': 'invalid_request'}
 
@@ -1171,7 +1175,7 @@ def mutate_worker_execution(db, *, epoch, execution_id, session_id, generation,
         'transcript.append': _worker_append,
         'transcript.append_one': worker_append_message,
         'execution.finish': _worker_finish,
-        'quota.admit': _worker_quota_admit,
+        'quota.admit': lambda db, conn, sid, p: _worker_quota_admit(db, conn, sid, p, execution_id),
         'usage.main': _worker_usage,
         'usage.auxiliary': lambda db, conn, sid, p: _worker_usage(db, conn, sid, p, auxiliary=True),
         **{name: (lambda db, conn, sid, p, op=name: _worker_turn(db, conn, sid, p, op))

@@ -366,7 +366,7 @@ def run_detached(job, receipt, state, record, save, *, execution_id, extra_promp
                     store.adopt(params['epoch'])
 
     outbox = get_hermes_home() / 'cron' / 'worker-receipts' / execution_id
-    store = RuntimeSessionStore(reconnect, scope, outbox, adopted=adopted)
+    store = RuntimeSessionStore(reconnect, scope, outbox, adopted=adopted, bounded_rpc=rpc)
     owner = SimpleNamespace(db=store)
     token = bind_execution(owner, receipt['session_id'], job['id'], execution_id)
 

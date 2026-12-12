@@ -23,6 +23,29 @@ def runtime_lineage(conn, session_id):
     raise RuntimeStoreError('storage_unavailable')
 
 
+def quota_key_bound(conn, surface, key, *, execution_id, session_id, child=False):
+    """May the verified worker ``execution_id`` (session ``session_id``) create the admission ``key``? A
+    worker's key is its own claim, so the owner accepts it only when it derives from the assignment: a
+    detached cron run's key ends in its own ledger id, and a delegated child's key extends the admission its
+    parent's lineage already holds (or the parent's own session when it was never admitted). Anything else
+    could pre-reserve the route another execution later replays."""
+    import json
+    from agent.quota_routing import Surface
+    if surface is Surface.CRON:
+        from cron.detached_authority import PREFIX
+        return (not child and execution_id.startswith(PREFIX) and len(key) == 2
+                and key[1] == execution_id[len(PREFIX):])
+    if surface is not Surface.DELEGATION or len(key) < 3:
+        return False
+    parent_key, lineage = tuple(key[:-2]), runtime_lineage(conn, session_id)
+    if len(parent_key) == 2 and parent_key[0] == 'session' and parent_key[1] in lineage:
+        return True
+    marks = ','.join('?' * len(lineage))
+    rows = conn.execute(f"SELECT admission_key FROM quota_admissions WHERE outcome='active' AND session_id IN ({marks})",
+                        tuple(lineage)).fetchall()
+    return any(tuple(json.loads(row[0])[2:]) == parent_key for row in rows)
+
+
 def worker_states(conn, session_id):
     # One indexed probe for the whole lineage (json_each: no bound-parameter limit on long chains).
     return {row[0] for row in conn.execute(

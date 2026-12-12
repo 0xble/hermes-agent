@@ -2469,6 +2469,12 @@ def switch_model(
     restore) keeps a paced session on its included lanes."""
     old_model = agent.model
     old_provider = agent.provider
+    if not user_override and (new_model, new_provider) != (old_model, old_provider):
+        # The fence guards the switch itself: an automatic swap must not install a paid or unclassified
+        # destination, and a refused one leaves the live client and primary route as they were.
+        from agent.quota_routing import RouteRefused, recovery_allowed
+        if not recovery_allowed(agent, new_provider, new_model):
+            raise RouteRefused(f"quota routing fence refused an automatic switch to {new_provider}/{new_model}")
     # ── Reload credential pool for the new provider (issue #52727) ── Without this,
     # ``recover_with_credential_pool`` sees a ``pool.provider != agent.provider`` mismatch and
     # short-circuits, leaving the new provider with no rotation/recovery on 401/429 and burning the original

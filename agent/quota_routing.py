@@ -484,6 +484,8 @@ def _route_wire(route: Route) -> dict[str, Any]:
 
 
 def _route_from_wire(raw: Mapping[str, Any]) -> Route:
+    if not isinstance(raw, Mapping):
+        raise TypeError("route is not a mapping")
     effort = raw.get("reasoning_effort")
     return Route(str(raw["family"]), str(raw["provider"]), str(raw["model"]), Lane(raw["lane"]),
                  effort if isinstance(effort, str) else None, raw.get("expensive") is True)
@@ -500,30 +502,75 @@ def admission_request(work: Work, config: Mapping[str, Any], read_pools: Optiona
             "readings": [quota_pacing.reading_wire(reading) for reading in readings.values()]}
 
 
-def record_remote(conn: Any, home: Path, request: Mapping[str, Any], session_id: str) -> dict[str, Any]:
-    """Owner side of ``admission_request`` on the receipt's write connection: a replay of the key returns
-    its stored row, a session id already bound to another key is refused, anything else is picked and stored."""
+SETTLED_REASON = PACE_REASON + "settled_first_entry"  # still a pace pick: burst control counts the pool it landed on
+
+
+def _wire_list(value: Any) -> Sequence[Any]:
+    if not isinstance(value, (list, tuple)):
+        raise TypeError("expected a list")
+    return value
+
+
+def _parse_request(request: Mapping[str, Any], session_id: str) -> tuple[Work, dict[str, Any], Optional[Route]]:
+    """The worker's request as typed values. Any malformed nested value is a ``ValueError`` so the owner
+    answers a refusal, never an error that would strand the worker's journal."""
     try:
         surface = Surface(str(request["surface"]))
-        key = tuple(str(part) for part in request["key"])
-        chain = tuple(_route_from_wire(raw) for raw in request["chain"])
-        readings = {r.name: r for r in (quota_pacing.reading_from_wire(raw) for raw in request["readings"])}
+        key = tuple(str(part) for part in _wire_list(request["key"]))
+        chain = tuple(_route_from_wire(raw) for raw in _wire_list(request["chain"]))
+        readings = {}
+        for raw in _wire_list(request["readings"]):
+            if not isinstance(raw, Mapping) or any(not isinstance(w, Mapping) for w in _wire_list(raw.get("windows") or [])):
+                raise TypeError("reading is malformed")
+            reading = quota_pacing.reading_from_wire(raw)
+            readings[reading.name] = reading
+        settle = request.get("settle")
+        settle_route = _route_from_wire(settle) if settle is not None else None
         work = Work(surface, key, str(request["role"]), session_id, False, chain, int(request["band"]))
-    except (KeyError, TypeError, ValueError) as exc:
+    except (KeyError, TypeError, ValueError, AttributeError) as exc:
         raise ValueError(f"invalid admission request: {exc}") from exc
     if not key or not chain or not chain[0].family:
         raise ValueError("invalid admission request: no key or chain")
+    if settle_route is not None and (settle_route.provider, settle_route.model) != (chain[0].provider, chain[0].model):
+        raise ValueError("invalid admission request: settle is not the first entry")
+    return work, readings, settle_route
+
+
+def record_remote(conn: Any, home: Path, request: Mapping[str, Any], session_id: str, *,
+                  may_create: Optional[Callable[[Surface, tuple[str, ...]], bool]] = None) -> dict[str, Any]:
+    """Owner side of ``admission_request`` on the receipt's write connection. The key is the worker's claim,
+    so it is bound to the verified worker before anything is read or written: a key the assignment does
+    not derive (``may_create``) is refused (``unbound_key``) unless the worker's own lineage already holds
+    its row, and another session's row is never returned (``foreign_owner``). Within that, a replay returns the stored row,
+    a session id already bound to another key is refused, and anything else is picked and stored. A
+    ``settle`` request records that the worker started on its first entry although a different pick was
+    stored, so the durable row, and burst control with it, describe the route actually used."""
+    work, readings, settle_route = _parse_request(request, session_id)
+    surface, key = work.surface, work.key
     _ensure_schema(conn)
     owned = admission_key(surface, key, home)
     _touch_and_sweep(conn, owned, time.time())
     from hermes_state_runtime_workers import runtime_lineage
-    for sid in runtime_lineage(conn, session_id):
+    lineage = runtime_lineage(conn, session_id)
+    for sid in lineage:
         other = conn.execute("SELECT admission_key FROM quota_admissions WHERE session_id=? "
                              "AND outcome='active' AND admission_key<>?", (sid, owned)).fetchone()
         if other is not None:
             return {"refused": "foreign_owner"}
-    stored = _record_in(conn, owned, surface, session_id,
-                        lambda c: _pick(work, {}, _with_recent_admissions(c, readings)))
+    row = conn.execute("SELECT session_id, outcome FROM quota_admissions WHERE admission_key=?", (owned,)).fetchone()
+    live = row is not None and row["outcome"] == "active"
+    if live and row["session_id"] not in lineage:
+        return {"refused": "foreign_owner"}
+    if not live and may_create is not None and not may_create(surface, key):
+        return {"refused": "unbound_key"}
+    if settle_route is not None and live:
+        conn.execute("UPDATE quota_admissions SET family=?, provider=?, model=?, lane=?, reasoning_effort=?, reason=? "
+                     "WHERE admission_key=? AND outcome='active'",
+                     (settle_route.family, settle_route.provider, settle_route.model, settle_route.lane.value,
+                      settle_route.reasoning_effort, SETTLED_REASON, owned))
+    select = ((lambda c: Pick(settle_route, SETTLED_REASON)) if settle_route is not None
+              else (lambda c: _pick(work, {}, _with_recent_admissions(c, readings))))
+    stored = _record_in(conn, owned, surface, session_id, select)
     return {"route": _route_wire(stored.route), "execution_id": stored.execution_id, "reason": stored.reason,
             "reused": not stored.fresh}
 

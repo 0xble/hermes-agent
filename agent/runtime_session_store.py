@@ -423,8 +423,13 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
     # The process's async-delegation ledger belongs to the adopted execution, never a reserved child.
     binds_delegation_ledger = True
 
-    def __init__(self, rpc, scope, outbox_dir, adopted=None, *, max_bytes=4 * 1024 * 1024):
+    def __init__(self, rpc, scope, outbox_dir, adopted=None, *, max_bytes=4 * 1024 * 1024, bounded_rpc=None):
         self.rpc = rpc
+        # The raw owner link, for optional decisions. ``rpc`` may retry owner loss without end (a detached run
+        # must outlive each owner restart); a decision that can start on its first entry must not wait on that.
+        self.bounded_rpc = bounded_rpc
+        self._bounded = False
+        self._unanswered_admission = None
         self.scope = dict(scope)
         self.max_bytes = max_bytes
         self.lock = threading.RLock()
@@ -512,16 +517,17 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
             self.lock.release()
 
     def _persist_entry(self, entry, *, readopt=True):
+        rpc = self.bounded_rpc if self._bounded and self.bounded_rpc is not None else self.rpc
         try:
-            return self.rpc('worker.persist', **self.scope, **entry)
+            return rpc('worker.persist', **self.scope, **entry)
         except WorkerPersistenceError as exc:
             if str(exc) != 'stale_epoch' or not readopt:
                 raise
         # The owner refused before mutation. Adopt the existing assignment, then
         # retry the SAME journal entry, never a new sequence or an ambiguous send.
-        adopted = self.rpc('worker.adopt', **{k: v for k, v in self.scope.items() if k != 'epoch'})
+        adopted = rpc('worker.adopt', **{k: v for k, v in self.scope.items() if k != 'epoch'})
         self.adopt(adopted['owner_epoch'])
-        return self.rpc('worker.persist', **self.scope, **entry)
+        return rpc('worker.persist', **self.scope, **entry)
 
     def retry_pending(self, *, _first_send=False):
         with self.lock:
@@ -705,28 +711,50 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
         """The owner hosts ``quota_admissions``: it records (or replays) this execution's pace pick in the
         receipt's transaction and answers with the stored row. The caller may sit on Relay's loop.
 
-        An admission that gets no answer falls back to the first entry (``quota_routing.admit``), so it must
-        not wedge the journal like a mandatory write: the entry stays pending, because the owner may have
-        committed it, and the next write resends it first (``_settle_pending_admission``)."""
+        An admission is optional, so it waits on the owner link only once (``bounded_rpc``) and never wedges
+        the journal like a mandatory write. One that gets no answer starts on the first entry: the entry
+        stays pending, because the owner may have committed it, and the next write resends it first and
+        records the first entry as the route actually used (``_settle_pending_admission``)."""
         def admit():
-            try:
-                return self._apply('quota.admit', request)
-            except Exception:
-                with self.lock:
+            with self.lock:
+                self._bounded = True
+                try:
+                    return self._apply('quota.admit', request)
+                except Exception:
                     pending = self.journal['pending']
                     if pending and pending[0]['operation'] == 'quota.admit':
                         self.failure = None
-                raise
+                        chain = request.get('chain')
+                        if isinstance(chain, list) and chain:
+                            self._unanswered_admission = (request, chain[0])
+                    raise
+                finally:
+                    self._bounded = False
         return call_off_event_loop(admit)
 
     def _settle_pending_admission(self):
-        """Resend an unanswered ``quota.admit`` ahead of the next write. The owner's stored receipt
-        resolves it whether or not the first send committed; a resend that fails again fails this write."""
+        """Resend an unanswered ``quota.admit`` ahead of the next write. The owner's stored receipt resolves
+        it whether or not the first send committed; a resend that fails again fails this write. The worker
+        already started on the first entry, so when the owner's row names another route it is rewritten to
+        the one used: a restart replays it, and burst control charges the pool it really landed on."""
         with self.lock:
             pending = self.journal['pending']
             if len(pending) == 1 and pending[0]['operation'] == 'quota.admit':
                 self.failure = None
-                self.retry_pending()
+                results = self.retry_pending()
+                self._settle_used_route(results[0] if results else None)
+
+    def _settle_used_route(self, answer):
+        started = self._unanswered_admission
+        if started is None or not isinstance(answer, dict):
+            return
+        request, used = started
+        route = answer.get('route')
+        if not isinstance(route, dict) or all(route.get(k) == used.get(k) for k in ('provider', 'model')):
+            self._unanswered_admission = None
+            return
+        self._apply('quota.admit', dict(request, settle=used))
+        self._unanswered_admission = None
 
     def flush_token_counts(self, timeout=5.0):
         with self.lock:

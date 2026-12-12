@@ -68,18 +68,21 @@ def reserve_child_execution(db, conn, session_id, payload, *, epoch, execution_i
                  "VALUES(?,?,'child',?,0,'running',?)", (child_eid, child_sid, epoch, _secret_digest(claim)))
     child = {'session_id': child_sid, 'execution_id': child_eid, 'generation': 0}
     if 'quota' in payload:
-        child['quota'] = _record_child_admission(db, conn, payload['quota'], child_sid)
+        child['quota'] = _record_child_admission(db, conn, payload['quota'], child_sid, session_id, execution_id)
     return {'child': child}
 
 
-def _record_child_admission(db, conn, request, child_sid):
+def _record_child_admission(db, conn, request, child_sid, parent_sid, parent_eid):
     """The worker's pace pick for this child, recorded with the reservation so burst control counts it.
     A malformed request is answered with no admission (the child starts on its first entry), never an
     error that would strand the parent's journal."""
     from pathlib import Path
     from agent import quota_routing as qr
     try:
-        return qr.record_remote(conn, Path(db.db_path).resolve().parent, dict(request, surface='delegation'), child_sid)
+        from hermes_state_runtime_workers import quota_key_bound
+        return qr.record_remote(conn, Path(db.db_path).resolve().parent, dict(request, surface='delegation'), child_sid,
+                                may_create=lambda surface, key: quota_key_bound(
+                                    conn, surface, key, execution_id=parent_eid, session_id=parent_sid, child=True))
     except ValueError as exc:
         import logging
         logging.getLogger(__name__).warning('child quota admission refused: %s', exc)
