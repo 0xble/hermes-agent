@@ -255,6 +255,9 @@ def collect_acceptance(contract: str, published_pr: str | None,
             receipt.update(classification="stale", detail="PR head/base changed while collecting evidence; retry.")
             return receipt
         receipt["classification"] = _verdict(outcomes)
+        if receipt["classification"] == "success" and pr["state"] == "MERGED" and current.get("merged") is True:
+            # GitHub reads this exact head back as merged into its base.
+            receipt["proof"] = "merged-head"
         if receipt["classification"] != "success" and pr["state"] == "MERGED" and current.get("merged") is True:
             # Two-step CI: the ordinary PR head is not qualified; the commit the queue landed is.
             landed = _landed_proof(repo, current, number, sha, branch, required, profile_home)

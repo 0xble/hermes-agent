@@ -485,7 +485,7 @@ def test_green_merged_head_needs_no_landed_lookup(queue):
     queue["runs"][HEAD] = [("qualification", "success", QUEUE_APP)]
     queue["runs"][LANDED] = [("qualification", "failure", QUEUE_APP)]
     receipt = collect_acceptance("https://github.com/acme/repo/pull/7", None)
-    assert receipt["ok"] and "proof" not in receipt and "landed" not in receipt
+    assert receipt["ok"] and receipt["proof"] == "merged-head" and "landed" not in receipt
     assert not any("/compare/" in path or LANDED in path for path in queue["requests"])
 
 

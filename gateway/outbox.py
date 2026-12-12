@@ -251,7 +251,8 @@ def _replay_outbound_class(payload: dict[str, Any]) -> str:
 
 
 def wire_payload(payload: dict[str, Any]) -> dict[str, Any]:
-    return {key: value for key, value in payload.items() if key not in {"_outbox_original", "_outbound_class"}}
+    return {key: value for key, value in payload.items()
+            if key not in {"_outbox_original", "_outbound_class", "_reply_identity"}}
 
 
 def _same_send(stored: dict[str, Any], payload: dict[str, Any]) -> bool:
@@ -418,6 +419,11 @@ async def deliver(adapter, kind: str, payload: dict[str, Any], send):
         return await send(payload)
     payload = dict(payload)
     payload.setdefault("_outbound_class", _outbound_class_for_payload(payload))
+    from gateway.reply_latency import pending_reply_identity
+    identity = pending_reply_identity(kind, payload)
+    if identity is not None:
+        # A redelivery in another task has no receipt, so it keeps the inbound it answers.
+        payload["_reply_identity"] = identity
     home, turn_id = turn
     store = await _store_io_retry(store_for, home)
     lock = _TURN_LOCKS.setdefault(turn, asyncio.Lock())
@@ -674,6 +680,8 @@ async def _recover_locked(store: Outbox, adapter, *, startup: bool) -> tuple[int
             finally:
                 _IN_FLIGHT.discard(flight)
             if result.success:
+                from gateway.reply_latency import record_recovered_reply
+                record_recovered_reply(row.payload, result)
                 await _store_io(_discard_delivered_media, store.path.parent, row.payload)
                 sent += 1
                 advanced = True

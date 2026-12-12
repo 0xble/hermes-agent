@@ -35,7 +35,9 @@ visible delivery kind and final-delivery confirmations to the launch home's dail
 `logs/reply-latency/` JSONL files. Profile labels share the process sequence and
 sink, including when a routed profile's context-local home is bound. Progress
 sends, status cards and edits count only
-after transport success. Deferred outbox acceptance is not delivery. Telegram
+after transport success. Deferred outbox acceptance is not delivery, but the later redelivery is: a durable text
+send carries the inbound identity of an input with no first reply, and recovery records
+`first_reply` for it at redelivery time without touching the dead turn's live receipt. Telegram
 split sends stamp each acknowledged chunk before outbox/bookkeeping waits.
 Adapter confirmations require an explicit delivery scope and matching chat/thread
 identity. An inherited turn receipt alone never authorizes attribution. Deferred
