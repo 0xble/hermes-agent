@@ -109,8 +109,10 @@ class RawLines:
     and the owner sees an EOF instead of the worker's real exit. ``os.read`` takes no lock.
     """
 
-    def __init__(self, fd):
-        self.fd, self.pending = fd, b''
+    def __init__(self, fd, recv=None):
+        # ``recv`` reads a socket (a reattached owner's), which os.read cannot on a timeout socket.
+        self.read = recv or (lambda size: os.read(fd, size))
+        self.pending = b''
 
     def readline(self, limit=-1):
         while True:
@@ -122,7 +124,7 @@ class RawLines:
             if end >= 0:
                 line, self.pending = self.pending[:end], self.pending[end:]
                 return line
-            block = os.read(self.fd, 65536)
+            block = self.read(65536)
             if not block:
                 line, self.pending = self.pending, b''
                 return line

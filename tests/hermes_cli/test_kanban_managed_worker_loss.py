@@ -214,20 +214,34 @@ def test_a_crash_whose_output_quotes_protocol_violation_is_not_one(board):
 
 # --- A2: an elapsed claim lock is never "still running" after one tick ---------------------
 
-@pytest.mark.parametrize("shape, error", [
-    (dict(record_worker_pid=False, owner=False), "stale_lock="),
-    (dict(record_worker_pid=False, owner=True), "owner admission settled interrupted"),
-    (dict(owner=False), "stale_lock="),
-    (dict(owner=True, worker_lost="managed_worker_failed"), "managed worker lost: managed_worker_failed"),
+@pytest.mark.parametrize("shape, error, charged", [
+    (dict(record_worker_pid=False, owner=False), "stale_lock=", 1),
+    (dict(record_worker_pid=False, owner=True), "owner admission settled interrupted", 1),
+    (dict(owner=False), "stale_lock=", 1),
+    # Lost its owner link before binding: no card code ran, so the reclaim does not charge it.
+    (dict(owner=True, worker_lost="managed_worker_failed"), "managed worker lost: managed_worker_failed", 0),
 ], ids=["no-pid", "no-pid-receipt", "dead-pid", "dead-pid-lost"])
-def test_an_elapsed_claim_never_stays_running_after_one_tick(board, shape, error):
+def test_an_elapsed_claim_never_stays_running_after_one_tick(board, shape, error, charged):
     run_id = board.running("t_lapsed", claim_expires_in=CLAIM_LAPSED, heartbeat_age=None, **shape)
     board.tick(failure_limit=2)
     row, run = board.state("t_lapsed"), board.run(run_id)
     assert row["status"] == "ready"
     assert run["outcome"] == "reclaimed"
     assert error in run["error"]
-    assert row["consecutive_failures"] == 1
+    assert row["consecutive_failures"] == charged
+
+
+def test_an_expired_claim_whose_worker_was_lost_before_binding_is_bounded_not_endless(board):
+    """The uncharged reclaim shares the storage-transient streak cap: past it the loss is charged."""
+    for n in range(kbd.STORAGE_TRANSIENT_RETRY_LIMIT):
+        board.conn.execute("INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, metadata) "
+                           "VALUES ('t_cap', 'fan', 'reclaimed', ?, ?, '{\"storage_transient\": true}')",
+                           (NOW - 5000 + n, NOW - 4000 + n))
+    run_id = board.running("t_cap", claim_expires_in=CLAIM_LAPSED, heartbeat_age=None,
+                           owner=True, worker_lost="managed_worker_failed")
+    board.tick(failure_limit=9)
+    assert board.state("t_cap")["consecutive_failures"] == 1
+    assert json.loads(board.run(run_id)["metadata"])["storage_transient"] is True
 
 
 def test_a_settled_receipt_with_a_live_gateway_owner_no_longer_holds_the_claim(board):

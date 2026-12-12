@@ -769,7 +769,7 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None) -> list[str
         if cur.rowcount == 1:
             _record_task_failure(
                 conn, tid,
-                error=error, infrastructure=bool(restart),
+                error=error, infrastructure=bool(restart) and restart.get("infrastructure", True),
                 outcome="timed_out",
                 release_claim=False,
                 end_run=False,

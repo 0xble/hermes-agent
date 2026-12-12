@@ -66,3 +66,15 @@ def test_exit_with_the_controls_reader_parked_on_stdin_is_not_a_fatal_abort():
         child.stdin.close()
         child.stderr.close()
     assert rc == 0, err
+
+
+def test_raw_lines_reads_a_socket_for_a_reattached_owner():
+    import socket
+    left, right = socket.socketpair()
+    try:
+        left.settimeout(5)
+        right.sendall(b'{"type":"finish"}\n')
+        assert worker.read_frame(worker.RawLines(None, left.recv)) == {'type': 'finish'}
+    finally:
+        left.close()
+        right.close()

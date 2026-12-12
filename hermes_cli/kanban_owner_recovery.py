@@ -280,7 +280,22 @@ def owner_restart_metadata(conn, task_id, lost=None) -> dict:
         lost = _latest_run_event(conn, task_id, "worker_lost")
     task = conn.execute('SELECT worker_pid, claim_lock FROM tasks WHERE id=?', (task_id,)).fetchone()
     code = managed_run_exit_code(conn, task_id, task['worker_pid'], task['claim_lock']) if task else None
-    return _restart_metadata(conn, task_id, lost, code)
+    return _restart_metadata(conn, task_id, lost, code) or _unstarted_loss_metadata(conn, task_id, lost)
+
+
+def _unstarted_loss_metadata(conn, task_id, lost) -> dict:
+    """A reclaim's verdict for a worker that lost its owner link before binding to the card.
+
+    The same bounded, uncharged booking ``apply_attempt_note`` gives that loss when the worker's
+    death is seen first, so the verdict does not depend on which reclaim path wins. Past the
+    streak cap the run is still marked (so the streak holds) but charged.
+    """
+    if lost.get('reason') != 'managed_worker_failed' or _has_execution_event(
+            conn, task_id, ('worker_bound', 'worker_result')):
+        return {}
+    from hermes_cli.kanban_db_dispatch import STORAGE_TRANSIENT_RETRY_LIMIT, _storage_transient_streak
+    return {'storage_transient': True, 'unstarted': True,
+            'infrastructure': _storage_transient_streak(conn, task_id) < STORAGE_TRANSIENT_RETRY_LIMIT}
 
 
 def reclaim_verdict(conn, task_id, claim_lock) -> tuple[str, dict]:

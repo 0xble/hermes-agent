@@ -18,7 +18,7 @@ import socket
 import threading
 import time
 
-from agent.managed_worker import WorkerChannel, encode_frame, read_frame
+from agent.managed_worker import RawLines, WorkerChannel, encode_frame, read_frame
 
 # How long an orphaned worker waits for a new owner before it ends itself (the old guarantee,
 # delayed). A gateway restart takes seconds; a host that never brings one back is not served.
@@ -150,7 +150,8 @@ class DetachableChannel(WorkerChannel):
         if socket_peer_uid(conn) != os.getuid():  # windows-footgun: ok — POSIX only (detach_spec refuses nt)
             return False
         conn.settimeout(30)
-        reader, writer = conn.makefile('rb'), conn.makefile('wb')
+        # The reader is parked by the controls thread: a lock-free one, so exit never aborts under it.
+        reader, writer = RawLines(None, conn.recv), conn.makefile('wb')
         try:
             writer.write(encode_frame({'type': 'hello', **self.identity}))
             writer.flush()
