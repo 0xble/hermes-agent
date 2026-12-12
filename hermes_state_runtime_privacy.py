@@ -16,7 +16,7 @@ _ASSIGNED_ONLY = frozenset({
     'session.row_role', 'transcript.append', 'transcript.append_one', 'execution.finish',
     'usage.main', 'usage.auxiliary', 'turn.acquire', 'turn.renew', 'turn.release', 'turn.expires',
     'compression.append', 'compression.reopen', 'compression.watermark', 'compression.archive',
-    'compression.prune.rewrite',
+    'compression.prune.rewrite', 'compression.stage',
     'compression.lock.acquire', 'compression.lock.renew', 'compression.lock.release', 'compression.lock.holder',
     'compression.cooldown.record', 'compression.cooldown.restore', 'compression.cooldown.clear',
     'compression.fallback', 'compression.ineffective', 'compression.recovery', 'child.reserve',

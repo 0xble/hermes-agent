@@ -158,3 +158,27 @@ streak with its own local deadline rather than changing summary backoff. Exact
 `optional archive` issue search found only unrelated workflow orchestration.
 The selected fix preserves upstream summary behavior and introduces no service,
 configuration, or public API.
+
+## Staged compaction handoffs
+
+The 4 MiB owner payload limit also applies to a mandatory compaction. A session of about
+1M tokens hands over about 5 MB of compacted rows in one `compression.archive` or
+`compression.publish` receipt. The worker refused it with `outbox_full` before sending,
+and the new session was left unindexed. Gzip does not help, because the limit is on the
+canonical payload, not the journal bytes.
+
+Above 2 MiB the row lists (`messages`, `held_messages`, `held_for_cas`, `carried_messages`,
+`unresolved_held`) travel as `compression.stage` receipts of at most 1 MiB or 500 rows. The
+archive or publish receipt carries a `staged` reference and empty lists. The owner rejoins
+the chunks and deletes them inside that receipt's transaction, so the compaction stays one
+atomic write. A missing chunk is `invalid_params` and leaves the transcript untouched. Chunks
+are `state_meta` rows keyed by execution id and are dropped when the execution ends. A single
+row over the limit is still refused with `outbox_full` before anything is published, and
+latches the store like any mandatory capacity rejection. Optional prunes (`best_effort`) are not staged, so they keep their
+keep-the-original refusal.
+
+Contract tests: `tests/hermes_state/test_runtime_worker_compression_staging.py`. RED on the
+unchanged baseline: 4 of 5 failed. GREEN: 267 tests across the worker, privacy, compression
+and worker-capacity suites passed. Retire this section with the patch when the baseline
+chunks or references oversized compaction handoffs. Rolling back is safe: a stage row left
+behind is inert and is removed when its execution ends.

@@ -22,9 +22,12 @@ def test_large_operation_reopens_and_replays_exactly_once(tmp_path, operation):
     register_worker_execution(db, **scope, kind='compute', adoption_secret='test-secret')
     def owner(method, **params):
         return mutate_worker_execution(db, **params)
-    store = RuntimeSessionStore(owner, scope, tmp_path / 'outbox')
+    # The archive stays under the staging threshold (a larger one travels as staged chunks), so a
+    # smaller journal budget is what makes it outgrow the budget uncompressed.
+    store = RuntimeSessionStore(owner, scope, tmp_path / 'outbox',
+                                max_bytes=4 * 1024 * 1024 if operation == 'transcript.append' else 1024 * 1024)
     try:
-        rows = [{'role': 'user', 'content': '漢' * (750_000 if operation == 'transcript.append' else 240_000)}]
+        rows = [{'role': 'user', 'content': '漢' * (750_000 if operation == 'transcript.append' else 110_000)}]
         if operation == 'compression.archive':
             store.append_messages_batch('owned', rows)
         before = store.journal['next_sequence']
