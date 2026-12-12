@@ -445,7 +445,7 @@ def automation_notification_metadata(metadata):
         key = metadata.get('background_completion_blocker_key')
         if key is not None:
             if not isinstance(key, str) or not key:
-                raise RuntimeStoreError('invalid_params')
+                raise AuthorityRefusal('invalid_params')
             stamp['background_completion_blocker_key'] = key
     return stamp
 
