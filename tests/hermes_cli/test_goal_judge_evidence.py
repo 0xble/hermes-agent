@@ -296,7 +296,7 @@ def test_passing_gate_is_shown_to_judge_as_evidence(hermes_home, monkeypatch):
     mgr.add_gate("true")
     prompts = _capture_prompts(monkeypatch, ['{"verdict":"done","reason":"gate passed"}'])
 
-    with patch("hermes_cli.goals.run_gate", return_value=(True, 0, "all 4 checks green")):
+    with patch.object(goals, "run_gate", return_value=(True, 0, "all 4 checks green")):
         decision = mgr.evaluate_after_turn("shipped")
 
     assert decision["verdict"] == "done"

@@ -2,7 +2,7 @@
 
 import pytest
 
-from hermes_cli import goals
+from hermes_cli.goals import manager as goals
 from tests.hermes_cli.test_cli_goal_interrupt import _make_cli_with_goal
 from tests.fixtures.storage_seed import ensure_session
 

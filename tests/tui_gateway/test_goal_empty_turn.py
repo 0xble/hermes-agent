@@ -34,7 +34,8 @@ pytest_plugins = ["tests.tui_gateway.test_goal_command"]
 @pytest.mark.parametrize("outcome", ["empty", "whitespace", "tool_only", "failed", "interrupted", "incomplete", "handoff"])
 def test_tui_turn_evaluates_success_without_a_reply_and_releases_loop(server, turn_env, monkeypatch, outcome):
     from types import SimpleNamespace
-    from hermes_cli import goals, loops
+    from hermes_cli.goals import manager as goals
+    from hermes_cli import loops
     from tests.hermes_cli.test_goal_judge_evidence import _record_tool_call
     from tests.tui_gateway.test_goal_command import _turn_session
 
@@ -95,7 +96,8 @@ def test_tui_turn_evaluates_success_without_a_reply_and_releases_loop(server, tu
 @pytest.mark.parametrize("marker", ["[SILENT]", "NO_REPLY"])
 def test_bot_chat_silence_reaches_real_goal_judge_and_loop_bookkeeping(server, turn_env, monkeypatch, marker):
     from types import SimpleNamespace
-    from hermes_cli import goals, loops
+    from hermes_cli.goals import manager as goals
+    from hermes_cli import loops
     from tests.hermes_cli.test_goal_external_wait_backoff_real_path import _stub_judge
     from tests.tui_gateway.test_goal_command import _turn_session
     from bots.roster_probe import BOT_CHAT_TITLE

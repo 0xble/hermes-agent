@@ -6,7 +6,7 @@ import pytest
 
 from gateway.platforms.base import MessageEvent, MessageType
 from gateway.turn_context import TurnContext
-from hermes_cli import goals
+from hermes_cli.goals import manager as goals
 from tests.gateway.test_autonomous_wake_pacing import _goal_runner, hermes_home
 
 

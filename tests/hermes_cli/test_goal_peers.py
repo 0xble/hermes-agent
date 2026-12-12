@@ -5,7 +5,7 @@ import time
 import pytest
 
 from gateway.session_context import scoped_current_session_id
-from hermes_cli import goals
+from hermes_cli.goals import manager as goals
 from hermes_cli.goal_command import dispatch_goal_command
 from persistence.conversation.sessions import NewSession
 from persistence.sqlite.conversation._store.messages import append_message

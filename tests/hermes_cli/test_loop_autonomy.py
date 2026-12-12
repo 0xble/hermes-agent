@@ -6,7 +6,8 @@ import pytest
 # per-test real-home guard, as the application entry point does.
 import hermes_bootstrap
 
-from hermes_cli import goals, loops, session_controls
+from hermes_cli.goals import manager as goals
+from hermes_cli import loops, session_controls
 from tests.fixtures.storage_seed import append_message, ensure_session
 
 

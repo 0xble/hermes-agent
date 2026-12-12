@@ -2,7 +2,7 @@
 
 import pytest
 
-from hermes_cli import goals
+from hermes_cli.goals import manager as goals
 from persistence_assembly import open_persistence, profile_scope
 from tests.fixtures.storage_holder import raw_holder
 
@@ -131,7 +131,7 @@ def test_superseded_snapshot_adopts_durable_winner(tmp_path, monkeypatch):
 
 
 def test_superseded_goal_evaluation_suppresses_stale_preserved_notice(tmp_path, monkeypatch):
-    from hermes_cli import goals
+    from hermes_cli.goals import manager as goals
     from hermes_cli import goals_evaluation
 
     handle = open_persistence(profile_scope(home=tmp_path))

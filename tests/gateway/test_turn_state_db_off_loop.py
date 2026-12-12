@@ -76,7 +76,7 @@ async def _assert_loop_live(operation, install_blocker):
     ],
 )
 async def test_turn_storage_contention_keeps_loop_live(path, monkeypatch, tmp_path):
-    from hermes_cli import goals
+    from hermes_cli.goals import manager as goals
 
     runner = GatewayRunner(GatewayConfig(sessions_dir=tmp_path / "sessions"))
     source = SessionSource(
@@ -470,7 +470,7 @@ async def test_rehydrate_does_not_overwrite_concurrent_choice(change, phase, mon
                                      "/loop 5m poll CI"])
 async def test_goal_family_commands_keep_loop_live(command, monkeypatch, tmp_path):
     """Manager writes behind /subgoal, /heartbeat and /loop take the writer lock: off the loop."""
-    from hermes_cli import goals
+    from hermes_cli.goals import manager as goals
 
     runner = GatewayRunner(GatewayConfig(sessions_dir=tmp_path / "sessions"))
     source = SessionSource(platform=Platform.TELEGRAM, chat_id="123", user_id="u1", chat_type="dm")

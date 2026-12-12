@@ -6,7 +6,7 @@ import json
 from contextlib import contextmanager
 from typing import Any, ContextManager, Generator, Iterator, Literal, Mapping, Optional, Sequence
 
-from gateway.reply_anchor import is_reply_anchor
+from session_rules.reply_anchor import is_reply_anchor
 from persistence.sqlite._schema_ddl import _MERGE_DISPLAY_META, _sql_json_extract
 from persistence.sqlite._state.errors import classify_persistence_error
 from persistence import (

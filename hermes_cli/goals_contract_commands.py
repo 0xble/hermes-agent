@@ -14,7 +14,7 @@ from hermes_cli.lifecycle_snapshot import snapshot_control
 logger = logging.getLogger("hermes_cli.goals")
 
 if TYPE_CHECKING:
-    from hermes_cli.goals import GoalContract, GoalGate, GoalState
+    from hermes_cli.goals.manager import GoalContract, GoalGate, GoalState
 
 
 def _recorded_result_text(content: str) -> str:
@@ -44,7 +44,7 @@ class GoalContractCommandsMixin:
         This accepts a multiline excerpt copied from a result without accepting partial tokens or prose
         fabricated by the agent: every candidate still comes from a recorded tool row in this session.
         """
-        from hermes_cli.goals import (
+        from hermes_cli.goals.manager import (
             _bounded_evidence_match, _evidence_is_negated, _evidence_tool_excluded, _get_session_db,
             goal_autonomy_enabled,
         )
@@ -94,7 +94,7 @@ class GoalContractCommandsMixin:
                       contract: Optional[dict[str, str]], subgoals: Optional[list[str]],
                       evidence: str, evidence_error: Optional[dict[str, str]]) -> dict[str, Any]:
         """Validate and apply an additive revision to the live row (pure; no I/O)."""
-        from hermes_cli.goals import (
+        from hermes_cli.goals.manager import (
             GoalContract as _GoalContract, _CONTRACT_FIELDS, _REVISION_EVIDENCE_MIN_CHARS, _requirement_diff,
             contract_items, goal_remove_usage, time,
         )
@@ -178,7 +178,7 @@ class GoalContractCommandsMixin:
     @snapshot_control
     def add_subgoal(self, text: str) -> str:
         """Append a user-added criterion; raises ``RuntimeError`` without ``has_goal()``."""
-        from hermes_cli.goals import (
+        from hermes_cli.goals.manager import (
             _live_goal, contract_items,
         )
 
@@ -194,7 +194,7 @@ class GoalContractCommandsMixin:
         return self._mutate_current(_apply)
 
     def _pop_item(self, attr: str, index_1based: int):
-        from hermes_cli.goals import (
+        from hermes_cli.goals.manager import (
             _live_goal,
         )
 
@@ -209,7 +209,7 @@ class GoalContractCommandsMixin:
         return self._mutate_current(_apply)
 
     def _clear_items(self, attr: str) -> int:
-        from hermes_cli.goals import (
+        from hermes_cli.goals.manager import (
             _live_goal,
         )
 
@@ -225,7 +225,7 @@ class GoalContractCommandsMixin:
     @staticmethod
     def _record_explicit_removal(state: GoalState, field: str, before: Any, after: Any) -> None:
         """Log the current-contract edit; the audit row never binds future requirements."""
-        from hermes_cli.goals import (
+        from hermes_cli.goals.manager import (
             time,
         )
 
@@ -238,7 +238,7 @@ class GoalContractCommandsMixin:
     @snapshot_control
     def remove_subgoal(self, index_1based: int) -> str:
         """Remove one current subgoal by 1-based index, against the live durable row."""
-        from hermes_cli.goals import (
+        from hermes_cli.goals.manager import (
             _live_goal, contract_items,
         )
 
@@ -260,7 +260,7 @@ class GoalContractCommandsMixin:
     @snapshot_control
     def remove_contract_item(self, field: str, index_1based: int) -> str:
         """Remove one numbered contract item through an explicit user command."""
-        from hermes_cli.goals import (
+        from hermes_cli.goals.manager import (
             _live_goal, contract_items, contract_remove_aliases, goal_remove_usage,
         )
 
@@ -284,7 +284,7 @@ class GoalContractCommandsMixin:
 
     def render_removable_items(self) -> str:
         """Render numbered items discoverable by ``/goal remove``."""
-        from hermes_cli.goals import (
+        from hermes_cli.goals.manager import (
             render_removable_contract_items,
         )
 
@@ -308,7 +308,7 @@ class GoalContractCommandsMixin:
                  freeze: Optional[list[str]] = None) -> GoalGate:
         """Append a quality-gate command; raises ``RuntimeError`` without ``has_goal()``. ``freeze``
         paths are hashed now, in the workspace the gate runs in; a later change fails the gate."""
-        from hermes_cli.goals import (
+        from hermes_cli.goals.manager import (
             DEFAULT_GATE_MAX_RETRIES, DEFAULT_GATE_TIMEOUT_SECONDS, GoalGate, _gate_workspace, _live_goal,
             asdict, freeze_digest,
         )
@@ -375,7 +375,7 @@ class GoalContractCommandsMixin:
         was replayed as still-failing until retry exhaustion paused the goal (#110649). The
         retry cap below still bounds a genuinely stuck red suite.
         """
-        from hermes_cli.goals import (
+        from hermes_cli.goals.manager import (
             _decision, _gate_workspace, _goal_budget_label,
             run_gate,
         )

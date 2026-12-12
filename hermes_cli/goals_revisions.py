@@ -24,7 +24,7 @@ def _paused_by_contract_verdict(state) -> bool:
     A user-authorized replacement supersedes that contract, so it may lift such a pause. User and
     interrupt pauses, an exhausted budget, and judge-infrastructure or barrier pauses are not about
     the contract and stay until ``/goal resume``."""
-    from hermes_cli.goals import _BLOCKED_PAUSE_PREFIX, _LEGACY_BLOCKED_PAUSE_PREFIX
+    from hermes_cli.goals.manager import _BLOCKED_PAUSE_PREFIX, _LEGACY_BLOCKED_PAUSE_PREFIX
 
     reason = state.paused_reason or ""
     if state.status != "paused":
@@ -33,7 +33,7 @@ def _paused_by_contract_verdict(state) -> bool:
 
 
 def revise_goal_snapshot(manager: Any, **kwargs: Any) -> dict[str, Any]:
-    from hermes_cli.goals import GoalState, _get_session_db
+    from hermes_cli.goals.manager import GoalState, _get_session_db
     from hermes_cli.goals_evaluation import (
         GoalEvaluationConflict, GoalEvaluationPersistenceError, _reload_if_readable,
         assert_goal_snapshot, commit_goal_snapshot, _read_goal,
@@ -118,7 +118,7 @@ def _replace_from_durable_row(manager: Any, **kwargs: Any) -> dict[str, Any]:
     unchanged. A racing writer forces a bounded re-read. Persistence failures leave the caller's
     state untouched and report that nothing was saved.
     """
-    from hermes_cli.goals import (
+    from hermes_cli.goals.manager import (
         GoalRowCorrupt, _get_session_db, _meta_key, _migrate_legacy_revision_requirements,
         _parse_goal_row,
     )
@@ -187,7 +187,7 @@ def _replace_from_durable_row(manager: Any, **kwargs: Any) -> dict[str, Any]:
 def stop_condition_only(state: Any, *, goal: str, contract: Any,
                         max_turns: Optional[int] = None) -> bool:
     """A stop-condition edit cannot replace the objective or any completion requirement."""
-    from hermes_cli.goals import GoalContract
+    from hermes_cli.goals.manager import GoalContract
 
     if state is None or contract is None:
         return False
@@ -255,7 +255,7 @@ class GoalRevisionsMixin:
         replace; ``user_quote``/``user_messages`` never grant authority. A pause the judge set over
         the superseded contract (blocked/disputed) is lifted; every other pause stays.
         """
-        from hermes_cli.goals import (
+        from hermes_cli.goals.manager import (
             GoalContract, goal_remove_usage, normalize_goal_max_turns,
         )
 

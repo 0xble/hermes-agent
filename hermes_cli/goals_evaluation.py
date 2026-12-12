@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any
 from hermes_cli.lifecycle_snapshot import commit_and_publish_snapshot, snapshot_control
 
 if TYPE_CHECKING:
-    from hermes_cli.goals import GoalManager, GoalState
+    from hermes_cli.goals.manager import GoalManager, GoalState
     from hermes_state import SessionDB
 
 logger = logging.getLogger(__name__)
@@ -17,7 +17,7 @@ logger = logging.getLogger(__name__)
 
 def render_background_block(background_processes: list[dict[str, Any]] | None) -> str:
     """Render running background processes for the goal judge prompt."""
-    from hermes_cli.goals import JUDGE_BACKGROUND_BLOCK_TEMPLATE, _truncate
+    from hermes_cli.goals.manager import JUDGE_BACKGROUND_BLOCK_TEMPLATE, _truncate
 
     lines: list[str] = []
     for process in background_processes or []:
@@ -52,7 +52,7 @@ class GoalEvaluationPersistenceError(Exception):
 
 
 def _read_goal(session_id: str, db: SessionDB) -> GoalState | None:
-    from hermes_cli.goals import GoalState, _meta_key, goal_autonomy_enabled, load_goal
+    from hermes_cli.goals.manager import GoalState, _meta_key, goal_autonomy_enabled, load_goal
 
     try:
         if goal_autonomy_enabled():
@@ -81,7 +81,7 @@ def _reload_if_readable(manager: GoalManager, db: SessionDB | None) -> None:
 
 def commit_goal_snapshot(session_id: str, expected: str, state: GoalState, db: SessionDB, *, precondition=None) -> None:
     """Validate and commit in the SessionDB writer transaction, including unchanged results."""
-    from hermes_cli.goals import GoalState, _meta_key
+    from hermes_cli.goals.manager import GoalState, _meta_key
 
     def commit(cursor):
         row = cursor.execute("SELECT value FROM state_meta WHERE key = ?", (_meta_key(session_id),)).fetchone()
@@ -104,7 +104,7 @@ def commit_goal_snapshot(session_id: str, expected: str, state: GoalState, db: S
 
 
 def evaluate_goal_snapshot(manager: GoalManager, last_response: str, **kwargs: Any) -> dict[str, Any]:
-    from hermes_cli.goals import GoalState, _decision, _get_session_db, goal_autonomy_enabled
+    from hermes_cli.goals.manager import GoalState, _decision, _get_session_db, goal_autonomy_enabled
 
     state = manager.state
     if state is None or not manager.judges_after_turn():
@@ -159,7 +159,7 @@ def evaluate_goal_snapshot(manager: GoalManager, last_response: str, **kwargs: A
 
 
 def blocked_goal_decision(manager, reason):
-    from hermes_cli.goals import _BLOCKED_ON_USER_RE, _BLOCKED_PAUSE_RE, _BLOCKED_PAUSE_PREFIX
+    from hermes_cli.goals.manager import _BLOCKED_ON_USER_RE, _BLOCKED_PAUSE_RE, _BLOCKED_PAUSE_PREFIX
 
     # Only a real irreversible-constraint breach or a goal with nothing left to try
     # pauses. Every other BLOCKED (approval, decision, credentials, an answer) is a

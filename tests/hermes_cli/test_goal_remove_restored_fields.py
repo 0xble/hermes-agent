@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from hermes_cli import goals
+from hermes_cli.goals import manager as goals
 from hermes_cli.goal_command import dispatch_goal_command
 from persistence_assembly import open_persistence, profile_scope
 from tests.fixtures.storage_holder import raw_holder

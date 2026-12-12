@@ -2,7 +2,7 @@
 import pytest
 
 from gateway.session_context import bound_session_env, preserved_session_context, reset_session_vars, set_session_vars
-from hermes_cli import goals
+from hermes_cli.goals import manager as goals
 from persistence.conversation.sessions import NewSession
 from persistence.sqlite.conversation._store.messages import append_message
 from persistence_assembly import open_persistence, profile_scope

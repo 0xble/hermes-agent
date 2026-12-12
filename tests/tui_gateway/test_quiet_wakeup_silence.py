@@ -247,6 +247,7 @@ def _cli_streaming_tts_turn(monkeypatch, *, quiet, chunks):
     stub = _RenderStub(quiet=quiet)
     stub._voice_mode, stub._voice_tts, stub.streaming_enabled = False, True, True
     stub._voice_realtime_supervisor_active = lambda: False
+    stub._voice_report_tts_failure = lambda *_a, **_kw: None
     stub._voice_tts_done, stub._voice_last_tts_text = threading.Event(), ""
     stub._prompt_start_time = None
     stub._flush_stream = lambda: None

@@ -45,7 +45,8 @@ pytest_plugins = ["tests.gateway.test_goal_verdict_send"]
 @pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", ["empty", "whitespace", "tool_only", "failed", "interrupted", "incomplete"])
 async def test_gateway_turn_evaluates_empty_success_and_releases_loop(hermes_home, monkeypatch, tmp_path, outcome):
-    from hermes_cli import goals, loops
+    from hermes_cli.goals import manager as goals
+    from hermes_cli import loops
     from tests.gateway.test_duplicate_user_message import _bootstrap, _event
     from tests.hermes_cli.test_goal_judge_evidence import _record_tool_call
     from tests.gateway.test_goal_verdict_send import _RecordingAdapter

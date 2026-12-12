@@ -2,7 +2,8 @@
 
 import pytest
 
-from hermes_cli import goals, loops
+from hermes_cli.goals import manager as goals
+from hermes_cli import loops
 from persistence.conversation.sessions import NewSession
 from persistence_assembly import close_stores_under, open_persistence, profile_scope
 from tests.fixtures.storage_holder import raw_holder

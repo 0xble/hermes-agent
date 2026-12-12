@@ -30,7 +30,7 @@ from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.platforms.event import GOAL_CONTINUATION_METADATA_KEY, MessageEvent, MessageType
 from gateway.run import GatewayRunner
 from gateway.session import SessionEntry, SessionSource, SessionStore, build_session_key
-from hermes_cli import goals
+from hermes_cli.goals import manager as goals
 
 ROUTE = {
     "session_key": "agent:main:telegram:dm:123", "platform": "telegram",

@@ -875,8 +875,11 @@ class TestSlashOwnerScope:
         runner.adapters = {Platform.SLACK: adapter}
         runner._delivery_adapter_for.return_value = adapter
         runner._is_goal_continuation_event.side_effect = runner_type._is_goal_continuation_event
-        runner._goal_still_active_for_session = lambda _session: True
-        goal_text = "[Continuing toward your standing goal]\nGoal: next"
+        from hermes_cli.goals import GoalManager
+        manager = GoalManager(turn_ctx.session_id)
+        manager.set("next")
+        goal_text = manager.next_continuation_prompt()
+        assert goal_text
         text = goal_text if row == "goal-overflow" else "queued text"
 
         async def dispatch(opening):
@@ -886,11 +889,14 @@ class TestSlashOwnerScope:
             state.turn.event = opening
             await adapter.send("C1", "opening ack", metadata={"slack_team_id": "T1"})
             if row == "goal-overflow":
-                state.conversation.queued_events.append(runner._synthetic_prompt_event(opening.source, text))
+                state.conversation.queued_events.append(runner._synthetic_prompt_event(
+                    opening.source, text, goal_continuation=True, goal_session_id=turn_ctx.session_id,
+                    goal_state=manager.state))
             else:
                 queued = MessageEvent(text=text, source=opening.source)
                 runner._enqueue_fifo(turn_ctx.session_key, runner._synthetic_prompt_event(
-                    opening.source, "[Continuing toward your standing goal]\nGoal: prior"), adapter)
+                    opening.source, "[Continuing toward your standing goal]\nGoal: prior",
+                    goal_continuation=True, goal_session_id=turn_ctx.session_id, goal_state=manager.state), adapter)
                 runner._enqueue_fifo(turn_ctx.session_key, queued, adapter)
                 # The fork promotes retained text immediately. Recreate the empty-slot overflow
                 # this test exercises after checking that the promotion preserved the original event.

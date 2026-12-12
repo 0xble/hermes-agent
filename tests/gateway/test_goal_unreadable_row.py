@@ -29,7 +29,7 @@ class _Override:
 
 @pytest.fixture
 def env(tmp_path, monkeypatch):
-    from hermes_cli import goals
+    from hermes_cli.goals import manager as goals
 
     db = open_persistence(profile_scope(home=tmp_path))
     monkeypatch.setattr(goals, "_get_session_db", lambda: db)
@@ -44,7 +44,7 @@ def env(tmp_path, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_user_turn_goal_hooks_complete_over_a_corrupt_row(env, monkeypatch):
-    from hermes_cli import goals
+    from hermes_cli.goals import manager as goals
 
     runner, source, entry, db = env
     db.state_meta.set("goal:session-a", "{corrupt")
@@ -63,7 +63,7 @@ async def test_user_turn_goal_hooks_complete_over_a_corrupt_row(env, monkeypatch
 
 @pytest.mark.asyncio
 async def test_transient_goal_read_failure_does_not_error_the_user_turn(env, monkeypatch):
-    from hermes_cli import goals
+    from hermes_cli.goals import manager as goals
 
     runner, source, entry, db = env
     goals.save_goal("session-a", goals.GoalState(

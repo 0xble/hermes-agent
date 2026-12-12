@@ -268,7 +268,7 @@ async def test_deferred_outcome_keeps_protection_through_flood_retry(tmp_path, m
 async def test_real_post_turn_outcome_survives_daily_quota(hermes_home, tmp_path, monkeypatch, verdict, status):
     """Real GoalManager CAS -> gateway deferred callback -> real quota/adapter send."""
     from gateway.platforms.base import OUTBOUND_FINAL, current_outbound_class
-    from hermes_cli import goals
+    from hermes_cli.goals import manager as goals
     from tests.gateway.test_goal_continuation_notice_dedupe import _harness
     from tests.gateway.test_telegram_daily_quota import CHAT, _adapter, _spend
 

@@ -9,7 +9,7 @@ from typing import Any, Iterator, Optional, Sequence
 
 from dataclasses import replace
 
-from gateway.reply_anchor import is_reply_anchor
+from session_rules.reply_anchor import is_reply_anchor
 from persistence import ProfileScope, RowVisibility
 from session_rules.media import ARCHIVE_POINTER_MARKERS
 from persistence.conversation.messages import (

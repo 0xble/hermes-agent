@@ -92,7 +92,7 @@ def test_judge_decision_comes_from_the_gateway(cli, monkeypatch):
 @pytest.mark.parametrize("turn_age", [None, -1.0, 1.0])
 def test_gateway_proxy_pierces_only_waits_predating_turn(cli, monkeypatch, turn_age):
     from unittest.mock import Mock
-    from hermes_cli import goals
+    from hermes_cli.goals import manager as goals
 
     judge = Mock(return_value=('continue', 'more work', False, None, False))
     monkeypatch.setattr(goals, 'judge_goal', judge)

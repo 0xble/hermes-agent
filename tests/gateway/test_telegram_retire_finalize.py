@@ -46,7 +46,8 @@ def runtime(tmp_path, monkeypatch, request):
     from cron import jobs
     import agent.subagents.background as async_delegation
     from terminal_backends.process_registry import process_registry
-    from hermes_cli import goals, loops
+    from hermes_cli.goals import manager as goals
+    from hermes_cli import loops
     monkeypatch.setattr(jobs, "list_jobs", lambda **_: [])
     monkeypatch.setattr(async_delegation, "retirement_inventory", lambda *_: [])
     monkeypatch.setattr(process_registry, "list_sessions", lambda **_: [])
@@ -310,7 +311,7 @@ async def test_retirement_clears_source_controls_without_handoff(runtime, monkey
         r.bot.delete_forum_topic.side_effect = delete
         monkeypatch.setattr(work, "cli", AsyncMock(side_effect=cli))
     if kind == "goal":
-        from hermes_cli import goals
+        from hermes_cli.goals import manager as goals
         goals.save_goal(r.entry.session_id, goals.GoalState(goal="Retire this work", status=status))
     else:
         from hermes_cli import loops
@@ -441,7 +442,7 @@ async def test_real_inventory_keeps_running_process_as_blocking_work(runtime, mo
 @pytest.mark.asyncio
 async def test_real_inventory_claim_blocks_cancellation_and_finalization(runtime, monkeypatch):
     r = runtime
-    from hermes_cli import goals
+    from hermes_cli.goals import manager as goals
     goals.save_goal(r.entry.session_id, goals.GoalState(goal="Pending cancelled work", status="active"))
     r.state.update(phase="pending", reason="User stopped work.")
     monkeypatch.setattr(work, "locate_command", lambda _: SimpleNamespace(command=("tasks",)))

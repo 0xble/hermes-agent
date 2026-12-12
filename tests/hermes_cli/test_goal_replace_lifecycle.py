@@ -7,7 +7,7 @@ authority and kept the removed check binding. (2) ``replace()`` reactivated user
 
 import pytest
 
-from hermes_cli import goals
+from hermes_cli.goals import manager as goals
 from hermes_cli.goal_command import dispatch_goal_command
 from hermes_cli.goals import GoalManager, load_goal
 from tests.fixtures.storage_seed import ensure_session

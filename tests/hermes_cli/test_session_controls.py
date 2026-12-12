@@ -11,7 +11,7 @@ def state(tmp_path, monkeypatch):
     home = tmp_path / ".hermes"
     home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(home))
-    from hermes_cli import goals
+    from hermes_cli.goals import manager as goals
     goals._DB_CACHE.clear()
     from persistence_assembly import open_persistence, profile_scope
     db = open_persistence(profile_scope(home=home))
@@ -653,7 +653,7 @@ def test_replacement_prompts_bind_only_the_current_contract(state, via, replacem
 
 def test_session_replacement_resets_resume_override(state):
     from unittest.mock import patch
-    from hermes_cli import goals
+    from hermes_cli.goals import manager as goals
     from hermes_cli.goals import GoalManager
     from hermes_cli.session_controls import apply_control
 
@@ -980,7 +980,7 @@ def test_approval_binds_description_and_definition_from_single_snapshot(state, m
     changed = json.loads(old)
     changed["goal"] = "different definition"
     changed["created_at"] += 1
-    from hermes_cli import goals
+    from hermes_cli.goals import manager as goals
 
     original = state.state_meta.get
     reads = []

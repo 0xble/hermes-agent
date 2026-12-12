@@ -2,14 +2,9 @@
 
 from __future__ import annotations
 
-import re
 from typing import Any
 
-_ANCHOR_RE = re.compile(r"hx-[0-9a-f]{16}")
-
-
-def is_reply_anchor(name: Any) -> bool:
-    return isinstance(name, str) and _ANCHOR_RE.fullmatch(name) is not None
+from session_rules.reply_anchor import is_reply_anchor
 
 
 def anchor_metadata(anchor: dict[str, Any] | None) -> dict[str, str] | None:

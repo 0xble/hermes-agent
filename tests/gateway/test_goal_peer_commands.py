@@ -9,7 +9,7 @@ from gateway.platforms.event import MessageEvent
 from gateway.run import GatewayRunner
 from gateway.session import SessionSource
 from gateway.session_context import bound_session_env, preserved_session_context, reset_session_vars, set_session_vars
-from hermes_cli import goals
+from hermes_cli.goals import manager as goals
 from hermes_cli.commands import resolve_command
 from persistence_assembly import open_persistence, profile_scope
 from tests.fixtures.storage_seed import seed_messages
