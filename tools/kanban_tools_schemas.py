@@ -403,17 +403,17 @@ KANBAN_CREATE_SCHEMA = _schema(
         "card on the same work (a dispatched worker checks its own card's children with kanban_show "
         "instead) and continue it, and `tasks query '<key words> is:open'` for an "
         "open task it delivers (put its #number in the title; key the card idempotency_key "
-        "\"task:<that task's uuid>\" only when it delivers the whole task, otherwise `card:<key>`). "
+        "\"task:<that task's uuid>\" only when it delivers the whole task, else card:<key>). "
         "Orchestrator workers also use it to fan out — decompose work into child tasks with specific "
         "assignees, link them into a pipeline, then complete your own task. The dispatcher picks up "
         "the new tasks on its next tick and spawns the assigned profiles. "
-        "Refusal rules (nothing is created when one fails; the key, priority and body-line rules are enforced "
-        "by the board's contract hook): idempotency_key is required, formatted "
-        "`card:<key>` (or `task:<task uuid>` to deliver an existing task); assignee is required; "
-        "priority must be a level (P0 Critical 200, P1 Urgent 150, P2 High 50, P3 Normal 0, "
-        "P4 Low -50), and P0 to P2 also need priority_reason; mapping is required on a profile with "
-        "mappings configured; the body must have `Done when:` and `Proof:` lines and a "
-        "`Workspace project: ~/Workspace/projects/<slug>` line (or `Workspace project: none`)."
+        "The install's creation gates (kanban-task-bridge and projects plugins) refuse the call, and "
+        "nothing is created, unless: idempotency_key is `card:<key>` (or `task:<task uuid>` to deliver an "
+        "existing task); assignee is set; priority is a level (P0 Critical 200, P1 Urgent 150, P2 High 50, "
+        "P3 Normal 0, P4 Low -50), and P0 to P2 also carry a one-line reason in a body "
+        "line `Priority reason: ...`; the body has `Done when:` and `Proof:` lines and a "
+        "`Workspace project: ~/Workspace/projects/<slug>` line (or `Workspace project: none`); and mapping "
+        "is set on a profile with mappings configured."
     ),
     {
         "title": _prop("string", "Short task title (required)."),
@@ -453,7 +453,8 @@ KANBAN_CREATE_SCHEMA = _schema(
         "priority": _prop("integer", (
                 "Required. Priority level as its number; higher runs sooner. P0 Critical 200, "
                 "P1 Urgent 150, P2 High 50, P3 Normal 0, P4 Low -50. Only P0 and P1 may "
-                "spend the reserved model usage. P0 to P2 also need priority_reason."
+                "spend the reserved model usage. P0 to P2 also need a one-line reason: pass "
+                "priority_reason, or add a body line `Priority reason: ...`."
         )),
         "workspace_kind": {
             "type": "string",

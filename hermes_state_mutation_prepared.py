@@ -35,7 +35,9 @@ def _commit_policy(db, conn, session_id, prepared):
     snapshot = validate_prepared(db, conn, session_id, prepared)
     saved = snapshot['receipt']
     saved['policy'] = prepared['policy']
-    conn.execute('UPDATE state_meta SET value=? WHERE key=?', (_json(saved), POLICY_PREFIX + session_id))
+    from hermes_state_local import encode_receipt
+    conn.execute('UPDATE state_meta SET value=? WHERE key=?',
+                 (encode_receipt(conn, saved), POLICY_PREFIX + session_id))
     conn.execute('UPDATE sessions SET runtime_generation=runtime_generation+1 WHERE id=?', (session_id,))
     generation = conn.execute('SELECT runtime_generation FROM sessions WHERE id=?', (session_id,)).fetchone()[0]
     return snapshot, generation

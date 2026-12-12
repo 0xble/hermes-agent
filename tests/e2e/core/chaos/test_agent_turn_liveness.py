@@ -250,7 +250,10 @@ class Run:
         self.session_id = f"chaos-{self.nonce}"
         self.events: queue.Queue[tuple[float, dict[str, Any]]] = queue.Queue()
         self.seen: list[tuple[float, dict[str, Any]]] = []
-        self.srv = FakeLLMServer(self._respond)
+        # The probe flag is stamped before the record becomes visible in ``srv.requests``, so
+        # ``fault_calls()`` can never count the PROBE turn's in-flight request (the driver starts
+        # the probe turn right after ``turn_end i=0``, ahead of the test thread reading the count).
+        self.srv = FakeLLMServer(self._respond, tag_record=self._tag_probe)
         self.fault_msg = f"[[chaos:{sc.id}]] please help ({self.nonce})"
         self.probe_msg = f"[[probe:{self.nonce}]] are you still there?"
         self.report: dict[str, Any] = {"id": sc.id, "nonce": self.nonce}
@@ -266,6 +269,9 @@ class Run:
             if _FAULT_RE.search(text or ""):
                 return False
         return False
+
+    def _tag_probe(self, record: dict[str, Any]) -> None:
+        record["probe"] = self._is_probe(record["body"].get("messages") or [])
 
     def _respond(self, record: dict[str, Any]) -> Response:
         messages = record["body"].get("messages") or []

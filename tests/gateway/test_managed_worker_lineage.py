@@ -50,9 +50,16 @@ def test_worker_lineage_and_settlement(tmp_path, mode, invariant):
         return reply['result']
 
     async def settled(ws, sid, input_id):
-        await async_wait_until(lambda: query('SELECT status FROM session_admissions WHERE request_id=?', (
-            input_id,)) == [('terminal',)], timeout=45, interval=.005, what=input_id + ' terminal')
+        # The admission row turns terminal in the settlement commit, before the owner publishes
+        # message.complete. The receipt reads a settling claim as started until the completion is
+        # in the replay log, so it, not the raw row, is the publication barrier.
+        async def terminal():
+            receipt = await call(ws, 'prompt.receipt', session_id=sid, admission_id=admissions[input_id])
+            return receipt['status'] == 'terminal'
+        await async_wait_until(terminal, timeout=45, interval=.005, what=input_id + ' terminal')
         return await call(ws, 'session.resume', session_id=sid)
+
+    admissions = {}
 
     def unwound():
         # What reset/rewind fence on: no live worker and no transcript turn lease left behind.
@@ -72,6 +79,7 @@ def test_worker_lineage_and_settlement(tmp_path, mode, invariant):
                                  safe_mode=mode == 'safe', ignore_user_config=mode == 'safe')
             sid = created['session_id']
             first = await call(ws, 'prompt.submit', session_id=sid, input_id='before', text='BEFORE_RESET')
+            admissions['before'] = first['admission_id']
             if invariant == 'initialization':
                 await async_wait_until(lambda: query('SELECT status FROM session_admissions') == [('unknown',)],
                                        timeout=30, interval=.02, what='failed worker admission unknown')
@@ -105,7 +113,8 @@ def test_worker_lineage_and_settlement(tmp_path, mode, invariant):
             await async_wait_until(unwound, timeout=30, what='finished worker and turn lease released')
             reset = await mutate(ws, sid, 'reset', 'reset', {})
             target = reset['target_session_id']
-            await call(ws, 'prompt.submit', session_id=sid, input_id='after', text='AFTER_RESET')
+            after = await call(ws, 'prompt.submit', session_id=sid, input_id='after', text='AFTER_RESET')
+            admissions['after'] = after['admission_id']
             snap = await settled(ws, sid, 'after')
             if invariant == 'reset':
                 assert 'BEFORE_RESET' not in json.dumps(peer.requests[-1]['messages'])

@@ -28,9 +28,8 @@ def test_oneshot_skills_prompt_drops_authoring_coaching(oneshot, interactive_pro
     prompt = build_skills_system_prompt(available_tools={"skill_view", "skills_list"}, skills_dir_override=_skills_dir(tmp_path))
     assert "demo-skill" in prompt and "skill_view" in prompt
     assert "skill_manage" not in prompt and "offer to save as a skill" not in prompt
-    assert "task-specific procedures, permissions, required workflow" in prompt
-    assert "even if you already know the general process" in prompt
-    assert "unrelated skills merely because they describe broadly useful process" in prompt
+    assert "you MUST load it with skill_view" in prompt and "Err on the side of loading" in prompt
+    assert "load them even for tasks you already know how to do" in prompt
     assert "skill_manage" in interactive_prompt and "offer to save as a skill" in interactive_prompt
 
 
@@ -85,7 +84,7 @@ def test_gateway_owned_oneshot_session_keeps_skill_manage_and_takes_its_prompt_f
 
     names, prompt = shape("oneshot")
     assert "skill_manage" in names
-    assert prompt.startswith(oneshot_footprint.ONESHOT_SKILLS_LOAD_GUIDANCE) and "offer to save as a skill" not in prompt
+    assert "you MUST load it with skill_view" in prompt and "offer to save as a skill" not in prompt
 
     interactive = build_skills_system_prompt(available_tools={"skill_view", "skills_list", "skill_manage"},
                                              skills_dir_override=skills)
