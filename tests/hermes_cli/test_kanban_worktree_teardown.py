@@ -372,7 +372,8 @@ def _commit_in(wt: Path, name: str) -> str:
 def _land_as_squash(repo: Path, wt: Path, name: str) -> None:
     """Land the worktree's change on origin/main with a different SHA (squash-style)."""
     _git("-C", str(repo), "checkout", "-q", "--detach")
-    _git("-C", str(repo), "checkout", "-q", "main") if _branch_exists(repo, "main") else None
+    if _branch_exists(repo, "main"):
+        _git("-C", str(repo), "checkout", "-q", "main")
     (repo / name).write_text(name, encoding="utf-8")
     _git("-C", str(repo), "add", name)
     _git("-C", str(repo), "-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-m", f"squash {name}")
@@ -439,6 +440,25 @@ def test_unpushed_merge_commit_only_range_is_preserved(repo: Path) -> None:
     kbw._cleanup_worktree_workspace("t_mergeonly01", str(wt))
     assert wt.exists()
     assert _branch_exists(repo, "wt/t_mergeonly01")
+
+
+def test_landed_patch_plus_local_merge_with_unique_work_is_preserved(repo: Path) -> None:
+    """A squash-landed commit (``-`` in cherry) beside a local merge commit that
+    carries extra work must not read as integrated: cherry skips the merge."""
+    wt = _make_worktree(repo, "t_mixedmerge1")
+    _commit_in(wt, "feature.txt")
+    _land_as_squash(repo, wt, "other.txt")
+    ident = ("-c", "user.email=t@example.com", "-c", "user.name=t")
+    _git("-C", str(wt), *ident, "merge", "--no-ff", "--no-commit", "origin/main")
+    (wt / "unique.txt").write_text("only in the merge", encoding="utf-8")
+    _git("-C", str(wt), "add", "unique.txt")
+    _git("-C", str(wt), *ident, "commit", "-m", "merge with extra work")
+    _land_as_squash(repo, wt, "feature.txt")
+    assert _git("-C", str(wt), "cherry", "origin/main", "HEAD").strip().startswith("-")
+    assert kbw._worktree_work_is_integrated(wt) is False
+    kbw._cleanup_worktree_workspace("t_mixedmerge1", str(wt))
+    assert wt.exists()
+    assert _branch_exists(repo, "wt/t_mixedmerge1")
 
 
 def test_accepted_merged_head_accepts_green_merged_pr_proof(kanban_home: Path) -> None:

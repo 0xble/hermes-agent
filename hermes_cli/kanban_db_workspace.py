@@ -469,6 +469,12 @@ def _worktree_work_is_integrated(wp: Path, merged_head: Optional[str] = None) ->
                 break
         if not base:
             return False
+        # ``git cherry`` skips merge commits, so a local merge (conflict
+        # resolution, extra edits) beside a landed patch would read as
+        # integrated. Only the merged-head proof above can vouch for a merge.
+        merges = _git(wp, "rev-list", "--merges", "--count", f"{base}..HEAD", timeout=15)
+        if merges.returncode != 0 or merges.stdout.strip() != "0":
+            return False
         cherry = _git(wp, "cherry", base, "HEAD", timeout=60)
         if cherry.returncode != 0:
             return False
