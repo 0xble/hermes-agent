@@ -15,9 +15,10 @@
 //
 // This also runs on a laptop: `node scripts/run-workspace-checks.mjs`.
 // `--concurrency N` sets the limit. `--list` prints the units and exits.
+// Repeat `--skip substring` to exclude known units before sharding.
 // `--shard i/n` (or `--shard=i/n`) runs the i-th of n disjoint parts (see
 // UNIT_COSTS); together the n parts run every unit exactly once. Any other
-// argument is an error: an option this script ignored would run every unit in
+// unrecognized argument is an error: an option this script ignored would run every unit in
 // every shard and still report green.
 import { execFileSync, spawn } from 'node:child_process'
 import { readFileSync, rmSync } from 'node:fs'
@@ -55,12 +56,23 @@ const labelOf = (unit) => `${unit.pkg} :: ${unit.script}`
 /** @param {string[]} argv */
 function parseOptions(argv) {
   try {
-    return parseArgs({
+    const { values, tokens } = parseArgs({
+      tokens: true,
       args: argv,
-      options: { concurrency: { type: 'string' }, list: { type: 'boolean' }, shard: { type: 'string' } },
-    }).values
+      options: {
+        concurrency: { type: 'string' },
+        list: { type: 'boolean' },
+        shard: { type: 'string' },
+        skip: { type: 'string', multiple: true, default: [] },
+      },
+    })
+    if (tokens.filter(t => t.kind === 'option' && t.name === 'concurrency').length > 1) {
+      throw new Error('--concurrency takes only one value')
+    }
+    if (values.skip.some(skip => !skip || skip.startsWith('--'))) throw new Error('--skip needs a substring')
+    return values
   } catch (err) {
-    console.error(`::error::${err.message}`)
+    console.error(`::error::Invalid argument: ${err.message}`)
     process.exit(2)
   }
 }
@@ -68,7 +80,7 @@ function parseOptions(argv) {
 /** @param {string | undefined} value */
 function parseConcurrency(value) {
   if (value === undefined) return undefined
-  if (!/^[1-9]\d*$/.test(value)) {
+  if (!/^[1-9]\d*$/.test(value) || !Number.isSafeInteger(Number(value))) {
     console.error(`::error::--concurrency takes a positive integer, got ${JSON.stringify(value)}`)
     process.exit(2)
   }
@@ -175,7 +187,15 @@ async function main() {
   const options = parseOptions(process.argv.slice(2))
   const shard = options.shard === undefined ? undefined : parseShard(options.shard)
   const requested = parseConcurrency(options.concurrency)
-  const discovered = discoverUnits()
+  const all = discoverUnits()
+  for (const skip of options.skip) {
+    if (!all.some(unit => labelOf(unit).includes(skip))) {
+      console.error(`::error::--skip ${skip} matched no check unit`)
+      process.exit(1)
+    }
+  }
+  const discovered = all.filter(unit => !options.skip.some(skip => labelOf(unit).includes(skip)))
+  if (options.skip.length) console.log(`skipping ${all.length - discovered.length} unit(s): ${options.skip.join(', ')}`)
 
   if (discovered.length === 0) {
     console.error(
@@ -195,7 +215,11 @@ async function main() {
     return
   }
 
-  const concurrency = requested ?? Math.min(units.length, availableParallelism())
+  const budget = process.env.HERMES_TEST_WORKERS || '4'
+  if (requested === undefined && (!/^[1-9]\d*$/.test(budget) || !Number.isSafeInteger(Number(budget)))) {
+    throw new Error('HERMES_TEST_WORKERS requires a positive integer')
+  }
+  const concurrency = requested ?? Math.min(units.length, Number(budget))
   console.log(`running ${units.length} checks, up to ${concurrency} at a time:`)
   for (const u of units) console.log(`  ${describe(u)}`)
   console.log('')

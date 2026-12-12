@@ -649,6 +649,9 @@ try {
         for path in sorted((ci.ROOT / '.github/workflows').glob('*.y*ml')):
             for ref in re.findall(r'uses:\s*(\./[^\s#]+)', path.read_text(encoding='utf-8-sig')):
                 target = ci.ROOT / ref
+                # CodeQL's embedded query config also uses `uses:` for query packs.
+                if ref.startswith('./.github/codeql/queries/') and (target / 'qlpack.yml').is_file():
+                    continue
                 if not (target.is_file() or any((target / name).is_file() for name in ('action.yml', 'action.yaml', 'Dockerfile'))):
                     missing.append(f'{path.name}: {ref}')
         self.assertEqual(missing, [])
