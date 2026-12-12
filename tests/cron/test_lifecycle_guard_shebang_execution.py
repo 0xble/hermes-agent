@@ -1,11 +1,26 @@
 """Kernel-rejected shebangs must not turn shell fallback into a lenient walk (#547)."""
 
+import os
 import shlex
 import subprocess
+import sys
 
 import pytest
 
 from cron.lifecycle_guard import scan_gateway_lifecycle
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _interpreter_shim_is_warm():
+    """Keep the macOS interpreter shim's cold start outside the 10 s wrapper bound.
+
+    ``/usr/bin/python3`` on macOS is an ``xcrun`` shim. Its first exec after boot resolves the
+    toolchain and takes seconds, and several times longer on a loaded hosted runner, so the first
+    ``*-direct`` case would spend its whole 10 s bound on that bootstrap instead of the shebang
+    behavior under test. Pay it here, under its own bound, so the bound below measures only the
+    wrapper run."""
+    if sys.platform == "darwin" and os.access("/usr/bin/python3", os.X_OK):
+        subprocess.run(["/usr/bin/python3", "-c", ""], capture_output=True, timeout=180, check=False)
 
 
 @pytest.mark.platforms("posix")

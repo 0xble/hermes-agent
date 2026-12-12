@@ -1,17 +1,5 @@
 [
   {
-    "test_id": "tests/cron/test_hard_wall_real_path.py::test_terminal_commit_survives_worker_death_before_delivery_call",
-    "owner_task": "d2120796-5d37-44bc-982c-b01c8f963178",
-    "reason": "Hosted macos-26 native lane, Repository nightly 45945910884 attempt 2: the 10s synthetic wall includes process, import and SQLite startup under 4 concurrent files, so the success path can exceed it from startup alone. Fix in https://github.com/0xble/hermes-agent/pull/1417.",
-    "expires": "2026-12-04"
-  },
-  {
-    "test_id": "tests/cron/test_hard_wall_real_path.py::test_detached_non_enqueue_resolves_provisional_status[normal-origin-not_configured]",
-    "owner_task": "d2120796-5d37-44bc-982c-b01c8f963178",
-    "reason": "Hosted macos-26 native lane, Repository nightly 46468558283 (d47d12f7) attempts 1 and 2: exit 124, the 10s synthetic wall expired with empty output, the same startup-inside-the-wall cause as the sibling entry. Passes 13/13 locally on macOS (3 runs). Fix in https://github.com/0xble/hermes-agent/pull/1417.",
-    "expires": "2026-12-04"
-  },
-  {
     "test_id": "tests/e2e/core/upgrade/test_upgrade_path_interrupted_deps.py::test_kill_before_deps_then_retry_heals",
     "owner_task": "db24f390-a559-4af8-8dfa-3b2a2f737832",
     "reason": "Hosted linux lane, Repository nightly 46468558283 (d47d12f7) attempt 2: the retry `hermes update` refused with rc=2 'Another Hermes update is already running (... its owner exited but a process it started still holds the checkout)': the killed update's child had not exited yet on the slow runner. Passed on attempt 1. The owner task also decides whether the test should wait for that child or the lock should treat an orphaned child of a dead owner as stale.",

@@ -345,7 +345,14 @@ class Platform(Enum):
     def _scan_bundled_plugin_platforms(cls) -> tuple[set, dict]:
         """Directory names of bundled platform plugins under ``plugins/platforms/``, plus a map of
         manifest ``name:`` keys that differ from their directory (alias -> directory name). Aliases
-        never shadow a directory name, so the directory stays the canonical platform value."""
+        never shadow a directory name, so the directory stays the canonical platform value.
+
+        Cached for the process: the bundled tree is fixed, and every gateway config load asks, so an
+        uncached scan parses every bundled manifest per load (cron home-channel lookups load config
+        once per platform)."""
+        global _Platform__bundled_plugin_names, _Platform__bundled_plugin_aliases
+        if _Platform__bundled_plugin_names is not None and _Platform__bundled_plugin_aliases is not None:
+            return _Platform__bundled_plugin_names, _Platform__bundled_plugin_aliases
         try:
             from hermes_cli.plugins import get_bundled_plugins_dir
             platforms_dir = get_bundled_plugins_dir() / "platforms"
@@ -360,6 +367,7 @@ class Platform(Enum):
                 manifest_name = _bundled_platform_manifest_name(child)
                 if manifest_name and manifest_name not in names and manifest_name not in aliases:
                     aliases[manifest_name] = child.name.lower()
+            _Platform__bundled_plugin_names, _Platform__bundled_plugin_aliases = names, aliases
             return names, aliases
         except Exception:
             return set(), {}
