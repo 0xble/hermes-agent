@@ -152,3 +152,60 @@ async def test_the_send_log_never_breaks_a_send_from_a_context_without_turn_iden
 
     adapter.send.assert_awaited_once()
     assert "session=None generation=None event=tool_progress" in _cards(caplog)[0]
+
+
+@pytest.mark.asyncio
+async def test_overflow_edit_cancelled_mid_split_logs_and_keeps_landed_continuations_for_cleanup(caplog):
+    """The real Telegram split edit, cancelled after continuation 1 landed, leaves no orphan."""
+    import queue
+    import time
+
+    from plugins.platforms.telegram.adapter import TelegramAdapter
+    from gateway.config import PlatformConfig
+    from gateway.run_turn_progress import GatewayTurnProgressMixin
+
+    caplog.set_level(logging.INFO, logger="gateway.run")
+    sends = []
+
+    async def send_message(**kwargs):
+        sends.append(kwargs)
+        if len(sends) == 2:
+            raise asyncio.CancelledError
+        return SimpleNamespace(message_id=100 + len(sends))
+
+    adapter = TelegramAdapter(PlatformConfig(enabled=True, token="fake-token", typing_indicator=False))
+    adapter._bot = SimpleNamespace(send_message=AsyncMock(side_effect=send_message),
+                                   edit_message_text=AsyncMock(return_value=True))
+    ctx = _ctx()
+    ctx._progress_metadata, ctx._progress_reply_to = {}, None
+    ctx.progress_grouping, ctx.progress_queue = "edit", queue.Queue()
+    ctx.agent_holder = [SimpleNamespace(is_interrupted=False)]
+    ctx.last_progress_msg, ctx.repeat_count, ctx.last_was_terminal_block = [None], [0], [False]
+    loop = GatewayTurnProgressMixin()
+    loop._ctx = ctx
+    st = loop._progress_edit_state(adapter)
+
+    with pytest.raises(asyncio.CancelledError):
+        await loop._edit_progress_message(st, "7", "word " * 2200)
+
+    assert ctx._cleanup_msg_ids == ["101"]
+    (line,) = _cards(caplog)
+    assert "event=tool_progress_overflow" in line and "outcome=tracked" in line and "message_ids=101" in line
+
+
+@pytest.mark.asyncio
+async def test_late_multi_id_receipt_is_deleted_in_one_batch_call(caplog):
+    caplog.set_level(logging.INFO, logger="gateway.run")
+    ids = ["61", "62", "63"]
+    adapter = SimpleNamespace(delete_message=AsyncMock(return_value=True),
+                              delete_messages=AsyncMock(return_value={"61": True, "62": False, "63": True}))
+    ctx = _ctx()
+    delivery = _delivery(ctx, adapter)
+    delivery.cleaned = True
+    await _send(delivery, adapter, SendResult(success=True, message_id="61", raw_response={"message_ids": ids}))
+    await asyncio.gather(*delivery.tasks)
+
+    adapter.delete_messages.assert_awaited_once_with("1", ids)
+    adapter.delete_message.assert_not_awaited()
+    (line,) = _cards(caplog)
+    assert "outcome=cleaned-late-delete-failed reason=62:delete_refused" in line
